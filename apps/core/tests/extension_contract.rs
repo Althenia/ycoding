@@ -12,6 +12,12 @@ use ycoding_schema::{DomainEncode, parse_json, stringify_json};
 
 #[path = "extension_contract_support/mod.rs"]
 mod support;
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
 use support::{family, options};
 
 const WATCHDOG: Duration = Duration::from_secs(30);
@@ -946,16 +952,18 @@ impl Write for Logs {
 async fn secret_environment_stays_off_host_surfaces() {
     const SENTINEL: &str = "YCODING_CONTRACT_SENTINEL_VALUE";
     if std::env::var("YCODING_CONTRACT_SECRET").is_err() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "secret_environment_stays_off_host_surfaces",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("YCODING_CONTRACT_SECRET", SENTINEL)
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "secret_environment_stays_off_host_surfaces",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("YCODING_CONTRACT_SECRET", SENTINEL),
+            None,
+        )
+        .unwrap();
         assert!(status.success());
         return;
     }
@@ -1873,7 +1881,10 @@ async fn session_operations_are_fenced_on_location_generation_denied_and_cancell
         &registry,
         fixture.policy.clone(),
         host,
-        options(),
+        ycoding_core::extension::Options {
+            cleanup: Duration::from_secs(5),
+            ..options()
+        },
     )
     .await;
     let pending = || world.sessions.pending_list(&session).unwrap().len();

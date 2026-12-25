@@ -676,7 +676,12 @@ async fn code_oauth_claims_once_requires_code_and_preserves_owner_expiry_and_can
         completion("oauth", &expired, Some("ignored")),
     )
     .await;
-    fixture.registry.scrub(60_002).await.unwrap();
+    let past_retention = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 120_000;
+    fixture.registry.scrub(past_retention).await.unwrap();
     assert!(
         fixture
             .registry

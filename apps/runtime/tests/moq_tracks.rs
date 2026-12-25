@@ -24,7 +24,8 @@ use ycoding_core::exec::timeout;
 use ycoding_core::{
     event_feed::{Data, Feed, ephemeral::Fragment},
     ycoding_schema::{
-        LosslessString, ObjectEncoder, parse_json, schema::NonNegativeInt, session, session_message,
+        DomainDecode, LosslessString, ObjectEncoder, parse_json, schema::NonNegativeInt, session,
+        session_message, shell,
     },
     ycoding_store::session::{NewEvent, append},
 };
@@ -1202,39 +1203,37 @@ async fn relay_tracks_upgrade(
         })
 }
 
-#[compio::test]
-async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() {
-    let _serial = SERIAL.lock().await;
-    let dir = std::env::temp_dir().join(format!("ycoding-remote-tracks-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let valid_dir = dir.join("valid-workspace");
-    std::fs::create_dir_all(&valid_dir).unwrap();
-    let missing_dir = dir.join("deleted-workspace");
+struct TracksRelay {
+    connector: Connector,
+    control: Control,
+    carrier: ycoding_moq::Carrier,
+    machine: Connection,
+    started: Instant,
+    task: ycoding_core::exec::TaskHandle<()>,
+    feed: Feed,
+}
 
-    insert_session("ses_remote_valid", valid_dir.to_str().unwrap(), None).await;
-    insert_session("ses_remote_unplaced", missing_dir.to_str().unwrap(), None).await;
-
+async fn tracks_relay(dir: &std::path::Path) -> TracksRelay {
     let (carrier_tx, carrier_rx) = async_channel::bounded::<ycoding_moq::Carrier>(1);
     let app = Router::new()
         .route(ycoding_moq::AGENT_PATH, get(relay_tracks_upgrade))
         .with_state(carrier_tx);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let mut relay_task = ycoding_core::exec::spawn_local(async move {
+    let relay_task = ycoding_core::exec::spawn_local(async move {
         let _ = cyper_axum::serve(listener, app).await;
     });
 
     let feed = Feed::attach(&world().store);
     let mut configured = services(LocalAuth::disabled(), true);
-    configured.core.as_mut().unwrap().events = feed;
+    configured.core.as_mut().unwrap().events = feed.clone();
     let environment = Arc::new(Environment {
         services: configured,
         urls: vec![],
         subscriptions: Subscriptions::default(),
         uploads: Default::default(),
     });
-    let control = Control::open(&dir).await.unwrap();
+    let control = Control::open(dir).await.unwrap();
     let mut settings = Settings::new(Arc::new(RelayAccess(format!("http://{addr}"))));
     settings.reconnect_initial = Duration::from_secs(60);
     settings.reconnect_max = Duration::from_secs(60);
@@ -1325,6 +1324,285 @@ async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() 
         );
         ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
+
+    TracksRelay {
+        connector,
+        control,
+        carrier: relay_carrier,
+        machine: relay_machine,
+        started,
+        task: relay_task,
+        feed,
+    }
+}
+
+#[derive(Default)]
+struct Traffic {
+    pings: usize,
+    invalidations: usize,
+    statuses: usize,
+}
+
+async fn agent_traffic(relay: &mut TracksRelay, window: Duration) -> Traffic {
+    let deadline = Instant::now() + window;
+    let mut seen = Traffic::default();
+    while let Ok(incoming) = ycoding_core::exec::timeout_at(deadline, relay.carrier.recv()).await {
+        let ycoding_moq::Incoming::Frame(bytes) = incoming else {
+            panic!("unexpected incoming from the connector: {incoming:?}");
+        };
+        let now = relay.started.elapsed().as_millis() as u64;
+        let token = relay.machine.admit_incoming(bytes.len() as u64).unwrap();
+        let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+        if let Some(v5::frame::Body::Control(control)) = &frame.body {
+            match control.kind {
+                Some(v5::control::Kind::Ping(_)) => seen.pings += 1,
+                Some(v5::control::Kind::InventoryInvalidated(_)) => seen.invalidations += 1,
+                Some(v5::control::Kind::Status(_)) => seen.statuses += 1,
+                _ => {}
+            }
+        }
+        relay.machine.accept_incoming(&token, frame, now).unwrap();
+        while let Some(prepared) = relay.machine.prepare_handoff(now) {
+            let bytes = prepared.frame().encode_to_vec();
+            relay
+                .machine
+                .handoff(prepared, bytes.len() as u64, now)
+                .unwrap();
+            assert!(relay.carrier.send(bytes));
+        }
+    }
+    seen
+}
+
+async fn append_activity(session_id: &str, event_id: &str) {
+    let sid = session_id.to_owned();
+    let eid = event_id.to_owned();
+    world()
+        .store
+        .submit(move |tx| {
+            append(
+                tx,
+                &NewEvent {
+                    id: eid.into(),
+                    aggregate_id: sid.clone().into(),
+                    created: 1_000,
+                    type_: "session.reasoning.started.1".into(),
+                    data: ObjectEncoder::new()
+                        .field("sessionID", &LosslessString::from(sid.as_str()))
+                        .field("assistantMessageID", &LosslessString::from("msg_quota"))
+                        .field("ordinal", &NonNegativeInt::new(0).unwrap())
+                        .finish(),
+                },
+                None,
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+fn tell_visibility(relay: &mut TracksRelay, mode: v5::PriorityMode) {
+    let now = relay.started.elapsed().as_millis() as u64;
+    let priority = v5::Priority {
+        client_id: None,
+        mode: mode as i32,
+    };
+    relay
+        .machine
+        .enqueue(
+            v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::Priority(priority)),
+            }),
+            512,
+            now,
+        )
+        .unwrap();
+    while let Some(prepared) = relay.machine.prepare_handoff(now) {
+        let bytes = prepared.frame().encode_to_vec();
+        relay
+            .machine
+            .handoff(prepared, bytes.len() as u64, now)
+            .unwrap();
+        assert!(relay.carrier.send(bytes));
+    }
+}
+
+fn remove_shell(feed: &Feed) {
+    let removed = shell::DeletedData::decode(&parse_json(r#"{"id":"sh_quota"}"#).unwrap()).unwrap();
+    feed.emit(Data::ShellDeleted(Box::new(removed)), None)
+        .unwrap();
+}
+
+#[compio::test]
+async fn an_unwatched_remote_connector_stays_quiet_until_a_browser_subscribes() {
+    let _serial = SERIAL.lock().await;
+    let dir = std::env::temp_dir().join(format!("ycoding-remote-unwatched-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    insert_session("ses_remote_quiet", dir.to_str().unwrap(), None).await;
+    let running = world()
+        .core
+        .sessions
+        .live_source(ycoding_core::session::index::Live::Running);
+    let mut relay = tracks_relay(&dir).await;
+    agent_traffic(&mut relay, Duration::from_secs(1)).await;
+
+    running.publish(["ses_remote_quiet".into()].into());
+    append_activity("ses_remote_quiet", "evt_quiet_first").await;
+    remove_shell(&relay.feed);
+    let first = agent_traffic(&mut relay, Duration::from_secs(2)).await;
+    append_activity("ses_remote_quiet", "evt_quiet_second").await;
+    remove_shell(&relay.feed);
+    let later = agent_traffic(&mut relay, Duration::from_secs(3)).await;
+    assert!(
+        first.pings + later.pings <= 1,
+        "unwatched pings in five seconds: {}",
+        first.pings + later.pings
+    );
+    assert_eq!(
+        first.statuses + later.statuses,
+        0,
+        "a running-only change waits"
+    );
+    assert!(first.invalidations <= 1, "{}", first.invalidations);
+    assert_eq!(
+        later.invalidations, 0,
+        "a second change waits for the window"
+    );
+
+    let index = relay.carrier.subscribe_track("index").unwrap();
+    let watched = agent_traffic(&mut relay, Duration::from_millis(2_500)).await;
+    assert!(watched.invalidations >= 1, "the held change arrives");
+    assert!(watched.statuses >= 1, "the held status arrives");
+    assert!(
+        watched.pings <= 1,
+        "the app heartbeat stays slow: {}",
+        watched.pings
+    );
+
+    tell_visibility(&mut relay, v5::PriorityMode::Background);
+    agent_traffic(&mut relay, Duration::from_secs(2)).await;
+    let hidden = agent_traffic(&mut relay, Duration::from_secs(3)).await;
+    assert!(
+        hidden.pings <= 1,
+        "pings beside a hidden page: {}",
+        hidden.pings
+    );
+    tell_visibility(&mut relay, v5::PriorityMode::Interactive);
+    agent_traffic(&mut relay, Duration::from_millis(500)).await;
+
+    drop(index);
+    agent_traffic(&mut relay, Duration::from_secs(2)).await;
+    let left = agent_traffic(&mut relay, Duration::from_secs(3)).await;
+    assert!(
+        left.pings <= 1,
+        "pings after the browser left: {}",
+        left.pings
+    );
+    assert_eq!(relay.control.status().state, ConnectorState::On);
+
+    running.publish(Default::default());
+    relay.connector.shutdown().await.unwrap();
+    relay.task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[compio::test]
+async fn a_watched_remote_connector_sends_a_streaming_reply_in_a_few_messages_and_in_order() {
+    let _serial = SERIAL.lock().await;
+    let dir = std::env::temp_dir().join(format!("ycoding-remote-batched-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    insert_session("ses_remote_batched", dir.to_str().unwrap(), None).await;
+    let mut relay = tracks_relay(&dir).await;
+    let index = relay.carrier.subscribe_track("index").unwrap();
+    let mut track = relay
+        .carrier
+        .subscribe_track("session/ses_remote_batched/live")
+        .unwrap();
+    timeout(WAIT, track.take_accepted().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let feed = relay.feed.clone();
+    let typed = ycoding_core::exec::spawn_local(async move {
+        for word in 0..40 {
+            feed.emit(
+                Data::SessionTextDelta(Box::new(Fragment {
+                    session_id: session::Id::new("ses_remote_batched").unwrap(),
+                    assistant_message_id: session_message::Id::new("msg_batched").unwrap(),
+                    ordinal: NonNegativeInt::new(0).unwrap(),
+                    delta: format!("word{word};").as_str().into(),
+                })),
+                None,
+            )
+            .unwrap();
+            ycoding_core::exec::sleep(Duration::from_millis(25)).await;
+        }
+    });
+
+    let mut arrivals = Vec::new();
+    for word in 0..40 {
+        let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut track).await else {
+            panic!("expected delta {word}");
+        };
+        assert!(subgroup >= 1);
+        let expected = format!("word{word};")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(
+            payload
+                .windows(expected.len())
+                .any(|found| found == expected.as_slice()),
+            "delta {word} arrived out of order"
+        );
+        arrivals.push(Instant::now());
+    }
+    let messages = 1 + arrivals
+        .windows(2)
+        .filter(|pair| pair[1] - pair[0] > Duration::from_millis(15))
+        .count();
+    assert!(messages <= 14, "40 deltas arrived in {messages} bursts");
+    let longest = arrivals
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap();
+    assert!(
+        longest < Duration::from_millis(300),
+        "a delta waited {longest:?}"
+    );
+    drop(index);
+
+    typed.await.unwrap();
+    relay.connector.shutdown().await.unwrap();
+    relay.task.abort();
+}
+
+#[compio::test]
+async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() {
+    let _serial = SERIAL.lock().await;
+    let dir = std::env::temp_dir().join(format!("ycoding-remote-tracks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let valid_dir = dir.join("valid-workspace");
+    std::fs::create_dir_all(&valid_dir).unwrap();
+    let missing_dir = dir.join("deleted-workspace");
+
+    insert_session("ses_remote_valid", valid_dir.to_str().unwrap(), None).await;
+    insert_session("ses_remote_unplaced", missing_dir.to_str().unwrap(), None).await;
+
+    let TracksRelay {
+        connector,
+        control,
+        carrier: relay_carrier,
+        machine: mut relay_machine,
+        started,
+        task: mut relay_task,
+        ..
+    } = tracks_relay(&dir).await;
 
     // 1. Missing session is rejected without closing the connection.
     let mut missing = relay_carrier
@@ -1855,7 +2133,7 @@ async fn persisted_event_over_transfer_bound_recovers_from_snapshot_on_the_same_
         );
         assert!(
             stringify_json(newest.get(&LosslessString::from("messages")).unwrap())
-                .contains("message omitted from snapshot: exceeds wire limits")
+                .contains("[Shortened: this message is too large to load at once.")
         );
         let Some(JsonValue::String(before)) = newest.get(&LosslessString::from("before")) else {
             panic!("missing cursor before oversized message");

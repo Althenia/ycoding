@@ -60,6 +60,7 @@ fn seed(client: &ycoding_store::Client) {
                             prompt_cache_key: "preparedkey".into(),
                             usage_reported: Some(1),
                             cache_read_reported: Some(1),
+                            cache_write_reported: None,
                             tokens: Document::new(
                                 parse_json(&format!(
                                     r#"{{"input":{},"output":2,"reasoning":0,"cache":{{"read":1,"write":0}}}}"#,

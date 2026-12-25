@@ -32,11 +32,6 @@ pub struct Applied {
     transaction: String,
 }
 
-pub(super) fn snapshot_global_agents(roots: &Roots) -> Result<Vec<u8>, Error> {
-    let directory = open_directory(&roots.config)?;
-    read(&anchored(&directory).join("AGENTS.md"))
-}
-
 pub fn apply(roots: &Roots, proposal: Proposal<'_>) -> Result<Applied, Error> {
     apply_with_lineage(roots, proposal, None)
 }
@@ -466,6 +461,8 @@ mod tests {
         fs::create_dir_all(&repository).unwrap();
         let repository_prompt = repository.join("gpt.md");
         fs::write(&repository_prompt, "repository prompt").unwrap();
+        fs::create_dir_all(roots.config.join("prompts")).unwrap();
+        fs::write(roots.config.join("prompts/gpt.md"), "configured prompt").unwrap();
         let configured_prompt = fs::read(roots.config.join("prompts/gpt.md")).unwrap();
         apply(
             &roots,

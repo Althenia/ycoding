@@ -1,5 +1,5 @@
-import { afterAll, beforeAll, expect, test } from "bun:test"
-import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString } from "./cdp"
+import { afterAll, beforeAll, expect, test, setDefaultTimeout } from "bun:test"
+import { launchBrowser, until, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString } from "./cdp"
 
 const port = 4473
 const executable = process.env.YCODING_WEB_CHROME
@@ -9,11 +9,13 @@ let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 
 type Page = Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>
 
+setDefaultTimeout(60_000)
+
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
     cwd: new URL("..", import.meta.url).pathname, env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  for (let attempt = 0; attempt < 600; attempt += 1) {
     if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok, () => false)) {
       browser = await launchBrowser(executable, 1440, 900, { scrollbars: true })
       return
@@ -31,11 +33,12 @@ test("a background Session refresh preserves the Sessions sheet scroll range, ro
       await page.setViewport(width, 900)
       await page.setReducedMotion(reduced)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&inventoryCount=4&sessionListGate=1&machineName=Personal&theme=${theme}`)
-      for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.remotePendingSessionLists?.() > 0`); attempt++) await Bun.sleep(25)
+      await until(page, `window.remotePendingSessionLists?.() > 0`)
       await page.evaluate(`window.remoteReleaseSessionList()`)
       for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.providerAuthState().activeSessionID === 'ses_fixture' && window.providerAuthState().sessions.length === 3 && !window.providerAuthState().sessionPageLoading`); attempt++) await Bun.sleep(25)
       await page.evaluate(`document.fonts.ready`)
       await openSessionsSheet(page)
+      await page.evaluate(`Promise.all(document.getAnimations().filter(item => item.effect.getTiming().iterations !== Infinity).map(item => item.finished.catch(() => undefined)))`)
       await frames(page)
       await page.evaluate(`(() => {
         window.sidebarRows = [...document.querySelectorAll('.overlay--sessions-sheet .session-row')]
@@ -107,7 +110,7 @@ test("remote scroll regions draw the owned thumb at rest, under the pointer, and
     const page = await remote("view=settings&noSelection=1", "System alerts", 1440, 900, theme)
     try {
       const size = await scrollbarSize(page)
-      const box = await scrollerBox(page, ".app--settings .workspace__scroll")
+      const box = await scrollerBox(page, ".app--settings .preferences__body")
       expect(box.scrollable).toBe(true)
       expect(box.thickness).toBe(size)
       const y = Math.round(box.top + 16)
@@ -139,7 +142,7 @@ test("cursor paging still shows loading feedback in the Sessions sheet and Sessi
     try {
       await page.setViewport(1440, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=${view}&inventoryCount=60&sessionListGate=1`)
-      for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.remotePendingSessionLists?.() > 0`); attempt++) await Bun.sleep(25)
+      await until(page, `window.remotePendingSessionLists?.() > 0`)
       if (view === "chat") {
         await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
         for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet .sessions-drawer__list') !== null`); attempt++) await Bun.sleep(25)
@@ -205,18 +208,18 @@ test("primary scroll regions keep their content width when overflow appears", as
   for (const [width, height] of [[1440, 900], [1024, 768]] as const) {
     const page = await remote("view=settings&noSelection=1", "System alerts", width, height, "light")
     try {
-      const overflowing = await scrollerBox(page, ".app--settings .workspace__scroll")
+      const overflowing = await scrollerBox(page, ".app--settings .preferences__body")
       expect(overflowing.scrollable).toBe(true)
-      await page.evaluate(`document.head.insertAdjacentHTML('beforeend', '<style>.app--settings .settings > :not([aria-labelledby="app-settings"]), .app--settings .page-head { display: none; }</style>')`)
+      await page.evaluate(`document.head.insertAdjacentHTML('beforeend', '<style>.app--settings .preferences__inner { display: none; }</style>')`)
       await frames(page)
-      const fitting = await scrollerBox(page, ".app--settings .workspace__scroll")
+      const fitting = await scrollerBox(page, ".app--settings .preferences__body")
       expect(fitting.scrollable).toBe(false)
       expect(fitting.client).toBe(overflowing.client)
     } finally { await page.close() }
   }
 }, 30_000)
 
-test("the conversation column and composer keep shared edges beside a visible scrollbar", async () => {
+test("the conversation column and composer share one centre beside a visible scrollbar", async () => {
   for (const [width, height] of [[1440, 900], [1024, 768]] as const) {
     const page = await remote("view=chat", "Stream remote output safely", width, height, "light")
     try {
@@ -224,11 +227,14 @@ test("the conversation column and composer keep shared edges beside a visible sc
       expect((await scrollerBox(page, ".app--conversation .workspace__scroll")).thickness).toBe(size)
       const edges = await page.evaluate(`(() => {
         const column = document.querySelector('.conversation-pane').getBoundingClientRect()
-        const composer = document.querySelector('.composer .composer__row').getBoundingClientRect()
-        return { column: [column.left, column.right], composer: [composer.left, composer.right], band: document.querySelector('.app__head').getBoundingClientRect().right, window: innerWidth }
-      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, column: ((value: unknown) => { const items = decodeArray((item: unknown) => item)(value); if (items.length !== 2) throw new Error("Expected 2 tuple items"); return [(decodeNumber)(items[0]), (decodeNumber)(items[1])] as const })(record["column"]), composer: ((value: unknown) => { const items = decodeArray((item: unknown) => item)(value); if (items.length !== 2) throw new Error("Expected 2 tuple items"); return [(decodeNumber)(items[0]), (decodeNumber)(items[1])] as const })(record["composer"]), band: (decodeNumber)(record["band"]), window: (decodeNumber)(record["window"]) } })
-      expect(Math.abs(edges.column[0] - edges.composer[0])).toBeLessThanOrEqual(1)
-      expect(Math.abs(edges.column[1] - edges.composer[1])).toBeLessThanOrEqual(1)
+        const composer = document.querySelector('.composer-resident:not([inert]) .composer__body').getBoundingClientRect()
+        const host = document.querySelector('.composer-resident:not([inert]) .composer').getBoundingClientRect().width
+        return { column: [column.left, column.right], composer: [composer.left, composer.right], band: document.querySelector('.app__head').getBoundingClientRect().right, window: innerWidth, track: Math.min(host * 0.91, 850, host - 2 * parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-hit-min'))) }
+      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, column: ((value: unknown) => { const items = decodeArray((item: unknown) => item)(value); if (items.length !== 2) throw new Error("Expected 2 tuple items"); return [(decodeNumber)(items[0]), (decodeNumber)(items[1])] as const })(record["column"]), composer: ((value: unknown) => { const items = decodeArray((item: unknown) => item)(value); if (items.length !== 2) throw new Error("Expected 2 tuple items"); return [(decodeNumber)(items[0]), (decodeNumber)(items[1])] as const })(record["composer"]), band: (decodeNumber)(record["band"]), window: (decodeNumber)(record["window"]), track: (decodeNumber)(record["track"]) } })
+      expect(Math.abs(edges.column[0] + edges.column[1] - edges.composer[0] - edges.composer[1]) / 2).toBeLessThanOrEqual(1)
+      expect(Math.abs(edges.composer[1] - edges.composer[0] - edges.track)).toBeLessThanOrEqual(1)
+      expect(edges.composer[0]).toBeGreaterThanOrEqual(edges.column[0])
+      expect(edges.composer[1]).toBeLessThanOrEqual(edges.column[1])
       expect(edges.band).toBe(edges.window)
     } finally { await page.close() }
   }
@@ -240,16 +246,16 @@ test("touch pointers retain owned scrollbars and forced colors use readable syst
     const size = await scrollbarSize(page)
     await page.setCoarsePointer(true)
     await frames(page)
-    const coarse = await scrollerBox(page, ".app--settings .workspace__scroll")
+    const coarse = await scrollerBox(page, ".app--settings .preferences__body")
     expect(coarse.thickness).toBe(size)
     expect(coarse.gutter).toBe("auto")
     await page.setCoarsePointer(false)
     await page.setForcedColors(true)
     await frames(page)
-    const forced = await scrollerBox(page, ".app--settings .workspace__scroll")
+    const forced = await scrollerBox(page, ".app--settings .preferences__body")
     expect(forced.thickness).toBeGreaterThan(0)
     expect(forced.gutter).toBe("auto")
-    const inks = await page.evaluate(`(()=>{const scroller=document.querySelector('.workspace__scroll'),root=getComputedStyle(document.documentElement);return{thumb:getComputedStyle(scroller,'::-webkit-scrollbar-thumb').backgroundColor,track:getComputedStyle(scroller,'::-webkit-scrollbar-track').backgroundColor,text:root.color,canvas:getComputedStyle(document.body).backgroundColor}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, thumb: (decodeString)(record["thumb"]), track: (decodeString)(record["track"]), text: (decodeString)(record["text"]), canvas: (decodeString)(record["canvas"]) } })
+    const inks = await page.evaluate(`(()=>{const scroller=document.querySelector('.app--settings .preferences__body'),root=getComputedStyle(document.documentElement);return{thumb:getComputedStyle(scroller,'::-webkit-scrollbar-thumb').backgroundColor,track:getComputedStyle(scroller,'::-webkit-scrollbar-track').backgroundColor,text:root.color,canvas:getComputedStyle(document.body).backgroundColor}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, thumb: (decodeString)(record["thumb"]), track: (decodeString)(record["track"]), text: (decodeString)(record["text"]), canvas: (decodeString)(record["canvas"]) } })
     expect(inks.thumb).toBe(inks.text)
     expect(inks.track).toBe(inks.canvas)
     expect(inks.canvas).not.toBe("rgba(0, 0, 0, 0)")

@@ -14,6 +14,7 @@ use ycoding_protocol::{domain_json, limits, v5};
 
 pub(crate) fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     dispatcher.handle("session.interaction.status", status)?;
+    dispatcher.handle("session.interaction.detail", detail)?;
     dispatcher.handle("session.interaction.request", request)?;
     dispatcher.handle("session.interaction.preview", preview)?;
     dispatcher.handle("session.interaction.stop", stop)?;
@@ -63,6 +64,29 @@ pub(crate) async fn status(
     let status = report(&authority(&invocation)?.status(&convert::readable(id.as_lossless())))?;
     Ok(v5::SessionInteractionStatusResult {
         data: encode(&status)?,
+    })
+}
+pub(crate) async fn detail(
+    invocation: Invocation,
+    request: v5::SessionInteractionDetailRequest,
+) -> Result<v5::SessionInteractionDetailResult, Failure> {
+    let id = invocation.session(&request.params.session_id)?;
+    require(&invocation, &id).await?;
+    let session = convert::readable(id.as_lossless());
+    let authority = authority(&invocation)?;
+    let mut detail = authority.detail(&session);
+    if !invocation.remote
+        && matches!(
+            authority.status(&session)["state"].as_str(),
+            Some("unavailable" | "stopped")
+        )
+        && let Some(generation) = authority.revealed_pill(&session)
+    {
+        detail["revealed"] = generation.into();
+    }
+    let detail: schema::Detail = interaction::to_domain(&detail).map_err(failure)?;
+    Ok(v5::SessionInteractionDetailResult {
+        data: encode(&detail)?,
     })
 }
 pub(crate) async fn request(

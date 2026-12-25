@@ -493,7 +493,16 @@ impl Service {
         let resolved = if external {
             None
         } else {
-            Some(input.resolver.resolve(input.model, None)?)
+            let child = self
+                .sessions
+                .get(input.child_id)?
+                .ok_or_else(|| Error::SessionNotFound(input.child_id.clone()))?;
+            Some(
+                input
+                    .resolver
+                    .resolve_for_session(&child, input.model, None)
+                    .await?,
+            )
         };
         let _boundary = boundary.boundary_guard(input.child_id).await;
         let _lock = self.lock(input.child_id.as_lossless()).await;
@@ -551,16 +560,10 @@ impl Service {
                 });
             }
         }
-        let committed = if input.resolver.uses_antigravity_cli(input.model) {
-            input
-                .resolver
-                .resolve_antigravity(&session, input.model, Some(resolved))
-                .await?
-        } else {
-            input
-                .resolver
-                .resolve(input.model, resolved.binding.as_ref())?
-        };
+        let committed = input
+            .resolver
+            .resolve_for_session(&session, input.model, Some(resolved))
+            .await?;
         if committed.digest != resolved.digest {
             return Err(conflict());
         }

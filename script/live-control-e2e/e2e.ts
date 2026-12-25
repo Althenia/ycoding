@@ -38,8 +38,13 @@ export function detached(argv: string[], log: string, env: Record<string, string
   return child.pid
 }
 
-function pids(pattern: string) {
-  return run(["/usr/bin/pgrep", "-f", pattern]).out.trim().split("\n").filter(Boolean).map(Number)
+function listener(port: number) {
+  const owner = run(["/usr/sbin/lsof", "-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-F", "p"]).out
+  return Number(/^p(\d+)$/m.exec(owner)?.[1] ?? 0)
+}
+
+function named(name: string) {
+  return run(["/usr/bin/pgrep", "-x", name]).out.trim().split("\n").filter(Boolean).map(Number)
 }
 
 function stage(root: string, input: Inputs) {
@@ -153,7 +158,7 @@ async function main() {
   const notes = await launchApp(root, input.apps, "ReleaseNotes")
   const started = run([path.join(here, "start-stack.sh"), input.runtime, home, input.models, "asr"], { ...process.env, STACK_FRONTEND: frontend })
   if (started.exit !== 0) throw new Error(`stack failed: ${started.err}`)
-  const runtimePid = pids(`${input.runtime} serve --hostname 127.0.0.1 --port 18190`)[0]
+  const runtimePid = listener(18190)
   const env = { PATH: "/usr/bin:/bin", HOME: home, XDG_CONFIG_HOME: `${home}/.config`, XDG_STATE_HOME: `${home}/.state`,
     XDG_DATA_HOME: `${home}/.data`, XDG_CACHE_HOME: `${home}/.cache`, YCODING_CONFIG_DIR: `${home}/config`,
     YCODING_PASSWORD: readFileSync(path.join(home, "password"), "utf8").trim(), YCODING_DISABLE_AUTOUPDATE: "1" }
@@ -166,7 +171,7 @@ async function main() {
   const assistantSteps = (id: string) => modelsUsed(run([frontend, "api", "--server", "http://127.0.0.1:18190", "--param", `sessionID=${id}`, "session.messages"], env).out)
   const log = async (id: string) => run([frontend, "api", "--server", "http://127.0.0.1:18190", "--param", `sessionID=${id}`, "--param", "follow=false", "session.log"], env).out
   await proxyMode({ kind: "reply", text: canned })
-  const helpers = () => pids("YCoding Interaction.app/Contents/MacOS/ycoding-interaction --interaction")
+  const helpers = () => named("ycoding-interaction")
   write("setup", { sessionID, runtimePid, apps: [notes], autonomy: autonomy.ok ? "auto" : autonomy.value })
 
   write("feature-off-before", await featureOff(runtimePid, proxy, 30))

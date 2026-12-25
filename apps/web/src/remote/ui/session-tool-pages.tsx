@@ -2,7 +2,7 @@ import { Index, Show, createEffect, createMemo, createSignal, type JSX } from "s
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import type { RemoteMessageView } from "../projection"
-import { emptyRecall, recallDetails, recallNothingShown, recallNotice } from "../presentation/cue-recall"
+import { emptyRecall, recallDetails, recallNothingShown, recallNotice, type RecallEntry } from "../presentation/cue-recall"
 import { FocusScenery } from "./workspace-overview"
 import { pendingTrayItems, userMessageDisplay } from "../view-model"
 import { KeyedRows } from "./keyed-rows"
@@ -155,10 +155,10 @@ export function SideChatsPage(props: { readonly onOpenSession: (sessionID: strin
       </form>
     </section>}</KeyedRows>
     <Show when={team()?.sideChatStatus === "ready" && team()?.sideChats.length === 0}><p class="session-tool-page__empty">No side chats.</p></Show>
-    <div class="session-tool-page__actions">
+    <details class="preferences__more"><summary>More</summary><div class="session-tool-page__actions">
       <Show when={team()?.sideChatNext}><button type="button" class="button button--secondary" disabled={team()?.sideChatLoading} onClick={() => void remote.store.loadMoreSideChats()}>Load older</button></Show>
       <button type="button" class="button button--secondary" disabled={busy() || !remote.state().view} onClick={() => void create()}>New side chat</button>
-    </div>
+    </div></details>
     <Show when={note()}>{(value) => <p role="status">{value()}</p>}</Show>
   </div>
 }
@@ -200,29 +200,81 @@ export function NewChatLocationPage(props: {
 
 const listedRecalls = 200
 
-export function recallPageRows(messages: readonly RemoteMessageView[]) {
-  const newest: { readonly key: string; readonly title: string; readonly rows: readonly { readonly label: string; readonly value: string }[]; readonly source: boolean }[] = []
-  for (let index = messages.length - 1; index >= 0 && newest.length < listedRecalls; index--) {
-    const message = messages[index]!
-    if (message.kind !== "recall") continue
-    const nothing = recallNothingShown(message.entry)
-    const details = recallDetails(message.entry)
-    if (nothing) newest.unshift({ key: JSON.stringify([message.id]), title: nothing, rows: details.header, source: false })
-    else newest.unshift(...details.items.map((item) => ({
-      key: JSON.stringify([message.id, item.target.kind, item.target.id, item.target.sourceID, item.target.revision]),
-      title: item.title,
-      rows: item.rows,
-      source: true,
-    })))
+type RecallEdge = { readonly id: string; readonly row: number }
+type RecallPlace = { readonly index: number; readonly row: number }
+type RecallListRow = { readonly key: string; readonly title: string; readonly rows: readonly { readonly label: string; readonly value: string }[]; readonly source: boolean }
+export type RecallTurn = "newest" | "oldest" | { readonly before: RecallEdge } | { readonly from: RecallEdge }
+
+function recallRows(entry: RecallEntry): readonly RecallListRow[] {
+  const nothing = recallNothingShown(entry)
+  const details = recallDetails(entry)
+  if (nothing) return [{ key: JSON.stringify([entry.id]), title: nothing, rows: details.header, source: false }]
+  return details.items.map((item) => ({
+    key: JSON.stringify([entry.id, item.target.kind, item.target.id, item.target.sourceID, item.target.revision]),
+    title: item.title,
+    rows: item.rows,
+    source: true,
+  }))
+}
+
+function recallRowsAfter(recalls: readonly RecallEntry[], start: RecallPlace) {
+  const rows: RecallListRow[] = []
+  let { index, row } = start
+  while (index < recalls.length && rows.length < listedRecalls) {
+    const all = recallRows(recalls[index]!)
+    const taken = all.slice(row, row + listedRecalls - rows.length)
+    rows.push(...taken)
+    row += taken.length
+    if (row < all.length) continue
+    index++
+    row = 0
   }
-  return newest.slice(-listedRecalls)
+  return { rows, start, end: { index, row } }
+}
+
+function recallRowsBefore(recalls: readonly RecallEntry[], end: RecallPlace) {
+  const rows: RecallListRow[] = []
+  let { index, row } = end
+  while (rows.length < listedRecalls && (index > 0 || row > 0)) {
+    if (row === 0) {
+      index--
+      row = recallRows(recalls[index]!).length
+      continue
+    }
+    const taken = recallRows(recalls[index]!).slice(Math.max(0, row - (listedRecalls - rows.length)), row)
+    rows.unshift(...taken)
+    row -= taken.length
+  }
+  return { rows, start: { index, row }, end }
+}
+
+export function recallPage(recalls: readonly RecallEntry[], turn: RecallTurn = "newest") {
+  const edge = typeof turn === "string" ? undefined : "before" in turn ? turn.before : turn.from
+  const at = edge === undefined ? -1 : recalls.findIndex((message) => message.id === edge.id)
+  const held = edge === undefined || at < 0 ? undefined : { index: at, row: edge.row }
+  const forward = turn === "oldest" || (typeof turn !== "string" && "from" in turn && held !== undefined)
+  const page = forward
+    ? recallRowsAfter(recalls, held ?? { index: 0, row: 0 })
+    : recallRowsBefore(recalls, held ?? { index: recalls.length, row: 0 })
+  const edgeAt = (place: RecallPlace) => ({ id: recalls[place.index]!.id, row: place.row })
+  return {
+    rows: page.rows,
+    older: page.start.index > 0 || page.start.row > 0 ? { before: edgeAt(page.start) } : undefined,
+    newer: page.end.index < recalls.length ? { from: edgeAt(page.end) } : undefined,
+  }
 }
 
 export function CueRecallPage(props: { readonly onMemorySettings: () => void; readonly onViewContext: () => void }): JSX.Element {
   const remote = useRemote()
-  const total = createMemo(() => (remote.state().view?.messages ?? []).reduce((count, message) => count + (message.kind === "recall" ? message.entry.items.length : 0), 0))
-  const items = createMemo(() => recallPageRows(remote.state().view?.messages ?? []))
-  const notice = () => recallNotice(remote.state().view?.recall ?? emptyRecall, total() > items().filter((item) => item.source).length)
+  const [turned, setTurned] = createSignal<{ readonly session: string | undefined; readonly turn: RecallTurn }>({ session: undefined, turn: "newest" })
+  const recalls = () => remote.state().view?.recall?.entries ?? []
+  const total = createMemo(() => recalls().reduce((count, entry) => count + entry.items.length, 0))
+  const page = createMemo(() => recallPage(recalls(), turned().session === remote.state().view?.id ? turned().turn : "newest"))
+  const items = () => page().rows
+  const turnTo = (turn: RecallTurn | undefined) => {
+    if (turn !== undefined) setTurned({ session: remote.state().view?.id, turn })
+  }
+  const notice = () => recallNotice(remote.state().view?.recall ?? emptyRecall)
   return <div class="session-tool-page">
     <Show when={items().length > 0 && notice()}>{(text) => <p class="session-tool-page__empty">{text()}</p>}</Show>
     <Show when={items().length > 0} fallback={<p class="session-tool-page__empty">{sessionToolPrerequisite(80, remote.state().view?.recall)}</p>}>
@@ -230,6 +282,14 @@ export function CueRecallPage(props: { readonly onMemorySettings: () => void; re
         <div class="access-row">
           <Icon name="layers" size={18} />
           <span class="access-row__copy"><strong>{total() === 1 ? "1 source recalled" : `${total()} sources recalled`}</strong><small>{remote.state().view?.title ?? "Session"} · This project</small></span>
+        </div>
+      </Show>
+      <Show when={page().older || page().newer}>
+        <div class="session-tool-page__actions">
+          <button type="button" class="button button--secondary" disabled={!page().older} onClick={() => turnTo("oldest")}>Oldest</button>
+          <button type="button" class="button button--secondary" disabled={!page().older} onClick={() => turnTo(page().older)}>Older</button>
+          <button type="button" class="button button--secondary" disabled={!page().newer} onClick={() => turnTo(page().newer)}>Newer</button>
+          <button type="button" class="button button--secondary" disabled={!page().newer} onClick={() => turnTo("newest")}>Newest</button>
         </div>
       </Show>
       <KeyedRows rows={items()} identity={(item) => item.key}>{(item) => <details class="session-tool-page__card">

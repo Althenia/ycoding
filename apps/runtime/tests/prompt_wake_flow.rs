@@ -4,18 +4,188 @@ mod production_owner;
 mod support;
 
 use compio::net::TcpListener;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use support::wire::ask;
 use ycoding_core::exec::timeout;
 use ycoding_core::{
     resources::{catalog::models_dev, config},
-    ycoding_schema::{session, session_message},
+    session::prediction,
+    ycoding_schema::{
+        JsonValue, ObjectEncoder, parse_json, session, session_message, stringify_json,
+    },
     ycoding_store::{Metadata, Options, Store},
 };
 use ycoding_protocol::{connection::Budgets, v5};
 use ycoding_runtime::{Core, Identity, LocalAuth, Production, Services};
 
 const REPLY: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pong\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+
+const FIRST: &str = "marker-first-turn";
+const SECOND: &str = "marker-second-turn";
+const COMMAND: &str = "marker-command-turn";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Turn {
+    First,
+    Second,
+    Command,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Turn(Turn),
+    Suggestion(Turn),
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    kind: Kind,
+    switched: bool,
+}
+
+fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    match value {
+        JsonValue::Object(object) => object.get(&key.into()),
+        _ => None,
+    }
+}
+
+fn items(value: Option<&JsonValue>) -> &[JsonValue] {
+    match value {
+        Some(JsonValue::Array(items)) => items,
+        _ => &[],
+    }
+}
+
+fn string(value: Option<&JsonValue>) -> String {
+    match value {
+        Some(JsonValue::String(value)) => value.to_utf8().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn classify(body: &[u8]) -> Seen {
+    let body = std::str::from_utf8(body)
+        .ok()
+        .and_then(|body| parse_json(body).ok())
+        .unwrap_or(JsonValue::Null);
+    let messages = items(field(&body, "messages"));
+    let text = |message: &JsonValue| match field(message, "content") {
+        Some(JsonValue::Array(parts)) => parts
+            .iter()
+            .map(|part| string(field(part, "text")))
+            .collect::<String>(),
+        content => string(content),
+    };
+    let instruction = prediction::SYSTEM.lines().next().unwrap();
+    let suggestion = messages.iter().any(|message| {
+        matches!(
+            string(field(message, "role")).as_str(),
+            "system" | "developer"
+        ) && text(message).contains(instruction)
+    });
+    let said = messages
+        .iter()
+        .filter(|message| string(field(message, "role")) == "user")
+        .map(text)
+        .collect::<String>();
+    let turn = [
+        (COMMAND, Turn::Command),
+        (SECOND, Turn::Second),
+        (FIRST, Turn::First),
+    ]
+    .into_iter()
+    .find(|(marker, _)| said.contains(marker))
+    .map(|(_, turn)| turn);
+    Seen {
+        kind: match turn {
+            Some(turn) if suggestion => Kind::Suggestion(turn),
+            Some(turn) => Kind::Turn(turn),
+            None => Kind::Unknown,
+        },
+        switched: string(field(&body, "model")) == "switched-model",
+    }
+}
+
+#[derive(Default)]
+struct Requests {
+    turns: BTreeSet<Turn>,
+    suggestions: BTreeSet<Turn>,
+}
+
+impl Requests {
+    fn record(&mut self, kind: Kind) -> Result<(), &'static str> {
+        match kind {
+            Kind::Turn(turn) if self.turns.insert(turn) => Ok(()),
+            Kind::Turn(_) => Err("a turn was requested twice"),
+            Kind::Suggestion(turn) if !self.turns.contains(&turn) => {
+                Err("a suggestion was requested before its turn")
+            }
+            Kind::Suggestion(turn) if self.suggestions.insert(turn) => Ok(()),
+            Kind::Suggestion(_) => Err("a turn got a second suggestion request"),
+            Kind::Unknown => Err("an unknown kind of provider request"),
+        }
+    }
+
+    fn drain(&mut self, received: &async_channel::Receiver<Seen>) {
+        while let Ok(seen) = received.try_recv() {
+            self.record(seen.kind).unwrap();
+        }
+    }
+
+    async fn next_turn(&mut self, received: &async_channel::Receiver<Seen>) -> (Turn, bool) {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let seen = received.recv().await.unwrap();
+                self.record(seen.kind).unwrap();
+                if let Kind::Turn(turn) = seen.kind {
+                    break (turn, seen.switched);
+                }
+            }
+        })
+        .await
+        .expect("the wake must start its provider turn")
+    }
+}
+
+#[test]
+fn a_second_turn_request_and_a_second_suggestion_are_rejected() {
+    let message = |role: &str, content: &str| {
+        ObjectEncoder::new()
+            .field("role", role)
+            .field("content", content)
+            .finish()
+    };
+    let body = |system: &str, user: &str| {
+        stringify_json(
+            &ObjectEncoder::new()
+                .field("model", "base-model")
+                .field(
+                    "messages",
+                    &JsonValue::Array(vec![message("system", system), message("user", user)]),
+                )
+                .finish(),
+        )
+        .into_bytes()
+    };
+    let turn = classify(&body("agent", FIRST)).kind;
+    let suggestion = classify(&body(prediction::SYSTEM, FIRST)).kind;
+    assert_eq!(turn, Kind::Turn(Turn::First));
+    assert_eq!(suggestion, Kind::Suggestion(Turn::First));
+    assert_eq!(classify(&body("agent", "unmarked")).kind, Kind::Unknown);
+
+    let mut requests = Requests::default();
+    assert!(requests.record(suggestion).is_err());
+    assert_eq!(requests.record(turn), Ok(()));
+    assert_eq!(requests.record(suggestion), Ok(()));
+    assert!(requests.record(suggestion).is_err());
+    assert!(requests.record(turn).is_err());
+    assert!(requests.record(Kind::Unknown).is_err());
+}
 
 #[test]
 fn two_phase_prompt_and_command_wake_after_model_switch_with_failed_mcp() {
@@ -35,9 +205,7 @@ async fn flow(host: &production_owner::Host) {
         axum::routing::post(move |body: axum::body::Bytes| {
             let requests = requests.clone();
             async move {
-                requests
-                    .try_send(String::from_utf8(body.to_vec()).unwrap())
-                    .unwrap();
+                requests.try_send(classify(&body)).unwrap();
                 axum::http::Response::builder()
                     .status(200)
                     .header("content-type", "text/event-stream")
@@ -77,7 +245,7 @@ async fn flow(host: &production_owner::Host) {
             r#"{{
                 "model":{{"providerID":"openai","model":"base-model"}},
                 "providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}},"models":{{"switched-model":{{"variants":[{{"id":"high"}}]}}}}}}}},
-                "commands":{{"pingcmd":{{"template":"Command says $1"}}}},
+                "commands":{{"pingcmd":{{"template":"{COMMAND} $1"}}}},
                 "mcp":{{"servers":{{"broken":{{"type":"local","command":["/nonexistent-ycoding-mcp-binary"]}}}}}}
             }}"#
         ),
@@ -219,30 +387,38 @@ async fn flow(host: &production_owner::Host) {
         },
     };
 
+    let mut seen = Requests::default();
+
     // 1. Fresh session: admit (resume: false) then wake (resume: true) with same ID
     let admitted: v5::SessionPromptResult = ask(
         &mut client,
         "session.prompt",
         scope.clone(),
-        prompt_req("msg_first", "ping", false),
+        prompt_req("msg_first", FIRST, false),
     )
     .await;
     assert_eq!(support::units(&admitted.data.id), "msg_first");
-    assert!(received.try_recv().is_err());
+    timeout(
+        Duration::from_secs(10),
+        core.execution.await_idle(&session_id),
+    )
+    .await
+    .unwrap();
+    seen.drain(&received);
+    assert!(
+        !seen.turns.contains(&Turn::First),
+        "resume: false must not start a turn"
+    );
 
     let woken: v5::SessionPromptResult = ask(
         &mut client,
         "session.prompt",
         scope.clone(),
-        prompt_req("msg_first", "ping", true),
+        prompt_req("msg_first", FIRST, true),
     )
     .await;
     assert_eq!(woken.data.admitted_seq, admitted.data.admitted_seq);
-    let body = timeout(Duration::from_secs(10), received.recv())
-        .await
-        .expect("phase-2 session.prompt wake must start provider turn")
-        .unwrap();
-    assert!(body.contains("ping"));
+    assert_eq!(seen.next_turn(&received).await, (Turn::First, false));
     timeout(
         Duration::from_secs(10),
         core.execution.await_idle(&session_id),
@@ -286,27 +462,32 @@ async fn flow(host: &production_owner::Host) {
         &mut client,
         "session.prompt",
         scope.clone(),
-        prompt_req("msg_after_switch", "ping after switch", false),
+        prompt_req("msg_after_switch", SECOND, false),
     )
     .await;
-    assert!(received.try_recv().is_err());
+    timeout(
+        Duration::from_secs(10),
+        core.execution.await_idle(&session_id),
+    )
+    .await
+    .unwrap();
+    seen.drain(&received);
+    assert!(
+        !seen.turns.contains(&Turn::Second),
+        "resume: false must not start a turn"
+    );
     let woken_second: v5::SessionPromptResult = ask(
         &mut client,
         "session.prompt",
         scope.clone(),
-        prompt_req("msg_after_switch", "ping after switch", true),
+        prompt_req("msg_after_switch", SECOND, true),
     )
     .await;
     assert_eq!(
         woken_second.data.admitted_seq,
         admitted_second.data.admitted_seq
     );
-    let body = timeout(Duration::from_secs(10), received.recv())
-        .await
-        .expect("prompt after switchModel must start provider turn")
-        .unwrap();
-    assert!(body.contains("switched-model"));
-    assert!(body.contains("ping after switch"));
+    assert_eq!(seen.next_turn(&received).await, (Turn::Second, true));
     timeout(
         Duration::from_secs(10),
         core.execution.await_idle(&session_id),
@@ -346,15 +527,21 @@ async fn flow(host: &production_owner::Host) {
         cmd_req(false),
     )
     .await;
-    assert!(received.try_recv().is_err());
+    timeout(
+        Duration::from_secs(10),
+        core.execution.await_idle(&session_id),
+    )
+    .await
+    .unwrap();
+    seen.drain(&received);
+    assert!(
+        !seen.turns.contains(&Turn::Command),
+        "resume: false must not start a turn"
+    );
     let woken_cmd: v5::SessionCommandResult =
         ask(&mut client, "session.command", scope.clone(), cmd_req(true)).await;
     assert_eq!(woken_cmd.data.admitted_seq, admitted_cmd.data.admitted_seq);
-    let body = timeout(Duration::from_secs(10), received.recv())
-        .await
-        .expect("retried session.command with resume=true must start provider turn")
-        .unwrap();
-    assert!(body.contains("Command says hello"));
+    assert_eq!(seen.next_turn(&received).await, (Turn::Command, true));
     timeout(
         Duration::from_secs(10),
         core.execution.await_idle(&session_id),
@@ -380,6 +567,11 @@ async fn flow(host: &production_owner::Host) {
     drop(client);
     server.shutdown().await.unwrap();
     core.shutdown().await.unwrap();
+    seen.drain(&received);
+    assert_eq!(
+        seen.turns,
+        BTreeSet::from([Turn::First, Turn::Second, Turn::Command])
+    );
     stop_provider.send(true).unwrap();
     provider.await.unwrap();
 }

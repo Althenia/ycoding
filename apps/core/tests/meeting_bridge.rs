@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ycoding_core::meeting::BoxFuture;
 use ycoding_core::meeting::bridge::{
-    Asset, Bridge, CallbackFailed, CaptureMessage, Handlers, Options, ViewAssets,
+    Asset, Bridge, CallbackFailed, CaptureMessage, ChatNote, ChatOutcome, Handlers, Options,
+    ViewAssets,
 };
 use ycoding_core::meeting::client::send_control;
 use ycoding_core::meeting::config::{AnalysisModel, KnowledgeBinding};
@@ -39,6 +40,10 @@ struct Recorder {
     owner_read: Option<Result<Value, CallbackFailed>>,
     owner_update: Option<OwnerUpdateHandler>,
     owner_updates: Mutex<Vec<Update>>,
+    chat: Option<ChatOutcome>,
+    chat_notes: Mutex<Vec<ChatNote>>,
+    meet: Option<bool>,
+    meets: Mutex<Vec<Option<String>>>,
 }
 
 impl Recorder {
@@ -55,6 +60,10 @@ impl Recorder {
             owner_read: None,
             owner_update: None,
             owner_updates: Mutex::new(Vec::new()),
+            chat: None,
+            chat_notes: Mutex::new(Vec::new()),
+            meet: None,
+            meets: Mutex::new(Vec::new()),
         }
     }
 
@@ -64,6 +73,24 @@ impl Recorder {
 }
 
 impl Handlers for Recorder {
+    fn associate_meet(
+        &self,
+        code: Option<String>,
+    ) -> Option<BoxFuture<'_, Result<bool, CallbackFailed>>> {
+        let found = self.meet?;
+        self.meets.lock().unwrap().push(code);
+        Some(Box::pin(async move { Ok(found) }))
+    }
+
+    fn chat_note(
+        &self,
+        note: ChatNote,
+    ) -> Option<BoxFuture<'_, Result<ChatOutcome, CallbackFailed>>> {
+        let outcome = self.chat?;
+        self.chat_notes.lock().unwrap().push(note);
+        Some(Box::pin(async move { Ok(outcome) }))
+    }
+
     fn control(&self, input: Value) -> BoxFuture<'_, Result<Value, CallbackFailed>> {
         self.controls.lock().unwrap().push(input);
         Box::pin(async { Ok(self.control_response.clone()) })
@@ -1576,6 +1603,150 @@ async fn native_start_is_a_distinct_exact_message_and_only_an_accepted_start_arm
             ]
         );
         f.bridge.close().await;
+    })
+    .await;
+}
+
+fn chat_note() -> Value {
+    json!({ "noteID": "note-1", "sender": "Alice", "text": "  Ship on Friday  ", "consent": true })
+}
+
+#[compio::test]
+async fn live_page_chat_text_is_strictly_parsed_and_every_answer_is_defined() {
+    timed(async {
+        for (outcome, status, expected) in [
+            (ChatOutcome::Added, 200, json!({ "status": "added" })),
+            (
+                ChatOutcome::Duplicate,
+                200,
+                json!({ "status": "duplicate" }),
+            ),
+            (
+                ChatOutcome::Conflict,
+                409,
+                json!({ "error": "chat_note_conflict" }),
+            ),
+            (
+                ChatOutcome::Inactive,
+                409,
+                json!({ "error": "meeting_not_active" }),
+            ),
+        ] {
+            let mut recorder = Recorder::new();
+            recorder.chat = Some(outcome);
+            let f = Fixture::start(recorder).await;
+            let answered = f.view_post("/view/chat-note", &chat_note()).await;
+            assert_eq!(answered.status(), status);
+            assert_eq!(body(answered).await, expected);
+            assert_eq!(
+                *f.recorder.chat_notes.lock().unwrap(),
+                [ChatNote {
+                    note_id: "note-1".into(),
+                    sender: Some("Alice".into()),
+                    text: "  Ship on Friday  ".into(),
+                }]
+            );
+            f.bridge.close().await;
+        }
+
+        let mut recorder = Recorder::new();
+        recorder.chat = Some(ChatOutcome::Added);
+        let f = Fixture::start(recorder).await;
+        let own = f.url().to_owned();
+        for (key, value, error) in [
+            ("consent", json!(false), "consent_required"),
+            ("text", json!(""), "invalid_chat_note"),
+            ("text", json!("   "), "invalid_chat_note"),
+            ("text", json!("x".repeat(4001)), "invalid_chat_note"),
+            ("sender", json!("a".repeat(81)), "invalid_chat_note"),
+            ("sender", json!("a\u{1}b"), "invalid_chat_note"),
+            ("noteID", json!(""), "invalid_chat_note"),
+            ("noteID", json!("has space"), "invalid_chat_note"),
+            ("meetingID", json!("other"), "invalid_chat_note"),
+        ] {
+            let rejected = f
+                .view_post("/view/chat-note", &with(&chat_note(), key, value))
+                .await;
+            assert_eq!(rejected.status(), 400, "accepted {key}");
+            assert_eq!(body(rejected).await, json!({ "error": error }));
+        }
+        let oversized = with(&chat_note(), "text", json!("x".repeat(20_000)));
+        assert_eq!(
+            f.view_post("/view/chat-note", &oversized).await.status(),
+            413
+        );
+        for token in [None, Some(CONTROL), Some("wrong")] {
+            let refused = f
+                .post("/view/chat-note", &chat_note(), token, Some(&own))
+                .await;
+            assert_eq!(refused.status(), 401);
+        }
+        assert!(f.recorder.chat_notes.lock().unwrap().is_empty());
+        f.bridge.close().await;
+
+        let unavailable = Fixture::start(Recorder::new()).await;
+        let answered = unavailable.view_post("/view/chat-note", &chat_note()).await;
+        assert_eq!(answered.status(), 503);
+        assert_eq!(
+            body(answered).await,
+            json!({ "error": "chat_note_unavailable" })
+        );
+        unavailable.bridge.close().await;
+    })
+    .await;
+}
+
+#[compio::test]
+async fn live_page_meet_links_are_canonicalised_and_every_refusal_is_defined() {
+    timed(async {
+        let mut recorder = Recorder::new();
+        recorder.meet = Some(true);
+        let f = Fixture::start(recorder).await;
+        for meet in [
+            "abc-defg-hij",
+            " ABC-defg-hij ",
+            "meet.google.com/abc-defg-hij",
+            "https://meet.google.com/abc-defg-hij/?authuser=1",
+        ] {
+            let saved = f.view_post("/view/meet", &json!({ "meet": meet })).await;
+            assert_eq!(saved.status(), 200, "{meet}");
+            assert_eq!(body(saved).await, json!({ "status": "associated" }));
+        }
+        let cleared = f.view_post("/view/meet", &json!({ "meet": "  " })).await;
+        assert_eq!(body(cleared).await, json!({ "status": "cleared" }));
+        let code = Some("abc-defg-hij".to_owned());
+        assert_eq!(
+            *f.recorder.meets.lock().unwrap(),
+            [code.clone(), code.clone(), code.clone(), code, None]
+        );
+        for refused in [
+            json!({ "meet": "http://meet.google.com/abc-defg-hij" }),
+            json!({ "meet": "https://example.com/abc-defg-hij" }),
+            json!({ "meet": "abc-defg-hij?x" }),
+            json!({ "meet": 1 }),
+            json!({ "meet": "abc-defg-hij", "meetingID": "other" }),
+        ] {
+            let answered = f.view_post("/view/meet", &refused).await;
+            assert_eq!(answered.status(), 400, "{refused}");
+            assert_eq!(body(answered).await, json!({ "error": "invalid_meet" }));
+        }
+        assert_eq!(f.recorder.meets.lock().unwrap().len(), 5);
+        f.bridge.close().await;
+
+        for (meet, status, error) in [
+            (Some(false), 409, "no_meeting"),
+            (None, 503, "meet_unavailable"),
+        ] {
+            let mut recorder = Recorder::new();
+            recorder.meet = meet;
+            let f = Fixture::start(recorder).await;
+            let answered = f
+                .view_post("/view/meet", &json!({ "meet": "abc-defg-hij" }))
+                .await;
+            assert_eq!(answered.status(), status);
+            assert_eq!(body(answered).await, json!({ "error": error }));
+            f.bridge.close().await;
+        }
     })
     .await;
 }

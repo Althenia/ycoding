@@ -7,6 +7,7 @@ import { EvidenceContext } from "./evidence-context"
 import { EvidenceSource, type Line } from "./evidence-source"
 import "./evidence-desk.css"
 
+export const interruptedUpdate = "Interrupted update · the unfinished view is not shown"
 export type AnswerOrigin = { readonly messageID: string; readonly ordinal: number }
 
 export function NativeContent(props: {
@@ -56,11 +57,11 @@ function Workspace(props: { readonly item: Component; readonly origin?: AnswerOr
   </section>
 }
 
-export function NativeComposition(props: { readonly value: Composition; readonly origin: AnswerOrigin; readonly children: JSX.Element }) {
+export function NativeComposition(props: { readonly value: Composition & { readonly sourceHidden?: boolean }; readonly origin: AnswerOrigin; readonly children: JSX.Element }) {
   const components = createMemo(() => new Map(props.value.components.map(item => [item.id, item])))
   return <div class="native-composition">
     <For each={[...components().keys()]}>{id => <NativeCard item={components().get(id)!} origin={props.origin} />}</For>
-    <Show when={props.value.issue}>{issue => <p class="evidence-caution" role="status">{issue()}. The original text is available below.</p>}</Show>
-    <details open={!!props.value.issue && !props.value.components.length}><summary>Component source</summary>{props.children}</details>
+    <Show when={props.value.issue}>{issue => <p class="evidence-caution" role="status">{issue()}{props.value.sourceHidden ? "" : ". The original text is available below."}</p>}</Show>
+    <Show when={!props.value.sourceHidden}><details open={!!props.value.issue && !props.value.components.length}><summary>Component source</summary>{props.children}</details></Show>
   </div>
 }

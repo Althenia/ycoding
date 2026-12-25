@@ -1066,6 +1066,10 @@ impl Install {
         );
     }
     fn snapshot(&self) -> std::collections::BTreeMap<String, String> {
+        Self::snapshot_of(&self.dir())
+    }
+
+    fn snapshot_of(directory: &std::path::Path) -> std::collections::BTreeMap<String, String> {
         fn walk(
             base: &std::path::Path,
             directory: &std::path::Path,
@@ -1088,8 +1092,15 @@ impl Install {
             }
         }
         let mut out = std::collections::BTreeMap::new();
-        walk(&self.dir(), &self.dir(), &mut out);
+        walk(directory, directory, &mut out);
         out
+    }
+
+    fn move_to_legacy_directory(&self) -> std::path::PathBuf {
+        let legacy = self.root.join("home/.local/bin");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::rename(self.dir(), &legacy).unwrap();
+        legacy
     }
 
     fn receipt(&self) -> String {
@@ -1439,6 +1450,65 @@ fn update_without_version_never_reinstalls_or_downgrades() {
     assert_eq!(install.requests(), [RELEASE_LIST, RELEASE_LIST]);
     assert_eq!(install.snapshot(), before);
     install.assert_no_recorded_install();
+}
+
+#[test]
+fn update_without_version_never_installs_an_older_release_from_either_install_directory() {
+    for legacy in [false, true] {
+        let install = Install::new("0.15.2");
+        let directory = if legacy {
+            install.move_to_legacy_directory()
+        } else {
+            install.dir()
+        };
+        let before = Install::snapshot_of(&directory);
+        install.releases(&[("v0.15.1", false, false), ("v0.14.0", false, false)]);
+        let output = install
+            .command(&directory.join("ycoding"), &["update"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "legacy {legacy}: {}",
+            text(&output.stderr)
+        );
+        assert_eq!(
+            text(&output.stdout),
+            "ycoding 0.15.2 is newer than the latest release 0.15.1; nothing to update\n",
+            "legacy {legacy}"
+        );
+        assert_eq!(install.requests(), [RELEASE_LIST], "legacy {legacy}");
+        assert_eq!(Install::snapshot_of(&directory), before, "legacy {legacy}");
+        assert_eq!(install.dir().exists(), !legacy);
+        assert_eq!(install.log(), "", "legacy {legacy}");
+    }
+}
+
+#[compio::test]
+async fn update_from_a_legacy_install_moves_forward_and_goes_back_only_when_asked() {
+    if !pinned_signing() {
+        return;
+    }
+    for (installed, selected, args) in [
+        ("0.15.1", "0.15.2", &[][..]),
+        ("0.15.2", "0.15.1", &["--version", "0.15.1"][..]),
+    ] {
+        let install = Install::new(installed);
+        let legacy = install.move_to_legacy_directory();
+        install.releases(&[("v0.15.2", false, false)]);
+        install.publish(selected, Payload::Signed, |_| {});
+        let output = install.update_against(args, &[]).await;
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let stdout = text(&output.stdout);
+        assert!(
+            stdout.starts_with(&format!(
+                "Updating ycoding from {installed} to {selected}\n"
+            )),
+            "{stdout}"
+        );
+        assert!(install.receipt().starts_with(&format!("{selected} ")));
+        assert!(!legacy.join("ycoding").exists());
+    }
 }
 
 #[test]

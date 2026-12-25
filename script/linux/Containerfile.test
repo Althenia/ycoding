@@ -1,0 +1,9 @@
+ARG IMAGE
+FROM ${IMAGE}
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends bubblewrap build-essential ca-certificates curl git openssl procps python3 ripgrep tzdata unzip
+RUN curl -fsSL https://nodejs.org/dist/v22.21.1/node-v22.21.1-linux-x64.tar.gz -o /tmp/node.tar.gz \
+  && echo "219a152ea859861d75adea578bdec3dce8143853c13c5187f40c40e77b0143b2  /tmp/node.tar.gz" | sha256sum -c - \
+  && tar -xzf /tmp/node.tar.gz -C /usr/local --strip-components=1 && rm /tmp/node.tar.gz
+RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s bun-v1.4.5
+RUN ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime && echo Etc/UTC > /etc/timezone
+RUN useradd --create-home tester

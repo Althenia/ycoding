@@ -347,7 +347,12 @@ async fn shell_wire_pages_utf8_and_malformed_capture_by_bytes_and_removes_exited
     )
     .await;
     assert_eq!(get.data.status, v5::ShellInfoStatus::Exited as i32);
-    assert_eq!(get.data.exit, Some(0.0));
+    assert_eq!(
+        get.data.exit,
+        Some(0.0),
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
     let _: v5::ShellRemoveResult = ask(
         &mut client,
         "shell.remove",
@@ -1417,7 +1422,13 @@ async fn shell_wire_lists_concurrent_running_commands_and_removes_them_independe
             },
         )
         .await;
-        assert_eq!(running.data.status, v5::ShellInfoStatus::Running as i32);
+        assert_eq!(
+            running.data.status,
+            v5::ShellInfoStatus::Running as i32,
+            "exit {:?}: {}",
+            running.data.exit,
+            fs::read_to_string(units(&running.data.file)).unwrap_or_default()
+        );
         assert!(running.data.pid.is_some());
         assert!(running.data.exit.is_none());
         assert!(running.data.time.started > 0.0);

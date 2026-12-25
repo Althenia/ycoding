@@ -12,9 +12,9 @@ pub(crate) struct Alert {
     pub created: Option<u64>,
 }
 
-impl From<&Pending> for Alert {
-    fn from(request: &Pending) -> Self {
-        let (asker, who) = request.asker();
+impl Alert {
+    pub(crate) fn new(request: &Pending, name: impl Fn(&str) -> String) -> Self {
+        let (asker, who) = request.asker(name);
         Self {
             identity: request.identity.clone(),
             asker,

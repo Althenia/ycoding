@@ -30,6 +30,8 @@ pub const COUNTS: &[&str] = &[
     "generation_observed",
     "cost_nonnegative_requests",
     "usage_reported_requests",
+    "cache_write_reported",
+    "cache_input_requests",
 ];
 pub const USAGE_REPORTED: usize = 17;
 pub const AMOUNTS: &[&str] = &[
@@ -44,6 +46,7 @@ pub const AMOUNTS: &[&str] = &[
     "generation_tokens",
     "generation_ns",
     "cost_nonnegative",
+    "cache_reported_input",
 ];
 
 macro_rules! record {
@@ -120,8 +123,11 @@ record!(Backfill { family: LosslessString, after: Option<LosslessString>, comple
 
 impl Cell {
     fn normalize_coverage(mut self) -> Self {
-        if self.counts.len() == USAGE_REPORTED {
-            self.counts.push(0);
+        if (USAGE_REPORTED..COUNTS.len()).contains(&self.counts.len()) {
+            self.counts.resize(COUNTS.len(), 0);
+        }
+        if self.amounts.len() == AMOUNTS.len() - 1 {
+            self.amounts.push(Decimal::default());
         }
         self
     }
@@ -442,6 +448,7 @@ struct Measures<'a> {
     source: &'a LosslessString,
     continuation: &'a LosslessString,
     cache_read_reported: Option<i64>,
+    cache_write_reported: Option<i64>,
     usage_reported: Option<i64>,
     cost: Option<f64>,
     tokens: &'a session::Document<token_usage::Info>,
@@ -502,6 +509,8 @@ fn projection(request: Measures<'_>, dimensions: Dimensions) -> Result<Projectio
                 .is_some_and(|cost| cost.is_finite() && cost >= 0.0),
         ),
         i64::from(request.usage_reported == Some(1)),
+        i64::from(request.cache_write_reported == Some(1)),
+        i64::from(request.cache_read_reported == Some(1)),
     ];
     let amounts = vec![
         request.cost.unwrap_or(0.0),
@@ -518,6 +527,11 @@ fn projection(request: Measures<'_>, dimensions: Dimensions) -> Result<Projectio
             .cost
             .filter(|cost| cost.is_finite() && *cost >= 0.0)
             .unwrap_or(0.0),
+        if request.cache_read_reported == Some(1) {
+            tokens.input.get() + tokens.cache.read.get() + tokens.cache.write.get()
+        } else {
+            0.0
+        },
     ];
     if counts.iter().any(|value| *value < 0) || amounts.iter().any(|value| !value.is_finite()) {
         return Err(Error::Rejected("invalid prepared Usage contribution"));
@@ -617,6 +631,7 @@ fn request_projection(tx: &mut Write<'_>, key: &[u8]) -> Result<Option<Option<Pr
             source: &row.source,
             continuation: &row.continuation,
             cache_read_reported: row.cache_read_reported,
+            cache_write_reported: row.cache_write_reported,
             usage_reported: row.usage_reported,
             cost: row.cost,
             tokens: &row.tokens,
@@ -663,6 +678,7 @@ fn fact_projection(tx: &mut Write<'_>, key: &[u8]) -> Result<Option<Option<Proje
             source: &row.source,
             continuation: &row.continuation,
             cache_read_reported: row.cache_read_reported,
+            cache_write_reported: row.cache_write_reported,
             usage_reported: row.usage_reported,
             cost: row.cost,
             tokens: &row.tokens,
@@ -693,7 +709,7 @@ fn delete<T: TableSpec>(tx: &mut Write<'_>, key: &[u8]) -> Result<(), Error> {
             analytics::Change {
                 source: T::NAME,
                 identity: key.to_vec(),
-                delete: true,
+                delete: false,
             },
         )?;
     }
@@ -1229,6 +1245,7 @@ mod tests {
             continuation: "full".into(),
             usage_reported: Some(1),
             cache_read_reported: None,
+            cache_write_reported: None,
             timing: None,
             cost: Some(0.0),
             tokens: session::Document::new(
@@ -1416,7 +1433,8 @@ mod tests {
         assert!(CellTable::encode(&row).is_err());
         row.counts[0] = 0;
         let mut legacy = row.clone();
-        legacy.counts.pop();
+        legacy.counts.truncate(USAGE_REPORTED);
+        legacy.amounts.pop();
         let mut bytes = vec![CODEC_V3];
         Field::encode(&legacy, &mut bytes).unwrap();
         assert_eq!(CellTable::decode(&bytes).unwrap(), row);

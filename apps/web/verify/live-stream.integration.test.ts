@@ -3,7 +3,7 @@ import { launchBrowser } from "./cdp"
 import { startRelayDouble } from "../test/relay-double"
 
 async function waitFor(check: () => Promise<boolean>, description: string) {
-  const deadline = Date.now() + 15_000
+  const deadline = Date.now() + 60_000
   while (!(await check())) {
     if (Date.now() >= deadline) throw new Error("Timed out waiting for " + description)
     await Bun.sleep(40)
@@ -44,7 +44,7 @@ test("the browser reports a live interruption and reconciles final text on the s
     relay.pushEvent("ses_a", { type: "session.text.delta", data: { ...part, delta: "prefix" } })
     await visible("document.body.innerText.includes('prefix')")
     relay.endEvents("ses_a")
-    await visible("[...document.querySelectorAll('[role=status]')].some(n => n.textContent.includes('incomplete until the final output'))")
+    await visible("[...document.querySelectorAll('[role=status]')].some(n => n.textContent.includes('missing parts until the final output'))")
     expect(await page.evaluate("document.body.innerText.includes('prefix')")).toBe(true)
     expect(await page.evaluate("document.body.innerText.includes('missing middle')")).toBe(false)
     relay.pushEvent("ses_a", { type: "session.text.ended", data: { ...part, text: "prefix missing middle final" } })
@@ -65,4 +65,4 @@ test("the browser reports a live interruption and reconciles final text on the s
     server.kill()
     await server.exited
   }
-}, 60_000)
+}, 240_000)

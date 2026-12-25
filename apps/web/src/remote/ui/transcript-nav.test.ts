@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
-import { estimateRowHeight, isProgrammaticScrollEcho, nextRestoreSettle, rowKey } from "./transcript-nav"
+import { estimateRowHeight, isProgrammaticScrollEcho, nextRestoreSettle } from "./transcript-nav"
 import { folioSummary, followState, navigationTargets, pillClearance, promptPreview, promptTicks, promptsInView, sameSet } from "./transcript-rail"
 
 test("Atelier Focus map gains a quiet sheet edge and emphasizes the current prompt without recoloring it on hover", async () => {
@@ -38,17 +38,6 @@ test("bounds prompt previews and normalizes line breaks for the rail", () => {
 
 test("uses a grid item for cross-browser user-bubble end alignment", async () => {
   expect(await Bun.file(new URL("./transcript-nav.css", import.meta.url)).text()).toMatch(/\.transcript-navigation__item\s*\{[^}]*display:\s*grid/)
-})
-
-test("keys a compaction row by its job so the row keeps its identity when the message ID appears", () => {
-  expect(rowKey({ kind: "compaction", id: "msg_compact", jobID: "cmp_1", status: "completed", created: 1 })).toBe("cmp_1")
-  expect(rowKey({ kind: "compaction", id: "cmp_live", jobID: "", status: "running", created: 1 })).toBe("cmp_live")
-  expect(rowKey({ kind: "user", id: "msg_1", text: "", state: "consumed", created: 1 })).toBe("msg_1")
-})
-
-test("estimates rows so the compaction divider keeps its reserved height before measurement", () => {
-  expect(estimateRowHeight({ kind: "compaction", id: "cmp_live", jobID: "cmp_live", status: "running", created: 1 })).toBeGreaterThanOrEqual(196)
-  expect(estimateRowHeight(undefined)).toBeGreaterThan(0)
 })
 
 test("reserves a Focus row's spacing for unmeasured prompt and reply rows", () => {

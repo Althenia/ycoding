@@ -19,7 +19,7 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Push settings fixture did not start")
-})
+}, 60_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 const platform = (initial: { readonly permission: "default" | "granted"; readonly subscribed: boolean }) => `(() => {
@@ -77,6 +77,7 @@ async function open(initial: { readonly permission: "default" | "granted"; reado
 
 async function until(page: { evaluate: <T>(expression: string) => Promise<T> }, expression: string) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
+    await page.evaluate(`[...document.querySelectorAll('details:not([open]) > summary')].filter(s => s.textContent.trim() === 'More').forEach(s => s.click())`)
     if (await page.evaluate(expression)) return
     await Bun.sleep(30)
   }

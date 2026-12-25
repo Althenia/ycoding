@@ -41,7 +41,7 @@ impl Fixture {
                 let mut bytes = Vec::new();
                 loop {
                     let mut buffer = [0; 4096];
-                    let count = stream.read(&mut buffer).unwrap();
+                    let count = read_uninterrupted(&mut stream, &mut buffer);
                     bytes.extend_from_slice(&buffer[..count]);
                     let text = String::from_utf8_lossy(&bytes);
                     if let Some((headers, body)) = text.split_once("\r\n\r\n") {
@@ -81,6 +81,15 @@ impl Fixture {
     }
 }
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn read_uninterrupted(stream: &mut impl Read, buffer: &mut [u8]) -> usize {
+    loop {
+        match stream.read(buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            count => return count.unwrap(),
+        }
+    }
+}
 
 fn root() -> PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -695,7 +704,7 @@ async fn managed_refresh_adopts_a_same_source_rotation_instead_of_overwriting_or
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         let mut request = [0; 4096];
-        assert!(stream.read(&mut request).unwrap() > 0);
+        assert!(read_uninterrupted(&mut stream, &mut request) > 0);
         std::fs::write(file,serde_json::json!({"accessToken":"other-process","refreshToken":"other-refresh","expiresAt":9_000_000}).to_string()).unwrap();
         write!(
             stream,

@@ -202,11 +202,25 @@ pub struct Carrier {
     reap: async_channel::Sender<()>,
     close: Option<oneshot::Sender<(u16, String, oneshot::Sender<()>)>>,
     task: Option<JoinHandle<()>>,
+    pace: Option<std::sync::Arc<compio_qmux::LinkPace>>,
 }
 
 impl Carrier {
     pub fn mapping(&self) -> Mapping {
         self.mapping
+    }
+
+    /// At most one partly filled WebSocket message per interval; zero writes at once.
+    pub fn set_record_interval(&self, interval: std::time::Duration) {
+        if let Some(pace) = &self.pace {
+            pace.set_record_interval(interval);
+        }
+    }
+
+    pub fn set_keepalive(&self, interval: std::time::Duration, timeout: std::time::Duration) {
+        if let Some(pace) = &self.pace {
+            pace.set_keepalive(interval, timeout);
+        }
     }
 
     pub fn send(&self, frame: impl Into<Bytes>) -> bool {

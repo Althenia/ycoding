@@ -13,8 +13,8 @@ pub(crate) mod standalone;
 pub use providers::ProviderContext;
 mod route;
 pub use route::{
-    ClaudeHost, EligibleModelCandidate, ModelRoutingInput, ModelRoutingOutcome, from_catalog_model,
-    from_catalog_model_with_claude, from_catalog_model_with_claude_context, select_eligible_model,
+    ClaudeHost, from_catalog_model, from_catalog_model_with_claude,
+    from_catalog_model_with_claude_context,
 };
 pub(crate) const BUILTIN_PROVIDER_IDS: [&str; 5] =
     ["openai", "anthropic", "antigravity", "openrouter", "google"];

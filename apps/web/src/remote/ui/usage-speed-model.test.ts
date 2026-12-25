@@ -57,7 +57,7 @@ test("live history is labelled relative to its own snapshot and active models li
 
 test("overview figures label estimates, averages, percentiles, and unreported values", () => {
   const monthly = report([model("openai/a", { physical: 10 })], {
-    logical: 16, physical: 16, cost: 3.5, costProvenance: "current_catalog", costCoverage: { pricedRequests: 16, unpricedRequests: 0 }, cacheReadReported: true, outcomes: { completed: 12, failed: 3, cancelled: 1 },
+    logical: 16, physical: 16, cost: 3.5, costProvenance: "current_catalog", costCoverage: { pricedRequests: 16, unpricedRequests: 0 }, cacheReadReported: true, cacheWriteReported: true, outcomes: { completed: 12, failed: 3, cancelled: 1 },
   }, speed({ generationSamples: 4, meanTokensPerSecond: 40, firstOutputP50Ms: 300, firstOutputP95Ms: 2400 }))
   const figures = new Map(generationFigures(live({ active: 2, streaming: 1, outputTokensPerSecond: 44 }), monthly).map((figure) => [figure.id, figure]))
   expect(figures.get("active")).toMatchObject({ value: "2", note: "1 streaming now" })
@@ -78,8 +78,8 @@ test("absent speed, outcomes, cache, and totals render empty values, never zero 
   expect(bare.get("ttft")).toMatchObject({ value: "", note: "No first-output samples this month" })
   expect(bare.get("outcomes")).toMatchObject({ value: "", note: "No outcome data recorded" })
   expect(bare.get("live")!.value).toBe("Idle")
-  expect(bare.get("cache")!.value).toBe("300 read")
-  expect(generationFigures(live(), report([], { tokens: { ...tokens, cache: { read: 0, write: 0 } } })).find((figure) => figure.id === "cache")).toMatchObject({ value: "", note: "0 written" })
+  expect(bare.get("cache")!.value).toBe("≥300 read")
+  expect(generationFigures(live(), report([], { tokens: { ...tokens, cache: { read: 0, write: 0 } } })).find((figure) => figure.id === "cache")).toMatchObject({ value: "", note: "writes not reported" })
   expect(generationFigures(live(), report([], { cacheReadReported: true, tokens: { ...tokens, cache: { read: 0, write: 0 } } })).find((figure) => figure.id === "cache")!.value).toBe("0 read")
   expect(generationFigures(live(), report([], {}, speed({ generationSamples: 0 }))).find((figure) => figure.id === "average")!.value).toBe("")
   expect(generationFigures(live(), report([], {}, { samples: 0, generationSamples: 0, providerTimedSamples: 0, observedSamples: 0, firstOutputP95Ms: 900 })).find((figure) => figure.id === "ttft")!.value).toBe("p95 900 ms")

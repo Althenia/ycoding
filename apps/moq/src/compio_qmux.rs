@@ -30,10 +30,10 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const SUBPROTOCOL: &str = "qmux-01.moqt-16";
@@ -75,6 +75,8 @@ const FRAME_PONG: u64 = 0x348c_6752_9ef8_c7be;
 const STREAM_FLAG_FIN: u8 = 0x01;
 const STREAM_FLAG_LEN: u8 = 0x02;
 const STREAM_FLAG_OFF: u8 = 0x04;
+
+type Timer = (Instant, Pin<Box<dyn Future<Output = ()>>>);
 
 const PARAM_INITIAL_MAX_DATA: u64 = 0x04;
 const PARAM_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL: u64 = 0x05;
@@ -228,6 +230,10 @@ impl QmuxSession {
         let driver_inner = Arc::clone(&inner);
         compio::runtime::spawn(Box::pin(run_cyper_driver(ws, driver_inner))).detach();
         Self { inner }
+    }
+
+    pub(crate) fn pace(&self) -> Arc<LinkPace> {
+        Arc::clone(&self.inner.pace)
     }
 
     pub fn side(&self) -> Side {
@@ -795,10 +801,46 @@ fn push_waker(wakers: &mut Vec<Waker>, waker: &Waker) {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct LinkPace {
+    record_interval_ms: AtomicU64,
+    keepalive_interval_ms: AtomicU64,
+    keepalive_timeout_ms: AtomicU64,
+}
+
+impl LinkPace {
+    pub(crate) fn set_record_interval(&self, interval: Duration) {
+        self.record_interval_ms
+            .store(interval.as_millis() as u64, Ordering::Release);
+    }
+
+    pub(crate) fn set_keepalive(&self, interval: Duration, timeout: Duration) {
+        self.keepalive_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Release);
+        self.keepalive_interval_ms
+            .store(interval.as_millis() as u64, Ordering::Release);
+    }
+
+    fn record_interval(&self) -> Duration {
+        Duration::from_millis(self.record_interval_ms.load(Ordering::Acquire))
+    }
+
+    fn keepalive(&self) -> Option<(Duration, Duration)> {
+        let interval = self.keepalive_interval_ms.load(Ordering::Acquire);
+        (interval > 0).then(|| {
+            (
+                Duration::from_millis(interval),
+                Duration::from_millis(self.keepalive_timeout_ms.load(Ordering::Acquire)),
+            )
+        })
+    }
+}
+
 struct QmuxInner {
     side: Side,
     active_handles: AtomicUsize,
     state: Mutex<State>,
+    pace: Arc<LinkPace>,
 }
 
 impl QmuxInner {
@@ -809,6 +851,7 @@ impl QmuxInner {
             side,
             active_handles: AtomicUsize::new(1),
             state: Mutex::new(state),
+            pace: Arc::default(),
         }
     }
 
@@ -1830,6 +1873,21 @@ impl State {
         best.map(|(.., std::cmp::Reverse(id))| id)
     }
 
+    fn holds_full_record(&self) -> bool {
+        let control: usize = self.control_out.iter().map(Bytes::len).sum();
+        let room = self.peer_max_data.saturating_sub(self.conn_sent_data) as usize;
+        let streams: usize = self
+            .send_streams
+            .values()
+            .filter(|stream| stream.send_reset.is_none())
+            .map(|stream| {
+                let window = stream.send_max_data.saturating_sub(stream.send_offset) as usize;
+                stream.queued_bytes.min(window)
+            })
+            .sum();
+        control + streams.min(room) >= MAX_RECORD_BYTES / 2
+    }
+
     fn has_outgoing_work(&self) -> bool {
         if !self.control_out.is_empty() {
             return true;
@@ -1855,6 +1913,10 @@ where
 {
     let mut pending_send: Option<Bytes> = None;
     let mut needs_flush = false;
+    let mut last_record: Option<Instant> = None;
+    let mut last_ping = Instant::now();
+    let mut unanswered_ping: Option<Instant> = None;
+    let mut timer: Option<Timer> = None;
 
     let exit = poll_fn(|cx: &mut Context<'_>| {
         let mut incoming_count = 0usize;
@@ -1862,6 +1924,7 @@ where
             match ws.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(message))) => {
                     incoming_count += 1;
+                    unanswered_ping = None;
                     match message {
                         Message::Binary(bytes) => {
                             let mut state = inner.state.lock().unwrap();
@@ -1925,10 +1988,55 @@ where
             }
         }
 
+        let now = Instant::now();
+        let spacing = inner.pace.record_interval();
+        let mut due: Option<Instant> = None;
+        if let Some((interval, timeout)) = inner.pace.keepalive() {
+            if unanswered_ping.is_some_and(|sent| now >= sent + timeout) {
+                inner.state.lock().unwrap().fail(QmuxError::Closed);
+                return Poll::Ready(DriverExit::TransportError);
+            }
+            if unanswered_ping.is_none() && now >= last_ping + interval {
+                match ws.as_mut().poll_ready(cx) {
+                    Poll::Ready(Ok(())) => {
+                        if let Err(error) = ws.as_mut().start_send(Message::Ping(Bytes::new())) {
+                            let mut state = inner.state.lock().unwrap();
+                            state.fail(QmuxError::WebSocket(error.to_string()));
+                            return Poll::Ready(DriverExit::TransportError);
+                        }
+                        last_ping = now;
+                        unanswered_ping = Some(now);
+                        needs_flush = true;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        let mut state = inner.state.lock().unwrap();
+                        state.fail(QmuxError::WebSocket(error.to_string()));
+                        return Poll::Ready(DriverExit::TransportError);
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            due = Some(unanswered_ping.map_or(last_ping + interval, |sent| sent + timeout))
+                .filter(|at| *at > now);
+        }
+
         let mut sent_count = 0usize;
         while sent_count < POLL_BATCH_LIMIT {
             if pending_send.is_none() {
                 let mut state = inner.state.lock().unwrap();
+                let held_until = last_record
+                    .filter(|_| !spacing.is_zero())
+                    .map(|sent| sent + spacing)
+                    .filter(|at| *at > Instant::now());
+                if let Some(at) = held_until
+                    && !state.holds_full_record()
+                {
+                    state.driver_waker = Some(cx.waker().clone());
+                    if state.has_outgoing_work() {
+                        due = Some(due.map_or(at, |other| other.min(at)));
+                    }
+                    break;
+                }
                 pending_send = state.build_next_record();
                 if pending_send.is_none() {
                     state.driver_waker = Some(cx.waker().clone());
@@ -1943,6 +2051,7 @@ where
                         state.fail(QmuxError::WebSocket(error.to_string()));
                         return Poll::Ready(DriverExit::TransportError);
                     }
+                    last_record = Some(Instant::now());
                     needs_flush = true;
                     sent_count += 1;
                 }
@@ -1988,6 +2097,23 @@ where
                 || (sent_count == POLL_BATCH_LIMIT && state.has_outgoing_work())
         };
 
+        match due {
+            None => timer = None,
+            Some(at) => {
+                if timer.as_ref().is_none_or(|(armed, _)| *armed != at) {
+                    let wait = at.saturating_duration_since(Instant::now());
+                    timer = Some((at, Box::pin(compio::time::sleep(wait))));
+                }
+                if timer
+                    .as_mut()
+                    .is_some_and(|(_, sleep)| sleep.as_mut().poll(cx).is_ready())
+                {
+                    timer = None;
+                    cx.waker().wake_by_ref();
+                }
+            }
+        }
+
         if more_work {
             cx.waker().wake_by_ref();
         }
@@ -1999,6 +2125,13 @@ where
         DriverExit::LocalClose { code, reason } => {
             if let Some(record) = pending_send.take() {
                 let _ = ws.send(Message::Binary(record)).await;
+            }
+            for _ in 0..POLL_BATCH_LIMIT {
+                let next = inner.state.lock().unwrap().build_next_record();
+                let Some(record) = next else { break };
+                if ws.send(Message::Binary(record)).await.is_err() {
+                    break;
+                }
             }
             let close_frame = encode_connection_close_app(u64::from(code), &reason);
             let _ = ws.send(Message::Binary(close_frame)).await;

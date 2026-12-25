@@ -1281,7 +1281,7 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
             );
         }
         if let Some((bars, compacted)) =
-            crate::context_page::turn_bars(&app.transcript.messages, row_width)
+            crate::context_page::turn_bars(&app.transcript.recorded(), row_width)
         {
             builder.blank();
             let scope = if app.transcript.before.is_some() {
@@ -1301,7 +1301,7 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
     }
     match hit {
         Some(hit) => builder.row("Step cache", &format!("{}%", number(hit)), SUCCESS),
-        None => builder.row("Step cache", "no counts", SUBDUED),
+        None => builder.row("Step cache", "not reported", SUBDUED),
     }
     for (label, flag, key) in [
         ("Step cache read", "readReported", "cacheRead"),
@@ -1309,7 +1309,7 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
     ] {
         match diagnostics.and_then(|value| step_cache_count(value, flag, key)) {
             Some(count) => builder.row(label, &grouped(count), TEXT),
-            None => builder.row(label, "no counts", SUBDUED),
+            None => builder.row(label, "not reported", SUBDUED),
         }
     }
     if let Some(value) = diagnostics
@@ -1758,7 +1758,8 @@ fn rail_shows_last_step_cache_without_accumulating_session_or_family() {
     diagnostics["cache"] = serde_json::json!({"readReported": false, "writeReported": true});
     diagnostics["tokens"] = serde_json::json!({"cacheRead": 0, "cacheWrite": 8});
     let text = render_text(&app);
-    assert!(row(&text, "Step cache read", "no counts"), "{text}");
+    assert!(row(&text, "Step cache read", "not reported"), "{text}");
+    assert!(row(&text, "Step cache", "not reported"), "{text}");
     assert!(row(&text, "Step cache write", "8"), "{text}");
     assert!(
         !text.contains("456,789") && !text.contains("987,654"),
@@ -2248,10 +2249,12 @@ mod tests {
             "title": "Context check",
             "model": {"providerID": "test", "id": "test-model"},
         });
-        app.transcript.messages = vec![
-            serde_json::json!({"id": "c1", "type": "compaction", "status": "completed"}),
-            serde_json::json!({"id": "c2", "type": "compaction", "status": "completed"}),
-        ];
+        app.transcript.compactions = ["c1", "c2"]
+            .map(|id| crate::transcript::Compaction {
+                after: None,
+                message: serde_json::json!({"id": id, "type": "compaction", "status": "completed"}),
+            })
+            .into();
         app.diagnostics = Some(serde_json::json!({
             "model": {"providerID": "test", "id": "test-model"},
             "context": {"total": 50_000.0, "limit": 200_000.0, "percent": 25.0},
@@ -2281,7 +2284,7 @@ mod tests {
             "missing compaction mark:\n{rendered}"
         );
         assert!(
-            rendered.contains("no counts"),
+            rendered.contains("not reported"),
             "missing unreported cache state:\n{rendered}"
         );
     }

@@ -14,7 +14,7 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 60; attempt += 1) {
+  for (let attempt = 0; attempt < 300; attempt += 1) {
     if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok, () => false)) {
       browser = await launchBrowser(browserPath, 1440, 900)
       return
@@ -34,7 +34,7 @@ async function open(view: "chat" | "sessions") {
   if (!browser) throw new Error("Browser missing")
   const page = await browser.openPage()
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=${view}`)
-  for (let attempt = 0; attempt < 50; attempt += 1) {
+  for (let attempt = 0; attempt < 600; attempt += 1) {
     if (await page.evaluate(`document.querySelector(${JSON.stringify(view === "chat" ? ".composer__input:not([disabled])" : ".sessions-table__select:not([disabled])")}) !== null`)) return page
     await Bun.sleep(50)
   }
@@ -45,7 +45,7 @@ async function open(view: "chat" | "sessions") {
 async function goTo(page: Awaited<ReturnType<typeof open>>, destination: string, hrefPrefix = "") {
   const link = `dialog.overlay--sessions-sheet[open] .destinations a[data-destination="${destination}"]${hrefPrefix === "" ? "" : `[href^="${hrefPrefix}"]`}`
   await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
-  for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector(${JSON.stringify(link)}) !== null`); attempt += 1) await Bun.sleep(50)
+  for (let attempt = 0; attempt < 600 && !await page.evaluate(`document.querySelector(${JSON.stringify(link)}) !== null`); attempt += 1) await Bun.sleep(50)
   await page.evaluate(`document.querySelector(${JSON.stringify(link)}).click()`)
 }
 

@@ -508,6 +508,8 @@ pub(in crate::gpui_host) fn empty_summary(state: &State) -> EmptySummary {
         })
         .unwrap_or(0);
     let session_count = ordinary.as_ref().map(Vec::len);
+    let older_unlisted = view::displayable(&state.sessions, &state.connection)
+        .is_some_and(|page| page.next.is_some());
     let mut parts = Vec::new();
     if let Some(count) = repos {
         parts.push(format!(
@@ -520,6 +522,7 @@ pub(in crate::gpui_host) fn empty_summary(state: &State) -> EmptySummary {
         ));
     }
     match session_count {
+        Some(0) if older_unlisted => {}
         Some(0) => parts.push("No sessions yet".into()),
         Some(1) => parts.push("1 session".into()),
         Some(count) => parts.push(format!("{count} sessions")),
@@ -544,10 +547,13 @@ pub(in crate::gpui_host) fn empty_summary(state: &State) -> EmptySummary {
             }
         ));
     }
+    let shells_partial =
+        view::displayable(&state.team, &state.connection).is_some_and(|team| team.shells_partial);
     if running_shells > 0 {
         parts.push(format!(
-            "{running_shells} {}",
-            if running_shells == 1 {
+            "{} {}",
+            crate::team::count_label(running_shells, shells_partial),
+            if running_shells == 1 && !shells_partial {
                 "shell"
             } else {
                 "shells"
@@ -574,10 +580,13 @@ pub(in crate::gpui_host) fn empty_summary(state: &State) -> EmptySummary {
     } else if active_owners > 0 {
         EmptySummary {
             eyebrow: "RUNNING NOW",
-            headline: if active_owners == 1 {
+            headline: if active_owners == 1 && !shells_partial {
                 "1 active task".into()
             } else {
-                format!("{active_owners} active tasks")
+                format!(
+                    "{} active tasks",
+                    crate::team::count_label(active_owners, shells_partial)
+                )
             },
             detail,
             tone: shell::Tone::Running,
@@ -661,14 +670,33 @@ fn empty_timeline_dot_color(row: &ui::SessionRow, palette: ShellPalette) -> u32 
     }
 }
 
+const SCENERY_WIDTH: f32 = 300.;
+const SCENERY_HEIGHT: f32 = 100.;
+const SCENERY_SUN_X: f32 = 200.;
+
+fn scenery_fit(width: f32, height: f32) -> (f32, f32, f32) {
+    let scale = (width / SCENERY_WIDTH).max(height / SCENERY_HEIGHT);
+    let shown = width / scale;
+    let left = (SCENERY_SUN_X - shown / 2.)
+        .min(SCENERY_WIDTH - shown)
+        .max(0.);
+    (scale, -left * scale, height - SCENERY_HEIGHT * scale)
+}
+
 pub(crate) fn paint_mountains(window: &mut Window, bounds: Bounds<Pixels>, palette: ShellPalette) {
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        paint_scenery(window, bounds, palette)
+    });
+}
+
+fn paint_scenery(window: &mut Window, bounds: Bounds<Pixels>, palette: ShellPalette) {
     let daylight = palette.daylight();
     let w = f32::from(bounds.size.width).max(1.);
     let h = f32::from(bounds.size.height).max(1.);
-    let sx = w / 300.;
-    let sy = h / 100.;
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
+    let (scale, left, top) = scenery_fit(w, h);
+    let (sx, sy) = (scale, scale);
+    let ox = f32::from(bounds.origin.x) + left;
+    let oy = f32::from(bounds.origin.y) + top;
     let rect = |x: f32, y: f32, rw: f32, rh: f32, color: gpui::Hsla, window: &mut Window| {
         window.paint_quad(gpui::fill(
             Bounds::new(
@@ -778,54 +806,20 @@ pub(crate) fn paint_mountains(window: &mut Window, bounds: Bounds<Pixels>, palet
     }
 }
 
-pub(in crate::gpui_host) fn scenery_banner(
-    summary: &EmptySummary,
-    palette: ShellPalette,
+pub(in crate::gpui_host) fn scenery_frame<T: Styled + ParentElement>(
+    frame: T,
     banner_width: f32,
-    compact: bool,
-) -> Stateful<Div> {
+    palette: ShellPalette,
+) -> T {
     let (start, end) = scenery_stops(palette);
-    let tight = banner_width <= 500.;
-    let min_h = if compact {
-        94.
-    } else if tight {
-        103.
-    } else {
-        113.
-    };
-    let pad_x = if compact || tight { 15. } else { 22. };
-    let pad_y = if compact {
-        12.
-    } else if tight {
-        13.
-    } else {
-        16.
-    };
     let mountain_w = scenery_mountain_width(banner_width);
     let left_frac = ((banner_width - mountain_w) / banner_width.max(1.)).clamp(0., 1.);
     let mid_frac = ((banner_width - mountain_w * 0.5) / banner_width.max(1.)).clamp(0., 1.);
     let fade_start = scenery_bg_at(palette, left_frac);
     let fade_end = scenery_bg_at(palette, mid_frac);
-    let headline_size = scenery_headline_size(banner_width);
-    let eyebrow_color = match summary.tone {
-        shell::Tone::Waiting => palette.warning_ink,
-        shell::Tone::Running => palette.accent_graphic,
-        shell::Tone::Idle => palette.accent_graphic,
-    };
-    div()
-        .id("empty-scenery")
-        .scene_probe("empty-scenery")
-        .role(Role::Group)
-        .aria_label(scenery_aria_label(summary))
+    frame
         .relative()
         .overflow_hidden()
-        .rounded(px(15.))
-        .min_h(px(min_h))
-        .w_full()
-        .flex()
-        .items_center()
-        .px(px(pad_x))
-        .py(px(pad_y))
         .border_1()
         .border_color(if palette.daylight() {
             rgb(palette.divider).into()
@@ -839,6 +833,7 @@ pub(in crate::gpui_host) fn scenery_banner(
         ))
         .child(
             div()
+                .scene_probe("scenery-art")
                 .absolute()
                 .top_0()
                 .bottom_0()
@@ -860,6 +855,49 @@ pub(in crate::gpui_host) fn scenery_banner(
                     gpui::linear_color_stop(shell::alpha(fade_end, 0.), 0.50),
                 ))),
         )
+}
+
+pub(in crate::gpui_host) fn scenery_banner(
+    summary: &EmptySummary,
+    palette: ShellPalette,
+    banner_width: f32,
+    compact: bool,
+) -> Stateful<Div> {
+    let tight = banner_width <= 500.;
+    let min_h = if compact {
+        94.
+    } else if tight {
+        103.
+    } else {
+        113.
+    };
+    let pad_x = if compact || tight { 15. } else { 22. };
+    let pad_y = if compact {
+        12.
+    } else if tight {
+        13.
+    } else {
+        16.
+    };
+    let headline_size = scenery_headline_size(banner_width);
+    let eyebrow_color = match summary.tone {
+        shell::Tone::Waiting => palette.warning_ink,
+        shell::Tone::Running => palette.accent_graphic,
+        shell::Tone::Idle => palette.accent_graphic,
+    };
+    let banner = div()
+        .id("empty-scenery")
+        .scene_probe("empty-scenery")
+        .role(Role::Group)
+        .aria_label(scenery_aria_label(summary));
+    scenery_frame(banner, banner_width, palette)
+        .rounded(px(15.))
+        .min_h(px(min_h))
+        .w_full()
+        .flex()
+        .items_center()
+        .px(px(pad_x))
+        .py(px(pad_y))
         .child(
             column()
                 .relative()
@@ -971,13 +1009,10 @@ impl Desktop {
             read.map(Vec::len),
             palette,
         );
-        let hint = match &selected {
-            Some(name) => format!("Sending to {name}. Your draft stays here."),
-            None => {
-                "No workspace chosen: this chat uses the server default. Your draft stays here."
-                    .to_owned()
-            }
-        };
+        let hint = format!(
+            "{}. Your draft stays here.",
+            chat_folder(selected.as_deref())
+        );
 
         let bottom_dock = div()
             .flex_none()
@@ -1102,9 +1137,11 @@ impl Desktop {
     ) -> Div {
         let picker = if connected {
             let tx = self.sender.clone();
-            gpui_view::action_button_with_body(
-                "landing-workspace".into(),
+            landing_picker(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1114,7 +1151,10 @@ impl Desktop {
                             .min_w_0()
                             .truncate()
                             .text_color(rgb(palette.ink))
-                            .child(selected.unwrap_or("Choose repository").to_owned()),
+                            .child(
+                                selected
+                                    .map_or_else(|| "Choose repository".to_owned(), folder_tail),
+                            ),
                     )
                     .when(selected.is_none(), |line| {
                         line.child(div().text_color(rgb(palette.tertiary_ink)).child("/"))
@@ -1130,13 +1170,12 @@ impl Desktop {
                             .text_color(rgb(palette.secondary_ink))
                             .child("▾"),
                     ),
-                "Choose the workspace for this chat".into(),
-                Some(self.picker_open),
+                selected,
+                self.picker_open,
                 Rc::new(move || {
                     let _ = tx.try_send(Action::Picker);
                 }),
             )
-            .aria_expanded(self.picker_open)
             .min_w_0()
             .max_w(px(360.))
             .h(px(28.))
@@ -1153,7 +1192,7 @@ impl Desktop {
             gpui_view::disabled_button(
                 "landing-workspace".into(),
                 "Connect to choose a repository",
-                "Choose the workspace for this chat".into(),
+                picker_name(selected),
             )
             .into_any_element()
         };
@@ -1579,6 +1618,9 @@ impl Desktop {
                         }),
                     )
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .h(px(32.))
                     .px(px(13.))
                     .py_0()
@@ -2312,10 +2354,69 @@ impl Desktop {
     }
 }
 
+fn folder_tail(path: &str) -> String {
+    let parts: Vec<_> = path.rsplit('/').take(2).collect();
+    match parts.as_slice() {
+        [last, parent] if path.chars().count() > 44 => format!("…/{parent}/{last}"),
+        _ => path.to_owned(),
+    }
+}
+
+fn chat_folder(selected: Option<&str>) -> String {
+    selected.map_or_else(
+        || "No workspace chosen: this chat uses the server default".to_owned(),
+        |folder| format!("Sending to {folder}"),
+    )
+}
+
+fn picker_name(selected: Option<&str>) -> String {
+    format!(
+        "Choose the workspace for this chat. {}",
+        chat_folder(selected)
+    )
+}
+
+fn landing_picker(
+    body: impl IntoElement,
+    selected: Option<&str>,
+    open: bool,
+    activate: Rc<dyn Fn()>,
+) -> Stateful<Div> {
+    gpui_view::action_button_with_body(
+        "landing-workspace".into(),
+        body,
+        picker_name(selected),
+        Some(open),
+        activate,
+    )
+    .aria_expanded(open)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::presentation::shell_palette;
+
+    #[test]
+    fn the_new_chat_folder_picker_is_named_with_the_folder_the_chat_will_use() {
+        use gpui::Element as _;
+        let named = |selected| {
+            let picker = landing_picker(div(), selected, false, Rc::new(|| {})).into_element();
+            let mut node = gpui::accesskit::Node::new(Role::Button);
+            picker.write_a11y_info(&mut node);
+            node.label().map(str::to_owned)
+        };
+        assert_eq!(
+            named(None).as_deref(),
+            Some(
+                "Choose the workspace for this chat. No workspace chosen: this chat uses the server default"
+            )
+        );
+        assert_eq!(
+            named(Some("/work/second-root")).as_deref(),
+            Some("Choose the workspace for this chat. Sending to /work/second-root")
+        );
+    }
 
     fn ready_state() -> State {
         let mut state = State::default();
@@ -2400,6 +2501,19 @@ mod tests {
     }
 
     #[test]
+    fn a_home_whose_older_chats_are_not_listed_yet_does_not_claim_there_are_none() {
+        let mut state = ready_state();
+        state.sessions = ui::Read::Ready(ui::AtRevision {
+            revision: 5,
+            value: ui::SessionPage {
+                items: vec![],
+                next: Some("older".into()),
+            },
+        });
+        assert!(!empty_summary(&state).detail.contains("No sessions yet"));
+    }
+
+    #[test]
     fn scenery_gradient_differs_between_dark_and_light_themes() {
         let dark = scenery_stops(shell_palette("dark", true));
         let light = scenery_stops(shell_palette("light", false));
@@ -2414,6 +2528,30 @@ mod tests {
         assert_eq!(scenery_mountain_width(600.), 372.);
         assert!((scenery_mountain_width(390.) - 206.7).abs() < 0.01);
         assert!((scenery_mountain_width(320.) - 169.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn scenery_keeps_its_proportions_and_its_sun_in_every_frame() {
+        for (width, height) in [
+            (101., 120.),
+            (400., 113.),
+            (462., 154.),
+            (180., 94.),
+            (900., 113.),
+        ] {
+            let (scale, left, top) = scenery_fit(width, height);
+            assert!(
+                scale * SCENERY_WIDTH >= width - 0.01,
+                "{width}x{height} leaves a gap"
+            );
+            assert!(left <= 0.01 && left + scale * SCENERY_WIDTH >= width - 0.01);
+            assert!(top <= 0.01 && (top + scale * SCENERY_HEIGHT - height).abs() < 0.01);
+            let sun = left + scale * SCENERY_SUN_X;
+            assert!(
+                sun > 0. && sun < width,
+                "{width}x{height} cuts the sun off at {sun}"
+            );
+        }
     }
 
     #[test]
@@ -2548,6 +2686,7 @@ mod tests {
                 paging: ui::Read::Unavailable,
                 costs_error: None,
                 unattributed_shells: 0,
+                shells_partial: false,
                 children: vec![ui::TeamChild {
                     session_id: "ses_child_1".into(),
                     title: "Verify release build".into(),
@@ -2582,6 +2721,10 @@ mod tests {
         assert_eq!(summary.headline, "2 active tasks");
         assert!(summary.detail.contains("1 subagent"));
         assert!(summary.detail.contains("1 shell"));
+        if let ui::Read::Ready(team) = &mut state.team {
+            team.value.shells_partial = true;
+        }
+        assert!(empty_summary(&state).detail.contains("1+ shells"));
         assert_eq!(summary.tone, shell::Tone::Running);
     }
 
@@ -2599,6 +2742,7 @@ mod tests {
                 paging: ui::Read::Unavailable,
                 costs_error: None,
                 unattributed_shells: 0,
+                shells_partial: false,
                 children: vec![
                     ui::TeamChild {
                         session_id: "ses_child_1".into(),

@@ -149,6 +149,20 @@ test("Atelier gap: an empty Projects page has one New project action", () => {
   expect(html.match(/New project<\/button>/g)).toHaveLength(1)
 })
 
+test("the Projects overview heading holds only Focus, and search, refresh and New project sit under the Project boxes", () => {
+  const html = renderToString(() => <ProjectsPage onFocus={() => undefined} data={projectData([{
+    detail: project,
+    summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+  }])} />)
+  const heading = html.slice(html.indexOf('class="project-pagehead"'), html.indexOf("</header>"))
+  expect(heading).toContain("Focus")
+  expect(heading).not.toContain("<details")
+  expect(heading).not.toContain('aria-label="New project"')
+  const below = html.slice(html.indexOf("project-overview__actions"))
+  for (const label of ["Search projects", "Refresh", "New project"]) expect(below).toContain(`aria-label="${label}"`)
+  expect(html.indexOf("project-box__head")).toBeLessThan(html.indexOf("project-overview__actions"))
+})
+
 test("the selected Project starts with outcomes, not execution or member management", () => {
   const html = renderToString(() => <ProjectsPage projectID={project.id} data={projectData([{
     detail: project,
@@ -1235,4 +1249,13 @@ test("Project Home, members and settings open as focused pages that keep every P
   expect(html("sessions")).toContain('aria-label="Detach Member"')
   for (const text of ["Add existing", "New member", "Project Home"]) expect(html("sessions")).toContain(text)
   for (const text of ["Concurrent members", "Notify", "Project members", "Done", "More project settings"]) expect(html("settings")).toContain(text)
+})
+
+test("Usage and Projects page titles are semibold, and Notify is as wide as its choice", async () => {
+  const { declarationsWhere, readStylesheet } = await import("../../styles/css-rules")
+  const rules = async (file: string, match: (header: string) => boolean) => declarationsWhere(await readStylesheet(file), (rule) => match(rule.header) && rule.conditions.length === 0)
+  const title = { "font-weight": "var(--yc-weight-semibold)", "font-family": "var(--yc-font-sans)" }
+  expect(await rules("../remote/ui/management-pages.css", (header) => header === ".usage-head h1")).toMatchObject(title)
+  expect(await rules("../remote/ui/projects.css", (header) => header === ".project-pagehead h1")).toMatchObject(title)
+  expect(await rules("../remote/ui/access-pages.css", (header) => header === ".project-notify .project-notify__select")).toMatchObject({ "inline-size": "auto", flex: "none" })
 })

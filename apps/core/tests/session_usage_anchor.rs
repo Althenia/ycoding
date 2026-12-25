@@ -758,6 +758,7 @@ async fn finish(
             continuation: "full",
             attempts: 1,
             cache_read_reported: None,
+            cache_write_reported: None,
             usage_reported: false,
             timing: None,
             cost: None,
@@ -936,7 +937,7 @@ fn admission(message: &session_message::Id, seq: i64) -> AdmitInput {
     AdmitInput {
         id: None,
         session: id("ses_one"),
-        trigger: ycoding_schema::session_compaction::Trigger::Mandatory,
+        trigger: ycoding_schema::session_compaction::Trigger::Automatic,
         requested_through_message: message.clone(),
         requested_through_seq: seq,
         base_context_revision: 0,

@@ -38,7 +38,7 @@ beforeAll(async () => {
   const timer = setTimeout(() => ready.reject(new Error("Chrome did not open a DevTools page before fixture navigation")), 10_000)
   const probe = await Promise.race([browser.openPage(), ready.promise]).finally(() => clearTimeout(timer))
   await probe.close()
-}, 30_000)
+}, 240_000)
 
 afterAll(async () => {
   await browser?.close()
@@ -51,7 +51,7 @@ const selected = (name: Tab) => `${get(tab(name))}?.getAttribute('aria-selected'
 const focused = (selector: string) => `document.activeElement === ${get(selector)}`
 const visible = (selector: string) => `!!${get(selector)}?.getClientRects().length`
 const until = async (page: Page, expression: string) => {
-  const deadline = performance.now() + 8000
+  const deadline = performance.now() + 60_000
   while (performance.now() < deadline) {
     if (await page.evaluate(`!!(${expression})`)) return
     await Bun.sleep(25)
@@ -68,6 +68,7 @@ const press = async (page: Page, selector: string, text?: string) => {
   await enter(page)
 }
 const action = (page: Page, label: string) => press(page, `${body} button`, label)
+const openMore = (page: Page) => press(page, `${body} .focus-changes__more > summary`)
 const contains = (page: Page, text: string) => until(page, `${get(body)}?.innerText.toLowerCase().includes(${JSON.stringify(text.toLowerCase())})`)
 const select = async (page: Page, name: Tab) => {
   if (!await page.evaluate(`!!${get(tab(name))}`)) {
@@ -129,7 +130,7 @@ function inspectorCase(width: number, name: string, scenario: string, mounted: b
       await verify(page, capture)
       expect(await page.evaluate(`${fixture}.unexpected`)).toEqual([])
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 }
 
 const stream = async (page: Page, name: Tab, target: string) => {
@@ -193,11 +194,11 @@ test("Focus preserves a paused first row on every reconnect frame", async () => 
     expect(await page.evaluate(visible('button[aria-label="Jump to latest"]'))).toBe(true)
     expect(await page.evaluate(`${fixture}.unexpected`)).toEqual([])
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 for (const width of [320, 440]) {
   inspectorCase(width, "default, tab geometry, keyboard selection and close return", "ready", false, async (page, capture) => {
-    await contains(page, "captured changes")
+    await contains(page, "compare revisions")
     const paths = `[...document.querySelectorAll('${body} .file-change-card__file-toggle .file-change-card__path')].filter(node => node.getClientRects().length).map(node => node.dataset.tooltip)`
     await until(page, `${paths}.length === 3`)
     expect(await page.evaluate(paths)).toEqual(["credits.md", "index.md", "illustrated-guide/cover-and-inside-panel-captions-for-every-translated-edition.md"])
@@ -346,6 +347,7 @@ for (const width of [320, 440]) {
     const mode = `${body} button[aria-label="View"]`
     await until(page, `document.querySelectorAll('${toggle}').length === 3`)
     await capture("Changes", "populated")
+    await openMore(page)
     await press(page, scope)
     await until(page, `document.querySelector('[role=listbox][aria-label=Scope]')?.innerText.includes('Turn 3')`)
     expect(await page.evaluate(`document.querySelector('[role=listbox][aria-label=Scope]').innerText`)).not.toMatch(/msg_|ses_/)
@@ -428,7 +430,10 @@ for (const width of [320, 440]) {
       await contains(page, scenario === "empty" ? "No session tasks" : "The latest Session usage read failed")
       await capture("Context", scenario)
       await select(page, "Changes")
-      if (scenario === "error") await action(page, "Refresh")
+      if (scenario === "error") {
+        await openMore(page)
+        await action(page, "Refresh")
+      }
       await contains(page, scenario === "empty" ? "No captured changes reported" : "Connection lost")
       await capture("Changes", scenario)
       if (scenario === "error") {

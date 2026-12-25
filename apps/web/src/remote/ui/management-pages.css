@@ -15,7 +15,8 @@
 
 .app:not(.app--conversation) .top-bar__slash { display:none; }
 
-:is(.page-head__title, .usage-head h1, .project-pagehead h1, .workspaces-page > h1) { font-family:var(--yc-font-serif); font-size:var(--yc-size-3xl); line-height:var(--yc-leading-3xl); font-weight:var(--yc-weight-regular); letter-spacing:var(--yc-tracking-tight); text-wrap:balance; overflow-wrap:anywhere; }
+:is(.page-head__title, .usage-head h1, .workspaces-page > h1) { font-family:var(--yc-font-serif); font-size:var(--yc-size-3xl); line-height:var(--yc-leading-3xl); font-weight:var(--yc-weight-regular); letter-spacing:var(--yc-tracking-tight); text-wrap:balance; overflow-wrap:anywhere; }
+.usage-head h1 { font-family:var(--yc-font-sans); font-weight:var(--yc-weight-semibold); }
 :is(.usage-head h1, .usage-page .usage-section-title, .settings .settings__head) > svg { display:none; }
 .usage-page .usage-section-title, .settings .settings__head h2 { font-family:var(--yc-font-serif); font-size:var(--yc-size-xl); line-height:var(--yc-leading-xl); font-weight:var(--yc-weight-regular); letter-spacing:var(--yc-tracking-tight); text-wrap:balance; }
 :is(.usage-head__title > p, .project-pagehead p) { color:var(--yc-ink-secondary); font:var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans); }

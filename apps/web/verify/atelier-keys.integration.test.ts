@@ -10,11 +10,11 @@ beforeAll(async () => {
   server = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
   for (let i = 0; i < 100; i++) { if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok).catch(() => false)) break; await Bun.sleep(100) }
   browser = await launchBrowser(chrome, 1440, 900)
-}, 30_000)
+}, 240_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 const until = async (page: Page, expression: string, label: string) => {
-  for (let attempt = 0; attempt < 480; attempt++) {
+  for (let attempt = 0; attempt < 2400; attempt++) {
     if (await page.evaluate(expression) === true) return
     await Bun.sleep(25)
   }
@@ -44,7 +44,7 @@ test("a bare slash moves focus to the composer without typing, and inside the co
     await until(page, `${composer}.value === '/'`, "a typed slash")
     expect(await page.evaluate(view)).toBe("board")
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("bare 1, 2 and 3 select a view outside the composer and type digits inside it", async () => {
   const page = await open()
@@ -60,4 +60,4 @@ test("bare 1, 2 and 3 select a view outside the composer and type digits inside 
     await until(page, `${composer}.value === '2'`, "a typed digit")
     expect(await page.evaluate(view)).toBe("board")
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)

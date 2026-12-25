@@ -4,6 +4,11 @@ import type { RemoteMessageView, ReplyRating } from "../projection"
 import { assistantCopyText } from "../view-model"
 import "./reply-reactions.css"
 
+export function showsReactions(messages: readonly RemoteMessageView[], id: string, running: boolean): boolean {
+  if (!isOutputResponse(messages, id)) return false
+  return !running || messages.slice(messages.findIndex((message) => message.id === id) + 1).some((message) => message.kind === "user")
+}
+
 export function isOutputResponse(messages: readonly RemoteMessageView[], id: string): boolean {
   const index = messages.findIndex((message) => message.id === id)
   if (index < 0) return false

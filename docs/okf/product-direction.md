@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T06:59:21Z'
+  at: '2026-12-26T10:13:07Z'
 verified: []
 ---
 
@@ -54,7 +54,7 @@ The four records are Session history, OKF memory, Recall, and Harness² guidance
 
 The macOS Desktop app is a Rust GPUI application published as an Apple silicon release asset.[^product-dir]
 
-YCoding publishes the Apple Silicon CLI and Desktop app in one release with identical signed runtime bytes and a shared checksum manifest. The web client shares their version. From 0.4.6 the release also gains a Linux x64 package of the terminal, runtime and Chrome host, built on the same Mac and added after the Mac release.[^product-dir]
+YCoding publishes the Apple Silicon CLI and Desktop app in one release with identical signed runtime bytes and a shared checksum manifest. The web client shares their version. The separate 0.4.3-alpha.2 pre-release contains the terminal, runtime and Chrome host for Linux x64 only. It does not update the hosted web client.[^product-dir]
 
 A change that affects Sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.[^product-dir]
 

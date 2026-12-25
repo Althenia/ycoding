@@ -103,9 +103,7 @@ impl JsonObject {
         Some(self.0.remove(index).1)
     }
 
-    pub fn iter(
-        &self,
-    ) -> impl DoubleEndedIterator<Item = &(LosslessString, JsonValue)> + ExactSizeIterator {
+    pub fn iter(&self) -> std::slice::Iter<'_, (LosslessString, JsonValue)> {
         self.0.iter()
     }
 

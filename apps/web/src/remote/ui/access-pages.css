@@ -5,6 +5,7 @@
 .access-sources button { min-block-size: var(--yc-hit-min); padding-inline: var(--yc-space-4); border: 0; border-radius: var(--yc-radius-sheet); background: none; color: inherit; font: inherit; }
 .access-sources button[aria-pressed="true"] { background: color-mix(in srgb, var(--yc-ink) 10%, transparent); font-weight: 600; }
 .access-machines { list-style: none; margin: 0; padding: 0; }
+.access-row > .input { flex: none; inline-size: auto; }
 .access-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--yc-space-3); inline-size: 100%; min-block-size: var(--yc-hit-min); padding: var(--yc-space-3) 0; border: 0; border-block-end: var(--yc-border-width) solid var(--yc-line-divider); background: none; color: inherit; font: inherit; text-align: start; }
 .access-row__copy { display: grid; flex: 1; min-inline-size: 0; overflow-wrap: anywhere; }
 .access-card { display: grid; justify-items: center; gap: var(--yc-space-4); inline-size: min(100%, 475px); margin: var(--yc-space-6) auto 0; padding: var(--yc-space-6); border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-sheet); text-align: center; overflow-wrap: anywhere; }
@@ -23,7 +24,7 @@
 .project-notify { display: flex; align-items: center; gap: var(--yc-space-3); }
 .project-settings__more summary { min-block-size: var(--yc-hit-min); padding-block: var(--yc-space-3); }
 .project-notify__label { flex: 1; font-weight: 600; }
-.project-notify__select { inline-size: auto; min-block-size: var(--yc-hit-min); }
+.project-notify .project-notify__select { flex: none; inline-size: auto; min-block-size: var(--yc-hit-min); }
 .projects.projects--focused .project-home__section[data-section="outcome"] { padding: 0; border: 0; background: none; box-shadow: none; }
 .projects.projects--focused .project-home__section[data-section="outcome"] .focus-scenery { inline-size: 100%; max-inline-size: none; justify-self: stretch; }
 .projects.projects--focused .project-member { grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--yc-space-3); }

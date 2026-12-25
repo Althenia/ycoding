@@ -37,6 +37,7 @@ const item = (name: string) => `[...document.querySelectorAll('${section} .machi
 
 async function until(page: Page, expression: string) {
   for (let attempt = 0; attempt < 80; attempt += 1) {
+    await page.evaluate(`[...document.querySelectorAll('details:not([open]) > summary')].filter(s => s.textContent.trim() === 'More').forEach(s => s.click())`)
     if (await page.evaluate(expression)) return
     await Bun.sleep(40)
   }
@@ -48,7 +49,7 @@ async function open(width: number, query = "view=settings&machines=distinct", op
   const page = await browser.openPage()
   await page.setViewport(width, options.height ?? 900)
   if (options.coarse) await page.setCoarsePointer(true)
-  const url = `http://127.0.0.1:${port}/verify/remote.html?${query}`
+  const url = `http://127.0.0.1:${port}/verify/remote.html?${query}#settings/machines`
   await page.navigate(url)
   await page.evaluate(`localStorage.removeItem('ycoding.remote.device-aliases')`)
   await page.navigate(url)
@@ -290,7 +291,7 @@ describe("machine row", () => {
     const page = await open(390, "view=settings&machines=distinct&machineAlias=Account%20name")
     try {
       await page.evaluate(`localStorage.setItem('ycoding.remote.device-aliases', JSON.stringify({ dev_studio: 'Browser-only name' }))`)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&machines=distinct&machineAlias=Account%20name`)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&machines=distinct&machineAlias=Account%20name#settings/machines`)
       await until(page, `${item("Account name")} !== undefined`)
       expect(await names(page)).toEqual(["Account name", "Laptop", "Sleeping Mac"])
       expect(await page.evaluate(`${item("Account name")}.querySelector('.machine-row__name').getAttribute('data-tooltip')`)).toBe("Studio Mac")

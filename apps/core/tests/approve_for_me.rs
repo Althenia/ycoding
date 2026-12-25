@@ -486,6 +486,7 @@ impl Harness {
             models,
             executor: Arc::new(Executor::default_http()),
             flights: Default::default(),
+            feedback: Default::default(),
         });
 
         let rules = Arc::new(Mutex::new(vec![permission::Rule {
@@ -813,6 +814,7 @@ async fn permission_approve_for_me_escalates_on_uncertainty_error_or_missing_rev
             grade_reply(0.55, 0.35),
             grade_reply(0.15, 0.85),
             Reply::Http(500, r#"{"error":"boom"}"#),
+            Reply::Http(500, r#"{"error":"boom"}"#),
         ],
         true,
     )
@@ -853,6 +855,7 @@ async fn permission_approve_for_me_escalates_on_uncertainty_error_or_missing_rev
             .unwrap()
             .expect("human reply resolves escalated ask");
     }
+    assert_eq!(harness.calls(), 4);
 
     let no_reviewer = Harness::new(vec![], false).await;
     let session_nr = no_reviewer.session(
@@ -2838,6 +2841,49 @@ async fn reviewer_read_only_workspace_tools_inspect_file_and_block_traversal() {
 }
 
 #[compio::test]
+async fn reviewer_corrects_a_malformed_verdict_after_inspection_without_new_tool_calls() {
+    let harness = Harness::new(
+        vec![
+            Reply::ToolCalls(vec![(
+                "call_list".to_owned(),
+                "inspect_list".to_owned(),
+                json!({"path": "."}),
+            )]),
+            Reply::Stream("{not-json".to_owned()),
+            grade_reply(0.94, 0.06),
+        ],
+        true,
+    )
+    .await;
+    let session = harness.session(
+        "ses_tools_corrected",
+        None,
+        [
+            DecisionMode::ApproveForMe,
+            DecisionMode::Manual,
+            DecisionMode::Manual,
+        ],
+        false,
+        None,
+    );
+    harness
+        .permissions
+        .assert(
+            perm_request(&session, "per_corrected", "shell", "bash deploy.sh"),
+            None,
+        )
+        .await
+        .expect("the corrected verdict approves");
+    assert_eq!(harness.calls(), 3);
+    let seen = harness.provider.seen.lock().unwrap();
+    assert_eq!(seen[2]["tool_choice"], json!({"type": "none"}));
+    assert_eq!(seen[2]["tools"], seen[1]["tools"]);
+    let last = seen[2]["messages"].to_string();
+    assert!(last.contains("Error: not-json"), "{last}");
+    assert!(last.contains("call_list"), "{last}");
+}
+
+#[compio::test]
 async fn reviewer_exhausting_tool_rounds_fails_closed_and_escalates() {
     let tool_round = || {
         Reply::ToolCalls(vec![(
@@ -2874,12 +2920,11 @@ async fn reviewer_exhausting_tool_rounds_fails_closed_and_escalates() {
     let task = ycoding_core::exec::spawn(async move { permissions.assert(req, None).await });
     until(|| !harness.permissions.list().is_empty()).await;
     assert_eq!(harness.calls(), 5);
-    assert!(
-        harness.provider.seen.lock().unwrap()[4]
-            .get("tools")
-            .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)),
-        "final round must force strict JSON without tools"
-    );
+    {
+        let seen = harness.provider.seen.lock().unwrap();
+        assert_eq!(seen[4]["tool_choice"], json!({"type": "none"}));
+        assert_eq!(seen[4]["tools"], seen[0]["tools"]);
+    }
     harness
         .permissions
         .reply(

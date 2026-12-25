@@ -31,7 +31,7 @@ function office(team: TeamInput | undefined, patch: Partial<OfficeInput> = {}) {
       { id: "ses_child", title: "Child row", archived: false, running: true },
       { id: "ses_other", title: "Unrelated", archived: false, running: false },
     ],
-    selected: { id: "ses_root", status: "running", requestCount: 0, compacting: false, thinking: false, unknownOutcome: false },
+    selected: { id: "ses_root", status: "running", requestCount: 0, thinking: false, unknownOutcome: false },
     team,
     familyActivity: { status: "ready", members: [
       { sessionID: "ses_root", executing: true, activity: { kind: "tool", room: "developer", text: "Editing app.ts" } },
@@ -113,7 +113,7 @@ describe("office team projection", () => {
     const snapshot = office(ready([member("ses_child", "running")]), {
       activeSessionID: "ses_child",
       sessions: [{ id: "ses_child", title: "Child row", archived: false }],
-      selected: { id: "ses_child", status: "running", requestCount: 1, compacting: false, thinking: false, unknownOutcome: false },
+      selected: { id: "ses_child", status: "running", requestCount: 1, thinking: false, unknownOutcome: false },
     })
     expect(snapshot.actors.map((actor) => [actor.sessionID, actor.kind, actor.selected, actor.statusText, actor.title])).toEqual([
       ["ses_child", "task", true, "Needs your decision", "Task ses_child"],

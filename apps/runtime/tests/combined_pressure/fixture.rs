@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use super::{ARCHIVE, PARENT, PULSE, ROOT, checkpoint, now, production_owner, support};
 use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
 use ycoding_core::{
@@ -118,26 +125,28 @@ pub fn run() {
                 command.env(key, value);
             }
         }
-        let status = command
-            .current_dir(&path)
-            .env("HOME", path.join("home"))
-            .env("USERPROFILE", path.join("home"))
-            .env("XDG_CONFIG_HOME", path.join("config"))
-            .env("XDG_STATE_HOME", path.join("state"))
-            .env("XDG_DATA_HOME", path.join("data"))
-            .env("XDG_CACHE_HOME", path.join("cache"))
-            .env("TMPDIR", path.join("tmp"))
-            .env("OPENAI_API_KEY", KEY)
-            .env(PHASE, phase)
-            .env("YCODING_PRESSURE_SECONDS", soak.to_string())
-            .args([
-                "combined_pressure",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            command
+                .current_dir(&path)
+                .env("HOME", path.join("home"))
+                .env("USERPROFILE", path.join("home"))
+                .env("XDG_CONFIG_HOME", path.join("config"))
+                .env("XDG_STATE_HOME", path.join("state"))
+                .env("XDG_DATA_HOME", path.join("data"))
+                .env("XDG_CACHE_HOME", path.join("cache"))
+                .env("TMPDIR", path.join("tmp"))
+                .env("OPENAI_API_KEY", KEY)
+                .env(PHASE, phase)
+                .env("YCODING_PRESSURE_SECONDS", soak.to_string())
+                .args([
+                    "combined_pressure",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ]),
+            None,
+        )
+        .unwrap();
         assert_eq!(status.code(), Some(code), "{phase} failed");
     }
     std::fs::remove_dir_all(path).unwrap();

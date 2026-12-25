@@ -128,6 +128,7 @@ impl Factory {
             models: helper_models.clone(),
             executor: self.executor.clone(),
             flights: Default::default(),
+            feedback: Default::default(),
         });
         services.questions.set_reviewer(decisions.clone());
         services.forms.set_reviewer(decisions);
@@ -170,6 +171,8 @@ impl Factory {
             (
                 "goal",
                 Arc::new(Goal {
+                    jobs: Default::default(),
+                    active: Arc::new(Vec::new),
                     autonomy: autonomy::Service::new(self.client.clone()),
                     sessions: store.clone(),
                     policy: policy.clone(),

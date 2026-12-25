@@ -1,3 +1,4 @@
+import { interruptedUpdate } from "../native-composition"
 import { For, Match, Switch, createMemo, type Component } from "solid-js"
 import { AtelierSpec, type AtelierStream } from "@ycoding-ai/remote/atelier"
 import { NativeCard, type AnswerOrigin } from "../native-composition"
@@ -20,7 +21,7 @@ function pieces(compiled: AtelierStream.Compiled): readonly Piece[] {
     if (segment.type === "legacy") return { key: `legacy:${compiled.legacy[segment.index]?.id ?? segment.index}`, type: "legacy", index: segment.index }
     if (segment.type === "issue") {
       const issue = compiled.issues[segment.index]
-      return { key: `issue:${segment.index}`, type: "issue", message: issue ? AtelierSpec.messages[issue.code] : "Malformed UI component" }
+      return { key: `issue:${segment.index}`, type: "issue", message: issue ? issue.code === "partial" ? interruptedUpdate : AtelierSpec.messages[issue.code] : "Malformed UI component" }
     }
     return { key: "pending", type: "pending" }
   })

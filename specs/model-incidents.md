@@ -11,6 +11,7 @@ Explains retained model incidents, deterministic per-model guidance, and their A
 ## Reads
 
 - `incident.report` and `incident.recent` are backend-global: no Location, no Session. Report counts are exact for the requested `[from, to)` range; `groups` is the group count before paging.
+- `incident.recent` adds `retry { sessionID, requestID }`, worked out on read and never stored, only to a `guardrail-escalated` fact whose guardrail request is still pending. A fallback, a rejection, a settled, deferred or deleted request, a deleted Session and an older runtime carry none. `session.guardrail.request.retry` with that target asks again, and answers not found when the request settled in between.
 - Guidance is derived from guardrail facts of the last 30 days newer than the model's clear watermark. A rule yields a fixed note at two or more distinct review requests; output is at most five notes and 1,024 bytes, identical for identical facts.
 - Guidance is instruction text only. It never changes routing, fallbacks, permissions, or guardrail outcomes, and nothing is learned.
 

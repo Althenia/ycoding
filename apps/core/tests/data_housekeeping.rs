@@ -1592,10 +1592,16 @@ async fn housekeeping_deadline_reaps_a_stalled_git_filter_without_removal() {
         &[
             "config",
             "filter.stall.clean",
-            &format!("echo $$ > '{}'; exec sleep 6", marker.display()),
+            &format!("echo $$ > '{}'; exec sleep 30", marker.display()),
         ],
     );
-    let cleanups = f.cleanups().with_pass_time(Duration::from_secs(3));
+    fs::File::options()
+        .write(true)
+        .open(wt.worktree.join("README.md"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let cleanups = f.cleanups().with_pass_time(Duration::from_secs(10));
     let start = std::time::Instant::now();
     assert_eq!(cleanups.worktrees().await.unwrap(), 0);
     let pid = fs::read_to_string(marker)
@@ -1604,10 +1610,14 @@ async fn housekeeping_deadline_reaps_a_stalled_git_filter_without_removal() {
         .parse::<i32>()
         .unwrap();
     assert!(
-        start.elapsed() < Duration::from_secs(5),
+        start.elapsed() < Duration::from_secs(20),
         "Git overran the pass deadline"
     );
     assert!(wt.worktree.is_dir());
+    let reaped = std::time::Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < reaped {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),

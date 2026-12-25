@@ -121,7 +121,17 @@ async fn until(client: &mut Client, mut done: impl FnMut(&Client) -> bool) {
 async fn location_baseline(session: &str) -> usize {
     let id = ycoding_core::ycoding_schema::session::Id::new(session).unwrap();
     world().core.locations.session_async(&id).await.unwrap();
-    world().core.events.subscribers()
+    let mut count = world().core.events.subscribers();
+    let mut unchanged = Instant::now();
+    while unchanged.elapsed() < Duration::from_millis(500) {
+        ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        let current = world().core.events.subscribers();
+        if current != count {
+            count = current;
+            unchanged = Instant::now();
+        }
+    }
+    count
 }
 
 async fn subscribers_settle_at(expected: usize) {

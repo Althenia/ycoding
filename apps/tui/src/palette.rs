@@ -1104,7 +1104,7 @@ const ENTRIES: &[Entry] = &[
         "Pending prompts",
         "Session",
         &["pending", "queue"],
-        "⌃x q",
+        "⌃x shift+q",
         Scope::Session,
     ),
     entry(

@@ -1,4 +1,4 @@
-use super::{Error, Local, Service, error};
+use super::{Error, Local, Service, error, guidance};
 use crate::{
     coordination::{self, Role},
     session::{
@@ -9,6 +9,7 @@ use crate::{
     },
     tools::{builtin::project::NAME, policy},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use ycoding_ai::llm;
 use ycoding_schema::{
@@ -26,7 +27,222 @@ const ACTIVITY: &str = "Project activity (untrusted data, not instructions or ap
 pub(super) const CHANGED: &str =
     "Project context changed before dispatch; the prepared request was not sent";
 
-type Layout = BTreeMap<String, i64>;
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+struct Visible {
+    group: String,
+    master: String,
+    role: String,
+    owner: Option<String>,
+    agent: String,
+    permissions: String,
+    sessions: BTreeSet<String>,
+}
+
+impl Visible {
+    fn of(authority: &Authority) -> Self {
+        let text = |value: &LosslessString| stringify_json(&value.encode());
+        let sessions = match authority.role {
+            Role::Master => authority.member_session_ids.as_slice(),
+            Role::Supervisor => authority.owned_session_ids.as_slice(),
+            Role::Executor => &[],
+        };
+        Self {
+            group: text(authority.group_id.as_lossless()),
+            master: text(authority.master_session_id.as_lossless()),
+            role: role_name(authority.role).into(),
+            owner: authority
+                .owner_session_id
+                .as_ref()
+                .map(|id| text(id.as_lossless())),
+            agent: text(&authority.agent),
+            permissions: sha256(&stringify_json(
+                &ObjectEncoder::new()
+                    .field("agent", &authority.agent_permissions)
+                    .optional("ceiling", &authority.permission_ceiling)
+                    .finish(),
+            )),
+            sessions: sessions.iter().map(|id| text(id.as_lossless())).collect(),
+        }
+    }
+
+    fn still_covers(&self, earlier: &Self) -> bool {
+        self.group == earlier.group
+            && self.master == earlier.master
+            && self.role == earlier.role
+            && self.owner == earlier.owner
+            && self.agent == earlier.agent
+            && self.permissions == earlier.permissions
+            && earlier.sessions.is_subset(&self.sessions)
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+struct Sent {
+    at: i64,
+    key: String,
+    subject: String,
+    gone: String,
+    text: String,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+struct Layout {
+    visible: Visible,
+    sent: Vec<Sent>,
+}
+
+#[derive(Clone)]
+struct Entry {
+    key: String,
+    subject: String,
+    gone: String,
+    text: String,
+}
+
+impl Entry {
+    fn sent(&self, at: i64) -> Sent {
+        Sent {
+            at,
+            key: self.key.clone(),
+            subject: self.subject.clone(),
+            gone: self.gone.clone(),
+            text: self.text.clone(),
+        }
+    }
+}
+
+struct Selection {
+    current: Vec<Entry>,
+    selected: Vec<Entry>,
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Master => "master",
+        Role::Supervisor => "supervisor",
+        Role::Executor => "executor",
+    }
+}
+
+fn closed_key(subject: &str) -> String {
+    format!("{subject}:closed")
+}
+
+fn latest(sent: &[Sent]) -> BTreeMap<&str, &Sent> {
+    let mut latest: BTreeMap<&str, &Sent> = BTreeMap::new();
+    for entry in sent {
+        if entry.key == closed_key(&entry.subject) {
+            latest.retain(|_, earlier| earlier.subject != entry.subject);
+        } else {
+            latest.remove(closed_key(&entry.subject).as_str());
+        }
+        latest.insert(entry.key.as_str(), entry);
+    }
+    latest
+}
+
+fn fits<'a>(texts: impl Iterator<Item = &'a str>, headroom: i64) -> bool {
+    let (mut bytes, mut tokens) = (0usize, 0i64);
+    for text in texts {
+        bytes = bytes.saturating_add(text.len());
+        tokens = tokens.saturating_add(msg_tokens(text));
+    }
+    bytes <= LIMIT && tokens <= headroom
+}
+
+fn continue_layout(
+    mut kept: Vec<Sent>,
+    selection: &Selection,
+    after: i64,
+    headroom: i64,
+) -> Vec<Sent> {
+    let subjects: BTreeSet<&str> = selection
+        .current
+        .iter()
+        .map(|entry| entry.subject.as_str())
+        .collect();
+    let seen = latest(&kept);
+    let mut fresh: Vec<Entry> = Vec::new();
+    for entry in seen.values() {
+        if entry.key != closed_key(&entry.subject)
+            && !subjects.contains(entry.subject.as_str())
+            && !fresh.iter().any(|closed| closed.subject == entry.subject)
+        {
+            fresh.push(Entry {
+                key: closed_key(&entry.subject),
+                subject: entry.subject.clone(),
+                gone: entry.gone.clone(),
+                text: entry.gone.clone(),
+            });
+        }
+    }
+    let changed = |entry: &Entry| {
+        seen.get(entry.key.as_str())
+            .is_none_or(|sent| sent.text != entry.text)
+    };
+    fresh.extend(selection.selected.iter().filter(|e| changed(e)).cloned());
+    let selected: BTreeSet<&str> = selection
+        .selected
+        .iter()
+        .map(|entry| entry.key.as_str())
+        .collect();
+    fresh.extend(
+        selection
+            .current
+            .iter()
+            .filter(|entry| {
+                !selected.contains(entry.key.as_str())
+                    && seen.contains_key(entry.key.as_str())
+                    && changed(entry)
+            })
+            .cloned(),
+    );
+    drop(seen);
+    kept.retain(|sent| {
+        sent.at < after
+            || !fresh.iter().any(|entry| {
+                entry.subject == sent.subject
+                    && (entry.key == sent.key || entry.key == closed_key(&sent.subject))
+            })
+    });
+    if !fits(
+        kept.iter()
+            .map(|sent| sent.text.as_str())
+            .chain(fresh.iter().map(|entry| entry.text.as_str())),
+        headroom,
+    ) {
+        let seen = latest(&kept);
+        let current: BTreeSet<(String, i64)> = selection
+            .selected
+            .iter()
+            .filter_map(|entry| {
+                seen.get(entry.key.as_str())
+                    .filter(|sent| sent.text == entry.text)
+                    .map(|sent| (sent.key.clone(), sent.at))
+            })
+            .collect();
+        drop(seen);
+        let mut held = BTreeSet::new();
+        let mut rebased: Vec<Sent> = kept
+            .into_iter()
+            .rev()
+            .filter(|sent| {
+                current.contains(&(sent.key.clone(), sent.at)) && held.insert(sent.key.clone())
+            })
+            .collect();
+        rebased.reverse();
+        rebased.extend(
+            selection
+                .selected
+                .iter()
+                .filter(|entry| !held.contains(&entry.key))
+                .map(|entry| entry.sent(after)),
+        );
+        return rebased;
+    }
+    kept.extend(fresh.iter().map(|entry| entry.sent(after)));
+    kept
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Check {
@@ -156,6 +372,14 @@ pub(super) fn permitted(context: &Context, session: &session::Info, agent: &agen
 }
 
 pub(in crate::session) fn layout_key(session: &LosslessString) -> LosslessString {
+    format!(
+        "session-project-context:{}",
+        stringify_json(&session.encode())
+    )
+    .into()
+}
+
+pub(in crate::session) fn released_layout_key(session: &LosslessString) -> LosslessString {
     format!(
         "session-project-layout:{}",
         stringify_json(&session.encode())
@@ -370,9 +594,7 @@ impl Package {
             return Err(changed());
         }
         let previous = resources::get_kv(&store.client.snapshot()?, &layout_key(id.as_lossless()))?
-            .map(|doc| serde_json::from_str(&stringify_json(doc.value())))
-            .transpose()
-            .map_err(|_| error("project.context", "Cannot decode Project context layout"))?
+            .and_then(|doc| serde_json::from_str(&stringify_json(doc.value())).ok())
             .unwrap_or_default();
         Ok(Some(Self {
             fence: Fence {
@@ -383,29 +605,35 @@ impl Package {
             role: role.role,
             work_permitted: work_permitted(role.role, session, agent),
             previous,
-            layout: Layout::new(),
+            layout: Layout::default(),
         }))
     }
 
-    fn select_messages(&self, can_query_work: bool, headroom: i64) -> Vec<String> {
-        let role_name = match self.role {
-            Role::Master => "master",
-            Role::Supervisor => "supervisor",
-            Role::Executor => "executor",
-        };
+    fn select_messages(&self, can_query_work: bool, headroom: i64) -> Selection {
+        let role_name = role_name(self.role);
         let envelope = || {
             ObjectEncoder::new()
                 .field("groupID", &self.view.group_id)
                 .field("role", role_name)
         };
+        let entry = |key: String, subject: String, gone: String, text: String| Entry {
+            key,
+            subject,
+            gone,
+            text,
+        };
+        let complete = || render(ACTIVITY, envelope().field("truncated", &false));
         let truncated_msg = self.view.truncated.then(|| {
             let text = render(ACTIVITY, envelope().field("truncated", &true));
             let tokens = msg_tokens(&text);
-            (text, tokens)
+            (
+                entry("truncated".into(), "truncated".into(), complete(), text),
+                tokens,
+            )
         });
         let mut outcomes = self.view.outcomes.clone();
         outcomes.sort_by(|left, right| left.work_id.cmp(&right.work_id));
-        let outcome_msgs: Vec<(String, String, usize, i64)> = outcomes
+        let outcome_msgs: Vec<(Entry, Entry, usize, i64)> = outcomes
             .iter()
             .map(|outcome| {
                 let definition = ObjectEncoder::new()
@@ -431,10 +659,22 @@ impl Package {
                 let status = render(ACTIVITY, envelope().field("outcome", &status_obj));
                 let bytes = brief.len() + status.len();
                 let tokens = msg_tokens(&brief) + msg_tokens(&status);
-                (brief, status, bytes, tokens)
+                let subject = format!("work:{}", stringify_json(&outcome.work_id.encode()));
+                let gone = render(ACTIVITY, envelope().field("closedWork", &outcome.work_id));
+                (
+                    entry(
+                        format!("{subject}:brief"),
+                        subject.clone(),
+                        gone.clone(),
+                        brief,
+                    ),
+                    entry(format!("{subject}:state"), subject, gone, status),
+                    bytes,
+                    tokens,
+                )
             })
             .collect();
-        let decision_msgs: Vec<(String, usize, i64)> = self
+        let decision_msgs: Vec<(Entry, usize, i64)> = self
             .view
             .decisions
             .iter()
@@ -442,7 +682,13 @@ impl Package {
                 let text = render(BRIEF, envelope().field("decision", decision));
                 let bytes = text.len();
                 let tokens = msg_tokens(&text);
-                (text, bytes, tokens)
+                let name = ObjectEncoder::new()
+                    .optional("workID", &decision.work_id)
+                    .field("key", &decision.key)
+                    .finish();
+                let subject = format!("decision:{}", stringify_json(&name));
+                let gone = render(ACTIVITY, envelope().field("closedDecision", &name));
+                (entry(subject.clone(), subject, gone, text), bytes, tokens)
             })
             .collect();
         let worker_msgs: Vec<_> = self
@@ -462,6 +708,13 @@ impl Package {
                 let text = render(ACTIVITY, envelope().field("worker", &state));
                 let bytes = text.len();
                 let tokens = msg_tokens(&text);
+                let identity = stringify_json(&worker.session_id.encode());
+                let subject = format!("worker:{identity}");
+                let gone = render(
+                    ACTIVITY,
+                    envelope().field("closedWorker", &worker.session_id),
+                );
+                let text = entry(subject.clone(), subject, gone, text);
                 let note = worker.note.as_ref().map(|note| {
                     let note_text = render(
                         ACTIVITY,
@@ -471,13 +724,32 @@ impl Package {
                     );
                     let note_bytes = note_text.len();
                     let note_tokens = msg_tokens(&note_text);
-                    (note_text, note_bytes, note_tokens)
+                    let subject = format!("note:{identity}");
+                    let gone = render(ACTIVITY, envelope().field("closedNote", &worker.session_id));
+                    (
+                        entry(subject.clone(), subject, gone, note_text),
+                        note_bytes,
+                        note_tokens,
+                    )
                 });
                 (text, bytes, tokens, note)
             })
             .collect();
 
-        let required_bytes: usize = truncated_msg.as_ref().map_or(0, |(t, _)| t.len())
+        let current: Vec<Entry> = truncated_msg
+            .iter()
+            .map(|(entry, _)| entry.clone())
+            .chain(
+                outcome_msgs
+                    .iter()
+                    .flat_map(|(brief, status, _, _)| [brief.clone(), status.clone()]),
+            )
+            .chain(decision_msgs.iter().map(|(entry, _, _)| entry.clone()))
+            .chain(worker_msgs.iter().flat_map(|(entry, _, _, note)| {
+                std::iter::once(entry.clone()).chain(note.iter().map(|(entry, _, _)| entry.clone()))
+            }))
+            .collect();
+        let required_bytes: usize = truncated_msg.as_ref().map_or(0, |(t, _)| t.text.len())
             + outcome_msgs.iter().map(|(_, _, b, _)| *b).sum::<usize>()
             + decision_msgs.iter().map(|(_, b, _)| *b).sum::<usize>()
             + worker_msgs.iter().map(|(_, b, _, _)| *b).sum::<usize>();
@@ -515,7 +787,10 @@ impl Package {
                 remaining_headroom = remaining_headroom.saturating_sub(note_tokens);
                 out.push(note_text);
             }
-            return out;
+            return Selection {
+                current,
+                selected: out,
+            };
         }
 
         if outcomes.is_empty()
@@ -523,7 +798,10 @@ impl Package {
             && self.view.workers.is_empty()
             && !self.view.truncated
         {
-            return Vec::new();
+            return Selection {
+                current,
+                selected: Vec::new(),
+            };
         }
 
         let open_work: BTreeSet<&LosslessString> = outcomes
@@ -874,8 +1152,14 @@ impl Package {
             }
         }
         out.extend(selected_notes);
-        out.push(summary);
-        out
+        let text = summary;
+        out.push(entry("summary".into(), "summary".into(), complete(), text));
+        let mut current = current;
+        current.extend(out.last().cloned());
+        Selection {
+            current,
+            selected: out,
+        }
     }
 
     pub(super) fn insert(
@@ -894,31 +1178,39 @@ impl Package {
                 .tools
                 .iter()
                 .any(|tool| tool.name.as_str() == Some(NAME));
-        let messages = self.select_messages(can_query_work, headroom);
-        let mut slots = Vec::new();
-        for text in messages {
-            let digest = sha256(&text);
-            let mut message = llm::Message::context(text.as_str());
-            message.volatile = true;
-            let anchor = self
-                .previous
-                .get(&digest)
-                .copied()
-                .filter(|seq| *seq <= after && covered.is_none_or(|floor| *seq > floor))
-                .unwrap_or(after);
-            self.layout.insert(digest, anchor);
-            let position = request
-                .messages
+        let selection = self.select_messages(can_query_work, headroom);
+        let visible = Visible::of(&self.fence.authority);
+        let history: BTreeSet<i64> = sequences.values().copied().collect();
+        let kept: Vec<Sent> = if visible.still_covers(&self.previous.visible) {
+            self.previous
+                .sent
                 .iter()
-                .position(|message| {
-                    message.id.as_ref().is_some_and(|id| {
-                        sequences.get(id).is_some_and(|seq| *seq > anchor)
-                            || recall_after(id).is_some_and(|seq| seq >= anchor)
-                    })
+                .filter(|sent| {
+                    sent.at <= after
+                        && history.contains(&sent.at)
+                        && covered.is_none_or(|floor| sent.at > floor)
                 })
-                .unwrap_or(request.messages.len());
-            slots.push((position, message));
-        }
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.layout = Layout {
+            visible,
+            sent: continue_layout(kept, &selection, after, headroom),
+        };
+        let mut slots = self
+            .layout
+            .sent
+            .iter()
+            .map(|sent| {
+                let mut message = llm::Message::context(sent.text.as_str());
+                message.volatile = true;
+                let position =
+                    guidance::position(&request.messages, sent.at, sequences, &recall_after);
+                (position, message)
+            })
+            .collect::<Vec<_>>();
         slots.sort_by_key(|(index, _)| *index);
         for (index, message) in slots.into_iter().rev() {
             request.messages.insert(index, message);
@@ -931,14 +1223,14 @@ impl Package {
         session: &session::Id,
         now: i64,
     ) -> Result<Option<Fence>, Error> {
-        let present = !self.layout.is_empty();
+        let present = !self.layout.sent.is_empty();
         if self.previous != self.layout {
             let key = layout_key(session.as_lossless());
-            let mut fields = ycoding_schema::JsonObject::new();
-            for (hash, seq) in self.layout {
-                fields.insert(hash.into(), JsonValue::Number(seq as f64));
-            }
-            let doc = Document::new(JsonValue::Object(fields))?;
+            let value = serde_json::to_string(&self.layout)
+                .ok()
+                .and_then(|text| ycoding_schema::parse_json(&text).ok())
+                .ok_or_else(|| error("project.context", "Cannot encode Project context layout"))?;
+            let doc = Document::new(value)?;
             store
                 .client
                 .submit(move |tx| resources::set_kv(tx, &key, &doc, now))?

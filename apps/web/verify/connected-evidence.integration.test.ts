@@ -529,6 +529,7 @@ test("filter and select on Board, return from a historical comparison, revalidat
     await until(page, `document.querySelectorAll('dialog[open] .board-inspection__sheet').length === 2`)
     await page.pressEscape()
     await until(page, `!document.querySelector('dialog')`)
+    await page.evaluate(`document.querySelector('.canvas__more').open = true`)
     await activate(page, '.board-zoom [aria-label="Zoom out"]')
     await until(page, `!!document.querySelector('.canvas[data-detail="overview"]')`)
     await until(page, `(() => {

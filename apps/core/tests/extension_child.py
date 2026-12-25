@@ -265,6 +265,10 @@ while True:
                 if "ceiling" in request:
                     body += field(6, value(request["ceiling"]))
                 tag = 10
+            elif operation == "prompt":
+                data = {"type": "user", "data": {"text": request["text"]}, "delivery": "steer"}
+                body = field(1, session) + field(2, message) + field(3, value(data)) + integer(4, 0)
+                tag = 8
             elif operation == "generate":
                 body = field(1, session) + field(2, field(1, "Generate only"))
                 tag = 11
@@ -475,6 +479,11 @@ while True:
             {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]}, "finish_reason": None}]},
             {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}},
         ]
+        if "Echo the received body" in json.dumps(body.get("messages", [])[-1:]):
+            chunks = [
+                {"choices": [{"index": 0, "delta": {"content": json.dumps(body, sort_keys=True)}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ]
         send(15, integer(1, request) + field(2, value(chunks)))
     elif 11 in frame:
         pass

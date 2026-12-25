@@ -63,24 +63,12 @@ pub(crate) struct State {
     pub composing: bool,
     pub event: Option<(String, usize)>,
     pub top: Option<(String, usize)>,
-    pub chosen: bool,
     pub collapsed: [bool; LANES],
     pub classic: bool,
     pub column: usize,
 }
 
 impl State {
-    pub(crate) fn adapt(&mut self, width: usize) {
-        if !self.chosen {
-            self.view = if width >= BOARD_MIN_WIDTH {
-                View::Board
-            } else {
-                View::Focus
-            };
-            self.chosen = true;
-        }
-    }
-
     pub(crate) fn lane_collapsed(&self, lane: usize) -> bool {
         self.collapsed.get(lane).copied().unwrap_or(false)
     }
@@ -120,12 +108,9 @@ pub(crate) fn spans(messages: &[&Value]) -> Vec<Span> {
     result.retain(|span| {
         let rows = &messages[span.start..span.end];
         span.prompt
-            || rows.iter().all(|message| message["type"] != "compaction")
             || rows.iter().any(|message| {
-                !matches!(
-                    field(message, "type"),
-                    Some("compaction" | "system" | "synthetic")
-                )
+                !matches!(field(message, "type"), Some("system" | "synthetic"))
+                    || !crate::message::internal(message)
             })
     });
     result
@@ -351,7 +336,6 @@ pub(crate) struct Unit {
     pub shells: Vec<ShellRun>,
     pub outcomes: Vec<Step>,
     pub events: Vec<Event>,
-    pub compacted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -786,9 +770,6 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                 shells,
                 outcomes,
                 events,
-                compacted: range.iter().any(|message| {
-                    message["type"] == "compaction" && message["status"] == "completed"
-                }),
             }
         })
         .collect()
@@ -827,7 +808,6 @@ pub(crate) struct Folio {
     pub last: usize,
     pub tools: usize,
     pub files: usize,
-    pub compacted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1014,32 +994,20 @@ pub(crate) fn board(input: Input) -> Board {
     }
 }
 
-/// Collapses the units before `start` into folio runs split at compaction checkpoints.
-pub(crate) fn folios(units: &[Unit]) -> Vec<Folio> {
-    let mut result: Vec<Folio> = Vec::new();
-    let mut files = BTreeSet::new();
-    for unit in units {
-        let folio = match result.last_mut() {
-            Some(folio) if !folio.compacted => folio,
-            _ => {
-                files.clear();
-                result.push(Folio {
-                    first: unit.number,
-                    last: unit.number,
-                    tools: 0,
-                    files: 0,
-                    compacted: false,
-                });
-                result.last_mut().expect("pushed")
-            }
-        };
-        folio.last = unit.number;
-        folio.tools += unit.tools;
-        files.extend(unit.changes.iter().map(|change| change.path.clone()));
-        folio.files = files.len();
-        folio.compacted = unit.compacted;
-    }
-    result
+/// Collapses the units before `start` into one folio.
+pub(crate) fn folio(units: &[Unit]) -> Option<Folio> {
+    let (first, last) = (units.first()?, units.last()?);
+    Some(Folio {
+        first: first.number,
+        last: last.number,
+        tools: units.iter().map(|unit| unit.tools).sum(),
+        files: units
+            .iter()
+            .flat_map(|unit| &unit.changes)
+            .map(|change| &change.path)
+            .collect::<BTreeSet<_>>()
+            .len(),
+    })
 }
 
 impl Board {
@@ -1260,29 +1228,24 @@ mod tests {
     }
 
     #[test]
-    fn a_compaction_is_never_a_turn() {
-        let compaction = |id: &str| json!({"id": id, "type": "compaction", "status": "completed", "time": {"created": 1}});
-        let system =
-            json!({"id": "s1", "type": "system", "text": "Session state", "time": {"created": 1}});
+    fn hidden_session_state_is_never_a_turn() {
+        let system = json!({"id": "s1", "type": "system", "text": "Authoritative current Session state (JSON):\n{}", "time": {"created": 1}});
         let reply = |id: &str, text: &str| {
             assistant(id, json!([{"type": "text", "text": text}]), Value::Null)
         };
 
-        let only = [compaction("c1"), system.clone(), compaction("c2")];
-        let turns = units(&input(&only, &[], false));
-        assert!(turns.is_empty(), "compactions are no turn: {}", turns.len());
+        assert!(units(&input(std::slice::from_ref(&system), &[], false)).is_empty());
 
         let leading = [
-            compaction("c1"),
-            system,
+            system.clone(),
             user("u1", "Real prompt", 2),
             reply("a1", "Real answer"),
         ];
         let turns = units(&input(&leading, &[], false));
-        assert_eq!(turns.len(), 1, "a leading compaction opens no turn");
+        assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].title.as_deref(), Some("Real prompt"));
 
-        let unloaded = [compaction("c1"), reply("a1", "Tail of an older turn")];
+        let unloaded = [system, reply("a1", "Tail of an older turn")];
         let turns = units(&input(&unloaded, &[], false));
         assert_eq!(turns.len(), 1);
         assert_eq!(
@@ -1478,7 +1441,7 @@ mod tests {
     }
 
     #[test]
-    fn folios_collapse_older_runs_and_split_at_compaction() {
+    fn a_folio_collapses_every_older_unit() {
         let mut messages = Vec::new();
         for index in 0..6 {
             messages.push(user(&format!("u{index}"), "prompt", index));
@@ -1487,9 +1450,6 @@ mod tests {
                 json!([tool(&format!("t{index}"), "read", "completed", json!({}))]),
                 Value::Null,
             ));
-            if index == 2 {
-                messages.push(json!({"id": "c", "type": "compaction", "status": "completed"}));
-            }
         }
         let changes = [
             json!({"placementMessageID": "a0", "path": "a.rs"}),
@@ -1497,29 +1457,23 @@ mod tests {
             json!({"placementMessageID": "a4", "path": "b.rs"}),
         ];
         let units = units(&input(&messages, &changes, false));
-        let folios = folios(&units[..5]);
-        assert_eq!(folios.len(), 2);
-        assert_eq!((folios[0].first, folios[0].last), (1, 3));
-        assert_eq!((folios[0].tools, folios[0].files), (3, 1));
-        assert!(folios[0].compacted);
-        assert_eq!((folios[1].first, folios[1].last), (4, 5));
-        assert_eq!(folios[1].files, 1);
+        let folio = folio(&units[..5]).unwrap();
+        assert_eq!((folio.first, folio.last), (1, 5));
+        assert_eq!((folio.tools, folio.files), (5, 2));
+        assert!(super::folio(&units[..0]).is_none());
     }
 
     #[test]
     fn active_subagents_survive_compaction_when_launch_tool_is_outside_the_resident_window() {
-        let messages = vec![
-            json!({"id": "cmp1", "type": "compaction", "status": "completed", "time": {"created": 2_000, "completed": 2_010}}),
-            json!({
-                "id": "a_post",
-                "type": "assistant",
-                "agent": "architect",
-                "model": {"id": "gpt-6.3-astra"},
-                "time": {"created": 2_100},
-                "content": [tool("t1", "shell", "completed", json!({"command": "cargo test"}))],
-                "error": Value::Null,
-            }),
-        ];
+        let messages = vec![json!({
+            "id": "a_post",
+            "type": "assistant",
+            "agent": "architect",
+            "model": {"id": "gpt-6.3-astra"},
+            "time": {"created": 2_100},
+            "content": [tool("t1", "shell", "completed", json!({"command": "cargo test"}))],
+            "error": Value::Null,
+        })];
         let tasks = [
             json!({"sessionID": "ses_r1", "agent": "zeus", "model": {"id": "neon"}, "state": "running", "description": "First worker", "time": {"created": 500, "updated": 600}}),
             json!({"sessionID": "ses_r2", "agent": "zeus", "model": {"id": "neon"}, "state": "running", "description": "Second worker", "time": {"created": 510, "updated": 610}}),
@@ -1553,7 +1507,7 @@ mod tests {
         assert_eq!(agents_lane.len(), 6);
         assert_eq!(
             board.gates[0].raised_by,
-            Key::Child("cmp1".into(), "ses_r3".into())
+            Key::Child("a_post".into(), "ses_r3".into())
         );
         let subagent_events = board.units[0]
             .events

@@ -1,27 +1,40 @@
 use super::{
+    compaction_job::Fence,
     compaction_policy::Resolved,
-    compaction_summary::{self, Accepts, Generate, Plan, Run, Source, SourceSet},
+    compaction_summary::{self, Accepts, Generate, Plan, Rank, Run, Source, SourceSet},
     context_manifest::{
         self, Candidate, ContextItem, ContextItemKind, CoveredThrough, Manifest, ModelTokens,
-        ProtectedStateEntry, RollingSummary, RuntimeEvidence, ValidationInput,
+        ProtectedStateEntry, ProtectedStateSource, RollingSummary, RuntimeEvidence,
+        ValidationInput,
     },
-    context_pressure::{estimate_json, scale_tokens, strip_media},
+    context_pressure::{scale_tokens, stored},
+    history,
     model_history::{self, checkpoint_entry},
-    skill_status,
+    projector, skill_status,
     store::Service,
     summary_toon::Memory,
 };
-use std::{ops::Bound, sync::Arc};
+use std::{
+    collections::VecDeque,
+    ops::{Bound, ControlFlow},
+    sync::{Arc, Mutex},
+};
 use ycoding_schema::{
     DomainEncode, JsonValue, LosslessString, schema::NonNegativeInt, session, session_compaction,
-    session_message, session_skill_status::State, stringify_json,
+    session_message, stringify_json,
 };
 use ycoding_store::{
-    IndexOrder, Snapshot,
-    session::{Job, SessionTable},
+    IndexOrder,
+    resources::KvTable,
+    session::{Job, SessionTable, source_holds, source_key, watch_source},
 };
 
 type Failure = session_compaction::FailureCode;
+
+const MAX_RECENT_MESSAGES: i64 = 1_000;
+const SOURCE_BYTES: usize = 16 * 1024 * 1024;
+const FOLDED_BYTES: usize = 4 * 1024 * 1024;
+const UNLIMITED_FOLD_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 pub struct LiveState {
@@ -31,25 +44,25 @@ pub struct LiveState {
 
 pub type LoadLiveState = Arc<dyn Fn(&session::Id) -> Result<LiveState, Failure> + Send + Sync>;
 
-pub const TAIL_BUDGET_PERCENT: i64 = 20;
-
 pub struct Input<'a, 'g> {
     pub store: &'a Service,
     pub job: &'a Job,
     pub policy: &'a Resolved,
-    pub helper_context_window: Option<i64>,
-    pub context_window: i64,
+    /// What one helper request may hold, when its model says so. The target bounds it otherwise.
+    pub helper_input_tokens: Option<i64>,
     pub token_ratio: f64,
     pub overhead_tokens: i64,
     pub generate: Option<Generate<'g>>,
+    pub rank: Option<Rank<'g>>,
     pub live_state: LoadLiveState,
 }
 
+/// The size of the visible history. Only its newest rows can stay, so only they are kept apart.
 struct History {
-    seqs: Vec<i64>,
-    units: Vec<usize>,
-    team_views: Vec<bool>,
-    input_tokens: i64,
+    keep: usize,
+    rows: usize,
+    units: usize,
+    recent: VecDeque<(i64, usize, bool)>,
 }
 
 fn tokens(units: usize) -> i64 {
@@ -57,43 +70,52 @@ fn tokens(units: usize) -> i64 {
 }
 
 fn json_units(value: &JsonValue) -> usize {
-    stringify_json(&strip_media(value)).encode_utf16().count()
+    stringify_json(value).encode_utf16().count()
+}
+
+fn message_units(message: &session_message::Info) -> usize {
+    let (value, media) = stored(message);
+    json_units(&value) + media.max(0) as usize * 4
 }
 
 impl History {
-    fn new(entries: impl Iterator<Item = (i64, JsonValue, bool)>) -> Self {
-        let mut measured = entries
-            .map(|(seq, value, team_view)| (seq, json_units(&value), team_view))
-            .collect::<Vec<_>>();
-        measured.sort_by_key(|(seq, _, _)| *seq);
-        let total_units = measured.iter().map(|(_, units, _)| *units).sum::<usize>();
-        let input_units = 2 + total_units + measured.len().saturating_sub(1);
+    fn new(keep: usize) -> Self {
         Self {
-            seqs: measured.iter().map(|(seq, _, _)| *seq).collect(),
-            units: measured.iter().map(|(_, units, _)| *units).collect(),
-            team_views: measured
-                .iter()
-                .map(|(_, _, team_view)| *team_view)
-                .collect(),
-            input_tokens: tokens(input_units),
+            keep,
+            rows: 0,
+            units: 0,
+            recent: VecDeque::new(),
         }
     }
 
+    fn push(&mut self, seq: i64, units: usize, team_view: bool) {
+        self.rows += 1;
+        self.units += units;
+        self.recent.push_back((seq, units, team_view));
+        if self.recent.len() > self.keep {
+            self.recent.pop_front();
+        }
+    }
+
+    fn input_tokens(&self) -> i64 {
+        tokens(2 + self.units + self.rows.saturating_sub(1))
+    }
+
     fn retained_with(&self, checkpoint: &JsonValue, through: i64) -> i64 {
-        let first = self.seqs.partition_point(|seq| *seq <= through);
-        let newest_team_view = (first..self.seqs.len())
+        let mut seen_team_view = false;
+        let mut retained = 2 + json_units(checkpoint);
+        for (_, units, team_view) in self
+            .recent
+            .iter()
             .rev()
-            .find(|&index| self.team_views[index]);
-        let mut retained_units = 0_usize;
-        let mut retained_count = 0_usize;
-        for index in first..self.seqs.len() {
-            if self.team_views[index] && Some(index) != newest_team_view {
+            .take_while(|(seq, _, _)| *seq > through)
+        {
+            if *team_view && std::mem::replace(&mut seen_team_view, true) {
                 continue;
             }
-            retained_units += self.units[index];
-            retained_count += 1;
+            retained += units + 1;
         }
-        tokens(2 + json_units(checkpoint) + retained_units + retained_count)
+        tokens(retained)
     }
 
     fn retained_tokens(&self, summary: &str, through: i64) -> i64 {
@@ -104,15 +126,25 @@ impl History {
     }
 }
 
+/// The messages to summarise. They are dropped while a finished summary waits and read again when a
+/// later check needs them.
 struct Prepared {
-    items: Vec<ContextItem>,
-    decoded: Vec<(i64, session_message::Info)>,
+    facts: Arc<Facts>,
+    checkpoint: Option<Source>,
+    sources: Vec<Source>,
+}
+
+/// What stays in memory with a finished summary.
+struct Facts {
+    recent: Vec<ContextItem>,
+    covered: Option<ContextItem>,
+    guidance: skill_status::Guidance,
+    carried_bytes: usize,
     history: History,
     previous: Option<Memory>,
-    checkpoint: Option<Source>,
     checkpoint_anchor: Option<RollingSummary>,
     initial_tail: usize,
-    sources: Vec<Source>,
+    source: LosslessString,
 }
 
 struct Tail {
@@ -132,19 +164,77 @@ impl SourceSet for Tail {
     }
 }
 
+/// The material after the last summary: recent rows as evidence, older text folded when it grows.
+struct Material {
+    keep: usize,
+    fold_bytes: usize,
+    rows: usize,
+    recent: VecDeque<(ContextItem, bool)>,
+    sources: VecDeque<Source>,
+    bytes: usize,
+    peak: usize,
+    memory: Option<Memory>,
+}
+
+impl Material {
+    fn push(&mut self, item: ContextItem, team_view: bool, source: Source) -> Result<(), Failure> {
+        self.rows += 1;
+        self.recent.push_back((item, team_view));
+        if self.recent.len() > self.keep {
+            self.recent.pop_front();
+        }
+        self.bytes += source.bytes();
+        self.peak = self.peak.max(self.bytes);
+        self.sources.push_back(source);
+        while self.bytes > SOURCE_BYTES && self.sources.len() > 1 {
+            self.fold()?;
+        }
+        Ok(())
+    }
+
+    fn fold(&mut self) -> Result<(), Failure> {
+        let mut folded = 0;
+        let oldest = self.sources.len() - 1;
+        let count = self
+            .sources
+            .iter()
+            .take(oldest)
+            .take_while(|source| {
+                let more = folded < FOLDED_BYTES;
+                folded += if more { source.bytes() } else { 0 };
+                more
+            })
+            .count();
+        let batch = self.sources.drain(..count).collect::<Vec<_>>();
+        self.bytes -= folded;
+        self.memory = Some(
+            compaction_summary::fold(&batch, self.fold_bytes, self.memory.as_ref())
+                .ok_or(Failure::ContextLimitUnresolved)?,
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Preparation {
+    source: LosslessString,
+    keep_recent_messages: i64,
+    max_manifest_bytes: usize,
+    overhead: i64,
+    token_ratio: f64,
+}
+
 fn prepare(
     store: &Service,
     job: &Job,
     session: &session::Id,
-    keep_recent_messages: i64,
-    context_window: i64,
-    token_ratio: f64,
+    input: Preparation,
 ) -> Result<Prepared, Failure> {
     let snapshot = store
         .client
         .snapshot()
         .map_err(|_| Failure::MigrationFailed)?;
-    let checkpoint_anchor = if job.trigger.as_str() == Some("mandatory") {
+    let checkpoint_anchor = if automatic(job) {
         model_history::checkpoint_source(&snapshot, session)
             .map_err(|_| Failure::MigrationFailed)?
             .filter(|anchor| {
@@ -154,147 +244,185 @@ fn prepare(
     } else {
         None
     };
-    let rows = if checkpoint_anchor.is_some() {
-        Vec::new()
-    } else {
-        let rows = rows_through(&snapshot, job).map_err(|_| Failure::MigrationFailed)?;
-        if !rows.iter().any(|row| {
-            row.id == job.requested_through_message_id && row.seq == job.requested_through_seq
-        }) {
-            return Err(Failure::ContextLimitUnresolved);
-        }
-        rows
-    };
-    let items = rows
-        .iter()
-        .enumerate()
-        .map(|(position, row)| ContextItem {
-            message_id: message_id(&row.id),
-            position: position as i64,
-            terminal_seq: row.seq,
-            input_kind: row.type_.to_utf8().unwrap_or_default(),
-            payload: row.data.clone(),
-            tokens: estimate_json(&row.data),
-            dependency_group: None,
-            tool_call: None,
-            kind: ContextItemKind::Message,
-            ordinal: 0,
-            part_kind: String::new(),
-            execution_group: String::new(),
-            intermediate_kind: None,
-        })
-        .collect::<Vec<_>>();
-    let decoded = rows
-        .iter()
-        .filter_map(|row| row.info().ok().map(|info| (row.seq, info)))
-        .collect::<Vec<_>>();
-    let selected_before = model_history::select(&snapshot, session)
-        .map_err(|_| Failure::MigrationFailed)?
-        .into_iter()
-        .filter(|entry| entry.seq <= job.requested_through_seq)
-        .collect::<Vec<_>>();
     let fork_seq = snapshot
         .get::<SessionTable>(&super::key(session.as_lossless()))
         .map_err(|_| Failure::MigrationFailed)?
         .and_then(|row| row.fork_seq);
-    let previous = selected_before
-        .iter()
-        .filter(|entry| {
-            entry
+    let keep = input.keep_recent_messages.clamp(0, MAX_RECENT_MESSAGES) as usize + 1;
+    let mut measured = History::new(keep);
+    let mut previous = None::<(session_message::Info, Memory)>;
+    model_history::each(
+        &snapshot,
+        session,
+        Bound::Included(job.requested_through_seq),
+        |entry| {
+            measured.push(
+                entry.seq,
+                message_units(&entry.message),
+                model_history::is_team_view(&entry.message),
+            );
+            let summary = entry
                 .message
                 .id()
                 .as_lossless()
                 .as_str()
                 .is_some_and(|id| id.starts_with("msg_compaction_"))
-                || fork_seq.is_some_and(|sequence| entry.seq <= sequence)
-        })
-        .filter_map(|entry| {
-            compaction_summary::checkpoint_memory(entry.seq, &entry.message)
-                .map(|memory| (entry, memory))
-        })
-        .next_back();
+                || fork_seq.is_some_and(|sequence| entry.seq <= sequence);
+            if summary
+                && let Some(memory) =
+                    compaction_summary::checkpoint_memory(entry.seq, &entry.message)
+            {
+                previous = Some((entry.message, memory));
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )
+    .map_err(|_| Failure::MigrationFailed)?;
     let covered = previous
         .as_ref()
         .map_or(0, |(_, memory)| memory.through_sequence);
-    let checkpoint = previous.as_ref().and_then(|(entry, _)| {
-        let item = items.iter().find(|item| item.terminal_seq == covered);
-        let (id, payload) = if let Some(anchor) = &checkpoint_anchor {
-            (
+    let mut checkpoint = previous.as_ref().and_then(|(message, _)| {
+        checkpoint_anchor.as_ref().map(|anchor| {
+            Source::new(
                 anchor.covered_through.message_id.clone(),
-                entry.message.encode(),
+                covered,
+                "checkpoint",
+                Some(message),
+                &message.encode(),
             )
-        } else {
-            let item = item?;
-            (item.message_id.clone(), item.payload.clone())
-        };
-        Some(Source::new(
-            id,
-            covered,
-            "checkpoint",
-            Some(&entry.message),
-            &payload,
-        ))
+        })
     });
     if checkpoint_anchor.is_some() && checkpoint.is_none() {
         return Err(Failure::ContextLimitUnresolved);
     }
-    let first = items.partition_point(|item| item.terminal_seq <= covered);
-    let uncovered = &items[first..];
-    let uncovered_team_views = uncovered
-        .iter()
-        .map(|item| {
-            decoded
-                .binary_search_by_key(&item.terminal_seq, |(seq, _)| *seq)
-                .ok()
-                .is_some_and(|index| model_history::is_team_view(&decoded[index].1))
-        })
-        .collect::<Vec<_>>();
-    let initial_tail = select_tail(
-        &uncovered.iter().collect::<Vec<_>>(),
-        &uncovered_team_views,
-        job.trigger.as_str(),
-        keep_recent_messages,
-        context_window,
-        job.target_max_input_tokens.unwrap_or(0),
-        token_ratio,
+    let mut guidance = skill_status::Guidance::carried(
+        previous
+            .as_ref()
+            .map_or(&[][..], |(_, memory)| &memory.skill),
     );
-    let sources = uncovered
-        .iter()
-        .map(|item| {
-            Source::new(
-                item.message_id.clone(),
-                item.terminal_seq,
-                &item.input_kind,
-                decoded
-                    .binary_search_by_key(&item.terminal_seq, |(seq, _)| *seq)
-                    .ok()
-                    .map(|index| &decoded[index].1),
-                &item.payload,
-            )
-        })
-        .collect::<Vec<_>>();
-    let history = History::new(selected_before.iter().map(|entry| {
-        (
-            entry.seq,
-            entry.message.encode(),
-            model_history::is_team_view(&entry.message),
+    let mut material = Material {
+        keep,
+        fold_bytes: match input.max_manifest_bytes {
+            0 => UNLIMITED_FOLD_BYTES,
+            bytes => bytes / 2,
+        },
+        rows: 0,
+        recent: VecDeque::new(),
+        sources: VecDeque::new(),
+        bytes: 0,
+        peak: 0,
+        memory: previous.as_ref().map(|(_, memory)| memory.clone()),
+    };
+    let mut covered_item = None;
+    let mut bounded = checkpoint_anchor.is_some();
+    let lower = previous
+        .as_ref()
+        .map_or(Bound::Unbounded, |_| Bound::Included(covered));
+    let mut position = 0;
+    let mut failure = None;
+    if checkpoint_anchor.is_none() {
+        history::visit(
+            &snapshot,
+            &job.session_id,
+            lower,
+            Bound::Included(job.requested_through_seq),
+            IndexOrder::Ascending,
+            |row, info| {
+                let id = message_id(&row.id);
+                let kind = row.type_.to_utf8().unwrap_or_default();
+                bounded |= row.id == job.requested_through_message_id
+                    && row.seq == job.requested_through_seq;
+                let item = ContextItem {
+                    message_id: id.clone(),
+                    position,
+                    terminal_seq: row.seq,
+                    input_kind: kind.clone(),
+                    digest: context_manifest::payload_digest(&row.data),
+                    tokens: tokens(message_units(&info)),
+                    dependency_group: None,
+                    tool_call: None,
+                    kind: ContextItemKind::Message,
+                    ordinal: 0,
+                    part_kind: String::new(),
+                    execution_group: String::new(),
+                    intermediate_kind: None,
+                };
+                position += 1;
+                if let Some((message, _)) = &previous
+                    && row.seq == covered
+                {
+                    checkpoint = Some(Source::new(
+                        id,
+                        covered,
+                        "checkpoint",
+                        Some(message),
+                        &row.data,
+                    ));
+                    covered_item = Some(item);
+                    return Ok(ControlFlow::Continue(()));
+                }
+                guidance.record(row.seq, &info);
+                let source = Source::new(id, row.seq, &kind, Some(&info), &row.data);
+                if let Err(error) = material.push(item, model_history::is_team_view(&info), source)
+                {
+                    failure = Some(error);
+                    return Ok(ControlFlow::Break(()));
+                }
+                if material.rows > material.keep
+                    && let Some((oldest, _)) = material.recent.front()
+                {
+                    guidance.advance(oldest.terminal_seq);
+                }
+                Ok(ControlFlow::Continue(()))
+            },
         )
-    }));
+        .map_err(|_| Failure::MigrationFailed)?;
+    }
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    if !bounded {
+        return Err(Failure::ContextLimitUnresolved);
+    }
+    let (recent, team_views): (Vec<_>, Vec<_>) = material.recent.into_iter().unzip();
+    let initial_tail = select_tail(
+        &recent.iter().collect::<Vec<_>>(),
+        &team_views,
+        input.keep_recent_messages.min(MAX_RECENT_MESSAGES),
+        job.target_max_input_tokens.unwrap_or(0),
+        input.overhead,
+        input.token_ratio,
+    )
+    .min(material.sources.len().saturating_sub(1));
+    let carried_bytes = match input.max_manifest_bytes {
+        0 => UNLIMITED_FOLD_BYTES,
+        bytes => bytes,
+    } / 4;
+    ycoding_store::analytics::operations::record(
+        ycoding_store::analytics::operations::Metric::CompactionSourceBytes,
+        material.peak as u64,
+        ycoding_store::analytics::operations::Outcome::Ok,
+    );
     Ok(Prepared {
-        items,
-        decoded,
-        history,
-        previous: previous.map(|(_, memory)| memory),
+        facts: Arc::new(Facts {
+            recent,
+            covered: covered_item,
+            guidance,
+            carried_bytes,
+            history: measured,
+            previous: material.memory,
+            checkpoint_anchor,
+            initial_tail,
+            source: input.source,
+        }),
         checkpoint,
-        checkpoint_anchor,
-        initial_tail,
-        sources,
+        sources: material.sources.into(),
     })
 }
 
-fn prepare_tail(prepared: &Arc<Prepared>, tail: usize, mandatory: bool) -> Option<Tail> {
+fn prepare_tail(prepared: &Arc<Prepared>, tail: usize, automatic: bool) -> Option<Tail> {
     let count = prepared.sources.len() - tail;
-    let checkpoint = if count == 0 && mandatory {
+    let checkpoint = if count == 0 && automatic {
         prepared.checkpoint.clone()
     } else {
         None
@@ -303,32 +431,8 @@ fn prepare_tail(prepared: &Arc<Prepared>, tail: usize, mandatory: bool) -> Optio
         Some(checkpoint) => checkpoint.clone(),
         None => prepared.sources[..count].last()?.clone(),
     };
-    let end = prepared
-        .decoded
-        .partition_point(|(seq, _)| *seq <= last.terminal_seq);
-    let required_skills = if checkpoint.is_some() {
-        prepared.previous.as_ref()?.skill.clone()
-    } else {
-        skill_status::list(
-            &prepared.decoded[..end]
-                .iter()
-                .map(|(_, info)| info.clone())
-                .collect::<Vec<_>>(),
-            &[],
-        )
-        .into_iter()
-        .filter(|skill| skill.state == State::Active)
-        .map(|skill| {
-            compaction_summary::skill_text(
-                &text(&skill.name),
-                &text(&skill.id),
-                &text(&skill.activated_by),
-                &text(skill.activation_message_id.as_lossless()),
-                &text(&skill.content),
-            )
-        })
-        .collect::<Vec<_>>()
-    };
+    let facts = &prepared.facts;
+    let required_skills = facts.guidance.at(last.terminal_seq, facts.carried_bytes);
     Some(Tail {
         prepared: prepared.clone(),
         count,
@@ -346,8 +450,49 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| Failure::MigrationFailed)
 }
 
+type Attempt = (usize, String);
+
+pub struct Draft {
+    store: Service,
+    preparation: Preparation,
+    facts: Arc<Facts>,
+    loaded: Mutex<Option<Arc<Prepared>>>,
+    job: Job,
+    session: session::Id,
+    policy: Resolved,
+    max_input_tokens: i64,
+    token_ratio: f64,
+    overhead_tokens: i64,
+    accepts: Accepts,
+    live_state: LoadLiveState,
+    ready: Option<Attempt>,
+    later: Vec<usize>,
+    finished: Mutex<Option<Finished>>,
+}
+
+/// A checked summary, reused while the texts it must contain stay the same.
+#[derive(Clone)]
+struct Finished {
+    required_texts: Vec<String>,
+    tail: usize,
+    last: Last,
+    summary: String,
+}
+
+/// The newest message a summary covers.
+#[derive(Clone)]
+struct Last {
+    message_id: session_message::Id,
+    seq: i64,
+    digest: String,
+}
+
 pub async fn manifest(input: Input<'_, '_>) -> Result<Manifest, Failure> {
-    let job = input.job;
+    draft(input).await?.finish().await
+}
+
+pub async fn draft(input: Input<'_, '_>) -> Result<Draft, Failure> {
+    let job = input.job.clone();
     let session = session::Id::new(
         job.session_id
             .to_utf8()
@@ -360,154 +505,331 @@ pub async fn manifest(input: Input<'_, '_>) -> Result<Manifest, Failure> {
         1.0
     };
     let overhead_tokens = input.overhead_tokens.max(0);
-    let context_window = input.context_window;
-    let prepared = {
+    let target = job.target_max_input_tokens.unwrap_or(0);
+    if target <= 0 {
+        return Err(Failure::ContextLimitUnresolved);
+    }
+    let mut helper = input.generate.map(|generate| (generate, input.rank));
+    let max_input_tokens = helper.and(input.helper_input_tokens).unwrap_or(target);
+    let (preparation, prepared) = {
         let store = input.store.clone();
         let job = job.clone();
         let session = session.clone();
-        let keep_recent = input.policy.keep_recent_messages;
-        Arc::new(
-            blocking(move || {
-                prepare(
-                    &store,
-                    &job,
-                    &session,
-                    keep_recent,
-                    context_window,
-                    token_ratio,
-                )
+        let source = projector::random_event_id()
+            .map_err(|_| Failure::MigrationFailed)?
+            .as_lossless()
+            .clone();
+        let (watched, token) = (job.clone(), source.clone());
+        let watching = store
+            .client
+            .submit(move |tx| {
+                let leased = super::compaction_job::leased(tx, &watched)?;
+                if leased {
+                    watch_source(
+                        tx,
+                        &watched.session_id,
+                        &token,
+                        watched.requested_through_seq,
+                        0,
+                    )?;
+                }
+                Ok(leased)
             })
-            .await??,
-        )
-    };
-    let max_input_tokens = match input.generate {
-        Some(_) => {
-            let target = job.target_max_input_tokens.unwrap_or(0);
-            input
-                .helper_context_window
-                .filter(|window| *window > 0)
-                .map_or(target, |window| {
-                    target.min(
-                        window
-                            - input.policy.context_safety_margin_tokens
-                            - input.policy.reserved_output_tokens.max(0),
-                    )
-                })
+            .map_err(|_| Failure::MigrationFailed)?
+            .await
+            .map_err(|_| Failure::MigrationFailed)?;
+        if !watching {
+            return Err(Failure::Superseded);
         }
-        None => job.target_max_input_tokens.unwrap_or(0),
+        let preparation = Preparation {
+            source,
+            keep_recent_messages: input.policy.keep_recent_messages,
+            max_manifest_bytes: input.policy.max_manifest_bytes.max(0) as usize,
+            overhead: scale_tokens(overhead_tokens, token_ratio),
+            token_ratio,
+        };
+        let reading = preparation.clone();
+        let prepared = blocking(move || prepare(&store, &job, &session, reading)).await??;
+        (preparation, Arc::new(prepared))
     };
-    if max_input_tokens <= 0 {
-        return Err(Failure::ContextLimitUnresolved);
-    }
-    let tails = if prepared.initial_tail > 0 {
-        vec![prepared.initial_tail, 0]
-    } else {
-        vec![0]
-    };
+    let facts = prepared.facts.clone();
     let accepts: Accepts = {
-        let prepared = prepared.clone();
+        let facts = facts.clone();
         Arc::new(move |summary, through| {
             scale_tokens(
-                prepared
+                facts
                     .history
                     .retained_tokens(summary, through)
                     .saturating_add(overhead_tokens),
                 token_ratio,
             ) < scale_tokens(
-                prepared
-                    .history
-                    .input_tokens
-                    .saturating_add(overhead_tokens),
+                facts.history.input_tokens().saturating_add(overhead_tokens),
                 token_ratio,
             )
         })
     };
-    let mandatory = job.trigger.as_str() == Some("mandatory");
-    let mut live: Option<LiveState> = None;
-    let mut built = None;
-    let mut helper = input.generate;
-    for tail in tails {
-        let Some(state) = ({
-            let prepared = prepared.clone();
-            blocking(move || prepare_tail(&prepared, tail, mandatory)).await?
-        }) else {
-            continue;
+    let mut later = vec![0];
+    if facts.initial_tail > 0 {
+        later.push(facts.initial_tail);
+    }
+    let mut draft = Draft {
+        store: input.store.clone(),
+        preparation,
+        facts,
+        loaded: Mutex::new(Some(prepared)),
+        job,
+        session,
+        policy: *input.policy,
+        max_input_tokens,
+        token_ratio,
+        overhead_tokens,
+        accepts,
+        live_state: input.live_state,
+        ready: None,
+        later,
+        finished: Mutex::default(),
+    };
+    while draft.ready.is_none() {
+        let Some(tail) = draft.later.pop() else {
+            return Err(Failure::ContextLimitUnresolved);
         };
-        let state = Arc::new(state);
-        let plan = Arc::new(Plan {
-            max_calls: input.policy.max_internal_passes,
-            max_bytes: input.policy.max_manifest_bytes.max(0) as usize,
-            max_input_tokens,
-            accepts: accepts.clone(),
-            required_skills: state.required_skills.clone(),
-            previous: prepared.previous.clone(),
-        });
-        let local = || {
-            let run = Run::new(state.clone(), plan.clone());
-            blocking(move || run.and_then(compaction_summary::generate_local))
+        draft.ready = draft.attempt(tail, &mut helper).await?;
+    }
+    Ok(draft)
+}
+
+impl Draft {
+    pub async fn current(&self, store: &Service) -> Result<Option<LosslessString>, Failure> {
+        let store = store.clone();
+        let session = self.job.session_id.clone();
+        let source = self.facts.source.clone();
+        blocking(move || {
+            let row = store
+                .client
+                .snapshot()?
+                .get::<KvTable>(&super::key(&source_key(&session)))?;
+            Ok::<_, ycoding_store::Error>(source_holds(row, &source).then_some(source))
+        })
+        .await?
+        .map_err(|_| Failure::MigrationFailed)
+    }
+
+    async fn attempt(
+        &self,
+        tail: usize,
+        helper: &mut Option<(Generate<'_>, Option<Rank<'_>>)>,
+    ) -> Result<Option<Attempt>, Failure> {
+        let Some(state) = self.tail(tail).await? else {
+            return Ok(None);
         };
+        let run = Run::new(state.clone(), self.plan(&state));
         let candidate = match helper.take() {
-            Some(attempt) => {
-                let Some(run) = Run::new(state.clone(), plan.clone()) else {
-                    continue;
+            Some((generate, rank)) => {
+                let Some(run) = run else {
+                    return Ok(None);
                 };
-                let deadline = (input.policy.timeout_seconds > 0).then(|| {
-                    std::time::Instant::now()
-                        + std::time::Duration::from_secs(input.policy.timeout_seconds as u64)
-                });
-                compaction_summary::generate(run, attempt, deadline).await?
+                let deadline = self.policy.helper_deadline(std::time::Instant::now());
+                compaction_summary::generate(run, generate, rank, deadline).await?
             }
-            None => local().await?,
+            None => blocking(move || run.and_then(compaction_summary::generate_local)).await?,
         };
-        let Some(candidate) = candidate else {
-            continue;
-        };
-        if live.is_none() {
-            let load = input.live_state.clone();
-            let session = session.clone();
-            live = Some(blocking(move || load(&session)).await??);
-        }
-        let required_texts = live
-            .as_ref()
-            .expect("live state loaded")
-            .required_texts
+        Ok(candidate.map(|candidate| (tail, candidate)))
+    }
+
+    /// Drops the messages; what is needed later is read again.
+    pub fn unload(&self) {
+        self.loaded
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+
+    async fn loaded(&self) -> Result<Arc<Prepared>, Failure> {
+        let present = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let finalized = {
-            let (state, plan) = (state.clone(), plan.clone());
-            blocking(move || {
-                compaction_summary::finalize(
-                    state.sources(),
-                    &plan.settings(required_texts),
-                    &candidate,
-                )
-            })
+        if let Some(prepared) = present {
+            return Ok(prepared);
+        }
+        let (store, job, session) = (self.store.clone(), self.job.clone(), self.session.clone());
+        let preparation = self.preparation.clone();
+        let prepared =
+            Arc::new(blocking(move || prepare(&store, &job, &session, preparation)).await??);
+        *self
+            .loaded
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(prepared.clone());
+        Ok(prepared)
+    }
+
+    async fn tail(&self, tail: usize) -> Result<Option<Arc<Tail>>, Failure> {
+        let prepared = self.loaded().await?;
+        let automatic = automatic(&self.job);
+        Ok(blocking(move || prepare_tail(&prepared, tail, automatic))
             .await?
+            .map(Arc::new))
+    }
+
+    fn plan(&self, state: &Tail) -> Arc<Plan> {
+        Arc::new(Plan {
+            max_calls: self.policy.max_internal_passes,
+            max_bytes: self.policy.max_manifest_bytes.max(0) as usize,
+            max_input_tokens: self.max_input_tokens,
+            accepts: self.accepts.clone(),
+            required_skills: state.required_skills.clone(),
+            previous: self.facts.previous.clone(),
+        })
+    }
+
+    pub async fn finish(&self) -> Result<Manifest, Failure> {
+        let live = {
+            let (load, session) = (self.live_state.clone(), self.session.clone());
+            blocking(move || load(&session)).await??
         };
-        if let Some(summary) = finalized {
-            built = Some((tail, state, summary));
-            break;
+        let kept = self
+            .finished
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .filter(|finished| finished.required_texts == live.required_texts);
+        let finished = match kept {
+            Some(finished) => finished,
+            None => {
+                let finished = self.checked(&live.required_texts).await?;
+                *self
+                    .finished
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(finished.clone());
+                finished
+            }
+        };
+        let (job, facts) = (self.job.clone(), self.facts.clone());
+        let scale = TokenScale {
+            ratio: self.token_ratio,
+            overhead_tokens: self.overhead_tokens,
+        };
+        blocking(move || {
+            validate(
+                &facts,
+                &job,
+                finished.tail,
+                &finished.last,
+                live,
+                &finished.summary,
+                scale,
+            )
+        })
+        .await?
+    }
+
+    async fn checked(&self, required_texts: &[String]) -> Result<Finished, Failure> {
+        let mut ready = self.ready.clone();
+        let mut later = self.later.clone();
+        loop {
+            let (tail, candidate) = match ready.take() {
+                Some(ready) => ready,
+                None => {
+                    let Some(tail) = later.pop() else {
+                        return Err(Failure::ContextLimitUnresolved);
+                    };
+                    ready = self.attempt(tail, &mut None).await?;
+                    continue;
+                }
+            };
+            let Some(state) = self.tail(tail).await? else {
+                continue;
+            };
+            let plan = self.plan(&state);
+            let last = Last {
+                message_id: state.last.message_id.clone(),
+                seq: state.last.terminal_seq,
+                digest: state.last.digest.clone(),
+            };
+            let required = required_texts.to_vec();
+            let summary = blocking(move || {
+                compaction_summary::finalize(state.sources(), &plan.settings(required), &candidate)
+            })
+            .await?;
+            if let Some(summary) = summary {
+                return Ok(Finished {
+                    required_texts: required_texts.to_vec(),
+                    tail,
+                    last,
+                    summary,
+                });
+            }
         }
     }
-    let Some((tail, state, summary)) = built else {
-        return Err(Failure::ContextLimitUnresolved);
-    };
-    let live = live.expect("live state loaded before finalization");
-    let job = job.clone();
-    blocking(move || {
-        validate(
-            &state.prepared,
-            &job,
-            tail,
-            &state.last,
-            live,
-            &summary,
-            TokenScale {
-                ratio: token_ratio,
-                overhead_tokens,
-            },
-        )
-    })
-    .await?
+}
+
+type Binding = (
+    Option<LosslessString>,
+    Option<ycoding_schema::model::Ref>,
+    Option<ycoding_schema::session_event::ProfileBinding>,
+);
+
+fn binding(row: &ycoding_store::session::Session) -> Result<Binding, ycoding_store::Error> {
+    Ok((
+        row.agent.clone(),
+        row.model.as_ref().map(|model| model.domain()).transpose()?,
+        row.profile_binding
+            .as_ref()
+            .map(|binding| binding.domain())
+            .transpose()?,
+    ))
+}
+
+pub type GuardrailSequence = Arc<dyn Fn(&session::Id) -> Option<u64> + Send + Sync>;
+
+/// Holds the agent, model and profile read now and the protected state the manifest was built from.
+pub fn fence(
+    store: &Service,
+    id: &session::Id,
+    guardrails: GuardrailSequence,
+) -> Result<Fence, ycoding_store::Error> {
+    let owner = super::key(id.as_lossless());
+    let bound = store
+        .client
+        .snapshot()?
+        .get::<SessionTable>(&owner)?
+        .as_ref()
+        .map(binding)
+        .transpose()?;
+    let id = id.clone();
+    Ok(Arc::new(move |tx, manifest| {
+        let current = tx
+            .get::<SessionTable>(&owner)?
+            .as_ref()
+            .map(binding)
+            .transpose()?;
+        if current.is_none() || current != bound {
+            return Ok(false);
+        }
+        if let Some(entry) = manifest
+            .protected_state
+            .iter()
+            .find(|entry| entry.source == ProtectedStateSource::Guardrails)
+        {
+            let root = super::family::root(
+                &mut super::family::Reader::Transaction(tx),
+                id.as_lossless(),
+            )?
+            .and_then(|root| session::Id::new(root).ok());
+            let sequence = root.and_then(|root| guardrails(&root));
+            if sequence.and_then(|sequence| i64::try_from(sequence).ok())
+                != Some(entry.revision.get())
+            {
+                return Ok(false);
+            }
+        }
+        super::live_state::unchanged_in(tx, &id, &manifest.protected_state)
+    }))
+}
+
+fn automatic(job: &Job) -> bool {
+    job.trigger.as_str() != Some("manual")
 }
 
 struct TokenScale {
@@ -516,19 +838,19 @@ struct TokenScale {
 }
 
 fn validate(
-    prepared: &Prepared,
+    prepared: &Facts,
     job: &Job,
     tail: usize,
-    last: &Source,
+    last: &Last,
     live: LiveState,
     summary: &str,
     scale: TokenScale,
 ) -> Result<Manifest, Failure> {
-    let summary_through = last.terminal_seq;
+    let summary_through = last.seq;
     let input_tokens = scale_tokens(
         prepared
             .history
-            .input_tokens
+            .input_tokens()
             .saturating_add(scale.overhead_tokens),
         scale.ratio,
     );
@@ -559,6 +881,10 @@ fn validate(
             retained_tokens,
         });
     }
+    let items = match prepared.recent.len().checked_sub(tail + 1) {
+        Some(first) => prepared.recent[first..].to_vec(),
+        None => Vec::from_iter(prepared.covered.clone()),
+    };
     let covered_through = CoveredThrough {
         message_id: message_id(&job.requested_through_message_id),
         seq: NonNegativeInt::new(job.requested_through_seq)
@@ -567,15 +893,15 @@ fn validate(
     let evidence = RuntimeEvidence {
         base_context_revision: job.base_context_revision,
         covered_through: covered_through.clone(),
-        items: prepared.items.clone(),
         settlements: Vec::new(),
         authorities: Vec::new(),
         resource_authorities: Vec::new(),
         tool_results: Vec::new(),
-        recent_tail: prepared.items[prepared.items.len() - tail..]
+        recent_tail: items[items.len() - tail..]
             .iter()
             .map(context_manifest::selector)
             .collect(),
+        items,
         protected_targets: Vec::new(),
         provider_links: Vec::new(),
         protected_state: Vec::new(),
@@ -628,24 +954,13 @@ fn validate(
 fn select_tail(
     uncovered: &[&ContextItem],
     is_team_view: &[bool],
-    trigger: Option<&str>,
     keep_recent_messages: i64,
-    context_window: i64,
-    target_max_input_tokens: i64,
+    target: i64,
+    overhead: i64,
     token_ratio: f64,
 ) -> usize {
-    if trigger == Some("mandatory") {
-        return 0;
-    }
     let max_tail = (keep_recent_messages.max(0) as usize).min(uncovered.len().saturating_sub(1));
-    if max_tail == 0 || (context_window <= 0 && target_max_input_tokens <= 0) {
-        return max_tail;
-    }
-    let tail_budget = if context_window > 0 {
-        context_window * TAIL_BUDGET_PERCENT / 100
-    } else {
-        target_max_input_tokens * TAIL_BUDGET_PERCENT / 70
-    };
+    let tail_budget = (target / 2).min(target - target / 4 - overhead);
     let mut kept_tokens = 0_i64;
     let mut kept = 0_usize;
     let mut saw_team_view = false;
@@ -666,7 +981,7 @@ fn select_tail(
             scale_tokens(item.tokens.max(0), token_ratio)
         };
         let next = kept_tokens.saturating_add(item_tokens);
-        if kept > 0 && next > tail_budget {
+        if next > tail_budget {
             break;
         }
         kept_tokens = next;
@@ -675,44 +990,16 @@ fn select_tail(
     kept
 }
 
-fn rows_through(
-    snapshot: &Snapshot,
-    job: &Job,
-) -> Result<Vec<ycoding_store::session::Message>, ycoding_store::Error> {
-    let mut rows = Vec::new();
-    let mut after = None;
-    loop {
-        let page = ycoding_store::session::messages(
-            snapshot,
-            &job.session_id,
-            Bound::Unbounded,
-            Bound::Included(job.requested_through_seq),
-            IndexOrder::Ascending,
-            after.as_ref(),
-            128,
-        )?;
-        let Some(last) = page.last() else {
-            return Ok(rows);
-        };
-        after = Some(last.cursor.clone());
-        rows.extend(page.into_iter().map(|entry| entry.record));
-    }
-}
-
 fn message_id(id: &LosslessString) -> session_message::Id {
     session_message::Id::new(id.to_utf8().unwrap_or_default())
         .expect("stored message identities are valid")
-}
-
-fn text(value: &LosslessString) -> String {
-    value.to_utf8().unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::History;
     use crate::session::context_pressure::estimate_json;
-    use ycoding_schema::{JsonValue, parse_json};
+    use ycoding_schema::{DomainDecode, JsonValue, parse_json};
 
     #[test]
     fn retained_tokens_match_the_serialized_array_estimate_for_every_boundary() {
@@ -724,28 +1011,31 @@ mod tests {
             r#"{"data":"data:text/plain;base64,AAAA","x":"😀"}"#,
         ]
         .map(|text| parse_json(text).unwrap());
-        let entries = [(3, 0), (1, 1), (4, 2), (2, 3), (5, 4)]
+        let entries = [(1, 1), (2, 3), (3, 0), (4, 2), (5, 4)]
             .map(|(seq, index): (i64, usize)| (seq, values[index].clone()));
-        let history = History::new(
-            entries
-                .iter()
-                .map(|(seq, value)| (*seq, value.clone(), false)),
-        );
+        let measured = |keep: usize| {
+            let mut history = History::new(keep);
+            for (seq, value) in &entries {
+                history.push(*seq, super::json_units(value), false);
+            }
+            history
+        };
+        let history = measured(5);
         let everything = JsonValue::Array(entries.iter().map(|(_, value)| value.clone()).collect());
-        assert_eq!(history.input_tokens, estimate_json(&everything));
+        assert_eq!(history.input_tokens(), estimate_json(&everything));
+        assert_eq!(measured(2).input_tokens(), history.input_tokens());
         assert_eq!(
-            History::new(std::iter::empty()).input_tokens,
+            History::new(1).input_tokens(),
             estimate_json(&JsonValue::Array(Vec::new()))
         );
         let checkpoint = parse_json(r#"{"text":"checkpoint ✓","id":"msg_compaction_0"}"#).unwrap();
         for through in 0..=6 {
             let mut expected = vec![checkpoint.clone()];
-            let mut retained = entries
+            let retained = entries
                 .iter()
                 .filter(|(seq, _)| *seq > through)
                 .cloned()
                 .collect::<Vec<_>>();
-            retained.sort_by_key(|(seq, _)| *seq);
             expected.extend(retained.into_iter().map(|(_, value)| value));
             assert_eq!(
                 history.retained_with(&checkpoint, through),
@@ -753,5 +1043,60 @@ mod tests {
                 "through {through}"
             );
         }
+        assert_eq!(
+            measured(2).retained_with(&checkpoint, 3),
+            history.retained_with(&checkpoint, 3)
+        );
+    }
+
+    #[test]
+    fn large_recent_messages_are_folded_before_they_exceed_the_budget() {
+        let mut material = super::Material {
+            keep: 1_001,
+            fold_bytes: super::UNLIMITED_FOLD_BYTES,
+            rows: 0,
+            recent: Default::default(),
+            sources: Default::default(),
+            bytes: 0,
+            peak: 0,
+            memory: None,
+        };
+        let mut largest = 0;
+        let data = parse_json(&format!(
+            r#"{{"type":"synthetic","id":"msg_long","text":"{}","time":{{"created":1}}}}"#,
+            "word ".repeat(2_000)
+        ))
+        .unwrap();
+        let message = super::session_message::Info::decode(&data).unwrap();
+        let source =
+            super::Source::new(message.id().clone(), 0, "synthetic", Some(&message), &data);
+        for seq in 0..2_000 {
+            let id = super::session_message::Id::new(format!("msg_{seq}")).unwrap();
+            let mut source = source.clone();
+            source.message_id = id.clone();
+            source.terminal_seq = seq;
+            largest = largest.max(source.bytes());
+            let item = super::ContextItem {
+                message_id: id,
+                position: seq,
+                terminal_seq: seq,
+                input_kind: "synthetic".into(),
+                digest: String::new(),
+                tokens: 1,
+                dependency_group: None,
+                tool_call: None,
+                kind: super::ContextItemKind::Message,
+                ordinal: 0,
+                part_kind: String::new(),
+                execution_group: String::new(),
+                intermediate_kind: None,
+            };
+            assert!(material.push(item, false, source).is_ok());
+            assert!(material.bytes <= super::SOURCE_BYTES);
+        }
+        assert!(material.peak <= super::SOURCE_BYTES + largest);
+        assert!(material.sources.len() < 2_000);
+        assert_eq!(material.sources.back().unwrap().terminal_seq, 1_999);
+        assert!(material.memory.is_some());
     }
 }

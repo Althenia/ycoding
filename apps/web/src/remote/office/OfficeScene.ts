@@ -426,7 +426,7 @@ export class OfficeScene extends Phaser.Scene {
       placed.push(choice)
       objects.label.setPosition(choice.left + 19 * scale, choice.top + 4 * scale)
       const color = frame.actor.status === "attention" ? 0xe6b15b : frame.actor.status === "failed" ? 0xd77176
-        : ["working", "tool", "thinking", "compacting"].includes(frame.actor.status) ? 0x49bc88 : 0x9ba9b2
+        : ["working", "tool", "thinking"].includes(frame.actor.status) ? 0x49bc88 : 0x9ba9b2
       objects.labelPlate.clear().fillStyle(0x1e2934, 0.94).fillRoundedRect(choice.left, choice.top, width, height, 6 * scale)
         .fillStyle(color).fillCircle(choice.left + 10 * scale, choice.top + height / 2, 3 * scale)
     }

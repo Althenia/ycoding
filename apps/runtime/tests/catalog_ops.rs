@@ -236,6 +236,46 @@ async fn catalog_queries_read_only_profiles_for_the_resolved_providers() {
 }
 
 #[compio::test]
+async fn model_list_names_configured_models_only_to_a_peer_on_this_contract() {
+    bounded(async {
+        let mut catalog = base_catalog();
+        catalog
+            .configure(&[parse_json(r#"{"providers":{"fixture":{"models":{"own":{}}}}}"#).unwrap()])
+            .unwrap();
+        let services = settings(fixture(catalog.clone(), task(Ok(()))), None);
+        let request = || v5::ModelListRequest {
+            additions: None,
+            query: query("/project", None),
+        };
+        let server = start(
+            settings(fixture(catalog, task(Ok(()))), None),
+            standard().unwrap(),
+        )
+        .await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let current: v5::ModelListResult = ask(
+            &mut client,
+            "model.list",
+            location_scope("/project"),
+            request(),
+        )
+        .await;
+        assert_eq!(current.configured.len(), 1);
+        let older: v5::ModelListResult = support::older_peer(
+            services,
+            "model.list",
+            location_scope("/project"),
+            request(),
+        )
+        .await;
+        assert!(older.configured.is_empty());
+        assert_eq!(older.data.items.len(), current.data.items.len());
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
 async fn location_catalogs_preserve_provider_model_fields_and_private_values_stay_local() {
     bounded(async {
         let mut second = base_catalog();
@@ -317,6 +357,7 @@ async fn location_catalogs_preserve_provider_model_fields_and_private_values_sta
             "model.list",
             location_scope("/project"),
             v5::ModelListRequest {
+                additions: None,
                 query: query("/project", None),
             },
         )
@@ -338,6 +379,7 @@ async fn location_catalogs_preserve_provider_model_fields_and_private_values_sta
             "model.list",
             location_scope("/project/team"),
             v5::ModelListRequest {
+                additions: None,
                 query: query("/project/team", None),
             },
         )
@@ -348,6 +390,7 @@ async fn location_catalogs_preserve_provider_model_fields_and_private_values_sta
             "model.list",
             location_scope("/project"),
             v5::ModelListRequest {
+                additions: None,
                 query: query("/project/team", None),
             },
         )
@@ -475,6 +518,7 @@ async fn local_model_list_groups_typed_speeds_without_changing_route_ids() {
             "model.list",
             location_scope("/project"),
             v5::ModelListRequest {
+                additions: None,
                 query: query("/project", None),
             },
         )
@@ -1096,6 +1140,7 @@ async fn refresh_publishes_a_shared_catalog_snapshot_without_blocking_reads() {
                 "model.list",
                 location_scope("/project"),
                 v5::ModelListRequest {
+                    additions: None,
                     query: query("/project", None),
                 },
             )
@@ -1109,6 +1154,7 @@ async fn refresh_publishes_a_shared_catalog_snapshot_without_blocking_reads() {
             "model.list",
             location_scope("/project"),
             v5::ModelListRequest {
+                additions: None,
                 query: query("/project", None),
             },
         )
@@ -1163,6 +1209,7 @@ async fn initialization_has_a_bounded_typed_timeout_and_catalog_identity_is_enfo
             "model.list",
             location_scope("/project"),
             v5::ModelListRequest {
+                additions: None,
                 query: query("/project", None),
             },
         )
@@ -1178,6 +1225,7 @@ async fn initialization_has_a_bounded_typed_timeout_and_catalog_identity_is_enfo
             "model.list",
             location_scope("/project"),
             v5::ModelListRequest {
+                additions: None,
                 query: query("/project", None),
             },
         )

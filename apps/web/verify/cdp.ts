@@ -125,19 +125,58 @@ export const cdpResponses = {
   },
 }
 
-export async function launchBrowser(executable: string, width: number, height: number, options: { readonly scrollbars?: boolean; readonly profile?: string; readonly replyDeadline?: number } = {}) {
-  browserVersion(executable)
+export const settleLimit = 60_000
+export const caseLimit = 240_000
+
+export async function settled(check: () => Promise<unknown>, failure: () => string | Promise<string>) {
+  const deadline = Date.now() + settleLimit
+  while (!await check()) {
+    if (Date.now() >= deadline) throw new Error(await failure())
+    await Bun.sleep(40)
+  }
+}
+
+export const until = (page: { readonly evaluate: (expression: string) => Promise<unknown> }, expression: string) =>
+  settled(() => page.evaluate(expression), () => `Page did not settle within ${settleLimit}ms: ${expression}`)
+
+export const serving = (url: string) =>
+  settled(() => fetch(url).then((response) => response.ok, () => false), () => `Vite did not start within ${settleLimit}ms: ${url}`)
+
+export async function launchBrowser(executable: string, width: number, height: number, options: { readonly scrollbars?: boolean; readonly profile?: string; readonly replyDeadline?: number; readonly env?: Record<string, string>; readonly startDeadline?: number } = {}) {
+  browserVersion(executable, options.env)
   const profile = options.profile ?? mkdtempSync(join(tmpdir(), "ycoding-web-verify-"))
-  const child = spawn(executable, ["--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--disable-gpu", "--enable-unsafe-swiftshader", ...(options.scrollbars ? [] : ["--hide-scrollbars"]), "about:blank"], { stdio: ["ignore", "pipe", "pipe"] })
-  const endpoint = await devtoolsEndpoint(child).catch((error: unknown) => {
-    child.kill("SIGKILL")
-    if (options.profile === undefined) rmSync(profile, { recursive: true, force: true })
-    throw error
+  const child = spawn(executable, ["--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--use-mock-keychain", "--disable-gpu", "--enable-unsafe-swiftshader", ...(options.scrollbars ? [] : ["--hide-scrollbars"]), "about:blank"], { stdio: ["ignore", "pipe", "pipe"], env: options.env })
+  const ended = new Promise<boolean>((resolve) => {
+    child.once("exit", () => resolve(true))
+    child.once("error", () => { if (child.pid === undefined) resolve(true) })
   })
-  const socket = new WebSocket(endpoint)
-  await new Promise<void>((resolve, reject) => {
-    socket.addEventListener("open", () => resolve(), { once: true })
-    socket.addEventListener("error", () => reject(new Error("Chrome DevTools connection failed")), { once: true })
+  const end = async () => {
+    child.kill("SIGKILL")
+    if (!await Promise.race([ended, Bun.sleep(10_000).then(() => false)]))
+      throw Object.assign(new Error(`Chrome (PID ${child.pid}) did not end, so its profile stays at ${profile}`), { name: "Uncertain" })
+    if (options.profile === undefined) rmSync(profile, { recursive: true, force: true })
+  }
+  const connect = async () => {
+    const limit = options.startDeadline ?? 90_000
+    const deadline = Date.now() + limit
+    const within = <T>(failure: string, work: Promise<T>) => {
+      const late = Promise.withResolvers<never>()
+      const timer = setTimeout(() => late.reject(new Error(`${failure} within ${limit}ms`)), Math.max(0, deadline - Date.now()))
+      return Promise.race([work, late.promise]).finally(() => clearTimeout(timer))
+    }
+    const socket = new WebSocket(await within("Chrome reported no DevTools endpoint", devtoolsEndpoint(child)))
+    await within("The DevTools connection was not opened", new Promise<void>((resolve, reject) => {
+      socket.addEventListener("open", () => resolve(), { once: true })
+      socket.addEventListener("error", () => reject(new Error("Chrome DevTools connection failed")), { once: true })
+    })).catch((error: unknown) => {
+      socket.close()
+      throw error
+    })
+    return socket
+  }
+  const socket = await connect().catch(async (error: unknown) => {
+    await end()
+    throw error
   })
   let next = 0
   const pending = new Map<number, Pending>()
@@ -170,7 +209,7 @@ export async function launchBrowser(executable: string, width: number, height: n
         return
       }
       const id = ++next
-      const deadline = options.replyDeadline ?? 20_000
+      const deadline = options.replyDeadline ?? 60_000
       const timer = setTimeout(() => {
         pending.delete(id)
         reject(new Error(`${method}: no reply from Chrome within ${deadline}ms ${String(params.expression ?? params.type ?? "").slice(0, 200)}`))
@@ -352,8 +391,7 @@ export async function launchBrowser(executable: string, width: number, height: n
         await Promise.race([exited, Bun.sleep(10_000)])
       }
       socket.close()
-      child.kill("SIGKILL")
-      if (options.profile === undefined) rmSync(profile, { recursive: true, force: true })
+      await end()
     },
   }
 }
@@ -361,15 +399,19 @@ export async function launchBrowser(executable: string, width: number, height: n
 function devtoolsEndpoint(child: ReturnType<typeof spawn>): Promise<string> {
   return new Promise((resolve, reject) => {
     let stderr = ""
-    child.stderr!.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString()
+    const read = (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString()).slice(-65_536)
       if (stderr.includes("sandbox initialization failed") || stderr.includes("Failed to initialize sandbox")) {
         reject(new Error("Chrome could not initialize its sandbox. Run the browser check in a shell that supports Chrome subprocesses."))
         return
       }
-      const match = stderr.match(/DevTools listening on (ws:\/\/\S+)/)
-      if (match) resolve(match[1]!)
-    })
+      const match = stderr.match(/DevTools listening on (ws:\/\/\S+)\s/)
+      if (!match) return
+      child.stderr!.off("data", read)
+      child.stderr!.resume()
+      resolve(match[1]!)
+    }
+    child.stderr!.on("data", read)
     child.once("error", (error) => reject(new Error(`Chrome did not start: ${error.message}`)))
     child.once("exit", (code) => reject(new Error(`Chrome exited before DevTools was ready (${code})`)))
   })

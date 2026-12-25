@@ -40,7 +40,7 @@ fn command_arguments_preserve_positions_quotes_images_and_raw_arguments() {
 }
 
 #[test]
-fn model_switch_fit_boundary_excludes_output_reservation_and_preserves_blocked_metrics() {
+fn a_model_switch_needs_room_below_the_send_limit_and_reports_the_missing_reduction() {
     let current =
         model::Ref::decode(&parse_json(r#"{"providerID":"p","id":"large"}"#).unwrap()).unwrap();
     let target =
@@ -48,11 +48,11 @@ fn model_switch_fit_boundary_excludes_output_reservation_and_preserves_blocked_m
     let messages = vec![llm::Message::user("context")];
     let size = model_switch::estimate(&messages);
     assert_eq!(
-        model_switch::decide(Some(&current), &target, &messages, size),
+        model_switch::decide_tokens(Some(&current), &target, size, size + 1),
         model_switch::Outcome::Switched
     );
     let model_switch::Outcome::Blocked(blocked) =
-        model_switch::decide(Some(&current), &target, &messages, size - 1)
+        model_switch::decide_tokens(Some(&current), &target, size, size)
     else {
         panic!("must block outside the budget")
     };
@@ -61,7 +61,7 @@ fn model_switch_fit_boundary_excludes_output_reservation_and_preserves_blocked_m
     assert_eq!(blocked.current_model, current);
     assert_eq!(blocked.target_model, target);
     assert_eq!(
-        model_switch::decide(None, &target, &messages, 1),
+        model_switch::decide_tokens(None, &target, size, 1),
         model_switch::Outcome::Switched
     );
 }

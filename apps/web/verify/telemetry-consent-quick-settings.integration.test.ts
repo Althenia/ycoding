@@ -44,7 +44,7 @@ const open = async (query: string, hash: string, width: number, height: number, 
 
 const consentGeometryExpr = `JSON.stringify((() => {
   const consent = document.querySelector(".telemetry-consent")
-  const host = document.querySelector(".workspace__scroll")
+  const host = consent?.closest(".workspace")
   if (!consent || !host) return { present: false }
   const rect = consent.getBoundingClientRect()
   const hostRect = host.getBoundingClientRect()
@@ -244,11 +244,10 @@ describe("telemetry consent visibility, Quick settings #06, and Privacy #61", ()
         `JSON.stringify((() => {
           const grants = document.querySelector("#privacy-mac-grants")?.closest("section")?.textContent ?? ""
           const data = document.querySelector("#privacy-data-settings")?.closest("section")?.textContent ?? ""
-          const rules = document.querySelector("#permission-settings")?.closest("section")?.textContent ?? ""
           return {
             hasGrants: grants.includes("Accessibility") && grants.includes("Screen Recording") && grants.includes("Microphone"),
-            hasLocalMeasurements: data.includes("Save local measurements") && data.includes("Open diagnostics"),
-            hasSavedRules: rules.includes("Review saved rules"),
+            hasLocalMeasurements: data.includes("Save local measurements") && data.includes("Diagnostics"),
+            hasSavedRules: data.includes("Review saved rules"),
           }
         })())`,
       )
@@ -264,10 +263,12 @@ describe("telemetry consent visibility, Quick settings #06, and Privacy #61", ()
       "#settings/notice",
       1363,
       936,
-      `!!document.querySelector('#external-notification-settings') && !!document.querySelector('a[aria-label="Choose external notifications in Projects"]')`,
-      "External notifications section with Projects link",
+      `!!document.querySelector('.route-panel--active details > summary')`,
+      "Notifications More",
     )
     try {
+      await page.evaluate(`document.querySelectorAll('.route-panel--active details:not([open]) > summary').forEach(summary => summary.click())`)
+      for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('a[aria-label="Choose external notifications in Projects"]')`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`new Promise((resolve) => setTimeout(resolve, 150))`)
       const linkState = await readRecord(
         page,
@@ -316,4 +317,5 @@ describe("telemetry consent visibility, Quick settings #06, and Privacy #61", ()
       await page.close()
     }
   }, 60_000)
+
 })

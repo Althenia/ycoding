@@ -28,6 +28,7 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
+use ycoding_client::transcript::Place;
 
 pub const APP_VERSION: &str = match option_env!("YCODING_VERSION") {
     Some(version) => version,
@@ -42,10 +43,18 @@ pub enum ApplicationError {
     Workspace(#[from] WorkspaceError),
 }
 
+struct TranscriptCopy {
+    revision: Revision,
+    session_id: String,
+    markdown: String,
+}
+
 #[derive(Clone, Default)]
 struct Snapshot {
+    copy: Arc<Mutex<Option<TranscriptCopy>>>,
     state: Arc<Mutex<Arc<ui::State>>>,
     windows: Arc<Mutex<workspace::transcript_paging::Windows>>,
+    reader: Arc<Mutex<Option<(String, String)>>>,
     wake: Arc<Mutex<Option<async_channel::Sender<()>>>>,
 }
 
@@ -58,6 +67,62 @@ impl std::ops::Deref for Snapshot {
 }
 
 impl Snapshot {
+    fn finish_copy(
+        &self,
+        revision: Revision,
+        session_id: String,
+        outcome: std::io::Result<String>,
+    ) {
+        update(self, |state| {
+            let mut copy = lock(&self.copy);
+            *copy = None;
+            if state.connection.revision() != Some(revision)
+                || state.chat.selected_session.as_ref() != Some(&session_id)
+            {
+                state.notice = Some("The Session changed. Nothing was copied.".into());
+                return;
+            }
+            match outcome {
+                Ok(markdown) if !markdown.is_empty() => {
+                    *copy = Some(TranscriptCopy {
+                        revision,
+                        session_id,
+                        markdown,
+                    });
+                    state.notice = None;
+                }
+                Ok(_) => state.notice = Some("The conversation has no text to copy.".into()),
+                Err(error) => {
+                    let reason = crate::view::safe_text(&error.to_string())
+                        .chars()
+                        .take(384)
+                        .collect::<String>();
+                    state.notice = Some(format!("Could not copy the conversation: {reason}"))
+                }
+            }
+        });
+    }
+
+    fn take_copy(&self) -> Option<String> {
+        let state = lock(self);
+        let copy = lock(&self.copy).take()?;
+        (state.connection.revision() == Some(copy.revision)
+            && state.chat.selected_session.as_ref() == Some(&copy.session_id))
+        .then_some(copy.markdown)
+    }
+
+    /// The message the reader is at; none while the newest rows are followed.
+    fn reader(&self, session: &str) -> Option<String> {
+        lock(&self.reader)
+            .as_ref()
+            .filter(|(owner, _)| owner == session)
+            .map(|(_, message)| message.clone())
+    }
+
+    fn read_at(&self, session: &str, message: Option<String>) {
+        *lock(&self.reader) = message.map(|message| (session.to_owned(), message));
+    }
+
     fn edit<'a>(&self, state: &'a mut Arc<ui::State>) -> &'a mut ui::State {
         if let Some(wake) = lock(&self.wake).as_ref() {
             let _ = wake.try_send(());
@@ -94,6 +159,10 @@ impl Application for MeetingWindow {
     fn watch(&self, wake: async_channel::Sender<()>) -> bool {
         *lock(&self.snapshot.wake) = Some(wake);
         true
+    }
+
+    fn take_transcript_copy(&self) -> Option<String> {
+        self.snapshot.take_copy()
     }
 
     fn drain_attention(&self) -> (ui::Connection, Vec<Value>) {
@@ -321,6 +390,10 @@ impl Application for DesktopApplication {
         }
         *slot = Some(wake);
         true
+    }
+
+    fn take_transcript_copy(&self) -> Option<String> {
+        self.snapshot.take_copy()
     }
 
     fn drain_attention(&self) -> (ui::Connection, Vec<Value>) {
@@ -649,6 +722,7 @@ fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 const UPDATE_RECHECK: Duration = Duration::from_secs(4 * 60 * 60);
 const BUNDLE_RECHECK: Duration = Duration::from_secs(60);
+const SYSTEM_READ_LIMIT: Duration = Duration::from_secs(60);
 
 fn watch_bundle(jobs: &mut JoinSet<Job>, app: Option<PathBuf>, delay: Duration) {
     let Some(app) = app else {
@@ -764,6 +838,7 @@ struct View {
     active_reads: Reads,
     usage_force_refresh: bool,
     outbox: Vec<OutboxEntry>,
+    unsent: Option<crate::unsent::Store>,
     dot_outbox: Vec<DotOutboxEntry>,
     model_request: u64,
     composer_request: u64,
@@ -777,6 +852,8 @@ struct View {
     remote_read: Option<(u64, u64)>,
     remote_epoch: u64,
     remote_write: Option<RemoteWrite>,
+    copy_request: u64,
+    copy_job: Option<AbortHandle>,
     attachment_request: u64,
     pending_input_request: u64,
     pending_stops: HashSet<(Revision, String)>,
@@ -934,6 +1011,17 @@ struct RemoteWrite {
 }
 
 enum Job {
+    TranscriptCopy {
+        token: u64,
+        revision: Revision,
+        session_id: String,
+        outcome: std::io::Result<String>,
+    },
+    Branch {
+        connection: u64,
+        session: String,
+        branch: Option<String>,
+    },
     History(u64),
     Meeting(Box<crate::meeting::Reply>),
     VoiceIntegrations {
@@ -968,6 +1056,12 @@ enum Job {
         outcome: Result<crate::client::AttachmentAsset, WorkspaceError>,
     },
     Refresh(u64, Option<String>),
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(feature = "local-bundle")
+    ))]
+    TerminalUnfinished(String),
     RunSettled {
         revision: u64,
         session: String,
@@ -975,6 +1069,7 @@ enum Job {
         quiet: bool,
     },
     UsageClear(u64, Result<(), WorkspaceError>),
+    UsageRetry(u64, String, String),
     MoreTeam {
         revision: u64,
         master_id: String,
@@ -1007,8 +1102,16 @@ enum Job {
         revision: u64,
         generation: u64,
         session_id: String,
-        cursor: String,
-        outcome: Result<AtRevision<workspace::SessionData<workspace::Transcript>>, WorkspaceError>,
+        place: Place,
+        outcome:
+            Box<Result<AtRevision<workspace::SessionData<workspace::Transcript>>, WorkspaceError>>,
+    },
+    MessagePart {
+        revision: u64,
+        session_id: String,
+        message: String,
+        offset: u64,
+        outcome: Result<AtRevision<workspace::SessionData<ui::MessageSlice>>, WorkspaceError>,
     },
     Stop {
         revision: u64,
@@ -1104,6 +1207,11 @@ enum Job {
         session_id: String,
         change: ui::SessionManage,
         outcome: Result<ManagedJobOutcome, WorkspaceError>,
+    },
+    EndedSession {
+        revision: u64,
+        session_id: String,
+        removed: bool,
     },
     ListedArchive {
         revision: u64,
@@ -1329,7 +1437,12 @@ fn finish_team_shell_control(
 ) -> bool {
     let mut refresh = false;
     publish(workspace, snapshot, request.revision, |state| {
-        let error = outcome.as_ref().err().map(ToString::to_string);
+        let error = match &outcome {
+            Err(WorkspaceError::NotSent(reason)) if *reason == crate::team_control::SHELL_GONE => {
+                Some(crate::team_control::shell_gone_notice(&request.command))
+            }
+            _ => outcome.as_ref().err().map(ToString::to_string),
+        };
         if state.team_shell_controls.settle(request, outcome)
             && state.chat.selected_session.as_deref() == Some(request.master_id.as_str())
         {
@@ -1434,6 +1547,82 @@ async fn run(
 
 type WindowNotice = (Notice, Option<Arc<maitake_sync::semaphore::OwnedPermit>>);
 
+fn resend_kept(view: &mut View, snapshot: &Snapshot, revision: u64, backend: &str) {
+    let Some(store) = &view.unsent else {
+        return;
+    };
+    let resend = store.take(backend, true);
+    for message in resend.messages {
+        let draft = message.resend(revision);
+        let progress = workspace::DraftProgress::again(&draft, message.directory.clone());
+        view.outbox.push(OutboxEntry {
+            held: false,
+            draft,
+            progress,
+            in_flight: None,
+            admitted: false,
+            attempts: 0,
+            retry_at: None,
+        });
+    }
+    let shown = store.take(backend, false);
+    let elsewhere =
+        |message: &crate::unsent::Unsent| message.backend.as_deref().is_some_and(|b| b != backend);
+    update(snapshot, |state| {
+        state.unsent.retain(|message| {
+            if elsewhere(message) {
+                store.release(&message.id);
+            }
+            !elsewhere(message)
+        });
+        state.unsent.extend(shown.messages.iter().cloned());
+    });
+    let unreadable = [resend.unreadable, shown.unreadable].concat();
+    if !unreadable.is_empty() {
+        let notice = format!(
+            "A message saved on this Mac could not be read. Its file is kept: {}",
+            unreadable.join(", ")
+        );
+        update(snapshot, |state| state.notice = Some(notice));
+    }
+}
+
+pub(crate) fn session_folder(state: &ui::State, session: &str) -> Option<String> {
+    let listed = match &state.sessions {
+        ui::Read::Ready(page) => page.value.items.iter().find(|row| row.id == session),
+        _ => None,
+    };
+    state
+        .chat
+        .session
+        .as_ref()
+        .filter(|row| row.id == session)
+        .or(listed)
+        .and_then(|row| row.directory.clone())
+}
+
+fn show_refused(store: &Option<crate::unsent::Store>, snapshot: &Snapshot, id: &str) {
+    if let Some(message) = store.as_ref().and_then(|store| store.read(id).ok()) {
+        update(snapshot, |state| state.unsent.push(message));
+    }
+}
+
+fn forget_kept(store: &Option<crate::unsent::Store>, id: &str) {
+    if let Some(store) = store
+        && store.forget(id).is_err()
+    {
+        eprintln!("YCoding Desktop: a sent message could not be dropped from the kept ones");
+    }
+}
+
+fn keep_refused(store: &Option<crate::unsent::Store>, id: &str) {
+    if let Some(store) = store
+        && store.refuse(id).is_err()
+    {
+        eprintln!("YCoding Desktop: a refused message could not be kept as a draft");
+    }
+}
+
 async fn window_loop(
     workspace: Workspace,
     preferences_path: PathBuf,
@@ -1478,7 +1667,11 @@ async fn window_loop(
             jobs.spawn(async { Job::UpdateChecked(crate::updates::check(APP_VERSION).await) });
         }
     }
-    let mut view = View::default();
+    let mut view = View {
+        unsent: (!workspace.meeting_window)
+            .then(|| crate::unsent::Store::beside(&preferences_path)),
+        ..View::default()
+    };
     let mut pending_reads = Reads::default();
     let mut read_id = 0u64;
     let mut history_id = 0_u64;
@@ -1513,6 +1706,10 @@ async fn window_loop(
         }
     };
     loop {
+        if close_removed_chat(&mut view, &snapshot) {
+            pending_reads.rail = true;
+            pending_reads.page = true;
+        }
         if automatic_updates {
             let release = {
                 let state = lock(&snapshot);
@@ -1866,6 +2063,39 @@ async fn window_loop(
                             }
                         });
                     }
+                    Intent::CopyTranscript {
+                        revision,
+                        session_id,
+                    } => {
+                        if workspace.revision() != Some(revision)
+                            || view.selected.as_ref() != Some(&session_id)
+                        {
+                            update(&snapshot, |state| {
+                                state.notice =
+                                    Some("The Session changed. Nothing was copied.".into())
+                            });
+                            continue;
+                        }
+                        if let Some(job) = view.copy_job.take() {
+                            job.abort();
+                        }
+                        view.copy_request = view.copy_request.wrapping_add(1);
+                        let token = view.copy_request;
+                        update(&snapshot, |state| {
+                            *lock(&snapshot.copy) = None;
+                            state.notice = Some("Reading the whole conversation…".into());
+                        });
+                        let workspace = workspace.clone();
+                        view.copy_job = Some(jobs.spawn(async move {
+                            let outcome = workspace.copy_transcript(revision, &session_id).await;
+                            Job::TranscriptCopy {
+                                token,
+                                revision,
+                                session_id,
+                                outcome,
+                            }
+                        }));
+                    }
                     Intent::ExportAttachment {
                         revision,
                         session_id,
@@ -2044,6 +2274,7 @@ async fn window_loop(
                     Intent::Show(page) => {
                         view.cancel_refresh(&mut pending_reads);
                         update(&snapshot, |state| {
+                            state.branches.clear();
                             if state.page == ui::Page::Projects || page == ui::Page::Projects {
                                 state.project_home.invalidate();
                             }
@@ -2058,6 +2289,7 @@ async fn window_loop(
                             state.project_board = None;
                             state.workspace = ui::Read::Unavailable;
                             state.usage_clear_confirm = None;
+                            state.usage_retries.clear();
                         });
                         pending_reads.page = true;
                         pending_reads.cost |= page == ui::Page::Chat;
@@ -2101,6 +2333,26 @@ async fn window_loop(
                             }
                             Control::CancelClear => {
                                 update(&snapshot, |state| state.usage_clear_confirm = None);
+                                continue;
+                            }
+                            Control::RetryIncident(target) => {
+                                let Some(revision) = workspace.revision() else {
+                                    continue;
+                                };
+                                let mut admitted = false;
+                                update(&snapshot, |state| {
+                                    admitted = crate::usage::admit_retry(state, revision, target);
+                                });
+                                if admitted {
+                                    let work = workspace.clone();
+                                    let target = target.clone();
+                                    jobs.spawn(async move {
+                                        let note =
+                                            crate::usage::retry_incident(&work, revision, &target)
+                                                .await;
+                                        Job::UsageRetry(revision, target.request, note)
+                                    });
+                                }
                                 continue;
                             }
                             _ => {}
@@ -2174,10 +2426,63 @@ async fn window_loop(
                         cursor = Some((revision, next));
                         pending_reads.rail = true;
                     }
+                    Intent::ReadTranscript {
+                        revision,
+                        session_id,
+                        message,
+                    } => {
+                        if workspace.revision() != Some(revision) {
+                            continue;
+                        }
+                        let follows = message.is_none();
+                        snapshot.read_at(&session_id, message);
+                        if follows
+                            && follow_transcript(
+                                &snapshot,
+                                &view.live_overlay,
+                                revision,
+                                &session_id,
+                            )
+                        {
+                            pending_reads.transcript = true;
+                        }
+                    }
+                    Intent::ReadMessagePart {
+                        revision,
+                        session_id,
+                        message,
+                        offset,
+                    } => {
+                        if workspace.revision() != Some(revision) {
+                            continue;
+                        }
+                        let mut state = lock(&snapshot);
+                        if !claim_message_part(
+                            snapshot.edit(&mut state),
+                            revision,
+                            &session_id,
+                            &message,
+                        ) {
+                            continue;
+                        }
+                        drop(state);
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome =
+                                workspace.message_part(&session_id, &message, offset).await;
+                            Job::MessagePart {
+                                revision,
+                                session_id,
+                                message,
+                                offset,
+                                outcome,
+                            }
+                        });
+                    }
                     Intent::MoreTranscript {
                         revision,
                         session_id,
-                        cursor,
+                        place,
                     } => {
                         if workspace.revision() != Some(revision) {
                             continue;
@@ -2187,7 +2492,7 @@ async fn window_loop(
                             snapshot.edit(&mut state),
                             revision,
                             &session_id,
-                            &cursor,
+                            &place,
                         ) else {
                             continue;
                         };
@@ -2198,13 +2503,13 @@ async fn window_loop(
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let outcome =
-                                workspace.transcript_page(&session_id, Some(&cursor)).await;
+                                workspace.transcript_page(&session_id, place.clone()).await;
                             Job::MoreTranscript {
                                 revision,
                                 generation,
                                 session_id,
-                                cursor,
-                                outcome,
+                                place,
+                                outcome: Box::new(outcome),
                             }
                         });
                     }
@@ -2950,11 +3255,13 @@ async fn window_loop(
                         });
                     }
                     Intent::ToggleProjectBoard(ref target)
+                    | Intent::ReadProjectBoard(ref target)
                     | Intent::RetryProjectBoard(ref target) => {
                         if workspace.revision() != Some(target.revision) {
                             continue;
                         }
                         let retry = matches!(intent, Intent::RetryProjectBoard(_));
+                        let toggle = matches!(intent, Intent::ToggleProjectBoard(_));
                         let mut load = false;
                         update(&snapshot, |state| {
                             if !target.matches(state) {
@@ -2970,13 +3277,19 @@ async fn window_loop(
                             {
                                 return;
                             }
-                            if !retry && existing.is_some() {
-                                state.project_board = None;
+                            let open = existing.map(|board| board.open);
+                            if !retry && open.is_some() {
+                                if toggle && open == Some(true) {
+                                    state.project_board = None;
+                                } else if toggle && let Some(board) = &mut state.project_board {
+                                    board.open = true;
+                                }
                                 return;
                             }
                             state.project_board = Some(ui::ProjectBoardRead {
                                 target: target.clone(),
                                 read: ui::Read::Loading,
+                                open: open.unwrap_or(toggle),
                             });
                             load = true;
                         });
@@ -3262,7 +3575,10 @@ async fn window_loop(
                         view.cancel_artifact();
                         view.cancel_artifact_save();
                         view.cancel_refresh(&mut pending_reads);
-                        view.model_request = view.model_request.wrapping_add(1);
+                        let reopened = view.dot_thread.as_deref() == Some(thread_id.as_str());
+                        if !reopened {
+                            view.model_request = view.model_request.wrapping_add(1);
+                        }
                         if let Some(previous) = view.selected.take() {
                             lock(&view.live_overlay).clear_session(&previous);
                         }
@@ -3271,7 +3587,9 @@ async fn window_loop(
                             clear_chat(state);
                             clear_session_action(state);
                             state.page = ui::Page::Chat;
-                            state.models = ui::Read::Unavailable;
+                            if !reopened {
+                                state.models = ui::Read::Unavailable;
+                            }
                             let summary = crate::view::visible(&state.dot_threads, Some(revision))
                                 .and_then(|items| {
                                     items
@@ -3533,7 +3851,10 @@ async fn window_loop(
                         view.cancel_artifact();
                         view.cancel_artifact_save();
                         view.cancel_refresh(&mut pending_reads);
-                        view.model_request = view.model_request.wrapping_add(1);
+                        let reopened = view.selected.is_none() && view.dot_thread.is_none();
+                        if !reopened {
+                            view.model_request = view.model_request.wrapping_add(1);
+                        }
                         if let Some(previous) = view.selected.take() {
                             lock(&view.live_overlay).clear_session(&previous);
                         }
@@ -3554,7 +3875,9 @@ async fn window_loop(
                             clear_session_action(state);
                             state.dot_thread = None;
                             state.page = ui::Page::Chat;
-                            state.models = ui::Read::Unavailable;
+                            if !reopened {
+                                state.models = ui::Read::Unavailable;
+                            }
                         });
                         sync_chat_outbox(&view, &snapshot);
                         pending_reads.chat = true;
@@ -3852,6 +4175,30 @@ async fn window_loop(
                             });
                         }
                     }
+                    Intent::ReadBranch {
+                        connection,
+                        session,
+                    } => {
+                        if workspace.revision() != Some(connection)
+                            || lock(&snapshot).branches.contains_key(&session)
+                        {
+                            continue;
+                        }
+                        update(&snapshot, |state| {
+                            state.branches.insert(session.clone(), ui::Branch::Reading);
+                        });
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let branch =
+                                crate::files::session_branch(&workspace, connection, &session)
+                                    .await;
+                            Job::Branch {
+                                connection,
+                                session,
+                                branch,
+                            }
+                        });
+                    }
                     Intent::Scenario(change) => {
                         let fence =
                             crate::scenario_sync::Fence::new(&view.scenario_epoch, change.epoch);
@@ -4121,6 +4468,9 @@ async fn window_loop(
                                 ui::SessionManage::StopGoal { text, status } => {
                                     SessionChange::StopGoal { text, status }
                                 }
+                                ui::SessionManage::CompleteGoal { text, status } => {
+                                    SessionChange::CompleteGoal { text, status }
+                                }
                                 ui::SessionManage::SetGoal {
                                     text,
                                     previous,
@@ -4255,7 +4605,7 @@ async fn window_loop(
                         retry_held_outbox_entry(&mut view, &snapshot, &id);
                     }
                     Intent::Send(mut draft) => {
-                        if draft.text.trim().is_empty()
+                        if ui::blank_message(&draft.text, draft.images.len())
                             || view
                                 .outbox
                                 .iter()
@@ -4269,16 +4619,26 @@ async fn window_loop(
                         if reject_if_stale_at_consumption(&snapshot, current_revision, &draft) {
                             continue;
                         }
-                        if matches!(draft.target, ui::DraftTarget::New { .. })
+                        let restored = view
+                            .unsent
+                            .as_ref()
+                            .is_some_and(|store| store.read(&draft.ids.message_id).is_ok());
+                        let mut joined = None;
+                        if let ui::DraftTarget::New { directory, .. } = &draft.target
+                            && !restored
                             && view.selected.is_none()
                             && let Some(existing_new_session) = view
                                 .outbox
                                 .iter()
                                 .find(|entry| {
-                                    matches!(entry.draft.target, ui::DraftTarget::New { .. })
+                                    matches!(&entry.draft.target, ui::DraftTarget::New {
+                                        directory: other,
+                                        ..
+                                    } if other == directory)
                                 })
                                 .map(|entry| entry.draft.ids.session_id.clone())
                         {
+                            joined = directory.clone();
                             draft.ids.session_id = existing_new_session;
                             draft.target = ui::DraftTarget::Existing;
                         }
@@ -4328,6 +4688,42 @@ async fn window_loop(
                             images: draft.images.clone(),
                             pastes: draft.pastes.clone(),
                         });
+                        if let Some(store) = &view.unsent {
+                            let mut record = crate::unsent::Unsent::from_draft(
+                                &draft,
+                                Some(preferences.selection().backend_key()),
+                            );
+                            if matches!(draft.target, ui::DraftTarget::Existing) {
+                                progress.written_in =
+                                    session_folder(&lock(&snapshot), &draft.ids.session_id);
+                                record.directory = progress.written_in.clone().or(joined);
+                            }
+                            let elsewhere = store.read(&record.id).is_ok_and(|kept| {
+                                kept.backend.is_some() && kept.backend != record.backend
+                            });
+                            let another_owner = store.owned_elsewhere(&record);
+                            if store.keep_sent(&record).is_err() {
+                                let mut ids = draft.ids.clone();
+                                if matches!(draft.target, ui::DraftTarget::New { .. }) {
+                                    ids.session_id = String::new();
+                                }
+                                return_send(
+                                    &snapshot,
+                                    &draft,
+                                    ids,
+                                    if elsewhere {
+                                        "Not sent: this draft belongs to another server.".into()
+                                    } else if another_owner {
+                                        "Not sent: the saved copy of this draft names another folder or Session, and it was left as it is."
+                                            .into()
+                                    } else {
+                                        "Not sent: this message could not be saved on this Mac."
+                                            .into()
+                                    },
+                                );
+                                continue;
+                            }
+                        }
                         set_send(&snapshot, &draft, ui::SendOutcome::Pending);
                         view.outbox.push(OutboxEntry {
                             held: false,
@@ -4404,6 +4800,7 @@ async fn window_loop(
                         view.runs = Default::default();
                         update(&snapshot, |state| {
                             clear_meshes(state);
+                            state.branches.clear();
                             state.attention_events.clear();
                             state.session_tool = None;
                             state.inspector = None;
@@ -4436,9 +4833,23 @@ async fn window_loop(
                             && let Some(installed) = rollback_target.take()
                         {
                             jobs.spawn(async move {
-                                crate::updates::cleanup_verified_rollback(&installed, APP_VERSION)
-                                    .await;
-                                Job::Connection
+                                match crate::updates::finish_abandoned_install(
+                                    &installed,
+                                    APP_VERSION,
+                                )
+                                .await
+                                {
+                                    Ok(false) => {
+                                        crate::updates::cleanup_verified_rollback(
+                                            &installed,
+                                            APP_VERSION,
+                                        )
+                                        .await;
+                                        Job::Connection
+                                    }
+                                    Ok(true) => Job::Connection,
+                                    Err(message) => Job::TerminalUnfinished(message),
+                                }
                             });
                         }
                         restoring = false;
@@ -4477,6 +4888,12 @@ async fn window_loop(
                             }
                             entry.retry_at = None;
                         }
+                        resend_kept(
+                            &mut view,
+                            &snapshot,
+                            ready.revision,
+                            &preferences.selection().backend_key(),
+                        );
                         connection_ready(
                             &mut view,
                             &snapshot,
@@ -4554,6 +4971,17 @@ async fn window_loop(
                                     update(&snapshot, |state| {
                                         state.notice = Some(SESSION_TRACK_ENDED.into());
                                     });
+                                    let workspace = workspace.clone();
+                                    let session_id = session_id.clone();
+                                    jobs.spawn(async move {
+                                        let removed =
+                                            workspace.session_removed(revision, &session_id).await;
+                                        Job::EndedSession {
+                                            revision,
+                                            session_id,
+                                            removed,
+                                        }
+                                    });
                                 }
                             }
                             connection::Event::SessionResync(session_id) => {
@@ -4629,9 +5057,24 @@ async fn window_loop(
                                     if crate::live_overlay::is_fragment(event_value)
                                         || lock(&view.live_overlay).changes_wait(event_value)
                                     {
-                                        let changed = lock(&view.live_overlay)
-                                            .observe_event(event_value, view.selected.as_deref());
-                                        if changed && let Some(id) = &view.selected {
+                                        let (changed, reread) = {
+                                            let mut overlay = lock(&view.live_overlay);
+                                            let changed = overlay.observe_event(
+                                                event_value,
+                                                view.selected.as_deref(),
+                                            );
+                                            (changed, overlay.take_reread())
+                                        };
+                                        if reread {
+                                            pending_reads.union(Reads {
+                                                chat: true,
+                                                transcript_history: true,
+                                                ..Reads::default()
+                                            });
+                                        }
+                                        if (changed || reread)
+                                            && let Some(id) = &view.selected
+                                        {
                                             if frame_owner.is_none() {
                                                 frame.set(
                                                     crate::runtime::sleep(ui::STREAM_FRAME).fuse(),
@@ -4947,6 +5390,17 @@ async fn window_loop(
                         });
                     }
                 }
+                Some(Ok(Job::TranscriptCopy {
+                    token,
+                    revision,
+                    session_id,
+                    outcome,
+                })) => {
+                    if token == view.copy_request {
+                        view.copy_job = None;
+                        snapshot.finish_copy(revision, session_id, outcome);
+                    }
+                }
                 Some(Ok(Job::Attachment {
                     token,
                     revision,
@@ -5041,6 +5495,16 @@ async fn window_loop(
                     &destination,
                     outcome,
                 ),
+                Some(Ok(Job::UsageRetry(revision, request, note)))
+                    if workspace.revision() == Some(revision) =>
+                {
+                    update(&snapshot, |state| {
+                        state.usage_retries.insert(request, Some(note));
+                    });
+                    if lock(&snapshot).page == ui::Page::Usage {
+                        pending_reads.page = true;
+                    }
+                }
                 Some(Ok(Job::UsageClear(revision, outcome)))
                     if workspace.revision() == Some(revision) =>
                 {
@@ -5248,6 +5712,14 @@ async fn window_loop(
                             }
                         }
                     });
+                }
+                #[cfg(all(
+                    target_os = "macos",
+                    target_arch = "aarch64",
+                    not(feature = "local-bundle")
+                ))]
+                Some(Ok(Job::TerminalUnfinished(message))) => {
+                    update(&snapshot, |state| state.notice = Some(message));
                 }
                 Some(Ok(Job::UpdateChecked(outcome))) => {
                     update(&snapshot, |state| {
@@ -5606,6 +6078,9 @@ async fn window_loop(
                         if confirmed {
                             state.session_action.note = None;
                             state.session_action.completed = state.session_action.started;
+                            if let Some((archived, removed)) = confirmed_archive_state(&change) {
+                                mark_archived(state, revision, &session_id, archived, removed);
+                            }
                             state.session_action.accepted_goal = match &change {
                                 ui::SessionManage::SetGoal { text, .. } => {
                                     Some((session_id.clone(), text.clone()))
@@ -5620,9 +6095,6 @@ async fn window_loop(
                             {
                                 context.policy = Ok(updated_policy);
                             }
-                            if change == ui::SessionManage::Compact {
-                                state.notice = Some(COMPACTION_REQUESTED.into());
-                            }
                             if let Ok(result) = &outcome
                                 && let Some(report) = &result.report
                             {
@@ -5635,6 +6107,9 @@ async fn window_loop(
                                     }
                                     ui::SessionManage::SetGoal { .. } => {
                                         "Session goal accepted.".into()
+                                    }
+                                    ui::SessionManage::CompleteGoal { .. } => {
+                                        "Session goal marked complete.".into()
                                     }
                                     ui::SessionManage::Sandbox
                                     | ui::SessionManage::SetExecution { .. } => {
@@ -5741,6 +6216,18 @@ async fn window_loop(
                             chat: true,
                             ..Reads::default()
                         });
+                    }
+                }
+                Some(Ok(Job::EndedSession {
+                    revision,
+                    session_id,
+                    removed,
+                })) => {
+                    if removed && workspace.revision() == Some(revision) {
+                        publish(&workspace, &snapshot, revision, |state| {
+                            mark_archived(state, revision, &session_id, true, true);
+                        });
+                        pending_reads.rail = true;
                     }
                 }
                 Some(Ok(Job::ListedArchive {
@@ -5892,22 +6379,42 @@ async fn window_loop(
                         }
                     });
                 }
+                Some(Ok(Job::MessagePart {
+                    revision,
+                    session_id,
+                    message,
+                    offset,
+                    outcome,
+                })) => {
+                    publish(&workspace, &snapshot, revision, |state| {
+                        settle_message_part(
+                            state,
+                            revision,
+                            &session_id,
+                            &message,
+                            offset,
+                            outcome,
+                        );
+                    });
+                }
                 Some(Ok(Job::MoreTranscript {
                     revision,
                     generation,
                     session_id,
-                    cursor,
+                    place,
                     outcome,
                 })) => {
                     publish(&workspace, &snapshot, revision, |state| {
-                        settle_transcript_page(
+                        if let Some(reader) = settle_transcript_page(
                             state,
                             revision,
                             generation,
                             &session_id,
-                            &cursor,
-                            outcome,
-                        );
+                            &place,
+                            *outcome,
+                        ) {
+                            snapshot.read_at(&session_id, reader);
+                        }
                         if let Some(history) = resident_head(state, &session_id) {
                             lock(&snapshot.windows).remember(&history.page);
                         }
@@ -5971,6 +6478,19 @@ async fn window_loop(
                             state.scenarios = blocks;
                             state.scenarios_session = session;
                             state.scenarios_epoch = epoch;
+                        });
+                    }
+                }
+                Some(Ok(Job::Branch {
+                    connection,
+                    session,
+                    branch,
+                })) => {
+                    if workspace.revision() == Some(connection) {
+                        update(&snapshot, |state| {
+                            if let Some(entry) = state.branches.get_mut(&session) {
+                                *entry = branch.map_or(ui::Branch::Unknown, ui::Branch::Known);
+                            }
                         });
                     }
                 }
@@ -6302,6 +6822,7 @@ async fn window_loop(
                             Ok(admission) if workspace.revision() == Some(admission.revision) => {
                                 entry.admitted = true;
                                 entry.retry_at = None;
+                                forget_kept(&view.unsent, &message_id);
                                 set_send(&snapshot, &draft, ui::SendOutcome::Confirmed);
                                 update(&snapshot, |state| state.sent_woken(&draft.ids.session_id));
                                 if view.selected.is_none()
@@ -6344,6 +6865,11 @@ async fn window_loop(
                                     &draft,
                                     ui::SendOutcome::Unconfirmed(error.to_string()),
                                 );
+                                entry.progress.folder = entry
+                                    .progress
+                                    .written_in
+                                    .clone()
+                                    .or_else(|| entry.progress.folder.take());
                                 entry.retry_at = workspace
                                     .revision()
                                     .map(|_| Instant::now() + retry_delay(entry.attempts));
@@ -6358,6 +6884,8 @@ async fn window_loop(
                             }
                         }
                         if let Some(reason) = refusal {
+                            let resent = entry.progress.folder.is_some()
+                                && entry.progress.written_in.is_none();
                             let created = entry.progress.created;
                             let new_chat = matches!(draft.target, ui::DraftTarget::New { .. });
                             let session = draft.ids.session_id.clone();
@@ -6387,6 +6915,10 @@ async fn window_loop(
                                 });
                             }
                             for draft in returned {
+                                keep_refused(&view.unsent, &draft.ids.message_id);
+                                if resent {
+                                    show_refused(&view.unsent, &snapshot, &draft.ids.message_id);
+                                }
                                 let mut ids = draft.ids.clone();
                                 if new_chat && !created {
                                     ids.session_id = String::new();
@@ -6629,7 +7161,35 @@ async fn window_loop(
             }));
         }
     }
+    if let Some(store) = &view.unsent {
+        for entry in &view.outbox {
+            store.release(&entry.draft.ids.message_id);
+        }
+    }
     jobs.shutdown().await;
+}
+
+fn close_removed_chat(view: &mut View, snapshot: &Snapshot) -> bool {
+    let removed = lock(snapshot)
+        .chat
+        .session
+        .as_ref()
+        .filter(|row| row.removed && view.selected.as_deref() == Some(row.id.as_str()))
+        .map(|row| row.id.clone());
+    let Some(removed) = removed else {
+        return false;
+    };
+    view.selected = None;
+    lock(&view.live_overlay).clear_session(&removed);
+    view.scenario_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    update(snapshot, |state| {
+        clear_chat(state);
+        clear_session_action(state);
+        state.page = ui::Page::Sessions;
+        state.notice = Some(SESSION_REMOVED_NOTICE.into());
+    });
+    true
 }
 
 fn retire_removed_selection(view: &mut View, removed: Option<String>) -> Option<String> {
@@ -7187,10 +7747,11 @@ fn open_session_with_project(
     view.cancel_artifact();
     view.cancel_artifact_save();
     view.cancel_refresh(pending);
-    view.model_request = view.model_request.wrapping_add(1);
-    if view.selected.as_deref() != Some(session_id.as_str())
-        && let Some(previous) = view.selected.as_deref()
-    {
+    let reopened = view.selected.as_deref() == Some(session_id.as_str());
+    if !reopened {
+        view.model_request = view.model_request.wrapping_add(1);
+    }
+    if !reopened && let Some(previous) = view.selected.as_deref() {
         lock(&view.live_overlay).clear_session(previous);
     }
     view.selected = Some(session_id);
@@ -7213,7 +7774,9 @@ fn open_session_with_project(
         state.attachment = None;
         clear_session_action(state);
         state.page = ui::Page::Chat;
-        state.models = ui::Read::Unavailable;
+        if !reopened {
+            state.models = ui::Read::Unavailable;
+        }
     });
     sync_chat_outbox(view, snapshot);
     pending.chat = true;
@@ -7299,18 +7862,6 @@ fn non_empty_string(value: &str) -> Option<String> {
     }
 }
 
-fn format_artifact_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.1} MiB", bytes as f64 / (1024. * 1024.))
-    } else {
-        format!("{:.2} GiB", bytes as f64 / (1024. * 1024. * 1024.))
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn load_artifact_preview(
     workspace: &Workspace,
@@ -7369,7 +7920,7 @@ async fn load_artifact_preview(
             body: FileBody::Metadata {
                 note: format!(
                     "{name} ({actual_mime}, {}) is verified by the runtime.",
-                    format_artifact_size(probe.size)
+                    crate::view::bytes(probe.size)
                 ),
             },
         });
@@ -7449,7 +8000,7 @@ async fn load_artifact_preview(
         FileBody::Metadata {
             note: format!(
                 "{name} ({actual_mime}, {}) cannot be rendered inline safely.",
-                format_artifact_size(total_size)
+                crate::view::bytes(total_size)
             ),
         }
     };
@@ -9032,6 +9583,7 @@ enum SystemJobKind {
 }
 
 const SESSION_TRACK_ENDED: &str = "The Session event track ended.";
+const SESSION_REMOVED_NOTICE: &str = "This Session was removed. Choose another Session.";
 const DOTS_REFRESH_REQUIRED: &str = "Refresh Dots status before trying again.";
 
 fn begin_service_read(
@@ -9223,6 +9775,7 @@ fn ui_models(source: ui::ModelSource, models: workspace::Models) -> ui::ModelCat
         provider_id: model.provider_id,
     };
     ui::ModelCatalog {
+        configured: models.configured.into_iter().map(identity).collect(),
         source,
         running: models.running,
         current: models.current.map(ui_model_choice),
@@ -9263,7 +9816,6 @@ fn ui_models(source: ui::ModelSource, models: workspace::Models) -> ui::ModelCat
 
 const SESSION_ACTION_UNCONFIRMED: &str =
     "The Session action was not confirmed. Reopen the Session before retrying.";
-const COMPACTION_REQUESTED: &str = "Compaction requested.";
 
 fn clear_session_action(state: &mut ui::State) {
     state.session_action.uncertain = None;
@@ -9393,6 +9945,7 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.remote_pending = None;
         state.usage_clear_confirm = None;
         state.usage_clear_pending = false;
+        state.usage_retries.clear();
         for change in state
             .model_changes
             .values_mut()
@@ -9924,8 +10477,10 @@ async fn refresh_with_overlay(
                 .map(|(origin, epoch)| {
                     let state = lock(&snapshot);
                     let resident = resident_head(&state, id);
+                    let paged = lease.client.snapshot_head_source().is_some();
+                    let reading = snapshot.reader(id).is_some();
                     (
-                        lease.client.snapshot_head_source().map(|_| {
+                        paged.then(|| {
                             resident
                                 .and_then(|history| history.page.known_head(id, origin, epoch))
                                 .unwrap_or_default()
@@ -9934,7 +10489,8 @@ async fn refresh_with_overlay(
                         resident
                             .and_then(|history| history.page.coverage())
                             .filter(|window| window.matches(origin, id, epoch))
-                            .or_else(|| lock(&snapshot.windows).get(origin, id, epoch)),
+                            .or_else(|| lock(&snapshot.windows).get(origin, id, epoch))
+                            .filter(|window| !paged && (reading || window.within_limits())),
                     )
                 })
                 .unwrap_or_default();
@@ -10049,14 +10605,40 @@ async fn refresh_with_overlay(
                 let resident = state.chat.transcript_pages.as_ref().filter(|history| {
                     history.revision == request.revision && history.generation == generation
                 });
-                let prepend = resident.map_or(0, |history| history.prepend);
-                let page = workspace::transcript_paging::Page::refresh(
+                let resident = resident.or_else(|| {
+                    state.chat.transcript_pages.as_ref().filter(|history| {
+                        history.page.paged && page.paged && history.page.session == id
+                    })
+                });
+                let reader = snapshot.reader(id);
+                let mut page = workspace::transcript_paging::Page::refresh(
                     resident.map(|history| &history.page),
                     page,
+                    reader.as_deref(),
                 )?;
+                page.bound(reader.as_deref());
+                let mut prepend = resident.map_or(0, |history| history.prepend);
+                let mut reading = resident
+                    .map(|history| history.reading.clone())
+                    .unwrap_or_default();
+                reading.pending = None;
+                reading
+                    .part
+                    .take_if(|part| !page.large.contains(&part.message));
+                if let Some(history) = resident
+                    && (history.page.first() != page.first() || history.page.gap != page.gap)
+                {
+                    prepend = prepend.wrapping_add(1);
+                    reading.search = None;
+                }
                 Ok(AtRevision {
                     revision: request.revision,
-                    value: (Workspace::project_transcript(page)?, prepend, header),
+                    value: (
+                        Workspace::project_transcript(page)?,
+                        prepend,
+                        reading,
+                        header,
+                    ),
                 })
             });
             if let Err(error) = &transcript
@@ -10071,69 +10653,72 @@ async fn refresh_with_overlay(
                 return;
             }
             state.chat.transcript_refresh_error = None;
-            state.chat.transcript = to_read(transcript, |(mut transcript, prepend, header)| {
-                apply_header(state, header);
-                let recent = state.recent_models.get_or_insert_with(|| ui::AtRevision {
-                    revision: request.revision,
-                    value: Vec::new(),
-                });
-                if recent.revision != request.revision {
-                    recent.revision = request.revision;
-                    recent.value.clear();
-                }
-                let prior = recent.value.clone();
-                crate::model_picker::record_usage(
-                    &mut recent.value,
-                    transcript
-                        .model_usage
-                        .into_iter()
-                        .map(|(at, choice)| (at, ui_model_choice(choice))),
-                );
-                if recent.value != prior && recent_models_path.is_some() {
-                    changed_recent = Some(recent.value.clone());
-                }
-                state.chat.context = match transcript.context {
-                    Ok(report) => ui::Read::Ready(ui::AtRevision {
+            state.chat.transcript =
+                to_read(transcript, |(mut transcript, prepend, reading, header)| {
+                    apply_header(state, header);
+                    let recent = state.recent_models.get_or_insert_with(|| ui::AtRevision {
                         revision: request.revision,
-                        value: report.map(|mut report| {
-                            if report.stale.is_none()
-                                && model.is_some_and(|model| {
-                                    model.id != report.model || model.provider_id != report.provider
-                                })
-                            {
-                                report.stale = Some("The model changed after the last report.");
-                            }
-                            report
+                        value: Vec::new(),
+                    });
+                    if recent.revision != request.revision {
+                        recent.revision = request.revision;
+                        recent.value.clear();
+                    }
+                    let prior = recent.value.clone();
+                    crate::model_picker::record_usage(
+                        &mut recent.value,
+                        transcript
+                            .model_usage
+                            .into_iter()
+                            .map(|(at, choice)| (at, ui_model_choice(choice))),
+                    );
+                    if recent.value != prior && recent_models_path.is_some() {
+                        changed_recent = Some(recent.value.clone());
+                    }
+                    state.chat.context = match transcript.context {
+                        Ok(report) => ui::Read::Ready(ui::AtRevision {
+                            revision: request.revision,
+                            value: report.map(|mut report| {
+                                if report.stale.is_none()
+                                    && model.is_some_and(|model| {
+                                        model.id != report.model
+                                            || model.provider_id != report.provider
+                                    })
+                                {
+                                    report.stale = Some("The model changed after the last report.");
+                                }
+                                report
+                            }),
                         }),
-                    }),
-                    Err(error) => ui::Read::Failed(error.to_string()),
-                };
-                state.chat.context_transcript = ui::Read::Ready(ui::AtRevision {
-                    revision: request.revision,
-                    value: transcript.context_transcript,
+                        Err(error) => ui::Read::Failed(error.to_string()),
+                    };
+                    state.chat.context_transcript = ui::Read::Ready(ui::AtRevision {
+                        revision: request.revision,
+                        value: transcript.context_transcript,
+                    });
+                    let mut messages: Vec<ui::Message> = transcript
+                        .messages
+                        .into_iter()
+                        .map(ui_transcript_message)
+                        .collect();
+                    let mut overlay = lock(&live_overlay);
+                    overlay.reconcile_snapshot(id, &transcript.page.messages);
+                    if overlay.has_live_messages(id) {
+                        transcript.page.head = None;
+                    }
+                    overlay.apply_to_messages(id, &mut messages);
+                    lock(&snapshot.windows).remember(&transcript.page);
+                    state.chat.transcript_pages = Some(ui::TranscriptPages {
+                        revision: request.revision,
+                        generation,
+                        page: transcript.page,
+                        loading: false,
+                        error: None,
+                        prepend,
+                        reading,
+                    });
+                    messages
                 });
-                let mut messages: Vec<ui::Message> = transcript
-                    .messages
-                    .into_iter()
-                    .map(ui_transcript_message)
-                    .collect();
-                let mut overlay = lock(&live_overlay);
-                overlay.reconcile_snapshot(id, &transcript.page.messages);
-                if overlay.has_live_messages(id) {
-                    transcript.page.head = None;
-                }
-                overlay.apply_to_messages(id, &mut messages);
-                lock(&snapshot.windows).remember(&transcript.page);
-                state.chat.transcript_pages = Some(ui::TranscriptPages {
-                    revision: request.revision,
-                    generation,
-                    page: transcript.page,
-                    loading: false,
-                    error: None,
-                    prepend,
-                });
-                messages
-            });
             if let ui::Read::Failed(error) = &state.chat.transcript {
                 state.chat.context = ui::Read::Failed(error.clone());
                 state.chat.context_transcript = ui::Read::Failed(error.clone());
@@ -10176,15 +10761,36 @@ async fn refresh_with_overlay(
         else {
             return conversation.await;
         };
-        let ((), pending, inputs, running) = futures_util::join!(
-            conversation,
-            workspace.pending(id),
-            workspace.pending_inputs(id),
-            async {
+        let pending_inputs = async {
+            let inputs = crate::runtime::timeout(
+                std::time::Duration::from_secs(5),
+                workspace.pending_inputs(id),
+            )
+            .await;
+            publish(&workspace, &snapshot, request.revision, |state| {
+                if !covered(id) || state.chat.selected_session.as_deref() != Some(id) {
+                    return;
+                }
+                state.chat.pending_inputs = match inputs {
+                    Ok(inputs) => to_read(inputs, |inputs| inputs.data),
+                    Err(_) => {
+                        ui::Read::Failed("Pending messages could not be read in time.".into())
+                    }
+                };
+                if let ui::Read::Ready(items) = &state.chat.pending_inputs {
+                    confirm_send_receipt(
+                        &mut state.send,
+                        id,
+                        items.value.iter().map(|item| item.id.as_str()),
+                    );
+                }
+            });
+        };
+        let ((), (), pending, running) =
+            futures_util::join!(conversation, pending_inputs, workspace.pending(id), async {
                 let lease = workspace.lease(Some(request.revision), false)?;
                 workspace.running_at(&lease, id).await
-            }
-        );
+            });
         publish(&workspace, &snapshot, request.revision, |state| {
             if !covered(id) || state.chat.selected_session.as_deref() != Some(id) {
                 return;
@@ -10199,14 +10805,6 @@ async fn refresh_with_overlay(
                     matches!(&requests, ui::Read::Ready(items) if !items.value.is_empty());
             }
             state.chat.requests = requests;
-            state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
-            if let ui::Read::Ready(items) = &state.chat.pending_inputs {
-                confirm_send_receipt(
-                    &mut state.send,
-                    id,
-                    items.value.iter().map(|item| item.id.as_str()),
-                );
-            }
         });
     };
     let session_files = async {
@@ -10466,20 +11064,10 @@ async fn refresh_with_overlay(
                     state.projects = ui::Read::Loading;
                 }
             });
-            let result = async {
-                let lease = workspace.lease(Some(request.revision), false)?;
-                let groups = workspace.coordination_groups(&lease).await?;
-                Ok(lease.at(groups))
-            }
-            .await;
+            let projects = read_project_groups(&workspace, request.revision).await;
             publish(&workspace, &snapshot, request.revision, |state| {
                 if state.page == ui::Page::Chat && state.project_panel {
-                    state.projects = to_read(result, |groups| {
-                        groups
-                            .iter()
-                            .filter_map(crate::members::parse_group)
-                            .collect()
-                    });
+                    state.projects = projects;
                 }
             });
             return;
@@ -10533,8 +11121,9 @@ async fn refresh_with_overlay(
                     && state.chat.selected_session.as_deref() == Some(master)
                 {
                     state.team_shell_records = match records {
-                        Ok(records) => {
+                        Ok((records, shells_partial)) => {
                             if let Ok(team) = &mut result {
+                                team.shells_partial = shells_partial;
                                 team.shells = records
                                     .iter()
                                     .map(|record| ui::TeamShell {
@@ -10565,6 +11154,14 @@ async fn refresh_with_overlay(
                     };
                 }
             });
+            if crate::view::visible(&lock(&snapshot).projects, Some(request.revision)).is_none() {
+                let projects = read_project_groups(&workspace, request.revision).await;
+                publish(&workspace, &snapshot, request.revision, |state| {
+                    if matches!(projects, ui::Read::Ready(_)) {
+                        state.projects = projects;
+                    }
+                });
+            }
             return;
         }
         if read_usage {
@@ -10581,16 +11178,35 @@ async fn refresh_with_overlay(
                 }
                 state.usage_query.clone()
             };
-            let mut result = crate::usage::read(
-                &workspace,
-                request.revision,
-                request.selected.as_deref(),
-                &query,
-                usage_force_refresh,
+            let mut result = crate::runtime::timeout(
+                std::time::Duration::from_secs(10),
+                crate::usage::read(
+                    &workspace,
+                    request.revision,
+                    request.selected.as_deref(),
+                    &query,
+                    usage_force_refresh,
+                ),
             )
-            .await;
+            .await
+            .unwrap_or(Err(WorkspaceError::Read(
+                "The usage report did not arrive in time.",
+            )));
             publish(&workspace, &snapshot, request.revision, |state| {
                 if usage_active(state) && state.usage_query == query {
+                    if let (Ok(next), Some(session), Some(messages)) = (
+                        &mut result,
+                        request.selected.as_deref(),
+                        crate::view::visible(&state.chat.transcript, Some(request.revision)),
+                    ) {
+                        next.value.name_prompts(
+                            session,
+                            messages
+                                .iter()
+                                .filter(|message| message.from_user)
+                                .map(|message| (message.id.as_str(), message.text.as_str())),
+                        );
+                    }
                     match (&mut state.usage, &mut result) {
                         (ui::Read::Ready(prior), Ok(next))
                             if prior.revision == request.revision
@@ -10669,7 +11285,7 @@ fn claim_transcript_page(
     state: &mut ui::State,
     revision: u64,
     session_id: &str,
-    cursor: &str,
+    place: &Place,
 ) -> Option<u64> {
     let generation = state.connection.generation;
     if state.connection.revision() != Some(revision)
@@ -10679,15 +11295,38 @@ fn claim_transcript_page(
         return None;
     }
     let history = state.chat.transcript_pages.as_mut()?;
-    if history.revision != revision
-        || history.generation != generation
-        || history.page.before.as_deref() != Some(cursor)
-        || history.loading
+    let known = match place {
+        Place::Before(cursor) => history.page.before.as_ref() == Some(cursor),
+        Place::After(gap) => history.page.paged && history.page.gap.as_ref() == Some(gap),
+        Place::Around(_) | Place::Oldest => history.page.paged,
+        Place::Search { .. } => true,
+        Place::Newest => false,
+    };
+    if history.revision != revision || history.generation != generation || !known || history.loading
     {
         return None;
     }
+    if let Place::Search { text, .. } = place {
+        match &mut history.reading.search {
+            Some(search) if &search.query == text => {
+                if search.full() {
+                    search.found.clear();
+                    search.bytes = 0;
+                }
+            }
+            search => {
+                *search = Some(ui::TranscriptSearch {
+                    query: text.clone(),
+                    found: Vec::new(),
+                    bytes: 0,
+                    next: None,
+                });
+            }
+        }
+    }
     history.loading = true;
     history.error = None;
+    history.reading.pending = Some(place.clone());
     Some(generation)
 }
 
@@ -10729,55 +11368,221 @@ fn revalidate_transcript(
     true
 }
 
+/// Shows the page that was read and names the row the reader is at now, if the page moved it.
 fn settle_transcript_page(
     state: &mut ui::State,
     revision: u64,
     generation: u64,
     session_id: &str,
-    cursor: &str,
+    place: &Place,
     outcome: Result<AtRevision<workspace::SessionData<workspace::Transcript>>, WorkspaceError>,
-) {
-    let Some(history) = &mut state.chat.transcript_pages else {
-        return;
-    };
+) -> Option<Option<String>> {
+    let history = state.chat.transcript_pages.as_mut()?;
     if state.connection.generation != generation
         || state.chat.selected_session.as_deref() != Some(session_id)
         || history.revision != revision
         || history.generation != generation
-        || history.page.before.as_deref() != Some(cursor)
+        || history.reading.pending.as_ref() != Some(place)
         || !history.loading
     {
-        return;
+        return None;
     }
     history.loading = false;
-    let result = outcome.and_then(|response| {
+    history.reading.pending = None;
+    let response = outcome.and_then(|response| {
         if response.revision != revision || response.value.session_id != session_id {
             return Err(INVALID_DATA);
         }
-        history
-            .page
-            .older(response.value.data.page)
-            .and_then(Workspace::project_transcript)
+        Ok(response.value.data)
+    });
+    if let Place::Search { text, .. } = place {
+        match response {
+            Ok(read) => settle_transcript_search(history, text, read),
+            Err(error) => history.error = Some(error.to_string()),
+        }
+        return None;
+    }
+    let result = response.and_then(|read| {
+        let (page, reader) = match place {
+            Place::Before(_) => {
+                let reader = history.page.first().map(str::to_owned);
+                (history.page.older(read.page)?, reader)
+            }
+            Place::After(gap) => (history.page.newer(read.page)?, Some(gap.clone())),
+            Place::Oldest => {
+                let reader = read.page.first().map(str::to_owned);
+                (history.page.place(read.page)?, reader)
+            }
+            Place::Around(message) => (history.page.place(read.page)?, Some(message.clone())),
+            Place::Newest | Place::Search { .. } => return Err(INVALID_DATA),
+        };
+        let mut page = page;
+        page.bound(reader.as_deref());
+        Ok((Workspace::project_transcript(page)?, reader))
     });
     match result {
-        Ok(transcript) => {
-            history.page = transcript.page;
-            history.prepend = history.prepend.wrapping_add(1);
-            state.chat.transcript = ui::Read::Ready(ui::AtRevision {
-                revision,
-                value: transcript
-                    .messages
-                    .into_iter()
-                    .map(ui_transcript_message)
-                    .collect(),
-            });
-            state.chat.context_transcript = ui::Read::Ready(ui::AtRevision {
-                revision,
-                value: transcript.context_transcript,
-            });
+        Ok((transcript, reader)) => {
+            show_transcript_page(state, revision, transcript);
+            Some(reader)
         }
-        Err(error) => history.error = Some(error.to_string()),
+        Err(error) => {
+            history.error = Some(error.to_string());
+            matches!(place, Place::Around(_)).then_some(None)
+        }
     }
+}
+
+fn settle_transcript_search(
+    history: &mut ui::TranscriptPages,
+    text: &str,
+    read: workspace::Transcript,
+) {
+    let Some(search) = history
+        .reading
+        .search
+        .as_mut()
+        .filter(|search| search.query == text)
+    else {
+        return;
+    };
+    let known: HashSet<_> = search
+        .found
+        .iter()
+        .map(|message| message.id.clone())
+        .collect();
+    let mut found: Vec<_> = read
+        .messages
+        .into_iter()
+        .filter(|message| !known.contains(&message.id))
+        .map(ui_transcript_message)
+        .collect();
+    crate::view::filter_transcript(&mut found, text);
+    let added: HashSet<_> = found.iter().map(|message| message.id.as_str()).collect();
+    search.bytes += read
+        .page
+        .messages
+        .iter()
+        .filter(|message| message["id"].as_str().is_some_and(|id| added.contains(id)))
+        .map(ycoding_client::transcript::weight)
+        .sum::<usize>();
+    found.append(&mut search.found);
+    search.found = found;
+    search.next = read.page.before.map(Place::Before);
+}
+
+fn show_transcript_page(state: &mut ui::State, revision: u64, transcript: workspace::Transcript) {
+    if let Some(history) = &mut state.chat.transcript_pages {
+        history
+            .reading
+            .part
+            .take_if(|part| !transcript.page.large.contains(&part.message));
+        history.page = transcript.page;
+        history.prepend = history.prepend.wrapping_add(1);
+    }
+    state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+        revision,
+        value: transcript
+            .messages
+            .into_iter()
+            .map(ui_transcript_message)
+            .collect(),
+    });
+    state.chat.context_transcript = ui::Read::Ready(ui::AtRevision {
+        revision,
+        value: transcript.context_transcript,
+    });
+}
+
+/// Releases the rows only a reader further up needed. Returns whether the newest rows have to be
+/// read again, because an older service can't read on from the ones that stay.
+fn follow_transcript(
+    snapshot: &Snapshot,
+    overlay: &Mutex<crate::live_overlay::TranscriptOverlay>,
+    revision: u64,
+    session_id: &str,
+) -> bool {
+    let mut state = lock(snapshot);
+    let Some(history) = resident_head(&state, session_id)
+        .filter(|history| history.revision == revision && !history.page.follows_within_limits())
+    else {
+        return false;
+    };
+    if !history.page.paged {
+        if let Some(history) = &mut snapshot.edit(&mut state).chat.transcript_pages {
+            history.page.head = None;
+        }
+        return true;
+    }
+    let mut page = history.page.clone();
+    page.bound(None);
+    if page.first() == history.page.first() && page.gap == history.page.gap {
+        return false;
+    }
+    let Ok(transcript) = Workspace::project_transcript(page) else {
+        return true;
+    };
+    let state = snapshot.edit(&mut state);
+    show_transcript_page(state, revision, transcript);
+    if let ui::Read::Ready(messages) = &mut state.chat.transcript {
+        lock(overlay).apply_to_messages(session_id, &mut messages.value);
+    }
+    false
+}
+
+fn claim_message_part(
+    state: &mut ui::State,
+    revision: u64,
+    session_id: &str,
+    message: &str,
+) -> bool {
+    let current = state.connection.revision() == Some(revision)
+        && state.chat.selected_session.as_deref() == Some(session_id);
+    let Some(history) = state.chat.transcript_pages.as_mut().filter(|history| {
+        current
+            && history.revision == revision
+            && history.page.large.contains(message)
+            && !matches!(&history.reading.part, Some(part) if part.slice == ui::Read::Loading)
+    }) else {
+        return false;
+    };
+    history.reading.part = Some(ui::LargePart {
+        message: message.into(),
+        slice: ui::Read::Loading,
+    });
+    true
+}
+
+fn settle_message_part(
+    state: &mut ui::State,
+    revision: u64,
+    session_id: &str,
+    message: &str,
+    offset: u64,
+    outcome: Result<AtRevision<workspace::SessionData<ui::MessageSlice>>, WorkspaceError>,
+) {
+    if state.chat.selected_session.as_deref() != Some(session_id) {
+        return;
+    }
+    let Some(part) = state
+        .chat
+        .transcript_pages
+        .as_mut()
+        .and_then(|history| history.reading.part.as_mut())
+        .filter(|part| part.message == message && part.slice == ui::Read::Loading)
+    else {
+        return;
+    };
+    part.slice = match outcome {
+        Ok(read)
+            if read.revision == revision
+                && read.value.session_id == session_id
+                && read.value.data.offset <= offset =>
+        {
+            ui::Read::Ready(read.value.data)
+        }
+        Ok(_) => ui::Read::Failed(INVALID_DATA.to_string()),
+        Err(error) => ui::Read::Failed(error.to_string()),
+    };
 }
 
 fn invalidate_project_home(snapshot: &Snapshot) {
@@ -11018,6 +11823,9 @@ async fn control_project_tasks(
             .verify_project_roots(&lease, group_id, group_revision)
             .await?;
         let work = workspace.project_families_at(&lease, &roots).await?;
+        if work.running_partial {
+            return Err("Project shell list was truncated by the runtime.".into());
+        }
         let stopped_before = lock(snapshot)
             .project_home
             .controls
@@ -11362,10 +12170,12 @@ fn reconcile_outbox(view: &mut View, snapshot: &Snapshot) {
             return true;
         }
         if transcript_ids.contains(&entry.draft.ids.message_id) {
+            forget_kept(&view.unsent, &entry.draft.ids.message_id);
             changed = true;
             return false;
         }
         if !entry.admitted && pending_ids.contains(&entry.draft.ids.message_id) {
+            forget_kept(&view.unsent, &entry.draft.ids.message_id);
             entry.admitted = true;
             entry.in_flight = None;
             entry.retry_at = None;
@@ -11475,12 +12285,13 @@ fn return_send(snapshot: &Snapshot, draft: &ui::Draft, ids: ui::DraftIds, reason
         ui::SendOutcome::Unconfirmed(reason.clone()),
     );
     update(snapshot, |state| {
-        if state.stale_sends.iter().any(|item| {
-            item.ids.session_id == ids.session_id && item.ids.message_id == ids.message_id
-        }) {
-            return;
-        }
+        let earlier = state
+            .stale_sends
+            .iter()
+            .position(|item| item.ids == ids)
+            .map_or(0, |index| state.stale_sends.remove(index).earlier + 1);
         state.stale_sends.push(ui::StaleSend {
+            earlier,
             ids,
             targets: draft.answer_targets.clone(),
             reason,
@@ -11545,6 +12356,7 @@ fn evict_stale_outbox_entries(view: &mut View, snapshot: &Snapshot, revision: u6
         return;
     }
     for draft in &stale {
+        keep_refused(&view.unsent, &draft.ids.message_id);
         reject_stale_send(snapshot, draft);
     }
     sync_chat_outbox(view, snapshot);
@@ -11574,6 +12386,7 @@ fn retry_held_outbox_entry(view: &mut View, snapshot: &Snapshot, id: &str) {
         });
         if verdict == Some(false) {
             let removed = view.outbox.remove(index);
+            keep_refused(&view.unsent, &removed.draft.ids.message_id);
             reject_stale_send(snapshot, &removed.draft);
             sync_chat_outbox(view, snapshot);
             return;
@@ -11581,6 +12394,9 @@ fn retry_held_outbox_entry(view: &mut View, snapshot: &Snapshot, id: &str) {
         if verdict != Some(true) {
             return;
         }
+    }
+    if view.outbox[index].progress.written_in.is_some() {
+        view.outbox[index].progress.folder = None;
     }
     view.outbox[index].held = false;
     sync_chat_outbox(view, snapshot);
@@ -11777,6 +12593,24 @@ fn to_read<T, U>(
     }
 }
 
+async fn read_project_groups(
+    workspace: &Workspace,
+    revision: u64,
+) -> ui::Read<ui::AtRevision<Vec<ui::ProjectGroup>>> {
+    let result = async {
+        let lease = workspace.lease(Some(revision), false)?;
+        let groups = workspace.coordination_groups(&lease).await?;
+        Ok(lease.at(groups))
+    }
+    .await;
+    to_read(result, |groups| {
+        groups
+            .iter()
+            .filter_map(crate::members::parse_group)
+            .collect()
+    })
+}
+
 fn can_remove_listed(state: &ui::State, revision: u64, session_id: &str) -> bool {
     state.connection.revision() == Some(revision)
         && !state.pending_archives.contains(session_id)
@@ -11808,6 +12642,16 @@ fn apply_listed_archive_outcome(
         state.notice = Some(error.to_string());
         return;
     }
+    mark_archived(state, revision, session_id, archived, removed);
+}
+
+fn mark_archived(
+    state: &mut ui::State,
+    revision: u64,
+    session_id: &str,
+    archived: bool,
+    removed: bool,
+) {
     if let ui::Read::Ready(page) = &mut state.sessions
         && page.revision == revision
         && let Some(row) = page.value.items.iter_mut().find(|row| row.id == session_id)
@@ -11820,6 +12664,15 @@ fn apply_listed_archive_outcome(
     {
         row.archived = archived;
         row.removed = removed;
+    }
+}
+
+fn confirmed_archive_state(change: &ui::SessionManage) -> Option<(bool, bool)> {
+    match change {
+        ui::SessionManage::Archive => Some((true, false)),
+        ui::SessionManage::RemoveFromWorkspace | ui::SessionManage::Delete => Some((true, true)),
+        ui::SessionManage::Unarchive => Some((false, false)),
+        _ => None,
     }
 }
 
@@ -12069,6 +12922,10 @@ pub enum SessionChange {
     },
     SetApproval(ui::Autonomy),
     StopGoal {
+        text: String,
+        status: String,
+    },
+    CompleteGoal {
         text: String,
         status: String,
     },
@@ -12550,7 +13407,13 @@ impl Workspace {
                     report: None,
                 }));
             }
-            SessionChange::StopGoal { text, status } => {
+            change @ (SessionChange::StopGoal { .. } | SessionChange::CompleteGoal { .. }) => {
+                let complete = matches!(change, SessionChange::CompleteGoal { .. });
+                let (SessionChange::StopGoal { text, status }
+                | SessionChange::CompleteGoal { text, status }) = change
+                else {
+                    return Err(WorkspaceError::NotSent("Unsupported goal change."));
+                };
                 let current = self
                     .read(
                         &lease,
@@ -12561,12 +13424,21 @@ impl Workspace {
                     .await
                     .map_err(not_sent)?;
                 let goal = session_goal_fields(&current).map_err(not_sent)?;
-                if status == "stopped" || goal != Some((text.as_str(), status.as_str())) {
+                let changeable = if complete {
+                    status == "active"
+                } else {
+                    status != "stopped"
+                };
+                if !changeable || goal != Some((text.as_str(), status.as_str())) {
                     return Err(WorkspaceError::NotSent(
                         "The Session goal changed. Refresh the Session before trying again.",
                     ));
                 }
-                let mut payload = json!({"goal":null});
+                let mut payload = if complete {
+                    json!({"completeGoal":true})
+                } else {
+                    json!({"goal":null})
+                };
                 if let Some(revision) = current["data"]["revision"].as_u64() {
                     payload["expectedRevision"] = json!(revision);
                 }
@@ -12579,10 +13451,13 @@ impl Workspace {
                     )
                     .await?;
                 if session_goal_fields(&response).map_err(not_confirmed)?
-                    != Some((text.as_str(), "stopped"))
+                    != Some((
+                        text.as_str(),
+                        if complete { "completed" } else { "stopped" },
+                    ))
                 {
                     return Err(WorkspaceError::NotConfirmed(
-                        "The backend did not confirm the retained stopped goal. Refresh the Session.",
+                        "The backend did not confirm the retained goal status. Refresh the Session.",
                     ));
                 }
                 let policy = field(&response, "data")
@@ -12761,11 +13636,12 @@ impl Workspace {
                         &lease,
                         "session.compact",
                         session_scope(id),
-                        json!({"params":params,"payload":{"id":compaction}}),
+                        json!({"params":params,"payload":{"id":compaction,"returnOnAdmission":true}}),
                     )
                     .await?;
                 let data = field(&result, "data").map_err(not_confirmed)?;
-                if text(data, "id").ok() != Some(compaction.as_str())
+                if text(data, "requestID").or_else(|_| text(data, "id")).ok()
+                    != Some(compaction.as_str())
                     || text(data, "sessionID").ok() != Some(id)
                 {
                     return Err(WorkspaceError::NotConfirmed(
@@ -13150,6 +14026,8 @@ impl Workspace {
         }
 
         let mut families = Vec::with_capacity(roots.len());
+        let mut shortened = false;
+        let mut running_partial = false;
         for root_id in roots {
             let mut tasks = Vec::new();
             let mut seen_tasks = BTreeSet::new();
@@ -13216,9 +14094,8 @@ impl Workspace {
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            if shell_response.get("truncated").and_then(Value::as_bool) == Some(true) {
-                return Err("Project shell list was truncated by the runtime.".into());
-            }
+            shortened |= shell_response.get("truncated").and_then(Value::as_bool) == Some(true);
+            running_partial |= crate::team::running_unlisted(&shell_response);
             let shell_rows =
                 array(field(&shell_response, "data").map_err(|error| error.to_string())?)
                     .map_err(|error| error.to_string())?;
@@ -13244,7 +14121,11 @@ impl Workspace {
             });
         }
 
-        Ok(crate::project_home::controls::ProjectWork { families })
+        Ok(crate::project_home::controls::ProjectWork {
+            families,
+            shortened,
+            running_partial,
+        })
     }
 
     async fn execute_project_target(
@@ -13868,6 +14749,20 @@ impl Workspace {
         Ok(())
     }
 
+    async fn system_read(
+        &self,
+        lease: &workspace::Lease,
+        name: &'static str,
+        scope: ycoding_protocol::v5::scope::Target,
+        input: Value,
+    ) -> Result<Value, WorkspaceError> {
+        crate::runtime::timeout(SYSTEM_READ_LIMIT, self.read(lease, name, scope, input))
+            .await
+            .unwrap_or(Err(WorkspaceError::Read(
+                "The runtime did not answer in time. Refresh to try again.",
+            )))
+    }
+
     async fn system_at(
         &self,
         lease: &workspace::Lease,
@@ -13881,18 +14776,22 @@ impl Workspace {
             dots_consent_binding: None,
         };
         let (remote, dots, (server, round_trip)) = futures_util::join!(
-            self.read(lease, "remote.get", machine(), json!({})),
+            self.system_read(lease, "remote.get", machine(), json!({})),
             async {
                 if let Some(status) = changed_dots {
                     Ok(status)
                 } else {
-                    let response = self.read(lease, "dots.get", machine(), json!({})).await?;
+                    let response = self
+                        .system_read(lease, "dots.get", machine(), json!({}))
+                        .await?;
                     Ok(field(&response, "data")?.clone())
                 }
             },
             async {
                 let started = Instant::now();
-                let server = self.read(lease, "server.get", machine(), json!({})).await;
+                let server = self
+                    .system_read(lease, "server.get", machine(), json!({}))
+                    .await;
                 (server, started.elapsed())
             }
         );
@@ -13945,9 +14844,9 @@ impl Workspace {
             Ok((directory, workspace)) => {
                 let (scope, query) = location_request(&directory, workspace.as_deref());
                 let (agents, skills, plugins) = futures_util::join!(
-                    self.read(lease, "agent.list", scope.clone(), json!({"query":query})),
-                    self.read(lease, "skill.list", scope.clone(), json!({"query":query})),
-                    self.read(lease, "plugin.list", scope, json!({"query":query}))
+                    self.system_read(lease, "agent.list", scope.clone(), json!({"query":query})),
+                    self.system_read(lease, "skill.list", scope.clone(), json!({"query":query})),
+                    self.system_read(lease, "plugin.list", scope, json!({"query":query}))
                 );
                 let list = |value: Result<Value, WorkspaceError>,
                             keys: &[&str]|
@@ -13994,7 +14893,7 @@ impl Workspace {
         }
         if let Source::Session(id) = source {
             validate_session(id)?;
-            let call = |name| self.read(lease, name, session_scope(id), session_params(id));
+            let call = |name| self.system_read(lease, name, session_scope(id), session_params(id));
             let (skills, browser, tabs, isolated, isolated_tabs) = futures_util::join!(
                 call("session.skills"),
                 call("browser.status"),
@@ -14951,6 +15850,7 @@ mod workspace_page_tests {
             value: companion::ContextTranscript {
                 retained: vec![],
                 cache: None,
+                summarized: None,
             },
         });
         state.chat.files = ui::Read::Ready(ui::AtRevision {
@@ -14975,14 +15875,19 @@ mod workspace_page_tests {
                 epoch: "ep_1".into(),
                 watermark: Some(1),
                 messages: Arc::default(),
+                gap: None,
                 head: None,
                 origin: None,
                 revert: None,
                 before: Some("cur_1".into()),
+                paged: false,
+                unverified: false,
+                large: Default::default(),
             },
             loading: false,
             error: None,
             prepend: 0,
+            reading: Default::default(),
         });
         state.chat.transcript_history = Some(ui::TranscriptHistory {
             session_id: "ses_selected".into(),
@@ -15652,7 +16557,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -15801,7 +16706,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -16599,7 +17504,9 @@ mod workspace_page_tests {
                     let backend = json!({"id":"code","modelID":"api-code","providerID":"fixture","name":"Code","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96},"selection":{"id":"code","providerID":"fixture"}});
                     let reply = match operation(&request).diagnostic_name.as_str() {
                         "location.get" => json!({"data":location}),
-                        "model.list" => json!({"location":location,"data":[]}),
+                        "model.list" => {
+                            json!({"location":location,"data":[],"configured":[{"providerID":"acme","id":"tiny-1"}]})
+                        }
                         "model.default" => json!({"location":location,"data":backend}),
                         "agent.list" => {
                             let mut agent = json!({"id":"build","name":"Build","mode":"primary","hidden":false,"permissions":[],"request":{"settings":{},"headers":{},"body":{}}});
@@ -16617,6 +17524,13 @@ mod workspace_page_tests {
             let workspace = Workspace::default();
             workspace.connect(1, client.clone()).unwrap();
             let models = workspace.models(Source::Directory(None)).await.unwrap();
+            assert_eq!(
+                models.value.configured,
+                [workspace::ModelIdentity {
+                    id: "tiny-1".into(),
+                    provider_id: "acme".into(),
+                }]
+            );
             assert_eq!(models.value.default.unwrap().identity.id, expected);
         }
     }
@@ -18692,15 +19606,91 @@ mod workspace_page_tests {
     }
 
     #[compio::test]
-    async fn team_refresh_loads_retained_processes_only_for_the_selected_family() {
-        use workspace_support::{assert_request_data, operation, success};
+    async fn marking_a_goal_complete_is_sent_once_for_the_shown_active_goal() {
+        use workspace_support::{json_domain, operation, request_data, success};
         let client = workspace_support::Script::new(|request| {
             Box::pin(async move {
+                let status = match operation(&request).diagnostic_name.as_str() {
+                    "session.autonomy.get" => "active",
+                    "session.autonomy.set" => {
+                        assert_eq!(
+                            request_data(&request),
+                            json_domain(json!({
+                                "params":{"sessionID":"ses_policy"},
+                                "payload":{"completeGoal":true}
+                            }))
+                        );
+                        "completed"
+                    }
+                    other => panic!("unexpected operation {other}"),
+                };
+                Ok(success(
+                    request,
+                    json!({"data":{
+                        "mode":"normal","permissions":"manual","guardrails":"auto","answers":"manual",
+                        "goal":{"text":"Ship it","status":status,"iteration":0,"noProgress":0,"maxNoProgress":3},
+                        "effective":{"permissions":"manual","guardrails":"auto","answers":"manual",
+                            "inherited":{},"deferred":false,"guardrailsEnabled":true,"execution":"sandboxed"}
+                    }}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let complete = |status: &str| SessionChange::CompleteGoal {
+            text: "Ship it".into(),
+            status: status.into(),
+        };
+        assert!(matches!(
+            workspace
+                .manage_session(2, "ses_policy", complete("stopped"))
+                .await,
+            Err(WorkspaceError::NotSent(_))
+        ));
+        assert_eq!(client.calls().len(), 1);
+        workspace
+            .manage_session(2, "ses_policy", complete("active"))
+            .await
+            .unwrap();
+        assert_eq!(client.calls().len(), 3);
+    }
+
+    fn team_read_script(projects_fail: bool) -> Arc<workspace_support::Script> {
+        use workspace_support::{assert_request_data, operation, success};
+        workspace_support::Script::new(move |request| {
+            Box::pin(async move {
+                let name = operation(&request).diagnostic_name.as_str();
+                if name == "coordination.list" {
+                    if projects_fail {
+                        return Err(crate::client::ClientError::Unavailable);
+                    }
+                    return Ok(success(
+                        request,
+                        json!({"data":[{
+                            "id":"cgrp_example", "name":"Acceptance proj", "revision":4, "active":true,
+                            "masterSessionID":"ses_master", "memberCount":0,
+                            "settings":{"concurrency":2}, "time":{"created":1,"updated":2}
+                        }]}),
+                    ));
+                }
+                if name == "coordination.get" {
+                    return Ok(success(
+                        request,
+                        json!({"data":{
+                            "id":"cgrp_example", "name":"Acceptance proj", "revision":4, "active":true,
+                            "settings":{"concurrency":2}, "time":{"created":1,"updated":2},
+                            "members":[], "master":{
+                                "sessionID":"ses_master", "title":"Lead", "location":{"directory":"/work"},
+                                "state":"running", "lastActivity":1, "pending":[]
+                            }
+                        }}),
+                    ));
+                }
                 assert_eq!(
                     request.scope.target,
                     Some(workspace::session_scope("ses_master"))
                 );
-                let result = match operation(&request).diagnostic_name.as_str() {
+                let result = match name {
                     "session.get" => {
                         assert_request_data(&request, json!({"params":{"sessionID":"ses_master"}}));
                         json!({"data":{"id":"ses_master","projectID":"prj_example","scope":"standalone","cost":0,
@@ -18722,9 +19712,12 @@ mod workspace_page_tests {
                 };
                 Ok(success(request, result))
             })
-        });
+        })
+    }
+
+    async fn open_team_first(client: Arc<workspace_support::Script>) -> Snapshot {
         let workspace = Workspace::default();
-        workspace.connect(2, client.clone()).unwrap();
+        workspace.connect(2, client).unwrap();
         let snapshot = Snapshot::default();
         connection_ready(
             &mut View::default(),
@@ -18755,6 +19748,13 @@ mod workspace_page_tests {
             },
         )
         .await;
+        snapshot
+    }
+
+    #[compio::test]
+    async fn team_refresh_loads_retained_processes_only_for_the_selected_family() {
+        let client = team_read_script(false);
+        let snapshot = open_team_first(client.clone()).await;
         let state = lock(&snapshot);
         let team = crate::view::visible(&state.team, Some(2)).unwrap();
         assert_eq!(team.shells.len(), 1);
@@ -18762,7 +19762,18 @@ mod workspace_page_tests {
         let records = crate::view::visible(&state.team_shell_records, Some(2)).unwrap();
         assert_eq!(records[0].command, "printf done");
         assert_eq!(records[0].exit, Some(0.0));
-        assert_eq!(client.calls().len(), 3);
+        let projects = crate::view::visible(&state.projects, Some(2)).unwrap();
+        assert_eq!(projects[0].name, "Acceptance proj");
+        assert_eq!(client.calls().len(), 5);
+    }
+
+    #[compio::test]
+    async fn team_opened_with_an_unreadable_project_list_keeps_its_folder_choices() {
+        let snapshot = open_team_first(team_read_script(true)).await;
+        let state = lock(&snapshot);
+        assert!(crate::view::visible(&state.team, Some(2)).is_some());
+        assert!(!matches!(state.projects, ui::Read::Failed(_)));
+        assert!(crate::view::visible(&state.projects, Some(2)).is_none());
     }
 
     #[compio::test]
@@ -18857,6 +19868,29 @@ mod workspace_page_tests {
             assert!(!state.team_archives.settle(&request, Ok(())));
         }
         assert_eq!(client.calls().len(), 2);
+    }
+
+    #[compio::test]
+    async fn a_team_shell_list_reports_whether_running_commands_may_be_missing() {
+        use workspace_support::success;
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let client = workspace_support::Script::new(move |request| {
+            let reply = match count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => json!({"data":[],"truncated":true,"running_truncated":false}),
+                1 => json!({"data":[],"truncated":true,"running_truncated":true}),
+                2 => json!({"data":[],"truncated":true}),
+                _ => json!({"data":[],"truncated":false}),
+            };
+            Box::pin(async move { Ok(success(request, reply)) })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        for partial in [false, true, true, false] {
+            let (records, running_partial) =
+                workspace.team_shell_list(2, "ses_master").await.unwrap();
+            assert!(records.is_empty());
+            assert_eq!(running_partial, partial);
+        }
     }
 
     #[compio::test]
@@ -19013,6 +20047,45 @@ mod workspace_page_tests {
         );
         assert_eq!(jobs.len(), 0);
         assert_eq!(client.calls().len(), 5);
+
+        let mut gone = None;
+        update(&snapshot, |state| {
+            state.team_shell_records = ui::Read::Ready(ui::AtRevision {
+                revision: 2,
+                value: vec![crate::team::ShellRecord {
+                    id: "sh_done".into(),
+                    owner_id: "ses_master".into(),
+                    command: "cargo test".into(),
+                    status: "exited".into(),
+                    started_at: 1.0,
+                    completed_at: Some(2.0),
+                    cwd: None,
+                    shell: None,
+                    pid: Some(45),
+                    exit: Some(0.0),
+                    owner_agent: None,
+                    owner_title: None,
+                    project_id: None,
+                }],
+            });
+            gone = crate::team_control::ShellControls::begin(state, request(ShellAction::Remove));
+        });
+        let gone = gone.expect("a listed shell accepts Remove");
+        finish_team_shell_control(
+            &workspace,
+            &snapshot,
+            &gone,
+            Err(WorkspaceError::NotSent(crate::team_control::SHELL_GONE)),
+        );
+        let notice = lock(&snapshot).notice.clone().unwrap();
+        assert_eq!(
+            notice,
+            "Not sent: the shell “cargo test” is gone. Nothing was stopped, restarted or removed."
+        );
+        assert!(crate::team_control::is_shell_gone_notice(&notice));
+        assert!(!crate::team_control::is_shell_gone_notice(
+            "Not sent: the app was reconnecting."
+        ));
     }
 
     #[compio::test]
@@ -19551,9 +20624,13 @@ mod workspace_page_tests {
     }
 
     #[compio::test]
-    async fn two_edits_of_one_file_across_pages_are_one_entry_with_the_newest_state() {
-        let files = session_file_list(json!([]), &[FIRST_EDIT, SECOND_EDIT]).await;
-        assert_eq!(summary(&files), [("a.rs", "+c\n+d\n", 2, 0)]);
+    async fn two_edits_of_one_file_across_pages_are_one_entry_with_every_edit_in_order() {
+        let newest = json!([{"path":"a.rs","patch":"+c\n+d\n","additions":2,"deletions":0}]);
+        for recorded in [json!([]), newest] {
+            let files = session_file_list(recorded, &[FIRST_EDIT, SECOND_EDIT]).await;
+            assert_eq!(summary(&files), [("a.rs", "-a\n+b\n+c\n+d\n", 3, 1)]);
+            assert!(!files[0].latest_only);
+        }
     }
 
     #[compio::test]
@@ -20135,62 +21212,8 @@ mod workspace_page_tests {
         json!({"data":data})
     }
 
-    fn conditional_snapshot(
-        request: ycoding_protocol::v5::Request,
-        ids: &[&str],
-        before: Option<&str>,
-        watermark: u64,
-    ) -> ycoding_protocol::v5::Result {
-        use prost::Message as _;
-        use ycoding_protocol::{domain_json, transcript::segment_revision, v5};
-        let query = v5::SessionSnapshotRequest::decode(request.payload.as_slice())
-            .unwrap()
-            .query;
-        let known = query.transcript.unwrap();
-        let mut envelope = transcript_snapshot(json!([]), before);
-        envelope["data"]["watermark"]["seq"] = json!(watermark);
-        let mut result = workspace_support::success(request, envelope);
-        let Some(v5::result::Outcome::Success(payload)) = &mut result.outcome else {
-            unreachable!()
-        };
-        let mut response = v5::SessionSnapshotResult::decode(payload.payload.as_slice()).unwrap();
-        let mut page = v5::SnapshotTranscriptPage::default();
-        for id in ids {
-            let data = domain_json::encode(
-                "ycoding.v5.Session_Message_Info",
-                &workspace_support::json_domain(json!({
-                    "id":id,"type":"user","text":id,"time":{"created":1}
-                })),
-                1024,
-            )
-            .unwrap();
-            let revision = segment_revision(&data);
-            let row = v5::SnapshotMessageRevision {
-                message_id: v5::LosslessString {
-                    encoding: Some(v5::lossless_string::Encoding::Utf8((*id).to_owned())),
-                },
-                revision: revision.clone(),
-                encoded_bytes: Some(data.len() as u64),
-            };
-            let references = (!known.rows.contains(&row)).then(|| {
-                page.segments.push(v5::SnapshotTranscriptSegment {
-                    revision: revision.clone(),
-                    data,
-                });
-                v5::SnapshotTranscriptReferences {
-                    items: vec![revision],
-                }
-            });
-            page.rows
-                .push(v5::SnapshotTranscriptRow { row, references });
-        }
-        response.data.transcript = Some(page);
-        payload.payload = response.encode_to_vec();
-        result
-    }
-
     #[compio::test]
-    async fn rolling_conditional_head_recovers_the_original_prompt_without_manual_paging() {
+    async fn an_older_service_recovers_the_original_prompt_without_manual_paging() {
         use workspace_support::{operation, request_data};
         let next = std::sync::atomic::AtomicUsize::new(0);
         let mut client = workspace_support::Script::new(move |request| {
@@ -20213,42 +21236,53 @@ mod workspace_page_tests {
                     response["data"]["watermark"]["seq"] = json!(3);
                     return Ok(workspace_support::success(request, response));
                 }
-                assert_eq!(value["query"]["limit"], 100);
-                assert_eq!(value["query"]["transcript"]["sourceEpoch"], "epoch");
                 let cursor = match index {
                     2 | 5 => Some("cursor-tail"),
                     7 => Some("cursor-retry"),
                     _ => None,
                 };
-                assert_eq!(value["query"]["before"].as_str(), cursor);
+                let mut query = json!({"limit":100});
+                if let Some(cursor) = cursor {
+                    query["before"] = json!(cursor);
+                }
+                assert_eq!(value["query"], query);
+                let page = |request, ids: &[&str], before, watermark: u64| {
+                    let rows = ids
+                        .iter()
+                        .map(|id| json!({"id":id,"type":"user","text":id,"time":{"created":1}}))
+                        .collect::<Vec<_>>();
+                    let mut response = transcript_snapshot(json!(rows), before);
+                    response["data"]["watermark"]["seq"] = json!(watermark);
+                    workspace_support::success(request, response)
+                };
                 Ok(match index {
-                    0 => conditional_snapshot(
+                    0 => page(
                         request,
                         &["msg_prompt", "msg_previous"],
                         Some("cursor-original"),
                         1,
                     ),
-                    1 => conditional_snapshot(request, &["msg_tail"], Some("cursor-tail"), 2),
-                    2 => conditional_snapshot(
+                    1 => page(request, &["msg_tail"], Some("cursor-tail"), 2),
+                    2 => page(
                         request,
                         &["msg_prompt", "msg_previous"],
                         Some("cursor-original"),
                         2,
                     ),
                     3 => unavailable_snapshot(request),
-                    5 => conditional_snapshot(
+                    5 => page(
                         request,
                         &["msg_prompt", "msg_previous"],
                         Some("cursor-original"),
                         3,
                     ),
-                    6 => conditional_snapshot(
+                    6 => page(
                         request,
                         &["msg_retry", "msg_after"],
                         Some("cursor-retry"),
                         4,
                     ),
-                    7 => conditional_snapshot(
+                    7 => page(
                         request,
                         &["msg_prompt", "msg_tail"],
                         Some("cursor-original"),
@@ -20258,7 +21292,9 @@ mod workspace_page_tests {
                 })
             })
         });
-        Arc::get_mut(&mut client).unwrap().snapshot_source = Some((
+        let peer = Arc::get_mut(&mut client).unwrap();
+        peer.conditional = false;
+        peer.snapshot_source = Some((
             url::Url::parse("https://example.test").unwrap(),
             "epoch".into(),
         ));
@@ -20336,7 +21372,7 @@ mod workspace_page_tests {
                     .map(|message| message.id.as_str())
                     .collect::<Vec<_>>(),
                 expected,
-                "rolling a conditional head must keep the original prompt and its resident history"
+                "rolling the head of an older service must keep the original prompt and its resident history"
             );
             assert_eq!(
                 state
@@ -20396,6 +21432,7 @@ mod workspace_page_tests {
             loading: false,
             error: None,
             prepend: 1,
+            reading: Default::default(),
             page: transcript.page,
         });
         let head = resident_head(&state, "ses_example").unwrap();
@@ -20456,7 +21493,7 @@ mod workspace_page_tests {
         );
         full.epoch = "next-epoch".into();
         let current = &state.chat.transcript_pages.as_ref().unwrap().page;
-        let replaced = Page::refresh(Some(current), full).unwrap();
+        let replaced = Page::refresh(Some(current), full, None).unwrap();
         assert_eq!(replaced.before.as_deref(), Some("fresh-cursor"));
         assert_eq!(replaced.messages.len(), 1);
         assert_eq!(replaced.messages[0]["id"], "msg_replaced");
@@ -20487,10 +21524,22 @@ mod workspace_page_tests {
             loading: false,
             error: None,
             prepend: 0,
+            reading: Default::default(),
         });
-        let generation = claim_transcript_page(&mut state, 1, "ses_example", "cursor").unwrap();
+        let generation = claim_transcript_page(
+            &mut state,
+            1,
+            "ses_example",
+            &Place::Before("cursor".into()),
+        )
+        .unwrap();
         assert_eq!(
-            claim_transcript_page(&mut state, 1, "ses_example", "cursor"),
+            claim_transcript_page(
+                &mut state,
+                1,
+                "ses_example",
+                &Place::Before("cursor".into())
+            ),
             None
         );
         settle_transcript_page(
@@ -20498,7 +21547,7 @@ mod workspace_page_tests {
             1,
             generation + 1,
             "ses_example",
-            "cursor",
+            &Place::Before("cursor".into()),
             Err(INVALID_DATA),
         );
         assert!(state.chat.transcript_pages.as_ref().unwrap().loading);
@@ -20507,7 +21556,7 @@ mod workspace_page_tests {
             1,
             generation,
             "ses_example",
-            "old-cursor",
+            &Place::Before("old-cursor".into()),
             Err(INVALID_DATA),
         );
         assert!(state.chat.transcript_pages.as_ref().unwrap().loading);
@@ -20516,7 +21565,7 @@ mod workspace_page_tests {
             1,
             generation,
             "ses_example",
-            "cursor",
+            &Place::Before("cursor".into()),
             Err(INVALID_DATA),
         );
         let history = state.chat.transcript_pages.as_ref().unwrap();
@@ -20524,7 +21573,12 @@ mod workspace_page_tests {
         assert!(history.error.is_some());
         assert_eq!(history.page.before.as_deref(), Some("cursor"));
         assert_eq!(
-            claim_transcript_page(&mut state, 1, "ses_example", "cursor"),
+            claim_transcript_page(
+                &mut state,
+                1,
+                "ses_example",
+                &Place::Before("cursor".into())
+            ),
             Some(generation)
         );
         assert!(
@@ -20542,7 +21596,7 @@ mod workspace_page_tests {
             1,
             generation,
             "ses_example",
-            "cursor",
+            &Place::Before("cursor".into()),
             Err(INVALID_DATA),
         );
         assert!(state.chat.transcript_pages.as_ref().unwrap().loading);
@@ -20567,7 +21621,7 @@ mod workspace_page_tests {
             1,
             generation,
             "ses_example",
-            "cursor",
+            &Place::Before("cursor".into()),
             Ok(response),
         );
         let ui::Read::Ready(transcript) = &state.chat.transcript else {
@@ -20648,12 +21702,15 @@ mod workspace_page_tests {
             loading: false,
             error: None,
             prepend: 0,
+            reading: Default::default(),
         });
-        let generation = claim_transcript_page(&mut state, 1, "ses_example", "first").unwrap();
+        let generation =
+            claim_transcript_page(&mut state, 1, "ses_example", &Place::Before("first".into()))
+                .unwrap();
         let first_workspace = workspace.clone();
         let first = crate::runtime::spawn(async move {
             first_workspace
-                .transcript_page("ses_example", Some("first"))
+                .transcript_page("ses_example", Place::Before("first".into()))
                 .await
         });
         let _ = starts[0].wait().await;
@@ -20661,13 +21718,18 @@ mod workspace_page_tests {
         history.page.before = Some("second".into());
         history.loading = false;
         assert_eq!(
-            claim_transcript_page(&mut state, 1, "ses_example", "second"),
+            claim_transcript_page(
+                &mut state,
+                1,
+                "ses_example",
+                &Place::Before("second".into())
+            ),
             Some(generation)
         );
         let second_workspace = workspace.clone();
         let second = crate::runtime::spawn(async move {
             second_workspace
-                .transcript_page("ses_example", Some("second"))
+                .transcript_page("ses_example", Place::Before("second".into()))
                 .await
         });
         let _ = starts[1].wait().await;
@@ -20677,7 +21739,7 @@ mod workspace_page_tests {
             1,
             generation,
             "ses_example",
-            "second",
+            &Place::Before("second".into()),
             second.await.unwrap(),
         );
         releases[0].wake();
@@ -20686,7 +21748,7 @@ mod workspace_page_tests {
             1,
             generation,
             "ses_example",
-            "first",
+            &Place::Before("first".into()),
             first.await.unwrap(),
         );
         let ui::Read::Ready(transcript) = &state.chat.transcript else {
@@ -20744,6 +21806,7 @@ mod workspace_page_tests {
                 state.models = ui::Read::Ready(ui::AtRevision {
                     revision,
                     value: ui::ModelCatalog {
+                        configured: Vec::new(),
                         source: ui::ModelSource::Session(id.into()),
                         current: None,
                         default: None,
@@ -20852,6 +21915,60 @@ mod workspace_page_tests {
     }
 
     #[compio::test]
+    async fn pending_messages_settle_while_the_transcript_is_still_loading() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                match workspace_support::operation(&request)
+                    .diagnostic_name
+                    .as_str()
+                {
+                    "session.snapshot" => std::future::pending().await,
+                    "session.pending.list" => {
+                        Ok(workspace_support::success(request, json!({"data": []})))
+                    }
+                    _ => Err(crate::client::ClientError::Unavailable),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        let mut loading = std::pin::pin!(refresh(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    chat: true,
+                    ..Reads::default()
+                },
+                selected: view.selected.clone(),
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            }
+        ));
+        assert!(futures_util::poll!(&mut loading).is_pending());
+        assert!(matches!(
+            lock(&snapshot).chat.pending_inputs,
+            ui::Read::Ready(_)
+        ));
+    }
+
+    #[compio::test]
     async fn transcript_does_not_publish_after_switching_to_an_unloaded_session() {
         let gate = Arc::new(maitake_sync::WaitQueue::new());
         let client = workspace_support::Script::new({
@@ -20920,12 +22037,25 @@ mod workspace_page_tests {
     fn unavailable_snapshot(
         request: ycoding_protocol::v5::Request,
     ) -> ycoding_protocol::v5::Result {
+        invalid_request(request, "unavailable", "Session store unavailable")
+    }
+
+    fn invalid_request(
+        request: ycoding_protocol::v5::Request,
+        kind: &str,
+        message: &str,
+    ) -> ycoding_protocol::v5::Result {
         use ycoding_protocol::{domain_json, v5};
         let op = workspace_support::operation(&request);
         let type_name = "ycoding.v5.InvalidRequestError".to_string();
-        let payload = domain_json::encode(&type_name, &workspace_support::json_domain(json!({
-            "_tag":"InvalidRequestError", "kind":"unavailable", "message":"Session store unavailable"
-        })), 1024).unwrap();
+        let payload = domain_json::encode(
+            &type_name,
+            &workspace_support::json_domain(json!({
+                "_tag":"InvalidRequestError", "kind":kind, "message":message
+            })),
+            1024,
+        )
+        .unwrap();
         v5::Result {
             request_id: request.request_id,
             operation_id: op.operation_id,
@@ -21258,6 +22388,167 @@ mod workspace_page_tests {
         assert_eq!(page.before.as_deref(), Some("older"));
     }
 
+    #[test]
+    fn copy_transcript_delivers_only_a_complete_current_read_once_and_explains_a_failure() {
+        let snapshot = Snapshot::default();
+        update(&snapshot, |state| {
+            state.connection.phase = ui::ConnectionPhase::Ready {
+                revision: 1,
+                version: "test".into(),
+                pid: 1,
+            };
+            state.chat.selected_session = Some("ses_example".into());
+        });
+        snapshot.finish_copy(1, "ses_example".into(), Ok("whole".into()));
+        assert_eq!(snapshot.take_copy().as_deref(), Some("whole"));
+        assert!(snapshot.take_copy().is_none());
+        snapshot.finish_copy(
+            1,
+            "ses_example".into(),
+            Err(std::io::Error::other("read failed")),
+        );
+        assert!(snapshot.take_copy().is_none());
+        assert!(
+            lock(&snapshot)
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("read failed")
+        );
+        snapshot.finish_copy(1, "ses_example".into(), Ok(String::new()));
+        assert!(snapshot.take_copy().is_none());
+        assert!(
+            lock(&snapshot)
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("no text")
+        );
+        snapshot.finish_copy(1, "ses_example".into(), Ok("other".into()));
+        update(&snapshot, |state| {
+            state.chat.selected_session = Some("ses_other".into())
+        });
+        assert!(snapshot.take_copy().is_none());
+        snapshot.finish_copy(2, "ses_other".into(), Ok("stale".into()));
+        assert!(snapshot.take_copy().is_none());
+    }
+
+    #[compio::test]
+    async fn copy_transcript_includes_older_pages_once_in_order_on_an_older_service() {
+        use workspace_support::{assert_request_data, operation, success};
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let client = workspace_support::Script::new(move |request| {
+            let step = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "session.snapshot");
+                let (query, range, before) = match step {
+                    0 => (json!({"limit":200}), 1..201, Some("older")),
+                    1 | 2 => (json!({"limit":200,"before":"older"}), 0..1, None),
+                    _ => panic!("unexpected page"),
+                };
+                assert_request_data(
+                    &request,
+                    json!({"params":{"sessionID":"ses_example"},"query":query}),
+                );
+                let mut messages = range.map(|i| json!({"id":format!("msg_{i}"),"type":"user","text":format!("line {i}"),"time":{"created":i+1}})).collect::<Vec<_>>();
+                if step > 0 {
+                    messages.push(
+                        json!({"id":"msg_1","type":"user","text":"overlap","time":{"created":2}}),
+                    );
+                }
+                Ok(success(
+                    request,
+                    transcript_snapshot(json!(messages), before),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let text = workspace.copy_transcript(1, "ses_example").await.unwrap();
+        assert_eq!(
+            text,
+            (0..201)
+                .map(|i| format!("## You\n\nline {i}"))
+                .collect::<Vec<_>>()
+                .join("\n\n---\n\n")
+        );
+        assert_eq!(client.calls().len(), 3);
+        assert!(workspace.copy_transcript(2, "ses_example").await.is_err());
+        assert_eq!(client.calls().len(), 3);
+    }
+
+    #[compio::test]
+    async fn copy_transcript_reassembles_shortened_rows_and_never_returns_a_failed_prefix() {
+        use workspace_support::{assert_request_data, operation, success};
+        use ycoding_client::transcript::{PAGE_BYTES, ROW_BYTES};
+        for fail in [false, true] {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let mut client = workspace_support::Script::new(move |request| {
+                let step = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    let first =
+                        json!({"id":"msg_1","type":"user","text":"question","time":{"created":1}});
+                    let shortened = json!({"id":"msg_2","type":"assistant","agent":"build","model":{"id":"m","providerID":"fixture"},"time":{"created":2,"completed":3},"content":[{"type":"text","text":"preview"}]});
+                    if step < 2 {
+                        assert_eq!(operation(&request).diagnostic_name, "session.snapshot");
+                        assert_request_data(
+                            &request,
+                            json!({"params":{"sessionID":"ses_example"},"query":{"oldest":true,"limit":200,"outline":true,"bodies":step==1,"maxBytes":PAGE_BYTES,"maxRowBytes":ROW_BYTES}}),
+                        );
+                        let mut page = transcript_snapshot(
+                            if step == 0 {
+                                json!([])
+                            } else {
+                                json!([first, shortened])
+                            },
+                            None,
+                        );
+                        page["data"]["outline"] = json!([{"messageID":"msg_1","revision":"a","shortened":false},{"messageID":"msg_2","revision":"b","shortened":true}]);
+                        return Ok(success(request, page));
+                    }
+                    assert_eq!(operation(&request).diagnostic_name, "session.message");
+                    let mut record = shortened.clone();
+                    record["content"][0]["text"] = json!("complete answer");
+                    let record = record.to_string();
+                    let split = record.find("answer").unwrap();
+                    let (offset, part) = match step {
+                        2 => (0, &record[..split]),
+                        3 => (split, &record[split..]),
+                        _ => panic!("unexpected slice"),
+                    };
+                    assert_request_data(
+                        &request,
+                        json!({"params":{"sessionID":"ses_example","messageID":"msg_2"},"query":{"record":true,"offset":offset,"limit":2097152}}),
+                    );
+                    if fail && step == 3 {
+                        return Err(crate::client::ClientError::Protocol);
+                    }
+                    let mut slice =
+                        json!({"revision":"b","text":part,"offset":offset,"total":record.len()});
+                    if step == 2 {
+                        slice["next"] = json!(split);
+                    }
+                    Ok(success(request, json!({"data":shortened,"slice":slice})))
+                })
+            });
+            std::sync::Arc::get_mut(&mut client)
+                .unwrap()
+                .matching_contract = true;
+            let workspace = Workspace::default();
+            workspace.connect(1, client.clone()).unwrap();
+            let result = workspace.copy_transcript(1, "ses_example").await;
+            if fail {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    "## You\n\nquestion\n\n---\n\n## build\n\ncomplete answer"
+                );
+            }
+            assert_eq!(client.calls().len(), 4);
+        }
+    }
+
     #[compio::test]
     async fn transcript_older_page_sends_the_resident_cursor_and_keeps_newer_messages() {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -21303,7 +22594,7 @@ mod workspace_page_tests {
             .data
             .page;
         let earlier = workspace
-            .transcript_page("ses_example", current.before.as_deref())
+            .transcript_page("ses_example", current.before.as_deref().into())
             .await
             .unwrap()
             .value
@@ -21385,6 +22676,7 @@ mod workspace_page_tests {
                     loading: false,
                     error: None,
                     prepend: 0,
+                    reading: Default::default(),
                 }),
                 ..Default::default()
             },
@@ -21396,16 +22688,22 @@ mod workspace_page_tests {
             let Some(Intent::MoreTranscript {
                 revision,
                 session_id,
-                cursor,
+                place,
             }) = ui::find_transcript_page(&state, "needle")
             else {
                 panic!("missing find page for {expected}");
             };
-            assert_eq!(cursor, expected);
+            assert_eq!(
+                place,
+                Place::Search {
+                    text: "needle".into(),
+                    from: Box::new(Place::Before(expected.into())),
+                }
+            );
             let generation =
-                claim_transcript_page(&mut state, revision, &session_id, &cursor).unwrap();
+                claim_transcript_page(&mut state, revision, &session_id, &place).unwrap();
             assert_eq!(ui::find_transcript_page(&state, "needle"), None);
-            let result = workspace.transcript_page(&session_id, Some(&cursor)).await;
+            let result = workspace.transcript_page(&session_id, place.clone()).await;
             if expected == "second" {
                 let mut switched = state.clone();
                 switched.chat.selected_session = Some("ses_other".into());
@@ -21422,7 +22720,7 @@ mod workspace_page_tests {
                     revision,
                     generation,
                     &session_id,
-                    &cursor,
+                    &place,
                     Ok(late),
                 );
                 assert_eq!(switched.chat.transcript, state.chat.transcript);
@@ -21433,14 +22731,15 @@ mod workspace_page_tests {
                 revision,
                 generation,
                 &session_id,
-                &cursor,
+                &place,
                 result,
             );
         }
-        let mut found = crate::view::displayable(&state.chat.transcript, &state.connection)
-            .unwrap()
-            .clone();
-        crate::view::filter_transcript(&mut found, "needle");
+        let loaded = crate::view::displayable(&state.chat.transcript, &state.connection).unwrap();
+        assert!(loaded.is_empty());
+        let history = state.chat.transcript_pages.as_ref().unwrap();
+        assert_eq!(history.page.messages.len(), 1);
+        let found = history.matches(loaded, " needle ");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].text, "hidden needle");
         assert_eq!(ui::find_transcript_page(&state, "needle"), None);
@@ -21636,60 +22935,65 @@ mod workspace_page_tests {
     }
 
     #[test]
-    fn project_transcript_keeps_latest_visible_compaction_without_creating_a_unit() {
-        let envelope = transcript_snapshot(
-            json!([
-                {
-                    "id": "msg_cmp_old",
-                    "type": "compaction",
-                    "status": "completed",
-                    "jobID": "cmp_7",
-                    "time": { "created": 100 },
-                    "metrics": { "excludedMessages": 10, "inputTokens": 20000, "retainedTokens": 5000 }
-                },
-                {
-                    "id": "msg_cmp_new",
-                    "type": "compaction",
-                    "status": "completed",
-                    "jobID": "cmp_8",
-                    "trigger": "auto",
-                    "time": { "created": 1900 },
-                    "metrics": { "excludedMessages": 176, "inputTokens": 806000, "retainedTokens": 85000 }
-                },
-                {
-                    "id": "msg_step",
-                    "type": "assistant",
-                    "agent": "GSD",
-                    "time": { "created": 2000, "completed": 2100 },
-                    "content": [{ "type": "tool", "id": "call_1", "name": "shell", "state": { "status": "completed", "input": { "command": "git status" } } }]
-                }
-            ]),
-            None,
-        );
-        let page =
-            workspace::transcript_paging::Page::parse(&envelope["data"], "ses_example").unwrap();
-        let messages: Vec<_> = Workspace::project_transcript(page)
-            .unwrap()
-            .messages
-            .into_iter()
-            .map(ui_transcript_message)
-            .collect();
-        assert_eq!(messages.len(), 2);
-        let compaction = messages[0].compaction().expect("latest compaction kept");
-        assert_eq!(messages[0].id, "msg_cmp_new");
-        assert_eq!(compaction.status, "completed");
-        assert_eq!(
-            compaction.metrics,
-            Some(ui::CompactionMetrics {
-                excluded_messages: 176,
-                input_tokens: 806_000,
-                retained_tokens: 85_000,
+    fn a_compaction_changes_no_message_and_stays_available_to_context() {
+        let project = |messages: Vec<serde_json::Value>| {
+            let envelope = transcript_snapshot(json!(messages), Some("earlier"));
+            let page = workspace::transcript_paging::Page::parse(&envelope["data"], "ses_example")
+                .unwrap();
+            let transcript = Workspace::project_transcript(page).unwrap();
+            assert_eq!(transcript.page.before.as_deref(), Some("earlier"));
+            transcript
+        };
+        let step = |id: &str, created: u64| {
+            json!({
+                "id": id, "type": "assistant", "agent": "GSD",
+                "time": {"created": created, "completed": created + 1},
+                "content": [{"type": "tool", "id": format!("call_{id}"), "name": "shell", "state": {
+                    "status": "completed", "input": {"command": "git status"},
+                    "content": [{"type": "text", "text": "clean"}]
+                }}]
             })
-        );
-        let units = crate::atelier::units(&messages, false);
-        assert_eq!(units.len(), 1);
-        assert_eq!(units[0].id, "msg_step");
-        assert_eq!(units[0].steps, 1);
+        };
+        let chat = vec![
+            json!({"id": "msg_prompt", "type": "user", "text": "Check it", "time": {"created": 10}}),
+            step("msg_first", 20),
+            step("msg_second", 30),
+        ];
+        let plain = project(chat.clone());
+        assert_eq!(plain.messages.len(), 3);
+        assert_eq!(plain.context_transcript.summarized, None);
+        for (record, summarized) in [
+            (json!({"jobID": "cmp_1", "status": "pending"}), false),
+            (
+                json!({"jobID": "cmp_1", "status": "running", "trigger": "auto"}),
+                false,
+            ),
+            (
+                json!({"jobID": "cmp_1", "status": "failed", "code": "cancelled"}),
+                false,
+            ),
+            (
+                json!({"jobID": "cmp_1", "status": "completed", "boundary": {"messageID": "msg_first"},
+                    "metrics": {"excludedMessages": 176, "inputTokens": 806_000, "retainedTokens": 85_000}}),
+                true,
+            ),
+        ] {
+            let mut messages = chat.clone();
+            let mut row =
+                json!({"id": "msg_record", "type": "compaction", "time": {"created": 31}});
+            row.as_object_mut()
+                .unwrap()
+                .extend(record.as_object().unwrap().clone());
+            messages.push(row);
+            let shown = project(messages);
+            assert_eq!(shown.messages, plain.messages, "{record}");
+            assert_eq!(
+                shown.context_transcript.summarized.as_deref(),
+                summarized.then_some("msg_first"),
+                "{record}"
+            );
+            assert_eq!(shown.context_transcript.retained.len(), 4);
+        }
     }
 
     fn recorded_timeline(
@@ -22205,6 +23509,51 @@ mod workspace_page_tests {
         };
         assert!(!plain_fields.contains_key("branch"));
         assert_eq!(client.calls().len(), 1);
+    }
+
+    #[compio::test]
+    async fn a_system_page_waits_for_a_slow_read_and_reports_one_with_no_answer() {
+        use crate::management::Tab;
+        use workspace_support::{operation, success};
+        let client = workspace_support::Script::new(|request| {
+            match operation(&request).diagnostic_name.as_str() {
+                "skill.list" => Box::pin(async move {
+                    let (answer, answered) = futures_channel::oneshot::channel();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(12));
+                        let _ = answer.send(());
+                    });
+                    answered.await.unwrap();
+                    Ok(success(
+                        request,
+                        json!({"location":{"directory":"/synthetic/current",
+                        "project":{"id":"proj_test","directory":"/synthetic/current"}},
+                        "data":[]}),
+                    ))
+                }),
+                "plugin.list" => Box::pin(std::future::pending()),
+                _ => Box::pin(async { Err(crate::client::ClientError::Unavailable) }),
+            }
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let Intent::ReadSystem { source, .. } = Tab::Plugins.read_intent(
+            1,
+            ui::ModelSource::Directory(Some("/synthetic/current".into())),
+        ) else {
+            panic!("a system page refresh must be read-only")
+        };
+        let status = crate::runtime::timeout(
+            Duration::from_secs(90),
+            workspace.system_snapshot(native_source(source.clone())),
+        )
+        .await
+        .expect("an unanswered read must not hold the page")
+        .unwrap();
+        let view = system_view(source, status.value, None);
+        assert!(view.sections.contains_key("Skills"));
+        assert!(view.notices.iter().any(|name| name == "Plugins"));
+        assert!(!view.notices.iter().any(|name| name == "Skills"));
     }
 
     #[compio::test]
@@ -23853,7 +25202,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -23880,6 +25229,17 @@ mod workspace_page_tests {
                 request: v5::Request,
                 cancel: Cancellation,
             ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                let operation = workspace_support::operation(&request);
+                if operation.diagnostic_name == "session.attachment.upload" {
+                    let input = workspace_support::request_data(&request);
+                    let payload =
+                        workspace::from_domain(workspace_support::get(&input, "payload").clone());
+                    assert_eq!(payload["last"], true);
+                    let uri = format!("ycoding-upload://{}", payload["uploadID"].as_str().unwrap());
+                    return Box::pin(async move {
+                        Ok(workspace_support::success(request, json!({"uri":uri})))
+                    });
+                }
                 self.script.request(request, cancel)
             }
             fn next_event(
@@ -23938,6 +25298,412 @@ mod workspace_page_tests {
                 panic!("unexpected managed start")
             }
         }
+    }
+
+    #[compio::test]
+    async fn quitting_keeps_a_message_that_is_still_waiting_to_be_sent() {
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::AtomicBool;
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-unsent-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script: workspace_support::Script::new(|_| panic!("nothing is sent offline")),
+                connected: AtomicBool::new(false),
+            }))),
+            directory.join("preferences.json"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        app.submit(Intent::Send(ui::Draft {
+            revision: 0,
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_example".into(),
+                message_id: "msg_waiting".into(),
+            },
+            target: ui::DraftTarget::Existing,
+            text: "still waiting [Image 1]".into(),
+            picks: Vec::new(),
+            images: vec![ui::DraftImage {
+                marker: "[Image 1]".into(),
+                png: vec![1, 2, 3].into(),
+            }]
+            .into(),
+            pastes: Default::default(),
+            restored: None,
+            editor: None,
+            answer_targets: Vec::new(),
+            revert: None,
+        }))
+        .unwrap();
+        app.shutdown();
+        let kept = crate::unsent::Store::beside(&directory.join("preferences.json"))
+            .take(
+                &crate::preferences::Preferences::default()
+                    .selection()
+                    .backend_key(),
+                false,
+            )
+            .messages;
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].session.as_deref(), Some("ses_example"));
+        assert_eq!(kept[0].text, "still waiting [Image 1]");
+        assert_eq!(kept[0].pictures[0].png, [1, 2, 3]);
+        assert!(kept[0].lost.is_empty(), "{kept:?}");
+    }
+
+    #[compio::test]
+    async fn two_unsent_new_chats_in_different_folders_stay_two_chats() {
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::AtomicBool;
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-two-chats-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script: workspace_support::Script::new(|_| panic!("nothing is sent offline")),
+                connected: AtomicBool::new(false),
+            }))),
+            directory.join("preferences.json"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        for (session, message, folder) in [
+            ("ses_first", "msg_first", "/first"),
+            ("ses_second", "msg_second", "/second"),
+        ] {
+            app.submit(Intent::Send(ui::Draft {
+                revision: 0,
+                attempt: 1,
+                ids: ui::DraftIds {
+                    session_id: session.into(),
+                    message_id: message.into(),
+                },
+                target: ui::DraftTarget::New {
+                    directory: Some(folder.into()),
+                    model: None,
+                    autonomy: None,
+                },
+                text: folder.into(),
+                picks: Vec::new(),
+                images: Default::default(),
+                pastes: Default::default(),
+                restored: None,
+                editor: None,
+                answer_targets: Vec::new(),
+                revert: None,
+            }))
+            .unwrap();
+        }
+        app.shutdown();
+        let store = crate::unsent::Store::beside(&directory.join("preferences.json"));
+        for (session, message, folder) in [
+            ("ses_first", "msg_first", "/first"),
+            ("ses_second", "msg_second", "/second"),
+        ] {
+            let kept = store.read(message).unwrap();
+            assert_eq!(
+                (
+                    kept.session,
+                    kept.session_id.as_str(),
+                    kept.directory.as_deref()
+                ),
+                (None, session, Some(folder))
+            );
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[compio::test]
+    async fn a_refused_custom_model_is_sent_as_typed_and_leaves_the_session_model() {
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::AtomicBool;
+        const REASON: &str =
+            "Target model is unavailable. Refresh the model catalog and select an available model.";
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let script = workspace_support::Script::new(move |request| {
+            let log = log.clone();
+            Box::pin(async move {
+                let location =
+                    json!({"directory":"/work","project":{"id":"prj_1","directory":"/work"}});
+                let model = json!({"id":"code","modelID":"api-code","providerID":"fixture","name":"Code","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96}});
+                let session = json!({"id":"ses_selected","projectID":"prj_1","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":2},"title":"Selected","location":{"directory":"/work"},"model":{"id":"code","providerID":"fixture"}});
+                let body = match workspace_support::operation(&request)
+                    .diagnostic_name
+                    .as_str()
+                {
+                    "session.list" => json!({"data":{"data":[session],"cursor":{}}}),
+                    "session.outstanding" => {
+                        json!({"data":[],"running":[],"failed":[],"lost":[]})
+                    }
+                    "session.get" => json!({"data":session}),
+                    "session.active" => json!({"data":{}}),
+                    "session.snapshot" => {
+                        let mut body = transcript_snapshot(json!([]), None);
+                        body["data"]["session"]["id"] = json!("ses_selected");
+                        body["data"]["watermark"]["aggregateID"] = json!("ses_selected");
+                        body
+                    }
+                    "model.list" => json!({"location":location,"data":[model]}),
+                    "model.default" => {
+                        let mut selected = model.clone();
+                        selected["selection"] = json!({"id":"code","providerID":"fixture"});
+                        json!({"location":location,"data":selected})
+                    }
+                    "agent.list" => json!({"location":location,"data":[]}),
+                    "session.switchModel" => {
+                        let data = workspace_support::request_data(&request);
+                        log.lock().unwrap().push(workspace::from_domain(
+                            workspace_support::get(&data, "payload").clone(),
+                        ));
+                        return Ok(invalid_request(request, "model-unavailable", REASON));
+                    }
+                    _ => return Err(crate::client::ClientError::Unavailable),
+                };
+                Ok(workspace_support::success(request, body))
+            })
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-custom-model-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script,
+                connected: AtomicBool::new(false),
+            }))),
+            directory.join("preferences.json"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+        let wait = |predicate: fn(&ui::State) -> bool| {
+            let app = &app;
+            async move {
+                crate::runtime::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let state = app.snapshot();
+                        if predicate(&state) {
+                            break state;
+                        }
+                        crate::runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let revision = wait(|state| {
+            state.connection.revision().is_some() && matches!(&state.sessions, ui::Read::Ready(_))
+        })
+        .await
+        .connection
+        .revision()
+        .unwrap();
+        app.submit(Intent::SelectSession {
+            revision,
+            session_id: "ses_selected".into(),
+        })
+        .unwrap();
+        wait(|state| {
+            state.chat.selected_session.as_deref() == Some("ses_selected")
+                && matches!(&state.chat.transcript, ui::Read::Ready(_))
+        })
+        .await;
+        app.submit(Intent::SwitchModel {
+            revision,
+            session_id: "ses_selected".into(),
+            choice: ui::ModelChoice {
+                identity: ui::ModelIdentity {
+                    id: "acme/code-9".into(),
+                    provider_id: "acme".into(),
+                },
+                profile: None,
+                variant: None,
+            },
+        })
+        .unwrap();
+        let refused = wait(|state| {
+            state
+                .model_changes
+                .get("ses_selected")
+                .is_some_and(|change| change.failure.is_some())
+                && matches!(&state.models, ui::Read::Ready(_))
+        })
+        .await;
+        app.shutdown();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [json!({"model":{"id":"acme/code-9","providerID":"acme"}})]
+        );
+        assert_eq!(
+            refused.model_changes["ses_selected"].failure,
+            Some(WorkspaceError::Refused(REASON.into()))
+        );
+        let ui::Read::Ready(models) = &refused.models else {
+            panic!("expected the model list");
+        };
+        assert_eq!(
+            models
+                .value
+                .current
+                .as_ref()
+                .map(|choice| choice.identity.id.as_str()),
+            Some("code")
+        );
+    }
+
+    #[compio::test]
+    async fn a_draft_kept_for_another_server_is_never_sent_to_this_one() {
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::AtomicBool;
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-elsewhere-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let store = crate::unsent::Store::beside(&directory.join("preferences.json"));
+        store
+            .keep(&crate::unsent::Unsent {
+                id: "msg_elsewhere".into(),
+                session_id: "ses_example".into(),
+                session: Some("ses_example".into()),
+                backend: Some("https://elsewhere.invalid".into()),
+                directory: Some("/work".into()),
+                text: "for the other one".into(),
+                refused: true,
+                ..Default::default()
+            })
+            .unwrap();
+        store.release("msg_elsewhere");
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script: workspace_support::Script::new(|_| panic!("nothing is sent")),
+                connected: AtomicBool::new(false),
+            }))),
+            directory.join("preferences.json"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        app.submit(Intent::Send(ui::Draft {
+            revision: 0,
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_example".into(),
+                message_id: "msg_elsewhere".into(),
+            },
+            target: ui::DraftTarget::Existing,
+            text: "for the other one".into(),
+            picks: Vec::new(),
+            images: Default::default(),
+            pastes: Default::default(),
+            restored: None,
+            editor: None,
+            answer_targets: Vec::new(),
+            revert: None,
+        }))
+        .unwrap();
+        let state = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if !state.stale_sends.is_empty() {
+                    break state;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        app.shutdown();
+        assert_eq!(
+            state.stale_sends[0].reason,
+            "Not sent: this draft belongs to another server."
+        );
+        assert_eq!(
+            store.read("msg_elsewhere").unwrap().backend.as_deref(),
+            Some("https://elsewhere.invalid")
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[compio::test]
+    async fn a_message_that_cannot_be_saved_is_not_sent_and_returns_to_the_composer() {
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::AtomicBool;
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-unsaved-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("unsent"), b"in the way").unwrap();
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script: workspace_support::Script::new(|_| panic!("nothing is sent")),
+                connected: AtomicBool::new(false),
+            }))),
+            directory.join("preferences.json"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        app.submit(Intent::Send(ui::Draft {
+            revision: 0,
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_example".into(),
+                message_id: "msg_unsaved".into(),
+            },
+            target: ui::DraftTarget::Existing,
+            text: "keep me".into(),
+            picks: Vec::new(),
+            images: Default::default(),
+            pastes: Default::default(),
+            restored: None,
+            editor: None,
+            answer_targets: Vec::new(),
+            revert: None,
+        }))
+        .unwrap();
+        let state = crate::runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = app.snapshot();
+                if !state.stale_sends.is_empty() {
+                    break state;
+                }
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("the message is handed back");
+        assert_eq!(
+            state.stale_sends[0].reason,
+            "Not sent: this message could not be saved on this Mac."
+        );
+        assert!(state.chat.outbox.is_empty());
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[compio::test]
@@ -24038,13 +25804,18 @@ mod workspace_page_tests {
             answer_targets: Vec::new(),
             revert: None,
         };
-        app.submit(Intent::Send(draft(REFUSED, "too big for this disk")))
-            .unwrap();
-        app.submit(Intent::Send(draft(LATER, "after it"))).unwrap();
+        let mut refused = draft(REFUSED, "[Image 1]");
+        refused.images = vec![ui::DraftImage {
+            marker: "[Image 1]".into(),
+            png: vec![1, 2, 3].into(),
+        }]
+        .into();
         app.submit(Intent::Connect(ui::Selection::Shared {
             endpoint: Some("https://example.test".into()),
         }))
         .unwrap();
+        app.submit(Intent::Send(refused)).unwrap();
+        app.submit(Intent::Send(draft(LATER, "after it"))).unwrap();
 
         let sent = prompts.clone();
         let state = crate::runtime::timeout(Duration::from_secs(5), async {
@@ -24052,6 +25823,7 @@ mod workspace_page_tests {
                 let state = app.snapshot();
                 if sent.lock().unwrap().iter().any(|id| id == LATER)
                     && !state.stale_sends.is_empty()
+                    && !directory.join(format!("unsent/{LATER}.json")).exists()
                 {
                     break state;
                 }
@@ -24072,7 +25844,447 @@ mod workspace_page_tests {
         );
         assert!(state.retry_send.is_none());
         app.shutdown();
+        assert!(!directory.join(format!("unsent/{LATER}.json")).exists());
+        let store = crate::unsent::Store::beside(&directory.join("preferences.json"));
+        assert!(
+            store
+                .take("https://example.test/", true)
+                .messages
+                .is_empty()
+        );
+        store.release(REFUSED);
+        let drafts = store.take("https://example.test/", false).messages;
+        assert_eq!(
+            drafts
+                .iter()
+                .map(|message| (message.id.as_str(), message.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(REFUSED, "[Image 1]")]
+        );
+        assert_eq!(drafts[0].pictures[0].png, [1, 2, 3]);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[compio::test]
+    async fn a_prompt_whose_answer_was_lost_is_sent_again_after_a_restart_with_the_same_id() {
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::AtomicBool;
+        use ycoding_protocol::domain_json::Domain;
+
+        const WAITING: &str = "msg_33333333-3333-4333-8333-333333333333";
+
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let script = |answers: bool| {
+            let log = prompts.clone();
+            workspace_support::Script::new(move |request| {
+                let log = log.clone();
+                Box::pin(async move {
+                    let operation = workspace_support::operation(&request);
+                    let value = match operation.diagnostic_name.as_str() {
+                        "session.list" => json!({"data":{"data":[{
+                            "id":"ses_example","projectID":"prj_1","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":2},"title":"Example","location":{"directory":"/work"}
+                        }],"cursor":{}}}),
+                        "session.outstanding" => {
+                            json!({"data":[],"running":[],"failed":[],"lost":[]})
+                        }
+                        "session.get" => json!({"data":{
+                            "id":"ses_example","projectID":"prj_1","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":2},"title":"Example","location":{"directory":"/work"}
+                        }}),
+                        "session.prompt" => {
+                            let input = workspace_support::request_data(&request);
+                            let payload = workspace_support::get(&input, "payload");
+                            let Domain::Text(units) = workspace_support::get(payload, "id") else {
+                                panic!("expected message id");
+                            };
+                            let id = String::from_utf16_lossy(units);
+                            log.lock().unwrap().push(id.clone());
+                            if !answers {
+                                return Err(crate::client::ClientError::Unavailable);
+                            }
+                            json!({"data":{
+                                "id":id,"sessionID":"ses_example","admittedSeq":1,"timeCreated":1,
+                                "type":"user","delivery":"steer"
+                            }})
+                        }
+                        _ => return Err(crate::client::ClientError::Unavailable),
+                    };
+                    Ok(workspace_support::success(request, value))
+                })
+            })
+        };
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-lost-answer-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let start = |answers: bool| {
+            DesktopApplication::start(
+                Arc::new(Backend),
+                Arc::new(Factory(Arc::new(Transport {
+                    script: script(answers),
+                    connected: AtomicBool::new(false),
+                }))),
+                directory.join("preferences.json"),
+                Some("/work".into()),
+            )
+            .unwrap()
+        };
+        let sent = |count: usize| {
+            let prompts = prompts.clone();
+            async move {
+                crate::runtime::timeout(Duration::from_secs(5), async {
+                    while prompts.lock().unwrap().len() < count {
+                        crate::runtime::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the prompt is sent");
+            }
+        };
+        let store = crate::unsent::Store::beside(&directory.join("preferences.json"));
+
+        let app = start(false);
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while !matches!(&app.snapshot().sessions, ui::Read::Ready(page) if !page.value.items.is_empty())
+            {
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("the Session and its folder are listed");
+        app.submit(Intent::Send(ui::Draft {
+            revision: app.snapshot().connection.revision().unwrap(),
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_example".into(),
+                message_id: WAITING.into(),
+            },
+            target: ui::DraftTarget::Existing,
+            text: "again".into(),
+            picks: Vec::new(),
+            images: Default::default(),
+            pastes: Default::default(),
+            restored: None,
+            editor: None,
+            answer_targets: Vec::new(),
+            revert: None,
+        }))
+        .unwrap();
+        sent(1).await;
+        app.shutdown();
+
+        let app = start(true);
+        sent(2).await;
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while directory.join(format!("unsent/{WAITING}.json")).exists() {
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("the confirmed message is dropped");
+        app.shutdown();
+        assert_eq!(*prompts.lock().unwrap(), [WAITING, WAITING]);
+        for automatic in [true, false] {
+            assert!(
+                store
+                    .take("https://example.test/", automatic)
+                    .messages
+                    .is_empty()
+            );
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[compio::test]
+    async fn a_message_for_a_session_that_moved_folder_is_not_sent_again_after_a_restart() {
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::AtomicBool;
+        use ycoding_protocol::domain_json::Domain;
+
+        const WAITING: &str = "msg_33333333-3333-4333-8333-333333333333";
+
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let script = |answers: bool| {
+            let log = prompts.clone();
+            workspace_support::Script::new(move |request| {
+                let log = log.clone();
+                Box::pin(async move {
+                    let operation = workspace_support::operation(&request);
+                    let folder = if answers { "/moved" } else { "/work" };
+                    let value = match operation.diagnostic_name.as_str() {
+                        "session.list" => json!({"data":{"data":[{
+                            "id":"ses_example","projectID":"prj_1","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":2},"title":"Example","location":{"directory":folder}
+                        }],"cursor":{}}}),
+                        "session.outstanding" => {
+                            json!({"data":[],"running":[],"failed":[],"lost":[]})
+                        }
+                        "session.get" => json!({"data":{
+                            "id":"ses_example","projectID":"prj_1","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":2},"title":"Example","location":{"directory":folder}
+                        }}),
+                        "session.prompt" => {
+                            let input = workspace_support::request_data(&request);
+                            let payload = workspace_support::get(&input, "payload");
+                            let Domain::Text(units) = workspace_support::get(payload, "id") else {
+                                panic!("expected message id");
+                            };
+                            let id = String::from_utf16_lossy(units);
+                            log.lock().unwrap().push(id.clone());
+                            if !answers {
+                                return Err(crate::client::ClientError::Unavailable);
+                            }
+                            json!({"data":{
+                                "id":id,"sessionID":"ses_example","admittedSeq":1,"timeCreated":1,
+                                "type":"user","delivery":"steer"
+                            }})
+                        }
+                        _ => return Err(crate::client::ClientError::Unavailable),
+                    };
+                    Ok(workspace_support::success(request, value))
+                })
+            })
+        };
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-lost-answer-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let start = |answers: bool| {
+            DesktopApplication::start(
+                Arc::new(Backend),
+                Arc::new(Factory(Arc::new(Transport {
+                    script: script(answers),
+                    connected: AtomicBool::new(false),
+                }))),
+                directory.join("preferences.json"),
+                Some("/work".into()),
+            )
+            .unwrap()
+        };
+        let sent = |count: usize| {
+            let prompts = prompts.clone();
+            async move {
+                crate::runtime::timeout(Duration::from_secs(5), async {
+                    while prompts.lock().unwrap().len() < count {
+                        crate::runtime::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the prompt is sent");
+            }
+        };
+        let store = crate::unsent::Store::beside(&directory.join("preferences.json"));
+
+        let app = start(false);
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while !matches!(&app.snapshot().sessions, ui::Read::Ready(page) if !page.value.items.is_empty())
+            {
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("the Session and its folder are listed");
+        app.submit(Intent::Send(ui::Draft {
+            revision: app.snapshot().connection.revision().unwrap(),
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_example".into(),
+                message_id: WAITING.into(),
+            },
+            target: ui::DraftTarget::Existing,
+            text: "[Image 1]".into(),
+            picks: Vec::new(),
+            images: vec![ui::DraftImage {
+                marker: "[Image 1]".into(),
+                png: vec![1, 2, 3].into(),
+            }]
+            .into(),
+            pastes: Default::default(),
+            restored: None,
+            editor: None,
+            answer_targets: Vec::new(),
+            revert: None,
+        }))
+        .unwrap();
+        sent(1).await;
+        app.shutdown();
+
+        let app = start(true);
+        let record = directory.join(format!("unsent/{WAITING}.json"));
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while !std::fs::read(&record)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|kept| kept["refused"] == true)
+            {
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("the message is kept as not sent");
+        app.shutdown();
+        assert_eq!(*prompts.lock().unwrap(), [WAITING]);
+        assert!(
+            store
+                .take("https://example.test/", true)
+                .messages
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[compio::test]
+    async fn an_automatic_retry_after_the_session_moved_folder_sends_nothing_more() {
+        use scripted_app::{Backend, Factory, Transport};
+        use std::sync::atomic::AtomicBool;
+        use ycoding_protocol::domain_json::Domain;
+
+        const WAITING: &str = "msg_33333333-3333-4333-8333-333333333333";
+
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let moved: Arc<AtomicBool> = Arc::default();
+        let script = |_: bool| {
+            let log = prompts.clone();
+            let moved = moved.clone();
+            workspace_support::Script::new(move |request| {
+                let log = log.clone();
+                let moved = moved.clone();
+                Box::pin(async move {
+                    let operation = workspace_support::operation(&request);
+                    let folder = if moved.load(std::sync::atomic::Ordering::SeqCst) {
+                        "/moved"
+                    } else {
+                        "/work"
+                    };
+                    let value = match operation.diagnostic_name.as_str() {
+                        "session.list" => json!({"data":{"data":[{
+                            "id":"ses_example","projectID":"prj_1","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":2},"title":"Example","location":{"directory":folder}
+                        }],"cursor":{}}}),
+                        "session.outstanding" => {
+                            json!({"data":[],"running":[],"failed":[],"lost":[]})
+                        }
+                        "session.get" => json!({"data":{
+                            "id":"ses_example","projectID":"prj_1","scope":"bound","cost":0,
+                            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                            "time":{"created":1,"updated":2},"title":"Example","location":{"directory":folder}
+                        }}),
+                        "session.prompt" => {
+                            let input = workspace_support::request_data(&request);
+                            let payload = workspace_support::get(&input, "payload");
+                            let Domain::Text(units) = workspace_support::get(payload, "id") else {
+                                panic!("expected message id");
+                            };
+                            let id = String::from_utf16_lossy(units);
+                            log.lock().unwrap().push(id.clone());
+                            moved.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return Err(crate::client::ClientError::Unavailable);
+                        }
+                        _ => return Err(crate::client::ClientError::Unavailable),
+                    };
+                    Ok(workspace_support::success(request, value))
+                })
+            })
+        };
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-lost-answer-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let start = |answers: bool| {
+            DesktopApplication::start(
+                Arc::new(Backend),
+                Arc::new(Factory(Arc::new(Transport {
+                    script: script(answers),
+                    connected: AtomicBool::new(false),
+                }))),
+                directory.join("preferences.json"),
+                Some("/work".into()),
+            )
+            .unwrap()
+        };
+        let sent = |count: usize| {
+            let prompts = prompts.clone();
+            async move {
+                crate::runtime::timeout(Duration::from_secs(5), async {
+                    while prompts.lock().unwrap().len() < count {
+                        crate::runtime::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the prompt is sent");
+            }
+        };
+        let app = start(false);
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while !matches!(&app.snapshot().sessions, ui::Read::Ready(page) if !page.value.items.is_empty())
+            {
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("the Session and its folder are listed");
+        app.submit(Intent::Send(ui::Draft {
+            revision: app.snapshot().connection.revision().unwrap(),
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_example".into(),
+                message_id: WAITING.into(),
+            },
+            target: ui::DraftTarget::Existing,
+            text: "[Image 1]".into(),
+            picks: Vec::new(),
+            images: vec![ui::DraftImage {
+                marker: "[Image 1]".into(),
+                png: vec![1, 2, 3].into(),
+            }]
+            .into(),
+            pastes: Default::default(),
+            restored: None,
+            editor: None,
+            answer_targets: Vec::new(),
+            revert: None,
+        }))
+        .unwrap();
+        sent(1).await;
+        let record = directory.join(format!("unsent/{WAITING}.json"));
+        crate::runtime::timeout(Duration::from_secs(30), async {
+            while !std::fs::read(&record)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|kept| kept["refused"] == true)
+            {
+                crate::runtime::yield_now().await;
+            }
+        })
+        .await
+        .expect("the retry is refused and the draft is kept");
+        assert_eq!(prompts.lock().unwrap().len(), 1);
+        app.shutdown();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[compio::test]
@@ -24286,6 +26498,11 @@ mod workspace_page_tests {
             new_id("t").unwrap()
         ));
         std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("preferences.json"),
+            r#"{"mode":"shared","sharedEndpoint":"https://one.example.test"}"#,
+        )
+        .unwrap();
         let app = DesktopApplication::start(
             Arc::new(Backend),
             Arc::new(Factory(Arc::new(Transport {
@@ -24337,7 +26554,6 @@ mod workspace_page_tests {
         };
         let connected = |state: &ui::State| state.connection.revision();
 
-        app.submit(machine("https://one.example.test")).unwrap();
         let first = wait("connect", Box::new(move |state| connected(state).is_some()))
             .await
             .connection
@@ -24844,7 +27060,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -25362,7 +27578,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -25764,7 +27980,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -26087,7 +28303,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -26808,7 +29024,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -27378,7 +29594,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -27527,6 +29743,8 @@ mod workspace_page_tests {
         let usage_counter = usage_calls.clone();
         let usage_refreshes = Arc::new(AtomicUsize::new(0));
         let refresh_counter = usage_refreshes.clone();
+        let gone: Arc<AtomicUsize> = Arc::default();
+        let removed_at = gone.clone();
         let chosen: Arc<Mutex<(&'static str, Option<&'static str>)>> =
             Arc::new(Mutex::new(("build", None)));
         let served = chosen.clone();
@@ -27534,6 +29752,7 @@ mod workspace_page_tests {
         let shown = messages.clone();
         let script = workspace_support::Script::new(move |request| {
             let shown = shown.clone();
+            let removed_at = removed_at.clone();
             let served = served.clone();
             let list_counter = list_counter.clone();
             let usage_counter = usage_counter.clone();
@@ -27659,6 +29878,9 @@ mod workspace_page_tests {
                         });
                         if let Some(model) = model {
                             info["model"] = json!({"id":model,"providerID":"fixture"});
+                        }
+                        if removed_at.load(Ordering::SeqCst) == 1 {
+                            info["time"]["removed"] = json!(3);
                         }
                         Ok(workspace_support::success(request, json!({"data":info})))
                     }
@@ -27830,6 +30052,70 @@ mod workspace_page_tests {
             Box::new(move |state| named(state).as_deref() == Some("build-model")),
         )
         .await;
+        let opened = app.snapshot().scenarios_epoch;
+        select("ses_a");
+        let again = wait(
+            "the open chat to open again",
+            Box::new(move |state| state.scenarios_epoch != opened),
+        )
+        .await;
+        assert_eq!(
+            named(&again).as_deref(),
+            Some("build-model"),
+            "opening the open chat again dropped its models"
+        );
+        app.submit(Intent::NewChat).unwrap();
+        let left = wait(
+            "a new chat",
+            Box::new(|state| state.chat.selected_session.is_none()),
+        )
+        .await;
+        assert!(
+            matches!(left.models, ui::Read::Unavailable),
+            "another chat kept the models of the chat that was left"
+        );
+        app.submit(Intent::ReadModels {
+            revision,
+            source: ui::ModelSource::Directory(Some("/work".into())),
+        })
+        .unwrap();
+        wait(
+            "the new chat's models",
+            Box::new(|state| matches!(state.models, ui::Read::Ready(_) | ui::Read::Failed(_))),
+        )
+        .await;
+        app.submit(Intent::Show(ui::Page::Settings)).unwrap();
+        wait(
+            "Settings",
+            Box::new(|state| state.page == ui::Page::Settings),
+        )
+        .await;
+        app.submit(Intent::NewChat).unwrap();
+        let again = wait(
+            "New chat again",
+            Box::new(|state| state.page == ui::Page::Chat),
+        )
+        .await;
+        assert!(
+            !matches!(again.models, ui::Read::Unavailable),
+            "New chat on a new chat dropped its models"
+        );
+        select("ses_a");
+        wait(
+            "the first chat",
+            Box::new(|state| state.chat.selected_session.as_deref() == Some("ses_a")),
+        )
+        .await;
+        app.submit(Intent::ReadModels {
+            revision,
+            source: ui::ModelSource::Session("ses_a".into()),
+        })
+        .unwrap();
+        wait(
+            "the agent's model again",
+            Box::new(move |state| named(state).as_deref() == Some("build-model")),
+        )
+        .await;
         for (agent, model, expected) in [
             ("plain", None, "code"),
             ("build", Some("own-model"), "own-model"),
@@ -27848,6 +30134,50 @@ mod workspace_page_tests {
             .await;
         }
         assert!(full_reads.lock().unwrap().iter().any(|id| id == "ses_a"));
+        app.submit(Intent::ManageSession {
+            revision,
+            session_id: "ses_a".into(),
+            change: ui::SessionManage::Delete,
+        })
+        .unwrap();
+        let refused = wait(
+            "the refused removal",
+            Box::new(|state| {
+                state
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.starts_with("Delete failed: "))
+            }),
+        )
+        .await;
+        assert_eq!(refused.chat.selected_session.as_deref(), Some("ses_a"));
+        event_tx
+            .try_send(ClientEvent::SessionEnded("ses_a".into()))
+            .unwrap();
+        let ended = wait(
+            "the ended track",
+            Box::new(|state| state.notice.as_deref() == Some(SESSION_TRACK_ENDED)),
+        )
+        .await;
+        crate::runtime::sleep(Duration::from_millis(100)).await;
+        assert_eq!(ended.chat.selected_session.as_deref(), Some("ses_a"));
+        assert_eq!(
+            app.snapshot().chat.selected_session.as_deref(),
+            Some("ses_a"),
+            "a Session that still exists was closed"
+        );
+        gone.store(1, Ordering::SeqCst);
+        event_tx
+            .try_send(ClientEvent::SessionEnded("ses_a".into()))
+            .unwrap();
+        let closed = wait(
+            "the removed Session to close",
+            Box::new(|state| state.chat.selected_session.is_none()),
+        )
+        .await;
+        assert!(closed.chat.session.is_none());
+        assert_eq!(closed.page, ui::Page::Sessions);
+        assert_eq!(closed.notice.as_deref(), Some(SESSION_REMOVED_NOTICE));
         release_history.close();
         app.shutdown();
     }
@@ -27879,7 +30209,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -28544,7 +30874,7 @@ mod workspace_page_tests {
                 '_,
                 Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
             > {
-                panic!("unexpected backend prepare")
+                Box::pin(async { Err(crate::backend::BackendError::Spawn) })
             }
             fn spawn(
                 &self,
@@ -29402,6 +31732,37 @@ mod live_voice_tests {
             0,
             "no queued correction reached the backend after Stop"
         );
+    }
+
+    #[test]
+    fn a_confirmed_archive_shows_at_once_and_restore_shows_it_back() {
+        let mut state = ui::State::default();
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_1".into(),
+            title: "Release planning".into(),
+            directory: Some("/work".into()),
+            parent_id: None,
+            origin: None,
+            activity: 10,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: false,
+            waiting: false,
+        });
+        for (change, expected) in [
+            (ui::SessionManage::Archive, (true, false)),
+            (ui::SessionManage::Unarchive, (false, false)),
+            (ui::SessionManage::RemoveFromWorkspace, (true, true)),
+        ] {
+            let (archived, removed) = confirmed_archive_state(&change).unwrap();
+            mark_archived(&mut state, 1, "ses_1", archived, removed);
+            let row = state.chat.session.as_ref().unwrap();
+            assert_eq!((row.archived, row.removed), expected, "{change:?}");
+        }
+        assert_eq!(confirmed_archive_state(&ui::SessionManage::Fork), None);
     }
 
     #[test]

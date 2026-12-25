@@ -660,10 +660,205 @@ async fn log_read_returns_only_selected_views_in_seq_order_with_bulk_pages_and_w
         let tail: v5::SessionLogReadResult = success(client.call("session.log.read", session_scope(READ), read(Some(896), None, false, true)).await);
         assert_eq!(tail.data.items.len(), 1);
         assert_eq!(tail.data.watermark, Some(899));
-        let none = client.call("session.log.read", session_scope(READ), read(None, None, false, false)).await;
-        support::rejected(none);
+        let mut every = Vec::new();
+        let mut after = None;
+        loop {
+            let page: v5::SessionLogReadResult = success(client.call("session.log.read", session_scope(READ), read(after, Some(100), false, false)).await);
+            every.extend(page.data.items.iter().map(log_read_seq));
+            match page.data.next { Some(next) => after = Some(next), None => break }
+        }
+        assert_eq!(every, expected, "no selected view reads every visible event");
         server.shutdown().await.unwrap();
     }).await.unwrap();
+}
+
+#[compio::test]
+async fn log_read_bounds_each_page_in_bytes_and_the_stream_ends_before_a_large_event() {
+    let _serial = SERIAL.lock().await;
+    ycoding_core::exec::timeout(Duration::from_secs(120), async {
+        const LARGE: &str = "ses_log_large";
+        const BOUND: usize = 8 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        seed(LARGE).await;
+        let texts = [16, 3 * MIB, 3 * MIB, 3 * MIB, 3 * MIB, 3 * MIB, 9 * MIB, 16]
+            .into_iter()
+            .zip('a'..)
+            .map(|(length, letter)| letter.to_string().repeat(length))
+            .collect::<Vec<_>>();
+        for (ordinal, value) in texts.iter().enumerate() {
+            append(NewEvent {
+                id: format!("evt_log_large_{ordinal}").as_str().into(),
+                aggregate_id: LARGE.into(),
+                created: 5,
+                type_: "session.text.ended.1".into(),
+                data: parse_json(&format!(r#"{{"sessionID":"{LARGE}","assistantMessageID":"msg_log_large","ordinal":{ordinal},"text":"{value}"}}"#)).unwrap(),
+            })
+            .await;
+        }
+        let server = start(
+            support::services(LocalAuth::disabled(), true),
+            standard().unwrap(),
+        )
+        .await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let mut pages = Vec::new();
+        let mut after = None;
+        loop {
+            let request = v5::SessionLogReadRequest {
+                params: v5::SessionLogReadRequestParams {
+                    session_id: text(LARGE),
+                },
+                query: v5::SessionLogReadRequestQuery {
+                    after,
+                    limit: Some(16),
+                    recall: None,
+                    lifecycle: None,
+                    execution: None,
+                },
+            };
+            let page: v5::SessionLogReadResult = success(
+                client
+                    .call("session.log.read", session_scope(LARGE), request.encode_to_vec())
+                    .await,
+            );
+            let bytes = page
+                .data
+                .items
+                .iter()
+                .map(|item| prost::encoding::message::encoded_len(1, item))
+                .sum::<usize>();
+            assert!(
+                page.data.items.len() == 1 || bytes <= BOUND,
+                "{} events take {bytes} bytes",
+                page.data.items.len()
+            );
+            let delivered = page
+                .data
+                .items
+                .iter()
+                .map(|item| {
+                    let Some(v5::session_log_item::Kind::Value34(event)) = &item.kind else {
+                        panic!("unexpected log item");
+                    };
+                    let seq = event.durable.seq;
+                    assert!(
+                        units(&event.data.text) == texts[seq as usize],
+                        "event {seq} is not whole"
+                    );
+                    seq
+                })
+                .collect::<Vec<_>>();
+            let last = delivered.last().copied();
+            pages.push(delivered);
+            let Some(next) = page.data.next else {
+                break;
+            };
+            assert_eq!(Some(next), last);
+            after = Some(next);
+        }
+        assert_eq!(
+            pages,
+            [vec![0, 1, 2], vec![3, 4], vec![5], vec![6], vec![7]]
+        );
+        let replay = subscribe(&mut client, LARGE, true, None, false).await;
+        until(&mut client, |client| client.ended.contains(&replay)).await;
+        let streamed = records(&client, &replay);
+        assert_eq!(
+            streamed
+                .iter()
+                .map(|record| record.durable.as_ref().unwrap().sequence)
+                .collect::<Vec<_>>(),
+            [0],
+            "the stream stops before the first large event and sends no log.synced"
+        );
+        assert_eq!(client.close, None);
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn a_followed_log_sends_one_marker_and_then_each_visible_append_once_on_the_regular_connection()
+ {
+    let _serial = SERIAL.lock().await;
+    ycoding_core::exec::timeout(Duration::from_secs(30), async {
+        const FOLLOW: &str = "ses_log_follow";
+        seed(FOLLOW).await;
+        let renamed = |ordinal: u64| NewEvent {
+            id: format!("evt_follow_renamed_{ordinal}").as_str().into(),
+            aggregate_id: FOLLOW.into(),
+            created: 5,
+            type_: "session.renamed.1".into(),
+            data: parse_json(&format!(
+                r#"{{"sessionID":"{FOLLOW}","title":"Title {ordinal}"}}"#
+            ))
+            .unwrap(),
+        };
+        let excluded = |ordinal: u64| NewEvent {
+            id: format!("evt_follow_usage_{ordinal}").as_str().into(),
+            aggregate_id: FOLLOW.into(),
+            created: 5,
+            type_: "session.usage.recorded.1".into(),
+            data: parse_json(&format!(
+                r#"{{"sessionID":"{FOLLOW}","source":"title","cost":0,"tokens":{{"input":0,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}}}}"#
+            ))
+            .unwrap(),
+        };
+        append(renamed(0)).await;
+        let server = start(
+            support::services(LocalAuth::disabled(), true),
+            standard().unwrap(),
+        )
+        .await;
+        let mut client = Client::open_with_options(
+            server.address(),
+            &[],
+            ycoding_protocol::connection::Budgets::default(),
+            ycoding_moq::Options::legacy(ycoding_protocol::limits::SERVER_FRAME_BYTES),
+        )
+        .await
+        .unwrap();
+        let follow = subscribe(&mut client, FOLLOW, true, None, true).await;
+        let position = |record: &v5::EventRecord| {
+            let kind = v5::SessionLogItem::decode(record.event.payload.as_slice())
+                .unwrap()
+                .kind;
+            (
+                matches!(kind, Some(v5::session_log_item::Kind::Value52(_))),
+                record.durable.as_ref().unwrap().sequence,
+            )
+        };
+        let delivered = |client: &Client, seq: u64| {
+            records(client, &follow)
+                .iter()
+                .any(|record| position(record) == (false, seq))
+        };
+        until(&mut client, |client| {
+            records(client, &follow)
+                .iter()
+                .any(|record| position(record).0)
+        })
+        .await;
+        for (hidden, visible) in [(1, 2), (3, 4)] {
+            append(excluded(hidden)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(200)).await;
+            append(renamed(visible)).await;
+            until(&mut client, |client| delivered(client, visible)).await;
+        }
+        assert_eq!(
+            records(&client, &follow)
+                .iter()
+                .map(position)
+                .collect::<Vec<_>>(),
+            [(false, 0), (true, 0), (false, 2), (false, 4)]
+        );
+        assert!(!client.ended.contains(&follow));
+        assert_eq!(client.close, None);
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[compio::test]
@@ -950,7 +1145,12 @@ async fn real_runner_flow_preserves_order_follow_watermark_cursor_and_full_value
         let replay = subscribe(&mut client, id, true, None, false).await;
         until(&mut client, |client| client.ended.contains(&replay) && durable_records(client, &live).len() == durable_records(client, &replay).len() && durable_records(client, &follow).len() == durable_records(client, &replay).len()).await;
         let sequence = durable_records(&client, &replay);
-        until(&mut client, |client| records(client, &global_live).iter().filter(|record| record.durable.is_none()).count() >= 4).await;
+        until(&mut client, |client| [&live, &global_live].iter().all(|subscription| {
+            let ephemerals = records(client, subscription).iter().filter(|record| record.durable.is_none()).map(|record| v5::PublicEvent::decode(record.event.payload.as_slice()).unwrap().kind.unwrap()).collect::<Vec<_>>();
+            use v5::public_event::Kind;
+            ephemerals.iter().any(|event| matches!(event, Kind::SessionUsageUpdated(_)))
+                && ephemerals.iter().any(|event| matches!(event, Kind::SessionDiagnosticsUpdated(value) if value.data.diagnostics.generation_speed.is_some()))
+        })).await;
         for subscription in [&live, &global_live] {
             let live_records = records(&client, subscription);
             let ephemerals = live_records.iter().filter(|record| record.durable.is_none()).map(|record| v5::PublicEvent::decode(record.event.payload.as_slice()).unwrap().kind.unwrap()).collect::<Vec<_>>();

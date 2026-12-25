@@ -1,19 +1,10 @@
 use super::prompt_cache::sha256;
 use ycoding_schema::{
-    DecodeError, DecodeErrorKind, DomainDecode, JsonPath, JsonValue, ObjectDecoder, ObjectEncoder,
+    DecodeError, DomainDecode, JsonPath, JsonValue, ObjectDecoder, ObjectEncoder, model,
     schema::NonNegativeInt, stringify_json,
 };
 
-const ALGORITHM_REVISION: f64 = 4.0;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Advisory {
-    Disabled,
-    Thresholds {
-        consider_percent: i64,
-        strongly_advised_percent: i64,
-    },
-}
+const ALGORITHM_REVISION: f64 = 5.0;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Info {
@@ -24,7 +15,6 @@ pub struct Info {
     pub max_output_tokens: Option<i64>,
     pub max_manifest_bytes: Option<i64>,
     pub max_internal_passes: Option<i64>,
-    pub advisory: Option<Advisory>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,7 +26,26 @@ pub struct Resolved {
     pub max_output_tokens: i64,
     pub max_manifest_bytes: i64,
     pub max_internal_passes: i64,
-    pub advisory: Advisory,
+    /// How long provider help may take where no budget is configured. Not a setting.
+    pub unbudgeted_seconds: u64,
+}
+
+impl Resolved {
+    /// When provider help for a job that starts now ends, whatever the provider does.
+    pub fn helper_deadline(&self, now: std::time::Instant) -> std::time::Instant {
+        let unbudgeted = now + std::time::Duration::from_secs(self.unbudgeted_seconds);
+        u64::try_from(self.timeout_seconds)
+            .ok()
+            .filter(|seconds| *seconds > 0)
+            .and_then(|seconds| now.checked_add(std::time::Duration::from_secs(seconds)))
+            .unwrap_or(unbudgeted)
+    }
+
+    pub fn output_reserve_tokens(&self, requested: Option<f64>) -> i64 {
+        self.reserved_output_tokens
+            .max(requested.map_or(0, |tokens| tokens as i64))
+            .max(0)
+    }
 }
 
 impl Default for Resolved {
@@ -49,10 +58,7 @@ impl Default for Resolved {
             max_output_tokens: 0,
             max_manifest_bytes: 65_536,
             max_internal_passes: 8,
-            advisory: Advisory::Thresholds {
-                consider_percent: 70,
-                strongly_advised_percent: 90,
-            },
+            unbudgeted_seconds: 600,
         }
     }
 }
@@ -76,21 +82,11 @@ pub fn resolve(infos: &[Info]) -> Resolved {
             max_internal_passes: info
                 .max_internal_passes
                 .unwrap_or(result.max_internal_passes),
-            advisory: info.advisory.unwrap_or(result.advisory),
+            unbudgeted_seconds: result.unbudgeted_seconds,
         })
 }
 
 pub fn admission_digest(policy: &Resolved) -> String {
-    let advisory = match policy.advisory {
-        Advisory::Disabled => JsonValue::Bool(false),
-        Advisory::Thresholds {
-            consider_percent,
-            strongly_advised_percent,
-        } => ObjectEncoder::new()
-            .field("considerPercent", &(consider_percent as f64))
-            .field("stronglyAdvisedPercent", &(strongly_advised_percent as f64))
-            .finish(),
-    };
     sha256(&stringify_json(
         &ObjectEncoder::new()
             .field("revision", &ALGORITHM_REVISION)
@@ -110,9 +106,21 @@ pub fn admission_digest(policy: &Resolved) -> String {
                     .field("maxOutputTokens", &(policy.max_output_tokens as f64))
                     .field("maxManifestBytes", &(policy.max_manifest_bytes as f64))
                     .field("maxInternalPasses", &(policy.max_internal_passes as f64))
-                    .field("advisory", &advisory)
                     .finish(),
             )
+            .finish(),
+    ))
+}
+
+pub fn job_digest(policy: &Resolved, selection: &model::Ref, route: &str) -> String {
+    sha256(&stringify_json(
+        &ObjectEncoder::new()
+            .field("policy", admission_digest(policy).as_str())
+            .field("providerID", &selection.provider_id)
+            .field("modelID", &selection.id)
+            .optional("variant", &selection.variant)
+            .optional("profile", &selection.profile)
+            .field("route", route)
             .finish(),
     ))
 }
@@ -125,35 +133,6 @@ impl DomainDecode for Info {
                 .optional::<NonNegativeInt>(name)?
                 .map(|count| count.get()))
         };
-        let advisory = match object.optional::<JsonValue>("advisory")? {
-            None => None,
-            Some(JsonValue::Bool(false)) => Some(Advisory::Disabled),
-            Some(other) => {
-                let path = path.key("advisory");
-                let object = ObjectDecoder::new(&other, &path)?;
-                let percent = |name: &str| -> Result<i64, DecodeError> {
-                    let percent: NonNegativeInt = object.field(name)?;
-                    if (1..=99).contains(&percent.get()) {
-                        Ok(percent.get())
-                    } else {
-                        Err(path
-                            .key(name)
-                            .error(DecodeErrorKind::Expected("integer from 1 to 99")))
-                    }
-                };
-                let consider = percent("consider_percent")?;
-                let strongly = percent("strongly_advised_percent")?;
-                if consider >= strongly {
-                    return Err(path.error(DecodeErrorKind::Expected(
-                        "consider_percent lower than strongly_advised_percent",
-                    )));
-                }
-                Some(Advisory::Thresholds {
-                    consider_percent: consider,
-                    strongly_advised_percent: strongly,
-                })
-            }
-        };
         Ok(Self {
             keep_recent_messages: count("keep_recent_messages")?,
             reserved_output_tokens: count("reserved_output_tokens")?,
@@ -162,7 +141,6 @@ impl DomainDecode for Info {
             max_output_tokens: count("max_output_tokens")?,
             max_manifest_bytes: count("max_manifest_bytes")?,
             max_internal_passes: count("max_internal_passes")?,
-            advisory,
         })
     }
 }

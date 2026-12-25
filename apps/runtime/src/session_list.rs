@@ -1449,6 +1449,24 @@ fn unrepresentable() -> Failure {
 mod tests {
     use super::*;
 
+    async fn recovered_index(
+        sessions: &ycoding_core::session::store::Service,
+    ) -> std::sync::Arc<index::SessionIndexSnapshot> {
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match sessions.index_snapshot() {
+                    Ok(snapshot) => return snapshot,
+                    Err(error) if index::is_recovering(&error) => {
+                        ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the Session index finishes recovering")
+    }
+
     thread_local! {
         static ADVANCES: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
         static FALLBACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1497,7 +1515,7 @@ mod tests {
             .unwrap();
         let source = sessions.live_source(index::Live::Running);
         source.publish((0..20).map(|n| format!("ses_page_{n:04}").into()).collect());
-        let index = sessions.index_snapshot().unwrap();
+        let index = recovered_index(&sessions).await;
         let classification = Classification::of(&index);
         let filter = Filter {
             workspace: WorkspaceFilter::Any,
@@ -1546,7 +1564,7 @@ mod tests {
                 .chain((0..512).map(|n| format!("ses_other_{n:04}").into()))
                 .collect(),
         );
-        let index = sessions.index_snapshot().unwrap();
+        let index = recovered_index(&sessions).await;
         let classification = Classification::of(&index);
         let scope = select_scope_orders(&index, &filter).unwrap();
         ADVANCES.set([0; 2]);
@@ -1588,7 +1606,7 @@ mod tests {
             .unwrap()
             .await
             .unwrap();
-        let updated = sessions.index_snapshot().unwrap();
+        let updated = recovered_index(&sessions).await;
         let page = paginate_active(
             &updated,
             select_scope_orders(&updated, &filter).unwrap(),
@@ -1651,7 +1669,7 @@ mod tests {
             .await
             .unwrap();
 
-        let index = sessions.index_snapshot().unwrap();
+        let index = recovered_index(&sessions).await;
         let filter = Filter {
             workspace: WorkspaceFilter::Any,
             directory: None,

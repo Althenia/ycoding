@@ -270,6 +270,9 @@ test("the canonical snapshot wrapper and lossless strings reach the presentation
       },
       messages: [],
       watermark: { type: "log.synced", aggregateID: "ses_browser", seq: 0 },
+      oversized: [],
+      matches: [],
+      outline: [],
     },
   }
   const encoded = encodeRemoteRequest(
@@ -324,12 +327,14 @@ test("Session usage reports carry the explicit recursive selector and name the a
     expect(readWireMessage(codec.request.schema, decodeStrict(codec.request.schema, request.payload))).toEqual({
       params: { sessionID: "ses_root" },
       query: { group: "model", scope },
+      additions: true,
     })
   }
   const unscoped = prepareRemoteRequest("session.usageReport", { sessionID: "ses_root", input: { group: "task" } })
   expect(readWireMessage(codec.request.schema, decodeStrict(codec.request.schema, unscoped.payload))).toEqual({
     params: { sessionID: "ses_root" },
     query: { group: "task" },
+    additions: true,
   })
   const metrics = { logical: 1, physical: 2, helpers: 0, continued: 0, fallback: 0, tokens: breakdown.tokens }
   for (const scope of ["session", "family", "subtree", "backend"]) {
@@ -361,6 +366,7 @@ test("the native forecast and report requests encode their scope, groups and fil
       readWireMessage(reportCodec.request.schema, decodeStrict(reportCodec.request.schema, report.payload)),
     ).toEqual({
       query: input,
+      additions: true,
     })
   }
 })
@@ -464,6 +470,9 @@ test("snapshot generation-speed history carries the estimated flag, its model an
         messages: [],
         watermark: { type: "log.synced", aggregateID: "ses_browser", seq: 0 },
         generationSpeed,
+        oversized: [],
+        matches: [],
+        outline: [],
       },
     }
     expect(readWireMessage(schema, writeWireMessage(schema, snapshot))).toEqual(snapshot)
@@ -483,4 +492,19 @@ test("coordination.detach encodes machine-scoped params.sessionID from input wit
   expect(() =>
     prepareRemoteRequest("session.get", { input: { sessionID: "ses_available" } }),
   ).toThrow("Missing required domain field: ycoding.v5.session_get_Request_params.sessionID")
+})
+
+test("Web requests over the connector opt in to the newer answer fields", () => {
+  for (const [operation, sessionID, input] of [
+    ["session.team.shell.list", "ses_browser", undefined],
+    ["incident.recent", undefined, { provider: "openai", model: "gpt" }],
+    ["usage.report", undefined, { group: "model" }],
+    ["session.usageReport", "ses_browser", { group: "model" }],
+  ] as const) {
+    const request = prepareRemoteRequest(operation, {
+      ...(sessionID === undefined ? {} : { sessionID }),
+      ...(input === undefined ? {} : { input }),
+    })
+    expect(readWireMessage(request.codec.request.schema, request.codec.request.decode(request.payload))).toMatchObject({ additions: true })
+  }
 })

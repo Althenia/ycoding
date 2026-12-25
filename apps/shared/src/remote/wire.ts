@@ -78,6 +78,7 @@ export function prepareRemoteRequest(
     codec.request.schema.fields.map((field) => {
       if (field.name === "scope") return [field.name, scope]
       if (operation === "session.pending.list" && field.name === "includeEditRevision") return [field.name, true]
+      if (field.name === "additions") return [field.name, true]
       if (field.name === "params")
         return [
           field.name,
@@ -91,9 +92,14 @@ export function prepareRemoteRequest(
           ),
         ]
       if (meeting && field.name === "query") return [field.name, {}]
+      if (operation === "session.message" && field.name === "query" && input.maxBytes === undefined && input.offset === undefined) return [field.name, undefined]
       if (operation === "session.archive" && field.name === "payload") return [field.name, request.input === undefined ? undefined : input]
       if (operation === "session.permission.list" && field.name === "query") return [field.name, request.input === undefined ? undefined : input]
-      if (field.name === "query" || field.name === "payload") return [field.name, input]
+      if (field.name === "query" || field.name === "payload") {
+        const wrapper = ["params", "query", "payload"].find((key) => input[key] !== undefined && !field.message!.fields.some((entry) => entry.name === key))
+        if (wrapper) throw new Error(`${operation} takes its fields directly, not inside ${wrapper}`)
+        return [field.name, input]
+      }
       return [field.name, input[field.name]]
     }),
   )

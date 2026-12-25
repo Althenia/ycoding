@@ -127,7 +127,7 @@ export function WorkspacesPage(props: {
     if (selection.workspaceID) {
       setSelectedID(selection.workspaceID)
       remote.store.selectWorkspace(selection.workspaceID)
-      setNotice({ tone: "success", text: `Opened ${selection.path}.` })
+      setNotice({ tone: "success", text: `Opened ${middleTruncatePath(selection.path)}.` })
       return
     }
     void openDirectFolder(selection.path)
@@ -146,7 +146,7 @@ export function WorkspacesPage(props: {
     setFilter("")
     setSelectedID(result.workspace.id)
     remote.store.selectWorkspace(result.workspace.id)
-    setNotice({ tone: "success", text: `Opened ${result.workspace.directory}.` })
+    setNotice({ tone: "success", text: `Opened ${middleTruncatePath(result.workspace.directory)}.` })
   }
 
   const openPicker = (trigger: HTMLElement) => {
@@ -248,6 +248,7 @@ export function WorkspacesPage(props: {
               <div class="workspaces-shell">
                 <div class="workspaces-rail-column">
                   <aside class="workspaces-rail" aria-label="Registered workspaces">
+                    <details class="preferences__more"><summary>More</summary>
                     <div class="workspaces-rail__bar">
                       <div class="workspaces-rail__meta">
                         <span>WORKSPACES ({workspaces().length})</span>
@@ -264,6 +265,7 @@ export function WorkspacesPage(props: {
                         />
                       </label>
                     </div>
+                    </details>
                     <Show
                       when={filtered().length > 0}
                       fallback={<p class="path-picker__status" role="status">No workspace matches that filter.</p>}

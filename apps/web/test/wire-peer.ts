@@ -509,9 +509,9 @@ export class BinarySocket extends EventTarget {
       .find((decision) => decision.type === "closed")
     if (rejected) throw new Error(`Fixture body was rejected: ${FailureCategory[rejected.category]}`)
   }
-  // A reply to a request whose connection has closed is dropped; only pushes report a closed peer.
+  // A reply to a cancelled request or on a closed connection is dropped; only pushes report a closed peer.
   result(dispatch: Extract<Decision, { type: "dispatch" }>, value: unknown) {
-    if (this.connection.state === "closed") return
+    if (this.connection.state === "closed" || this.cancelled.has(dispatch.requestID)) return
     const codec = remotePayloadCodecs.get(dispatch.operation.diagnosticName)!
     const payload = codec.result.encode(writeWireMessage(codec.result.schema, value))
     if (payload.byteLength > this.connection.budgets.inlineBytes) {

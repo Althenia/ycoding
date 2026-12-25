@@ -75,6 +75,7 @@ export const remoteOperations = [
   "session.file.read",
   "session.file.open",
   "session.interaction.status",
+  "session.interaction.detail",
   "session.interaction.preview",
   "session.interaction.stop",
   "session.interaction.resume",
@@ -84,6 +85,7 @@ export const remoteOperations = [
   "mcp.add",
   "mcp.connect",
   "mcp.disconnect",
+  "mcp.resource.catalog",
   "mcp.app.view",
   "mcp.app.call",
   "mcp.app.resource",
@@ -213,6 +215,7 @@ export const remoteSessionOperations = [
   "session.file.read",
   "session.file.open",
   "session.interaction.status",
+  "session.interaction.detail",
   "session.interaction.preview",
   "session.interaction.stop",
   "session.interaction.resume",
@@ -222,6 +225,7 @@ export const remoteSessionOperations = [
   "mcp.add",
   "mcp.connect",
   "mcp.disconnect",
+  "mcp.resource.catalog",
   "mcp.app.view",
   "mcp.app.call",
   "mcp.app.resource",
@@ -433,6 +437,7 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.file.read": "read",
   "session.file.open": "mutation",
   "session.interaction.status": "read",
+  "session.interaction.detail": "read",
   "session.interaction.preview": "read",
   "session.interaction.stop": "mutation",
   "session.interaction.resume": "mutation",
@@ -442,6 +447,7 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "mcp.add": "mutation",
   "mcp.connect": "mutation",
   "mcp.disconnect": "mutation",
+  "mcp.resource.catalog": "read",
   "mcp.app.view": "read",
   "mcp.app.call": "mutation",
   "mcp.app.resource": "read",
@@ -573,6 +579,11 @@ export type RemoteCompactionHistory = {
   readonly completedBefore: number
   readonly completedCount: number
   readonly totalSavedTokens: number
+  /** What the Session's own stored messages amount to, on the newest page only. */
+  readonly original?: { readonly messages: number; readonly estimatedTokens: number; readonly earliestMessageID?: string; readonly complete: boolean }
+  readonly older?: string
+  /** A live entry pushed the oldest one out, so `older` no longer names the place right before this page. */
+  readonly moved?: true
 }
 
 export type RemoteFamilyActivity = {
@@ -1168,7 +1179,7 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     typeof input.uri === "string" && input.uri.length >= 1 && input.uri.length <= 2048 && !/[\u0000-\u001f\u007f]/.test(input.uri)
   if (operation === "session.interrupt") return input === undefined || isRecord(input) &&
     Object.keys(input).every((key) => key === "signalOnly" && typeof input.signalOnly === "boolean")
-  if (operation === "session.interaction.status" || operation === "session.interaction.capabilities") return input === undefined
+  if (operation === "session.interaction.status" || operation === "session.interaction.detail" || operation === "session.interaction.capabilities") return input === undefined
   if (operation === "session.interaction.control") return isRecord(input) && isInteractionGeneration(input.generation) &&
     Object.keys(input).every((key) => ["generation", "action", "text", "source"].includes(key)) &&
     (input.action === "steer"
@@ -1229,15 +1240,23 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
   if (operation === "machine.telemetry.consent.get") return input === undefined
   if (operation === "machine.telemetry.consent.set") return isRecord(input) && typeof input.enabled === "boolean" && input.noticeVersion === 1 && Object.keys(input).length === 2
   if (operation === "session.capturedChanges.list") return input === undefined || isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 256 && Object.keys(input).length === 1
-  if (operation === "session.compaction.list") return input === undefined
+  if (operation === "session.compaction.list") return input === undefined || isRecord(input) &&
+    (input.before === undefined || typeof input.before === "string" && input.before.length > 0 && input.before.length <= 256) &&
+    (input.limit === undefined || typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= 100) &&
+    Object.keys(input).every((key) => key === "before" || key === "limit")
   if (operation === "session.compact") return isRecord(input) && typeof input.id === "string" &&
-    /^cmp_[A-Za-z0-9_-]+$/.test(input.id) && input.id.length <= 128 && Object.keys(input).length === 1
+    /^cmp_[A-Za-z0-9_-]+$/.test(input.id) && input.id.length <= 128 &&
+    (input.returnOnAdmission === undefined || input.returnOnAdmission === true) &&
+    Object.keys(input).every((key) => key === "id" || key === "returnOnAdmission")
   if (operation === "session.snapshot") return input === undefined || (isRecord(input) &&
     typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= 200 &&
     (input.before === undefined || (typeof input.before === "string" && input.before.length > 0 && input.before.length <= 256)) &&
     (input.knownHead === undefined || typeof input.knownHead === "string" && input.knownHead.length <= 256) &&
     (input.transcript === undefined || validTranscriptClaims(input.transcript)) &&
-    Object.keys(input).every((key) => ["limit", "before", "knownHead", "transcript"].includes(key)))
+    [input.after, input.around, input.search].every((value) => value === undefined || typeof value === "string" && value.length > 0 && value.length <= 256) &&
+    (input.oldest === undefined || input.oldest === true) &&
+    [input.maxBytes, input.maxRowBytes].every((value) => value === undefined || typeof value === "number" && Number.isSafeInteger(value) && value >= 65_536 && value <= 67_108_864) &&
+    Object.keys(input).every((key) => ["limit", "before", "after", "around", "oldest", "search", "knownHead", "transcript", "maxBytes", "maxRowBytes"].includes(key)))
   if (operation === "session.file.read" || operation === "session.file.open") return isRecord(input) && typeof input.path === "string" && input.path.length > 0 && input.path.length <= 4096 && Object.keys(input).length === 1
   if (operation === "session.artifact.read") return isRecord(input) &&
     Object.keys(input).every((key) => ["path", "resource", "offset", "length", "artifactID", "expectedRevision"].includes(key)) &&
@@ -2074,7 +2093,7 @@ export type RemoteUsageProvider = { readonly providerID: string; readonly label:
 export type RemoteUsageProvidersValue = { readonly data: readonly RemoteUsageProvider[] }
 export type RemoteUsageMetrics = { readonly logical: number; readonly physical: number; readonly helpers: number;
   readonly continued: number; readonly fallback: number; readonly tokens: RemoteUsageTokens;
-  readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog"; readonly cacheReadReported?: boolean;
+  readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog"; readonly cacheReadReported?: boolean; readonly cacheWriteReported?: boolean; readonly cacheReportedInput?: number;
   readonly usageReportedRequests?: number;
   readonly costCoverage?: RemoteUsageCostCoverage;
   readonly outcomes?: { readonly completed: number; readonly failed: number; readonly cancelled: number } }
@@ -2083,7 +2102,7 @@ export type RemoteUsageScope = "session" | "family" | "subtree" | "backend"
 export type RemoteUsageSummaryValue = { readonly data: RemoteUsageMetrics & {
   readonly scope?: RemoteUsageScope;
   readonly models?: readonly { readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string; readonly profile?: string };
-    readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cacheReadReported?: boolean;
+    readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cacheReadReported?: boolean; readonly cacheWriteReported?: boolean; readonly cacheReportedInput?: number;
     readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog" }[];
   readonly latestInvalidation?: string; readonly latestNamespace?: string;
   readonly latestTiming?: { readonly promptEvalDurationNs?: number; readonly generationDurationNs?: number; readonly loadDurationNs?: number } } }
@@ -2155,7 +2174,7 @@ export type RemoteUsageDashboardQuota =
   | { readonly status: "ready"; readonly providers: readonly RemoteUsageProvider[]; readonly forecast: RemoteUsageForecast }
   | { readonly status: "error"; readonly message: string }
 export type RemoteUsageDashboard =
-  | { readonly status: "preparing" }
+  | { readonly status: "preparing"; readonly notice?: string }
   | { readonly status: "error"; readonly message: string }
   | { readonly status: "ready"; readonly asOf: number; readonly revision: string; readonly summary: RemoteUsageSummaryValue["data"]; readonly quota: RemoteUsageDashboardQuota; readonly live: RemoteUsageLive;
     readonly daily?: RemoteUsageReportValue["data"]; readonly monthly?: RemoteUsageReportValue["data"]; readonly breakdown?: RemoteUsageReportValue["data"]; readonly backfilling?: boolean }

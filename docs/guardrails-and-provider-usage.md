@@ -61,7 +61,7 @@ Child model requests materialize the same Location-registered tool catalog as pr
 
 ## Session guardrails
 
-Permissions decide whether an agent may attempt an action. Guardrails apply independently to the complete root Session family, including direct shell mode, the parent Session, and all descendant subagents. YCoding enforces only the guardrail rules it loads from configuration; there is no built-in command classifier.
+Permissions decide whether an agent may attempt an action. Guardrails apply independently to the complete root Session family, including the parent Session, and all descendant subagents. YCoding enforces only the guardrail rules it loads from configuration; there is no built-in command classifier.
 
 A live guardrail request is visible across the Session family, including in subagent chats. With Defer on, an unresolved request goes to Review without opening an interactive prompt. The guarded action remains blocked while independent work can continue.
 

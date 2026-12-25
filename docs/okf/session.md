@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-20T07:18:56Z'
+  at: '2026-12-25T07:54:00Z'
 verified: []
 ---
 
@@ -65,6 +65,8 @@ Every YCoding run ends with visible text after its last tool result, in root and
 
 A silent response, a truncated response, a Responses answer left open with `end_turn: false`, a tool call rejected at the Step limit, a tool finish without a call, repeated malformed tool-call JSON (`tool.input-json`), or a safely recoverable malformed response can start up to three recovery Steps (four attempts total) for the same promoted input, waiting 1 s, 2 s, and 4 s. The first two keep tools with a volatile problem-specific instruction; the third is text-only and asks for an answer based on the available evidence without repeating tool calls. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool. If recovery ends with `provider.invalid-output` while an active Goal waits on a child or shell, the failure remains visible and the Goal waits without another steer or a change to its counters.[^runtime-doc][^spec-v2]
 
+YCoding checks a finished answer once by rule: a request for JSON only needs one valid JSON value, and a line that starts by saying all tests pass needs a successful local `shell` run after the last file change. A named file that the request says to create must exist or have been written since the request. A fault gets one more Step, with tools only for a missing file; the first answer stays in the transcript. After a failed tool call, the next request names the likely cause and what to check: unknown effects, repeated calls, missing prerequisites, the environment or a failed assertion.[^runtime-doc]
+
 ## Autonomy
 
 YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `answers`, each `manual`, `approve_for_me` or `auto`, plus root-family `execution` (`sandboxed` default or `full_access`), `defer` and an optional Goal.[^arch-doc] Permissions Auto settles every `ask` request once while preserving Project coordinator denies, configured denies, permission-ceiling denies and native spending.[^runtime-doc][^spec-v2] Guardrails Auto approves every `ask` review regardless of defer while `deny` rules block, and Answers Auto uses a hidden tool-less typed decision route for eligible ordinary questions after valid defaults and unique recommendations, using the asking Session’s model, profile and variant unless `agents.auto.model` overrides them. Unavailable or uncertain results remain unanswered, and settlement rechecks the request and authority.[^arch-doc] Forms with external acknowledgment fields require an explicit reply and are not evaluated by answer helpers.[^runtime-doc] Advisory `decision` judgments in YCoding never count as approval, a user answer or proof of completion.[^agents]
@@ -89,7 +91,7 @@ The TUI resolves a lost autonomy reply by checking the requested stored settings
 
 ## Restart
 
-Shell recovery verifies process ownership and settlement before changing the ledger. Permission failures do not establish exit. Unchanged unresolved shell claims can be rechecked in the background; a retry cannot signal a leaderless group without a verified surviving member. A nonlocal child keeps its question until any prior owner is confirmed absent and the previous execution has settled. An unsettled execution protects its family from automatic deletion and its own compacted history from pruning. Current macOS records retain fractional start times; older entries have only whole-second precision.[^runtime-doc]
+Shell recovery verifies process ownership and settlement before changing the ledger. Permission failures do not establish exit. Unchanged unresolved shell claims can be rechecked in the background; a retry cannot signal a leaderless group without a verified surviving member. A nonlocal child keeps its question until any prior owner is confirmed absent and the previous execution has settled. An unsettled execution protects its family from automatic deletion. Current macOS records retain fractional start times; older entries have only whole-second precision.[^runtime-doc]
 
 After a restart the YCoding runtime settles interrupted executions as history without replaying provider requests or tool calls; in managed service mode, active root Goals run one goal-decision inspection pass and receive one restart continuation from projected history under the owner-resume gates.[^arch-doc] YCoding startup also wakes a Project member that has eligible admitted input, while other admitted inputs wait for the next wake.[^arch-doc]
 
@@ -103,7 +105,11 @@ When a commit becomes visible before skill cache invalidation, YCoding reads com
 
 Focus shows the delivery mark below the user bubble. Web and Desktop show recorded steps inline and let users toggle Project context in place. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
 
-YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] Each TUI transcript layout bounds retained row and Markdown data by weight (16 MiB) and count (800 entries), and can retain measured heights without the rendered rows. Messages too large to cache still render.[^runtime-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents] Transcript reads use durable prepared display rows and the existing compaction boundary. Model history and its token budget are separate from the presentation and its transport pages. A segmented refresh revalidates loaded pages against the current cursor chain.[^runtime-doc] A timed-out snapshot gets bounded retries on the existing connection without sending the draft.[^runtime-doc]
+YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] It changes what the model reads and deletes no message: requests start at the summary, while the transcript, search, copy and export keep every original on both sides of its boundary, and no client shows a compaction row.[^runtime-doc][^spec-v2] Messages that a version up to 0.4.6 removed stay removed, and the context page says that earlier ones are gone.[^runtime-doc][^spec-v2]
+
+Automatic compaction has one rule for main chats, subagents and standalone Sessions: from 70% of the input budget one background job per Session aims for 40%, requests that still fit are sent without waiting, and the summary takes effect between two Steps. Only a request that has reached the budget waits.[^spec-v2] A summary model that cannot fit the request or does not answer in time is replaced by a summary made without a model.[^spec-v2] The model can search and read its own Session's earlier text with the `history` action of `session_control`.[^runtime-doc]
+
+Each TUI transcript layout bounds retained row and Markdown data by weight (16 MiB) and count (800 entries), and can retain measured heights without the rendered rows. Messages too large to cache still render.[^runtime-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor back to the first stored message, and discards durable events at or below the watermark.[^agents] A client holds at most 200 messages (16 MiB) around the reader and the newest 100 (8 MiB), with one gap between them that can be read again. Transcript reads use durable prepared display rows and ignore the compaction boundary. Model history and its token budget are separate from the presentation and its transport pages. A segmented refresh revalidates loaded pages against the current cursor chain.[^runtime-doc] A timed-out snapshot gets bounded retries on the existing connection without sending the draft.[^runtime-doc]
 
 A YCoding compaction checkpoint carries bounded excerpts of the first covered user request and up to two recent distinct covered requests into subsequent checkpoints, within the checkpoint size limit. The excerpts are historical context, not newly promoted inputs.[^runtime-doc]
 
@@ -135,6 +141,12 @@ An authenticated conversation binds an ordinary bound root Session or active Pro
 - [Session Operations and Durable Events](./session-protocol.md)
 - [Provider Integration and Cache](./provider-integration.md)
 - [Cue and Recall](./cue-recall.md)
+
+## Optional Judgments
+
+The runner asks the hidden decision helper only where fixed rules leave a question open, once and for at most 3 seconds: ranking memories, lessons, equal tool search results and optional summary input, naming the cause of three failed commands in a row, reading a mixed request, checking whether image analyses hold the requested detail, and giving a stalled goal one new direction. A missing or unsure answer keeps the usual behavior, and no answer grants permission or runs a tool.[^runtime-doc]
+
+The ranking of models for a subagent is recorded in shadow only, so the child always keeps the model it was launched with.[^runtime-doc]
 
 [^runtime-doc]: repo:///docs/runtime.md
 [^arch-doc]: repo:///docs/architecture.md

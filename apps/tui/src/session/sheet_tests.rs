@@ -558,9 +558,6 @@ fn studio() -> App {
             Some(base + 72_000),
             json!(parts),
         ));
-        if index == 1 {
-            messages.push(json!({"id": "compact1", "type": "compaction", "status": "completed"}));
-        }
     }
     messages.push(json!({"id": "u4", "type": "user", "text": "Clear the stale benchmark artifacts and rerun the bench",
         "time": {"created": now - 75_000}}));
@@ -997,12 +994,16 @@ fn narrow_boards_stack_the_selected_unit_and_sessions_open_in_focus() {
         assert!(gate_y > shell_y, "{board}");
         assert!(board.contains("MINIMAP"), "the ribbon stays:\n{board}");
     }
-    for (width, expected) in [(119, View::Focus), (120, View::Board), (200, View::Board)] {
+    for width in [119, 120, 200] {
         let mut app = fixture();
-        app.sheets.adapt(width);
-        assert_eq!(app.sheets.view, expected);
-        app.sheets.adapt(80);
-        assert_eq!(app.sheets.view, expected);
+        app.set_terminal_width(width);
+        assert_eq!(app.sheets.view, View::Focus);
+        assert_eq!(crate::rail::visible(&app), width >= 120);
+        let shown = screen(&app, (width, 48));
+        assert_eq!(shown.contains("CONTEXT"), width >= 120, "{shown}");
+        app.set_terminal_width(80);
+        assert_eq!(app.sheets.view, View::Focus);
+        assert!(!crate::rail::visible(&app));
     }
 }
 
@@ -1013,7 +1014,7 @@ fn new_sessions_start_in_focus_and_restore_each_view_on_return() {
         app.switch_view(view);
         app.sheets.focus = Some(crate::sheet::Key::Folio);
         for size in [(160, 48), (80, 24)] {
-            app.sheets.adapt(size.0);
+            app.set_terminal_width(size.0);
             assert_eq!(app.sheets.view, view);
             assert_eq!(app.sheets.focus, Some(crate::sheet::Key::Folio));
         }
@@ -1025,7 +1026,7 @@ fn new_sessions_start_in_focus_and_restore_each_view_on_return() {
         ));
         let id = app.pending_create_id.clone().unwrap();
         app.open_session(id.clone(), true);
-        app.sheets.adapt(160);
+        app.set_terminal_width(160);
         assert_eq!(app.sheets.view, View::Focus);
         assert_eq!(app.sheets.focus, None);
         let shown = screen(&app, (160, 48));
@@ -1033,16 +1034,54 @@ fn new_sessions_start_in_focus_and_restore_each_view_on_return() {
         app.edit(Key::Char('2'), (160, 48));
         assert_eq!(app.draft.text(), "2");
         app.switch("ses_sheet".into());
-        app.sheets.adapt(80);
+        app.set_terminal_width(80);
         assert_eq!(app.sheets.view, view);
         app.switch(id);
-        app.sheets.adapt(160);
+        app.set_terminal_width(160);
         assert_eq!(app.sheets.view, View::Focus);
         assert_eq!(app.draft.text(), "2");
         app.switch("ses_other".into());
-        app.sheets.adapt(160);
-        assert_eq!(app.sheets.view, View::Board);
+        app.set_terminal_width(160);
+        assert_eq!(app.sheets.view, View::Focus);
     }
+}
+
+#[test]
+fn focus_shows_the_sky_and_owner_only_while_work_runs() {
+    let mut app = fixture();
+    app.shells = vec![crate::shell::Shell {
+        id: "sh_one".into(),
+        owner: "ses_sheet".into(),
+        session: "Atelier".into(),
+        label: "Builder".into(),
+        location: None,
+        info: json!({"command":"cargo test","status":"running","time":{"started":1000}}),
+    }];
+    for size in [(80, 24), (120, 42), (160, 48)] {
+        app.set_terminal_width(size.0);
+        app.presentation_time = Some(12_000);
+        let shown = screen(&app, size);
+        for word in [
+            "✦",
+            "☀",
+            "▂▃",
+            "Builder",
+            "cargo test",
+            "11s",
+            "↳ Team",
+            "↳ Review",
+        ] {
+            assert!(shown.contains(word), "{word} at {size:?}:\n{shown}");
+        }
+        app.presentation_time = Some(14_000);
+        assert!(screen(&app, size).contains("13s"));
+    }
+    app.shells.clear();
+    let shown = screen(&app, (160, 48));
+    assert!(
+        !shown.contains('☀') && !shown.contains("Builder"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -2607,8 +2646,13 @@ fn wide_list_pages_show_the_focused_item_in_a_detail_pane_beside_the_list() {
 
 #[test]
 fn the_team_page_shows_the_selected_session_in_a_pane_beside_the_list_from_110_columns() {
+    let tree = |size| {
+        let mut app = scene("team", false);
+        app.edit(Key::Char('t'), size);
+        crate::testing::grid(&view::frame(&app, size)).rows()
+    };
     for size in [(200, 52), (160, 48), (110, 50)] {
-        let rows = crate::testing::grid(&view::frame(&scene("team", false), size)).rows();
+        let rows = tree(size);
         let joined = rows.join("\n");
         let edge = (size.0 - 6) / 2;
         let heading = rows[crate::atelier::bar_rows(size.1) + 4]
@@ -2648,7 +2692,7 @@ fn the_team_page_shows_the_selected_session_in_a_pane_beside_the_list_from_110_c
             "{size:?}: a list, not an org chart:\n{joined}"
         );
     }
-    let rows = crate::testing::grid(&view::frame(&scene("team", false), (100, 40))).rows();
+    let rows = tree((100, 40));
     assert!(
         rows.iter().any(|row| row.contains("▸ Release checklist")),
         "a narrower page keeps the detail under the list:\n{}",
@@ -5068,21 +5112,17 @@ fn board_renders_running_subagents_after_compaction_when_launch_tools_were_trimm
     app.id = Some("ses_compacted".into());
     app.sheets.classic = true;
     app.sheets.view = View::Board;
-    app.sheets.chosen = true;
     app.transcript.info = json!({"id": "ses_compacted", "title": "Post-compaction board"});
     app.transcript.running = true;
-    app.transcript.messages = vec![
-        json!({"id": "cmp1", "type": "compaction", "status": "completed", "time": {"created": 2_000, "completed": 2_010}}),
-        json!({
-            "id": "a_post",
-            "type": "assistant",
-            "agent": "architect",
-            "model": {"id": "gpt-6.3-astra"},
-            "time": {"created": 2_100},
-            "content": [{"type": "tool", "callID": "t1", "name": "shell", "state": {"status": "completed", "input": {"command": "cargo test"}}}],
-            "error": Value::Null,
-        }),
-    ];
+    app.transcript.messages = vec![json!({
+        "id": "a_post",
+        "type": "assistant",
+        "agent": "architect",
+        "model": {"id": "gpt-6.3-astra"},
+        "time": {"created": 2_100},
+        "content": [{"type": "tool", "callID": "t1", "name": "shell", "state": {"status": "completed", "input": {"command": "cargo test"}}}],
+        "error": Value::Null,
+    })];
     app.subagents = 4;
     crate::composer::apply(
         &mut app,
@@ -5222,11 +5262,15 @@ fn signal_contrast_folio_text_uses_secondary_ink() {
         let (y, lead) = rows
             .iter()
             .enumerate()
-            .find_map(|(y, line)| line.split_once("compacted").map(|(lead, _)| (y, lead)))
-            .expect("compacted folio");
-        let x = terminal::cell_width(lead);
+            .find_map(|(y, line)| {
+                let (lead, rest) = line.split_once("FOLIO")?;
+                let (between, _) = rest.split_once("unit")?;
+                Some((y, format!("{lead}FOLIO{between}")))
+            })
+            .expect("folio");
+        let x = terminal::cell_width(&lead);
         let expected = crate::testing::rgb(crate::ink::token(&app, crate::chrome::SUBDUED));
-        for cell in &grid.row(y)[x..x + 9] {
+        for cell in &grid.row(y)[x..x + 4] {
             assert_eq!(cell.fg, expected, "light={light}");
             assert_ne!(cell.fg, cell.bg);
         }
@@ -5247,7 +5291,7 @@ fn signal_contrast_session_picker_has_one_readable_pin_binding() {
         assert!(lead.ends_with("ctrl+f "));
         let x = terminal::cell_width(lead);
         let secondary = crate::testing::rgb(crate::ink::token(&app, crate::chrome::SUBDUED));
-        for cell in &grid.row(y)[x..x + 9] {
+        for cell in &grid.row(y)[x..x + 7] {
             assert_eq!(cell.fg, secondary);
             assert_ne!(cell.fg, cell.bg);
         }

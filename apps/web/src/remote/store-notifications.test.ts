@@ -876,7 +876,7 @@ describe("browser-side memory & listener bounds (Section 3.4)", () => {
     }
   })
 
-  test("bounds sealed.covered under repeated compactions so oldest covered IDs evict while newest stay suppressed", async () => {
+  test("a compacted Session keeps its newest replies readable, bounds the loaded rows and starts no second row for late text of an unloaded reply", async () => {
     const coveredMessages = [
       ...Array.from({ length: 600 }, (_, index) => ({
         type: "assistant",
@@ -925,19 +925,21 @@ describe("browser-side memory & listener bounds (Section 3.4)", () => {
       await h.store.selectSession("ses_seal")
       await h.flushMicrotasks()
 
-      // Newest covered ID (msg_old_599) stays sealed against late ephemeral text deltas.
+      const loaded = () => h.store.state().view?.messages.map((message) => message.id) ?? []
+      expect(loaded()).toContain("msg_old_599")
+      expect(loaded()).not.toContain("msg_old_0")
+      expect(loaded().length).toBeLessThanOrEqual(200)
+      const before = loaded()
       conn.emitEvents("ses_seal", [
-        { type: "session.text.delta", data: { assistantMessageID: "msg_old_599", ordinal: 0, delta: "suppressed" } },
+        { type: "session.text.delta", data: { assistantMessageID: "msg_old_300", ordinal: 0, delta: "late" } },
       ])
       await h.advance(50)
-      expect(h.store.state().view?.messages.some((m) => m.id === "msg_old_599")).toBe(false)
-
-      // Oldest covered ID (msg_old_0, evicted past the 512 cap) is no longer retained.
+      expect(loaded()).toEqual(before)
       conn.emitEvents("ses_seal", [
-        { type: "session.text.delta", data: { assistantMessageID: "msg_old_0", ordinal: 0, delta: "accepted" } },
+        { type: "session.text.delta", data: { assistantMessageID: "msg_new", ordinal: 0, delta: "accepted" } },
       ])
       await h.advance(50)
-      expect(h.store.state().view?.messages.some((m) => m.id === "msg_old_0")).toBe(true)
+      expect(loaded()).toContain("msg_new")
     } finally {
       h.store.dispose()
     }
@@ -1134,6 +1136,145 @@ describe("browser-side memory & listener bounds (Section 3.4)", () => {
     } finally {
       statusReplyA.resolve(guardrailStatus("ses_a", "grq_a", 1, "reject"))
       await openingA.promise?.catch(() => undefined)
+      h.store.dispose()
+    }
+  })
+})
+
+describe("a reply being written stays complete for a browser that connects in the middle of it", () => {
+  const live = (text: string, extra: Record<string, unknown> = {}) => ({
+    type: "assistant",
+    id: "msg_live",
+    time: { created: 1 },
+    content: [
+      { type: "reasoning", text: "" },
+      { type: "text", text: "" },
+      { type: "tool", id: "call_input", name: "write", state: { status: "streaming", input: "" } },
+      { type: "tool", id: "call_run", name: "shell", state: { status: "running", input: { command: "ls" }, content: [], structured: {} } },
+    ],
+    metadata: { "ycoding.live": { text: { "0": text }, ...extra } },
+  })
+  const delta = (kind: "text" | "reasoning", offset: number | undefined, value: string) => ({
+    type: `session.${kind}.delta`,
+    ...(offset === undefined ? {} : { metadata: { "ycoding.offset": offset } }),
+    data: { assistantMessageID: "msg_live", ordinal: 0, delta: value },
+  })
+
+  async function open(rows: () => unknown) {
+    let reads = 0
+    const h = createStoreHarness({
+      request: (call) => {
+        if (call.operation !== "session.snapshot" || call.request.sessionID !== "ses_live") return undefined
+        reads += 1
+        return {
+          status: "ok",
+          value: {
+            data: {
+              sourceEpoch: "epoch_1",
+              session: {
+                id: "ses_live", title: "Live", projectID: "prj_1", scope: "bound", cost: 0,
+                tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                location: { directory: "/work" }, time: { created: 1, updated: 1 },
+              },
+              messages: [rows()],
+              watermark: { seq: 1, aggregateID: "ses_live" },
+            },
+          },
+        }
+      },
+    })
+    const connection = await h.openDevice()
+    await h.store.selectSession("ses_live")
+    await h.flushMicrotasks()
+    const part = (kind: string, callID?: string) => {
+      const message = h.store.state().view?.messages.find((item) => item.id === "msg_live")
+      const found = message?.kind === "assistant"
+        ? message.parts.find((item) => item.kind === kind && (callID === undefined || item.kind === "tool" && item.callID === callID))
+        : undefined
+      return found as { text?: string; inputText?: string; content?: readonly unknown[] } | undefined
+    }
+    const send = async (...events: unknown[]) => {
+      connection.emitEvents("ses_live", events)
+      await h.advance(50)
+    }
+    return { h, send, part, reads: () => reads }
+  }
+
+  test("opening it shows everything written so far, and later words continue it without repeating any", async () => {
+    const { h, send, part } = await open(() => live("one two ", {
+      reasoning: { "0": "think " },
+      tool: { call_input: { input: '{"path":' }, call_run: { content: [{ type: "text", text: "line 1\n" }], structured: {} } },
+    }))
+    try {
+      expect(part("text")?.text).toBe("one two ")
+      expect(part("reasoning")?.text).toBe("think ")
+      expect(part("tool", "call_input")?.inputText).toBe('{"path":')
+      expect(JSON.stringify(part("tool", "call_run")?.content)).toContain("line 1")
+      await send(delta("text", 4, "two "), delta("text", 4, "two three "), delta("text", 14, "four "), delta("reasoning", 6, "more"), {
+        type: "session.tool.input.delta",
+        metadata: { "ycoding.offset": 8 },
+        data: { assistantMessageID: "msg_live", callID: "call_input", delta: '"a"}' },
+      })
+      expect(part("text")?.text).toBe("one two three four ")
+      expect(part("reasoning")?.text).toBe("think more")
+      expect(part("tool", "call_input")?.inputText).toBe('{"path":"a"}')
+      await send({ type: "session.text.ended", durable: { seq: 2, aggregateID: "ses_live" }, data: { assistantMessageID: "msg_live", ordinal: 0, text: "one two three four five" } })
+      expect(part("text")?.text).toBe("one two three four five")
+    } finally {
+      h.store.dispose()
+    }
+  })
+
+  test("a delta that starts past the end is not shown, the Session is read again and nothing is lost", async () => {
+    let written = "one "
+    const { h, send, part, reads } = await open(() => live(written))
+    try {
+      const opened = reads()
+      written = "one two three "
+      await send(delta("text", 8, "three "))
+      await h.advance(2_500)
+      await h.flushMicrotasks()
+      expect(reads()).toBe(opened + 1)
+      expect(part("text")?.text).toBe("one two three ")
+      await send(delta("text", 14, "four"))
+      expect(part("text")?.text).toBe("one two three four")
+      expect(reads()).toBe(opened + 1)
+    } finally {
+      h.store.dispose()
+    }
+  })
+
+  test("an older service, which sends no positions and no written text, is followed as before", async () => {
+    const { h, send, part, reads } = await open(() => ({ type: "assistant", id: "msg_live", time: { created: 1 }, content: [
+      { type: "text", text: "" },
+      { type: "tool", id: "call_run", name: "shell", state: { status: "running", input: { command: "ls" }, content: [], structured: {} } },
+    ] }))
+    try {
+      const opened = reads()
+      await send(delta("text", undefined, "new "), delta("text", undefined, "new "))
+      expect(part("text")?.text).toBe("new new ")
+      expect(reads()).toBe(opened)
+      await send({ type: "session.tool.progress", data: { assistantMessageID: "msg_live", callID: "call_run", content: [{ type: "text", text: "line 2" }], structured: {} } })
+      expect(JSON.stringify(part("tool", "call_run")?.content)).toContain("line 2")
+    } finally {
+      h.store.dispose()
+    }
+  })
+
+  test("reading the Session again keeps the longer of what is shown and what was read", async () => {
+    let written = "one two "
+    const { h, send, part } = await open(() => live(written))
+    try {
+      await send(delta("text", 8, "three "))
+      written = "one two "
+      await h.store.reloadMessages()
+      await h.flushMicrotasks()
+      expect(part("text")?.text).toBe("one two three ")
+      written = "one two three four "
+      await h.store.reloadMessages()
+      await h.flushMicrotasks()
+      expect(part("text")?.text).toBe("one two three four ")
+    } finally {
       h.store.dispose()
     }
   })

@@ -96,6 +96,7 @@ fn utc_and_generalized_dates_cover_1950_to_9999_and_openssl_error_semantics() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn expiry_uses_whole_seconds_includes_boundary_and_does_not_expire_invalid_time() {
     let mut certificate = MacCertificate {

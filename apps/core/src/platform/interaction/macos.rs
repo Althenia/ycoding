@@ -330,6 +330,15 @@ impl Authority {
             idle.link.close();
         }
     }
+    pub fn revealed_pill(&self, session: &str) -> Option<String> {
+        self.mac_adapter()?
+            .pill
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|p| p.session == session && !*p.link.cancel.borrow())
+            .map(|p| p.link.generation.clone())
+    }
     pub fn has_pill(&self) -> bool {
         self.mac_adapter().is_some_and(|adapter| {
             adapter
@@ -3041,6 +3050,9 @@ done"#,
             .await
             .unwrap();
         assert!(authority.has_pill());
+        assert!(authority.revealed_pill("ses_live").is_some());
+        assert_eq!(authority.revealed_pill("ses_other"), None);
+        assert_eq!(text(&authority.status("ses_live"), "state"), "unavailable");
         authority
             .pill_audio("ses_live", None, "speaking", "Synthetic preview", Some(0.2))
             .await

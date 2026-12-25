@@ -1,9 +1,11 @@
 #!/bin/sh
 set -eu
 
-pkill -f -- 'serve --hostname 127.0.0.1 --port 18190' || :
-pkill -f -- 'planner-proxy.ts' || :
-pkill -f -- 'llama-server .*--port 1808[123]' || :
-pkill -f -- 'sherpa-onnx-online-websocket-server .*--port=18084' || :
+listeners() {
+  /usr/sbin/lsof -nP -iTCP:18180,18190,18081-18084 -sTCP:LISTEN -F p | sed -n 's/^p//p'
+}
+for pid in $(listeners); do
+  kill "$pid" || :
+done
 sleep 1
-! pgrep -f -- 'port 18190|planner-proxy.ts|llama-server .*--port 1808|--port=18084' >/dev/null
+test -z "$(listeners)"

@@ -82,7 +82,7 @@ const VIEWS: [&str; 13] = [
 ];
 const LEGEND: &str = "Configured request-date analytics retention · STEPS model calls · OUTPUT excludes reported reasoning · REASON reported reasoning · CACHE prompt-cache tokens · ≥ lower bound where not every cache read was reported";
 const PARTIAL: &str = " partial";
-const EVENTS: [&str; 6] = [
+pub(crate) const EVENTS: [&str; 6] = [
     "server.connected",
     "session.usage.updated",
     "session.execution.started",
@@ -541,6 +541,7 @@ struct Report {
 }
 
 pub(crate) struct Usage {
+    asked: std::collections::BTreeMap<(String, String), String>,
     view: usize,
     summary: Option<Value>,
     live: Option<Value>,
@@ -550,6 +551,7 @@ pub(crate) struct Usage {
     refreshing: bool,
     summary_loading: bool,
     preparing: bool,
+    rebuilding: Option<String>,
     backfilling: bool,
     as_of: Option<f64>,
     quota_preparing: bool,
@@ -621,6 +623,7 @@ fn view_label(view: usize) -> String {
 impl Usage {
     pub(crate) fn open() -> (Self, Vec<Request>) {
         let mut usage = Self {
+            asked: Default::default(),
             view: 0,
             summary: None,
             live: None,
@@ -630,6 +633,7 @@ impl Usage {
             refreshing: true,
             summary_loading: true,
             preparing: false,
+            rebuilding: None,
             backfilling: false,
             as_of: None,
             quota_preparing: false,
@@ -868,15 +872,22 @@ impl Usage {
             }
         }
         let zone = &self.controls.zone;
+        let window = self
+            .range
+            .bounds_shifted(self.now(), self.period_offset, zone);
         let bounds = if stats {
             let (from, today) = stats_start(zone.wall(self.now()));
-            Some((
-                zone.start((from / DAY) as i64),
-                zone.start((today / DAY) as i64 + 1),
+            Some(window.map_or_else(
+                || {
+                    (
+                        zone.start((from / DAY) as i64),
+                        zone.start((today / DAY) as i64 + 1),
+                    )
+                },
+                |(from, to)| (from.max(to - 52.0 * 7.0 * DAY), to),
             ))
         } else {
-            self.range
-                .bounds_shifted(self.now(), self.period_offset, zone)
+            window
         };
         if let Some(name) = zone.wire(self.now()) {
             query["timeZone"] = json!(name);
@@ -904,11 +915,10 @@ impl Usage {
             self.report.preparing = false;
         } else {
             let prefix = format!("[\"{}\",", VIEWS[view]);
-            let held = self
-                .report
-                .report
-                .take()
-                .filter(|_| self.report.key.starts_with(&prefix));
+            let grouping = format!("\"group\":\"{}\"", self.group_of(view));
+            let held = self.report.report.take().filter(|_| {
+                self.report.key.starts_with(&prefix) && self.report.key.contains(&grouping)
+            });
             self.report = Report {
                 key,
                 loading: true,
@@ -1124,6 +1134,12 @@ impl Usage {
         None
     }
 
+    fn preparing_text(&self) -> String {
+        self.rebuilding
+            .clone()
+            .unwrap_or_else(|| "Preparing usage...".into())
+    }
+
     fn report_preparing(&mut self) {
         self.paging = None;
         self.report.loading = false;
@@ -1155,6 +1171,7 @@ impl Usage {
                 return;
             }
         };
+        self.rebuilding = info["notice"].as_str().map(str::to_owned);
         if info["status"] == "preparing" {
             if quiet && self.summary.is_some() {
                 return;
@@ -1199,6 +1216,45 @@ impl Usage {
         }
     }
 
+    pub(crate) fn hold(&mut self, session: Option<&str>, messages: &[Value]) {
+        let Some(session) = session else {
+            return;
+        };
+        self.asked = messages
+            .iter()
+            .filter(|message| message["type"] == "user")
+            .filter_map(|message| {
+                Some((
+                    (session.to_owned(), message["id"].as_str()?.to_owned()),
+                    message["text"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+    }
+
+    fn name_prompts(&self, rows: &mut [Value]) {
+        let first = self.offset_of(self.view);
+        for (index, row) in rows.iter_mut().enumerate() {
+            let anchor = &row["dimensions"]["anchor"];
+            let asked = anchor["sessionID"]
+                .as_str()
+                .zip(anchor["inputID"].as_str())
+                .and_then(|(session, input)| {
+                    self.asked.get(&(session.to_owned(), input.to_owned()))
+                });
+            let identified = anchor.is_object()
+                || row["label"]
+                    .as_str()
+                    .is_some_and(|label| label.starts_with("msg_"));
+            if identified {
+                row["label"] = json!(ycoding_client::wording::prompt_label(
+                    asked.map(String::as_str),
+                    first + index + 1,
+                ));
+            }
+        }
+    }
+
     fn settle_report(&mut self, result: io::Result<Value>) -> bool {
         let report = match result {
             Ok(info) if info["status"] == "preparing" => {
@@ -1214,6 +1270,11 @@ impl Usage {
                     rows.truncate(PAGE_SIZE);
                     report["nextOffset"] =
                         json!(self.offset_of(self.view).saturating_add(PAGE_SIZE));
+                }
+                if group(self.view) == "prompt"
+                    && let Some(rows) = report["rows"].as_array_mut()
+                {
+                    self.name_prompts(rows);
                 }
                 report
             }
@@ -1314,6 +1375,9 @@ impl Usage {
                 return Some(self.select_view((self.view + VIEWS.len() - 1) % VIEWS.len()));
             }
             Key::Right | Key::Tab => return Some(self.select_view((self.view + 1) % VIEWS.len())),
+            Key::Char('f') if VIEWS[self.view] == "stats" => {
+                self.dialog = Some(Dialog::Range(self.range.index()));
+            }
             Key::Char(dashboard::METRIC_KEY)
                 if self.view == 0
                     || matches!(VIEWS[self.view], "stats" | "incidents")
@@ -1540,7 +1604,20 @@ impl Usage {
                 None
             }
             Key::Enter => {
-                self.open_details();
+                let task = self
+                    .report_rows()
+                    .into_iter()
+                    .find(|row| wire::field(row, "key") == self.selected.as_deref())
+                    .filter(|row| {
+                        self.group_of(view) == "task"
+                            && wire::field(&row["dimensions"], "sessionID").is_some()
+                    });
+                match task {
+                    Some(row) if self.controls.on => {
+                        return self.follow(&row, "task", false).pop();
+                    }
+                    _ => self.open_details(),
+                }
                 None
             }
             Key::Char('f') => {
@@ -1700,7 +1777,7 @@ impl Usage {
             state.offset = 0;
             return self.load_incidents(true);
         }
-        let Some(view) = self.table_view() else {
+        let Some(view) = self.report_view() else {
             return Vec::new();
         };
         self.range = range;
@@ -2295,7 +2372,7 @@ impl Usage {
         match view {
             "overview" if self.summary.is_some() => {
                 if self.preparing {
-                    notices.push(("Preparing usage...".into(), WARNING));
+                    notices.push((self.preparing_text().into(), WARNING));
                 } else if self.summary_loading {
                     notices.push((
                         "Refreshing YCoding backend usage · showing previous data".into(),
@@ -2312,7 +2389,7 @@ impl Usage {
             "overview" => {}
             "usage" => {
                 if self.preparing {
-                    notices.push(("Preparing usage...".into(), WARNING));
+                    notices.push((self.preparing_text().into(), WARNING));
                 }
                 if self.failed {
                     notices.push((
@@ -2351,7 +2428,7 @@ impl Usage {
                 if self.report.report.is_some() && (self.report.loading || self.report.preparing) {
                     notices.push(("Updating · showing the last totals".into(), WARNING));
                 } else if self.report.preparing {
-                    notices.push(("Preparing usage...".into(), WARNING));
+                    notices.push((self.preparing_text().into(), WARNING));
                 }
                 if self.report.failed {
                     notices.push((
@@ -2661,6 +2738,7 @@ impl Usage {
                     }
                 }
                 None => {
+                    let waiting = self.preparing_text();
                     let (title, message, ink) = if self.failed {
                         (
                             "Usage unavailable",
@@ -2668,7 +2746,7 @@ impl Usage {
                             ERROR,
                         )
                     } else if self.preparing {
-                        ("Preparing usage", "Preparing usage...", TEXT)
+                        ("Preparing usage", waiting.as_str(), TEXT)
                     } else if self.summary_loading {
                         ("Loading usage", "Loading YCoding backend usage...", TEXT)
                     } else {
@@ -3583,7 +3661,13 @@ impl Usage {
                 }
                 None => {
                     let mut second = vec![span(
-                        &format!("  {} steps", format_number(number(&row["logical"]))),
+                        &format!(
+                            "  {}",
+                            crate::sheet_view::noun(
+                                &format_number(number(&row["logical"])),
+                                "step"
+                            )
+                        ),
                         SUBDUED,
                     )];
                     let tokens = token_total(row, compact_number);
@@ -3763,7 +3847,11 @@ impl Usage {
                     token_total(total, compact_number)
                 },
                 ink: TEXT,
-                note: "last 52 weeks".into(),
+                note: if matches!(self.range, Range::All) {
+                    "last 52 weeks".into()
+                } else {
+                    self.range.label()
+                },
             },
             Figure {
                 caption: "TOTAL COST",
@@ -3797,9 +3885,24 @@ impl Usage {
             },
         ];
         let performance = dashboard::performance(total);
+        let window = if matches!(self.range, Range::All) {
+            "Last 52 weeks".to_owned()
+        } else {
+            self.range.label()
+        };
+        line(
+            canvas,
+            &mut y,
+            glyphs(&[
+                bold("f", TEXT),
+                span(" window ", SUBDUED),
+                span(&window, TEXT),
+            ]),
+        );
         for row in dashboard::cards(
             &[
-                ("Median response", performance[0].1.clone()),
+                ("First token", performance[0].1.clone()),
+                ("Output per second", performance[1].1.clone()),
                 ("Cache hit", dashboard::cache_hit(total)),
             ],
             inner,
@@ -4551,7 +4654,7 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
     if usage != Some(Coverage::Unreported) {
         let token = |value: &Value| token_subtotal(row, value, format_number);
         let read = cache_read(row, format_number);
-        let write = token(&tokens["cache"]["write"]);
+        let write = cache_write(row, format_number);
         lines.extend([
             (
                 format!(
@@ -4566,11 +4669,19 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
                 TEXT,
             ),
             (
-                if read.is_empty() {
-                    format!("Cache write {write}")
-                } else {
-                    format!("Cache read {read} · write {write}")
-                },
+                format!(
+                    "Cache read {} · write {}",
+                    if read.is_empty() {
+                        "not reported"
+                    } else {
+                        &read
+                    },
+                    if write.is_empty() {
+                        "not reported"
+                    } else {
+                        &write
+                    }
+                ),
                 TEXT,
             ),
         ]);
@@ -4819,7 +4930,7 @@ fn overview_figures(summary: &Value) -> [Figure; 4] {
         other => other,
     };
     let (total, total_ink) = shown(token_total(summary, compact_number), "No token counts");
-    let (read, read_ink) = shown(cache_read(summary, compact_number), "No cache counts");
+    let (read, read_ink) = shown(cache_read(summary, compact_number), "not reported");
     [
         Figure {
             caption: "SPEND",
@@ -4851,10 +4962,10 @@ fn overview_figures(summary: &Value) -> [Figure; 4] {
             caption: "CACHE READ",
             value: read,
             ink: read_ink,
-            note: format!(
-                "{} written",
-                compact_number(number(&tokens["cache"]["write"]))
-            ),
+            note: match cache_write(summary, compact_number) {
+                write if write.is_empty() => "writes not reported".into(),
+                write => format!("{write} written"),
+            },
         },
     ]
 }
@@ -4997,7 +5108,7 @@ impl Column {
             Self::Output => (token(&tokens["output"]), SUBDUED),
             Self::Reasoning => (token(&tokens["reasoning"]), SUBDUED),
             Self::CacheRead => (cache_read(row, compact_number), SUBDUED),
-            Self::CacheWrite => (token(&tokens["cache"]["write"]), SUBDUED),
+            Self::CacheWrite => (cache_write(row, compact_number), SUBDUED),
             Self::Tokens if coverage(row) == Some(Coverage::Unreported) => {
                 ("No counts".into(), SUBDUED)
             }
@@ -5098,7 +5209,8 @@ fn measured(row: &Value, sort: Sort) -> Option<f64> {
         Sort::CacheRead => {
             (!cache_read(row, compact_number).is_empty()).then(|| number(&tokens["cache"]["read"]))
         }
-        Sort::CacheWrite => reported.then(|| number(&tokens["cache"]["write"])),
+        Sort::CacheWrite => (!cache_write(row, compact_number).is_empty())
+            .then(|| number(&tokens["cache"]["write"])),
     }
 }
 
@@ -5425,8 +5537,8 @@ impl OverviewItem {
             input: format_number(input),
             output: format_number(output),
             reasoning: format_number(reasoning),
-            cache_read: cache_read(source, format_number),
-            cache_write: format_number(write),
+            cache_read: or_dash(cache_read(source, format_number)),
+            cache_write: or_dash(cache_write(source, format_number)),
             spent: cost
                 .as_f64()
                 .map(|cost| format!("${}", to_fixed(cost, 2)))
@@ -5661,6 +5773,28 @@ fn cache_read(value: &Value, format: fn(f64) -> String) -> String {
     }
 }
 
+fn or_dash(count: String) -> String {
+    if count.is_empty() {
+        "—".into()
+    } else {
+        count
+    }
+}
+
+fn cache_write(value: &Value, format: fn(f64) -> String) -> String {
+    if coverage(value) == Some(Coverage::Unreported) {
+        return String::new();
+    }
+    let write = &value["tokens"]["cache"]["write"];
+    if value["cacheWriteReported"] == true {
+        token_subtotal(value, write, format)
+    } else if number(write) > 0.0 {
+        format!("≥{}", format(number(write)))
+    } else {
+        String::new()
+    }
+}
+
 pub(crate) fn incomplete_cost(summary: &Value) -> bool {
     if let Some(missing) = summary["costCoverage"]["unpricedRequests"].as_u64() {
         return missing > 0;
@@ -5737,6 +5871,16 @@ fn report_label(row: &Value, group: &str) -> String {
     }
     if row["model"].is_object() {
         return model_identity(&row["model"]);
+    }
+    if group == "project"
+        && label.starts_with('/')
+        && let Some(name) = label
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+    {
+        return format!("{name} · {label}");
     }
     label.to_owned()
 }
@@ -7577,7 +7721,7 @@ mod tests {
             .iter()
             .find(|row| row.contains("Total") && !row.contains("Total spend"))
             .unwrap();
-        assert!(total.contains("\u{2265}987,654/0"), "{total}");
+        assert!(total.contains("\u{2265}987,654/—"), "{total}");
     }
 
     fn report_reads(requests: impl IntoIterator<Item = Request>) -> Vec<Request> {
@@ -7679,6 +7823,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuilding_dashboard_says_so_in_the_words_of_the_machine() {
+        let (mut usage, _) = Usage::open();
+        let request = usage.refresh(true, false).unwrap();
+        usage.apply(Response {
+            request,
+            result: Ok(
+                json!({"status":"preparing","notice":"Usage is being rebuilt. Nothing was lost."}),
+            ),
+        });
+        let frame = usage.frame((160, 40), usage.now(), &Keymap::default());
+        row_of(
+            &crate::testing::grid(&frame).rows(),
+            "Usage is being rebuilt. Nothing was lost.",
+        );
+    }
+
+    #[test]
     fn a_preparing_report_is_asked_again_until_it_is_ready() {
         let preparing = || -> io::Result<Value> { Ok(json!({"status":"preparing"})) };
         let (mut usage, _) = Usage::open();
@@ -7742,5 +7903,22 @@ mod tests {
             .unwrap();
         drop(usage);
         assert!(!due(&read).await);
+    }
+
+    #[test]
+    fn prompt_rows_read_as_the_asked_text_or_their_number_never_the_id() {
+        let mut usage = Usage::open().0;
+        usage.hold(
+            Some("ses_a"),
+            &[json!({"type":"user","id":"msg_one","text":"Fix the build"})],
+        );
+        let mut rows = [
+            json!({"label":"msg_one","dimensions":{"anchor":{"sessionID":"ses_a","inputID":"msg_one"}}}),
+            json!({"label":"msg_two","dimensions":{"anchor":{"sessionID":"ses_b","inputID":"msg_two"}}}),
+            json!({"label":"Unattributed","dimensions":{}}),
+        ];
+        usage.name_prompts(&mut rows);
+        let labels = rows.map(|row| row["label"].as_str().unwrap().to_owned());
+        assert_eq!(labels, ["Fix the build", "Prompt 2", "Unattributed"]);
     }
 }

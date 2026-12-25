@@ -62,7 +62,7 @@ fn affected(app: &App, message: &str) -> Vec<String> {
     let mut files = Vec::new();
     for file in app
         .transcript
-        .messages
+        .newest()
         .iter()
         .skip_while(|item| item["id"] != message)
         .filter(|item| item["type"] == "assistant")
@@ -79,7 +79,7 @@ fn affected(app: &App, message: &str) -> Vec<String> {
 fn refusal(app: &App, message: &str) -> Option<String> {
     let replies = app
         .transcript
-        .messages
+        .newest()
         .iter()
         .skip_while(|item| item["id"] != message)
         .filter(|item| item["type"] == "assistant");
@@ -99,7 +99,7 @@ fn refusal(app: &App, message: &str) -> Option<String> {
 }
 
 fn turn(app: &App, message: &str) -> Option<usize> {
-    if app.transcript.before.is_some() {
+    if app.transcript.before.is_some() || app.transcript.away() {
         return None;
     }
     app.transcript
@@ -563,9 +563,29 @@ mod tests {
         })];
         app.sheets.view = crate::sheet::View::Board;
         app.sheets.classic = true;
+        app.transcript.running = true;
         assert!(shown(&app, (140, 42)).contains("Steering the running turn · also run the tests"));
         app.transcript.pending.clear();
         assert!(!shown(&app, (140, 42)).contains("Steering the running turn"));
+    }
+
+    #[test]
+    fn a_held_message_is_never_called_steering_while_nothing_runs() {
+        let mut app = app();
+        app.transcript.pending = vec![json!({
+            "id":"msg_9","type":"user","delivery":"steer","data":{"text":"also run the tests"}
+        })];
+        app.sheets.view = crate::sheet::View::Board;
+        app.sheets.classic = true;
+        app.transcript.running = false;
+        assert!(shown(&app, (140, 42)).contains("Waiting to be sent · also run the tests"));
+        app.transcript.event(
+            "ses_undo",
+            "epoch_a",
+            &json!({"type":"session.status","sourceEpoch":"epoch_a","created":10,
+                "data":{"sessionID":"ses_undo","status":{"type":"retry","attempt":0,"message":"Waiting","next":1}}}),
+        );
+        assert!(shown(&app, (140, 42)).contains("Waiting: the disk is full · also run the tests"));
     }
 
     #[test]
@@ -577,6 +597,7 @@ mod tests {
         let mut app = app();
         app.sheets.view = crate::sheet::View::Board;
         app.sheets.classic = true;
+        app.transcript.running = true;
         app.transcript.pending = vec![
             json!({
                 "id":"msg_9","type":"user","delivery":"steer",

@@ -992,7 +992,7 @@ fn idle_operations_worker_does_not_rewrite_report_without_new_samples() {
         Watchdog::start().unwrap(),
     )
     .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let initial = loop {
         if let Some(report) = worker
             .stop

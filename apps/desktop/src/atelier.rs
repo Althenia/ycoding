@@ -105,6 +105,12 @@ pub(crate) fn attempt_key(message: &str, part: &str) -> String {
     format!("shell:{message}:{part}")
 }
 
+pub(crate) fn attempt_message(key: &str) -> Option<&str> {
+    key.strip_prefix("shell:")?
+        .split_once(':')
+        .map(|(message, _)| message)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Pin {
     pub reference: std::sync::Arc<ycoding_client::atelier::Evidence>,
@@ -438,7 +444,6 @@ pub(crate) fn text_run_start(parts: &[MessagePart], ordinal: usize) -> usize {
         let visible = match part {
             MessagePart::Text(text) | MessagePart::Reply { text, .. } => !text.trim().is_empty(),
             MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
-            MessagePart::Compaction(_) => false,
             _ => true,
         };
         if visible && last != Some(kind(part)) {
@@ -513,9 +518,6 @@ fn finish(mut unit: Unit, running: bool, latest: bool) -> Unit {
 pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
     let mut units: Vec<Unit> = Vec::new();
     for message in messages {
-        if message.compaction().is_some() {
-            continue;
-        }
         if message.from_user {
             let attachments = message
                 .parts

@@ -2,8 +2,8 @@ use super::{
     Message,
     codec::{check, integer, key, table, text},
 };
-use crate::{Error, KeyPart, TableDeclaration, TableSpec, Write, tuple_key};
-use std::collections::BTreeMap;
+use crate::{Error, IndexOrder, KeyPart, Snapshot, TableDeclaration, TableSpec, Write, tuple_key};
+use std::{collections::BTreeMap, ops::Bound};
 use ycoding_schema::{
     JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, mcp_skill,
     session_message::{AssistantContent, Compaction, Info, ToolState},
@@ -61,6 +61,21 @@ impl History {
             KeyPart::Bytes(id.as_bytes()),
             KeyPart::I64(!self.seq),
         ])
+    }
+
+    /// The listed compaction whose message has this sequence.
+    pub fn at(
+        snapshot: &Snapshot,
+        owner: &LosslessString,
+        seq: i64,
+    ) -> Result<Option<Self>, Error> {
+        let at = Bound::Included(seq);
+        let message =
+            super::messages(snapshot, owner, at, at, IndexOrder::Ascending, None, 1)?.pop();
+        let Some(job) = message.and_then(|message| Self::project(&message.record)) else {
+            return Ok(None);
+        };
+        snapshot.get::<HistoryTable>(&HistoryTable::primary_key(&job))
     }
 
     pub(crate) fn project(row: &Message) -> Option<Self> {

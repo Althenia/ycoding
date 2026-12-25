@@ -17,7 +17,7 @@ impl Render for Workspace {
             .flex_col()
             .child(crate::gpui_view::workspace_rows(
                 &self.state,
-                Rc::new(move |intent| sent.borrow_mut().push(intent)),
+                crate::gpui_view::recorded::submit(&sent),
                 self.jump.take(),
                 None,
                 None,
@@ -109,6 +109,7 @@ fn team_tree_running_shell_retains_stopped_parent_and_opens_its_owner(
     let input = workspace(8, sent.clone());
     let (_, cx) = cx.add_window_view(move |_, _| input);
     cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+    click(cx, "team-options");
     click(cx, "team-filter-state-toggle");
     click(cx, "team-filter-state-active");
     let agent = cx
@@ -331,6 +332,7 @@ fn team_project_filter_survives_missing_catalog_and_running_view_never_leaks_oth
         "a shell outside the selected project must not be read on a direct jump"
     );
     click(cx, "team-shell-back");
+    click(cx, "team-options");
     click(cx, "team-ops-views-running");
     assert!(cx.debug_bounds("running-agent-detail-ses_other").is_some());
     assert!(cx.debug_bounds("shell-open-output-sh_build").is_none());
@@ -759,9 +761,41 @@ fn team_project_and_state_filters_combine_and_an_empty_result_names_its_cause(
     cx.simulate_resize(gpui::size(px(1363.), px(936.)));
     click(cx, "team-filter-project-toggle");
     click(cx, "team-filter-project-dir:/docs");
+    click(cx, "team-options");
     click(cx, "team-ops-views-shells");
     assert!(cx.debug_bounds("team-empty-project").is_some());
     click(cx, "team-empty-clear");
     assert!(cx.debug_bounds("team-empty-project").is_none());
     assert!(cx.debug_bounds("shell-open-output-sh_build").is_some());
+}
+
+#[gpui::test]
+fn a_command_detail_asks_for_the_branch_of_the_session_that_owns_it(cx: &mut gpui::TestAppContext) {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let input = workspace(12, sent.clone());
+    let (_, cx) = cx.add_window_view(move |_, _| input);
+    cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+    cx.run_until_parked();
+    assert!(crate::gpui_view::recorded::branch_reads().contains(&(7, "ses_owner".to_owned())));
+}
+
+#[test]
+fn project_choices_name_every_named_project_and_keep_the_folders() {
+    let text = String::from;
+    let folders = Folders {
+        lead: None,
+        children: vec![(text("ses_child"), text("/synthetic/workspace"))],
+        shells: Vec::new(),
+    };
+    let projects = [
+        (text("cgrp_named"), text("Acceptance proj"), BTreeSet::new()),
+        (text("cgrp_unnamed"), text(" "), BTreeSet::new()),
+    ];
+    assert_eq!(
+        project_choices(&projects, &folders),
+        [
+            (text("cgrp_named"), text("Acceptance proj")),
+            (text("dir:/synthetic/workspace"), text("workspace")),
+        ]
+    );
 }

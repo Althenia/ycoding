@@ -47,7 +47,36 @@ test("the page is titled by its report and keeps range, views and filters behind
 
 test("each report names its two cards and never turns a missing figure into zero", () => {
   const total = row("Total", { usageReportedRequests: 0 })
-  expect(summaryCards("Session", [], total, 4).map((card) => `${card.label}:${card.value}`)).toEqual(["Sessions:4", "Active:not reported"])
-  expect(summaryCards("Month", [], total, 0).map((card) => `${card.label}:${card.value}`)).toEqual(["Monthly spend:not reported", "Providers:not reported"])
+  const shown = (group: string, count: number) => summaryCards(group, [], total, count).map((card) => `${card.label}:${card.value}`)
+  expect(shown("Session", 4)).toEqual(["Sessions:4", "Requests:3"])
+  expect(shown("Project", 2)).toEqual(["Projects:2", "Requests:3"])
+  expect(shown("Agent", 3)).toEqual(["Subagents:3", "Requests:3"])
+  expect(shown("Month", 0)).toEqual(["Monthly spend:not reported", "Requests:3"])
+  expect(summaryCards("Hour", [row("2020-01-05T07:00 UTC", { physical: 2 })], total, 1)[0]).toEqual({ label: "Busiest hour", value: "Jan 5 07:00" })
   expect(summaryCards("Hour", [row("15:00", { physical: 241 })], total, 1).map((card) => `${card.label}:${card.value}`)).toEqual(["Busiest hour:15:00", "Peak requests:241"])
+})
+
+test("every breakdown row starts with the activity mark", async () => {
+  const page = await Bun.file(new URL("./usage.tsx", import.meta.url)).text()
+  expect(page.match(/<strong class="usage-mobile-row__name"><Icon name="usage" size=\{16\} \/>/g)?.length).toBe(2)
+})
+
+test("an hourly row reads as its time, with the day only when it is not today", async () => {
+  const { reportLabel } = await import("./usage-model")
+  const now = Date.UTC(2026, 11, 26, 9, 30)
+  const label = (value: string) => reportLabel({ key: value, label: value }, "hour", now)
+  expect(label("2026-12-26T07:00 UTC")).toBe("07:00")
+  expect(label("2026-12-25T07:00 UTC")).toBe("Dec 25 07:00")
+  expect(label("2026-12-26T16:00 +07:00")).toBe("16:00")
+  expect(label("2026-12-25T23:00 -11:00")).toBe("23:00")
+  expect(label("2026-13-42T08:00 UTC")).toBe("2026-13-42T08:00 UTC")
+  expect(label("Gemini")).toBe("Gemini")
+  expect(reportLabel({ key: "d", label: "2026-12-26T07:00 UTC" }, "day", now)).toBe("2026-12-26T07:00 UTC")
+})
+
+test("the two summary figures are drawn as two bordered cards, label over figure", async () => {
+  const { declarationsWhere, readStylesheet } = await import("../../styles/css-rules")
+  const sheet = await readStylesheet("../remote/ui/usage.css")
+  const base = (header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
+  expect(base(".usage-summary .usage-tile")).toMatchObject({ display: "block", border: "var(--yc-border-width) solid var(--yc-line-divider)", "border-radius": "var(--yc-radius-card)", background: "var(--yc-plane-sheet)" })
 })

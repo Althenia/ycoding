@@ -1242,6 +1242,13 @@ describe("usage dashboard staging", () => {
     expect(snapshot()?.reports[daily]?.phase).toBe("ready")
   })
 
+  test("a rebuilding machine's words reach the overview section", async () => {
+    const notice = "Usage is being rebuilt after the update. Nothing was lost."
+    const { queries, snapshot } = dashboard(() => answer({ status: "preparing", notice }))
+    await queries.loadUsageDashboard(scope, input, "entry")
+    expect(snapshot()?.overview).toMatchObject({ phase: "preparing", message: notice })
+  })
+
   test("settlement reads only preparing sections for the current report keys", async () => {
     const filtered = { ...input, breakdown: { ...input.breakdown, sort: "steps" } } as const
     const held = Promise.withResolvers<RemoteRequestOutcome>()

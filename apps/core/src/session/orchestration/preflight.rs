@@ -3,9 +3,9 @@ use crate::{
     process::guardrails::{Guardrails, Input, Reservation},
     resources::{agent, attachment_store, credential, domain_state::DomainState, model},
     session::{
-        compaction_policy, model_switch,
+        compaction_policy, context_pressure, model_switch,
         prompt_cache::{canonical_json, sha256},
-        runner::{AntigravityHost, AntigravityHostError, antigravity_launch_context, messages},
+        runner::{AntigravityHost, AntigravityHostError, antigravity_launch_context},
         store,
     },
     tools::{builtin::antigravity, context::Context, policy::permissions::Permissions},
@@ -13,7 +13,7 @@ use crate::{
 use std::sync::Arc;
 use ycoding_schema::coordination::SubagentRequestBlockedReason as Reason;
 use ycoding_schema::{
-    DomainEncode, LosslessString, ObjectEncoder, permission, session,
+    DomainEncode, JsonValue, LosslessString, ObjectEncoder, permission, session,
     session_event::ProfileBinding, session_message,
 };
 
@@ -59,6 +59,38 @@ impl Preflight {
         self
     }
 
+    pub(crate) fn model_facts(&self, model: &ycoding_schema::model::Ref) -> Option<String> {
+        let saved = self.credentials.all().ok()?;
+        let info = self
+            .models
+            .catalog()
+            .available(&saved)
+            .into_iter()
+            .find(|info| info.provider_id == model.provider_id && info.id == model.id)?;
+        let number = |value: JsonValue| ycoding_schema::stringify_json(&value);
+        let price = info.cost.first().map_or_else(
+            || "price unknown".to_owned(),
+            |cost| {
+                format!(
+                    "USD per million tokens: {} in, {} out",
+                    number(cost.input.encode()),
+                    number(cost.output.encode())
+                )
+            },
+        );
+        Some(format!(
+            "context {} tokens; reads {}; tools {}; {price}",
+            number(info.limit.context.encode()),
+            info.capabilities
+                .input
+                .iter()
+                .map(|kind| kind.to_utf8().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(", "),
+            if info.capabilities.tools { "yes" } else { "no" },
+        ))
+    }
+
     pub fn model_switch(
         &self,
         compaction: compaction_policy::Resolved,
@@ -68,13 +100,11 @@ impl Preflight {
             self.sessions.clone(),
             self.models.clone(),
             self.credentials.clone(),
+            self.agents.clone(),
             compaction,
             attachments,
         );
-        switch.antigravity = self
-            .antigravity
-            .clone()
-            .map(|host| (host, self.agents.clone()));
+        switch.antigravity = self.antigravity.clone();
         switch
     }
 
@@ -327,9 +357,10 @@ pub struct ModelSwitch {
     sessions: store::Service,
     models: Arc<model::Resolver>,
     credentials: credential::Service,
+    agents: DomainState<agent::Service>,
     compaction: compaction_policy::Resolved,
     attachments: Arc<attachment_store::Store>,
-    antigravity: Option<(Arc<AntigravityHost>, DomainState<agent::Service>)>,
+    antigravity: Option<Arc<AntigravityHost>>,
 }
 
 pub struct ResolvedSwitch {
@@ -343,6 +374,7 @@ impl ModelSwitch {
         sessions: store::Service,
         models: Arc<model::Resolver>,
         credentials: credential::Service,
+        agents: DomainState<agent::Service>,
         compaction: compaction_policy::Resolved,
         attachments: Arc<attachment_store::Store>,
     ) -> Self {
@@ -350,6 +382,7 @@ impl ModelSwitch {
             sessions,
             models,
             credentials,
+            agents,
             compaction,
             attachments,
             antigravity: None,
@@ -369,7 +402,13 @@ impl ModelSwitch {
         if self.uses_antigravity_cli(target) {
             self.resolve_antigravity(session, target, prior).await
         } else {
-            self.resolve(target, prior.and_then(|resolved| resolved.binding.as_ref()))
+            self.resolve(
+                target,
+                prior.and_then(|resolved| resolved.binding.as_ref()),
+                context_pressure::requested_output_tokens(
+                    self.agents.snapshot().resolve(session.agent.as_ref()),
+                ),
+            )
         }
     }
 
@@ -396,7 +435,7 @@ impl ModelSwitch {
                 antigravity::Error::ModelUnavailable.to_string(),
             ));
         }
-        let (host, agents) = self.antigravity.as_ref().ok_or_else(|| {
+        let host = self.antigravity.as_ref().ok_or_else(|| {
             Error::ModelResolution(antigravity::Error::MissingExecutable.to_string())
         })?;
         if session.parent_id.is_some() && session.agent.is_none() {
@@ -404,7 +443,7 @@ impl ModelSwitch {
                 "The child has no selected agent".into(),
             ));
         }
-        let agents = agents.snapshot();
+        let agents = self.agents.snapshot();
         let agent = agents
             .resolve(session.agent.as_ref())
             .ok_or_else(|| Error::Authorization("Selected agent is unavailable".into()))?;
@@ -466,7 +505,8 @@ impl ModelSwitch {
                 &target.provider_id,
                 &target.id,
                 capacity,
-            ) - self.compaction.context_safety_margin_tokens
+            ) - self.compaction.output_reserve_tokens(None)
+                - self.compaction.context_safety_margin_tokens
         };
         Ok(ResolvedSwitch {
             binding: None,
@@ -479,6 +519,7 @@ impl ModelSwitch {
         &self,
         target: &ycoding_schema::model::Ref,
         saved_binding: Option<&ProfileBinding>,
+        requested_output: Option<f64>,
     ) -> Result<ResolvedSwitch, Error> {
         if target.provider_id.is_retired() {
             return Err(Error::ModelResolution(format!(
@@ -588,12 +629,11 @@ impl ModelSwitch {
         Ok(ResolvedSwitch {
             binding,
             digest: digest.into(),
-            budget: crate::session::context_pressure::hard_input_cap_tokens(
-                &crate::session::context_pressure::capabilities(
-                    &resolved.info,
-                    self.compaction.context_safety_margin_tokens,
-                ),
-            ),
+            budget: context_pressure::hard_input_cap_tokens(&context_pressure::capabilities(
+                &resolved.info,
+                self.compaction.context_safety_margin_tokens,
+                self.compaction.output_reserve_tokens(requested_output),
+            )),
         })
     }
 
@@ -602,31 +642,14 @@ impl ModelSwitch {
         session: &session::Info,
         target: &ycoding_schema::model::Ref,
     ) -> Result<i64, Error> {
-        let history = self
-            .sessions
-            .model_history(&session.id)?
-            .into_iter()
-            .map(|entry| match entry.message {
-                session_message::Info::User(mut user) => {
-                    user.files = None;
-                    session_message::Info::User(user)
-                }
-                message => message,
-            })
-            .collect::<Vec<_>>();
-        let lowered = messages::convert(
-            &history,
+        Ok(model_switch::context_tokens(
+            &self.sessions,
+            &session.id,
             &self.attachments,
-            &messages::Replay {
-                model: target.clone(),
-                metadata_key: String::new(),
-                accounts: Default::default(),
-                states: Default::default(),
-                cache_shared_context: false,
-            },
+            target,
+            self.uses_antigravity_cli(target),
             None,
-        );
-        Ok(model_switch::estimate(&lowered))
+        )?)
     }
 }
 
@@ -649,8 +672,3 @@ fn switch_credential_error(error: credential::Error, target: &ycoding_schema::mo
 fn text(value: &LosslessString) -> &str {
     value.as_str().unwrap_or_default()
 }
-
-pub use crate::resources::decision::workflows::{
-    DelegationAssessmentInput, DelegationAssessmentOutcome, DelegationRoleCandidate,
-    assess_delegation,
-};

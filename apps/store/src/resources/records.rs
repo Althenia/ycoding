@@ -239,14 +239,14 @@ impl DiagnosticRequest {
     }
 }
 
-table!(versioned 3, RequestTable, Request, "session_provider_request", {
+table!(versioned 4, RequestTable, Request, "session_provider_request", {
     id: LosslessString, session_id: LosslessString, input_id: Option<LosslessString>, assistant_message_id: Option<LosslessString>,
     connection_identity_digest: Option<LosslessString>, source: LosslessString, agent: LosslessString, model: Document<model::Ref>,
     route_id: LosslessString, prompt_cache_key: LosslessString, system_digest: LosslessString, tool_digest: LosslessString,
     request: i64, attempts: i64, invalidation: LosslessString, continuation: LosslessString, cache_read_reported: Option<i64>,
     timing: Option<Document<provider_request::Timing>>, cost: Option<f64>, tokens: Document<token_usage::Info>, time_created: i64,
     usage_anchor: Option<Document<usage_anchor::Ref>>
-}, { 2 => outcome: Option<LosslessString>, 3 => usage_reported: Option<i64> }, r, key(&r.id), &[
+}, { 2 => outcome: Option<LosslessString>, 3 => usage_reported: Option<i64>, 4 => cache_write_reported: Option<i64> }, r, key(&r.id), &[
     IndexDefinition::unique("session_provider_request_session_request_idx"), IndexDefinition::secondary("session_provider_request_session_source_idx")
 ], index, match index.name {
     "session_provider_request_session_request_idx" => Ok(Some(tuple_key(&[KeyPart::String(&r.session_id), KeyPart::I64(r.request)]))),
@@ -260,14 +260,14 @@ table!(versioned 3, RequestTable, Request, "session_provider_request", {
     super::source_changed(tx, "session_provider_request", Self::primary_key(r), false)?;
 });
 
-table!(versioned 3, UsageAnalyticsRequestTable, UsageAnalyticsRequest, "usage_analytics_request", {
+table!(versioned 4, UsageAnalyticsRequestTable, UsageAnalyticsRequest, "usage_analytics_request", {
     id: LosslessString, session_id: LosslessString, project_id: LosslessString, directory: LosslessString,
     workspace_id: Option<LosslessString>, session_updated: i64, agent: LosslessString, source: LosslessString,
     model: Document<model::Ref>, usage_anchor: Option<Document<usage_anchor::Ref>>, task_path: Document<Vec<LosslessString>>,
     request: i64, attempts: i64, continuation: LosslessString, invalidation: LosslessString, prompt_cache_key: LosslessString,
     cache_read_reported: Option<i64>, tokens: Document<token_usage::Info>, cost: Option<f64>,
     timing: Option<Document<provider_request::Timing>>, time_created: i64
-}, { 2 => outcome: Option<LosslessString>, 3 => usage_reported: Option<i64> }, r, key(&r.id), &[IndexDefinition::secondary("usage_analytics_request_time_created_id_idx")], index, match index.name {
+}, { 2 => outcome: Option<LosslessString>, 3 => usage_reported: Option<i64>, 4 => cache_write_reported: Option<i64> }, r, key(&r.id), &[IndexDefinition::secondary("usage_analytics_request_time_created_id_idx")], index, match index.name {
     "usage_analytics_request_time_created_id_idx" => Ok(Some(tuple_key(&[KeyPart::I64(r.time_created), KeyPart::String(&r.id)]))),
     _ => Err(Error::UnregisteredIndex)
 }, {

@@ -102,3 +102,11 @@
     outline-offset: -1px;
   }
 }
+
+.focus-changes__lead {
+  justify-self: start;
+}
+
+.focus-changes__more {
+  margin-block-start: var(--yc-space-3);
+}

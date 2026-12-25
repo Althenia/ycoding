@@ -35,6 +35,7 @@ export function createRelayConnection(
   sourceEpoch: string,
   now: number,
   reservation: ReservationBudget,
+  contractDigest?: () => string,
 ) {
   return new Connection({
     role: PeerRole.RELAY,
@@ -46,6 +47,7 @@ export function createRelayConnection(
     operations,
     eventTypes: remoteEventTypes,
     transferAbort: true,
+    contractDigest,
   })
 }
 

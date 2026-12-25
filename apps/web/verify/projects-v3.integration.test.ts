@@ -87,6 +87,7 @@ function App() {
   }
   const data = {
     remote: remoteStub,
+    overviewReturn: {},
     query: () => ({ data: { groups: groups() }, isError: false, isFetching: false, dataUpdatedAt: 1000, errorUpdatedAt: 0, error: undefined }),
     connected,
     ready: () => ({ groups: groups() }),
@@ -274,6 +275,8 @@ test("Screen 07 overview resolves matching branch, keeps session count, filters/
     expect(await page.evaluate(`document.querySelector('[data-project-id="cgrp_a"] .project-box__path').getAttribute('title')`, decodeString)).toBe("/workspace/alpha · main")
     expect(await page.evaluate(`document.querySelector('[data-project-id="cgrp_a"] .project-box__status').textContent`, decodeString)).toContain("MacBook Pro · 2 sessions")
 
+    expect(await page.evaluate(`document.querySelector('.project-pagehead details') === null`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.project-overview__actions').getBoundingClientRect().top >= Math.max(...[...document.querySelectorAll('.project-box')].map((box) => box.getBoundingClientRect().bottom))`, decodeBoolean)).toBe(true)
     await page.evaluate(`document.querySelector('button[aria-label="Search projects"]').click()`)
     await waitFor(page, `!!document.querySelector('input[aria-label="Filter projects"]')`)
     expect(await page.evaluate(`document.querySelector('.projects-rail__meta').textContent`, decodeString)).toContain("2 ACTIVE")

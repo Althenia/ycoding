@@ -2,6 +2,7 @@ use super::*;
 use crate::{atelier::View, workspace::transcript_paging::Page as Snapshot};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
+use ycoding_client::transcript::Place;
 
 const DRAFT: &str = "Keep 🧪 this question editable";
 const CURSOR: &str = "before-previous";
@@ -154,6 +155,7 @@ pub(super) fn install(
         loading: false,
         error: None,
         prepend,
+        reading: Default::default(),
     });
     state.chat.transcript = Read::Ready(ui::AtRevision {
         revision,
@@ -168,7 +170,7 @@ pub(super) fn install(
 
 struct Stream {
     state: RefCell<Arc<State>>,
-    reads: RefCell<Vec<(u64, String, String)>>,
+    reads: RefCell<Vec<(u64, String, Place)>>,
     mutated: std::cell::Cell<bool>,
 }
 
@@ -178,8 +180,8 @@ impl Application for Stream {
             Intent::MoreTranscript {
                 revision,
                 session_id,
-                cursor,
-            } => self.reads.borrow_mut().push((revision, session_id, cursor)),
+                place,
+            } => self.reads.borrow_mut().push((revision, session_id, place)),
             Intent::WatchEditor(_)
             | Intent::ReadComposer { .. }
             | Intent::ReadModels { .. }
@@ -243,7 +245,11 @@ impl Stream {
             }
             Update::Older => {
                 if self.reads.borrow().as_slice()
-                    != [(revision, SESSION_ID.to_owned(), CURSOR.to_owned())]
+                    != [(
+                        revision,
+                        SESSION_ID.to_owned(),
+                        Place::Before(CURSOR.into()),
+                    )]
                 {
                     return Err(
                         "Load older did not send exactly the retained revision, Session and cursor"
@@ -262,22 +268,20 @@ impl Stream {
                 None
             }
             Update::Compact => {
-                let compact = json!({"id":"checkpoint", "type":"compaction", "status":"completed", "boundary":{"messageID":"step-20"}, "time":{"created":330}});
-                Some(page(
-                    SESSION_ID,
-                    seq,
-                    "invalid-after-compaction",
-                    vec![step(20, seq), compact, prompt("retained", 340)],
-                )?)
+                let mut messages = current.messages.to_vec();
+                messages.push(json!({"id":"compacted", "type":"compaction", "jobID":"cmp_1", "status":"completed", "boundary":{"messageID":"step-10"}, "time":{"created":330}}));
+                messages.push(json!({"id":"compacting", "type":"compaction", "jobID":"cmp_2", "status":"running", "boundary":{"messageID":"step-20"}, "time":{"created":331}}));
+                Some(page(SESSION_ID, seq, "before-oldest", messages)?)
             }
             Update::OtherSession => {
                 if Snapshot::refresh(
                     Some(current),
                     page(SESSION_ID, 1, CURSOR, vec![prompt("previous", 90)])?,
+                    None,
                 )
                 .is_ok()
                 {
-                    return Err("Stale history was accepted after compaction".into());
+                    return Err("Stale history was accepted".into());
                 }
                 Some(page(
                     "ses_other",
@@ -291,6 +295,7 @@ impl Stream {
             let refreshed = Snapshot::refresh(
                 data.chat.transcript_pages.as_ref().map(|pages| &pages.page),
                 next,
+                None,
             )
             .map_err(|e| e.to_string())?;
             install(data, refreshed, revision, prepend)?;
@@ -496,6 +501,20 @@ fn resident(desktop: &Desktop, expected_zoom: u8) -> Result<(), String> {
     Ok(())
 }
 
+fn positions(desktop: &Desktop) -> Vec<Option<[f32; 4]>> {
+    let Read::Ready(messages) = &desktop.state.chat.transcript else {
+        return Vec::new();
+    };
+    messages
+        .value
+        .iter()
+        .flat_map(|message| {
+            ["prompt", "reply"].map(|kind| probe(&format!("focus-{kind}-{}", message.id)))
+        })
+        .chain(["more-transcript", CHIP, OUTPUT].map(probe))
+        .collect()
+}
+
 pub fn history_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Result<(), String> {
     let state = initial()?;
     let stream = Rc::new(Stream {
@@ -509,6 +528,7 @@ pub fn history_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resul
     let mut phase = 0;
     let mut before = None;
     let mut prior_y = 0.;
+    let mut before_compaction = Vec::new();
     let mut settling_timeline = false;
     let mut opening_panels = false;
     run_click_journey(
@@ -742,29 +762,36 @@ pub fn history_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resul
                         settling_timeline = true;
                     }
                     29 => click("atelier-view-Focus", window, cx)?,
-                    30 => stream.publish(Update::Compact, desktop, window, cx)?,
+                    30 => {
+                        before_compaction = positions(desktop);
+                        if before_compaction.iter().all(Option::is_none) {
+                            return Err("Focus shows none of the loaded history".into());
+                        }
+                        stream.publish(Update::Compact, desktop, window, cx)?;
+                    }
                     31 => {
-                        rect("focus-compaction")?;
-                        rect("focus-prompt-retained")?;
                         capture(window, "compacted")?;
-                        for key in [
-                            "focus-prompt-previous",
-                            "focus-prompt-current",
-                            "focus-prompt-oldest",
-                            "output-part-3",
-                            "more-transcript",
-                            CHIP,
-                        ] {
-                            if probe(key).is_some() {
-                                return Err(format!("Compaction retained {key}"));
-                            }
+                        let after = positions(desktop);
+                        if after != before_compaction {
+                            return Err(format!(
+                                "Compaction moved the conversation: {before_compaction:?} -> {after:?}"
+                            ));
+                        }
+                        if desktop
+                            .state
+                            .chat
+                            .transcript_pages
+                            .as_ref()
+                            .and_then(|history| history.page.before.as_deref())
+                            != Some("before-oldest")
+                        {
+                            return Err("Compaction ended access to older history".into());
                         }
                         stream.publish(Update::OtherSession, desktop, window, cx)?;
                     }
                     32 => {
                         rect("focus-prompt-foreign")?;
-                        if probe("focus-compaction").is_some()
-                            || probe("focus-prompt-retained").is_some()
+                        if probe("focus-prompt-current").is_some()
                             || !desktop.composer.text().is_empty()
                             || !desktop.evidence.picks.is_empty()
                             || stream.reads.borrow().len() != 1

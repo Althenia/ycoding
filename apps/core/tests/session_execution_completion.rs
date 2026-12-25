@@ -413,7 +413,10 @@ async fn shell_notices_are_admitted_as_steering_input_and_wake_the_session_throu
         )
         .unwrap()
         .messages;
-    let [session_message::Info::Synthetic(notice)] = messages.as_slice() else {
+    let [message] = messages.as_slice() else {
+        panic!("expected one promoted synthetic notice, got {messages:?}");
+    };
+    let session_message::Info::Synthetic(notice) = message.as_ref() else {
         panic!("expected one promoted synthetic notice, got {messages:?}");
     };
     assert_eq!(

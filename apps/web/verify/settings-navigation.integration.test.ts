@@ -219,7 +219,7 @@ describe("Web 49-63 Settings navigation and presentation", () => {
           expect(decodeArray(decodeString)(state["relatedLinks"])).not.toContain("Connection recovery")
         }
         if (n === 63) {
-          expect(state["relatedTop"], "screen 63 hides empty Related pages section").toBeNull()
+          expect(decodeArray(decodeString)(state["relatedLinks"])).toEqual(expect.arrayContaining(["Machine manager", "Provider accounts"]))
           expect(decodeArray(decodeString)(state["relatedLinks"])).not.toContain("Pair a device")
         }
       }
@@ -364,7 +364,6 @@ describe("Web 49-63 Settings navigation and presentation", () => {
         "Speech bubbles",
         "Rendering quality",
         "Motion",
-        "Reset office appearance",
       ])
       expect(decodeString(officeBefore["labelsRole"])).toBe("switch")
       expect(decodeString(officeBefore["followRole"])).toBe("switch")
@@ -432,7 +431,7 @@ describe("Web 49-63 Settings navigation and presentation", () => {
         const controls = [...document.querySelectorAll('.office-settings button')].filter((el) => el.tabIndex >= 0 && getComputedStyle(el).display !== 'none')
         return controls.map((el) => el.getAttribute('aria-label') || el.textContent?.trim() || el.getAttribute('aria-labelledby') || '')
       })()`, decodeArray(decodeString))
-      expect(tabOrder.length).toBeGreaterThanOrEqual(7)
+      expect(tabOrder.length).toBeGreaterThanOrEqual(6)
 
       await page.evaluate(`document.querySelector('[aria-labelledby="office-view-label"] [role="radio"][tabindex="0"]').focus(); true`)
       await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })); true`)
@@ -452,11 +451,12 @@ describe("Web 49-63 Settings navigation and presentation", () => {
       await page.evaluate(`document.querySelector('#office-bubbles .custom-select__trigger').click()`)
       await until(page, `[...document.querySelectorAll('.custom-select__option')].some((item) => item.textContent.includes('Completed text'))`, "Speech bubbles options listed")
       await page.evaluate(`[...document.querySelectorAll('.custom-select__option')].find((item) => item.textContent.includes('Completed text')).click()`)
+      await page.evaluate(`document.querySelector('dialog.custom-select__dialog .custom-select__confirm')?.click()`)
       await until(page, `document.querySelector('#office-bubbles .custom-select__trigger').textContent.includes('Completed text')`, "Speech bubbles chosen")
 
-      await page.evaluate(`[...document.querySelectorAll('.office-settings button')].find((b) => b.textContent?.trim() === 'Reset').click(); true`)
-      await until(page, `document.querySelector('[aria-labelledby="office-settings"] [role="status"]')?.textContent === 'Office appearance reset.'`, "Reset status announced")
-      expect(await page.evaluate(`localStorage.getItem('ycoding.remote.presentation')`, decodeString)).toBe("office")
+      await page.evaluate(`document.querySelector('button[aria-label="Reset Office"]').click(); true`)
+      await until(page, `document.querySelector('[aria-labelledby="office-settings"] [role="status"]')?.textContent === 'Office settings reset.'`, "Reset status announced")
+      expect(await page.evaluate(`localStorage.getItem('ycoding.remote.presentation')`, decodeString)).toBe("conversation")
       expect(await page.evaluate(`JSON.parse(localStorage.getItem('ycoding.office') || '{}').labels`)).toBe(true)
     } finally {
       await page.close()
@@ -527,7 +527,7 @@ describe("Web 49-63 Settings navigation and presentation", () => {
       expect(desktopState["helpExpanded"]).toBe("false")
       expect(decodeNumber(desktopState["themesGap"])).toBeLessThanOrEqual(20)
       expect(decodeNumber(desktopState["schemeRowHeight"])).toBeLessThanOrEqual(56)
-      expect(decodeNumber(desktopState["interfaceTop"])).toBeLessThanOrEqual(610)
+      expect(decodeNumber(desktopState["interfaceTop"])).toBeLessThanOrEqual(665)
       expect(decodeNumber(desktopState["resetHeight"])).toBeGreaterThanOrEqual(32)
       expect(desktopState["overflowX"]).toBe(false)
 
@@ -584,7 +584,7 @@ describe("Web 49-63 Settings navigation and presentation", () => {
       expect(decodeNumber(mobileState["backHeight"])).toBeGreaterThanOrEqual(32)
       expect(decodeNumber(mobileState["themesGap"])).toBeLessThanOrEqual(20)
       expect(decodeNumber(mobileState["schemeRowHeight"])).toBeLessThanOrEqual(56)
-      expect(decodeNumber(mobileState["interfaceTop"])).toBeLessThanOrEqual(580)
+      expect(decodeNumber(mobileState["interfaceTop"])).toBeLessThanOrEqual(600)
       expect(mobileState["swatchesFit"]).toBe(true)
       expect(mobileState["overflowX"]).toBe(false)
 

@@ -1,6 +1,7 @@
 use serde_json::{Map, Number, Value};
 use std::{io, time::Duration};
 use ycoding_client::{Client, Domain, JsonValue, Scope, from_json, to_json};
+use ycoding_schema::LosslessString;
 
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -116,35 +117,51 @@ pub(crate) fn rows(reply: &Value) -> impl Iterator<Item = &Value> {
     reply["data"].as_array().into_iter().flatten()
 }
 
+fn convert(value: &JsonValue, text: &impl Fn(&LosslessString) -> Option<String>) -> Option<Value> {
+    Some(match value {
+        JsonValue::Null => Value::Null,
+        JsonValue::Bool(value) => Value::Bool(*value),
+        JsonValue::Number(value) => {
+            let value = *value;
+            if value.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&value) {
+                Value::Number(Number::from(value as u64))
+            } else if value.fract() == 0.0 && (-9_007_199_254_740_991.0..0.0).contains(&value) {
+                Value::Number(Number::from(value as i64))
+            } else {
+                Value::Number(Number::from_f64(value)?)
+            }
+        }
+        JsonValue::String(value) => Value::String(text(value)?),
+        JsonValue::Array(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| convert(value, text))
+                .collect::<Option<_>>()?,
+        ),
+        JsonValue::Object(values) => Value::Object(
+            values
+                .iter()
+                .map(|(key, value)| Some((text(key)?, convert(value, text)?)))
+                .collect::<Option<Map<_, _>>>()?,
+        ),
+    })
+}
+
+/// The value with unpaired surrogates replaced, for text a person reads.
+pub(crate) fn readable(value: &JsonValue) -> Value {
+    convert(value, &|text| {
+        Some(
+            text.to_utf8().unwrap_or_else(|_| {
+                String::from_utf16_lossy(&text.code_units().collect::<Vec<_>>())
+            }),
+        )
+    })
+    .unwrap_or_default()
+}
+
 pub(crate) fn decode(value: Domain) -> io::Result<Value> {
-    fn convert(value: &JsonValue) -> Option<Value> {
-        Some(match value {
-            JsonValue::Null => Value::Null,
-            JsonValue::Bool(value) => Value::Bool(*value),
-            JsonValue::Number(value) => {
-                let value = *value;
-                if value.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&value) {
-                    Value::Number(Number::from(value as u64))
-                } else if value.fract() == 0.0 && (-9_007_199_254_740_991.0..0.0).contains(&value) {
-                    Value::Number(Number::from(value as i64))
-                } else {
-                    Value::Number(Number::from_f64(value)?)
-                }
-            }
-            JsonValue::String(value) => Value::String(value.to_utf8().ok()?),
-            JsonValue::Array(values) => {
-                Value::Array(values.iter().map(convert).collect::<Option<_>>()?)
-            }
-            JsonValue::Object(values) => Value::Object(
-                values
-                    .iter()
-                    .map(|(key, value)| Some((key.to_utf8().ok()?, convert(value)?)))
-                    .collect::<Option<Map<_, _>>>()?,
-            ),
-        })
-    }
     let value = to_json(value).map_err(|_| io::Error::other("invalid backend result"))?;
-    convert(&value)
+    convert(&value, &|text| text.to_utf8().ok())
         .ok_or_else(|| io::Error::other("backend result contains unrepresentable values"))
 }
 
@@ -188,6 +205,9 @@ pub(crate) fn read_error(operation: &str, error: ycoding_client::Error) -> io::E
         }
         Error::Server { type_name, .. } if type_name == "ycoding.v5.UnauthorizedError" => {
             io::ErrorKind::PermissionDenied
+        }
+        Error::Server { type_name, .. } if type_name == "ycoding.v5.InvalidRequestError" => {
+            io::ErrorKind::InvalidInput
         }
         _ => io::ErrorKind::Other,
     };
@@ -310,7 +330,7 @@ mod tests {
         );
         assert_eq!(
             error("InvalidRequestError", "invalid").kind(),
-            io::ErrorKind::Other
+            io::ErrorKind::InvalidInput
         );
         assert_eq!(
             error("SessionNotFoundError", "").kind(),

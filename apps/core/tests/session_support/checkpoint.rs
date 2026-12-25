@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    ops::Bound,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use ycoding_core::{
     session::{
         compaction_job::{AdmitInput, EndInput, FailInput, Lease, Target},
@@ -13,9 +16,10 @@ use ycoding_core::{
         schema::NonNegativeInt, session, session_compaction, session_message, session_pending,
     },
     ycoding_store::{
-        self, Client, KeyPart,
+        self, Client, IndexOrder, IndexQuery, KeyPart, TableSpec,
         session::{
-            ContextState, ContextStateTable, MessageTable, NewEvent, Revision, RevisionTable,
+            ContextState, ContextStateTable, EventTable, MessageTable, NewEvent, Revision,
+            RevisionTable,
         },
         tuple_key,
     },
@@ -452,6 +456,8 @@ async fn compaction_inner(
     };
     service
         .compaction_end(EndInput {
+            basis: None,
+            fence: None,
             id: job_id,
             owner: "owner".into(),
             manifest: parse_manifest(&manifest).unwrap(),
@@ -474,6 +480,64 @@ async fn compaction_inner(
 }
 
 /// The TS `scenario`: covered history with a failed compaction and a fork below an ended local checkpoint, then a tail.
+pub fn remove_covered(client: &Client, session: &str, through: i64) {
+    let owner = key(session);
+    let below = |primary: Vec<u8>, seq: i64| (seq <= through).then_some(primary);
+    let snapshot = client.snapshot().unwrap();
+    let query = || IndexQuery {
+        lower: Bound::Unbounded,
+        upper: Bound::Unbounded,
+        prefix: Some(&owner),
+        order: IndexOrder::Ascending,
+        after: None,
+        limit: 100_000,
+    };
+    let messages = snapshot
+        .index_range::<MessageTable>("session_message_session_seq_idx", query())
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| below(MessageTable::primary_key(&row.record), row.record.seq))
+        .collect::<Vec<_>>();
+    let events = snapshot
+        .index_range::<EventTable>("event_aggregate_seq_idx", query())
+        .unwrap()
+        .into_iter()
+        .filter(|row| {
+            let kind = row.record.type_.to_utf8().unwrap();
+            kind == "session.input.consumed.1"
+                || [
+                    "synthetic",
+                    "skill",
+                    "shell",
+                    "step",
+                    "text",
+                    "reasoning",
+                    "tool",
+                    "retry",
+                    "execution",
+                ]
+                .iter()
+                .any(|part| kind.starts_with(&format!("session.{part}.")))
+        })
+        .filter_map(|row| below(EventTable::primary_key(&row.record), row.record.seq))
+        .collect::<Vec<_>>();
+    drop(snapshot);
+    assert!(!messages.is_empty());
+    client
+        .submit(move |tx| {
+            for row in messages {
+                tx.delete::<MessageTable>(&row)?;
+            }
+            for row in events {
+                tx.delete::<EventTable>(&row)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
 pub async fn scenario(client: &Client, service: &Service, name: &str, now: i64) -> Scenario {
     session(client, name);
     let first_user = user(service, name, "First request", now).await;

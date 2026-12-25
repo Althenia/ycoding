@@ -8,14 +8,14 @@ use prost::{Message, Name};
 use see::sync as watch;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 use ycoding_core::{
     event_feed::{Data, Item, Payload, Scope},
     ycoding_schema::{
-        DomainEncode, JsonValue, LosslessString, coordination, session, session_scope,
+        DomainEncode, JsonValue, LosslessString, coordination, location, session, session_scope,
         session_status_event,
     },
 };
@@ -23,6 +23,15 @@ use ycoding_moq::{PublishDoneCode, SubgroupPublisher, TrackPublisher};
 use ycoding_protocol::{limits, v5};
 
 const LOG_PAGE: usize = 64;
+const SHELL_OWNERS: usize = 4_096;
+
+#[derive(Default)]
+struct ShellOwners {
+    sessions: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+static SHELL_OWNER_RECORD: LazyLock<Mutex<ShellOwners>> = LazyLock::new(Mutex::default);
 
 pub(crate) const INDEX_EVENT_TYPES: &[&str] = &[
     "session.created.2",
@@ -532,6 +541,12 @@ fn build_index_notice(item: &Item) -> Option<(String, i64, v5::IndexNotice, Opti
                 }
                 "session.shell.started.1" | "session.shell.ended.1" => {
                     notice.kind = Kind::IndexNoticeShellChanged as i32;
+                    notice.request_id = match &event.data {
+                        JsonValue::Object(fields) => fields.get(&LosslessString::from("shell")),
+                        _ => None,
+                    }
+                    .and_then(|shell| json_string(shell, "id"))
+                    .and_then(|id| bounded_string(&id, 128));
                 }
                 _ => return None,
             }
@@ -851,6 +866,7 @@ fn build_index_notice(item: &Item) -> Option<(String, i64, v5::IndexNotice, Opti
                 Data::ShellExited(data) => {
                     notice.kind = Kind::IndexNoticeShellChanged as i32;
                     notice.request_id = encoded_id(&data.id);
+                    notice.detail = bounded_detail(data.status.as_str(), 256);
                 }
                 Data::ShellDeleted(data) => {
                     notice.kind = Kind::IndexNoticeShellChanged as i32;
@@ -889,11 +905,116 @@ fn encode_index_notice(
     }
 }
 
+fn shell_owner(item: &Item, core: &Core) -> Option<String> {
+    let Payload::Ephemeral(event) = &item.payload else {
+        return None;
+    };
+    let (id, metadata) = match &event.data {
+        Data::ShellCreated(data) => (&data.info.id, Some(&data.info.metadata)),
+        Data::ShellExited(data) => (&data.id, None),
+        Data::ShellDeleted(data) => (&data.id, None),
+        _ => return None,
+    };
+    let id = encoded_id(id)?;
+    let owner = |metadata: &ycoding_core::ycoding_schema::shell::Metadata| match metadata
+        .get(&"sessionID".into())
+    {
+        Some(JsonValue::String(owner)) => Some(convert::readable(owner)),
+        _ => None,
+    };
+    let recorded = SHELL_OWNER_RECORD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .sessions
+        .get(&id)
+        .cloned();
+    if recorded.is_some() {
+        return recorded;
+    }
+    let found = metadata.and_then(owner).or_else(|| {
+        let location = event.location.as_ref()?;
+        let services = core
+            .locations
+            .loaded_location(
+                location.directory.as_lossless(),
+                location.workspace_id.as_ref().map(|id| id.as_lossless()),
+            )
+            .ok()?;
+        services
+            .production
+            .as_ref()?
+            .platform
+            .shell
+            .retained()
+            .into_iter()
+            .find(|info| encoded_id(&info.id).as_ref() == Some(&id))
+            .and_then(|info| owner(&info.metadata))
+    })?;
+    let mut record = SHELL_OWNER_RECORD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if record.sessions.insert(id.clone(), found.clone()).is_none() {
+        record.order.push_back(id);
+    }
+    if record.order.len() > SHELL_OWNERS
+        && let Some(oldest) = record.order.pop_front()
+    {
+        record.sessions.remove(&oldest);
+    }
+    Some(found)
+}
+
+fn owns_shell(
+    core: &Core,
+    location: Option<&location::Ref>,
+    owner: &str,
+    root: Option<&str>,
+) -> bool {
+    let (Some(location), Some(root), Ok(owner)) = (location, root, session::Id::new(owner)) else {
+        return false;
+    };
+    let Ok(index) = core.sessions.index_snapshot() else {
+        return false;
+    };
+    let Ok(root) = session::Id::new(root) else {
+        return false;
+    };
+    let (Some(member), Some(root)) = (
+        index.get(owner.as_lossless()),
+        index.get(root.as_lossless()),
+    ) else {
+        return false;
+    };
+    member.info.location == *location
+        && crate::remote_derived::target::descends(&index, &root.info, &member.info)
+        && crate::remote_derived::target::verify_live_entry(core, member).is_ok()
+}
+
 pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5::EventRecord> {
     let (event_id, created_ms, mut notice, session_id) = build_index_notice(item)?;
-    if let Some(session_id) = session_id {
-        populate_session_context(&mut notice, core, &session_id, remote);
-    } else if !remote
+    let session_id = session_id.or_else(|| shell_owner(item, core));
+    if let Some(session_id) = &session_id {
+        populate_session_context(&mut notice, core, session_id, remote);
+    }
+    if notice.kind == v5::IndexNoticeKind::IndexNoticeShellChanged as i32
+        && let Payload::Ephemeral(event) = &item.payload
+    {
+        if !session_id.as_ref().is_some_and(|owner| {
+            owns_shell(
+                core,
+                event.location.as_ref(),
+                owner,
+                notice.root_session_id.as_deref(),
+            )
+        }) {
+            notice.detail = None;
+        } else if !remote && let Data::ShellCreated(data) = &event.data {
+            notice.detail = bounded_detail(&convert::readable(&data.info.command), 256);
+            notice.secondary_detail = bounded_detail(&convert::readable(&data.info.cwd), 512);
+        }
+    }
+    if session_id.is_none()
+        && !remote
         && notice.kind == v5::IndexNoticeKind::IndexNoticeGlobalForm as i32
         && let Payload::Ephemeral(event) = &item.payload
     {
@@ -3095,6 +3216,7 @@ mod tests {
             connection_id: "cold".into(),
             request_id: "settle".into(),
             remote: true,
+            older_peer: false,
             mcp: None,
             external: None,
             cancelled: Default::default(),
@@ -3463,30 +3585,35 @@ mod tests {
     #[compio::test]
     async fn index_notice_enriches_root_and_child_from_session_index_snapshot() {
         use ycoding_core::{
-            ycoding_schema::{location, project, schema::AbsolutePath},
+            ycoding_schema::{
+                DomainDecode, location, parse_json, project, schema::AbsolutePath, shell,
+            },
             ycoding_store::{project as store_project, session::NewEvent},
         };
 
         let (core, store) = test_core();
         store
             .submit(|tx| {
-                store_project::ProjectTable::insert(
-                    tx,
-                    &store_project::Project {
-                        id: "prj_test".into(),
-                        worktree: "/synthetic".into(),
-                        vcs: None,
-                        name: None,
-                        icon_url: None,
-                        icon_url_override: None,
-                        icon_color: None,
-                        time_created: 1,
-                        time_updated: 1,
-                        time_initialized: None,
-                        sandboxes: vec![],
-                        commands: None,
-                    },
-                )
+                for id in ["prj_test", "prj_other"] {
+                    store_project::ProjectTable::insert(
+                        tx,
+                        &store_project::Project {
+                            id: id.into(),
+                            worktree: "/synthetic".into(),
+                            vcs: None,
+                            name: None,
+                            icon_url: None,
+                            icon_url_override: None,
+                            icon_color: None,
+                            time_created: 1,
+                            time_updated: 1,
+                            time_initialized: None,
+                            sandboxes: vec![],
+                            commands: None,
+                        },
+                    )?;
+                }
+                Ok(())
             })
             .unwrap()
             .await
@@ -3595,6 +3722,168 @@ mod tests {
         );
         assert!(missing_notice.title.is_none());
         assert!(missing_notice.root_session_id.is_none());
+
+        let notice = |item: &Item| {
+            let record = index_notice(item, &core, false).unwrap();
+            assert!(validate_binary("ycoding.v5.IndexNotice", &record.event.payload).is_ok());
+            v5::IndexNotice::decode(record.event.payload.as_slice()).unwrap()
+        };
+        let owned = |notice: &v5::IndexNotice| {
+            (
+                notice.request_id.clone(),
+                notice.session_id.clone(),
+                notice.root_session_id.clone(),
+            )
+        };
+        let shell_id = |id: &str| shell::Id::decode(&JsonValue::String(id.into())).unwrap();
+        let info = shell::Info::decode(
+            &parse_json(
+                r#"{"id":"sh_owned_notice","status":"running","command":"ls","cwd":"/synthetic","shell":"/bin/sh","file":"/synthetic/out","metadata":{"sessionID":"ses_child_idx"},"time":{"started":1}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let expected = (
+            Some("sh_owned_notice".to_owned()),
+            Some("ses_child_idx".to_owned()),
+            Some("ses_root_idx".to_owned()),
+        );
+        for data in [
+            Data::ShellCreated(Box::new(shell::CreatedData { info })),
+            Data::ShellExited(Box::new(shell::ExitedData {
+                id: shell_id("sh_owned_notice"),
+                exit: None,
+                status: shell::Status::Exited,
+            })),
+            Data::ShellDeleted(Box::new(shell::DeletedData {
+                id: shell_id("sh_owned_notice"),
+            })),
+        ] {
+            assert_eq!(owned(&notice(&ephemeral_item(data))), expected);
+        }
+        let worktree = location::Ref {
+            directory: AbsolutePath::new("/synthetic/worktree").unwrap(),
+            workspace_id: None,
+        };
+        let elsewhere = location::Ref {
+            directory: AbsolutePath::new("/elsewhere").unwrap(),
+            workspace_id: None,
+        };
+        let other_project = project::Id::new("prj_other").unwrap();
+        for (position, id, parent, place, owner_project) in [
+            (
+                4_000,
+                "ses_worktree_idx",
+                Some(&root_id),
+                &worktree,
+                &project,
+            ),
+            (4_001, "ses_foreign_idx", None, &elsewhere, &project),
+            (
+                4_002,
+                "ses_other_project_idx",
+                Some(&root_id),
+                &location,
+                &other_project,
+            ),
+        ] {
+            let id = session::Id::new(id).unwrap();
+            let mut data = ObjectEncoder::new()
+                .field("sessionID", &id)
+                .field("projectID", owner_project)
+                .field("scope", &session::Scope::Bound)
+                .field("location", place)
+                .field("title", &LosslessString::from("Owner"))
+                .field("created", &4_000.0);
+            if let Some(parent) = parent {
+                data = data.field("parentID", parent);
+            }
+            core.sessions
+                .create(NewEvent {
+                    id: format!("evt_create_{position}").into(),
+                    aggregate_id: id.as_lossless().clone(),
+                    created: position,
+                    type_: "session.created.2".into(),
+                    data: data.finish(),
+                })
+                .await
+                .unwrap();
+        }
+        let shown = |data: Data, place: &location::Ref, remote: bool| {
+            let mut item = ephemeral_item(data);
+            if let Payload::Ephemeral(event) = &mut item.payload {
+                event.location = Some(place.clone());
+            }
+            let record = index_notice(&item, &core, remote).unwrap();
+            v5::IndexNotice::decode(record.event.payload.as_slice()).unwrap()
+        };
+        let created = |id: &str, owner: &str| {
+            let json = format!(
+                r#"{{"id":"{id}","status":"running","command":"ls","cwd":"/synthetic","shell":"/bin/sh","file":"/synthetic/out","metadata":{{"sessionID":"{owner}"}},"time":{{"started":1}}}}"#
+            );
+            Data::ShellCreated(Box::new(shell::CreatedData {
+                info: shell::Info::decode(&parse_json(&json).unwrap()).unwrap(),
+            }))
+        };
+        for (id, owner, place, command) in [
+            ("sh_child_folder", "ses_worktree_idx", &worktree, Some("ls")),
+            ("sh_claimed_folder", "ses_worktree_idx", &location, None),
+            ("sh_other_location", "ses_foreign_idx", &location, None),
+            ("sh_no_owner", "ses_missing_idx", &location, None),
+            ("sh_wrong_project", "ses_other_project_idx", &location, None),
+        ] {
+            let local = shown(created(id, owner), place, false);
+            assert_eq!(local.detail.as_deref(), command, "{id}");
+            assert_eq!(
+                local.secondary_detail.as_deref(),
+                command.map(|_| "/synthetic"),
+                "{id}"
+            );
+            let remote = shown(created(id, owner), place, true);
+            assert!(
+                remote.detail.is_none() && remote.secondary_detail.is_none(),
+                "{id}"
+            );
+        }
+        let exited = |id: &str| {
+            Data::ShellExited(Box::new(shell::ExitedData {
+                id: shell_id(id),
+                exit: None,
+                status: shell::Status::Killed,
+            }))
+        };
+        assert_eq!(
+            shown(exited("sh_child_folder"), &worktree, false)
+                .detail
+                .as_deref(),
+            Some("killed")
+        );
+        assert!(
+            shown(exited("sh_child_folder"), &location, false)
+                .detail
+                .is_none()
+        );
+        let unknown = notice(&ephemeral_item(Data::ShellDeleted(Box::new(
+            shell::DeletedData {
+                id: shell_id("sh_never_recorded"),
+            },
+        ))));
+        assert_eq!(
+            owned(&unknown),
+            (Some("sh_never_recorded".to_owned()), None, None)
+        );
+        let stored = Item {
+            position: 13,
+            payload: Payload::Durable(Event {
+                id: "evt_child_shell".into(),
+                aggregate_id: child_id.as_lossless().clone(),
+                seq: 3,
+                created: 3_300,
+                type_: "session.shell.started.1".into(),
+                data: parse_json(r#"{"shell":{"id":"sh_owned_notice"}}"#).unwrap(),
+            }),
+        };
+        assert_eq!(owned(&notice(&stored)), expected);
 
         store.shutdown().unwrap();
     }

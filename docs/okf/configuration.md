@@ -19,9 +19,10 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-20T07:19:04Z'
+  at: '2026-12-26T10:13:07Z'
 verified: []
 ---
+
 
 ## Configuration Surfaces
 
@@ -68,7 +69,7 @@ An upgrade from Core catalog 10, 11, 12 or 13 to catalog 14 temporarily preserve
 Interrupting a Project Master pauses dispatch and tracked-work reviews across restarts until the next user message in the Master chat. A restart alone does not pause a Project.[^config-doc]
 
 Desktop starts new local runtimes with login shell exports (trying interactive login first, falling back to non-interactive login and standard user/Homebrew/mise tool directories) so local shells and MCP servers can resolve commands on the user’s PATH. Shared mode reuses a healthy compatible local service on the channel even when its version differs, and a running shared service keeps its original environment.[^config-doc]
-The Apple Silicon installer installs Desktop and the terminal together unless given `--cli-only`; on Linux x64 (from 0.4.6) it installs the terminal, runtime and Chrome host. Every update path installs Desktop, the terminal and the runtime from one release: `ycoding update` and `/update` replace an installed Desktop in `YCODING_DESKTOP_APP` or else `~/Applications`, and an installed Desktop checks every four hours and applies a newer release by itself when no Session is running.[^config-doc]
+The Linux x64 pre-release 0.4.3-alpha.2 installs the terminal, runtime and Chrome host without Desktop. An older binary must not use the alpha store. On Apple Silicon the installer installs Desktop and the terminal together unless given `--cli-only`: `ycoding update` and `/update` replace an installed Desktop in `YCODING_DESKTOP_APP` or else `~/Applications`, and an installed Desktop checks every four hours and applies a newer release by itself when no Session is running.[^config-doc]
 
 At launch, Desktop can fall back once to managed discovery if a saved Shared HTTP loopback endpoint is unavailable, refuses the connection or rejects authentication and no environment password is set. This does not rewrite the saved address or change how manual connections work.[^config-doc]
 
@@ -84,7 +85,7 @@ The YCoding `harness` runtime object configures recursive harness adaptation, an
 Remote access is a runtime connector that `ycoding remote` (`enroll`, `connect`, `disconnect`, `status`, `sessions`), the TUI command palette's Remote connection toggle, or the `remote.get` and `remote.set` operations control, and enabling it grants the signed-in owner access to every existing and future Session on that backend.[^config-doc] The TUI's Settings search also finds Account & devices, Sign in, Workspace invitation and Pair a device; account and device lists, enrollment codes and invitation acceptance stay with the signed-in browser.
 Permissions, guardrails and answers are independent autonomy categories, each set to `manual`, `approve_for_me` or `auto`, alongside root-family execution mode (`sandboxed` default or `full_access`).[^config-doc]
 Plain `/sandbox` toggles the current root family. In the Project’s Master Session, the local TUI accepts `/sandbox members full_access` or `/sandbox members sandboxed` for the current roster only. These commands set no default for future members.[^config-doc]
-The `session_control` permission uses `get`, `todos`, `rename`, `pin` or `unpin` as its resource. The `goal` permission uses the action name as its resource. Neither tool changes autonomy modes.[^config-doc]
+The `session_control` permission uses `get`, `todos`, `history`, `rename`, `pin` or `unpin` as its resource. The `goal` permission uses the action name as its resource. Neither tool changes autonomy modes.[^config-doc]
 The connector and local `ycoding_app` catalog describe category changes separately from `defer` and `execution`. Local mutations require `requestID` and changes require user authorization.[^config-doc]
 Permissions Auto settles every `ask` request once, including explicit-decision requests and prior rejections, while a Project coordinator deny, an explicit deny in configured permission rules, a Session ceiling deny and native spending still apply.[^config-doc]
 Decision judgments use the `decision` tool with `provider: "agent"` and the hidden decision agent, whose model comes from `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session or default model, and the top-level `decisions` key is rejected.[^config-doc]

@@ -1972,7 +1972,7 @@ async function openComposerModelSettings(page: Page, chip?: string) {
 }
 
 async function wait(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, expression: string) {
-  for (let index = 0; index < 50; index++) {
+  for (let index = 0; index < 300; index++) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(100)
   }

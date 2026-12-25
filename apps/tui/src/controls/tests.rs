@@ -519,3 +519,32 @@ fn settings_pages_group_their_rows_and_never_invent_a_desktop_setting() {
         shows(&app, (110, 60), expected);
     }
 }
+
+#[test]
+fn settings_pages_link_the_pages_each_subject_belongs_to() {
+    for (page, links) in [
+        (
+            crate::pages::PageId::Models,
+            &["Provider registry", "Provider accounts", "Profile & effort"][..],
+        ),
+        (
+            crate::pages::PageId::Agents,
+            &[
+                "Team tree",
+                "Workspace",
+                "Skills",
+                "Skill conflict",
+                "Cue & Recall",
+            ],
+        ),
+        (
+            crate::pages::PageId::Machine,
+            &["Machine manager", "Runtime diagnostics"],
+        ),
+    ] {
+        let mut app = app();
+        app.id = Some("ses_controls".into());
+        open_page(&mut app, page);
+        shows(&app, (110, 60), links);
+    }
+}

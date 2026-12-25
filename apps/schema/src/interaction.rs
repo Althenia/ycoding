@@ -1143,6 +1143,34 @@ impl DomainEncode for Report {
     }
 }
 
+crate::schema::literal_enum_type!(TargetKind,{ChromeTab=>"chrome-tab",ChromeOwned=>"chrome-owned",ChromeIsolated=>"chrome-isolated",MacosWindow=>"macos-window"});
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Detail {
+    pub generation: Option<Generation>,
+    pub target: Option<TargetKind>,
+    pub revealed: Option<Generation>,
+}
+impl DomainDecode for Detail {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let object = ObjectDecoder::new(value, path)?;
+        Ok(Self {
+            generation: object.optional("generation")?,
+            target: object.optional("target")?,
+            revealed: object.optional("revealed")?,
+        })
+    }
+}
+impl DomainEncode for Detail {
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .optional("generation", &self.generation)
+            .optional("target", &self.target)
+            .optional("revealed", &self.revealed)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Selection {
     pub request: Request,

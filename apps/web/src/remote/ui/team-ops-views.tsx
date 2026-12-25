@@ -555,6 +555,7 @@ export function ShellsOpsView(props: {
 export function AgentDetailView(props: {
   readonly task: TeamSubagent
   readonly branch?: string
+  readonly directory?: string
   readonly rootID: string
   readonly linkedShells: readonly TeamShell[]
   readonly projects: readonly OpsProjectRef[]
@@ -658,10 +659,10 @@ export function AgentDetailView(props: {
       <div class="team-ops__info-row"><dt>Owner</dt><dd><button type="button" class="team-ops__inline-link" onClick={() => (props.onOpenParent ?? props.onOpenSession)(props.task.parentID)}>{props.parentName ?? (props.task.parentID === props.rootID ? "Team lead" : props.task.parentID)}<Icon name="arrow-up-right" size={14} /></button></dd></div>
       <div class="team-ops__info-row"><dt>Session</dt><dd><button type="button" class="team-ops__inline-link" aria-label={`Open session ${props.task.sessionID}`} onClick={() => props.onOpenSession(props.task.sessionID)}>{props.task.sessionID}<Icon name="arrow-up-right" size={14} /></button></dd></div>
       <Show when={props.task.machineID ?? props.task.machineName}><div class="team-ops__info-row"><dt>Machine</dt><dd>{machineNameOf(props.machines, props.task.machineID, props.task.machineName)}</dd></div></Show>
-      <Show when={machineLocation()}>{(location) => <div class="team-ops__info-row"><dt>Location</dt><dd>{location()}</dd></div>}</Show>
-      <Show when={props.task.directory}>{(dir) => <div class="team-ops__info-row"><dt>Directory</dt><dd>{dir()}</dd></div>}</Show>
-      <Show when={props.branch ?? props.task.branch}>{(branch) => <div class="team-ops__info-row"><dt>Branch</dt><dd>{branch()}</dd></div>}</Show>
-      <Show when={props.task.modelLabel}>{(model) => <div class="team-ops__info-row"><dt>Model</dt><dd>{model()}</dd></div>}</Show>
+      <div class="team-ops__info-row"><dt>Location</dt><dd>{machineLocation() ?? "Not reported by this machine"}</dd></div>
+      <div class="team-ops__info-row"><dt>Directory</dt><dd>{props.task.directory ?? props.directory ?? "Not reported by this machine"}</dd></div>
+      <div class="team-ops__info-row"><dt>Branch</dt><dd>{props.branch ?? props.task.branch ?? "Not reported by this machine"}</dd></div>
+      <div class="team-ops__info-row"><dt>Model</dt><dd>{props.task.modelLabel ?? "Not reported by this machine"}</dd></div>
       <For each={props.linkedShells.filter(shell => shell.pid !== undefined)}>{shell => <div class="team-ops__info-row"><dt>Process</dt><dd><button type="button" class="team-ops__inline-link" onClick={() => props.onSelectShell(shell.id)}>PID {shell.pid}</button></dd></div>}</For>
     </dl>
     <Show when={props.linkedShells.length > 0}>
@@ -684,6 +685,7 @@ export function AgentDetailView(props: {
 export function ShellOutputView(props: {
   readonly shell: TeamShell
   readonly ownerLabel: string
+  readonly sessionName: string
   readonly projectName?: string
   readonly machineName?: string
   readonly machineLocation?: string
@@ -759,11 +761,11 @@ export function ShellOutputView(props: {
     <dl class="team-ops__info">
       <Show when={props.projectName}>{name => <div class="team-ops__info-row"><dt>Project</dt><dd><Show when={props.onOpenProject} fallback={name()}>{open => <button type="button" class="team-ops__inline-link" onClick={() => open()()}>{name()}<Icon name="arrow-up-right" size={14} /></button>}</Show></dd></div>}</Show>
       <div class="team-ops__info-row"><dt>Owner</dt><dd><button type="button" class="team-ops__inline-link" onClick={props.onOpenOwner}>{props.ownerLabel}<Icon name="arrow-up-right" size={14} /></button></dd></div>
-      <div class="team-ops__info-row"><dt>Session</dt><dd><Show when={props.onOpenSession} fallback={props.shell.ownerID}>{open => <button type="button" class="team-ops__inline-link" onClick={() => open()(props.shell.ownerID)}>{props.shell.ownerID}<Icon name="arrow-up-right" size={14} /></button>}</Show></dd></div>
+      <div class="team-ops__info-row"><dt>Session</dt><dd><Show when={props.onOpenSession} fallback={props.sessionName}>{open => <button type="button" class="team-ops__inline-link" onClick={() => open()(props.shell.ownerID)}>{props.sessionName}<Icon name="arrow-up-right" size={14} /></button>}</Show></dd></div>
       <Show when={props.machineName}>{(name) => <div class="team-ops__info-row"><dt>Machine</dt><dd>{name()}</dd></div>}</Show>
-      <Show when={props.machineLocation}>{(location) => <div class="team-ops__info-row"><dt>Location</dt><dd>{location()}</dd></div>}</Show>
+      <div class="team-ops__info-row"><dt>Location</dt><dd>{props.machineLocation ?? "Not reported by this machine"}</dd></div>
       <Show when={props.shell.cwd}>{(cwd) => <div class="team-ops__info-row"><dt>Directory</dt><dd>{cwd()}</dd></div>}</Show>
-      <Show when={props.branch}>{branch => <div class="team-ops__info-row"><dt>Branch</dt><dd>{branch()}</dd></div>}</Show>
+      <div class="team-ops__info-row"><dt>Branch</dt><dd>{props.branch ?? "Not reported by this machine"}</dd></div>
       <div class="team-ops__info-row"><dt>Command</dt><dd>{command()}</dd></div>
       <Show when={props.shell.pid !== undefined}><div class="team-ops__info-row"><dt>Process</dt><dd>PID {props.shell.pid}</dd></div></Show>
       <Show when={props.shell.exit !== undefined}><div class="team-ops__info-row"><dt>Exit status</dt><dd>Exit {props.shell.exit}</dd></div></Show>

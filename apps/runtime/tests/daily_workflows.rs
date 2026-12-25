@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 #[path = "support/production_owner.rs"]
 mod production_owner;
 
@@ -22,7 +29,7 @@ use ycoding_core::{
     tools::context::Context,
     ycoding_schema::{
         DomainDecode, JsonValue, event, form, parse_json, permission, session, session_message,
-        session_pending, stringify_json,
+        session_orchestration::State, session_pending, stringify_json,
     },
     ycoding_store::{
         KeyPart, Metadata, Options, Store,
@@ -76,6 +83,15 @@ fn a_child_question_stays_waiting_for_its_parent_past_the_retired_expiry_setting
 }
 
 #[test]
+fn a_subagent_whose_model_never_answers_fails_at_its_deadline_and_the_parent_hears_it_once() {
+    isolated(
+        "a_subagent_whose_model_never_answers_fails_at_its_deadline_and_the_parent_hears_it_once",
+        &["stalled-child"],
+        |_, root| run(|host| Box::pin(stalled_child_flow(host, root))),
+    );
+}
+
+#[test]
 fn an_approved_effect_settles_once_and_a_crash_with_a_pending_approval_replays_nothing() {
     let name =
         "an_approved_effect_settles_once_and_a_crash_with_a_pending_approval_replays_nothing";
@@ -98,7 +114,11 @@ fn an_approved_effect_settles_once_and_a_crash_with_a_pending_approval_replays_n
     );
     crashed.kill().unwrap();
     crashed.wait().unwrap();
-    assert!(child(name, "restart", &root.0).status().unwrap().success());
+    assert!(
+        child_output::status(&mut child(name, "restart", &root.0), None)
+            .unwrap()
+            .success()
+    );
 }
 
 #[test]
@@ -255,7 +275,11 @@ fn restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resumi
     );
     crashed.kill().unwrap();
     crashed.wait().unwrap();
-    assert!(child(name, "restart", &root.0).status().unwrap().success());
+    assert!(
+        child_output::status(&mut child(name, "restart", &root.0), None)
+            .unwrap()
+            .success()
+    );
 }
 
 const SWITCH_SESSIONS: [&str; 3] = ["ses_switch_first", "ses_switch_off", "ses_switch_again"];
@@ -540,6 +564,66 @@ async fn child_question_flow(host: &production_owner::Host, root: PathBuf) {
     assert!(core.execution.jobs().cancel(CHILD).await.is_some());
     core.shutdown().await.unwrap();
     provider.stop().await;
+}
+
+async fn stalled_child_flow(host: &production_owner::Host, root: PathBuf) {
+    const REQUEST: &str = "Delegate the carrier check";
+    const DEADLINE: &str = "Subagent timed out after 6000 ms.";
+    let mut provider = Provider::start_with(
+        vec![tool_call(
+            "call_carrier",
+            "subagent",
+            r#"{"agent":"carrier","description":"Check the carrier","prompt":"Read the carrier log","timeout":6000}"#,
+        )],
+        |request| !request.contains(REQUEST),
+    )
+    .await;
+    let (store, core) = boot(
+        host,
+        &root,
+        &provider.endpoint,
+        r#","agents":{"carrier":{"mode":"subagent","description":"Checks the carrier","model":"openai/gpt-runtime"}},"permissions":[{"action":"subagent","resource":"*","effect":"allow"}]"#,
+        &[(SESSION, None)],
+        false,
+    )
+    .await;
+    admit(&core, SESSION, "msg_daily_delegate", REQUEST).await;
+    resume(&core, SESSION).await.unwrap().unwrap();
+    let parent = id(SESSION);
+    let heard = |bodies: &[String]| {
+        bodies
+            .iter()
+            .filter(|body| body.contains(REQUEST) && body.contains(DEADLINE))
+            .count()
+    };
+    until(|| (heard(&provider.bodies()) > 0).then_some(())).await;
+    until(|| core.execution.active().is_empty().then_some(())).await;
+    let tasks = core.orchestration.list(&parent).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, State::Failed);
+    ycoding_core::exec::sleep(Duration::from_millis(2_000)).await;
+    let bodies = provider.bodies();
+    assert_eq!(heard(&bodies), 1, "one failure wakes the parent once");
+    assert_eq!(
+        bodies
+            .iter()
+            .filter(|body| !body.contains(REQUEST) && body.contains(r#""tools""#))
+            .count(),
+        1,
+        "the stalled request is not repeated"
+    );
+    assert_eq!(
+        events(&store, SESSION)
+            .iter()
+            .filter(|(kind, data)| {
+                kind.starts_with("session.input.admitted") && data.contains(DEADLINE)
+            })
+            .count(),
+        1
+    );
+    assert!(core.execution.active().is_empty());
+    core.shutdown().await.unwrap();
+    provider.server.abort();
 }
 
 async fn approval_flow(host: &production_owner::Host, root: PathBuf) {
@@ -892,7 +976,7 @@ fn task_row(store: &ycoding_core::ycoding_store::Client) -> Task {
 }
 
 fn events(store: &ycoding_core::ycoding_store::Client, session: &str) -> Vec<(String, String)> {
-    store
+    let mut stored = store
         .snapshot()
         .unwrap()
         .scan::<EventTable>(
@@ -903,6 +987,10 @@ fn events(store: &ycoding_core::ycoding_store::Client, session: &str) -> Vec<(St
         .unwrap()
         .into_iter()
         .filter(|event| event.aggregate_id.as_str() == Some(session))
+        .collect::<Vec<_>>();
+    stored.sort_by_key(|event| event.seq);
+    stored
+        .into_iter()
         .map(|event| {
             (
                 event.type_.as_str().unwrap_or_default().to_owned(),
@@ -921,6 +1009,10 @@ struct Provider {
 
 impl Provider {
     async fn start(replies: Vec<String>) -> Self {
+        Self::start_with(replies, |_| false).await
+    }
+
+    async fn start_with(replies: Vec<String>, silent: fn(&str) -> bool) -> Self {
         let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -928,24 +1020,29 @@ impl Provider {
         let router = axum::Router::new().route(
             "/chat/completions",
             axum::routing::post(move |body: axum::body::Bytes| {
-                let reply = {
+                let (reply, stalled) = {
                     let mut bodies = recorded.lock().unwrap();
                     let request =
                         stringify_json(&parse_json(std::str::from_utf8(&body).unwrap()).unwrap());
                     let proposal = !request.contains(r#""tools""#)
                         && request.contains(r#"\"candidates\""#)
                         && request.contains(r#"\"baseline\""#);
+                    let stalled = silent(&request);
                     bodies.push(request);
-                    if proposal {
+                    let reply = if proposal {
                         text(r#"{"candidates":[]}"#)
                     } else {
                         replies
                             .get(bodies.len() - 1)
                             .cloned()
                             .unwrap_or_else(|| text("Done"))
-                    }
+                    };
+                    (reply, stalled)
                 };
                 async move {
+                    if stalled {
+                        std::future::pending::<()>().await;
+                    }
                     axum::http::Response::builder()
                         .header("content-type", "text/event-stream")
                         .body(axum::body::Body::from(reply))
@@ -1000,7 +1097,11 @@ fn isolated(name: &str, phases: &[&str], body: impl FnOnce(&str, PathBuf)) {
     }
     let root = Disposable::new();
     for phase in phases {
-        assert!(child(name, phase, &root.0).status().unwrap().success());
+        assert!(
+            child_output::status(&mut child(name, phase, &root.0), None)
+                .unwrap()
+                .success()
+        );
     }
 }
 

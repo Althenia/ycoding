@@ -1,6 +1,8 @@
 use super::BoxFuture;
 use super::ask::Questions;
-use super::bridge::{Bridge, CallbackFailed, CaptureMessage, Handlers, Options, ViewAssets};
+use super::bridge::{
+    Bridge, CallbackFailed, CaptureMessage, ChatNote, ChatOutcome, Handlers, Options, ViewAssets,
+};
 use super::config::MeetingConfig;
 use super::discovery::{Descriptor, RuntimeLock, publish_descriptor, remove_descriptor};
 use super::history;
@@ -170,6 +172,30 @@ impl Handlers for RuntimeHandlers {
     fn ask(&self, question: String) -> Option<BoxFuture<'_, Result<Value, CallbackFailed>>> {
         let questions = self.questions.clone()?;
         Some(Box::pin(async move { Ok(questions.ask(question).await) }))
+    }
+
+    fn chat_note(
+        &self,
+        note: ChatNote,
+    ) -> Option<BoxFuture<'_, Result<ChatOutcome, CallbackFailed>>> {
+        Some(Box::pin(async move {
+            self.runtime
+                .add_chat_note(note)
+                .await
+                .map_err(|_| CallbackFailed)
+        }))
+    }
+
+    fn associate_meet(
+        &self,
+        code: Option<String>,
+    ) -> Option<BoxFuture<'_, Result<bool, CallbackFailed>>> {
+        Some(Box::pin(async move {
+            self.runtime
+                .associate_meet(code)
+                .await
+                .map_err(|_| CallbackFailed)
+        }))
     }
 
     fn owner_read(&self) -> Option<BoxFuture<'_, Result<Value, CallbackFailed>>> {

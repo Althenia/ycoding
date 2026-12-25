@@ -1037,6 +1037,7 @@ async fn goal_synthesis_uses_the_running_route_when_the_saved_model_is_unavailab
         fixture.service.clone(),
         Arc::new(move |location| {
             Some(goal::Environment {
+                decisions: None,
                 location: location.clone(),
                 agents: DomainState::new(agent::Service::new(vec![goal::agent()])),
                 generate: runner.clone(),

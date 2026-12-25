@@ -56,7 +56,7 @@
 .office-roster__status,.office-roster__note,.office-roster__empty { color:var(--yc-ink-secondary); font-size:var(--yc-size-xs); }
 .office-roster__status { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--yc-font-mono); font-size:var(--yc-size-2xs); line-height:var(--yc-leading-2xs); }
 .office-roster__indicator { flex:none; inline-size:8px; block-size:8px; border-radius:var(--yc-radius-pill); background:var(--yc-ink-secondary); }
-.office-roster__indicator--working,.office-roster__indicator--tool,.office-roster__indicator--thinking,.office-roster__indicator--compacting { background:var(--yc-accent-ink); }
+.office-roster__indicator--working,.office-roster__indicator--tool,.office-roster__indicator--thinking { background:var(--yc-accent-ink); }
 .office-roster__indicator--attention { background:var(--yc-warning-ink); }
 .office-roster__indicator--failed { background:var(--yc-danger-ink); }
 .office-roster__note,.office-roster__empty { margin:0; }

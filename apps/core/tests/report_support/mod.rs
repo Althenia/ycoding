@@ -21,18 +21,30 @@ pub fn start_sources(
     sources: &'static [analytics::Source],
     drain_cells: bool,
 ) -> Reports {
+    run(client, sources, drain_cells, None)
+}
+
+pub fn run(
+    client: Client,
+    sources: &'static [analytics::Source],
+    drain_cells: bool,
+    kept: Option<std::path::PathBuf>,
+) -> Reports {
     let (ready, started) = mpsc::sync_channel(1);
     let (stop, stopped) = mpsc::channel();
     let thread = std::thread::spawn(move || {
         let _owner = OWNER.lock().unwrap_or_else(|error| error.into_inner());
-        let directory = std::env::temp_dir().join(format!(
-            "ycoding-domain-reports-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let temporary = kept.is_none();
+        let directory = kept.unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "ycoding-domain-reports-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ))
+        });
         let drain = client.clone();
         let engine = analytics::Engine::start(client, &directory, sources).unwrap();
         while drain_cells && !usage_cells::ready(&drain.snapshot().unwrap()).unwrap() {
@@ -41,7 +53,7 @@ pub fn start_sources(
         ready.send(()).unwrap();
         stopped.recv().unwrap();
         engine.shutdown().unwrap();
-        if directory.exists() {
+        if temporary && directory.exists() {
             std::fs::remove_dir_all(directory).unwrap();
         }
     });

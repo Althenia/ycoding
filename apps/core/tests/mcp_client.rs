@@ -482,6 +482,38 @@ async fn timeouts_apply_to_catalog_tools_prompts_and_resource_reads() {
     connection.close().await.unwrap();
 }
 
+#[cfg(unix)]
+#[compio::test]
+async fn a_server_that_exits_at_once_fails_with_its_exit_code() {
+    let fixture = Fixture::new();
+    for script in [
+        "echo private-token >&2; exit 3",
+        "echo private-token >&2; sleep 60 & exit 3",
+    ] {
+        let value = json!({"type":"local","command":["sh","-c",script]});
+        let config = ServerConfig::decode(&parse_json(&value.to_string()).unwrap()).unwrap();
+        let started = std::time::Instant::now();
+        let error = Connection::connect(
+            "gone",
+            &config,
+            &fixture.0,
+            "1.0.0",
+            &BTreeMap::new(),
+            Hooks::default(),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "{error}"
+        );
+        assert!(error.contains("exited with code 3"), "{error}");
+        assert!(!error.contains("private-token"), "{error}");
+    }
+}
+
 #[compio::test]
 async fn invalid_working_directories_do_not_spawn_a_server() {
     let fixture = Fixture::new();

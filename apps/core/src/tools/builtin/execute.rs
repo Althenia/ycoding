@@ -1,3 +1,7 @@
+use crate::resources::decision::{
+    engine::DecisionEngine,
+    workflows::{TOOL_SEARCH, ToolCandidate, rank_tools},
+};
 use crate::tools::{
     code_mode::{
         self, Cancellation, ToolCallEnded, ToolCallKind, ToolCallOutcome, ToolCallStarted,
@@ -25,6 +29,7 @@ pub struct Execute {
     registrations: BTreeMap<String, Entry>,
     collator: Arc<code_mode::Collation>,
     hooks: Arc<Hooks>,
+    ranking: Option<DecisionEngine>,
 }
 impl Execute {
     pub fn new(
@@ -35,10 +40,15 @@ impl Execute {
             registrations,
             collator,
             hooks: Arc::new(Hooks::default()),
+            ranking: None,
         }
     }
     pub(crate) fn with_hooks(mut self, hooks: Arc<Hooks>) -> Self {
         self.hooks = hooks;
+        self
+    }
+    pub(crate) fn with_search_ranking(mut self, ranking: Option<DecisionEngine>) -> Self {
+        self.ranking = ranking;
         self
     }
 }
@@ -101,6 +111,7 @@ impl Tool for Execute {
             let host = Arc::new(Host {
                 registrations,
                 hooks: self.hooks.clone(),
+                ranking: self.ranking.clone(),
                 context: context.clone(),
                 calls: Arc::new(Mutex::new(vec![])),
                 progress: Arc::new(maitake_sync::Mutex::new(())),
@@ -198,6 +209,7 @@ struct Call {
 struct Host {
     registrations: BTreeMap<String, (String, Entry)>,
     hooks: Arc<Hooks>,
+    ranking: Option<DecisionEngine>,
     context: Context,
     calls: Arc<Mutex<Vec<Call>>>,
     progress: Arc<maitake_sync::Mutex<()>>,
@@ -386,6 +398,9 @@ impl ToolHost for Host {
                 .as_str()
                 .and_then(|path| self.registrations.get(path))
                 .ok_or(ToolFailure::Internal)?;
+            if let (Some(engine), Ok(path)) = (&self.ranking, path.to_utf8()) {
+                engine.needed(&self.context.session_id, TOOL_SEARCH, &path);
+            }
             let sequence = self.invocations.fetch_add(1, Ordering::Relaxed);
             let id: LosslessString = ycoding_schema::stringify_json(&JsonValue::Array(vec![
                 self.context.session_id.encode(),
@@ -466,6 +481,30 @@ impl ToolHost for Host {
                     .push((index, files));
             }
             Ok(Some(output.structured))
+        })
+    }
+    fn rank_tools<'a>(
+        &'a self,
+        query: &'a str,
+        tied: &'a [ToolDescription],
+        places: usize,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<Vec<usize>>> + Send + 'a>> {
+        Box::pin(async move {
+            let tools = tied
+                .iter()
+                .map(|tool| ToolCandidate {
+                    path: String::from_utf16_lossy(&tool.path.code_units().collect::<Vec<_>>()),
+                    description: tool.description.chars().take(300).collect(),
+                })
+                .collect::<Vec<_>>();
+            rank_tools(
+                self.ranking.as_ref()?,
+                &self.context.session_id,
+                query,
+                &tools,
+                places,
+            )
+            .await
         })
     }
     fn on_tool_call_start(&self, call: ToolCallStarted) -> code_mode::ToolHookFuture<'_> {

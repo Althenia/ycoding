@@ -1,7 +1,11 @@
 #[path = "recall/auto.rs"]
 mod auto;
+#[path = "recall/compare.rs"]
+mod compare;
 #[path = "recall/corpus.rs"]
 mod corpus;
+#[path = "recall/eligibility.rs"]
+mod eligibility;
 #[path = "recall/events.rs"]
 mod events;
 #[path = "recall/exchange.rs"]
@@ -280,9 +284,9 @@ fn passes(
 fn latency(samples: &[u128]) -> Value {
     json!({
         "samples": samples.len(),
-        "p50_us": metrics::percentile(samples, 50),
-        "p95_us": metrics::percentile(samples, 95),
-        "p99_us": metrics::percentile(samples, 99),
+        "p50_us": eligibility::percentile(samples, 50),
+        "p95_us": eligibility::percentile(samples, 95),
+        "p99_us": eligibility::percentile(samples, 99),
     })
 }
 
@@ -1080,7 +1084,7 @@ async fn main() {
     };
     let parent = flag("--scratch").expect("--scratch <dir>");
     let variant = flag("--variant")
-        .expect("--variant bm25|bge|hybrid|scale|prefix|precision|exchange|auto|events");
+        .expect("--variant bm25|bge|hybrid|scale|prefix|precision|exchange|auto|compare|events");
     assert!(
         matches!(
             variant.as_str(),
@@ -1092,6 +1096,7 @@ async fn main() {
                 | "precision"
                 | "exchange"
                 | "auto"
+                | "compare"
                 | "events"
         ),
         "unknown variant {variant}"
@@ -1102,6 +1107,14 @@ async fn main() {
     let mut report = match variant.as_str() {
         "exchange" => exchange::run(&root.0),
         "auto" => auto::run(&root.0, &corpus).await,
+        "compare" => {
+            let report = |name: &str| -> Value {
+                let path = flag(name).expect("--old <report> and --new <report>");
+                serde_json::from_slice(&fs::read(path).expect("benchmark report"))
+                    .expect("benchmark report JSON")
+            };
+            compare::compare(&report("--old"), &report("--new")).expect("comparison")
+        }
         "events" => events::run(&root.0).await,
         "bm25" => variant_bm25(&corpus, &root.0),
         "bge" => variant_bge(&corpus, &root.0, models.as_deref().expect("--models <dir>")),
@@ -1193,6 +1206,7 @@ async fn prefix_metrics(root: &std::path::Path) -> Value {
     let recall = Context {
         memory: service,
         permissions: policy.permissions(),
+        ranking: None,
     };
     let mut base = llm::Request::new(llm::Model {
         id: "fixture".into(),

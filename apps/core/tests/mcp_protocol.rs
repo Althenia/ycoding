@@ -429,6 +429,7 @@ async fn native_mcp_app_reads_are_not_replayed_into_a_renewed_legacy_session() {
         registry.clone(),
         fixture.policy.clone(),
         None,
+        None,
     );
     let materialized = ycoding_core::exec::timeout(Duration::from_secs(10), async {
         loop {

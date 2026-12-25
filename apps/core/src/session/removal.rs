@@ -6,11 +6,12 @@ use super::{
 use std::{collections::BTreeSet, ops::Bound};
 use ycoding_schema::{LosslessString, ObjectEncoder, session};
 use ycoding_store::{
-    Error, IndexEntry, IndexOrder, IndexQuery, Snapshot, Write,
+    Client, Error, IndexEntry, IndexOrder, IndexQuery, Snapshot, Write,
     session::{EventTable, NewEvent, Session, SessionTable},
 };
 
 const PAGE: usize = 128;
+const PURGE_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub enum Removal {
     Committed(Vec<session::Id>),
@@ -40,11 +41,47 @@ impl Service {
         command: Option<&LosslessString>,
         covered: Option<BTreeSet<LosslessString>>,
     ) -> Result<Removal, Error> {
+        let service = self.clone();
+        let id = id.clone();
+        let command = command.cloned();
+        let priority = crate::exec::WritePriority::current();
+        let (settle, settled) = futures_channel::oneshot::channel();
+        crate::exec::spawn(crate::exec::with_write_priority(priority, async move {
+            let result = service.commit_removal(&id, command.as_ref(), covered).await;
+            let removed = match &result {
+                Ok(Removal::Committed(ids)) => ids
+                    .iter()
+                    .map(|id| id.as_lossless().clone())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            let _ = settle.send(result);
+            if !removed.is_empty() {
+                super::autonomy::release_removed(&service.client, &removed).await;
+                finish(&service.client).await;
+            }
+        }))
+        .detach();
+        settled
+            .await
+            .map_err(|_| Error::Rejected("Session removal task failed"))?
+    }
+
+    async fn commit_removal(
+        &self,
+        id: &session::Id,
+        command: Option<&LosslessString>,
+        covered: Option<BTreeSet<LosslessString>>,
+    ) -> Result<Removal, Error> {
+        for member in family_in_snapshot(&self.client.snapshot()?, id.as_lossless())? {
+            let member =
+                session::Id::new(member).map_err(|error| Error::Record(Box::new(error)))?;
+            self.forks_ready(&member).await?;
+        }
         let id = id.as_lossless().clone();
         let receipt = command.map(receipt);
         let created = chrono::Utc::now().timestamp_millis();
-        let result = self
-            .client
+        self.client
             .submit_deletion(move |tx| {
                 if let Some(key_id) = &receipt
                     && let Some(event) = tx.get::<EventTable>(&key(key_id))?
@@ -81,19 +118,33 @@ impl Service {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Removal::Committed(ids))
             })?
-            .await?;
-        if let Removal::Committed(ids) = &result {
-            let removed = ids
-                .iter()
-                .map(|id| id.as_lossless().clone())
-                .collect::<Vec<_>>();
-            let client = self.client.clone();
-            crate::exec::spawn(async move {
-                super::autonomy::release_removed(&client, &removed).await;
-            })
-            .detach();
+            .await
+    }
+}
+
+pub(super) async fn finish(client: &Client) {
+    match purge(client).await {
+        Ok(()) | Err(Error::Closed | Error::WriterFenced) => {}
+        Err(error) => {
+            tracing::warn!(%error, "removing the rest of a deleted Session continues later");
         }
-        Ok(result)
+    }
+}
+
+pub(super) async fn purge(client: &Client) -> Result<(), Error> {
+    loop {
+        let purged = match client.submit_reclaim(ycoding_store::session::reclaim_next) {
+            Ok(receipt) => receipt.await,
+            Err(error) => Err(error),
+        };
+        match purged {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(Error::QueueFull | Error::SnapshotLimit) => {
+                crate::exec::sleep(PURGE_RETRY).await;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 

@@ -7,7 +7,8 @@ import { createRemoteStore } from "../store"
 import { UsageDock } from "./usage-dock"
 import { UsagePage } from "./usage"
 import { reportKey, usageReportInputs, usageStageReportKey, type UsageReport, type UsageStage } from "./usage-model"
-import { nextPreparingSettleDelay, rebindTodayFilters, REPORT_PREPARING_SETTLE_DELAYS_MS, shouldRetainBreakdown, usageRowNavigation, usageTaskOwner, usageViewForGroup } from "./usage-screens"
+import { usageRereadMs } from "./usage-reread"
+import { usageTickRead, nextPreparingSettleDelay, rebindTodayFilters, REPORT_PREPARING_SETTLE_DELAYS_MS, shouldRetainBreakdown, usageRowNavigation, usageTaskOwner, usageViewForGroup } from "./usage-screens"
 
 const now = Date.now()
 const nowDate = new Date(now)
@@ -264,6 +265,16 @@ describe("usage screen state and drilldown transitions", () => {
       REPORT_PREPARING_SETTLE_DELAYS_MS[REPORT_PREPARING_SETTLE_DELAYS_MS.length - 1],
     )
     expect(nextPreparingSettleDelay(REPORT_PREPARING_SETTLE_DELAYS_MS.length)).toBeUndefined()
+  })
+
+  test("a page whose reports are still preparing reads again until they are there, inside the idle request target", () => {
+    const quick = REPORT_PREPARING_SETTLE_DELAYS_MS.reduce((sum, delay) => sum + delay, 0)
+    expect(quick).toBeGreaterThanOrEqual(usageRereadMs)
+    expect(Math.max(...REPORT_PREPARING_SETTLE_DELAYS_MS)).toBeLessThanOrEqual(9_000)
+    expect(REPORT_PREPARING_SETTLE_DELAYS_MS.length + 600_000 / usageRereadMs).toBeLessThanOrEqual(20)
+    for (const phases of [["preparing", "ready"], ["ready", undefined, "ready", "preparing"]])
+      expect(usageTickRead(phases)).toEqual({ reason: "settle" })
+    expect(usageTickRead(["ready", "error", undefined])).toEqual({ reason: "reconnect", section: "quota" })
   })
 
   test("rebindTodayFilters updates Today bounds when timezone changes while leaving custom user ranges intact", () => {

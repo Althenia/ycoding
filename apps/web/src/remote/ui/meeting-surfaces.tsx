@@ -6,10 +6,11 @@ import {
   chooseMeetingPreferences,
   describeSegmentSource,
   filterMeetingSegments,
-  formatElapsedClock,
+  formatElapsedClock, formatMeetingWhen,
   formatSegmentStamp,
   hasMeetingAudio,
   inCall,
+  isCaptureMeeting,
   isDisconnectedSnapshot,
   isPausedSnapshot,
   MEETING_PREFERENCES_KEY,
@@ -100,8 +101,8 @@ export type MeetingSurfaceProps = {
 }
 
 const sourceOptions: readonly { readonly value: MeetingSource; readonly label: string; readonly detail: string }[] = [
-  { value: "meet-tab", label: "Meet tab", detail: "Browser tab audio sharing via Chrome extension." },
   { value: "system-audio", label: "System audio", detail: "Native system audio requires macOS 14.2 or newer on the runtime." },
+  { value: "meet-tab", label: "Meet tab", detail: "Browser tab audio sharing via Chrome extension." },
 ]
 
 function downloadText(filename: string, content: string): void {
@@ -190,7 +191,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     return current.notes
   }
   const currentReadiness = () => props.readiness ?? meetingReadiness()
-  const setupIssue = () => meetingGate(currentReadiness())
+  const setupIssue = () => activeSnapshot() && isCaptureMeeting(activeSnapshot()!) ? undefined : meetingGate(currentReadiness())
 
   const initial = props.initialScreen ?? (() => {
       const snap = activeSnapshot()
@@ -386,7 +387,8 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   const pausing = () => props.meeting.pausing() && matchesActiveRoom()
   const paused = () => activeSnapshot() ? isPausedSnapshot(activeSnapshot()!) : false
   const disconnected = () => activeSnapshot() ? isDisconnectedSnapshot(activeSnapshot()!) : false
-  const live = () => inCall(phase())
+  const armedCapture = () => phase() === "ready" && isCaptureMeeting(activeSnapshot()!)
+  const live = () => inCall(phase()) || armedCapture()
   const listening = createMemo(() => {
     const snapshot = activeSnapshot()
     return !!snapshot && phase() === "listening" && props.connected && !pausing() && !paused() && !disconnected() &&
@@ -397,7 +399,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     if (phase() === "leaving") return "Stopping…"
     if (phase() === "joining") return "Joining meeting…"
     if (phase() === "waiting") return "Waiting for admission"
-    if (phase() === "ready") return "Ready to join"
+    if (phase() === "ready") return armedCapture() ? "Press Start on the capture page to record" : "Ready to join"
     if (phase() === "listening") return props.connected ? "Waiting for audio…" : "Checking audio status…"
     return "No active meeting"
   }
@@ -1132,7 +1134,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
                   <button type="button" class="meeting-recent__row" onClick={() => props.onOpenRecent?.(item.id)}>
                     <MeetingMeter count={11} seed={7 + index()} />
                     <strong>{item.title}</strong>
-                    <span class="meeting-meta">{item.when}</span>
+                    <time class="meeting-meta" datetime={item.when}>{formatMeetingWhen(item.when)}</time>
                     <time class="meeting-meta">{item.elapsedMs === undefined ? "--:--" : formatElapsedClock(item.elapsedMs)}</time>
                     <Icon name="chevron-right" size={16} />
                   </button>

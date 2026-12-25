@@ -487,6 +487,7 @@ fn report(group: i32) -> v5::ModelIncidentReportQuery {
 
 fn recent(provider: &str, agent: Option<&str>, limit: Option<u64>) -> v5::IncidentRecentRequest {
     v5::IncidentRecentRequest {
+        additions: None,
         query: v5::ModelIncidentRecentQuery {
             provider: text(provider),
             model: text("gpt"),
@@ -887,6 +888,7 @@ async fn recent_lists_one_model_newest_first_within_its_limits() {
                 "incident.recent",
                 machine(),
                 v5::IncidentRecentRequest {
+                    additions: None,
                     query: v5::ModelIncidentRecentQuery {
                         provider: text(&provider),
                         model: text("mini"),

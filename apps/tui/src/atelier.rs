@@ -583,7 +583,15 @@ fn nav(app: &App, width: usize, row: usize, name: &str, background: Color) -> (L
         ),
         gap(),
         link(
-            counted("Shells", shells),
+            match app.shell_coverage {
+                crate::shell::Coverage::History | crate::shell::Coverage::Complete
+                    if shells == 0 =>
+                {
+                    "Shells".to_owned()
+                }
+                _ if !crate::composer::shell_count_reported(app) => "Shells".to_owned(),
+                _ => format!("Shells {}", crate::composer::running_label(app)),
+            },
             name == "Shells",
             Intent::Tasks(2),
         ),
@@ -829,10 +837,14 @@ fn status_items(app: &App) -> Vec<Vec<Seg>> {
             Some(Intent::Run(Command::Subagents)),
         )]);
     }
-    let shells = crate::composer::running(app);
-    if shells > 0 {
+    let unknown = match app.shell_coverage {
+        crate::shell::Coverage::Partial => true,
+        crate::shell::Coverage::Unread => app.shell_list_error.is_some(),
+        crate::shell::Coverage::History | crate::shell::Coverage::Complete => false,
+    };
+    if crate::composer::running(app) > 0 || unknown {
         items.push(vec![seg(
-            format!("shells {shells}"),
+            format!("shells {}", crate::composer::running_label(app)),
             ink(INFO, false),
             Some(Intent::Run(Command::Shells)),
         )]);

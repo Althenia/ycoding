@@ -1,3 +1,4 @@
+import { OPEN_SESSIONS_MORE } from "./workspace-controls"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString } from "./cdp"
 
@@ -235,8 +236,9 @@ describe("Sessions page", () => {
     for (const theme of themes) for (const [width, height] of [[2560, 1440], [1440, 900], [768, 1024], [390, 844]] as const) {
       const page = await open("view=sessions", width, height, theme, "Stream remote output safely")
       try {
-        await page.evaluate(`document.querySelector('.sessions-page__more:not([open]) > summary')?.click()`)
-        await until(page, `document.querySelector('.sessions-page__more').open`)
+        await page.evaluate(`document.querySelector('.sessions-page__find > .sessions-page__more:not([open]) > summary')?.click()`)
+        await until(page, `document.querySelector('.sessions-page__find > .sessions-page__more').open`)
+        await page.evaluate(OPEN_SESSIONS_MORE)
         const state = await page.evaluate(`(() => {
           const rect = selector => document.querySelector(selector).getBoundingClientRect();
           const select = rect('.sessions-page__workspace-select'), search = rect('.sessions-page__content input[type="search"]'), content = rect('.sessions-page__content');

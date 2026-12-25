@@ -8,6 +8,8 @@ const PREFERRED_MODEL_KEY = "ycoding.remote.preferred-model"
 const RECENT_MODELS_KEY = "ycoding.remote.recent-models"
 const REMEMBERED_MACHINE_KEY = "ycoding.remote.machine"
 
+export const chosenMachineGone = "The machine you chose is no longer paired with this account. Choose a machine."
+
 export function readRememberedMachine(storage: StorageLike | null | undefined = browserStorage()): string | undefined {
   return readStored(storage, REMEMBERED_MACHINE_KEY, (raw) => raw || undefined)
 }

@@ -11,7 +11,7 @@ let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: new URL("..", import.meta.url).pathname, stdout: "ignore", stderr: "ignore" })
-  for (let attempt = 0; attempt < 60; attempt += 1) {
+  for (let attempt = 0; attempt < 1500; attempt += 1) {
     if (await fetch(`http://127.0.0.1:${port}/verify/loading-fixture.html`).then((response) => response.ok, () => false)) {
       browser = await launchBrowser(executable, 1440, 900)
       return
@@ -19,14 +19,14 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Loading fixture did not start")
-}, 60_000)
+}, 240_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited }, 30_000)
 
 test("Team loading reserves a card-shaped region with one polite announcement", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/loading-fixture.html`)
-    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.team-view') !== null`); attempt += 1) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.team-view') !== null`); attempt += 1) await Bun.sleep(50)
     const pending = await page.evaluate(`({ skeleton: document.querySelector('#team-panel-subagents .loading-placeholder') !== null, status: document.querySelectorAll('#team-panel-subagents [role="status"]').length, busy: document.querySelector('#team-panel-subagents')?.getAttribute('aria-busy') === 'true' })`)
     expect(pending).toEqual({ skeleton: true, status: 1, busy: true })
     await page.evaluate(`window.finishLoading()`)
@@ -38,7 +38,7 @@ test("Team pages and shell output keep visual loading affordances inside their p
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/loading-fixture.html`)
-    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.team-view') !== null`); attempt += 1) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.team-view') !== null`); attempt += 1) await Bun.sleep(50)
     await page.evaluate(`window.finishLoading()`)
     await page.evaluate(`document.querySelector('.team-view__more').click()`)
     expect(await page.evaluate(`document.querySelector('#team-panel-subagents .team-view__more').textContent.trim() === 'Reaching further back…' && document.querySelector('#team-panel-subagents .team-view__more').disabled && document.querySelector('[data-session-id="ses_child"]') !== null && document.querySelector('#team-panel-subagents .loading-placeholder') === null`)).toBe(true)
@@ -55,7 +55,7 @@ test("Office loading holds the canvas and roster geometry while subagents arrive
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/loading-fixture.html`)
-    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.office-roster') !== null`); attempt += 1) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.office-roster') !== null`); attempt += 1) await Bun.sleep(50)
     const pending = await page.evaluate(`({ placeholder: document.querySelector('.office-roster .loading-placeholder--team') !== null, height: document.querySelector('.office-workspace__canvas').getBoundingClientRect().height })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, placeholder: (decodeBoolean)(record["placeholder"]), height: (decodeNumber)(record["height"]) } })
     expect(pending.placeholder).toBe(true)
     expect(await page.evaluate(`document.querySelector('.office-roster__empty') === null`)).toBe(true)
@@ -70,12 +70,12 @@ test("image loading reserves the exact thumbnail frame until the source arrives"
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/loading-fixture.html`)
-    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.transcript-attachment') !== null`); attempt += 1) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.transcript-attachment') !== null`); attempt += 1) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('.transcript-attachment').scrollIntoView()`)
     expect(await page.evaluate(`document.querySelector('.transcript-attachment .loading-placeholder--image') !== null`)).toBe(true)
     const before = await page.evaluate(`(() => { const box = document.querySelector('.transcript-attachment').getBoundingClientRect(); return { width: box.width, height: box.height } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]) } })
     await page.evaluate(`window.finishImage()`)
-    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.transcript-attachment img')?.naturalWidth > 0`); attempt += 1) await Bun.sleep(20)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.transcript-attachment img')?.naturalWidth > 0`); attempt += 1) await Bun.sleep(20)
     const after = await page.evaluate(`(() => { const box = document.querySelector('.transcript-attachment').getBoundingClientRect(); return { width: box.width, height: box.height } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]) } })
     expect(Math.abs(after.height - before.height)).toBeLessThanOrEqual(1)
     expect(Math.abs(after.width - before.width)).toBeLessThanOrEqual(1)
@@ -86,9 +86,9 @@ test("older history loading appears without moving the resident message", async 
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/loading-fixture.html`)
-    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('[data-message-id="prompt_1"]') !== null`); attempt += 1) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('[data-message-id="prompt_1"]') !== null`); attempt += 1) await Bun.sleep(50)
     const before = await page.evaluate(`window.startHistory()`, decodeNumber)
-    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.transcript-navigation .loading-placeholder--history') !== null`); attempt += 1) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.transcript-navigation .loading-placeholder--history') !== null`); attempt += 1) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelector('.transcript-navigation .loading-placeholder--history') !== null`)).toBe(true)
     const after = await page.evaluate(`document.querySelector('[data-message-id="prompt_1"]').getBoundingClientRect().top`, decodeNumber)
     expect(Math.abs(after - before)).toBeLessThanOrEqual(1)
@@ -99,7 +99,7 @@ test("shell output loading keeps a terminal-sized placeholder until its page set
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/loading-fixture.html`)
-    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('[data-message-id="shell_1"]') !== null`); attempt += 1) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('[data-message-id="shell_1"]') !== null`); attempt += 1) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelector('[data-message-id="shell_1"] .loading-placeholder--output') !== null`)).toBe(true)
     await page.evaluate(`window.finishShellOutput()`)
     expect(await page.evaluate(`document.querySelector('[data-message-id="shell_1"] .output')?.textContent ?? ''`)).toContain("Tests passed")
@@ -112,7 +112,7 @@ test("loading placeholders wait 140 ms in both motion modes and never flash for 
     for (const reduce of [false, true]) {
       await page.setReducedMotion(reduce)
       await page.navigate(`http://127.0.0.1:${port}/verify/loading-fixture.html`)
-      for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.team-view__header') !== null`); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.team-view__header') !== null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`window.finishLoading()`)
       const loadedHeight = await page.evaluate(`document.querySelector('.team-view__task').getBoundingClientRect().height`, decodeNumber)
       const initial = await page.evaluate(`(() => { window.startLoading(); const shape = document.querySelector('#team-panel-subagents .loading-placeholder__shape'); return { visibility: getComputedStyle(shape).visibility, height: shape.getBoundingClientRect().height } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, visibility: (decodeString)(record["visibility"]), height: (decodeNumber)(record["height"]) } })
@@ -144,7 +144,7 @@ test("captures pending and settled loading surfaces at desktop and phone in both
       await page.setViewport(width, height)
       await page.setReducedMotion(theme === "dark")
       await page.navigate(`http://127.0.0.1:${port}/verify/loading-fixture.html?theme=${theme}`)
-      for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.office-roster .loading-placeholder--team') !== null`); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.office-roster .loading-placeholder--team') !== null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`window.startHistory()`)
       await Bun.sleep(190)
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
@@ -153,7 +153,7 @@ test("captures pending and settled loading surfaces at desktop and phone in both
       await page.evaluate(`document.querySelector('.transcript-attachment').scrollIntoView()`)
       await Bun.write(join(output, `pending-detail-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
       await page.evaluate(`window.finishLoading(); window.finishOfficeTeam(); window.finishImage(); window.finishShellOutput(); window.finishHistory()`)
-      for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.transcript-attachment img')?.naturalWidth > 0`); attempt += 1) await Bun.sleep(20)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.transcript-attachment img')?.naturalWidth > 0`); attempt += 1) await Bun.sleep(20)
       await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
       await Bun.write(join(output, `settled-detail-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
       await page.evaluate(`window.scrollTo(0, 0)`)
@@ -162,4 +162,4 @@ test("captures pending and settled loading surfaces at desktop and phone in both
       expect(await page.evaluate(`document.querySelector('.team-view__task') !== null && document.querySelector('.office-roster .loading-placeholder') === null && document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     }
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)

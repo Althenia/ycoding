@@ -376,6 +376,8 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   "ycoding.v5.SessionCompaction_Result_status": {
     "1": "ended",
     "2": "failed",
+    "3": "pending",
+    "4": "running",
   },
   "ycoding.v5.SessionCompaction_Result_failure": {
     "1": "cancelled",
@@ -1084,6 +1086,8 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "3": "score",
     "4": "text",
     "5": "refusal",
+    "6": "multiselect",
+    "7": "ranking",
   },
   "ycoding.v5.SessionLogItemValue62_type": {
     "1": "session.permission.assessed",
@@ -1755,6 +1759,12 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   "ycoding.v5.SessionAdmissionReceipt_delivery": {
     "1": "steer",
     "2": "queue",
+  },
+  "ycoding.v5.Interaction_TargetKind": {
+    "1": "chrome-tab",
+    "2": "chrome-owned",
+    "3": "chrome-isolated",
+    "4": "macos-window",
   },
   "ycoding.v5.NativeTurnStartStatus": {
     "1": "inProgress",
@@ -3180,6 +3190,9 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
 export const unionLiterals: Readonly<Record<string, Readonly<Record<string, string | number | boolean>>>> = {
   "ycoding.v5.SessionAutonomySetValue1_goal": {
     value2: true,
+  },
+  "ycoding.v5.SessionAutonomySetValue10": {
+    completeGoal: true,
   },
   "ycoding.v5.Mcp_RemoteConfig_oauth": {
     value2: false,

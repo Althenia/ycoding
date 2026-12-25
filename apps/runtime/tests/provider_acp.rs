@@ -91,6 +91,9 @@ async fn native_acp_turn_gates_tools_and_replays_after_client_reattach() {
             if let Ok(line) = std::fs::read_to_string(directory.0.join("tmp/fixture.failure")) {
                 eprintln!("synthetic ACP agent assertion failed at line {line}");
             }
+            if let Ok(relay) = std::fs::read_to_string(directory.0.join("tmp/relay.stderr")) {
+                eprintln!("provider MCP relay stderr: {relay}");
+            }
             match result {
                 Err(panic) => std::panic::resume_unwind(panic),
                 _ => panic!("offline ACP timed out while {}", phase.get()),

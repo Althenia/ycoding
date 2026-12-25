@@ -261,6 +261,7 @@ impl Spec {
             continuation: "full".into(),
             usage_reported: Some(1),
             cache_read_reported: None,
+            cache_write_reported: None,
             timing: None,
             cost: self.cost,
             tokens: Document::new(parse_json(self.tokens).unwrap()).unwrap(),

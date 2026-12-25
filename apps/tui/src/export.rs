@@ -1,10 +1,106 @@
+use crate::{
+    whole::{self, Step},
+    wire,
+};
 use serde_json::Value;
+use std::{
+    io::{self, Seek as _, Write as _},
+    path::PathBuf,
+};
+use ycoding_client::{Client, JsonValue};
+use ycoding_schema::{LosslessString, stringify_json};
 
-pub(crate) fn markdown(info: &Value, messages: &[Value], thinking: bool, offset: i64) -> String {
-    let body = messages
-        .iter()
-        .filter_map(|message| section(message, thinking))
-        .collect::<Vec<_>>();
+/// The most text a copy may put on the clipboard.
+const CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Format {
+    Json,
+    Markdown { thinking: bool, offset: i64 },
+}
+
+/// The whole Session as text for the clipboard.
+pub(crate) async fn copy(client: &Client, session: &str, format: Format) -> io::Result<String> {
+    let mut text = String::new();
+    write(client, session, format, |change| {
+        match change {
+            Change::Clear => text.clear(),
+            Change::Add(added) if text.len() + added.len() > CLIPBOARD_BYTES => {
+                return Err(io::Error::other(
+                    "The Session is larger than 64 MiB. Export it to a file instead",
+                ));
+            }
+            Change::Add(added) => text.push_str(added),
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(text)
+}
+
+/// Writes the whole Session to a new private file. The file gets its name when it is complete.
+pub(crate) async fn save(client: &Client, session: &str, format: Format) -> io::Result<String> {
+    let mut file = Partial::new(
+        "session",
+        match format {
+            Format::Json => "json",
+            Format::Markdown { .. } => "md",
+        },
+    )?;
+    write(client, session, format, |change| match change {
+        Change::Clear => {
+            file.open.rewind()?;
+            file.open.set_len(0)
+        }
+        Change::Add(added) => file.open.write_all(added.as_bytes()),
+    })
+    .await?;
+    file.finish()
+}
+
+pub(crate) fn save_meeting(kind: &str, text: &str) -> io::Result<String> {
+    let mut file = Partial::new(kind, "txt")?;
+    file.open.write_all(text.as_bytes())?;
+    file.finish()
+}
+
+enum Change<'a> {
+    Clear,
+    Add(&'a str),
+}
+
+async fn write(
+    client: &Client,
+    session: &str,
+    format: Format,
+    mut change: impl FnMut(Change<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut count = 0;
+    whole::read(client, session, |step| {
+        let message = match step {
+            Step::Start(info) => {
+                count = 0;
+                change(Change::Clear)?;
+                return change(Change::Add(&head(&info, format)));
+            }
+            Step::Message(message) => message,
+        };
+        let Some(body) = body(&message, format) else {
+            return Ok(());
+        };
+        change(Change::Add(between(format, count)))?;
+        count += 1;
+        change(Change::Add(&body))
+    })
+    .await?;
+    change(Change::Add(tail(format, count)))
+}
+
+fn head(info: &JsonValue, format: Format) -> String {
+    let Format::Markdown { offset, .. } = format else {
+        return format!("{{\n  \"info\": {},\n  \"messages\": [", pretty(info, 1));
+    };
+    let info = wire::readable(info);
     let time = |key: &str| {
         info["time"][key]
             .as_i64()
@@ -12,18 +108,123 @@ pub(crate) fn markdown(info: &Value, messages: &[Value], thinking: bool, offset:
             .unwrap_or_default()
     };
     format!(
-        "# {}\n\n**Session ID:** {}\n**Created:** {}\n**Updated:** {}\n\n---\n\n{}\n",
+        "# {}\n\n**Session ID:** {}\n**Created:** {}\n**Updated:** {}\n\n---\n\n",
         text(&info["title"]),
         text(&info["id"]),
         time("created"),
         time("updated"),
-        body.join("\n\n---\n\n")
     )
 }
 
-pub(crate) fn json(info: &Value, messages: &[Value]) -> String {
-    let value = serde_json::json!({"info": info, "messages": messages});
-    serde_json::to_string_pretty(&value).unwrap_or_default() + "\n"
+fn between(format: Format, count: usize) -> &'static str {
+    match (format, count) {
+        (Format::Json, 0) => "\n    ",
+        (Format::Json, _) => ",\n    ",
+        (Format::Markdown { .. }, 0) => "",
+        (Format::Markdown { .. }, _) => "\n\n---\n\n",
+    }
+}
+
+fn body(message: &JsonValue, format: Format) -> Option<String> {
+    match format {
+        Format::Json => Some(pretty(message, 2)),
+        Format::Markdown { thinking, .. } => section(&wire::readable(message), thinking),
+    }
+}
+
+fn tail(format: Format, count: usize) -> &'static str {
+    match (format, count) {
+        (Format::Json, 0) => "]\n}\n",
+        (Format::Json, _) => "\n  ]\n}\n",
+        (Format::Markdown { .. }, _) => "\n",
+    }
+}
+
+/// JSON over several lines, with unpaired surrogates kept as escapes.
+fn pretty(value: &JsonValue, depth: usize) -> String {
+    let mut out = String::new();
+    lines(value, depth, &mut out);
+    out
+}
+
+fn lines(value: &JsonValue, depth: usize, out: &mut String) {
+    let mut rows =
+        |open: char,
+         close: char,
+         items: &mut dyn Iterator<Item = (Option<&LosslessString>, &JsonValue)>| {
+            out.push(open);
+            for (index, (key, item)) in items.enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push('\n');
+                out.push_str(&"  ".repeat(depth + 1));
+                if let Some(key) = key {
+                    out.push_str(&stringify_json(&JsonValue::String(key.clone())));
+                    out.push_str(": ");
+                }
+                lines(item, depth + 1, out);
+            }
+            out.push('\n');
+            out.push_str(&"  ".repeat(depth));
+            out.push(close);
+        };
+    match value {
+        JsonValue::Object(fields) if !fields.is_empty() => rows(
+            '{',
+            '}',
+            &mut fields.iter().map(|(key, value)| (Some(key), value)),
+        ),
+        JsonValue::Array(items) if !items.is_empty() => {
+            rows('[', ']', &mut items.iter().map(|value| (None, value)));
+        }
+        value => out.push_str(&stringify_json(value)),
+    }
+}
+
+struct Partial {
+    open: std::fs::File,
+    part: PathBuf,
+    path: PathBuf,
+}
+
+impl Partial {
+    fn new(prefix: &str, extension: &str) -> io::Result<Self> {
+        let random = crate::launch::random_hex()?;
+        let name = format!(
+            "{prefix}-{}-{}-{}-{}-{}.{extension}",
+            &random[..8],
+            &random[8..12],
+            &random[12..16],
+            &random[16..20],
+            &random[20..32]
+        );
+        let folder = std::env::temp_dir();
+        let part = folder.join(format!(".{name}.part"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        Ok(Self {
+            open: options.open(&part)?,
+            part,
+            path: folder.join(name),
+        })
+    }
+
+    fn finish(self) -> io::Result<String> {
+        std::fs::rename(&self.part, &self.path)?;
+        Ok(self.path.to_string_lossy().into_owned())
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.part);
+    }
 }
 
 fn text(value: &Value) -> String {
@@ -37,10 +238,7 @@ fn text(value: &Value) -> String {
 fn section(message: &Value, thinking: bool) -> Option<String> {
     let kind = message["type"].as_str().unwrap_or_default();
     if kind == "synthetic" && !message["metadata"]["compactionCheckpoint"].is_null() {
-        return Some(format!(
-            "## Compaction checkpoint\n\n{}",
-            checkpoint(message["text"].as_str().unwrap_or_default())
-        ));
+        return None;
     }
     match kind {
         "user" => Some(format!("## User\n\n{}", text(&message["text"]))),
@@ -99,21 +297,6 @@ fn part(item: &Value, thinking: bool) -> Option<String> {
     }
 }
 
-fn checkpoint(text: &str) -> &str {
-    let Some(start) = text.find("<summary>\n") else {
-        return text;
-    };
-    let rest = &text[start + "<summary>\n".len()..];
-    let Some(end) = rest.rfind("\n</summary>") else {
-        return text;
-    };
-    let tail = rest[end + "\n</summary>".len()..].trim_start();
-    if !tail.starts_with("</conversation-checkpoint>") {
-        return text;
-    }
-    &rest[..end]
-}
-
 pub(crate) fn locale(ms: i64, offset: i64) -> String {
     let seconds = ms.div_euclid(1000) + offset;
     let days = seconds.div_euclid(86_400);
@@ -147,6 +330,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn written(info: &Value, messages: &[Value], format: Format) -> String {
+        let value = |value: &Value| ycoding_schema::parse_json(&value.to_string()).unwrap();
+        let mut out = head(&value(info), format);
+        let mut count = 0;
+        for body in messages
+            .iter()
+            .filter_map(|message| body(&value(message), format))
+        {
+            out += between(format, count);
+            out += &body;
+            count += 1;
+        }
+        out + tail(format, count)
+    }
+
     #[test]
     fn markdown_matches_the_bun_transcript_format() {
         let info = json!({"id": "ses_1", "title": "Plan", "time": {"created": 1_700_000_000_000_i64, "updated": 1_700_003_600_000_i64}});
@@ -163,11 +361,46 @@ mod tests {
             json!({"type": "compaction"}),
         ];
         assert_eq!(
-            markdown(&info, &messages, true, 0),
-            "# Plan\n\n**Session ID:** ses_1\n**Created:** 11/14/2023, 10:13:20 PM\n**Updated:** 11/14/2023, 11:13:20 PM\n\n---\n\n## User\n\nHi\n\n---\n\n## Assistant\n\n_Thinking:_\n\nThink\n\nHello\n\n**Tool: bash**\n\n**Input:**\n```json\n{\n  \"command\": \"ls\"\n}\n```\n\na\nfile:///b\n\n**Tool: lint**\n\n**Input:**\n```json\nraw\n```\n\nboom\n\n---\n\n## Shell\n\n```\n$ pwd\n/tmp\n```\n\n---\n\n## Compaction checkpoint\n\nDone so far\n"
+            written(
+                &info,
+                &messages,
+                Format::Markdown {
+                    thinking: true,
+                    offset: 0
+                }
+            ),
+            "# Plan\n\n**Session ID:** ses_1\n**Created:** 11/14/2023, 10:13:20 PM\n**Updated:** 11/14/2023, 11:13:20 PM\n\n---\n\n## User\n\nHi\n\n---\n\n## Assistant\n\n_Thinking:_\n\nThink\n\nHello\n\n**Tool: bash**\n\n**Input:**\n```json\n{\n  \"command\": \"ls\"\n}\n```\n\na\nfile:///b\n\n**Tool: lint**\n\n**Input:**\n```json\nraw\n```\n\nboom\n\n---\n\n## Shell\n\n```\n$ pwd\n/tmp\n```\n"
         );
-        assert!(!markdown(&info, &messages, false, 0).contains("Thinking"));
+        let quiet = Format::Markdown {
+            thinking: false,
+            offset: 0,
+        };
+        assert!(!written(&info, &messages, quiet).contains("Thinking"));
         assert_eq!(locale(0, 0), "1/1/1970, 12:00:00 AM");
-        assert!(json(&info, &messages).starts_with("{\n  \"info\": {"));
+        for messages in [messages.as_slice(), &[]] {
+            let text = written(&info, messages, Format::Json);
+            let expected = json!({"info": info, "messages": messages});
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), expected);
+            assert_eq!(
+                text.lines().count(),
+                serde_json::to_string_pretty(&expected)
+                    .unwrap()
+                    .lines()
+                    .count()
+            );
+            assert!(text.starts_with("{\n  \"info\": {\n    \"") && text.ends_with("]\n}\n"));
+        }
+    }
+
+    #[test]
+    fn json_keeps_text_that_is_not_valid_unicode() {
+        let message = ycoding_schema::parse_json(r#"{"type":"user","text":"a \udfff b"}"#).unwrap();
+        let text = body(&message, Format::Json).unwrap();
+        assert_eq!(ycoding_schema::parse_json(&text).unwrap(), message);
+        let quiet = Format::Markdown {
+            thinking: false,
+            offset: 0,
+        };
+        assert_eq!(body(&message, quiet).unwrap(), "## User\n\na \u{fffd} b");
     }
 }

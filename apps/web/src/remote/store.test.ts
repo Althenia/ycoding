@@ -292,6 +292,38 @@ test.each(["no new notice", "new permission error"])("a recovered running list c
   } finally { f.cleanup() }
 })
 
+test.each([
+  ["by itself", 5_000, false],
+  ["by itself after a long outage", 400_000, false],
+  ["as soon as the machine reports again", 11_000, true],
+])("a running list that could not be read loads again %s and drops its reason", async (_name, outage, reports) => {
+  let refuse = true
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation === "workspace.list" && request.input?.sessionsOnly === true) {
+      peer.result(dispatch, { data: [workspace] })
+      return true
+    }
+    if (!refuse || request.operation !== "session.list" || request.input?.status !== "running") return false
+    peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "unavailable", message: "Inventory busy" })
+    return true
+  } })
+  try {
+    await f.advance(0)
+    await f.advance(0)
+    expect(f.store.state().notice).toContain("Inventory busy")
+    expect(f.store.state().carouselStatus).toBe("error")
+    if (reports) await f.advance(outage)
+    refuse = !reports
+    if (!reports) await f.advance(outage)
+    refuse = false
+    if (reports) f.sockets[0]!.control({ case: "status", value: { running: [], attention: [] } })
+    await f.advance(reports ? 0 : 60_000)
+    await f.advance(0)
+    expect(f.store.state().carouselStatus).toBe("ready")
+    expect(f.store.state().notice).toBeUndefined()
+  } finally { f.cleanup() }
+})
+
 function heldInventory() {
   const groups: Held[] = []
   const pages: (Held & { workspace: string; search: unknown })[] = []

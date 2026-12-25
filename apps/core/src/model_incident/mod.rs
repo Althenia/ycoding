@@ -5,7 +5,8 @@ mod report;
 use crate::session::store::projection::Projection;
 use std::{ops::Bound, sync::Arc};
 use ycoding_schema::{
-    LosslessString, agent, model, model_incident, provider, schema::NonNegativeInt,
+    DomainDecode, JsonValue, LosslessString, agent, guardrail, model, model_incident, provider,
+    schema::NonNegativeInt, session,
 };
 use ycoding_store::{
     Client, IndexOrder, IndexQuery, KeyPart,
@@ -147,7 +148,14 @@ impl Service {
         Ok(model_incident::Report { rows, groups })
     }
 
-    pub async fn recent(&self, input: RecentInput) -> Result<model_incident::Recent, Error> {
+    pub async fn recent<Waiting>(
+        &self,
+        input: RecentInput,
+        waiting: impl Fn(model_incident::Retry) -> Waiting,
+    ) -> Result<model_incident::Recent, Error>
+    where
+        Waiting: Future<Output = bool>,
+    {
         let limit = input.limit.unwrap_or(RECENT_DEFAULT);
         if !(1..=RECENT_LIMIT).contains(&limit) {
             return Err(Error::InvalidInput("Recent incident limit must be 1 to 50"));
@@ -182,19 +190,21 @@ impl Service {
                 )
             })
             .await?;
-        Ok(model_incident::Recent {
-            items: rows
-                .records
-                .into_iter()
-                .filter_map(|row| {
-                    item(row)
-                        .inspect_err(|_| {
-                            crate::skip::report("model incidents", "", crate::skip::UNUSABLE)
-                        })
-                        .ok()
-                })
-                .collect(),
-        })
+        let mut items = Vec::new();
+        for row in rows.records {
+            let target = retry_target(&row);
+            let Ok(mut item) = item(row) else {
+                crate::skip::report("model incidents", "", crate::skip::UNUSABLE);
+                continue;
+            };
+            if let Some(target) = target
+                && waiting(target.clone()).await
+            {
+                item.retry = Some(target);
+            }
+            items.push(item);
+        }
+        Ok(model_incident::Recent { items })
     }
 
     pub async fn guidance(
@@ -273,6 +283,18 @@ fn item(row: Incident) -> Result<model_incident::Item, Error> {
                 _ => stored,
             })
             .map(model_incident::DecidedBy),
+        retry: None,
+    })
+}
+
+fn retry_target(row: &Incident) -> Option<model_incident::Retry> {
+    if row.kind.as_str() != Some(record::ESCALATED) {
+        return None;
+    }
+    Some(model_incident::Retry {
+        session_id: session::Id::decode(&JsonValue::String(row.session_id.clone())).ok()?,
+        request_id: guardrail::RequestId::decode(&JsonValue::String(row.request_id.clone()?))
+            .ok()?,
     })
 }
 

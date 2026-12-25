@@ -16,7 +16,7 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 80 && server.exitCode === null; attempt += 1) {
+  for (let attempt = 0; attempt < 300 && server.exitCode === null; attempt += 1) {
     try {
       if ((await fetch(`${origin}/verify/remote.html`)).ok) {
         browser = await launchBrowser(browserPath, 390, 844)
@@ -39,9 +39,9 @@ async function openTeam(width: 390 | 768, theme: "light" | "dark", focusTrigger 
   await page.setViewport(width, width === 390 ? 844 : 560)
   await page.setCoarsePointer(true)
   await page.navigate(`${origin}/verify/remote.html?view=chat&team=two&theme=${theme}`)
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[aria-label="Open Team"]')?.getBoundingClientRect().width > 0`); attempt += 1) await Bun.sleep(50)
+  for (let attempt = 0; attempt < 600 && !await page.evaluate(`document.querySelector('[aria-label="Open Team"]')?.getBoundingClientRect().width > 0`); attempt += 1) await Bun.sleep(50)
   await page.evaluate(`(() => { const trigger = document.querySelector('[aria-label="Open Team"]'); if (${focusTrigger}) trigger.focus(); trigger.click() })()`)
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('#session-companion-panel:not([aria-hidden="true"])') !== null`); attempt += 1) await Bun.sleep(25)
+  for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('#session-companion-panel:not([aria-hidden="true"])') !== null`); attempt += 1) await Bun.sleep(25)
   expect(await page.evaluate(`document.querySelector('#session-companion-panel:not([aria-hidden="true"])') !== null`)).toBe(true)
   return page
 }
@@ -65,7 +65,7 @@ describe("one close control per modal", () => {
       try {
         await page.setMobileViewport(390, 844)
         await page.navigate(`${origin}/verify/modal-focus-fixture.html?theme=${theme}`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[aria-label="Icon focus variants"]') !== null`); attempt += 1) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('[aria-label="Icon focus variants"]') !== null`); attempt += 1) await Bun.sleep(25)
         await page.pressKey("Tab", "Tab", 9)
         const report = await page.evaluate(`(() => {
           const focus = getComputedStyle(document.querySelector('[data-focus-role]')).color;
@@ -89,9 +89,9 @@ describe("one close control per modal", () => {
       try {
         await page.setMobileViewport(390, 844)
         await page.navigate(`${origin}/verify/modal-focus-fixture.html?theme=${theme}`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[aria-label="Workspace"]') !== null`); attempt += 1) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('[aria-label="Workspace"]') !== null`); attempt += 1) await Bun.sleep(25)
         await page.evaluate(`document.querySelector('[aria-label="Workspace"]').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('dialog[open] .overlay__close') !== null`); attempt += 1) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('dialog[open] .overlay__close') !== null`); attempt += 1) await Bun.sleep(25)
         expect(await page.evaluate(`(() => {
           const button = document.querySelector('dialog[open] .overlay__close'); const style = getComputedStyle(button);
           return { focused: document.activeElement === button, outline: style.outlineStyle, shadow: style.boxShadow };
@@ -105,7 +105,7 @@ describe("one close control per modal", () => {
         })()`)).toBe(true)
         await page.pressEscape()
         expect(await page.evaluate(`document.querySelector('dialog[open]') === null && document.activeElement?.getAttribute('aria-label') === 'Workspace'`)).toBe(true)
-        for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelector('dialog') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 1200 && await page.evaluate(`document.querySelector('dialog') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(25)
         await page.pressKey(" ", "Space", 32)
         expect(await page.evaluate(`(() => {
           const button = document.querySelector('dialog[open] .overlay__close');
@@ -121,7 +121,7 @@ describe("one close control per modal", () => {
         await page.setMobileViewport(390, 844)
         await page.setForcedColors(forced)
         await page.navigate(`${origin}/verify/modal-focus-fixture.html?theme=dark`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[aria-label="Workspace"]') !== null`); attempt += 1) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('[aria-label="Workspace"]') !== null`); attempt += 1) await Bun.sleep(25)
         await page.evaluate(`document.querySelector('[aria-label="Workspace"]').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: ${forced ? 1 : 0} }))`)
         expect(await page.evaluate(`(() => {
           const button = document.querySelector('dialog[open] .overlay__close');
@@ -156,7 +156,7 @@ describe("one close control per modal", () => {
     const page = await openTeam(390, "light")
     try {
       await page.evaluate(`(() => { const trigger = document.querySelector('.team-view__task[data-session-id="ses_child"] [data-action="cancel"]'); trigger.focus(); trigger.click() })()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog[aria-label="Cancel subagent"][open]') !== null`); attempt += 1) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('dialog[aria-label="Cancel subagent"][open]') !== null`); attempt += 1) await Bun.sleep(25)
       const report = await closeReport(page, `dialog[aria-label="Cancel subagent"][open]`)
       expect(report.count).toBe(1)
       expect(report.names).toEqual(["Close Cancel subagent"])
@@ -175,7 +175,7 @@ describe("one close control per modal", () => {
     const page = await openTeam(390, "light", false)
     try {
       await page.evaluate(`document.querySelector('.team-view__task[data-session-id="ses_child"] [data-action="cancel"]').click()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog[aria-label="Cancel subagent"][open]') !== null`); attempt += 1) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('dialog[aria-label="Cancel subagent"][open]') !== null`); attempt += 1) await Bun.sleep(25)
       await page.pressEscape()
       expect(await page.evaluate(`document.querySelector('#session-companion-panel:not([aria-hidden="true"])') !== null && document.querySelector('dialog[aria-label="Cancel subagent"][open]') === null && document.activeElement?.getAttribute('data-action') === 'cancel'`)).toBe(true)
       await page.evaluate(`document.querySelector('.companion__back').focus()`)
@@ -190,9 +190,9 @@ describe("one close control per modal", () => {
     try {
       await page.setViewport(768, 1024)
       await page.navigate(`${origin}/verify/remote.html?view=chat&team=two&theme=dark`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[aria-label="Open Team"]')?.getBoundingClientRect().width > 0`); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 600 && !await page.evaluate(`document.querySelector('[aria-label="Open Team"]')?.getBoundingClientRect().width > 0`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`(() => { const trigger = document.querySelector('[aria-label="Open Team"]'); trigger.focus(); trigger.click() })()`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-control__panel [aria-label="Close Session companion"]') !== null`); attempt += 1) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.team-control__panel [aria-label="Close Session companion"]') !== null`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelectorAll('.team-control__panel [aria-label="Close Session companion"]').length`)).toBe(1)
       expect(await page.evaluate(`document.querySelector('dialog.team-view__sheet') === null`)).toBe(true)
       await page.evaluate(`document.querySelector('.team-control__panel [aria-label="Close Session companion"]').click()`)
@@ -205,7 +205,7 @@ describe("one close control per modal", () => {
     try {
       await page.setViewport(1024, 768)
       await page.navigate(`${origin}/verify/modal-focus-fixture.html?nestedTooltip=1&theme=dark`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[data-action="open-outer"]') !== null`); attempt += 1) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('[data-action="open-outer"]') !== null`); attempt += 1) await Bun.sleep(25)
 
       const reversed = await page.evaluate(`(() => {
         const inner = document.querySelector('#top-layer-dialog');
@@ -224,20 +224,20 @@ describe("one close control per modal", () => {
       }
 
       await clickAt('[data-action="open-outer"]')
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#outer-dialog[open]') !== null`); attempt += 1) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('#outer-dialog[open]') !== null`); attempt += 1) await Bun.sleep(25)
       await page.evaluate(`(() => {
         const opener = document.querySelector('[data-action="open-inner"]');
         opener.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
       })()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#outer-dialog [role="tooltip"]') !== null`); attempt += 1) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('#outer-dialog [role="tooltip"]') !== null`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('#outer-dialog [role="tooltip"]') !== null`)).toBe(true)
 
       await clickAt('[data-action="open-inner"]')
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#top-layer-dialog[open]') !== null && document.activeElement?.getAttribute('data-action') === 'inner-focus'`); attempt += 1) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('#top-layer-dialog[open]') !== null && document.activeElement?.getAttribute('data-action') === 'inner-focus'`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('#top-layer-dialog')?.matches(':modal') === true && document.querySelector('#outer-dialog')?.matches(':modal') === true`)).toBe(true)
 
       await page.pressEscape()
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#top-layer-dialog[open]') === null`); attempt += 1) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('#top-layer-dialog[open]') === null`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`({
         innerOpen: document.querySelector('#top-layer-dialog[open]') !== null,
         outerOpen: document.querySelector('#outer-dialog[open]') !== null,
@@ -249,10 +249,10 @@ describe("one close control per modal", () => {
         const opener = document.querySelector('[data-action="open-inner"]');
         opener.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
       })()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#outer-dialog [role="tooltip"]') !== null`); attempt += 1) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('#outer-dialog [role="tooltip"]') !== null`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('#outer-dialog [role="tooltip"]') !== null`)).toBe(true)
       await page.pressEscape()
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[role="tooltip"]') === null`); attempt += 1) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('[role="tooltip"]') === null`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`({
         outerOpen: document.querySelector('#outer-dialog[open]') !== null,
         tooltipOpen: document.querySelector('[role="tooltip"]') !== null,

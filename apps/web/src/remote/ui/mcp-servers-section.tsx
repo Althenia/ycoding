@@ -1,14 +1,19 @@
 import { For, Show, createEffect, createSignal, on } from "solid-js"
 import { useRemote } from "../context"
-import { emptyMcpDraft, mcpAddition, mcpRequest, mcpStatusWord, readMcpServers, type McpServerDraft, type McpServerRow } from "../mcp-servers"
+import { emptyMcpDraft, mcpAddition, mcpRequest, mcpStatusWord, mcpTemplateLine, readMcpServers, readMcpTemplates, type McpServerDraft, type McpServerRow, type McpTemplate } from "../mcp-servers"
 import { describeOutcome } from "../outcome"
 import type { RemoteTransportRequest } from "../../../../shared/src/remote/transport"
 import type { RemoteOperation } from "../../../../shared/src/remote"
 import "./mcp-servers-section.css"
 
-export function McpServersSection(props: { readonly target: RemoteTransportRequest | undefined }) {
+export function McpServersSection(props: {
+  readonly target: RemoteTransportRequest | undefined
+  readonly reload: number
+  readonly onTemplates: (templates: readonly McpTemplate[] | undefined) => void
+}) {
   const remote = useRemote()
   const [servers, setServers] = createSignal<readonly McpServerRow[]>()
+  const [templates, setTemplates] = createSignal<readonly McpTemplate[] | "unread">()
   const [message, setMessage] = createSignal("")
   const [busy, setBusy] = createSignal(false)
   const [draft, setDraft] = createSignal<McpServerDraft>(emptyMcpDraft)
@@ -16,6 +21,20 @@ export function McpServersSection(props: { readonly target: RemoteTransportReque
   const blocked = () => busy() || !ready() || off()
   const ready = () => props.target !== undefined && remote.scope() !== undefined && remote.state().transport.kind === "open"
   let revision = 0
+
+  const publish = (next: readonly McpTemplate[] | "unread" | undefined) => {
+    setTemplates(() => next)
+    props.onTemplates(next === "unread" ? undefined : next)
+  }
+  const readTemplates = async () => {
+    const scope = remote.scope()
+    const target = props.target
+    if (!scope || !target) return
+    const current = revision
+    const outcome = await remote.queries.request(scope, "mcp.resource.catalog", mcpRequest(target))
+    if (current !== revision) return
+    publish((outcome.status === "ok" ? readMcpTemplates(outcome.value) : undefined) ?? "unread")
+  }
 
   const request = async (operation: RemoteOperation, label: string, input?: Readonly<Record<string, unknown>>) => {
     const scope = remote.scope()
@@ -39,6 +58,7 @@ export function McpServersSection(props: { readonly target: RemoteTransportReque
     const rows = readMcpServers(outcome.value)
     if (!rows) return setMessage("The machine returned an unreadable server list.")
     setServers(rows)
+    await readTemplates()
   }
   const run = async (operation: RemoteOperation, label: string, input: Readonly<Record<string, unknown>>) => {
     if (busy() || !ready()) return false
@@ -52,10 +72,12 @@ export function McpServersSection(props: { readonly target: RemoteTransportReque
   createEffect(on(() => `${remote.scope()?.deviceID}\n${remote.scope()?.generation}\n${JSON.stringify(props.target)}\n${ready()}`, () => {
     revision += 1
     setServers(undefined)
+    publish(undefined)
     setMessage("")
     setBusy(false)
     if (ready()) void read()
   }))
+  createEffect(on(() => props.reload, () => { if (ready()) void read() }, { defer: true }))
   const edit = (patch: Partial<McpServerDraft>) => setDraft((value) => ({ ...value, ...patch }))
   const submit = async (event: Event) => {
     event.preventDefault()
@@ -71,7 +93,7 @@ export function McpServersSection(props: { readonly target: RemoteTransportReque
       <ul class="mcp-servers__list">
         <For each={rows()} fallback={<li class="mg-empty">No MCP servers on this machine.</li>}>{(row) =>
           <li class="mcp-servers__row">
-            <span><strong>{row.name}</strong><small>{mcpStatusWord[row.status]}</small><Show when={row.error}><small>{row.error}</small></Show></span>
+            <span><strong>{row.name}</strong><small>{mcpStatusWord[row.status]}</small><small>{mcpTemplateLine(row, templates())}</small><Show when={row.error}><small>{row.error}</small></Show></span>
             <button type="button" class="button button--secondary button--small" disabled={busy() || !ready() || off() && row.status !== "connected"} aria-label={`${row.status === "connected" ? "Disconnect" : "Connect"} ${row.name}`}
               onClick={() => void run(row.status === "connected" ? "mcp.disconnect" : "mcp.connect", row.status === "connected" ? "Disconnect" : "Connect", { server: row.name })}>{row.status === "connected" ? "Disconnect" : "Connect"}</button>
           </li>
@@ -81,7 +103,7 @@ export function McpServersSection(props: { readonly target: RemoteTransportReque
     <form class="mcp-servers__form" aria-label="Add MCP server" onSubmit={(event) => void submit(event)}>
       <h3>Add a server</h3>
       <label>Name<input value={draft().name} onInput={(event) => edit({ name: event.currentTarget.value })} /></label>
-      <label>HTTPS address<input type="url" value={draft().url} onInput={(event) => edit({ url: event.currentTarget.value })} /></label>
+      <label>HTTPS address<input inputmode="url" autocomplete="off" spellcheck={false} value={draft().url} onInput={(event) => edit({ url: event.currentTarget.value })} /></label>
       <label>Headers, one Name: value per line<textarea rows={2} autocomplete="off" spellcheck={false} value={draft().secrets} onInput={(event) => edit({ secrets: event.currentTarget.value })} /></label>
       <button type="submit" class="button button--primary button--small" disabled={blocked()}>Add server</button>
       <p class="mg-note">A server that runs a command must be added on the machine itself.</p>

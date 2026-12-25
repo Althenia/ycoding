@@ -5,7 +5,7 @@ use gpui::{
     Window, div, prelude::*, px, relative, rgb,
 };
 use ycoding_client::atelier::{Component, calculate, composition};
-use ycoding_client::atelier::{Segment, compile};
+use ycoding_client::atelier::{Segment, compile, spec::IssueCode};
 
 use super::{
     SceneProbe, Scoper, Section, TranscriptDisclosure, action_button_with_context,
@@ -717,9 +717,18 @@ pub(super) struct Reply<'a> {
     pub index: usize,
     pub text: &'a str,
     pub stale: bool,
+    pub running: bool,
     pub palette: ShellPalette,
     pub theme: &'static str,
     pub scoper: Scoper,
+}
+
+fn partial_note(running: bool) -> &'static str {
+    if running {
+        "Composing an interactive view…"
+    } else {
+        ycoding_client::wording::INTERRUPTED_VIEW
+    }
 }
 
 impl Studio {
@@ -787,10 +796,15 @@ impl Studio {
             }
         }
         if let Some(issue) = parsed.issue {
+            let text = if issue == IssueCode::Partial.message() {
+                partial_note(reply.running).to_owned()
+            } else {
+                format!("{issue} · original text retained")
+            };
             stack = stack.child(notice(
                 "model-ui-issue".into(),
                 Role::Status,
-                &format!("{issue} · original text retained"),
+                &text,
                 reply.palette.warning_ink,
             ));
         }
@@ -887,6 +901,19 @@ impl Studio {
                     }),
                     None => stack,
                 },
+                Segment::Issue(position)
+                    if compiled
+                        .issues
+                        .get(position)
+                        .is_some_and(|issue| issue.code == IssueCode::Partial) =>
+                {
+                    stack.child(notice(
+                        probe_id,
+                        Role::Status,
+                        partial_note(reply.running),
+                        reply.palette.warning_ink,
+                    ))
+                }
                 Segment::Issue(position) => {
                     let detail = compiled.issues.get(position).map_or_else(
                         || "Malformed UI component".to_owned(),
@@ -971,6 +998,12 @@ mod tests {
         let mut node = gpui::accesskit::Node::new(Role::Alert);
         line.write_a11y_info(&mut node);
         assert_eq!(node.label(), Some(text));
+    }
+
+    #[test]
+    fn a_cut_off_view_is_called_interrupted_only_once_the_reply_has_ended() {
+        assert!(partial_note(false).starts_with("Interrupted update"));
+        assert!(partial_note(true).starts_with("Composing"));
     }
 
     #[test]

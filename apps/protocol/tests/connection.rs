@@ -1052,7 +1052,7 @@ fn receipt_does_not_satisfy_the_matching_pong_deadline() {
     assert_eq!(server.stats().handed_bytes[3], 0);
     assert_eq!(server.next_deadline(), Some(50_002));
     assert!(
-        matches!(server.advance(50_002).as_slice(), [Decision::Closed(close)] if close.category == ProtocolError::Limit)
+        matches!(server.advance(50_002).as_slice(), [Decision::Closed(close)] if close.category == ProtocolError::Timeout)
     );
 }
 
@@ -1084,7 +1084,7 @@ fn network_probe_coalesces_and_bounds_only_the_matching_pong() {
     assert!(matches!(
         client.machine.advance(2_100).as_slice(),
         [Decision::Settled { request_id, outcome: Outcome::Unknown }, Decision::Closed(close)]
-            if request_id == &sent && close.category == ProtocolError::Limit && close.code == 1002
+            if request_id == &sent && close.category == ProtocolError::Timeout && close.code == 1002
     ));
     assert_eq!(client.machine.close_cause(), Some("ping_timeout"));
 }
@@ -4575,6 +4575,7 @@ fn boundary_inventory_revocation_refunds_endpoint_assembly_immediately() {
                     limit: None,
                     known_head: None,
                     transcript: None,
+                    ..Default::default()
                 },
             }
             .encode_to_vec(),

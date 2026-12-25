@@ -81,6 +81,7 @@ impl Local {
         context: &Context,
     ) -> Result<i64, Error> {
         let budget = self.antigravity_capacity(selection, context).await?
+            - self.0.services.compaction.output_reserve_tokens(None)
             - self.0.services.compaction.context_safety_margin_tokens;
         if budget <= 0 {
             return Err(error(

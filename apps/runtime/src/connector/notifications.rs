@@ -74,9 +74,13 @@ pub(super) const TYPES: &[&str] = &[
 
 pub(super) const COORDINATION_TYPES: &[&str] = &["coordination.updated"];
 
+const ACTIVITY_SPACING: Duration = Duration::from_secs(1);
+const UNOBSERVED_STATUS_SPACING: Duration = Duration::from_secs(30);
+
 pub(super) struct Notifications {
     pub(super) older_peer: bool,
     last_status: Option<v5::Status>,
+    status_sent: Option<Instant>,
     activity_changed: bool,
     due: Option<Instant>,
     status_read: Option<TaskHandle<Result<v5::Status, Error>>>,
@@ -111,6 +115,7 @@ impl Notifications {
         Self {
             older_peer: false,
             last_status: None,
+            status_sent: None,
             activity_changed: false,
             due: Some(Instant::now()),
             status_read: None,
@@ -277,11 +282,17 @@ fn compute_status(
     })
 }
 
+fn needs_someone(last: &v5::Status, next: &v5::Status) -> bool {
+    last.attention != next.attention
+        || last.details != next.details
+        || last.failed != next.failed
+        || last.lost != next.lost
+}
+
 impl Driver {
     pub(super) fn notification_event(&mut self, item: &Item) {
-        self.notifications
-            .due
-            .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+        let soon = Instant::now() + Duration::from_millis(250);
+        self.notifications.due = Some(self.notifications.due.map_or(soon, |due| due.min(soon)));
         if let Payload::Durable(event) = &item.payload
             && let Some(name) = event.type_.as_str()
             && [
@@ -313,6 +324,10 @@ impl Driver {
         }
     }
 
+    pub(super) fn notification_watched(&mut self) {
+        self.notifications.due = Some(Instant::now());
+    }
+
     pub(super) fn notification_gap(&mut self) {
         self.notifications.activity_changed = true;
         self.notifications.due = Some(Instant::now());
@@ -323,10 +338,34 @@ impl Driver {
         match finished {
             Finished::Status(result) => match result {
                 Ok(status) => {
-                    if self.notifications.last_status.as_ref() == Some(&status)
-                        && (!self.notifications.activity_changed || status.running.is_empty())
+                    let observed = self.observed();
+                    let repeated = self.notifications.last_status.as_ref() == Some(&status);
+                    if repeated
+                        && (!observed
+                            || !self.notifications.activity_changed
+                            || status.running.is_empty())
                     {
                         self.notifications.activity_changed = false;
+                        return;
+                    }
+                    let spacing = if repeated {
+                        Some(ACTIVITY_SPACING)
+                    } else if !observed
+                        && self
+                            .notifications
+                            .last_status
+                            .as_ref()
+                            .is_some_and(|last| !needs_someone(last, &status))
+                    {
+                        Some(UNOBSERVED_STATUS_SPACING)
+                    } else {
+                        None
+                    };
+                    let next = spacing
+                        .zip(self.notifications.status_sent)
+                        .map(|(spacing, sent)| sent + spacing);
+                    if let Some(next) = next.filter(|next| *next > Instant::now()) {
+                        self.notifications.due = Some(next);
                         return;
                     }
                     if let Err(error) = self.notification(v5::control::Kind::Status(status.clone()))
@@ -337,6 +376,7 @@ impl Driver {
                             .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
                     } else {
                         self.notifications.activity_changed = false;
+                        self.notifications.status_sent = Some(Instant::now());
                         self.notifications.last_status = Some(status);
                     }
                 }

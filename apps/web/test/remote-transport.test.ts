@@ -246,7 +246,7 @@ describe("remote transport integration", () => {
     }
   })
 
-  test("rejects a malformed typed protobuf result without publishing partial content", async () => {
+  test("a malformed typed protobuf result fails that read alone and publishes no partial content", async () => {
     const relay = await startRelayDouble({
       handler: () => ({
         wire: (peer, dispatch) => {
@@ -271,13 +271,9 @@ describe("remote transport integration", () => {
       transport.connect()
       await waitFor(() => transport.status().kind === "open")
       const response = await transport.request("session.messages", { sessionID: "ses_a" })
-      expect(response).toMatchObject({ status: "unknown", error: { code: "outcome_unknown" } })
-      await waitFor(() => relay.closeEvents.length > 0)
-      expect(relay.closeEvents[0]).toEqual({
-        code: 1000,
-        reason: "MALFORMED",
-        moqClose: { code: 1002, reason: "MALFORMED" },
-      })
+      expect(response).toEqual({ status: "failed", error: { code: "invalid_message", message: "The device's reply could not be read. Try again." } })
+      expect(transport.status().kind).toBe("open")
+      expect(relay.closeEvents).toEqual([])
     } finally {
       transport.close()
       await relay.stop()

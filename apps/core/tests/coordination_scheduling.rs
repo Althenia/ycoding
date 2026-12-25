@@ -709,7 +709,6 @@ async fn continuity_recovers_compacted_master_without_replaying_assignment_or_re
     let active = history_pruning::checkpoint(&f.store.snapshot().unwrap(), &owner)
         .unwrap()
         .unwrap();
-    assert_eq!(active.job.as_str(), Some(job.as_str()));
     assert_eq!(active.text.as_str(), Some(checkpoint::SUMMARY));
     let context = f.sessions.context(&owner).unwrap();
     let [
@@ -725,7 +724,10 @@ async fn continuity_recovers_compacted_master_without_replaying_assignment_or_re
             .unwrap()
             .message
     );
-    assert_eq!(completed.job_id.encode(), active.job.encode());
+    assert_eq!(
+        completed.job_id.encode(),
+        ycoding_schema::JsonValue::String(job.as_str().into())
+    );
     let logs = || [&owner, &member].map(|id| f.sessions.log(id, None, 100).unwrap());
     let compacted = logs();
     f.coordination = ycoding_core::coordination::Service::new(f.store.client(), f.feed.clone());

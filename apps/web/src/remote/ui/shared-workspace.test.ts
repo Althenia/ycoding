@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { createComponent } from "solid-js"
 import { renderToString } from "solid-js/web"
-import { ManagementIndex, SharedCompactionDivider, SharedCompanionTabs, SharedComposerCapsule, SharedContextBreakdownPanel, SharedTurnHead, SharedWorkspaceFrame, SharedCompanionSurface, SharedDestinations, SharedMessageTurn, SharedComposerSurface, WORKSPACE_DESTINATIONS } from "./shared-workspace"
+import { ManagementIndex, SharedCompanionTabs, SharedComposerCapsule, SharedContextBreakdownPanel, SharedTurnHead, SharedWorkspaceFrame, SharedCompanionSurface, SharedDestinations, SharedMessageTurn, SharedComposerSurface, WORKSPACE_DESTINATIONS } from "./shared-workspace"
 import { SharedActivitySurface, SharedChangesSurface, SharedEditedFilesCard, SharedReasoningDisclosure, SharedToolDisclosure } from "./shared-workspace"
 import { SharedPageSurface, SharedProjectsSurface, SharedSessionsSurface, SharedWorkspacesSurface, SharedUsageSurface, SharedSettingsSurface } from "./shared-workspace"
 import { createSharedProjectForm, type SharedProjectDirectoryInput, type SharedProjectCreateInput } from "./shared-workspace"
@@ -158,7 +158,7 @@ test("shared presentation stays independent of remote state and is consumed by t
   const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
   for (const component of ["SharedWorkspaceFrame", "SharedCompanionSurface", "SharedDestinations", "WORKSPACE_DESTINATIONS"]) expect(shell).toContain(component)
   const conversation = await Bun.file(new URL("./conversation.tsx", import.meta.url)).text()
-  for (const component of ["SharedMessageTurn", "SharedCompactionDivider"]) expect(conversation).toContain(`<${component}`)
+  expect(conversation).toContain("<SharedMessageTurn")
   expect(await Bun.file(new URL("./composer.tsx", import.meta.url)).text()).toContain("<SharedComposerSurface")
 })
 
@@ -232,7 +232,7 @@ test("shared conversation and composer compositions render their semantic contai
   for (const text of ["<form", 'aria-label="Message"', 'class="composer__body"', 'class="mini-composer__input-wrap"', 'class="composer__controls"']) expect(composer).toContain(text)
 })
 
-test("shared message turns own unavailable, peer and compaction presentation", () => {
+test("shared message turns own unavailable and peer presentation", () => {
   const unavailable = renderToString(() => createComponent(SharedMessageTurn, { kind: "oversized", unavailable: "Content unavailable", onRetry: () => {} }))
   expect(unavailable).toContain('class="transcript-message__unavailable"')
   expect(unavailable).toContain('role="status"')
@@ -241,10 +241,6 @@ test("shared message turns own unavailable, peer and compaction presentation", (
   expect(peer).toContain('aria-label="Side chat"')
   expect(peer).toContain('class="transcript-message__system"')
   expect(peer).toContain("A reply")
-  expect(renderToString(() => createComponent(SharedMessageTurn, { kind: "compaction", compaction: "Compacted" }))).toContain("Compacted")
-  const compaction = renderToString(() => createComponent(SharedCompactionDivider, { completed: true, label: "Compacted", total: "Total", reduction: 25, number: "Saved", items: "Items" }))
-  expect(compaction).toContain('class="transcript-compaction transcript-compaction--completed"')
-  expect(compaction).toContain('aria-label="25% of input tokens removed"')
 })
 
 test("radio choices use the indicator structure and the selected option is marked", () => {
@@ -578,37 +574,6 @@ test("radio options flag icons with data-has-icon without changing the class", (
   expect(buttons[1]).not.toContain("data-has-icon")
 })
 
-const compactionBase = { label: "Compacting", total: "Total", reduction: 0, number: "", items: "" }
-
-test("compaction divider shows indeterminate progress while running and no misleading metrics", () => {
-  const running = renderToString(() => createComponent(SharedCompactionDivider, { ...compactionBase, completed: false, status: "running" }))
-  expect(running).toContain("transcript-compaction--running")
-  expect(running).toContain('data-status="running"')
-  expect(running).toContain("transcript-compaction__indeterminate")
-  expect(running).toContain('role="status"')
-  expect(running).not.toContain("Metrics not reported")
-  expect(running).not.toContain("transcript-compaction__bar")
-  expect(running).not.toContain("transcript-compaction__details")
-  const implicit = renderToString(() => createComponent(SharedCompactionDivider, { ...compactionBase, completed: false }))
-  expect(implicit).toContain("transcript-compaction__indeterminate")
-})
-
-test("compaction divider settles with or without token metrics", () => {
-  const bare = renderToString(() => createComponent(SharedCompactionDivider, { ...compactionBase, completed: false, status: "completed" }))
-  expect(bare).not.toContain("transcript-compaction__bar")
-  expect(bare).not.toContain("transcript-compaction__indeterminate")
-  expect(bare).not.toContain("transcript-compaction--running")
-  expect(bare).not.toContain("Metrics not reported")
-  const noted = renderToString(() => createComponent(SharedCompactionDivider, { ...compactionBase, completed: false, status: "failed", number: "Provider error", items: "3 items" }))
-  expect(noted).toContain("Provider error · 3 items")
-  expect(noted).not.toContain("transcript-compaction__bar")
-  const done = renderToString(() => createComponent(SharedCompactionDivider, { ...compactionBase, completed: true, status: "completed", reduction: 40, number: "Saved", items: "Items" }))
-  expect(done).toContain('class="transcript-compaction transcript-compaction--completed"')
-  expect(done).toContain('aria-label="40% of input tokens removed"')
-  expect(done).toContain("width:40%")
-  expect(done).toContain("Items")
-})
-
 test("usage quota cards keep header, account, status, groups, bars and note inside one card", () => {
   const usage = renderToString(() => createComponent(SharedUsageSurface, { phase: "ready", statusText: "Updated", ranges: [], range: "today", rangeLabel: "Today", requests: "2", inputTokens: "10", outputTokens: "5", estimatedCost: "$1", quotas: [
     { provider: "Anthropic", account: "dev@example.test", status: "Limited", statusTone: "warn", note: "Resets weekly", windows: [{ label: "5 hour", group: "Claude", used: 82.34, detail: "82%", reset: "in 2h", level: "warn" }, { label: "Weekly", group: "Claude", used: 95, detail: "95%", level: "danger" }, { label: "Credits", group: "Extra", detail: "Unreported" }] },
@@ -660,7 +625,7 @@ test("shared surfaces expose semantic hooks: page surface, project split, counts
 
 test("workspace shell styles define quota cards, level colors and reduced-motion-safe loading motion", async () => {
   const css = await Bun.file(new URL("../../styles/workspace-shell.css", import.meta.url)).text()
-  for (const selector of [".st-quota-grid", ".st-quota-provider", ".rl-skeleton", ".transcript-compaction__indeterminate", '.rl-progress[data-level="danger"]', "translate3d", "prefers-reduced-motion: reduce", 'html[data-animations="off"]']) expect(css).toContain(selector)
+  for (const selector of [".st-quota-grid", ".st-quota-provider", ".rl-skeleton", ".rl-indeterminate", '.rl-progress[data-level="danger"]', "translate3d", "prefers-reduced-motion: reduce", 'html[data-animations="off"]']) expect(css).toContain(selector)
   expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgba?\(/)
 })
 

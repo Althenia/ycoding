@@ -1,13 +1,14 @@
-use super::{Local, antigravity, error, messages, publish};
+use super::{Local, antigravity, error, publish};
 use crate::{
     instructions,
     platform::shell::Shell,
     process::guardrails,
     resources::{command, config::Configuration, model},
     session::{
+        cache_diagnostics,
         cleanups::DirectoryLease,
-        compaction_job, compaction_policy, context_pressure, instruction_assembly,
-        instruction_state, model_switch, pending, projector,
+        compaction_gate, compaction_job, compaction_policy, context_pressure, instruction_assembly,
+        instruction_state, model_history, model_switch, pending, projector,
         run_coordinator::{Coordinator, Error, InterruptReason},
     },
 };
@@ -76,6 +77,8 @@ pub struct ShellInput<'a> {
     pub shell: &'a Arc<Shell>,
     pub config: &'a Arc<Configuration>,
 }
+
+const MAX_COMPACTION_RENEWALS: usize = 2;
 
 impl Local {
     async fn read_ingress<T: Send + 'static>(
@@ -428,8 +431,15 @@ impl Local {
         &self,
         id: &session::Id,
         agent: &ycoding_schema::agent::Id,
-    ) -> Result<(), IngressError> {
-        self.require_session(id).await?;
+    ) -> Result<bool, IngressError> {
+        let session = self.require_session(id).await?;
+        let replaced_missing = self
+            .0
+            .services
+            .agents
+            .snapshot()
+            .resolve(session.agent.as_ref())
+            .is_none();
         if agent.as_str() == Some("decision") {
             return Err(IngressError::Invalid(
                 "The internal decision helper cannot be selected as a foreground Session agent."
@@ -448,7 +458,7 @@ impl Local {
                 .finish(),
         };
         store.publish(event).await?;
-        Ok(())
+        Ok(replaced_missing)
     }
     /// `None` returns the Session to Auto: the next Step resolves the agent's or default model.
     pub async fn clear_model(
@@ -603,10 +613,21 @@ impl Local {
             let (binding, budget) = if external {
                 let budget = if self
                     .read_session(id, |store, id| {
-                        Ok(store
-                            .model_history(id)?
-                            .iter()
-                            .all(|entry| matches!(entry.message, session_message::Info::System(_))))
+                        let mut only_system = true;
+                        model_history::each(
+                            &store.client.snapshot()?,
+                            id,
+                            std::ops::Bound::Unbounded,
+                            |entry| {
+                                only_system =
+                                    matches!(entry.message, session_message::Info::System(_));
+                                Ok(match only_system {
+                                    true => std::ops::ControlFlow::Continue(()),
+                                    false => std::ops::ControlFlow::Break(()),
+                                })
+                            },
+                        )?;
+                        Ok(only_system)
                     })
                     .await?
                 {
@@ -660,7 +681,10 @@ impl Local {
                         .await
                         .map_err(|err| error("model.claude", &err.to_string()))?;
                 }
-                let window = context_pressure::effective_input_window(&resolved.resolved.info);
+                let window = context_pressure::effective_input_window(
+                    &resolved.resolved.info,
+                    self.output_reserve(&current, &resolved.model.route.id),
+                );
                 let budget = window - self.0.services.compaction.context_safety_margin_tokens;
                 if window > 0 && budget <= 0 {
                     return Err(IngressError::Compaction(
@@ -685,13 +709,23 @@ impl Local {
                 ));
             }
             if let Some(budget) = budget {
-                let checked = self.check_model_switch(&session, target, budget).await?;
+                let checked = self
+                    .check_model_switch(&session, target, budget, false)
+                    .await?;
                 if matches!(checked, model_switch::Outcome::Blocked(_))
                     && !self
-                        .compact_for_switch(&session, target, budget, admission.as_ref())
+                        .compact_for_switch(
+                            &session,
+                            target,
+                            budget,
+                            admission.as_ref(),
+                            &_boundary,
+                        )
                         .await?
                 {
-                    return Ok(checked);
+                    return self
+                        .check_model_switch(&session, target, budget, true)
+                        .await;
                 }
             }
             let _transition = coordinator.transition(id).now_or_never().ok_or_else(|| {
@@ -829,39 +863,22 @@ impl Local {
         session: &session::Info,
         target: &model_schema::Ref,
         budget: i64,
+        exact: bool,
     ) -> Result<model_switch::Outcome, IngressError> {
         let (session, target) = (session.clone(), target.clone());
         self.read_ingress(move |local| {
-            let history = local
-                .0
-                .services
-                .store
-                .model_history(&session.id)?
-                .into_iter()
-                .map(|entry| match entry.message {
-                    session_message::Info::User(mut user) => {
-                        user.files = None;
-                        session_message::Info::User(user)
-                    }
-                    message => message,
-                })
-                .collect::<Vec<_>>();
-            let lowered = messages::convert(
-                &history,
+            let tokens = model_switch::context_tokens(
+                &local.0.services.store,
+                &session.id,
                 &local.0.services.attachments,
-                &messages::Replay {
-                    model: target.clone(),
-                    metadata_key: String::new(),
-                    accounts: Default::default(),
-                    states: Default::default(),
-                    cache_shared_context: false,
-                },
-                None,
-            );
-            Ok(model_switch::decide(
+                &target,
+                local.uses_antigravity_cli(&target),
+                (!exact).then_some(budget),
+            )?;
+            Ok(model_switch::decide_tokens(
                 session.model.as_ref(),
                 &target,
-                &lowered,
+                tokens,
                 budget,
             ))
         })
@@ -873,14 +890,11 @@ impl Local {
         target: &model_schema::Ref,
         budget: i64,
         admission: Option<&crate::dots::authority::Admission>,
+        guard: &super::super::step_boundary::Guard,
     ) -> Result<bool, IngressError> {
-        let lock = self.ingress_lock(instructions::join(
-            &["compact:".into(), session.id.as_lossless().clone()],
-            "",
-        ));
-        let _guard = lock.lock().await;
         let mut admitted = false;
         loop {
+            let mut own = false;
             if let Some(admission) = admission {
                 admission
                     .validate_async(&self.0.services.store, Some(&session.id))
@@ -895,15 +909,25 @@ impl Local {
             let job = match active.first() {
                 Some(job) => job.clone(),
                 None => {
-                    if admitted || !self.has_complete_boundary(&session.id).await? {
+                    let boundary = match admitted {
+                        true => None,
+                        false => self.requested_place(&session.id).await?,
+                    };
+                    let Some(boundary) = boundary else {
                         return Ok(false);
-                    }
+                    };
                     let input = || {
                         self.compaction_input(
                             session,
+                            boundary.clone(),
                             None,
-                            session_compaction::Trigger::Mandatory,
-                            budget,
+                            session_compaction::Trigger::Automatic,
+                            compaction_gate::target_input_tokens(budget),
+                            compaction_policy::job_digest(
+                                &self.0.services.compaction,
+                                session.model.as_ref().unwrap_or(target),
+                                "model-switch",
+                            ),
                         )
                     };
                     if self
@@ -921,6 +945,7 @@ impl Local {
                             .await?;
                     }
                     admitted = true;
+                    own = true;
                     self.0
                         .services
                         .store
@@ -928,14 +953,19 @@ impl Local {
                         .await?
                 }
             };
-            if let Some(admission) = admission {
-                admission
+            if let Some(admission) = admission
+                && let Err(failure) = admission
                     .validate_async(&self.0.services.store, Some(&session.id))
-                    .await?;
+                    .await
+            {
+                if own {
+                    self.abandon_compaction(&job).await;
+                }
+                return Err(failure.into());
             }
             let selected = session.model.as_ref().unwrap_or(target);
             if self
-                .run_compaction(session, selected, &job, None)
+                .run_compaction(session, selected, &job, Some(guard.clone()))
                 .await?
                 .status
                 .as_str()
@@ -944,7 +974,12 @@ impl Local {
                 return Ok(false);
             }
             if self
-                .check_model_switch(&self.require_session(&session.id).await?, target, budget)
+                .check_model_switch(
+                    &self.require_session(&session.id).await?,
+                    target,
+                    budget,
+                    false,
+                )
                 .await?
                 == model_switch::Outcome::Switched
             {
@@ -957,10 +992,145 @@ impl Local {
         id: &session::Id,
         job_id: Option<session_compaction::Id>,
     ) -> Result<Job, IngressError> {
-        let session = self.require_session(id).await?;
-        if !self.has_complete_boundary(id).await? {
-            return Err(no_compaction_boundary());
+        let place = self.request_place();
+        let (request, job) = self
+            .admit_compaction(id, job_id, false, place.is_some())
+            .await?;
+        if place.is_none() {
+            return match job.status.as_str() {
+                Some("pending" | "running") => Err(too_many_requests()),
+                _ => Ok(job),
+            };
         }
+        self.settle_compaction(id, request, job).await
+    }
+
+    pub async fn compact_admitted(
+        &self,
+        id: &session::Id,
+        job_id: Option<session_compaction::Id>,
+    ) -> Result<(session_compaction::Id, Job), IngressError> {
+        let place = self.request_place();
+        let (request, job) = self
+            .admit_compaction(id, job_id, false, place.is_some())
+            .await?;
+        if matches!(job.status.as_str(), Some("pending" | "running"))
+            && let Some(waiter) =
+                super::super::step_boundary::Keyed::claim(&self.0.settling, job.id.clone())
+        {
+            let place = place.ok_or_else(too_many_requests)?;
+            let (local, id) = (self.clone(), id.clone());
+            let (request, job) = (request.clone(), job.clone());
+            crate::exec::spawn(async move {
+                let _held = (waiter, place);
+                if let Err(failure) = Box::pin(local.settle_compaction(&id, request, job)).await {
+                    tracing::warn!(%failure, "Requested compaction ended without a settled job");
+                }
+            })
+            .detach();
+        }
+        Ok((request, job))
+    }
+
+    fn request_place(&self) -> Option<super::super::step_boundary::Place> {
+        super::super::step_boundary::for_client(&self.0.services.store.client)
+            .free_place(super::super::step_boundary::Class::Request)
+    }
+
+    async fn settle_compaction(
+        &self,
+        id: &session::Id,
+        request: session_compaction::Id,
+        mut job: Job,
+    ) -> Result<Job, IngressError> {
+        let mut renewals = 0;
+        loop {
+            let ready = async {
+                let session = self.require_session(id).await?;
+                let selected = self.compaction_model(&session).await?;
+                Ok::<_, IngressError>((session, selected))
+            };
+            let (session, selected) = match ready.await {
+                Ok(ready) => ready,
+                Err(failure) => {
+                    self.abandon_compaction(&job).await;
+                    return Err(failure);
+                }
+            };
+            job = Box::pin(self.run_compaction(&session, &selected, &job, None)).await?;
+            if !compaction_job::superseded(&job) || renewals == MAX_COMPACTION_RENEWALS {
+                return Ok(job);
+            }
+            renewals += 1;
+            match self
+                .admit_compaction(id, Some(request.clone()), true, true)
+                .await
+            {
+                Ok((_, renewed)) if renewed.id != job.id => job = renewed,
+                Ok(_) | Err(IngressError::Compaction(_) | IngressError::Invalid(_)) => {
+                    return Ok(job);
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
+    }
+
+    async fn compaction_model(
+        &self,
+        session: &session::Info,
+    ) -> Result<model_schema::Ref, IngressError> {
+        if let Some(model) = &session.model {
+            return Ok(model.clone());
+        }
+        self.read_ingress(|local| {
+            let saved = local
+                .0
+                .services
+                .credentials
+                .all()
+                .map_err(|error| IngressError::Invalid(error.to_string()))?;
+            local
+                .0
+                .services
+                .models
+                .catalog()
+                .default_selection(&saved)
+                .ok_or_else(|| {
+                    IngressError::Compaction(compaction_job::CompactionError::Conflict {
+                        id: None,
+                        message: "Selected model unavailable".into(),
+                    })
+                })
+        })
+        .await
+    }
+
+    async fn admit_compaction(
+        &self,
+        id: &session::Id,
+        job_id: Option<session_compaction::Id>,
+        renew: bool,
+        placed: bool,
+    ) -> Result<(session_compaction::Id, Job), IngressError> {
+        let session = self.require_session(id).await?;
+        let store = &self.0.services.store;
+        if !renew
+            && let Some(request) = &job_id
+            && let Some(job) = store.compaction_requested(id, request).await?
+        {
+            return Ok((request.clone(), job));
+        }
+        if !placed {
+            return Err(too_many_requests());
+        }
+        let boundary = self
+            .requested_place(id)
+            .await?
+            .ok_or_else(no_compaction_boundary)?;
+        let request = match job_id {
+            Some(request) => request,
+            None => compaction_job::new_id()?,
+        };
         let conflict = |message: String| {
             IngressError::Compaction(compaction_job::CompactionError::Conflict {
                 id: None,
@@ -977,12 +1147,8 @@ impl Local {
                     .map_err(|error| IngressError::Invalid(error.to_string()))
             })
             .await?;
-        let selected = session
-            .model
-            .clone()
-            .or_else(|| self.0.services.models.catalog().default_selection(&saved))
-            .ok_or_else(|| conflict("Selected model unavailable".into()))?;
-        let context = if self.uses_antigravity_cli(&selected) {
+        let selected = self.compaction_model(&session).await?;
+        let (context, route) = if self.uses_antigravity_cli(&selected) {
             let agents = self.0.services.agents.snapshot();
             let agent = agents
                 .resolve(session.agent.as_ref())
@@ -992,7 +1158,14 @@ impl Local {
                 &agent.id,
                 session_message::Id::from_event(&projector::random_event_id()?),
             );
-            Box::pin(self.antigravity_capacity(&selected, &context)).await
+            Box::pin(self.antigravity_capacity(&selected, &context))
+                .await
+                .map(|capacity| {
+                    (
+                        capacity - self.0.services.compaction.output_reserve_tokens(None),
+                        "antigravity-acp".to_string(),
+                    )
+                })
         } else {
             Box::pin(
                 self.resolve_model(
@@ -1004,7 +1177,14 @@ impl Local {
                 ),
             )
             .await
-            .map(|resolved| context_pressure::effective_input_window(&resolved.resolved.info))
+            .map(|resolved| {
+                let route = resolved.model.route.id.clone();
+                let window = context_pressure::effective_input_window(
+                    &resolved.resolved.info,
+                    self.output_reserve(&session, &route),
+                );
+                (window, route)
+            })
         }
         .map_err(|error| match error {
             Error::Runner(error) => conflict(error.message.to_utf8().unwrap_or_default()),
@@ -1025,19 +1205,6 @@ impl Local {
                 },
             ));
         }
-        let target = match policy.advisory {
-            compaction_policy::Advisory::Disabled => hard_cap,
-            compaction_policy::Advisory::Thresholds {
-                consider_percent, ..
-            } => context * consider_percent / 100,
-        }
-        .min(hard_cap)
-        .max(1);
-        let lock = self.ingress_lock(instructions::join(
-            &["compact:".into(), id.as_lossless().clone()],
-            "",
-        ));
-        let _guard = lock.lock().await;
         self.0
             .services
             .store
@@ -1046,61 +1213,56 @@ impl Local {
         let input = self
             .compaction_input(
                 &session,
-                job_id,
+                boundary,
+                Some(request.clone()),
                 session_compaction::Trigger::Manual,
-                target,
+                compaction_gate::target_input_tokens(hard_cap),
+                compaction_policy::job_digest(policy, &selected, &route),
             )
             .await?;
-        let active = self.0.services.store.compaction_pending(id).await?;
-        let job = match active.first() {
-            Some(job) => job.clone(),
-            None => {
-                self.0
-                    .services
-                    .store
-                    .compaction_admit(input, self.0.services.clock.now())
-                    .await?
-            }
-        };
-        Ok(Box::pin(self.run_compaction(
-            &session,
-            &selected,
-            &job,
-            Some(super::compaction::CompactionBudget {
-                context_window: context,
-                ..super::compaction::CompactionBudget::default()
-            }),
-        ))
-        .await?)
+        let job = store
+            .compaction_request(input, renew, self.0.services.clock.now())
+            .await?;
+        Ok((request, job))
     }
-    async fn has_complete_boundary(&self, id: &session::Id) -> Result<bool, IngressError> {
+
+    pub(super) fn output_reserve(&self, session: &session::Info, route: &str) -> i64 {
+        let agents = self.0.services.agents.snapshot();
+        let requested =
+            context_pressure::requested_output_tokens(agents.resolve(session.agent.as_ref()))
+                .filter(|_| !cache_diagnostics::subscription_context(route));
+        self.0.services.compaction.output_reserve_tokens(requested)
+    }
+
+    async fn requested_place(
+        &self,
+        id: &session::Id,
+    ) -> Result<Option<(session_message::Id, i64)>, IngressError> {
         let id = id.clone();
-        self.read_ingress(move |local| Ok(local.latest_complete_boundary(&id)?.is_some()))
+        self.read_ingress(move |local| Ok(local.requested_boundary(&id)?))
             .await
     }
 
     async fn compaction_input(
         &self,
         session: &session::Info,
+        (message, seq): (session_message::Id, i64),
         id: Option<session_compaction::Id>,
         trigger: session_compaction::Trigger,
         budget: i64,
+        config_digest: String,
     ) -> Result<compaction_job::AdmitInput, IngressError> {
         let owner = session.id.clone();
-        let (message, seq, revision) = self
+        let revision = self
             .read_ingress(move |local| {
-                let (message, seq) = local
-                    .latest_complete_boundary(&owner)?
-                    .ok_or_else(no_compaction_boundary)?;
-                let revision = local
+                Ok(local
                     .0
                     .services
                     .store
                     .client
                     .snapshot()?
                     .get::<ContextStateTable>(&crate::session::key(owner.as_lossless()))?
-                    .map_or(0, |state| state.revision);
-                Ok((message, seq, revision))
+                    .map_or(0, |state| state.revision))
             })
             .await?;
         Ok(compaction_job::AdmitInput {
@@ -1111,7 +1273,7 @@ impl Local {
             requested_through_seq: seq,
             base_context_revision: revision,
             target_max_input_tokens: budget,
-            config_digest: compaction_policy::admission_digest(&self.0.services.compaction),
+            config_digest,
             pressure: None,
         })
     }
@@ -1587,6 +1749,15 @@ impl Local {
             .await?;
         Ok(())
     }
+}
+
+fn too_many_requests() -> IngressError {
+    IngressError::Compaction(compaction_job::CompactionError::Conflict {
+        id: None,
+        message:
+            "Too many Sessions are waiting to be compacted. Try again when one of them has finished"
+                .into(),
+    })
 }
 
 fn no_compaction_boundary() -> IngressError {

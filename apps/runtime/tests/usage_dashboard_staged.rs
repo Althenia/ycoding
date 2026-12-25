@@ -74,6 +74,7 @@ async fn web_dashboard_local_and_utc_reports_prepare_from_synthetic_usage() {
                     prompt_cache_key: "samplekey".into(),
                     usage_reported: Some(1),
                     cache_read_reported: Some(1),
+                    cache_write_reported: None,
                     tokens: Document::new(
                         parse_json(
                             r#"{"input":5,"output":2,"reasoning":0,"cache":{"read":3,"write":0}}"#,

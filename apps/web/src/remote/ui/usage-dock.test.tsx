@@ -78,6 +78,17 @@ test("7-day and 4-week series aggregate real daily input, output and cost withou
   expect(niceAxisCeiling(145.5, "cost")).toBe(150)
 })
 
+test("the axis fits small spend and small token counts, so their bars can be seen", () => {
+  expect(niceAxisCeiling(0.15, "cost")).toBeCloseTo(0.15, 10)
+  expect(niceAxisCeiling(0.004, "cost")).toBeCloseTo(0.004, 10)
+  expect(niceAxisCeiling(7.2, "cost")).toBe(8)
+  expect(niceAxisCeiling(1, "tokens")).toBe(2)
+  expect(niceAxisCeiling(3_500, "tokens")).toBe(4_000)
+  expect(niceAxisCeiling(96_000, "tokens")).toBe(100_000)
+  const small = buildUsageDockSeries({ ...dailyReport, rows: [makeRow("2026-12-19", 900, 100, 0.15)] }, "7d", "cost", now, "UTC")
+  expect(Math.max(...small.bars.map((bar) => bar.value)) / small.axisLimit).toBeGreaterThan(0.9)
+})
+
 test("project rows come only from real project report rows and never fabricate percentage splits", () => {
   expect(usageDockProjectRows(undefined, "tokens")).toEqual([])
   const rows = usageDockProjectRows(projectReport, "cost")
@@ -299,4 +310,13 @@ test("partial pricing tracks exact priced and unpriced request counts without am
 test("a Global aggregate is not a project and a real project keeps its opaque key", () => {
   const rows = [{ ...makeRow("global", 123, 100, 2), label: "Every workspace" }, { ...makeRow("opaque::team/7", 10, 20, 3), label: "Studio" }]
   expect(usageDockProjectRows({ ...projectReport, rows }, "tokens").map(row => [row.key, row.label])).toEqual([["opaque::team/7", "Studio"]])
+})
+
+test("spend made outside any project shows under By project as a figure that opens nothing", () => {
+  const outside = { ...projectReport, rows: [{ ...makeRow("global", 900, 100, 0.15), label: "Global (no project)" }] }
+  const html = renderDock({ initialRange: "7d", initialMetric: "cost", dailyReport, projectReport: outside, providers: [], now, timeZone: "UTC" })
+  expect(html).toContain("Outside a project")
+  expect(html).toContain("$0.15")
+  expect(html).not.toContain("No project usage rows")
+  expect(html).not.toContain('class="usage-dock__project-btn"')
 })

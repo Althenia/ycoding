@@ -17,6 +17,30 @@ pub(super) struct RecallEntry {
 
 const LISTED: usize = 200;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpui_host) enum RecallPage {
+    #[default]
+    Newest,
+    Oldest,
+    Before(String),
+    From(String),
+}
+
+type Listed<'a> = (
+    usize,
+    &'a std::sync::Arc<serde_json::Value>,
+    &'a str,
+    recall::Summary,
+);
+
+fn listed_receipt((index, notice): (usize, &TranscriptNotice)) -> Option<Listed<'_>> {
+    let TranscriptNotice::Recall(record) = notice else {
+        return None;
+    };
+    let id = record["id"].as_str().filter(|id| !id.is_empty())?;
+    Some((index, record, id, recall::listed(record)?))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum RecallState {
     Loading,
@@ -29,6 +53,8 @@ pub(super) enum RecallState {
         left_out: bool,
         incomplete: bool,
         loading: bool,
+        older: Option<RecallPage>,
+        newer: Option<RecallPage>,
     },
 }
 
@@ -70,7 +96,7 @@ fn owning_turn(messages: &[ui::Message], created: f64) -> (Option<usize>, Option
     }
 }
 
-pub(super) fn collect_recall(state: &State) -> RecallState {
+pub(super) fn collect_recall(state: &State, page: &RecallPage) -> RecallState {
     let Some(session_id) = state.chat.selected_session.as_deref() else {
         return RecallState::Unloaded;
     };
@@ -89,25 +115,68 @@ pub(super) fn collect_recall(state: &State) -> RecallState {
     let messages = view::displayable(&state.chat.transcript, &state.connection)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let mut left_out = crate::workspace::marked(notices, "olderLeftOut");
+    let left_out = crate::workspace::marked(notices, "olderLeftOut");
     let incomplete = crate::workspace::has_gap(notices);
     let loading = crate::workspace::marked(notices, "loading");
     let mut entries = Vec::new();
     let receipts = notices.partition_point(|notice| matches!(notice, TranscriptNotice::Recall(_)));
-    for notice in notices[..receipts].iter().rev() {
-        let TranscriptNotice::Recall(record) = notice else {
-            continue;
-        };
-        let Some(summary) = recall::listed(record) else {
-            continue;
-        };
-        let Some(id) = record["id"].as_str().filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        if entries.len() == LISTED {
-            left_out = true;
-            break;
+    let receipts = &notices[..receipts];
+    let at = |id: &str| {
+        receipts.iter().position(
+            |notice| matches!(notice, TranscriptNotice::Recall(record) if record["id"] == id),
+        )
+    };
+    let forward = match page {
+        RecallPage::Oldest => Some(0),
+        RecallPage::From(id) => at(id),
+        RecallPage::Newest | RecallPage::Before(_) => None,
+    };
+    let listed = match forward {
+        Some(start) => receipts
+            .iter()
+            .enumerate()
+            .skip(start)
+            .filter_map(listed_receipt)
+            .take(LISTED)
+            .collect::<Vec<_>>(),
+        None => {
+            let end = match page {
+                RecallPage::Before(id) => at(id).unwrap_or(receipts.len()),
+                _ => receipts.len(),
+            };
+            let mut listed = receipts[..end]
+                .iter()
+                .enumerate()
+                .rev()
+                .filter_map(listed_receipt)
+                .take(LISTED)
+                .collect::<Vec<_>>();
+            listed.reverse();
+            listed
         }
+    };
+    let older = listed
+        .first()
+        .filter(|first| {
+            receipts[..first.0]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(listed_receipt)
+                .is_some()
+        })
+        .map(|first| RecallPage::Before(first.2.to_owned()));
+    let newer = listed
+        .last()
+        .and_then(|last| {
+            receipts
+                .iter()
+                .enumerate()
+                .skip(last.0 + 1)
+                .find_map(listed_receipt)
+        })
+        .map(|next| RecallPage::From(next.2.to_owned()));
+    for (_, record, id, summary) in listed {
         let created = record["created"].as_f64().unwrap_or(0.0);
         let items = record["data"]["items"]
             .as_array()
@@ -157,6 +226,8 @@ pub(super) fn collect_recall(state: &State) -> RecallState {
             left_out,
             incomplete,
             loading: loading && !stale,
+            older,
+            newer,
         }
     }
 }
@@ -216,26 +287,18 @@ pub(super) fn render(
     state: &State,
     expanded: &[String],
     withheld_open: &[String],
+    page: &RecallPage,
     buttons: &ToolControls,
 ) -> AnyElement {
     let palette = buttons.palette;
     let mut body = column().gap_3();
 
-    match collect_recall(state) {
+    match collect_recall(state, page) {
         RecallState::Loading => {
             body = body.child(card(palette).child("Reading Cue & Recall history…"));
         }
         RecallState::Failed(error) => {
-            body = body.child(
-                card(palette)
-                    .child(status_badge("Read failed", palette.danger_ink, palette))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(rgb(palette.danger_ink))
-                            .child(view::safe_text(&error)),
-                    ),
-            );
+            body = body.child(read_failed(&error, palette));
         }
         RecallState::Unloaded => {
             body = body.child(
@@ -263,6 +326,8 @@ pub(super) fn render(
             left_out,
             incomplete,
             loading,
+            older,
+            newer,
         } => {
             for note in gap_notes(loading, incomplete, left_out) {
                 body = body.child(
@@ -277,22 +342,28 @@ pub(super) fn render(
             }
             let total_injected: usize = entries.iter().map(|entry| entry.injected_count).sum();
             let total_withheld: usize = entries.iter().map(|entry| entry.withheld_count).sum();
+            let paged = older.is_some() || newer.is_some();
             let session = state
                 .chat
                 .session
                 .as_ref()
                 .map_or_else(|| "Session".to_owned(), |row| view::safe_text(&row.title));
             body = body.child(
-                card(palette)
+                column()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(rgb(palette.divider))
                     .child(
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.ink))
-                            .child(if total_injected == 1 {
-                                "1 source recalled".to_owned()
-                            } else {
-                                format!("{total_injected} sources recalled")
+                            .child(match (total_injected, paged) {
+                                (1, false) => "1 source recalled".to_owned(),
+                                (count, false) => format!("{count} sources recalled"),
+                                (count, true) => {
+                                    format!("{count} sources recalled on this page")
+                                }
                             }),
                     )
                     .child(
@@ -310,9 +381,39 @@ pub(super) fn render(
                     }),
             );
 
+            if paged {
+                let turn = |id: &str, label: &str, to: Option<RecallPage>| {
+                    buttons.action_id(
+                        id.into(),
+                        label,
+                        to.is_some(),
+                        Event::RecallPage(to.unwrap_or_default()),
+                    )
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(turn(
+                            "recall-oldest",
+                            "Oldest",
+                            older.as_ref().map(|_| RecallPage::Oldest),
+                        ))
+                        .child(turn("recall-older", "Older", older.clone()))
+                        .child(turn("recall-newer", "Newer", newer.clone()))
+                        .child(turn(
+                            "recall-newest",
+                            "Newest",
+                            newer.as_ref().map(|_| RecallPage::Newest),
+                        )),
+                );
+            }
+
             for entry in entries {
                 let show_withheld = withheld_open.iter().any(|id| id == &entry.id);
-                let mut item_card = card(palette)
+                let mut item_card = column()
+                    .gap_2()
                     .id(format!("recall-card-{}", entry.id))
                     .debug_selector({
                         let id = format!("recall-card-{}", entry.id);
@@ -343,14 +444,14 @@ pub(super) fn render(
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.ink))
-                                    .child(view::safe_text(&entry.title)),
+                                    .child(heard_line(view::safe_text(&entry.title))),
                             ),
                     )
                     .child(
                         shell::mono()
                             .text_size(px(11.5))
                             .text_color(rgb(palette.tertiary_ink))
-                            .child(view::safe_text(&entry.meta)),
+                            .child(heard_line(view::safe_text(&entry.meta))),
                     );
                 item_card = item_card.child(head);
 
@@ -396,9 +497,10 @@ pub(super) fn render(
                 for (index, (title, rows)) in sources.into_iter().enumerate() {
                     let key = format!("{}#{index}", entry.id);
                     let open = expanded.iter().any(|id| id == &key || id == &entry.id);
+                    let mut source = card(palette);
                     if !title.is_empty() {
                         let (text, name) = source_line(&title, open);
-                        details_col = details_col.child(buttons.disclosure_id(
+                        source = source.child(buttons.disclosure_id(
                             format!("recall-source-{key}"),
                             text,
                             name,
@@ -408,26 +510,29 @@ pub(super) fn render(
                     }
                     if open || title.is_empty() {
                         for (label, value) in rows {
-                            details_col = details_col.child(
+                            source = source.child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .gap_2()
-                                    .child(
+                                    .child(crate::gpui_view::says(
                                         shell::mono()
                                             .text_size(px(11.5))
-                                            .text_color(rgb(palette.tertiary_ink))
-                                            .child(view::safe_text(&label)),
-                                    )
-                                    .child(
+                                            .text_color(rgb(palette.tertiary_ink)),
+                                        gpui::Role::Label,
+                                        view::safe_text(&label),
+                                    ))
+                                    .child(crate::gpui_view::says(
                                         shell::mono()
                                             .text_size(px(11.5))
-                                            .text_color(rgb(palette.secondary_ink))
-                                            .child(view::safe_text(&value)),
-                                    ),
+                                            .text_color(rgb(palette.secondary_ink)),
+                                        gpui::Role::Label,
+                                        view::safe_text(&value),
+                                    )),
                             );
                         }
                     }
+                    details_col = details_col.child(source);
                 }
                 if let Some(value) = withheld {
                     let text = format!(
@@ -450,7 +555,13 @@ pub(super) fn render(
         }
     }
 
-    body.into_any_element()
+    body.child(div().flex().child(buttons.action_id(
+        "recall-view-context".into(),
+        "View context",
+        true,
+        Event::ViewContext,
+    )))
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -463,9 +574,10 @@ mod tests {
         let marker = |name: &str| {
             TranscriptNotice::Recall(std::sync::Arc::new(serde_json::json!({name: true})))
         };
-        let notes = |rows: Vec<TranscriptNotice>| match collect_recall(&state_with_history(
-            Read::Ready(rows),
-        )) {
+        let notes = |rows: Vec<TranscriptNotice>| match collect_recall(
+            &state_with_history(Read::Ready(rows)),
+            &RecallPage::Newest,
+        ) {
             RecallState::Ready {
                 loading,
                 incomplete,
@@ -484,8 +596,36 @@ mod tests {
         );
         assert!(notes(vec![receipt()]).is_empty());
         assert_eq!(
-            collect_recall(&state_with_history(Read::Ready(vec![marker("loading")]))),
+            collect_recall(
+                &state_with_history(Read::Ready(vec![marker("loading")])),
+                &RecallPage::Newest
+            ),
             RecallState::Loading
+        );
+    }
+
+    #[test]
+    fn the_sheet_tells_empty_unavailable_reconnected_and_other_sessions_apart() {
+        let receipt = || TranscriptNotice::Recall(std::sync::Arc::new(sample_recall()));
+        let read = |notices| collect_recall(&state_with_history(notices), &RecallPage::Newest);
+        assert_eq!(read(Read::Ready(Vec::new())), RecallState::Empty);
+        assert_eq!(read(Read::Loading), RecallState::Loading);
+        assert_eq!(
+            read(Read::Failed("connection closed".into())),
+            RecallState::Failed("connection closed".into())
+        );
+        assert_eq!(read(Read::Unavailable), RecallState::Unloaded);
+        let mut reconnected = state_with_history(Read::Ready(vec![receipt()]));
+        reconnected.connection.generation = 3;
+        assert_eq!(
+            collect_recall(&reconnected, &RecallPage::Newest),
+            RecallState::Unloaded
+        );
+        let mut other = state_with_history(Read::Ready(vec![receipt()]));
+        other.chat.selected_session = Some("ses_2".into());
+        assert_eq!(
+            collect_recall(&other, &RecallPage::Newest),
+            RecallState::Unloaded
         );
     }
 
@@ -501,7 +641,7 @@ mod tests {
                 TranscriptNotice::Recall(std::sync::Arc::new(record))
             })
         };
-        let notes = |state: &State| match collect_recall(state) {
+        let notes = |state: &State| match collect_recall(state, &RecallPage::Newest) {
             RecallState::Ready {
                 loading,
                 incomplete,
@@ -520,10 +660,7 @@ mod tests {
             .chain(receipts(LISTED + 1))
             .collect();
         assert_eq!(listed(overfull), ["Older recalls are still loading."]);
-        assert_eq!(
-            listed(receipts(LISTED + 1).collect()),
-            ["Older recalls are not listed here."]
-        );
+        assert!(listed(receipts(LISTED + 1).collect()).is_empty());
         assert!(listed(receipts(LISTED).collect()).is_empty());
         let full_with_gap = std::iter::once(marker("incomplete"))
             .chain(receipts(LISTED))
@@ -540,6 +677,70 @@ mod tests {
             pid: 1,
         };
         assert!(notes(&disconnected).is_empty());
+    }
+
+    #[test]
+    fn the_sheet_of_a_long_session_reaches_every_entry_from_either_end() {
+        let rows = |count: usize| {
+            state_with_history(Read::Ready(
+                (0..count)
+                    .map(|index| {
+                        let mut record = sample_recall();
+                        record["id"] = format!("rec_{index:04}").into();
+                        record["created"] = (index + 100).into();
+                        TranscriptNotice::Recall(std::sync::Arc::new(record))
+                    })
+                    .collect(),
+            ))
+        };
+        let read = |state: &State, page: &RecallPage| match collect_recall(state, page) {
+            RecallState::Ready {
+                entries,
+                older,
+                newer,
+                left_out,
+                ..
+            } => {
+                assert!(!left_out);
+                let ids = entries
+                    .into_iter()
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>();
+                (ids, older, newer)
+            }
+            other => panic!("expected a list, got {other:?}"),
+        };
+        let ids = |range: std::ops::Range<usize>| {
+            range
+                .map(|index| format!("rec_{index:04}"))
+                .collect::<Vec<_>>()
+        };
+        let state = rows(650);
+        let (newest, older, newer) = read(&state, &RecallPage::Newest);
+        assert_eq!(newest, ids(450..650));
+        assert!(older.is_some() && newer.is_none());
+
+        let (mut walked, older, mut newer) = read(&state, &RecallPage::Oldest);
+        assert_eq!(walked, ids(0..200));
+        assert!(older.is_none());
+        while let Some(page) = newer {
+            let (next, _, after) = read(&state, &page);
+            walked.extend(next);
+            newer = after;
+        }
+        assert_eq!(walked, ids(0..650));
+
+        let (mut walked, mut older, _) = read(&state, &RecallPage::Newest);
+        while let Some(page) = older {
+            let (previous, before, _) = read(&state, &page);
+            walked.splice(0..0, previous);
+            older = before;
+        }
+        assert_eq!(walked, ids(0..650));
+
+        let held = read(&state, &RecallPage::Newest).1.unwrap();
+        assert_eq!(read(&rows(650), &held).0, ids(250..450));
+        assert_eq!(read(&rows(651), &held).0, ids(250..450));
     }
 
     #[test]
@@ -563,7 +764,7 @@ mod tests {
         let state = state_with_history(Read::Ready(vec![TranscriptNotice::Recall(
             std::sync::Arc::new(record),
         )]));
-        match collect_recall(&state) {
+        match collect_recall(&state, &RecallPage::Newest) {
             RecallState::Ready { entries, .. } => {
                 assert_eq!(entries[0].title, "Nothing shown: no space");
             }
@@ -686,7 +887,7 @@ mod tests {
         let state = state_with_history(Read::Ready(vec![TranscriptNotice::Recall(
             std::sync::Arc::new(sample_recall()),
         )]));
-        match collect_recall(&state) {
+        match collect_recall(&state, &RecallPage::Newest) {
             RecallState::Ready { entries, stale, .. } => {
                 assert!(!stale);
                 assert_eq!(entries.len(), 1);
@@ -702,13 +903,47 @@ mod tests {
             other => panic!("expected Ready, got {other:?}"),
         }
         assert_eq!(
-            collect_recall(&state_with_history(Read::Loading)),
+            collect_recall(&state_with_history(Read::Loading), &RecallPage::Newest),
             RecallState::Loading
         );
         assert_eq!(
-            collect_recall(&state_with_history(Read::Ready(Vec::new()))),
+            collect_recall(
+                &state_with_history(Read::Ready(Vec::new())),
+                &RecallPage::Newest
+            ),
             RecallState::Empty
         );
+    }
+
+    #[gpui::test]
+    fn an_unreadable_recall_history_is_read_out(cx: &mut gpui::TestAppContext) {
+        let state = state_with_history(Read::Failed(
+            "The Cue & Recall history could not be read".into(),
+        ));
+        struct View {
+            state: State,
+        }
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                render(
+                    &self.state,
+                    &[],
+                    &[],
+                    &RecallPage::Newest,
+                    &ToolControls {
+                        palette: presentation::shell_palette("dark", true),
+                        emit: Rc::new(|_| {}),
+                    },
+                )
+            }
+        }
+        crate::gpui_view::spoken_log::take();
+        let (_, cx) = cx.add_window_view(move |_, _| View { state });
+        cx.run_until_parked();
+        let names = crate::gpui_view::spoken_log::names();
+        for text in ["Read failed", "The Cue & Recall history could not be read"] {
+            assert!(names.iter().any(|name| name == text), "{names:?}");
+        }
     }
 
     #[gpui::test]
@@ -725,6 +960,7 @@ mod tests {
                     &self.state,
                     &["rec_1".into()],
                     &[],
+                    &RecallPage::Newest,
                     &ToolControls {
                         palette: presentation::shell_palette("dark", true),
                         emit: Rc::new(|_| {}),
@@ -740,7 +976,41 @@ mod tests {
         assert!(cx.debug_bounds("recall-jump-rec_1").is_some());
         let details = cx.debug_bounds("recall-details-rec_1").unwrap();
         let source = cx.debug_bounds("recall-source-rec_1#1").unwrap();
-        assert_eq!(source.left(), details.left());
+        assert_eq!(source.left(), details.left() + px(17.));
         assert!(source.size.width < details.size.width);
+    }
+
+    #[gpui::test]
+    fn recall_entries_are_heard_with_their_values(cx: &mut gpui::TestAppContext) {
+        let state = state_with_history(Read::Ready(vec![TranscriptNotice::Recall(
+            std::sync::Arc::new(sample_recall()),
+        )]));
+        struct View {
+            state: State,
+        }
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::gpui_view::spoken_log::take();
+                render(
+                    &self.state,
+                    &["rec_1".into()],
+                    &[],
+                    &RecallPage::Newest,
+                    &ToolControls {
+                        palette: presentation::shell_palette("dark", true),
+                        emit: Rc::new(|_| {}),
+                    },
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(move |_, _| View { state });
+        cx.run_until_parked();
+        let names = crate::gpui_view::spoken_log::names();
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains("matched Geist weight")),
+            "{names:?}"
+        );
     }
 }

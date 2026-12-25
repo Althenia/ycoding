@@ -1048,6 +1048,69 @@ mod continuation {
         );
     }
 
+    struct TurningSteer {
+        usual: ScriptedSteer,
+        turns: Mutex<usize>,
+    }
+
+    impl Steer for TurningSteer {
+        fn steer(&self, request: SteerRequest) -> SteerFuture<'_> {
+            self.usual.steer(request)
+        }
+
+        fn unstick(&self, _: SteerRequest) -> SteerFuture<'_> {
+            *self.turns.lock().unwrap() += 1;
+            Box::pin(async {
+                SteerDecision::parse(
+                    "KIND: change_strategy\nDIRECTIVE: Try the other approach now.",
+                )
+            })
+        }
+    }
+
+    #[compio::test]
+    async fn a_goal_repeating_itself_gets_one_new_direction_and_then_stops_repeating() {
+        let store = support::store();
+        let autonomy = Service::new(store.client());
+        let sessions = store::Service::new(store.client());
+        autonomy
+            .set_goal(&id("ses_one"), goal("Ship adaptive steering"))
+            .await
+            .unwrap();
+        let repeated = Some("KIND: continue\nFOCUS: run checks\nDIRECTIVE: Run cargo test.");
+        let steer = TurningSteer {
+            usual: ScriptedSteer::new(vec![repeated; 5]),
+            turns: Mutex::new(0),
+        };
+        for (attempt, sent, turns, iteration) in [
+            (1, Some("Run cargo test."), 0, 1),
+            (2, Some("Run cargo test."), 0, 2),
+            (3, Some("Try the other approach now."), 1, 3),
+            (4, None, 1, 3),
+            (5, None, 1, 3),
+        ] {
+            let continuation =
+                continue_goal(&autonomy, &sessions, &steer, &id("ses_one"), None, false)
+                    .await
+                    .unwrap();
+            assert_eq!(continuation.is_some(), sent.is_some(), "attempt {attempt}");
+            if let (Some(continuation), Some(sent)) = (continuation, sent) {
+                assert!(
+                    stringify_json(&continuation.pending.data).contains(sent),
+                    "attempt {attempt}"
+                );
+            }
+            assert_eq!(*steer.turns.lock().unwrap(), turns, "attempt {attempt}");
+            let current = autonomy.get(&id("ses_one")).unwrap().goal.unwrap();
+            assert!(current.is_active(), "attempt {attempt}");
+            assert_eq!(current.iteration, iteration, "attempt {attempt}");
+        }
+        assert_eq!(
+            autonomy.get(&id("ses_one")).unwrap().goal.unwrap().phase(),
+            GoalPhase::Stalled
+        );
+    }
+
     #[compio::test]
     async fn paired_replay_unchanged_evidence_suppresses_loops_and_user_clarification_realigns() {
         let store = support::store();

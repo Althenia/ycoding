@@ -137,6 +137,7 @@ impl Service {
             .into_iter()
             .map(|entry| entry.message)
             .collect::<Vec<_>>();
+        let assistants = super::provider_request::assistants(&history);
         let store = self.store.clone();
         let owner = id.clone();
         let account = resolved.account_identity.clone();
@@ -145,7 +146,7 @@ impl Service {
         let lookup = super::read_pipeline::read_rows(move || {
             let accounts = account
                 .as_deref()
-                .map(|digest| store.provider_accounts(&owner, digest))
+                .map(|digest| store.provider_accounts(&owner, digest, &assistants))
                 .transpose()?
                 .unwrap_or_default();
             let states = store.provider_states(&owner, &provider, &model, &accounts)?;
@@ -173,7 +174,6 @@ impl Service {
             messages.push(llm::Message::system(preview.update));
         }
         messages.push(llm::Message::user(prompt));
-        let permissions = super::instruction_assembly::tool_permissions(agent, &ceiling);
         let system = system_with_paths(
             agent,
             &self.models.models.catalog(),
@@ -189,7 +189,7 @@ impl Service {
                 .and_then(|context| context.system_prompt_paths.as_ref()),
         )
         .map_err(|error| Error::Model(error.to_string()))?;
-        let request = helper::request(&session, &resolved, &permissions, system, messages);
+        let request = helper::request(&session, &resolved, system, messages);
         let mut context = Context::new(
             id.as_lossless().as_str().unwrap_or_default(),
             agent.id.as_str().unwrap_or_default(),
@@ -203,12 +203,14 @@ impl Service {
         let mut request = helper::request(
             &session,
             &resolved,
-            &permissions,
             transformed.system,
             transformed.messages,
         );
         request.tools.clear();
         request.tool_choice = Some(llm::ToolChoice::None);
+        super::prompt_cache::without_writes(&mut request);
+        let tokens = super::compaction_gate::estimated_provider_input_tokens(&request);
+        request.fit_output(tokens).map_err(Error::Provider)?;
         let response = futures_util::select_biased! { _ = cancellation.cancelled().fuse() => return Err(Error::Cancelled), response = self.executor.generate(&request).fuse() => response.map_err(Error::Provider)? };
         Ok(LosslessString::from_utf16(
             response

@@ -534,6 +534,32 @@ pub(crate) fn list_panel(app: &App, select: &Select, size: (usize, usize)) -> Pa
             });
         }
     }
+    let mut room = room;
+    if !options.is_empty()
+        && filter.trim().is_empty()
+        && options.iter().all(|option| option.category != "Archived")
+    {
+        room = dialog::bounded_height(size.1, panel.lines.len() + 7);
+        panel.lines.extend([
+            blank(),
+            dialog::row(
+                width,
+                vec![(
+                    4,
+                    crate::chrome::small_caps("Archived"),
+                    style(LABEL, PANEL, true),
+                )],
+            ),
+            dialog::row(
+                width,
+                vec![(
+                    4,
+                    "No archived threads.".into(),
+                    style(SUBDUED, PANEL, false),
+                )],
+            ),
+        ]);
+    }
     let key_color = if options.is_empty() { SUBDUED } else { TEXT };
     let mut hint_cells = Vec::new();
     let mut at = 6;
@@ -2008,7 +2034,7 @@ fn pluralized_activity(bucket: &str, singular: &str, count: usize) -> (String, S
     match bucket {
         "mcp" => ("MCP tools".into(), format!("{count} calls")),
         "tool" => ("Tool calls".into(), format!("{count} calls")),
-        "reasoning" => ("Reasoning".into(), format!("{count} steps")),
+        "reasoning" => ("Reasoning".into(), crate::sheet_view::plural(count, "step")),
         "search" => ("Web searches".into(), format!("{count} queries")),
         _ => (singular.to_owned(), format!("×{count}")),
     }
@@ -2717,6 +2743,7 @@ mod tests {
             panel_text.contains(&crate::chrome::small_caps("Pinned")),
             "{panel_text}"
         );
+        assert!(panel_text.contains("No archived threads."), "{panel_text}");
         assert!(panel_text.contains("ctrl+f"), "{panel_text}");
         assert!(panel_text.contains("ctrl+a"), "{panel_text}");
 

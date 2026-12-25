@@ -4,8 +4,8 @@ use crate::instructions::{self, Error, Observed, Source};
 pub use context::Context;
 use std::collections::BTreeMap;
 use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonObject, JsonPath, JsonValue, LosslessString, ObjectDecoder,
-    ObjectEncoder, domain, instruction, session, session_message,
+    DomainDecode, DomainEncode, JsonObject, JsonValue, LosslessString, ObjectEncoder, domain,
+    instruction, session, session_message,
 };
 use ycoding_store::{
     Snapshot,
@@ -172,7 +172,7 @@ impl Service {
         let event_id = projector::random_event_id()?;
         self.client
             .submit(move |tx| {
-                let state = instruction_state::current(tx, &observation.session_id)?;
+                let state = instruction_state::stored_or_current(tx, &observation.session_id)?;
                 let current = state
                     .as_ref()
                     .map(|state| state.current_values.domain())
@@ -304,11 +304,9 @@ fn assemble_state(
     let mut current = initial.clone();
     let mut updates = Vec::new();
     for event in instruction_state::updates(snapshot, id, state.epoch_start)? {
-        let path = JsonPath::default();
-        let delta: instruction::Delta = ObjectDecoder::new(&event.data, &path)
-            .map_err(projector::record_error)?
-            .field("delta")
-            .map_err(projector::record_error)?;
+        let Some(delta) = instruction_state::readable_delta(&event) else {
+            continue;
+        };
         let delta = dereference_delta(snapshot, &delta, &BTreeMap::new())?;
         let text = instructions::render_update(sources, &current, &delta)?;
         if !text.is_empty() {

@@ -424,6 +424,7 @@ impl Service {
                             before: None,
                             known_head: None,
                             transcript: None,
+                            ..Default::default()
                         },
                     }
                     .encode_to_vec(),

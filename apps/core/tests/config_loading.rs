@@ -1534,6 +1534,47 @@ fn a_settings_entry_that_cannot_be_read_is_named_left_as_it_is_and_never_stops_t
 
 #[cfg(unix)]
 #[test]
+fn a_project_settings_link_to_itself_is_named_and_the_project_still_opens() {
+    use std::os::unix::fs::symlink;
+
+    for name in [
+        "ycoding.json",
+        "ycoding.jsonc",
+        ".ycoding",
+        ".claude",
+        ".agents",
+    ] {
+        let fixture = Fixture::new();
+        let roots = Roots::runtime(&fixture.0.join("home"), &fixture.0, &BTreeMap::new()).unwrap();
+        roots.initialize().unwrap();
+        let project = fixture.0.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let link = project.join(name);
+        symlink(&link, &link).unwrap();
+
+        let configuration = Configuration::load(LoadOptions {
+            directory: project,
+            roots,
+            project: true,
+            file: None,
+            content: None,
+            env: BTreeMap::new(),
+        })
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+
+        assert!(
+            configuration
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.path.as_str() == link.to_str()),
+            "{name}: not named"
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), link, "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_settings_write_never_replaces_a_link_that_leads_nowhere() {
     let fixture = Fixture::new();
     let link = fixture.0.join("ycoding.json");

@@ -15,10 +15,6 @@ use std::{
 };
 use ycoding_schema::{session, session_error, session_message};
 
-pub use crate::resources::decision::workflows::{
-    EventAction, EventTriageInput, EventTriageOutcome, triage_event,
-};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterruptReason {
     User,
@@ -66,6 +62,7 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 pub const DISK_FULL: &str = "store.disk-full";
+pub const FORK_COPYING: &str = "session.fork-copying";
 const STOPPED_ON_DISK_FULL: &str =
     "Stopped: less than 256 MB free on this disk. Free some space, then send again.";
 
@@ -79,6 +76,13 @@ impl From<ycoding_store::Error> for Error {
             ycoding_store::Error::DiskFull => Self::Runner(session_error::Error {
                 r#type: DISK_FULL.into(),
                 message: STOPPED_ON_DISK_FULL.into(),
+            }),
+            ycoding_store::Error::Domain {
+                kind: "fork_copying",
+                message,
+            } => Self::Runner(session_error::Error {
+                r#type: FORK_COPYING.into(),
+                message: message.into(),
             }),
             error => Self::Store(Arc::new(error)),
         }
@@ -284,15 +288,6 @@ impl Coordinator {
             .unwrap_or_else(|error| error.into_inner())
             .entries
             .contains_key(id)
-    }
-
-    pub fn triage_event(
-        &self,
-        id: &session::Id,
-        mut input: EventTriageInput,
-    ) -> EventTriageOutcome {
-        input.active_drain = input.active_drain || self.is_active(id);
-        triage_event(&input)
     }
 
     pub fn active(&self) -> Vec<session::Id> {

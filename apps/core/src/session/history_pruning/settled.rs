@@ -132,8 +132,8 @@ impl Service {
         let client = self.client.clone();
         let owner = id.clone();
         let Some(end) = crate::exec::spawn_blocking(move || {
-            let mut snapshot = client.snapshot()?;
-            terminal(&mut snapshot, owner.as_lossless())
+            let snapshot = client.snapshot()?;
+            terminal(&mut &snapshot, owner.as_lossless())
         })
         .await
         .map_err(|_| Error::WriterPanicked)??
@@ -220,15 +220,15 @@ impl Service {
                     let cursor = after.clone();
                     let shells = shells.clone();
                     crate::exec::spawn_blocking(move || {
-                        let mut snapshot = client.snapshot()?;
-                        if terminal(&mut snapshot, owner.as_lossless())?.is_none_or(|row| {
+                        let snapshot = client.snapshot()?;
+                        if terminal(&mut &snapshot, owner.as_lossless())?.is_none_or(|row| {
                             row.id != end.id || row.seq != end.seq || row.created != end.created
                         }) {
                             return Ok::<_, Error>(Probe::Done);
                         }
                         if pass == Pass::Progress {
                             return probe_event_batch(
-                                &mut snapshot,
+                                &snapshot,
                                 &end,
                                 pass,
                                 false,
@@ -236,16 +236,16 @@ impl Service {
                                 &shells,
                             );
                         }
-                        let Some(floor) = boundary(&mut snapshot, &owner, &end, now, &active())?
+                        let Some(floor) = boundary(&mut &snapshot, &owner, &end, now, &active())?
                         else {
                             return Ok(Probe::Done);
                         };
                         match pass {
                             Pass::Images => {
-                                probe_image_batch(&mut snapshot, &end, floor, cursor.as_ref())
+                                probe_image_batch(&snapshot, &end, floor, cursor.as_ref())
                             }
                             _ => probe_event_batch(
-                                &mut snapshot,
+                                &snapshot,
                                 &end,
                                 pass,
                                 end.created <= now.saturating_sub(DAY),
@@ -353,7 +353,7 @@ impl Service {
 }
 
 fn probe_event_batch(
-    snapshot: &mut Snapshot,
+    snapshot: &Snapshot,
     end: &Event,
     pass: Pass,
     idle: bool,
@@ -422,7 +422,7 @@ fn probe_event_batch(
         bytes = bytes.saturating_add(EventTable::encode(&record)?.len());
         if pass == Pass::Progress
             || is_dispensable(
-                snapshot,
+                &mut { snapshot },
                 &record,
                 idle,
                 admission.is_some_and(|seq| record.seq > seq),
@@ -857,7 +857,7 @@ fn assistant_has_prunable_image(record: &Message) -> Result<bool, Error> {
 }
 
 fn probe_image_batch(
-    snapshot: &mut Snapshot,
+    snapshot: &Snapshot,
     end: &Event,
     floor: i64,
     after: Option<&IndexCursor>,

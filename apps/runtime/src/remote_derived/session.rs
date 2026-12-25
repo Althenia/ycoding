@@ -6,10 +6,10 @@ use crate::{
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use std::{
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 use ycoding_core::{
     regexp::{Budget, RegExp},
@@ -150,7 +150,7 @@ pub async fn economics(
     let selected_ids = selected(&invocation, &request.payload.session_i_ds.items)?;
     let members = selected_members(core, &selected_ids).await?;
     for member in &members {
-        target::check_member(&root, &member.info, true)?;
+        target::check_member(&root, &member.info)?;
     }
 
     let sessions = core.sessions.clone();
@@ -437,7 +437,7 @@ pub async fn side_create(
     let recent = snapshot
         .messages
         .iter()
-        .flat_map(|message| match message {
+        .flat_map(|message| match message.as_ref() {
             session_message::Info::User(message) => {
                 vec![format!("User:\n{}", convert::readable(&message.text))]
             }
@@ -468,6 +468,7 @@ pub async fn side_create(
         },
         request_id: invocation.request_id.clone(),
         remote: invocation.remote,
+        older_peer: invocation.older_peer,
         mcp: None,
         external: invocation.external.clone(),
         cancelled: invocation.cancelled.clone(),
@@ -504,53 +505,107 @@ pub async fn side_create(
     })
 }
 
+const SHELL_LOCATION_LIMIT: usize = 16;
+
+const LOGGED_LIMIT: usize = 256;
+
+type Logged = BTreeSet<(String, &'static str)>;
+
+fn remember(logged: &mut Logged, entry: (String, &'static str)) -> bool {
+    if logged.contains(&entry) {
+        return false;
+    }
+    if logged.len() == LOGGED_LIMIT {
+        logged.pop_first();
+    }
+    logged.insert(entry)
+}
+
+fn leave_out(location: &location::Ref, cause: &'static str) {
+    static LOGGED: Mutex<Logged> = Mutex::new(BTreeSet::new());
+    let key = sha256(&format!(
+        "{}\0{}",
+        convert::readable(location.directory.as_lossless()),
+        location
+            .workspace_id
+            .as_ref()
+            .map(|workspace| convert::readable(workspace.as_lossless()))
+            .unwrap_or_default()
+    ));
+    let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+    if remember(&mut logged, (key, cause)) {
+        tracing::warn!(cause, "shell list left out a Location");
+    }
+}
+
+struct FamilyPlatforms {
+    locations: Vec<(location::Ref, Arc<crate::PlatformServices>)>,
+    partial: bool,
+}
+
 async fn platforms(
     invocation: &Invocation,
     root: &session::Info,
-) -> Result<Vec<(location::Ref, Arc<crate::PlatformServices>)>, Failure> {
+) -> Result<FamilyPlatforms, Failure> {
     let core = invocation.core()?;
     let resolver = core
         .platform
         .clone()
         .ok_or_else(|| target::error(10, "Location platform services are not composed"))?;
-    let sessions = core.sessions.clone();
-    let root_id = root.id.clone();
-    let root_location = root.location.clone();
-    let (locations, placements) = ycoding_core::exec::spawn_read_blocking(move || {
-        let index = sessions
-            .index_snapshot()
-            .map_err(|_| target::error(10, "Family inventory unavailable"))?;
-        let mut locations = vec![root_location];
-        let Some(scope) = index.scope_orders_for_parent(Some(root_id.as_lossless())) else {
-            return Ok((locations, Vec::new()));
-        };
-        let children = scope
-            .by_updated
-            .iter()
-            .rev()
-            .filter_map(|key| index.get(key.id()))
-            .filter(|child| child.info.parent_id.as_ref() == Some(&root_id));
-        let mut placements = Vec::new();
-        for child in distinct_placements(children) {
-            if !locations.contains(&child.info.location) {
-                if locations.len() >= 16 {
-                    return Err(target::error(2, "Family spans too many Locations"));
+    let selection = core.clone();
+    let ancestor = root.clone();
+    let (locations, mut partial) = ycoding_core::exec::spawn_read_blocking(
+        move || -> Result<(Vec<location::Ref>, bool), Failure> {
+            let index = selection
+                .sessions
+                .index_snapshot()
+                .map_err(|_| target::error(10, "Family inventory unavailable"))?;
+            let mut members = index.family_of(ancestor.id.as_lossless());
+            members.retain(|member| {
+                member.info.location != ancestor.location
+                    && target::descends(&index, &ancestor, &member.info)
+            });
+            members.sort_by_key(|member| Reverse(member.active));
+            let mut placements = distinct_placements(members.iter()).collect::<Vec<_>>();
+            placements.sort_by_cached_key(|member| {
+                let location = &member.info.location;
+                Reverse(
+                    selection
+                        .locations
+                        .loaded_location(
+                            location.directory.as_lossless(),
+                            location
+                                .workspace_id
+                                .as_ref()
+                                .map(|workspace| workspace.as_lossless()),
+                        )
+                        .is_ok(),
+                )
+            });
+            let mut locations = vec![ancestor.location.clone()];
+            let mut partial = false;
+            for member in placements {
+                if target::verify_recorded_entry(&selection, &member).is_err() {
+                    leave_out(&member.info.location, "placement unavailable");
+                    partial = true;
+                    continue;
                 }
-                locations.push(child.info.location.clone());
+                if locations.len() == SHELL_LOCATION_LIMIT {
+                    return Ok((locations, true));
+                }
+                locations.push(member.info.location.clone());
             }
-            placements.push(child);
-        }
-        Ok((locations, placements))
-    })
+            Ok((locations, partial))
+        },
+    )
     .await
     .map_err(|_| target::error(10, "Family inventory unavailable"))??;
-    verify_placements(core, placements).await?;
 
-    stream::iter(locations)
+    let mut resolved = stream::iter(locations)
         .map(|location| {
             let resolver = resolver.clone();
             async move {
-                let services = if let Some(platform) = core
+                let loaded = core
                     .locations
                     .loaded_location(
                         location.directory.as_lossless(),
@@ -566,29 +621,53 @@ async fn platforms(
                             .production
                             .as_ref()
                             .map(|composed| composed.platform.clone())
-                    }) {
-                    platform
-                } else {
-                    let target_location = location.clone();
-                    ycoding_core::exec::spawn_read_blocking(move || resolver(&target_location))
-                        .await
-                        .map_err(|_| target::error(10, "Location shell services unavailable"))?
-                        .map_err(|_| target::error(10, "Location shell services unavailable"))?
+                    });
+                let services = match loaded {
+                    Some(platform) => Some(platform),
+                    None => {
+                        let target_location = location.clone();
+                        ycoding_core::exec::spawn_read_blocking(move || resolver(&target_location))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                    }
                 };
-                if services.shell.directory()
-                    != std::path::Path::new(&convert::readable(location.directory.as_lossless()))
-                {
-                    return Err(target::error(
-                        10,
-                        "Shell resolver returned another Location",
-                    ));
-                }
-                Ok((location, services))
+                let services = match services {
+                    Some(services)
+                        if services.shell.directory()
+                            == std::path::Path::new(&convert::readable(
+                                location.directory.as_lossless(),
+                            )) =>
+                    {
+                        Ok(services)
+                    }
+                    Some(_) => Err("Shell resolver returned another Location"),
+                    None => Err("Location shell services unavailable"),
+                };
+                (location, services)
             }
         })
         .buffered(FAMILY_CONCURRENCY)
-        .try_collect()
+        .collect::<Vec<_>>()
         .await
+        .into_iter();
+    let mut locations = Vec::new();
+    if let Some((location, services)) = resolved.next() {
+        locations.push((
+            location,
+            services.map_err(|cause| target::error(10, cause))?,
+        ));
+    }
+    for (location, services) in resolved {
+        match services {
+            Ok(services) => locations.push((location, services)),
+            Err(cause) => {
+                leave_out(&location, cause);
+                partial = true;
+            }
+        }
+    }
+    Ok(FamilyPlatforms { locations, partial })
 }
 
 fn owner(info: &shell::Info) -> Option<session::Id> {
@@ -600,15 +679,20 @@ fn owner(info: &shell::Info) -> Option<session::Id> {
 
 pub async fn shell_list(
     invocation: Invocation,
-    _: v5::SessionTeamShellListRequest,
+    request: v5::SessionTeamShellListRequest,
 ) -> Result<v5::SessionTeamShellListResult, Failure> {
     let root = target::root_async(&invocation).await?;
-    let platforms = platforms(&invocation, &root).await?;
+    let FamilyPlatforms {
+        locations,
+        mut partial,
+    } = platforms(&invocation, &root).await?;
     let core = invocation.core()?.clone();
+    let additions = invocation.additions(request.additions);
     ycoding_core::exec::spawn_read_blocking(move || {
         let mut items = Vec::new();
         let mut history = Vec::new();
-        for (location, platform) in platforms {
+        let mut unlisted_running = false;
+        for (location, platform) in locations {
             let jobs = platform.shell.retained();
             if jobs.is_empty() {
                 continue;
@@ -629,21 +713,20 @@ pub async fn shell_list(
                     continue;
                 };
                 if member.info.location != location
-                    || target::check_member(&current.info, &member.info, false).is_err()
-                    || !*projects
-                        .entry(&member.info.project_id)
-                        .or_insert_with(|| target::verify_recorded_entry(&core, member).is_ok())
+                    || !target::descends(&index, &current.info, &member.info)
                 {
                     continue;
                 }
-                if items.len() == SHELL_LIMIT {
-                    return Ok(v5::SessionTeamShellListResult {
-                        data: v5::SessionTeamShellListResultData { items },
-                        truncated: true,
-                    });
+                if !*projects
+                    .entry(&member.info.project_id)
+                    .or_insert_with(|| target::verify_recorded_entry(&core, member).is_ok())
+                {
+                    partial = true;
+                    continue;
                 }
                 let running = shell.status == shell::Status::Running;
-                if !running && history.len() > SHELL_LIMIT {
+                if running && items.len() == SHELL_LIMIT {
+                    unlisted_running = true;
                     continue;
                 }
                 let destination = if running { &mut items } else { &mut history };
@@ -672,11 +755,14 @@ pub async fn shell_list(
             }
         }
         history.sort_by(|left, right| right.started_at.total_cmp(&left.started_at));
-        let truncated = items.len() + history.len() > SHELL_LIMIT;
-        items.extend(history.into_iter().take(SHELL_LIMIT - items.len()));
+        let running_truncated = partial || unlisted_running;
+        let room = SHELL_LIMIT - items.len();
+        let truncated = running_truncated || history.len() > room;
+        items.extend(history.into_iter().take(room));
         Ok(v5::SessionTeamShellListResult {
             data: v5::SessionTeamShellListResultData { items },
             truncated,
+            running_truncated: additions.then_some(running_truncated),
         })
     })
     .await
@@ -703,7 +789,7 @@ async fn owned_shell(
 ) -> Result<(Arc<crate::PlatformServices>, session::Info, shell::Info), Failure> {
     let scoped = target::session_recorded_async(invocation).await?;
     let core = invocation.core()?;
-    for (location, platform) in platforms(invocation, &scoped).await? {
+    for (location, platform) in platforms(invocation, &scoped).await?.locations {
         let shell = match platform.shell.get(id).await {
             Ok(shell) => shell,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -716,8 +802,15 @@ async fn owned_shell(
             if member.id != scoped.id {
                 return Err(target::error(12, "Shell is not owned by this Session"));
             }
-        } else {
-            target::check_member(&scoped, &member, false)?;
+        } else if !target::descends(
+            &*core
+                .sessions
+                .index_snapshot()
+                .map_err(|_| target::error(10, "Family inventory unavailable"))?,
+            &scoped,
+            &member,
+        ) {
+            return Err(target::error(12, "Session is not a family member"));
         }
         if member.location != location {
             return Err(target::error(12, "Shell Location does not match its owner"));
@@ -913,14 +1006,17 @@ fn capture(pattern: &str, flags: &str, value: &str) -> Result<Option<String>, Fa
 }
 
 fn summarize(
-    messages: &[session_message::Info],
+    messages: &[std::sync::Arc<session_message::Info>],
 ) -> Result<v5::SessionFamilyActivityResultDataItemActivity, Failure> {
-    let assistant = messages.iter().rev().find_map(|message| match message {
-        session_message::Info::Assistant(message) if message.time.completed.is_none() => {
-            Some(message)
-        }
-        _ => None,
-    });
+    let assistant = messages
+        .iter()
+        .rev()
+        .find_map(|message| match message.as_ref() {
+            session_message::Info::Assistant(message) if message.time.completed.is_none() => {
+                Some(message)
+            }
+            _ => None,
+        });
     let part = assistant.and_then(|message| message.content.last());
     let action = |kind, room, text: String| v5::SessionFamilyActivityResultDataItemActivity {
         kind,
@@ -1081,4 +1177,21 @@ fn summarize(
             ),
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_left_out_location_is_logged_once_and_the_memory_of_it_is_bounded() {
+        let mut logged = Logged::new();
+        assert!(remember(&mut logged, ("a".into(), "gone")));
+        assert!(!remember(&mut logged, ("a".into(), "gone")));
+        assert!(remember(&mut logged, ("a".into(), "closed")));
+        for n in 0..LOGGED_LIMIT * 2 {
+            remember(&mut logged, (format!("place{n}"), "gone"));
+        }
+        assert_eq!(logged.len(), LOGGED_LIMIT);
+    }
 }

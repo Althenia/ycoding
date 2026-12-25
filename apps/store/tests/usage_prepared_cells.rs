@@ -46,6 +46,7 @@ fn fact(id: &str, time: i64) -> UsageAnalyticsRequest {
         prompt_cache_key: "synthetic-only".into(),
         usage_reported: Some(1),
         cache_read_reported: None,
+        cache_write_reported: None,
         tokens: Document::new(
             parse_json(r#"{"input":10,"output":20,"reasoning":5,"cache":{"read":3,"write":4}}"#)
                 .unwrap(),
@@ -315,7 +316,7 @@ fn nonnegative_recorded_cost_appends_measures_without_replacing_signed_cost() {
     use std::ops::Bound;
     use ycoding_store::usage_cells::{AMOUNTS, COUNTS, CellTable};
     let fixture = Fixture::new();
-    assert_eq!((COUNTS.len(), AMOUNTS.len()), (18, 11));
+    assert_eq!((COUNTS.len(), AMOUNTS.len()), (20, 12));
     assert_eq!(COUNTS[16], "cost_nonnegative_requests");
     assert_eq!(AMOUNTS[10], "cost_nonnegative");
     assert_eq!(AMOUNTS[0], "cost");
@@ -338,7 +339,7 @@ fn nonnegative_recorded_cost_appends_measures_without_replacing_signed_cost() {
         .unwrap()
     {
         assert_eq!(CellTable::encode(&cell).unwrap()[0] & !0x80, 3);
-        assert_eq!((cell.counts.len(), cell.amounts.len()), (18, 11));
+        assert_eq!((cell.counts.len(), cell.amounts.len()), (20, 12));
     }
     drop(snapshot);
     positive.cost = Some(-3.0);
@@ -657,6 +658,7 @@ fn family_identity_and_retention_are_independent_even_when_source_ids_match() {
                     continuation: source.continuation.clone(),
                     usage_reported: Some(1),
                     cache_read_reported: source.cache_read_reported,
+                    cache_write_reported: source.cache_write_reported,
                     timing: source.timing.clone(),
                     cost: source.cost,
                     tokens: source.tokens.clone(),
@@ -1462,13 +1464,13 @@ fn unrelated_consumer_progress_keeps_custom_usage_reports_readable() {
     let build = engine
         .begin_usage(UsageStageFence {
             delivery,
-            source_versions: versions.clone(),
+            source_versions: versions,
             epoch: Arc::default(),
             expected_epoch: 0,
             price_epochs: Arc::default(),
         })
         .unwrap();
-    engine.publish_usage(build, versions).unwrap();
+    engine.publish_usage(build).unwrap();
     let data = engine.usage_data().unwrap().unwrap();
     facts::ensure_consumer(&client, "unrelated").unwrap();
     engine
@@ -1484,8 +1486,10 @@ fn unrelated_consumer_progress_keeps_custom_usage_reports_readable() {
         .unwrap();
     engine.prepare_presentations().unwrap();
     assert!(engine.read_presentation("custom").unwrap().is_some());
+    assert!(!engine.usage_outdated().unwrap());
     fixture.insert(vec![fact("changed", 1)]);
-    assert!(engine.usage_data().unwrap().is_none());
+    assert!(engine.usage_data().unwrap().is_some());
+    assert!(engine.usage_outdated().unwrap());
 }
 
 #[test]
@@ -1591,6 +1595,7 @@ fn session_request(
         continuation: "full".into(),
         usage_reported: Some(1),
         cache_read_reported: Some(1),
+        cache_write_reported: None,
         timing: None,
         cost,
         tokens: Document::new(

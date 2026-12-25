@@ -57,7 +57,7 @@ export function useAgentSettings() {
     if (!owner || saving()) return false
     setSaving(true)
     setFailure(undefined)
-    const outcome = await remote.store.link.request(owner, "agent.settings.set", { input: { payload: input } })
+    const outcome = await remote.store.link.request(owner, "agent.settings.set", { input })
     if (outcome.status !== "ok") setFailure(describeOutcome(outcome, "Agent settings"))
     await query().refetch()
     setSaving(false)
@@ -71,7 +71,7 @@ export function AgentSettingsRows(props: {
   readonly agents: readonly { readonly id: string; readonly name: string }[]
   readonly saving: boolean
   readonly failure?: string
-  readonly onSave: (input: AgentSettingsInput) => void
+  readonly onSave: (input: AgentSettingsInput) => unknown
 }) {
   const choices = () => {
     const current = props.status?.defaultAgent
@@ -86,7 +86,10 @@ export function AgentSettingsRows(props: {
   )
   return <>
     <SettingsRow label="Default agent" hint="Used when a new Session on this machine names no agent.">
-      <select aria-label="Default agent" disabled={props.status === undefined || props.saving} onChange={(event) => props.onSave({ defaultAgent: event.currentTarget.value })}>
+      <select aria-label="Default agent" disabled={props.status === undefined || props.saving} onChange={async (event) => {
+        const select = event.currentTarget
+        if (await props.onSave({ defaultAgent: select.value }) === false && props.status) select.value = props.status.defaultAgent
+      }}>
         <Show when={props.status} fallback={<option>Default agent not reported</option>}>
           <For each={choices()}>{(agent) => <option value={agent.id} selected={agent.id === props.status?.defaultAgent}>{agent.name}</option>}</For>
         </Show>

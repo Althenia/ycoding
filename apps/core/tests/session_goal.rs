@@ -39,6 +39,15 @@ fn service(
     agent: Option<ycoding_schema::agent::Info>,
     selected: Option<ModelSelection>,
 ) -> goal::Service {
+    deciding_service(f, agent, selected, None)
+}
+
+fn deciding_service(
+    f: &Fixture,
+    agent: Option<ycoding_schema::agent::Info>,
+    selected: Option<ModelSelection>,
+    decisions: Option<ycoding_core::resources::decision::engine::DecisionEngine>,
+) -> goal::Service {
     let agents = ycoding_core::resources::domain_state::DomainState::new(agent::Service::new(
         agent.into_iter().collect(),
     ));
@@ -57,12 +66,109 @@ fn service(
         f.sessions.clone(),
         Arc::new(move |location| {
             (location == &serving).then(|| goal::Environment {
+                decisions: decisions.clone(),
                 location: serving.clone(),
                 agents: agents.clone(),
                 generate: generate.clone(),
             })
         }),
     )
+}
+
+struct NextStep {
+    choice: Option<&'static str>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ycoding_core::resources::decision::engine::EngineBackend for NextStep {
+    fn evaluate(
+        &self,
+        _: ycoding_core::resources::decision::engine::BackendCall,
+    ) -> ycoding_core::resources::decision::engine::BackendFuture {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let output = self.choice.map(|choice| {
+            parse_json(&format!(
+                r#"{{"response":{{"answers":[{{"name":"next","type":"choice","answer":null,"choice":"{choice}","score":null,"confidence":0.9}}]}}}}"#
+            ))
+            .unwrap()
+        });
+        Box::pin(async move {
+            Ok(ycoding_core::resources::decision::engine::BackendResponse {
+                output: output.ok_or(ycoding_core::resources::decision::Error::Unavailable)?,
+                model: None,
+                usage: None,
+                usage_complete: true,
+                cached: false,
+                validation_failures: 0,
+            })
+        })
+    }
+}
+
+#[compio::test]
+async fn a_stalled_goal_changes_its_approach_only_on_a_clear_judgment_of_real_results() {
+    within(async {
+        for (choice, results, expected, calls) in [
+            (Some("investigate"), true, Some(InterventionKind::ChallengeAssumption), 1),
+            (Some("replan"), true, Some(InterventionKind::ChangeStrategy), 1),
+            (Some("continue"), true, None, 1),
+            (Some("escalate"), true, None, 1),
+            (None, true, None, 1),
+            (Some("replan"), false, None, 0),
+        ] {
+            let f = Fixture::new(Options {
+                goal: true,
+                user: Some("Initial request".into()),
+                ..Options::default()
+            })
+            .await;
+            if results {
+                let session_id = f.id.as_lossless().clone();
+                f.store
+                    .submit(move |tx| {
+                        ycoding_store::session::MessageTable::put(
+                            tx,
+                            &ycoding_store::session::Message {
+                                id: "msg_failed_check".into(),
+                                session_id,
+                                type_: "assistant".into(),
+                                seq: 10,
+                                time_created: 10_050,
+                                time_updated: 10_060,
+                                data: parse_json(
+                                    r#"{"type":"assistant","id":"msg_failed_check","agent":"build","model":{"providerID":"openai","id":"test"},"time":{"created":10050,"completed":10060},"content":[{"type":"tool","id":"call_1","name":"shell","time":{"created":10050,"completed":10060},"state":{"status":"error","input":{"command":"cargo test"},"structured":{},"content":[],"error":{"type":"tool.timeout","message":"timed out after 60s"}}}]}"#,
+                                )
+                                .unwrap(),
+                            },
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap()
+                    .await
+                    .unwrap();
+            }
+            let backend = Arc::new(NextStep {
+                choice,
+                calls: Default::default(),
+            });
+            let engine = ycoding_core::resources::decision::engine::DecisionEngine::with_backend(
+                backend.clone(),
+            );
+            let before = f.autonomy.get(&f.id).unwrap();
+            let turn = deciding_service(&f, Some(goal::agent()), None, Some(engine))
+                .unstick(request(&f.id, None))
+                .await;
+            assert_eq!(turn.map(|turn| turn.kind), expected, "{choice:?} {results}");
+            assert_eq!(
+                backend.calls.load(std::sync::atomic::Ordering::SeqCst),
+                calls,
+                "{choice:?} {results}"
+            );
+            assert_eq!(f.autonomy.get(&f.id).unwrap(), before);
+            assert!(f.provider.seen().is_empty());
+        }
+    })
+    .await;
 }
 
 fn request(id: &session::Id, latest: Option<&str>) -> SteerRequest {

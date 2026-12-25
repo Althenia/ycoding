@@ -38,6 +38,7 @@ mod integration_switches;
 mod interaction;
 mod isolated_browser;
 mod keep_awake;
+mod large;
 pub mod launch;
 mod liveness;
 mod location_ops;

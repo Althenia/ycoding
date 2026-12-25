@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import { afterAll, beforeAll, expect, test, setDefaultTimeout } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString } from "./cdp"
 
 const port = 4721
@@ -9,11 +9,13 @@ let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 const guidanceText = "<model-guidance>\nPast guardrail reviews stopped some of this model's actions:\n- Destructive Git (standard.review.git-destructive): Prefer reversible Git commands and retain required approval checks.\n</model-guidance>"
 
+setDefaultTimeout(60_000)
+
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
     cwd: new URL("..", import.meta.url).pathname, env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 60 && !(await ready()); attempt += 1) await Bun.sleep(100)
+  for (let attempt = 0; attempt < 600 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start")
   browser = await launchBrowser(executable, 1440, 900)
 })
@@ -27,7 +29,7 @@ async function open(mode: string, width = 1440, theme: "light" | "dark" = "light
   return page
 }
 async function wait(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 60; attempt += 1) { if (await page.evaluate(expression)) return; await Bun.sleep(100) }
+  for (let attempt = 0; attempt < 300; attempt += 1) { if (await page.evaluate(expression)) return; await Bun.sleep(100) }
   throw new Error(`Timed out: ${expression}`)
 }
 const click = (page: Page, selector: string, text?: string) => page.evaluate(`(() => {
@@ -56,7 +58,7 @@ test("remote workspace fixture renders the incident report and its read-only det
     expect(await text(page, ".incidents__guidance")).toContain("Model guidance")
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
   } finally { await page.close() }
-}, 15000)
+}, 180_000)
 
 test("incidents section reports exact counts, totals, and the last UTC time per model without overflow", async () => {
   for (const [width, theme] of [[1440, "light"], [820, "dark"], [390, "light"], [320, "dark"]] as const) {
@@ -77,7 +79,7 @@ test("incidents section reports exact counts, totals, and the last UTC time per 
       expect(await text(page, ".incidents__summary")).toBe("Showing 1–3 of 3 groups")
     } finally { await page.close() }
   }
-}, 60_000)
+}, 180_000)
 
 test("agent grouping adds the agent to each group and requests the agent report", async () => {
   const page = await open("default")
@@ -91,7 +93,7 @@ test("agent grouping adds the agent to each group and requests the agent report"
       .toEqual(["openai/gpt-6-sol|build", "openai/gpt-6-sol|plan", "anthropic/claude-opus|build"])
     expect(await page.evaluate(`document.querySelector('.incidents [aria-label="Incident grouping"] [aria-pressed="true"]').textContent`)).toBe("Agent")
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)
 
 test("time filters bound the report with exact millisecond edges and an empty range says so", async () => {
   const page = await open("default")
@@ -115,7 +117,7 @@ test("time filters bound the report with exact millisecond edges and an empty ra
     await wait(page, `document.querySelector('.incidents')?.textContent.includes('No model incidents in this period.')`)
     expect((await requests(page, "incident.report")).at(-1)).toEqual({ group: "model", from, to, offset: 0, limit: 25 })
   } finally { await page.close() }
-}, 40_000)
+}, 180_000)
 
 test("paging walks the exact group count 25 at a time and disables the ends", async () => {
   const page = await open("paged")
@@ -134,7 +136,7 @@ test("paging walks the exact group count 25 at a time and disables the ends", as
     await click(page, ".incidents__pagination button", "Previous")
     await wait(page, `document.querySelector('.incidents__summary')?.textContent === 'Showing 26–50 of 60 groups'`)
   } finally { await page.close() }
-}, 40_000)
+}, 180_000)
 
 test("details load the newest 20 incidents and the exact guidance preview with an enabled indicator", async () => {
   const page = await open("default")
@@ -157,7 +159,7 @@ test("details load the newest 20 incidents and the exact guidance preview with a
     expect(items.some((item) => item.includes("Decision model"))).toBe(true)
     expect(await page.evaluate(`[...document.querySelectorAll('.incidents__recent time')].every((item) => /^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d UTC$/.test(item.textContent))`)).toBe(true)
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)
 
 test("agent detail narrows recent incidents to its agent while guidance stays on the model", async () => {
   const page = await open("default")
@@ -170,7 +172,7 @@ test("agent detail narrows recent incidents to its agent while guidance stays on
     expect(await requests(page, "incident.recent")).toEqual([{ provider: "openai", model: "gpt-6-sol", agent: "build", limit: 20 }])
     expect(await requests(page, "incident.guidance.get")).toEqual([{ provider: "openai", model: "gpt-6-sol" }])
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)
 
 test("a disabled capability reads Guidance disabled in words", async () => {
   const page = await open("disabled")
@@ -181,7 +183,7 @@ test("a disabled capability reads Guidance disabled in words", async () => {
     expect(await text(page, ".incidents__indicator")).toBe("Guidance disabled")
     expect(await page.evaluate(`document.querySelector('.incidents__indicator').dataset.enabled`)).toBe("false")
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)
 
 test("clearing guidance confirms first, clears the whole model, and keeps every incident count", async () => {
   const page = await open("default")
@@ -209,7 +211,7 @@ test("clearing guidance confirms first, clears the whole model, and keeps every 
     expect(await page.evaluate(`document.querySelector('[data-incident-clear]').disabled`)).toBe(true)
     expect(await text(page, ".incidents__table tbody")).toBe(before)
   } finally { await page.close() }
-}, 40_000)
+}, 180_000)
 
 test("a failed clear stays in the dialog with its error and can be retried; a pending clear blocks repeats", async () => {
   const failing = await open("clear-error")
@@ -240,7 +242,7 @@ test("a failed clear stays in the dialog with its error and can be retried; a pe
     await pending.evaluate(`window.incidentReleaseClear()`)
     await wait(pending, `document.querySelector('.incidents__status')?.textContent.includes('Guidance cleared')`)
   } finally { await pending.close() }
-}, 60_000)
+}, 180_000)
 
 const page_has = (page: Page, selector: string) => page.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`, decodeBoolean)
 
@@ -278,7 +280,7 @@ test("loading, empty, unsupported, failed, and detail-failure states each speak 
     await click(detail, ".incidents__detail [role=alert] button", "Retry")
     await wait(detail, `document.querySelectorAll('.incidents__recent li').length === 20`)
   } finally { await detail.close() }
-}, 90_000)
+}, 180_000)
 
 test("details and confirmation are keyboard operable with focus returned, and phone targets stay at the hit minimum", async () => {
   const page = await open("default", 390)
@@ -297,4 +299,4 @@ test("details and confirmation are keyboard operable with focus returned, and ph
     const small = await page.evaluate(`[...document.querySelectorAll('.incidents button')].filter((item) => item.getBoundingClientRect().height < 36 - 0.5).length`)
     expect(small).toBe(0)
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)

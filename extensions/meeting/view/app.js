@@ -1,6 +1,7 @@
 import {
   canCatchup,
   catchupPayload,
+  chatNoteDraft,
   decodeModelChoice,
   describeView,
   encodeModelChoice,
@@ -50,6 +51,7 @@ let ownerData,
   ownerDenied = false
 let meetPending = false,
   chatNotePending = false
+let chatDraft
 const requests = new Set()
 const segments = new Map()
 const chats = new Map()
@@ -737,10 +739,17 @@ async function submitChatNote(event) {
     return
   }
   chatNotePending = true
+  chatDraft = chatNoteDraft(chatDraft, sender, message, () => crypto.randomUUID())
   text("chat-note-feedback", "Adding chat context…")
   try {
-    await request("/view/chat-note", { ...(sender ? { sender } : {}), text: message, consent: true })
+    await request("/view/chat-note", {
+      noteID: chatDraft.noteID,
+      ...(sender ? { sender } : {}),
+      text: message,
+      consent: true,
+    })
     if (closed) return
+    chatDraft = undefined
     node("chat-note-text").value = ""
     text("chat-note-feedback", "Chat context added.")
     await refresh()
@@ -750,7 +759,9 @@ async function submitChatNote(event) {
         "chat-note-feedback",
         error instanceof Error && error.message === "consent_required"
           ? "Confirm chat consent before adding this message to meeting context."
-          : "Chat context could not be added. Inspect the runtime state before retrying.",
+          : error instanceof Error && error.message === "meeting_not_active"
+            ? "This meeting has ended. Chat context can be added while it is ready or recording."
+            : "Chat context could not be added. Retrying the same message does not add it twice.",
       )
   } finally {
     chatNotePending = false

@@ -69,7 +69,7 @@ export function createVoiceSettingsSectionModel(options: {
 
   createEffect(on(voicePreferences, (saved) => {
     if (!options.initial && !options.persist) setDraft(clampVoicePreferences(saved, options.readiness()))
-  }, { defer: true }))
+  }))
 
   createEffect(() => {
     const current = options.readiness()

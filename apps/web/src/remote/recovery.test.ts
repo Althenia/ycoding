@@ -342,6 +342,7 @@ test.each([undefined, "before_older"])("a refreshed head preserves the joined hi
     }])
     await f.advance(10)
     expect(f.store.state().view?.messages.at(-1)?.id).toBe("msg_9")
+    f.store.readAt(undefined)
     await f.store.reloadMessages()
     expect(f.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_9"])
     expect(f.store.state().history?.before).toBe("before_disjoint")

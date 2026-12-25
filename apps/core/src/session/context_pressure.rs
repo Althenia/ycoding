@@ -1,14 +1,11 @@
-use super::compaction_policy::{Advisory, Resolved};
 use ycoding_ai::{cache::Hint, llm};
-use ycoding_schema::{JsonObject, JsonValue, ObjectEncoder, model, stringify_json};
+use ycoding_schema::{
+    DomainEncode, JsonValue, LosslessString, ObjectEncoder, agent, llm::ToolContent, model,
+    session_message, stringify_json,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level {
-    Normal,
-    Consider,
-    Advised,
-    Mandatory,
-}
+pub const COMPACTION_TRIGGER_PERCENT: i64 = 70;
+pub const COMPACTION_TARGET_PERCENT: i64 = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capabilities {
@@ -35,16 +32,29 @@ pub struct Breakdown {
     pub other: i64,
 }
 
-pub fn effective_input_window(info: &model::Info) -> i64 {
-    match info.limit.input {
-        Some(input) if input.get() > 0 => info.limit.context.get().min(input.get()),
-        _ => info.limit.context.get(),
+pub fn effective_input_window(info: &model::Info, reserved_output_tokens: i64) -> i64 {
+    let input = info.limit.input.map_or(0, |input| input.get());
+    if info.limit.context.get() <= 0 {
+        return input.max(0);
+    }
+    let shared = (info.limit.context.get() - reserved_output_tokens.max(0)).max(1);
+    if input > 0 { shared.min(input) } else { shared }
+}
+
+pub fn requested_output_tokens(agent: Option<&agent::Info>) -> Option<f64> {
+    match agent?.request.body.0.get(&"max_tokens".into()) {
+        Some(JsonValue::Number(tokens)) => Some(*tokens),
+        _ => None,
     }
 }
 
-pub fn capabilities(info: &model::Info, safety_margin_tokens: i64) -> Capabilities {
+pub fn capabilities(
+    info: &model::Info,
+    safety_margin_tokens: i64,
+    reserved_output_tokens: i64,
+) -> Capabilities {
     Capabilities {
-        context_window_tokens: effective_input_window(info),
+        context_window_tokens: effective_input_window(info, reserved_output_tokens),
         max_output_tokens: info.limit.output.get(),
         context_safety_margin_tokens: safety_margin_tokens,
     }
@@ -159,7 +169,7 @@ pub fn estimate(text: &str) -> i64 {
 }
 
 pub fn estimate_json(value: &JsonValue) -> i64 {
-    estimate(&stringify_json(&strip_media(value)))
+    estimate(&stringify_json(value))
 }
 
 pub fn estimated_overhead_tokens(system: &[llm::TextPart], tools: &[llm::ToolDefinition]) -> i64 {
@@ -171,6 +181,136 @@ pub fn estimated_input_tokens(usage: Usage) -> i64 {
         + estimate_json(&JsonValue::Array(
             usage.messages.iter().map(message_value).collect(),
         ))
+        + usage
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .map(media_tokens)
+            .sum::<i64>()
+}
+
+/// Counts what `estimated_input_tokens` counts for messages, without holding them.
+#[derive(Default)]
+pub struct Tally {
+    messages: usize,
+    units: usize,
+    media: i64,
+}
+
+impl Tally {
+    pub fn add(&mut self, message: &llm::Message) {
+        self.messages += 1;
+        self.units += stringify_json(&message_value(message))
+            .encode_utf16()
+            .count();
+        self.media += message.content.iter().map(media_tokens).sum::<i64>();
+    }
+
+    pub fn tokens(&self) -> i64 {
+        let units = 2 + self.units + self.messages.saturating_sub(1);
+        estimated_overhead_tokens(&[], &[])
+            + ((units as f64 / 4.0) + 0.5).floor() as i64
+            + self.media
+    }
+}
+
+pub fn message_tokens(message: &llm::Message) -> i64 {
+    estimate_json(&message_value(message)) + message.content.iter().map(media_tokens).sum::<i64>()
+}
+
+fn media_tokens(part: &llm::Part) -> i64 {
+    match part {
+        llm::Part::Media(media) => {
+            let mime = media.mime.as_str().unwrap_or_default();
+            match &media.data {
+                llm::MediaData::Bytes(bytes) => super::media_tokens::of(mime, bytes, bytes.len()),
+                llm::MediaData::Encoded(data) => {
+                    super::media_tokens::sent(mime, data.as_str().unwrap_or_default())
+                }
+            }
+        }
+        llm::Part::ToolResult(result) => match &result.result {
+            llm::ToolResultValue::Content(content) => content.iter().map(file_tokens).sum(),
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn file_tokens(content: &ToolContent) -> i64 {
+    match content {
+        ToolContent::File(file) => super::media_tokens::sent(
+            file.mime.as_str().unwrap_or_default(),
+            file.uri.as_str().unwrap_or_default(),
+        ),
+        ToolContent::Text(_) => 0,
+    }
+}
+
+fn without_inline(content: &ToolContent) -> ToolContent {
+    match content {
+        ToolContent::File(file)
+            if file
+                .uri
+                .as_str()
+                .is_some_and(|uri| super::media_tokens::inline(uri).is_some()) =>
+        {
+            let mut file = file.clone();
+            file.uri = LosslessString::default();
+            ToolContent::File(file)
+        }
+        content => content.clone(),
+    }
+}
+
+fn result_value(result: &llm::ToolResultValue) -> JsonValue {
+    match result {
+        llm::ToolResultValue::Content(content) => JsonValue::Array(
+            content
+                .iter()
+                .map(|content| without_inline(content).encode())
+                .collect(),
+        ),
+        result => result.to_json(),
+    }
+}
+
+pub(super) fn stored(message: &session_message::Info) -> (JsonValue, i64) {
+    let assistant = match message {
+        session_message::Info::Assistant(assistant) => assistant,
+        session_message::Info::User(user) => {
+            let pictures = user
+                .files
+                .iter()
+                .flatten()
+                .filter_map(|file| {
+                    let mime = file
+                        .mime
+                        .as_str()
+                        .filter(|mime| mime.starts_with("image/"))?;
+                    let bytes = file.content.bytes.get().max(0) as usize;
+                    Some(super::media_tokens::of(mime, &[], bytes))
+                })
+                .sum();
+            return (message.encode(), pictures);
+        }
+        _ => return (message.encode(), 0),
+    };
+    let mut assistant = assistant.clone();
+    let mut media = 0;
+    for part in &mut assistant.content {
+        let session_message::AssistantContent::Tool(tool) = part else {
+            continue;
+        };
+        let content = match &mut tool.state {
+            session_message::ToolState::Running(state) => &mut state.content,
+            session_message::ToolState::Completed(state) => &mut state.content,
+            _ => continue,
+        };
+        media += content.iter().map(file_tokens).sum::<i64>();
+        *content = content.iter().map(without_inline).collect();
+    }
+    (session_message::Info::Assistant(assistant).encode(), media)
 }
 
 pub fn breakdown(usage: Usage) -> Breakdown {
@@ -198,35 +338,15 @@ pub fn breakdown(usage: Usage) -> Breakdown {
                     _ => &mut totals.other,
                 }
             };
-            *category += estimate_json(&part_value(part));
+            *category += estimate_json(&part_value(part)) + media_tokens(part);
         }
     }
     totals
 }
 
-pub fn level(capabilities: &Capabilities, policy: &Resolved, estimate: i64) -> Level {
-    if capabilities.context_window_tokens <= 0 {
-        return Level::Normal;
-    }
-    let cap = hard_input_cap_tokens(capabilities);
-    if cap <= 0 || estimate >= cap {
-        return Level::Mandatory;
-    }
-    let Advisory::Thresholds {
-        consider_percent,
-        strongly_advised_percent,
-    } = policy.advisory
-    else {
-        return Level::Normal;
-    };
-    let scaled = estimate * 100;
-    if scaled >= capabilities.context_window_tokens * strongly_advised_percent {
-        Level::Advised
-    } else if scaled >= capabilities.context_window_tokens * consider_percent {
-        Level::Consider
-    } else {
-        Level::Normal
-    }
+pub fn compaction_due(cap: i64, pressure: i64) -> bool {
+    cap < i64::MAX
+        && i128::from(pressure) * 100 >= i128::from(cap) * i128::from(COMPACTION_TRIGGER_PERCENT)
 }
 
 fn system_text(system: &[llm::TextPart]) -> String {
@@ -299,13 +419,7 @@ fn part_value(part: &llm::Part) -> JsonValue {
         llm::Part::Media(media) => ObjectEncoder::new()
             .field("type", "media")
             .field("mediaType", &media.mime)
-            .field(
-                "data",
-                &match &media.data {
-                    llm::MediaData::Encoded(data) => data.clone(),
-                    llm::MediaData::Bytes(_) => "".into(),
-                },
-            )
+            .field("data", "")
             .optional("filename", &media.filename)
             .finish(),
         llm::Part::Reasoning(reasoning) => {
@@ -338,62 +452,10 @@ fn part_value(part: &llm::Part) -> JsonValue {
             .field("type", "tool-result")
             .field("id", &result.id)
             .field("name", &result.name)
-            .field("result", &result.result.to_json())
+            .field("result", &result_value(&result.result))
             .optional("providerExecuted", &result.provider_executed)
             .optional("providerMetadata", &result.provider_metadata)
             .finish(),
-    }
-}
-
-fn data_uri(value: &str) -> bool {
-    let lowered = value.to_ascii_lowercase();
-    lowered
-        .strip_prefix("data:")
-        .and_then(|rest| rest.split_once(";base64,"))
-        .is_some_and(|(media, _)| !media.is_empty() && !media.contains(';'))
-}
-
-fn long_base64(value: &str) -> bool {
-    value.encode_utf16().count() > 1_024
-        && value.chars().all(|ch| {
-            ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=') || ch.is_whitespace()
-        })
-}
-
-pub fn strip_media(value: &JsonValue) -> JsonValue {
-    match value {
-        JsonValue::String(text) => match text.as_str() {
-            Some(text) if data_uri(text) => JsonValue::String("".into()),
-            _ => value.clone(),
-        },
-        JsonValue::Array(items) => JsonValue::Array(items.iter().map(strip_media).collect()),
-        JsonValue::Object(fields) => {
-            let media = matches!(
-                fields.get(&"type".into()),
-                Some(JsonValue::String(kind)) if kind.as_str() == Some("media")
-            ) && fields.get(&"data".into()).is_some();
-            let blank_data = media
-                || matches!(
-                    fields.get(&"data".into()),
-                    Some(JsonValue::String(data))
-                        if data.as_str().is_some_and(|data| data_uri(data) || long_base64(data))
-                );
-            let mut result = JsonObject::new();
-            for (key, entry) in fields.iter() {
-                let blanked = (key.as_str() == Some("data") && blank_data)
-                    || matches!(entry, JsonValue::String(text) if text.as_str().is_some_and(data_uri));
-                result.insert(
-                    key.clone(),
-                    if blanked {
-                        JsonValue::String("".into())
-                    } else {
-                        strip_media(entry)
-                    },
-                );
-            }
-            JsonValue::Object(result)
-        }
-        other => other.clone(),
     }
 }
 

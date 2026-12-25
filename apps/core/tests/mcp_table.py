@@ -44,6 +44,14 @@ for line in sys.stdin:
         call = table.get("calls", {}).get(params.get("name"), {})
         wait_for_gate(call.get("gate"))
         time.sleep(call.get("delay", 0))
+        if "elicit" in call:
+            send({"jsonrpc": "2.0", "id": "elicit", "method": "elicitation/create", "params": call["elicit"]})
+            for reply in sys.stdin:
+                answer = json.loads(reply)
+                if answer.get("id") == "elicit":
+                    break
+            send({"jsonrpc": "2.0", "id": identity, "result": {"content": [{"type": "text", "text": json.dumps(answer.get("result"))}]}})
+            continue
         send({"jsonrpc": "2.0", "id": identity, "result": call.get("result", {"content": []})})
         continue
     responses = table.get("responses", {}).get(method)

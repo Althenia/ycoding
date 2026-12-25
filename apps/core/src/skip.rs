@@ -98,6 +98,36 @@ pub fn all<T: TableSpec>(
     }
 }
 
+pub fn primary_all<T: TableSpec>(
+    snapshot: &Snapshot,
+    prefix: &[u8],
+    stage: &'static str,
+) -> Result<Vec<T::Record>, Error> {
+    let mut end = prefix.to_vec();
+    end.push(u8::MAX);
+    let mut records = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let entries = snapshot.scan_each::<T>(
+            after
+                .as_deref()
+                .map_or(Bound::Included(prefix), Bound::Excluded),
+            Bound::Excluded(&end),
+            PAGE,
+        )?;
+        let done = entries.len() < PAGE;
+        after = entries.last().map(|(key, _)| key.clone());
+        records.extend(entries.into_iter().filter_map(|(key, record)| {
+            record
+                .inspect_err(|_| report(stage, &item(&key), UNREADABLE))
+                .ok()
+        }));
+        if done {
+            return Ok(records);
+        }
+    }
+}
+
 pub fn index_page<T: TableSpec>(
     snapshot: &Snapshot,
     name: &str,

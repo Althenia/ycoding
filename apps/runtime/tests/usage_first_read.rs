@@ -106,6 +106,7 @@ async fn first_usage_read_returns_the_persisted_totals_from_the_proactively_prep
         continuation: "full".into(),
         usage_reported: Some(1),
         cache_read_reported: None,
+        cache_write_reported: None,
         timing: None,
         cost: None,
         tokens: Document::new(
@@ -180,6 +181,7 @@ async fn first_usage_read_returns_the_persisted_totals_from_the_proactively_prep
         "session.usageReport",
         session_scope(&id),
         v5::SessionUsageReportRequest {
+            additions: None,
             params: v5::SessionUsageReportRequestParams {
                 session_id: text(&id),
             },
@@ -195,7 +197,10 @@ async fn first_usage_read_returns_the_persisted_totals_from_the_proactively_prep
         &mut client,
         "usage.report",
         machine(),
-        v5::UsageReportRequest { query: query() },
+        v5::UsageReportRequest {
+            additions: None,
+            query: query(),
+        },
     )
     .await;
     assert_eq!(report.data.total.logical, 1);

@@ -61,7 +61,7 @@ export function cloudPreviewDisclosure(provider: "geminiLive" | "openaiRealtime"
 
 export function cloudPreviewIssue(requestRoute: "geminiLive" | "openaiRealtime", readiness: VoiceReadiness | undefined, token?: string): string | undefined {
   const issue = voiceGate(readiness)
-  if (issue) return issue
+  if (issue) return issue.replace(/voice\.(?:openai|google)\.profile/, `voice.${requestRoute === "geminiLive" ? "google" : "openai"}.profile`)
   if (readiness?.voiceRoutes || token) {
     return voiceAccount(readiness, requestRoute, token) ? undefined : "Choose an account in Voice & audio. The previous route is unavailable."
   }

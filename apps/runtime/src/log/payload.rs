@@ -452,6 +452,8 @@ pub(super) const ANSWER_TYPE: &[(&str, i32)] = &[
     ("score", 3),
     ("text", 4),
     ("refusal", 5),
+    ("multiselect", 6),
+    ("ranking", 7),
 ];
 pub(super) const ASSESSED: &[(&str, i32)] = &[("allow", 1), ("deny", 2), ("escalate", 3)];
 pub(super) const VIA: &[(&str, i32)] = &[
@@ -725,6 +727,14 @@ pub(super) fn review_decision(json: J) -> R<v5::SessionReviewDecision> {
 
 pub(super) fn audited_answers(json: J) -> R<Vec<v5::SessionLogItemValue61DataAnswersItem>> {
     use v5::session_log_item_value61_data_answers_item_choice::Kind;
+    let choice = |choice: J| {
+        Ok(v5::SessionLogItemValue61DataAnswersItemChoice {
+            kind: Some(match choice.0 {
+                JsonValue::Bool(value) => Kind::Value2(*value),
+                _ => Kind::Value1(choice.text()?),
+            }),
+        })
+    };
     json.items()?
         .iter()
         .map(|answer| {
@@ -734,17 +744,33 @@ pub(super) fn audited_answers(json: J) -> R<Vec<v5::SessionLogItemValue61DataAns
                 r#type: literal(answer, "type", ANSWER_TYPE)?,
                 confidence: number(answer, "confidence")?,
                 answer: opt_boolean(answer, "answer")?,
-                choice: match answer.opt("choice") {
-                    None => None,
-                    Some(choice) => Some(v5::SessionLogItemValue61DataAnswersItemChoice {
-                        kind: Some(match choice.0 {
-                            JsonValue::Bool(value) => Kind::Value2(*value),
-                            _ => Kind::Value1(choice.text()?),
-                        }),
-                    }),
-                },
+                choice: answer.opt("choice").map(choice).transpose()?,
                 score: opt_count(answer, "score")?,
                 length: opt_count(answer, "length")?,
+                numeric_score: opt_number(answer, "numericScore")?,
+                choices: answer
+                    .opt("choices")
+                    .map(|choices| {
+                        choices
+                            .items()?
+                            .iter()
+                            .map(|item| choice(J(item)))
+                            .collect::<R<_>>()
+                            .map(|items| v5::SessionLogItemValue61DataAnswersItemChoices { items })
+                    })
+                    .transpose()?,
+                grades: answer
+                    .opt("grades")
+                    .map(|grades| {
+                        grades
+                            .items()?
+                            .iter()
+                            .map(|grade| J(grade).number())
+                            .collect::<R<_>>()
+                            .map(|items| v5::SessionLogItemValue61DataAnswersItemGrades { items })
+                    })
+                    .transpose()?,
+                count: opt_count(answer, "count")?,
             })
         })
         .collect()

@@ -142,6 +142,7 @@ impl Fixture {
                             prompt_cache_key: row.prompt_cache_key.clone(),
                             usage_reported: Some(1),
                             cache_read_reported: row.cache_read_reported,
+                            cache_write_reported: row.cache_write_reported,
                             tokens: row.tokens.clone(),
                             cost: row.cost,
                             timing: row.timing.clone(),
@@ -304,6 +305,7 @@ impl Spec {
             continuation: "full".into(),
             usage_reported: Some(1),
             cache_read_reported: Some(1),
+            cache_write_reported: None,
             timing: None,
             cost: self.cost,
             tokens: Document::new(

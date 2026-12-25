@@ -18,17 +18,19 @@ export function createOfficeSettings(storage: StorageLike | null | undefined = b
     setPreferences(next)
     writeStored(storage, OFFICE_PREFERENCES_KEY, JSON.stringify(next))
   }
+  const present = (next: WorkspacePresentation) => {
+    setPresentation(next)
+    writeStored(storage, WORKSPACE_PRESENTATION_KEY, next)
+  }
   return {
     preferences,
     presentation,
     generation,
-    present: (next: WorkspacePresentation) => {
-      setPresentation(next)
-      writeStored(storage, WORKSPACE_PRESENTATION_KEY, next)
-    },
+    present,
     update: (patch: Partial<Omit<OfficePreferences, "version">>) => store({ ...preferences(), ...patch }),
     reset: () => {
       store(defaultOfficePreferences)
+      present("conversation")
       setGeneration((value) => value + 1)
     },
   }

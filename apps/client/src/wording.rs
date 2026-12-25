@@ -53,12 +53,45 @@ pub fn revert_report(undone: bool, revert: &Value) -> String {
     }
 }
 
+pub fn prompt_label(asked: Option<&str>, number: usize) -> String {
+    asked
+        .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+        .map_or_else(
+            || format!("Prompt {number}"),
+            |line| line.chars().take(60).collect(),
+        )
+}
+
+pub const INTERRUPTED_VIEW: &str = "Interrupted update · the unfinished view is not shown";
+
 pub fn undo_unavailable(reason: &str) -> String {
     format!("Undo is not available for this turn: {reason}. Nothing was changed.")
 }
 
 pub fn recorded(amount: &str) -> String {
     format!("{amount} recorded")
+}
+
+/// What a Session's own messages amount to, in the words every client uses.
+pub fn original_history(original: &Value) -> Option<String> {
+    let messages = original["messages"].as_u64()?;
+    let tokens = original["estimatedTokens"].as_u64()?;
+    let start = if original["earliestMessageID"].is_string() {
+        ""
+    } else {
+        " No message is stored."
+    };
+    let gone = if original["complete"].as_bool()? {
+        ""
+    } else {
+        " Earlier messages are no longer stored."
+    };
+    let noun = if messages == 1 { "message" } else { "messages" };
+    Some(format!(
+        "Whole history: {} {noun}, about {} tokens (estimate).{start}{gone}",
+        grouped(messages),
+        grouped(tokens)
+    ))
 }
 
 pub fn updated(time: &str, updating: bool) -> String {
@@ -283,5 +316,20 @@ mod tests {
             message(json!({"label":"Codex","status":"available","windows":[{}]})),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod prompt_label_tests {
+    use super::prompt_label;
+
+    #[test]
+    fn a_prompt_is_named_by_its_first_line_or_its_row_number() {
+        assert_eq!(
+            prompt_label(Some("\n Fix the build \nmore"), 3),
+            "Fix the build"
+        );
+        assert_eq!(prompt_label(None, 3), "Prompt 3");
+        assert_eq!(prompt_label(Some("  "), 1), "Prompt 1");
     }
 }

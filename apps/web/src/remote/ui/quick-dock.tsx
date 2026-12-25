@@ -387,7 +387,7 @@ function ActivityTasks(props: ActivityProps & { readonly data: TeamPanelData }) 
   const group = (agents: boolean) => {
     const title = agents ? "Subagents" : "Shells"
     const status = () => agents ? props.data.status : props.data.shellStatus
-    const more = () => agents ? !!props.data.next || (props.data.total ?? 0) > props.data.tasks.length : !!props.data.shellTruncated
+    const more = () => agents ? !!props.data.next || (props.data.total ?? 0) > props.data.tasks.length : !!(props.runningOnly ? props.data.shellRunningTruncated ?? props.data.shellTruncated : props.data.shellTruncated)
     const rows = createMemo(() => agents ? tasks() : shells())
     const keys = createMemo(() => rows().map(item => "sessionID" in item ? item.sessionID : item.id))
     return <section class="quick-dock__jobs" aria-label={title}>
@@ -431,7 +431,7 @@ function ActivityTasks(props: ActivityProps & { readonly data: TeamPanelData }) 
   }
   return <>
     {group(true)}{group(false)}
-    <Show when={props.runningOnly && props.data.status === "ready" && props.data.shellStatus === "ready" && !tasks().length && !shells().length && !props.data.next && !props.data.shellTruncated}>
+    <Show when={props.runningOnly && props.data.status === "ready" && props.data.shellStatus === "ready" && !tasks().length && !shells().length && !props.data.next && !(props.data.shellRunningTruncated ?? props.data.shellTruncated)}>
       <p class="companion__note" role="status">No running tasks.</p>
     </Show>
   </>

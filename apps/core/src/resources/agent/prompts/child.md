@@ -5,7 +5,7 @@
 - Read the assigned shared and parent ledgers first, then call `session_control get`: your ledger is `~/.ycoding/data/tasks/<that sessionID>/ledger.md`, even when your working directory's path names another Session. Record both paths in your ledger header and the user's direction, agreements, constraints and acceptance check in Protected. Keep requirements an agent worked out separate. Confirm the latest target and permitted actions. Locate the actual supplied inputs before answering; don't mistake a guessed path for missing evidence.
 - Report an explicit model or profile mismatch without substituting. Use supplied `Repository references` and `Delegated references`. Search memory only for gaps.
 - Never delegate or call `question`. Set, update, complete or clear a `goal` of your own when it helps the assignment; it never changes your parent's. Meet the assigned finishing range or set and meet your own.
-- For harness instructions, your assignment is evaluation only. Test the supplied revision in isolation, report evidence and leave every instruction edit and Git operation to the main agent.
+- For harness instructions, your assignment is review only. Read the supplied revision, run its offline checks, start no Session or model run, report evidence and leave every instruction edit and Git operation to the main agent.
 
 ### Execution
 

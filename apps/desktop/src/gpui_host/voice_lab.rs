@@ -358,11 +358,12 @@ fn sheet_height_for(screen: Option<VoiceScreen>, tab: Tab) -> f32 {
 const PAGE_WIDTH: f32 = 1044.;
 const WIDE_PAGE: f32 = 900.;
 
+fn conversation_page(screen: Option<VoiceScreen>, width: f32) -> Option<usize> {
+    (screen == Some(VoiceScreen::VoiceConversation) && width >= WIDE_PAGE).then_some(112)
+}
+
 fn is_page(screen: Option<VoiceScreen>) -> bool {
-    !matches!(
-        screen,
-        Some(VoiceScreen::VoiceBusy | VoiceScreen::VoiceConversation)
-    )
+    screen != Some(VoiceScreen::VoiceConversation)
 }
 
 fn sections(screen: Option<VoiceScreen>, width: f32, tab: Tab) -> Vec<Tab> {
@@ -1728,6 +1729,159 @@ impl Desktop {
         false
     }
 
+    fn recovery_panel(
+        &self,
+        lab: &Lab,
+        bars: &[f32],
+        voice_ready: bool,
+        palette: presentation::ShellPalette,
+    ) -> AnyElement {
+        let look = look(palette);
+        let text = |value: String, size: f32, color: Hsla| {
+            div().text_size(px(size)).text_color(color).child(value)
+        };
+        let scope = self.voice_scope();
+        let can_restart_chat = !self.voice.active() && scope.is_some() && voice_ready;
+        let recovery = recovery_snapshot(lab, self.voice.state(), can_restart_chat);
+        let retry_button = match recovery.action {
+            RecoveryAction::RetryAudition => self
+                .lab_button(
+                    "voice-lab-retry",
+                    div().child("Retry").into_any_element(),
+                    "Retry voice preview".into(),
+                    None,
+                    Action::Retry,
+                )
+                .flex_none()
+                .h(px(30.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(8.))
+                .bg(look.primary)
+                .text_color(look.primary_ink)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM),
+            RecoveryAction::RestartConversation => {
+                let sender = self.sender.clone();
+                let restart_scope = scope.clone();
+                gpui_view::action_button_with_body(
+                    "voice-lab-retry".into(),
+                    div().child("Retry").into_any_element(),
+                    "Retry voice conversation".into(),
+                    None,
+                    Rc::new(move || {
+                        if let Some(scope) = restart_scope.clone() {
+                            let _ =
+                                sender.try_send(HostAction::Voice(voice::Action::Toggle(scope)));
+                        }
+                    }),
+                )
+                .flex_none()
+                .h(px(30.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(8.))
+                .bg(look.primary)
+                .text_color(look.primary_ink)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+            }
+            RecoveryAction::None => {
+                gpui_view::disabled_button("voice-lab-retry".into(), "Retry", "Retry voice".into())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(30.))
+                    .px(px(12.))
+                    .rounded(px(8.))
+                    .opacity(0.45)
+                    .tooltip(super::icons::hint(
+                        "No failed voice preview or conversation to retry.",
+                        palette,
+                    ))
+            }
+        };
+        let selected_summary = format!(
+            "Kept selection: {} · {} · {} · {}",
+            lab.draft.source.label(),
+            lab.draft.voice().unwrap_or("No voice"),
+            lab.draft.persona.label(),
+            lab.draft.locale.label()
+        );
+        let status_title = match recovery.active_kind {
+            Some(kind) if recovery.from_conversation => {
+                format!("{} (voice conversation)", kind.label())
+            }
+            Some(model::ErrorKind::Busy) => "Preview unavailable".into(),
+            Some(kind) => kind.label().to_owned(),
+            None => "No active voice error".into(),
+        };
+        let status_body = recovery.message.unwrap_or_else(|| {
+                "Your selected voice stays unchanged. Errors from previews or voice chat appear here with a single Retry."
+                    .into()
+            });
+        div()
+            .id("voice-lab-recovery")
+            .scene_probe("voice-lab-recovery")
+            .role(if recovery.active_kind.is_some() {
+                Role::Alert
+            } else {
+                Role::Status
+            })
+            .mt(px(11.))
+            .px(px(13.))
+            .py(px(11.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(if recovery.active_kind.is_some() {
+                hex(0xffd7a1, 0.42)
+            } else {
+                look.row_border
+            })
+            .bg(if recovery.active_kind.is_some() {
+                hex(0xffd7a1, 0.10)
+            } else {
+                look.row
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                text(
+                                    status_title,
+                                    12.5,
+                                    if recovery.active_kind.is_some() {
+                                        look.warn
+                                    } else {
+                                        look.ink
+                                    },
+                                )
+                                .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(text(status_body, 11.7, look.soft).mt(px(2.))),
+                    )
+                    .child(retry_button),
+            )
+            .child(recovery_wave(bars, look.soft))
+            .child(text(selected_summary, 11.2, look.soft).mt(px(8.)))
+            .into_any_element()
+    }
+
+    pub(super) fn voice_index_page(&self) -> Option<usize> {
+        let screen = self.voice.lab.as_ref().and_then(|host| host.screen);
+        conversation_page(screen, self.viewport.get().0)
+    }
+
     pub(super) fn voice_lab_sheet(
         &self,
         palette: presentation::ShellPalette,
@@ -2137,6 +2291,9 @@ impl Desktop {
                             "Retry",
                             "Retry preview".into(),
                         )
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .h(px(28.))
                         .px(px(10.))
                         .rounded(px(8.))
@@ -2247,146 +2404,8 @@ impl Desktop {
                         )
                     })
             });
-        let recovery_panel = (active_screen == Some(VoiceScreen::VoiceBusy)).then(|| {
-            let scope = self.voice_scope();
-            let can_restart_chat =
-                !self.voice.active() && scope.is_some() && voice_ready;
-            let recovery = recovery_snapshot(lab, self.voice.state(), can_restart_chat);
-            let retry_button = match recovery.action {
-                RecoveryAction::RetryAudition => control(
-                    "voice-lab-retry",
-                    div().child("Retry").into_any_element(),
-                    "Retry voice preview".into(),
-                    None,
-                    Action::Retry,
-                )
-                .flex_none()
-                .h(px(30.))
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .rounded(px(8.))
-                .bg(look.primary)
-                .text_color(look.primary_ink)
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM),
-                RecoveryAction::RestartConversation => {
-                    let sender = self.sender.clone();
-                    let restart_scope = scope.clone();
-                    gpui_view::action_button_with_body(
-                        "voice-lab-retry".into(),
-                        div().child("Retry").into_any_element(),
-                        "Retry voice conversation".into(),
-                        None,
-                        Rc::new(move || {
-                            if let Some(scope) = restart_scope.clone() {
-                                let _ = sender.try_send(HostAction::Voice(voice::Action::Toggle(
-                                    scope,
-                                )));
-                            }
-                        }),
-                    )
-                    .flex_none()
-                    .h(px(30.))
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(8.))
-                    .bg(look.primary)
-                    .text_color(look.primary_ink)
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                }
-                RecoveryAction::None => {
-                    gpui_view::disabled_button(
-                        "voice-lab-retry".into(),
-                        "Retry",
-                        "Retry voice".into(),
-                    )
-                    .flex_none()
-                    .h(px(30.))
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(8.))
-                    .opacity(0.45)
-                    .tooltip(super::icons::hint(
-                        "No failed voice preview or conversation to retry.",
-                        palette,
-                    ))
-                }
-            };
-            let selected_summary = format!(
-                "Kept selection: {} · {} · {} · {}",
-                lab.draft.source.label(),
-                lab.draft.voice().unwrap_or("No voice"),
-                lab.draft.persona.label(),
-                lab.draft.locale.label()
-            );
-            let status_title = match recovery.active_kind {
-                Some(kind) if recovery.from_conversation => {
-                    format!("{} (voice conversation)", kind.label())
-                }
-                Some(model::ErrorKind::Busy) => "Preview unavailable".into(),
-                Some(kind) => kind.label().to_owned(),
-                None => "No active voice error".into(),
-            };
-            let status_body = recovery.message.unwrap_or_else(|| {
-                "Your selected voice stays unchanged. Errors from previews or voice chat appear here with a single Retry."
-                    .into()
-            });
-            div()
-                .id("voice-lab-recovery")
-                .scene_probe("voice-lab-recovery")
-                .role(if recovery.active_kind.is_some() {
-                    Role::Alert
-                } else {
-                    Role::Status
-                })
-                .mt(px(11.))
-                .px(px(13.))
-                .py(px(11.))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(if recovery.active_kind.is_some() {
-                    hex(0xffd7a1, 0.42)
-                } else {
-                    look.row_border
-                })
-                .bg(if recovery.active_kind.is_some() {
-                    hex(0xffd7a1, 0.10)
-                } else {
-                    look.row
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    text(
-                                        status_title,
-                                        12.5,
-                                        if recovery.active_kind.is_some() {
-                                            look.warn
-                                        } else {
-                                            look.ink
-                                        },
-                                    )
-                                    .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(text(status_body, 11.7, look.soft).mt(px(2.))),
-                        )
-                        .child(retry_button),
-                )
-                .child(recovery_wave(&bars, look.soft))
-                .child(text(selected_summary, 11.2, look.soft).mt(px(8.)))
-        });
+        let recovery_panel = (active_screen == Some(VoiceScreen::VoiceBusy))
+            .then(|| self.recovery_panel(lab, &bars, voice_ready, palette));
         let current_revision = self.state.connection.revision();
         let disclosure = host
             .disclosure
@@ -2669,7 +2688,7 @@ impl Desktop {
                         .items_center()
                         .gap(px(8.))
                         .child(current.clone())
-                        .child(div().text_size(px(10.)).text_color(look.soft).child("⌄"))
+                        .child(div().text_size(px(10.)).text_color(look.soft).child("▾"))
                         .into_any_element(),
                     format!("{label}, {current}"),
                     None,
@@ -2878,6 +2897,9 @@ impl Desktop {
                                 source.label(),
                                 format!("{}: {reason}", source.label()),
                             )
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .h(px(28.))
                             .px(px(10.))
                             .rounded(px(8.))
@@ -2928,35 +2950,24 @@ impl Desktop {
                 provider_shortcuts = Some(provider_strip.mt(px(10.)));
                 body = body.child(div().scene_probe("voice-lab-voices").child(list));
                 let note = match lab.draft.source {
-                    Source::Device if empty => format!("No {} voice is installed on this Mac. Add one in System Settings › Accessibility › Spoken Content, then reopen Voice & audio.", lab.draft.locale.label()),
-                    Source::Device => "Mac voices play samples and speak Live control replies on this device without opening a cloud route. Session voice chat stays off until you choose a cloud provider.".into(),
+                    Source::Device if empty => Some(format!(
+                        "No {} voice is installed on this Mac. Add one in System Settings › Accessibility › Spoken Content, then reopen Voice & audio.",
+                        lab.draft.locale.label()
+                    )),
                     Source::GeminiLive | Source::OpenaiRealtime if !voice_ready => {
-                        voice_issue.clone()
+                        Some(voice_issue.clone())
                     }
-                    Source::GeminiLive | Source::OpenaiRealtime => {
-                        let cloud = lab.draft.source.cloud().unwrap_or(lab.draft.chat);
-                        let server = lab.draft.server_prefs(cloud);
-                        format!(
-                            "{} Voices follow the provider’s documented list for {}.",
-                            server
-                                .destination_with_profile(
-                                    "the connected machine",
-                                    configured_profile.as_deref(),
-                                )
-                                .disclosure(),
-                            ycoding_schema::voice::route(server.chat.provider()).model
-                        )
-                    }
+                    Source::Device | Source::GeminiLive | Source::OpenaiRealtime => None,
                 };
-                body = body.child(
+                body = body.children(note.map(|note| {
                     div()
                         .scene_probe("voice-lab-source-note")
                         .mt(px(10.))
                         .text_size(px(11.7))
                         .line_height(px(17.))
                         .text_color(look.soft)
-                        .child(note),
-                );
+                        .child(note)
+                }));
                 if let Some(cloud) = lab.draft.source.cloud() {
                     let profile_label = configured_profile
                         .as_deref()
@@ -3140,14 +3151,6 @@ impl Desktop {
                 }
             }
             Tab::Persona => {
-                body = body.child(
-                    div()
-                        .mb(px(12.))
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .text_color(look.soft)
-                        .child("Choose how YCoding replies. Hear the same task in three styles."),
-                );
                 let mut list = div().flex().flex_col().gap(px(6.));
                 for persona in Persona::ALL {
                     list = list.child(
@@ -3164,68 +3167,56 @@ impl Desktop {
                         .min_h(px(71.)),
                     );
                 }
-                body = body.child(list).child(
-                    div()
-                        .mt(px(10.))
-                        .text_size(px(11.7))
-                        .line_height(px(17.))
-                        .text_color(look.soft)
-                        .child("Persona changes the wording and pace of a reply. Your coding model and permissions stay the same."),
-                ).when(active_screen == Some(VoiceScreen::PersonaAndSounds), |body| {
-                    body.child(
-                        div()
-                            .id("voice-lab-sounds-summary")
-                            .scene_probe("voice-lab-sounds-summary")
-                            .mt(px(10.))
-                            .px(px(12.))
-                            .py(px(9.))
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(look.row_border)
-                            .bg(look.row)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .child(text(
-                                format!(
-                                    "Sounds: {} · {}",
-                                    lab.draft.cue.label(),
-                                    lab.draft.cue.summary()
-                                ),
-                                12.,
-                                look.soft,
-                            ))
-                            .child(
-                                control(
-                                    "voice-lab-open-sounds",
-                                    div().child("Open Sounds").into_any_element(),
-                                    "Open Sounds tab".into(),
-                                    None,
-                                    Action::Tab(Tab::Sounds),
-                                )
-                                .flex_none()
-                                .h(px(28.))
-                                .px(px(10.))
+                body = body.child(list).when(
+                    active_screen == Some(VoiceScreen::PersonaAndSounds),
+                    |body| {
+                        body.child(
+                            div()
+                                .id("voice-lab-sounds-summary")
+                                .scene_probe("voice-lab-sounds-summary")
+                                .mt(px(10.))
+                                .px(px(12.))
+                                .py(px(9.))
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(look.row_border)
+                                .bg(look.row)
                                 .flex()
                                 .items_center()
-                                .rounded(px(8.))
-                                .bg(look.quiet)
-                                .text_size(px(12.))
-                                .text_color(look.ink),
-                            ),
-                    )
-                });
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(text(
+                                    format!(
+                                        "Sounds: {} · {}",
+                                        lab.draft.cue.label(),
+                                        lab.draft.cue.summary()
+                                    ),
+                                    12.,
+                                    look.soft,
+                                ))
+                                .child(
+                                    control(
+                                        "voice-lab-open-sounds",
+                                        div().child("Open Sounds").into_any_element(),
+                                        "Open Sounds tab".into(),
+                                        None,
+                                        Action::Tab(Tab::Sounds),
+                                    )
+                                    .flex_none()
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .bg(look.quiet)
+                                    .text_size(px(12.))
+                                    .text_color(look.ink),
+                                ),
+                        )
+                    },
+                );
             }
             Tab::Sounds => {
-                body = body.child(
-                    div()
-                        .mb(px(12.))
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .text_color(look.soft)
-                        .child("Pick a sound for Live control, then try each cue below."),
-                );
                 let mut list = div().flex().flex_col().gap(px(6.));
                 for cue in Cue::ALL {
                     list = list.child(row(
@@ -3248,6 +3239,9 @@ impl Desktop {
                             kind.label(),
                             format!("Play {} cue", kind.label()),
                         )
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .h(px(34.))
                         .opacity(0.45)
                     } else {
@@ -3883,6 +3877,8 @@ impl Desktop {
                 .occlude()
                 .absolute()
                 .inset_0()
+                .top(px(65.))
+                .bottom(px(32.))
                 .flex()
                 .bg(rgb(palette.canvas))
                 .text_color(look.ink)

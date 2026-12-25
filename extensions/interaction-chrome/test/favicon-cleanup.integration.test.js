@@ -42,7 +42,7 @@ beforeAll(async () => {
   state.directory = await mkdtemp(join(tmpdir(), "ycoding-favicon-cleanup-"))
   state.profile = join(state.directory, "profile")
   const extension = await copyChromeExtension(join(state.directory, "bin"))
-  state.browser = Bun.spawn([chrome, "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${state.profile}`, "--no-first-run",
+  state.browser = Bun.spawn([chrome, "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${state.profile}`, "--no-first-run", "--use-mock-keychain",
     "--no-default-browser-check", `--disable-extensions-except=${extension}`, `--load-extension=${extension}`, "about:blank"],
   { stdout: "ignore", stderr: "ignore" })
   const port = await waitFor(async () => {

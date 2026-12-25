@@ -4,9 +4,8 @@ import { emptyRecall, foldRecallEvents, recallHint, recallNotice, recallReading 
 
 test("the recall view names missing older entries once and says nothing when complete", () => {
   const whole = { ...emptyRecall, whole: true }
-  expect(recallNotice(whole, false)).toBeUndefined()
-  expect(recallNotice(whole, true)).toBe("Older recalls are not listed here.")
-  expect(recallNotice({ ...whole, leftOut: true }, false)).toBe("Older recalls are not listed here.")
+  expect(recallNotice(whole)).toBeUndefined()
+  expect(recallNotice({ ...whole, leftOut: true })).toBe("Older recalls are not listed here.")
 })
 
 const recorded = { id: "evt_recall", type: "session.recall.recorded", created: 1, data: { key: "key", trigger: "prompt", outcome: "injected", elapsedMs: 4, injectedTokens: 12, items: [], methods: [] } }

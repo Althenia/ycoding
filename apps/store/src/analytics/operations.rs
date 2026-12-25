@@ -128,6 +128,9 @@ labels!(Metric {
     RecallContextTokens => "recall_context_tokens",
     CompactionHelperPasses => "compaction_helper_passes",
     CompactionLocalFallback => "compaction_local_fallback",
+    CompactionActivationRetry => "compaction_activation_retry",
+    CompactionSourceBytes => "compaction_source_bytes",
+    CompactionQueueMicros => "compaction_queue_micros",
     HarnessEvaluation => "harness_evaluation",
     ProviderInputTokens => "provider_input_tokens",
     ProviderOutputTokens => "provider_output_tokens",
@@ -333,7 +336,8 @@ impl Metric {
             | Self::AnalyticsDatabaseBytes
             | Self::AnalyticsWalBytes
             | Self::AnalyticsMemoryBytes
-            | Self::AnalyticsSpillBytes => "bytes",
+            | Self::AnalyticsSpillBytes
+            | Self::CompactionSourceBytes => "bytes",
             Self::TranscriptPrepareMicros
             | Self::CoreReactorHeartbeatAgeMicros
             | Self::ReadReactorHeartbeatAgeMicros
@@ -364,6 +368,7 @@ impl Metric {
             | Self::ToolMicros
             | Self::RecallMicros
             | Self::CompactionMicros
+            | Self::CompactionQueueMicros
             | Self::PredictionMicros
             | Self::TuiRenderMicros
             | Self::AnalyticsQueryMicros
@@ -412,6 +417,7 @@ impl Metric {
             | Self::RecallOpportunity
             | Self::CompactionHelperPasses
             | Self::CompactionLocalFallback
+            | Self::CompactionActivationRetry
             | Self::HarnessEvaluation
             | Self::ProviderCacheHit
             | Self::ProviderQuotaRefresh
@@ -531,12 +537,15 @@ impl Metric {
             | Self::RecallContextTokens
             | Self::CompactionHelperPasses
             | Self::CompactionLocalFallback
+            | Self::CompactionActivationRetry
             | Self::HarnessEvaluation
             | Self::AgentTask
             | Self::ToolMicros
             | Self::AutonomyDecision
             | Self::RecallMicros
             | Self::CompactionMicros
+            | Self::CompactionSourceBytes
+            | Self::CompactionQueueMicros
             | Self::PredictionMicros => IncidentClass::Agent,
             Self::TuiRenderMicros => IncidentClass::Rendering,
             Self::AnalyticsQueryMicros

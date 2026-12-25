@@ -826,6 +826,8 @@ async fn compaction_v2_does_not_mark_uncovered_skills_between_covered_through_an
 
     service
         .compaction_end(EndInput {
+            basis: None,
+            fence: None,
             id: job_id,
             owner: "owner".into(),
             manifest: parse_manifest(&manifest).unwrap(),
@@ -962,7 +964,7 @@ async fn compaction_v2_tail_retention_keeps_retained_tail_skills_active() {
             AdmitInput {
                 id: None,
                 session: id(),
-                trigger: session_compaction::Trigger::Advised,
+                trigger: session_compaction::Trigger::Automatic,
                 requested_through_message: manifest_id.clone(),
                 requested_through_seq: 6,
                 base_context_revision: 0,
@@ -1016,6 +1018,8 @@ async fn compaction_v2_tail_retention_keeps_retained_tail_skills_active() {
 
     service
         .compaction_end(EndInput {
+            basis: None,
+            fence: None,
             id: job_id,
             owner: "owner".into(),
             manifest: parse_manifest(&manifest).unwrap(),

@@ -64,3 +64,17 @@ test("standalone team-review surface declares the team-panel container so respon
   const css = readFileSync(join(import.meta.dir, "team-view.css"), "utf8")
   expect(css).toMatch(/\.review-box\[data-suite-surface="team-review"\]\s*\{[^}]*container:\s*team-panel\s*\/\s*inline-size/)
 })
+
+test("Team review reads as a list of requests: no extra heading, no loose Skill conflict button", () => {
+  const source = readFileSync(join(import.meta.dir, "review-box.tsx"), "utf8")
+  const page = source.slice(source.indexOf("export function TeamReviewPage"), source.indexOf("export function DecisionHistoryPage"))
+  expect(page).toContain('<details class="preferences__more"><summary>More</summary><SkillConflict /></details>')
+  expect(page).toContain('class="review-box__icon"')
+  const css = readFileSync(join(import.meta.dir, "team-view.css"), "utf8")
+  expect(css).toContain('.review-box[data-suite-surface="team-review"] .companion__heading { display: none; }')
+})
+
+test("a Decision history row is titled in words, not with rule identifiers", () => {
+  const source = readFileSync(join(import.meta.dir, "decision-grades.tsx"), "utf8")
+  expect(source).toContain("<strong>Guardrail decision</strong>")
+})

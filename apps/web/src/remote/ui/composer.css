@@ -560,3 +560,8 @@
 .model-control__custom-form label { display:grid; gap:var(--yc-space-1); }
 .model-control__custom-form input { min-block-size:var(--yc-hit-min); padding-inline:var(--yc-space-3); border:var(--yc-border-width) solid var(--yc-line-field); border-radius:var(--yc-radius-control); background:var(--yc-plane-chrome); color:var(--yc-ink); font:inherit; }
 .overlay--composer-picker .overlay__body, .overlay--agent-model .overlay__body { padding: 0; }
+.composer .composer__next-send { min-inline-size:0; margin:0; padding:0 var(--yc-space-4) var(--yc-space-2); overflow-wrap:anywhere; }
+.composer .composer__actions .model-control__trigger { justify-content:safe center; }
+.composer .composer__actions .model-control__auto { flex:none; }
+@media (max-width:479px) { .composer .composer__actions .model-control__trigger { gap:2px; padding-inline:var(--yc-space-1); } .composer .composer__actions .model-control__trigger .status-footer__bolt { display:none; } }
+@media (max-width:767px) { .app--conversation.app--selected .composer:not(.composer--collapsed) .composer__dock { margin-inline-end:var(--yc-space-4); margin-block-end:var(--yc-space-1); } }

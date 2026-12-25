@@ -177,6 +177,7 @@ fn context(state: &mut State, panel: &mut model::Snapshot, case: Case) -> Read<m
     state.chat.context_transcript = case.read(revision(model::ContextTranscript {
         retained: model::retained_messages(&messages),
         cache: model::step_cache(&messages),
+        summarized: model::summarized(&messages),
     }));
     let Read::Ready(mut detail) = fixture_context() else {
         unreachable!()
@@ -229,20 +230,29 @@ fn context(state: &mut State, panel: &mut model::Snapshot, case: Case) -> Read<m
     detail.compactions = if case == Case::Error {
         Err("Request timed out".into())
     } else if case == Case::Empty {
-        Ok(vec![])
+        Ok(Default::default())
     } else {
-        Ok(vec![
-            model::Compaction {
-                trigger: "mandatory".into(),
-                status: "completed".into(),
-                code: None,
-            },
-            model::Compaction {
-                trigger: "manual".into(),
-                status: "failed".into(),
-                code: Some("provider_failed".into()),
-            },
-        ])
+        Ok(model::Compactions {
+            jobs: vec![
+                model::Compaction {
+                    trigger: "mandatory".into(),
+                    status: "completed".into(),
+                    code: None,
+                },
+                model::Compaction {
+                    trigger: "manual".into(),
+                    status: "failed".into(),
+                    code: Some("provider_failed".into()),
+                },
+            ],
+            older: None,
+            completed: 1,
+            completed_elsewhere: 0,
+            original: ycoding_client::wording::original_history(&serde_json::json!({
+                "messages": 1_204, "estimatedTokens": 2_104_000,
+                "earliestMessageID": "msg_first", "complete": true,
+            })),
+        })
     };
     if case == Case::Error {
         Read::Ready(detail)
@@ -339,6 +349,7 @@ fn state(tab: Tab, case: Case) -> State {
     };
     state.chat.requests = read(Tab::Review).read(revision(reviews));
     let file = |path: &str, additions, deletions| workspace::FileChange {
+        latest_only: false,
         path: path.into(),
         additions,
         deletions,

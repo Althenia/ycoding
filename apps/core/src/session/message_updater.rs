@@ -426,6 +426,7 @@ pub(crate) fn update_message(
     {
         data.insert(key.clone(), value.clone());
     }
+    ycoding_store::session::source_changed(tx, &row.session_id, row.seq)?;
     MessageTable::put(
         tx,
         &Message {

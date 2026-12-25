@@ -61,7 +61,7 @@ fn media(part: &Media) -> JsonValue {
         ]),
     }
 }
-fn assistant(message: &Message, marked: bool) -> Result<JsonValue, Error> {
+fn assistant(message: &Message, marked: bool, listed: bool) -> Result<JsonValue, Error> {
     let mut text = Vec::new();
     let mut reasoning = Vec::new();
     let mut calls = Vec::new();
@@ -89,7 +89,7 @@ fn assistant(message: &Message, marked: bool) -> Result<JsonValue, Error> {
     }
     let content = if text.is_empty() {
         JsonValue::Null
-    } else if marked && text.iter().any(|part| part.cache.is_some()) {
+    } else if listed || marked && text.iter().any(|part| part.cache.is_some()) {
         JsonValue::Array(text.iter().map(|part| text_block(part, marked)).collect())
     } else {
         s(join(text.iter().map(|part| part.text.clone()), "\n"))
@@ -181,6 +181,7 @@ fn assistant(message: &Message, marked: bool) -> Result<JsonValue, Error> {
 }
 pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     let marked = openai_options::breakpoints(request);
+    let listed = openai_options::listed_content(request);
     let mut messages = Vec::new();
     let mut images = Vec::new();
     let mut last_user_volatile = false;
@@ -300,10 +301,22 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                 } else {
                     part.result.to_text()
                 };
+                let mark = marked && part.cache.is_some();
+                let content = if (mark || listed) && json::nonblank(&text) {
+                    let text = crate::llm::TextPart {
+                        text,
+                        cache: part.cache.clone(),
+                        metadata: None,
+                        provider_metadata: None,
+                    };
+                    JsonValue::Array(vec![text_block(&text, mark)])
+                } else {
+                    s(text)
+                };
                 messages.push(json::object([
                     ("role", s("tool")),
                     ("tool_call_id", s(part.id.clone())),
-                    ("content", s(text)),
+                    ("content", content),
                 ]));
                 last_user_volatile = false;
             }
@@ -316,7 +329,7 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
             ]));
         }
         if message.role == Role::Assistant {
-            messages.push(assistant(message, marked)?);
+            messages.push(assistant(message, marked, listed)?);
             last_user_volatile = false;
             continue;
         }
@@ -331,10 +344,11 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                 )),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let content = if blocks.iter().all(|block| {
-            get(block, "type").and_then(json::text) == Some("text")
-                && get(block, "prompt_cache_breakpoint").is_none()
-        }) {
+        let content = if !listed
+            && blocks.iter().all(|block| {
+                get(block, "type").and_then(json::text) == Some("text")
+                    && get(block, "prompt_cache_breakpoint").is_none()
+            }) {
             s(join(
                 blocks
                     .iter()
@@ -981,6 +995,7 @@ fn validate_event(event: &JsonValue) -> Result<(), Error> {
                         "prompt_tokens",
                         "prompt_cache_hit_tokens",
                         "prompt_cache_miss_tokens",
+                        "cached_tokens",
                         "completion_tokens",
                         "total_tokens",
                     ],

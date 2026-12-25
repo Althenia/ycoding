@@ -72,12 +72,17 @@ after reopen without double-counting. Events, sequences, messages, Session rows,
 revisions and manifest blobs are not mutated.
 
 Usage/request deletion uses the existing domain operations, recording analytics
-source intents and a pending physical-purge fence in the same transaction. After
-the canonical receipt, Core maintenance calls the attached `Handle::purge()`
-before acknowledging success. An absent engine retains the fence and reports
+source intents and an owed physical purge in the same transaction. A ready mirror
+applies the deletion in place and keeps serving reports, and the deleted bytes go
+when the mirror is next rebuilt into a new file: maintenance does that on its next
+pass, at most once every 30 minutes, and hourly housekeeping calls it, so they are
+gone within about an hour while the runtime is running. A deletion that arrives
+while the mirror is not ready fences reads until the rebuild finishes. After the
+canonical receipt, Core maintenance calls the attached `Handle::purge()` before
+acknowledging success. An absent engine retains the owed purge and reports
 failure; start reports, purge and rebuild before admitting reads. Restart retains
-the fence, and sweeps with no remaining deletions still retry purge. Keep the
-Engine alive until maintenance closes, and close the Engine before the Store.
+it, and sweeps with no remaining deletions still retry purge. Keep the Engine
+alive until maintenance closes, and close the Engine before the Store.
 
 `tests/session_tables.rs` covers the strict cutoff, 200-Session pages, non-BMP
 UTF-8 ties, page rollback, restart after a committed page, activity/freshness

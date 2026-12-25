@@ -39,6 +39,7 @@ mod footer;
 mod glow;
 pub(crate) mod icons;
 mod interaction;
+mod invitation;
 mod live_control;
 mod management_console;
 mod meeting;
@@ -52,6 +53,8 @@ mod reading;
 mod requests;
 mod result_tiles;
 mod screen_index;
+#[cfg(test)]
+mod screen_speech_tests;
 mod services;
 mod session_tools;
 mod settings_pages;
@@ -108,6 +111,9 @@ pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<()
                     if let Some(desktop) = &mut root.0 {
                         desktop.voice.close();
                         desktop.save_window_state(window, cx);
+                        desktop
+                            .drafts
+                            .keep_unsent(&desktop.draft, &desktop.unsent, &desktop.state);
                     }
                 });
             }
@@ -173,6 +179,7 @@ enum Pane {
 
 #[derive(Clone)]
 enum Action {
+    DismissNotice,
     Board(atelier::board::Action),
     Evidence(evidence::Action),
     Meeting(meeting::Action),
@@ -188,12 +195,16 @@ enum Action {
     Live(live_control::Action),
     Management(management_console::Action),
     Account(account::Action),
+    Invitation(invitation::Action),
+    CloseIndexPage,
     OpsNav(shell::OpsNavTarget),
     AtelierZoom(u8),
     AtelierCycle(bool),
     AtelierTab(usize),
     ComposerMenu(usize),
     ProviderModels(String),
+    CustomModel(bool),
+    ConfiguredModel(ui::ModelIdentity),
     ComposerDestination(usize),
     ScreenIndex(screen_index::Action),
     Gallery(component_states::Action),
@@ -250,6 +261,7 @@ enum Action {
     Find(Option<String>),
     ClearFind,
     CloseFind,
+    OpenMatch,
     Palette,
     PaletteKey(InputCommand),
     PaletteChoose(palette::Run),
@@ -348,6 +360,7 @@ struct Desktop {
     media_player: Option<appkit::media::Player>,
     thumbnails: Vec<atelier_image::Thumbnail>,
     drafts: DraftSlots,
+    unsent: crate::unsent::Store,
     queued_answer_drafts: QueuedAnswerDrafts,
     dot_question_choices: HashMap<(String, String), Vec<String>>,
     reset_composer_undo: bool,
@@ -361,6 +374,7 @@ struct Desktop {
     requested_composer: Option<(u64, ui::ModelSource)>,
     requested_editor: Option<crate::editor_context::Owner>,
     requested_models: Option<(u64, ui::ModelSource)>,
+    dismissed_notice: Option<String>,
     opening_session: Option<(u64, String)>,
     pending_manage_row: Option<PendingManageRow>,
     chosen_folder: Option<(u64, String)>,
@@ -373,6 +387,7 @@ struct Desktop {
     model: Option<ui::ModelIdentity>,
     model_cursor: Option<crate::model_picker::Key>,
     model_profile_pending: bool,
+    custom_model: bool,
     conversation_menu: bool,
     model_stage_focus: FocusHandle,
     model_scroll: ScrollHandle,
@@ -381,6 +396,7 @@ struct Desktop {
     profile: Option<String>,
     variant: Option<String>,
     requested_backend_settings: Option<(u64, ui::ModelSource)>,
+    requested_settings_system: Option<(u64, ui::ModelSource, management::Tab)>,
     system: Option<management::Tab>,
     revealed_pairing: Option<(u64, ui::ModelSource, ui::Pairing)>,
     suppressed_pairing: Option<(u64, ui::ModelSource, ui::Pairing)>,
@@ -389,6 +405,7 @@ struct Desktop {
     management_console: management_console::State,
     decision_history: Option<String>,
     account: account::State,
+    invitation: invitation::Form,
     system_opener: Option<FocusHandle>,
     system_close_focus: FocusHandle,
     settings_service_focus: FocusHandle,
@@ -399,6 +416,7 @@ struct Desktop {
     review_submissions: Vec<requests::ReviewSubmission>,
     sent_requests: Vec<RequestKey>,
     sent_child_answers: Vec<RequestKey>,
+    kept_answers: requests::KeptAnswers,
     prompted_child_answer: Option<RequestKey>,
     suspended_answer: Option<requests::RequestEditor>,
     suspended_answer_field: Option<Input>,
@@ -437,6 +455,10 @@ struct Desktop {
     atelier_timeline_scroll: ScrollHandle,
     atelier_fit: Rc<std::cell::Cell<[f32; 2]>>,
     find_page: Option<Intent>,
+    /// The Session and message last named to the application as the reading position.
+    reported: Option<(String, Option<String>)>,
+    /// A message to show as soon as its part of the history is loaded.
+    reader_jump: Option<String>,
     scroll: ScrollHandle,
     transcript_ui: gpui_view::TranscriptUi,
     retained_transcript: Option<Arc<State>>,
@@ -498,6 +520,8 @@ type Marks = (usize, usize);
 struct DraftSlots {
     owner: Option<String>,
     parked: HashMap<Option<String>, (DraftEditor, Marks)>,
+    loaded: HashMap<String, crate::unsent::Unsent>,
+    waiting: std::collections::HashSet<String>,
 }
 
 fn selected_directory(state: &State) -> Option<&str> {
@@ -508,12 +532,27 @@ fn selected_directory(state: &State) -> Option<&str> {
     row.directory.as_deref()
 }
 
+fn set_folder(draft: &mut DraftEditor, directory: Option<String>) {
+    if draft.directory != directory {
+        draft.model = None;
+    }
+    draft.directory = directory;
+}
+
+fn missing_folder(directory: &str) -> Option<String> {
+    (!std::path::Path::new(directory).is_dir()).then(|| {
+        view::safe_text(&format!(
+            "The folder {directory} no longer exists. Choose another folder."
+        ))
+    })
+}
+
+fn holds_kept(draft: &DraftEditor) -> bool {
+    !draft.kept.is_empty()
+}
+
 fn has_draft_content(draft: &DraftEditor) -> bool {
-    !draft.text().is_empty()
-        || !draft.evidence.is_empty()
-        || draft.locked()
-        || draft.model.is_some()
-        || draft.autonomy.is_some()
+    !draft.blank() || draft.locked() || draft.model.is_some() || draft.autonomy.is_some()
 }
 
 fn prefill_empty_draft(
@@ -522,7 +561,7 @@ fn prefill_empty_draft(
     draft_sync: &mut bool,
     text: &str,
 ) -> bool {
-    if draft.locked() || !draft.text().is_empty() {
+    if draft.locked() || !draft.text().is_empty() || !draft.blank() {
         return false;
     }
     *caret = text.encode_utf16().count();
@@ -532,7 +571,7 @@ fn prefill_empty_draft(
 }
 
 fn holds_work(draft: &DraftEditor) -> bool {
-    draft.directory.is_some() || has_draft_content(draft)
+    draft.directory.is_some() || holds_kept(draft) || has_draft_content(draft)
 }
 
 fn clamp_marks((caret, selection): Marks, text: &str) -> Marks {
@@ -541,11 +580,130 @@ fn clamp_marks((caret, selection): Marks, text: &str) -> Marks {
     (caret, selection.min(length - caret))
 }
 
+fn unsent_store(layout_path: &std::path::Path, meeting: bool) -> crate::unsent::Store {
+    if meeting {
+        crate::unsent::Store::of_meeting(layout_path)
+    } else {
+        crate::unsent::Store::beside(layout_path)
+    }
+}
+
+fn keep_draft(store: &crate::unsent::Store, mut message: crate::unsent::Unsent) -> Result<(), ()> {
+    let id = message.id.clone();
+    let written = match store.read(&id) {
+        Ok(stored) => {
+            if message.session.is_none() {
+                if message.directory.is_none() || message.directory == stored.directory {
+                    message.model = message.model.or(stored.model);
+                }
+                message.directory = message.directory.or(stored.directory);
+                message.autonomy = message.autonomy.or(stored.autonomy);
+                if message.session_id.is_empty() {
+                    message.session_id = stored.session_id;
+                }
+            }
+            let written = store.keep(&message);
+            match crate::unsent::successor(&id) {
+                Some(beside) if written.is_err() => {
+                    store.release(&beside);
+                    Ok(())
+                }
+                _ => written,
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => store.write(&message),
+        Err(_) => {
+            message.id = format!("{id}_kept");
+            let written = store.keep(&message);
+            store.release(&message.id);
+            written
+        }
+    };
+    store.release(&id);
+    written
+}
+
 impl DraftSlots {
+    fn show_unsent(
+        &mut self,
+        unsent: &[crate::unsent::Unsent],
+        active: &mut DraftEditor,
+        store: &crate::unsent::Store,
+    ) -> Option<String> {
+        let message = unsent.iter().find(|message| {
+            message.session == self.owner && !self.loaded.contains_key(&message.id)
+        })?;
+        if has_draft_content(active) {
+            return self.waiting.insert(message.id.clone()).then(|| {
+                "A message that was not sent is waiting. Send or clear this draft to see it.".into()
+            });
+        }
+        for id in std::mem::take(&mut active.kept) {
+            if store.forget(&id).is_err() {
+                eprintln!("YCoding Desktop: a discarded message could not be removed");
+            }
+        }
+        *active = DraftEditor::from_unsent(message.clone());
+        self.loaded.insert(
+            message.id.clone(),
+            active.to_unsent(message.id.clone(), message.session.clone()),
+        );
+        Some(format!(
+            "Not sent. {}",
+            message
+                .held_back()
+                .unwrap_or_else(|| "Review it, then send it again.".into())
+        ))
+    }
+
+    fn keep_unsent(&self, active: &DraftEditor, store: &crate::unsent::Store, state: &State) {
+        let parked = self
+            .parked
+            .iter()
+            .map(|(session, (draft, _))| (session, draft));
+        for (session, draft) in std::iter::once((&self.owner, active)).chain(parked) {
+            let Some((id, absorbed)) = draft.kept.split_first() else {
+                continue;
+            };
+            let written = if draft.blank() {
+                draft.kept.iter().try_for_each(|id| store.forget(id))
+            } else {
+                let mut message = draft.to_unsent(id.clone(), session.clone());
+                if absorbed.is_empty() && self.loaded.get(id) == Some(&message) {
+                    store.release(id);
+                    Ok(())
+                } else {
+                    store.absorb(id, absorbed);
+                    message.backend = message.backend.or_else(|| store.backend());
+                    if let Some(session) = session {
+                        message.directory = crate::application::session_folder(state, session)
+                            .or_else(|| draft.written_in());
+                    }
+                    keep_draft(store, message)
+                }
+            };
+            if written.is_err() {
+                eprintln!("YCoding Desktop: an unsent message could not be kept");
+            }
+        }
+    }
+
+    fn pick(&mut self, shown: &mut DraftEditor, directory: String) {
+        let target = if self.owner.is_none() {
+            shown
+        } else {
+            &mut self.parked.entry(None).or_default().0
+        };
+        if !target.locked() {
+            set_folder(target, Some(directory));
+        }
+    }
+
     fn start_in(&mut self, directory: String) {
         let (next, _) = self.parked.entry(None).or_default();
-        if !has_draft_content(next) {
-            next.directory = Some(directory);
+        let unset = next.directory.is_none() && next.model.is_none() && !next.locked();
+        if unset || !has_draft_content(next) {
+            set_folder(next, Some(directory));
         }
     }
 
@@ -654,7 +812,7 @@ struct StaleRestoreOutcome {
 #[derive(Default)]
 struct QueuedAnswerDrafts {
     pending: Vec<PendingAnswerDraft>,
-    handled_stale: std::collections::HashSet<String>,
+    handled_stale: std::collections::HashSet<(String, u64)>,
     deferred: HashMap<String, std::collections::VecDeque<(PendingAnswerDraft, String)>>,
     session_notices: HashMap<Option<String>, String>,
     new_chats: std::collections::HashSet<String>,
@@ -709,13 +867,12 @@ impl QueuedAnswerDrafts {
         let revision = state.connection.revision();
         let transcript = view::visible(&state.chat.transcript, revision);
         let pending_inputs = view::visible(&state.chat.pending_inputs, revision);
-        let current_stale: std::collections::HashSet<&str> = state
-            .stale_sends
-            .iter()
-            .map(|item| item.ids.message_id.as_str())
-            .collect();
-        self.handled_stale
-            .retain(|id| current_stale.contains(id.as_str()));
+        self.handled_stale.retain(|(id, earlier)| {
+            state
+                .stale_sends
+                .iter()
+                .any(|item| &item.ids.message_id == id && item.earlier == *earlier)
+        });
         self.pending.retain(|item| {
             let confirmed = revision.is_some_and(|rev| {
                 state.send.as_ref().is_some_and(|result| {
@@ -743,7 +900,10 @@ impl QueuedAnswerDrafts {
         let mut outcome = StaleRestoreOutcome::default();
         let mut active_stale_notice = None;
         for stale in &state.stale_sends {
-            if !self.handled_stale.insert(stale.ids.message_id.clone()) {
+            if !self
+                .handled_stale
+                .insert((stale.ids.message_id.clone(), stale.earlier))
+            {
                 continue;
             }
             let refused = stale.reason != view::STALE_ANSWER;
@@ -759,11 +919,45 @@ impl QueuedAnswerDrafts {
             if refused {
                 let owner =
                     (!stale.ids.session_id.is_empty()).then(|| stale.ids.session_id.clone());
+                drafts
+                    .loaded
+                    .insert(saved.message_id.clone(), Default::default());
                 let new_chat = self.new_chats.remove(&stale.ids.message_id);
                 let shown = drafts.owner == owner;
-                let typed_before_the_session = (new_chat && owner.is_some())
-                    .then(|| drafts.parked.remove(&None))
-                    .flatten();
+                let elsewhere = |draft: &DraftEditor| {
+                    draft.directory.is_some()
+                        && saved.draft.directory.is_some()
+                        && draft.directory != saved.draft.directory
+                };
+                let target = if shown {
+                    Some(&*active)
+                } else {
+                    drafts.parked.get(&owner).map(|(draft, _)| draft)
+                };
+                let another_new_chat = owner.is_none()
+                    && target.is_some_and(|draft| {
+                        has_draft_content(draft)
+                            && (elsewhere(draft)
+                                || (!draft.kept.is_empty()
+                                    && !draft.kept.contains(&saved.message_id)))
+                    });
+                if another_new_chat {
+                    drafts.loaded.remove(&saved.message_id);
+                    if shown {
+                        outcome.notice = Some(stale.reason.clone());
+                    } else {
+                        self.session_notices.insert(owner, stale.reason.clone());
+                    }
+                    continue;
+                }
+                let typed_before_the_session = (new_chat
+                    && owner.is_some()
+                    && drafts
+                        .parked
+                        .get(&None)
+                        .is_some_and(|(typed, _)| typed.kept.is_empty() && !elsewhere(typed)))
+                .then(|| drafts.parked.remove(&None))
+                .flatten();
                 let target = if shown {
                     &mut *active
                 } else {
@@ -778,6 +972,9 @@ impl QueuedAnswerDrafts {
                     .filter(|earlier| target.text().starts_with(earlier.as_str()))
                     .map_or(0, String::len);
                 let end = target.restore_refused(saved.draft, after);
+                if !target.kept.contains(&saved.message_id) {
+                    target.kept.push(saved.message_id.clone());
+                }
                 self.returned
                     .insert(owner.clone(), target.text()[..end].to_owned());
                 let caret = (target.text().encode_utf16().count(), 0);
@@ -818,7 +1015,11 @@ impl QueuedAnswerDrafts {
                     .get_mut(&active_session)
                     .and_then(|queue| queue.pop_front())
             {
+                drafts
+                    .loaded
+                    .insert(saved.message_id.clone(), Default::default());
                 *active = saved.draft;
+                active.kept = vec![saved.message_id];
                 *marks = clamp_marks((active.text().encode_utf16().count(), 0), active.text());
                 gpui_view::intelligent::restore_stale_asks(
                     transcript_ui,
@@ -876,13 +1077,90 @@ impl QueuedAnswerDrafts {
     }
 }
 
+fn due_system_read(
+    requested: Option<&(u64, ui::ModelSource, management::Tab)>,
+    revision: Option<u64>,
+    panel: Option<management::Tab>,
+    settings: Option<management::Tab>,
+    source: ui::ModelSource,
+) -> Option<(u64, ui::ModelSource, management::Tab)> {
+    let tab = match panel {
+        Some(management::Tab::RemotePairing) => None,
+        panel => panel.or(settings),
+    };
+    revision
+        .zip(tab)
+        .map(|(revision, tab)| (revision, source, tab))
+        .filter(|wanted| requested != Some(wanted))
+}
+
+fn shown_system(
+    open: Option<management::Tab>,
+    page: Page,
+    settings_page: usize,
+    management_open: bool,
+) -> Option<management::Tab> {
+    open.or(match settings_page {
+        59 if page == Page::Settings && !management_open => Some(management::Tab::RemotePairing),
+        60 if page == Page::Settings && !management_open => Some(management::Tab::Dots),
+        _ => None,
+    })
+}
+
 impl Desktop {
+    fn system_shown(&self) -> Option<management::Tab> {
+        shown_system(
+            self.system,
+            self.state.page,
+            self.settings_page,
+            self.management_console.open.is_some(),
+        )
+    }
+
+    fn sync_settings_system(&mut self) {
+        let revision = self.state.connection.revision();
+        if self.system.is_none()
+            && revision.is_some()
+            && let Some(tab) = self.management_console.open.and_then(|page| page.tab())
+        {
+            self.open_system(tab);
+            return;
+        }
+        let settings = self.system_shown().filter(|_| self.system.is_none());
+        if revision.is_none() || self.system.or(settings).is_none() {
+            self.requested_settings_system = None;
+            return;
+        }
+        let Some(wanted) = due_system_read(
+            self.requested_settings_system.as_ref(),
+            revision,
+            self.system,
+            settings,
+            self.system_source(),
+        ) else {
+            return;
+        };
+        if self.state.system_busy {
+            return;
+        }
+        let (revision, source, tab) = wanted.clone();
+        let intent = if self.system.is_none() {
+            Intent::ReadSystem { revision, source }
+        } else {
+            tab.read_intent(revision, source)
+        };
+        if self.write(intent) {
+            self.requested_settings_system = Some(wanted);
+        }
+    }
+
     fn new(
         application: Rc<dyn Application>,
         layout_path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Root>,
     ) -> Result<Self, String> {
+        crate::fonts::register(cx.text_system())?;
         Self::new_window(application, layout_path, None, window, cx)
     }
 
@@ -893,7 +1171,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) -> Result<Self, String> {
-        crate::fonts::register(cx.text_system())?;
+        let meeting_window = meeting.is_some();
         let (wake, changes) = async_channel::bounded(1);
         let watching = application.watch(wake.clone());
         let state = application.snapshot();
@@ -1002,6 +1280,9 @@ impl Desktop {
                 if let Some(desktop) = &mut root.0 {
                     desktop.voice.close();
                     desktop.save_window_state(window, cx);
+                    desktop
+                        .drafts
+                        .keep_unsent(&desktop.draft, &desktop.unsent, &desktop.state);
                 }
             });
             true
@@ -1038,6 +1319,8 @@ impl Desktop {
                             root.sync_live(window, cx);
                             root.sync_workbench();
                             root.page_find();
+                            root.report_reader();
+                            root.page_reader();
                             root.update_inputs();
                             if root.next_tick(watching).is_some() {
                                 let _ = tick.try_send(());
@@ -1075,6 +1358,10 @@ impl Desktop {
                         cx.notify();
                     }
                     root.page_find();
+                    root.report_reader();
+                    if root.page_reader() {
+                        cx.notify();
+                    }
                     root.poll_remote();
                     root.poll_meeting();
                     root.poll_quick_recents();
@@ -1163,6 +1450,7 @@ impl Desktop {
             media_player: None,
             thumbnails: Vec::new(),
             drafts,
+            unsent: unsent_store(&layout_path, meeting_window),
             queued_answer_drafts: QueuedAnswerDrafts::default(),
             dot_question_choices: HashMap::new(),
             reset_composer_undo: false,
@@ -1176,6 +1464,7 @@ impl Desktop {
             requested_composer: None,
             requested_editor: None,
             requested_models: None,
+            dismissed_notice: None,
             opening_session: None,
             pending_manage_row: None,
             chosen_folder: None,
@@ -1188,6 +1477,7 @@ impl Desktop {
             model: None,
             model_cursor: None,
             model_profile_pending: false,
+            custom_model: false,
             conversation_menu: false,
             model_stage_focus: cx.focus_handle().tab_stop(true),
             model_scroll: ScrollHandle::new(),
@@ -1196,6 +1486,7 @@ impl Desktop {
             profile: None,
             variant: None,
             requested_backend_settings: None,
+            requested_settings_system: None,
             system: None,
             revealed_pairing: None,
             suppressed_pairing: None,
@@ -1204,6 +1495,7 @@ impl Desktop {
             management_console: management_console::State::default(),
             decision_history: None,
             account: account::State::default(),
+            invitation: invitation::Form::default(),
             system_opener: None,
             system_close_focus: cx.focus_handle(),
             settings_service_focus: cx.focus_handle(),
@@ -1214,6 +1506,7 @@ impl Desktop {
             review_submissions: Vec::new(),
             sent_requests: Vec::new(),
             sent_child_answers: Vec::new(),
+            kept_answers: Default::default(),
             prompted_child_answer: None,
             suspended_answer: None,
             suspended_answer_field: None,
@@ -1259,6 +1552,8 @@ impl Desktop {
             atelier_timeline_scroll: ScrollHandle::new(),
             atelier_fit: Rc::default(),
             find_page: None,
+            reported: None,
+            reader_jump: None,
             scroll: transcript_scroll.clone(),
             transcript_ui: gpui_view::TranscriptUi::new(transcript_scroll),
             retained_transcript: None,
@@ -1360,6 +1655,24 @@ impl Desktop {
         })
     }
 
+    fn folder_is_there(&mut self, directory: &str) -> bool {
+        let missing = missing_folder(directory);
+        let there = missing.is_none();
+        if let Some(message) = missing {
+            self.notice = Some(message);
+        }
+        there
+    }
+
+    fn new_chat_in(&mut self, directory: String) {
+        if !self.folder_is_there(&directory) {
+            return;
+        }
+        self.notice = None;
+        self.dispatch(Intent::NewChat);
+        self.drafts.pick(&mut self.draft, directory);
+    }
+
     fn dispatch(&mut self, intent: Intent) {
         if matches!(intent, Intent::Show(_)) {
             self.decision_history = None;
@@ -1375,6 +1688,11 @@ impl Desktop {
         } else {
             None
         };
+        if let Some(directory) = &new_directory
+            && !self.folder_is_there(directory)
+        {
+            return;
+        }
         if matches!(
             &intent,
             Intent::Show(_)
@@ -1459,6 +1777,9 @@ impl Desktop {
             self.scroll.scroll_to_bottom();
             self.dot_question_choices.clear();
         }
+        if matches!(intent, Intent::TeamShellControl { .. }) {
+            self.dismissed_notice = None;
+        }
         if intent == Intent::Refresh {
             self.sent_requests.clear();
             self.requested_models = None;
@@ -1491,6 +1812,9 @@ impl Desktop {
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        if let Some(markdown) = self.application.take_transcript_copy() {
+            self.transcript_ui.copy(markdown, cx);
+        }
         let (event_scope, events) = self.application.drain_attention();
         let snapshot = self.application.snapshot();
         let revision = snapshot.connection.revision();
@@ -1649,6 +1973,8 @@ impl Desktop {
             self.inputs.remove("find");
             self.retained_transcript = None;
             self.focus_jump = None;
+            self.reader_jump = None;
+            self.reported = None;
             self.atelier_return = None;
             self.atelier_sheets.clear();
             self.transcript_ui.reset_reading();
@@ -1666,32 +1992,10 @@ impl Desktop {
             }
         } else {
             self.retained_transcript = None;
-            let older_loaded = self
-                .state
-                .chat
-                .transcript_pages
-                .as_ref()
-                .zip(snapshot.chat.transcript_pages.as_ref())
-                .is_some_and(|(old, new)| {
-                    old.revision == new.revision
-                        && old.generation == new.generation
-                        && old.page.session == new.page.session
-                        && old.prepend != new.prepend
-                })
-                && self.state.chat.transcript != snapshot.chat.transcript;
-            if older_loaded {
-                let scroll = self.scroll.clone();
-                let previous_max = scroll.max_offset().y;
-                let previous_offset = scroll.offset();
-                window.on_next_frame(move |window, _| {
-                    window.on_next_frame(move |window, _| {
-                        let mut offset = previous_offset;
-                        offset.y -= scroll.max_offset().y - previous_max;
-                        scroll.set_offset(offset);
-                        window.refresh();
-                    });
-                });
-            } else if self.atelier_view == crate::atelier::View::Focus
+            if self.atelier_view == crate::atelier::View::Canvas {
+                self.anchor_board(&snapshot);
+            }
+            if self.atelier_view == crate::atelier::View::Focus
                 && self.focus_jump.is_none()
                 && self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
                 && self.state.chat.transcript != snapshot.chat.transcript
@@ -1740,6 +2044,7 @@ impl Desktop {
             self.settle_review_answer(result);
         }
         self.reconcile_reviews();
+        self.kept_answers.settle(&self.state);
         if self
             .suppressed_pairing
             .as_ref()
@@ -1785,6 +2090,16 @@ impl Desktop {
         if let Some(notice) = stale_restore.notice {
             self.notice = Some(notice);
         }
+        if let Some(notice) =
+            self.drafts
+                .show_unsent(&self.state.unsent, &mut self.draft, &self.unsent)
+        {
+            self.notice = Some(notice);
+            marks = clamp_marks(
+                (self.draft.text().encode_utf16().count(), 0),
+                self.draft.text(),
+            );
+        }
         if changed_owner || stale_restore.restored_active || self.draft.text() != prior_draft {
             self.draft_sync = true;
             self.reset_composer_undo |= changed_owner;
@@ -1820,7 +2135,7 @@ impl Desktop {
                 .as_ref()
                 .is_some_and(|result| result.revision == *revision && &result.value.path == chosen)
         {
-            self.draft.directory = Some(chosen.clone());
+            self.drafts.pick(&mut self.draft, chosen.clone());
             self.chosen_folder = None;
             if let Some(tab) = self.system.filter(|tab| tab.service().is_some()) {
                 self.reset_service_form();
@@ -1860,11 +2175,18 @@ impl Desktop {
             }
         }
         self.sync_backend_settings(false);
+        self.sync_settings_system();
         self.sync_decision_dock(window, cx);
         self.refresh_tools(window, cx);
         if self.state.page == Page::Chat {
             if let Some(id) = self.screen_index.take_workspace(&self.state) {
-                self.open_session_screen(id, window, cx);
+                if matches!(id, 34..=38 | 44) {
+                    self.composer_menu = Some(id);
+                } else if id == decision_history::SCREEN_ID {
+                    self.open_decision_history();
+                } else {
+                    self.open_session_screen(id, window, cx);
+                }
             }
             if let Some(action) = self.companion.pending_open.take_on_chat() {
                 self.apply_companion_open(action, window, cx);
@@ -2249,7 +2571,23 @@ impl Desktop {
             .or(self.attention_output.notice.as_deref())
             .or(self.draft.notice(&self.state))
             .or(self.state.session_action.note.as_deref())
-            .or(self.state.notice.as_deref())
+            .or(self.refused_model_change())
+            .or(self
+                .state
+                .notice
+                .as_deref()
+                .filter(|notice| self.dismissed_notice.as_deref() != Some(*notice)))
+    }
+
+    fn refused_model_change(&self) -> Option<&str> {
+        use crate::workspace::WorkspaceError;
+        let session = self.state.chat.selected_session.as_deref()?;
+        let failure = self.state.model_changes.get(session)?.failure.as_ref()?;
+        Some(match failure {
+            WorkspaceError::Refused(reason) | WorkspaceError::Reported(reason) => reason.as_str(),
+            WorkspaceError::NotSent(reason) | WorkspaceError::NotConfirmed(reason) => reason,
+            _ => "The model was not changed.",
+        })
     }
 
     fn mention_directory(&self) -> &str {
@@ -2554,8 +2892,15 @@ impl Desktop {
             );
             match input {
                 Ok(input) => {
-                    input.set_text(initial);
+                    let kept = self
+                        .request
+                        .as_ref()
+                        .and_then(|request| request.typed.get(&id));
+                    input.set_text(kept.map_or(initial, String::as_str));
                     let hint = field_hint(&id);
+                    if framed_field(&id) {
+                        input.on_glass(hint);
+                    }
                     self.inputs.insert(id, input.with_placeholder(hint));
                 }
                 Err(error) => {
@@ -2574,7 +2919,7 @@ impl Desktop {
                 if matches!(id, "request-field-child" | companion::GOAL_FIELD) {
                     44.
                 } else {
-                    29.
+                    gpui_input::FIELD_HEIGHT
                 },
             ))
             .when(self.appearance_dialog.is_none(), |field| {
@@ -2705,6 +3050,7 @@ impl Desktop {
                 | Action::System(_)
                 | Action::Management(_)
                 | Action::Account(_)
+                | Action::Invitation(_)
                 | Action::OpsNav(_)
                 | Action::AtelierView(_)
                 | Action::AtelierTab(_)
@@ -2716,6 +3062,8 @@ impl Desktop {
                 | Action::Reading(_)
                 | Action::Companion(_)
                 | Action::Model(_)
+                | Action::CustomModel(_)
+                | Action::ConfiguredModel(_)
                 | Action::CloseModels
                 | Action::Workbench(_)
                 | Action::WorkbenchMenu(_)
@@ -2724,6 +3072,24 @@ impl Desktop {
         }
         match action {
             Action::ComposerMenu(id) => self.open_composer_screen(id, window, cx),
+            Action::CustomModel(false) => {
+                self.composer_menu = None;
+                self.handle(Action::Pane(Pane::Models), window, cx);
+                self.custom_model = true;
+                self.focus_field("custom-model-provider", window, cx);
+            }
+            Action::ConfiguredModel(identity) => {
+                if self.apply_named_model(identity) {
+                    self.custom_model = false;
+                    self.handle(Action::CloseModels, window, cx);
+                }
+            }
+            Action::CustomModel(true) => {
+                if self.apply_custom_model() {
+                    self.custom_model = false;
+                    self.handle(Action::CloseModels, window, cx);
+                }
+            }
             Action::ProviderModels(provider) => {
                 self.composer_menu = None;
                 self.handle(Action::Pane(Pane::Models), window, cx);
@@ -2745,8 +3111,7 @@ impl Desktop {
             Action::OpenScreen(id) => self.open_screen_destination(id, window, cx),
             Action::OpenWeb(url) => cx.open_url(&url),
             Action::WorkspaceNewChat(directory) => {
-                self.dispatch(Intent::NewChat);
-                self.drafts.start_in(directory);
+                self.new_chat_in(directory);
                 self.update_inputs();
                 cx.notify();
             }
@@ -2762,7 +3127,9 @@ impl Desktop {
             Action::Live(action) => self.live_action(action, window, cx),
             Action::Management(action) => self.management_action(action, window, cx),
             Action::Account(action) => self.account_action(action, cx),
+            Action::Invitation(action) => self.invitation_action(action, cx),
             Action::OpsNav(target) => self.handle_ops_nav(target, window, cx),
+            Action::CloseIndexPage => self.close_index_page(window, cx),
             Action::AtelierView(view) => {
                 self.set_atelier_view(view);
                 self.sync_evidence_tab();
@@ -3032,6 +3399,7 @@ impl Desktop {
             Action::Pane(pane) => {
                 if pane == Pane::Models && self.pane != Pane::Models {
                     self.model_return_focus = window.focused(cx);
+                    self.custom_model = false;
                     self.model = None;
                     self.model_cursor = None;
                     self.focus_field("model-search", window, cx);
@@ -3104,12 +3472,14 @@ impl Desktop {
             Action::Directory(directory)
                 if !self.draft.locked() && self.state.chat.session.is_none() =>
             {
-                if self.draft.directory != directory {
-                    self.draft.model = None;
+                if directory
+                    .as_deref()
+                    .is_none_or(|directory| self.folder_is_there(directory))
+                {
+                    set_folder(&mut self.draft, directory);
+                    self.pane = Pane::Transcript;
+                    window.focus(&self.composer.focus_handle(cx), cx);
                 }
-                self.draft.directory = directory;
-                self.pane = Pane::Transcript;
-                window.focus(&self.composer.focus_handle(cx), cx);
             }
             Action::ToggleEditor(owner) => {
                 if !self.draft.locked()
@@ -3246,11 +3616,10 @@ impl Desktop {
                                 self.send_dot_thread()
                             }
                             InputCommand::Enter
-                                if self.draft.text().trim().is_empty()
+                                if self.draft.unsendable()
                                     && self.reopen_collapsed_decision(window, cx) => {}
                             InputCommand::Enter
-                                if !self.draft.text().trim().is_empty()
-                                    || self.has_tool_command() =>
+                                if !self.draft.unsendable() || self.has_tool_command() =>
                             {
                                 self.send(window, cx)
                             }
@@ -3302,6 +3671,9 @@ impl Desktop {
                     window.focus_next(cx);
                 }
             }
+            Action::DismissNotice => {
+                self.dismissed_notice = self.state.notice.clone();
+            }
             Action::RetryComposer => {
                 if let Some(revision) = self.state.connection.revision() {
                     let source = self.model_source();
@@ -3349,6 +3721,7 @@ impl Desktop {
                     }
                     "interaction-url" => self.clear_chrome_error(),
                     live_control::PILL_INPUT_FIELD => self.sync_pill_draft(&field),
+                    field if field.starts_with("request-field-") => self.keep_answer(),
                     _ => (),
                 }
             }
@@ -3384,6 +3757,32 @@ impl Desktop {
                     field.set_text("");
                 }
                 self.focus_field("find", window, cx);
+            }
+            Action::OpenMatch => {
+                let query = self.field_text("find");
+                let target = self
+                    .state
+                    .chat
+                    .transcript_pages
+                    .as_ref()
+                    .and_then(|history| {
+                        let loaded =
+                            view::displayable(&self.state.chat.transcript, &self.state.connection)?;
+                        let found = history.matches(loaded, &query);
+                        let shown = gpui_view::transcript_reading(&history.page.session)
+                            .flatten()
+                            .filter(|id| found.iter().any(|message| &message.id == id));
+                        shown.or_else(|| found.last().map(|message| message.id.clone()))
+                    });
+                if let Some(target) = target {
+                    self.handle(Action::CloseFind, window, cx);
+                    self.evidence.close();
+                    self.reader_jump = Some(target);
+                    self.set_atelier_view(crate::atelier::View::Focus);
+                    if self.page_reader() {
+                        cx.notify();
+                    }
+                }
             }
             Action::CloseFind => {
                 self.find = false;
@@ -3857,7 +4256,7 @@ impl Desktop {
             return;
         }
         self.read_composer();
-        if self.draft.text().trim().is_empty() {
+        if self.draft.unsendable() {
             return;
         }
         if let Some(problem) = self.draft.evidence_problem(&self.state) {
@@ -4039,7 +4438,7 @@ impl Desktop {
         if self.state.chat.session.as_ref().map(|row| row.id.as_str()) != Some(session) {
             return Err("The main window now shows another Session.");
         }
-        if !self.draft.text().trim().is_empty() || !self.draft.evidence.is_empty() {
+        if !self.draft.blank() {
             return Err("Send or clear the draft in the main window first.");
         }
         self.draft.edit(text.to_owned());
@@ -4091,6 +4490,11 @@ impl Desktop {
             return;
         }
         if let Some(intent) = intent {
+            if let Intent::Send(sent) = &intent
+                && let Some((_, absorbed)) = self.draft.kept.split_first()
+            {
+                self.unsent.absorb(&sent.ids.message_id, absorbed);
+            }
             let follow = match &intent {
                 Intent::Send(draft) if !self.draft.evidence.is_empty() => {
                     Some(draft.ids.message_id.clone())
@@ -4428,6 +4832,123 @@ impl Desktop {
         .detach();
     }
 
+    /// Keeps the prompt the Board shows in place when the loaded rows around it change.
+    fn anchor_board(&self, next: &State) {
+        let Some((old, new)) = self
+            .state
+            .chat
+            .transcript_pages
+            .as_ref()
+            .zip(next.chat.transcript_pages.as_ref())
+            .filter(|(old, new)| {
+                old.page.session == new.page.session && old.prepend != new.prepend
+            })
+        else {
+            return;
+        };
+        let held = [old.page.first(), old.page.gap.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|id| new.page.first() != Some(id) && new.page.holds(id));
+        let Read::Ready(messages) = &next.chat.transcript else {
+            return;
+        };
+        let unit = held
+            .and_then(|id| messages.value.iter().position(|message| message.id == id))
+            .and_then(|at| {
+                messages.value[..=at]
+                    .iter()
+                    .rfind(|message| message.from_user)
+            });
+        let mut anchor = self.atelier_board_anchor.borrow_mut();
+        if anchor.is_none() {
+            *anchor = unit.map(|message| message.id.clone());
+        }
+    }
+
+    /// The message the view shows at its top; `Some(None)` while it follows the newest rows.
+    fn reading_position(&self, history: &ui::TranscriptPages) -> Option<Option<String>> {
+        if let Some(id) = &self.reader_jump {
+            return Some(Some(id.clone()));
+        }
+        if let Some(key) = &self.evidence.selected {
+            return crate::atelier::attempt_message(key).map(|id| Some(id.to_owned()));
+        }
+        match self.atelier_view {
+            crate::atelier::View::Focus => gpui_view::transcript_reading(&history.page.session),
+            crate::atelier::View::Timeline => self.reading.position(),
+            crate::atelier::View::Canvas => {
+                let messages =
+                    view::displayable(&self.state.chat.transcript, &self.state.connection)?;
+                let max = f32::from(self.atelier_scroll.max_offset().y);
+                let below = max + f32::from(self.atelier_scroll.offset().y);
+                if below <= 24. {
+                    return Some(None);
+                }
+                let at = ((1. - below / max) * messages.len() as f32) as usize;
+                messages.get(at).map(|message| Some(message.id.clone()))
+            }
+        }
+    }
+
+    /// Names the reading position to the application, which keeps the rows around it loaded.
+    fn report_reader(&mut self) {
+        if self.find {
+            return;
+        }
+        let Some(history) = self.state.chat.transcript_pages.as_ref().filter(|history| {
+            self.state.chat.selected_session.as_deref() == Some(&history.page.session)
+        }) else {
+            return;
+        };
+        let Some(message) = self.reading_position(history) else {
+            return;
+        };
+        if message.as_ref().is_some_and(|id| !history.page.holds(id)) {
+            return;
+        }
+        let position = (history.page.session.clone(), message);
+        if self.reported.as_ref() == Some(&position) {
+            return;
+        }
+        let intent = Intent::ReadTranscript {
+            revision: history.revision,
+            session_id: position.0.clone(),
+            message: position.1.clone(),
+        };
+        if self.application.submit(intent).is_ok() {
+            self.reported = Some(position);
+        }
+    }
+
+    /// Loads the place the reader is at, or wants to go to, when it is missing. Returns whether
+    /// the view has to be drawn again.
+    fn page_reader(&mut self) -> bool {
+        let Some(history) = &self.state.chat.transcript_pages else {
+            return false;
+        };
+        let session = history.page.session.clone();
+        if history.error.is_some() && !history.loading {
+            self.reader_jump = None;
+            self.reported = None;
+            return false;
+        }
+        if let Some(id) = self.reader_jump.take_if(|id| history.page.holds(id)) {
+            self.focus_jump = Some(id);
+            return true;
+        }
+        let reader = self.reader_jump.clone().or_else(|| {
+            self.reported
+                .as_ref()
+                .filter(|(owner, _)| *owner == session)
+                .and_then(|(_, message)| message.clone())
+        });
+        if let Some(intent) = reader.and_then(|reader| ui::reader_page(&self.state, &reader)) {
+            let _ = self.application.submit(intent);
+        }
+        false
+    }
+
     fn page_find(&mut self) {
         let query = self.field_text("find");
         if !self.find || query.trim().is_empty() || self.opening_session.is_some() {
@@ -4518,7 +5039,7 @@ impl Desktop {
         if composer_on_page(&self.state)
             && !self.inline_child_answer_open()
             && !self.draft.locked()
-            && !self.draft.text().trim().is_empty()
+            && !self.draft.unsendable()
         {
             actions.extend(palette::steer_draft(&scope));
         }
@@ -4526,6 +5047,13 @@ impl Desktop {
     }
 
     fn palette_key(&mut self, command: InputCommand, window: &mut Window, cx: &mut Context<Root>) {
+        if command == InputCommand::Enter
+            && !self.palette.is_open()
+            && self.access_card == Some(access::Card::Command)
+        {
+            self.run_first_command(window, cx);
+            return;
+        }
         if !self.palette.is_open() {
             return;
         }
@@ -4601,12 +5129,9 @@ impl Desktop {
             palette::Effect::Panel(tab) => self.open_system(tab),
             palette::Effect::Processes => self.dispatch(Intent::Show(Page::Team)),
             palette::Effect::Stash => self.stash(window, cx),
-            palette::Effect::CopyTranscript => self.copy_transcript(cx),
+            palette::Effect::CopyTranscript => self.copy_transcript(),
             palette::Effect::ComposeCommand(name) => {
-                if self.draft.locked()
-                    || !self.draft.text().trim().is_empty()
-                    || self.composer.is_composing()
-                {
+                if self.draft.locked() || !self.draft.blank() || self.composer.is_composing() {
                     self.notice =
                         Some("Keep or clear the current draft before entering a command.".into());
                 } else {
@@ -4658,13 +5183,18 @@ impl Desktop {
         }
     }
 
-    fn copy_transcript(&mut self, cx: &mut App) {
-        let ui::Read::Ready(messages) = &self.state.chat.transcript else {
+    fn copy_transcript(&mut self) {
+        let (Some(session_id), ui::Read::Ready(messages)) = (
+            &self.state.chat.selected_session,
+            &self.state.chat.transcript,
+        ) else {
             self.notice = Some("Open a Session with a loaded transcript to copy it.".into());
             return;
         };
-        self.transcript_ui
-            .copy(view::transcript_markdown(&messages.value), cx);
+        self.write(Intent::CopyTranscript {
+            revision: messages.revision,
+            session_id: session_id.clone(),
+        });
     }
 
     fn stash(&mut self, window: &mut Window, cx: &mut App) {
@@ -4734,7 +5264,7 @@ impl Desktop {
         let expires = self.pairing_identity().map(|(_, _, pairing)| {
             Duration::from_millis(pairing.expires_at.saturating_sub(management::now_ms()))
         });
-        let remote = (self.system == Some(management::Tab::RemotePairing)
+        let remote = (self.system_shown() == Some(management::Tab::RemotePairing)
             && self.state.remote_pending.is_none()
             && self.state.connection.revision().is_some())
         .then(|| {
@@ -4749,7 +5279,7 @@ impl Desktop {
 
     fn poll_remote(&mut self) {
         let now = std::time::Instant::now();
-        if self.system == Some(management::Tab::RemotePairing)
+        if self.system_shown() == Some(management::Tab::RemotePairing)
             && self.state.remote_pending.is_none()
             && now >= self.remote_poll
             && let Some(revision) = self.state.connection.revision()
@@ -4775,7 +5305,10 @@ impl Desktop {
             if opening && tab == management::Tab::RemotePairing {
                 self.refresh_remote_pairing(revision);
             } else {
-                self.write(tab.read_intent(revision, self.system_source()));
+                let source = self.system_source();
+                if self.write(tab.read_intent(revision, source.clone())) {
+                    self.requested_settings_system = Some((revision, source, tab));
+                }
             }
         } else {
             self.notice = Some("Connect to a backend first.".into());
@@ -4905,7 +5438,7 @@ impl Desktop {
                         if root.state.chat.selected_session.as_ref() == Some(id))
                     }
                     ui::SystemChange::RemoteSet(_) => {
-                        root.system == Some(management::Tab::RemotePairing)
+                        root.system_shown() == Some(management::Tab::RemotePairing)
                             && current
                                 .and_then(|view| {
                                     management::remote_action(view, root.state.remote_pending)
@@ -4914,7 +5447,7 @@ impl Desktop {
                                 == Some(&change)
                     }
                     ui::SystemChange::DotsAccess(access) => {
-                        root.system == Some(management::Tab::Dots)
+                        root.system_shown() == Some(management::Tab::Dots)
                             && current.is_some_and(|view| {
                                 management::dots_access_actions(view).contains(access)
                             })
@@ -4950,6 +5483,47 @@ impl Desktop {
             },
         );
     }
+}
+
+fn dot_request_facts(
+    reason: Option<&str>,
+    command: Option<&str>,
+    cwd: Option<&str>,
+    palette: crate::presentation::ShellPalette,
+) -> Vec<gpui::Stateful<Div>> {
+    let mut facts = Vec::new();
+    if let Some(reason) = reason {
+        facts.push(gpui_view::says(
+            div().text_size(px(13.)).text_color(rgb(palette.ink)),
+            Role::Label,
+            view::safe_text(reason),
+        ));
+    }
+    if let Some(command) = command {
+        facts.push(gpui_view::says(
+            div()
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .bg(rgb(palette.canvas))
+                .border_1()
+                .border_color(rgb(palette.divider))
+                .text_size(px(12.))
+                .text_color(rgb(palette.ink)),
+            Role::Label,
+            format!("Command: {}", view::safe_text(command)),
+        ));
+    }
+    if let Some(cwd) = cwd {
+        facts.push(gpui_view::says(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(palette.secondary_ink)),
+            Role::Label,
+            format!("Directory: {}", view::safe_text(cwd)),
+        ));
+    }
+    facts
 }
 
 fn column() -> Div {
@@ -5024,6 +5598,9 @@ impl Desktop {
         self.sync_companion(window, cx);
         self.sync_thumbnails(cx);
         motion::begin_frame();
+        if self.state.page != Page::Settings || self.access_card != Some(access::Card::Invitation) {
+            self.invitation.close();
+        }
         let dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -5074,7 +5651,11 @@ impl Desktop {
         let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| {
             let _ = tx.try_send(Action::Intent(intent));
         });
-        let frames = if self.tool_page_open() {
+        let index_page = self.index_page();
+        let session = self.state.chat.selected_session.as_deref();
+        let frames = if index_page.is_some_and(|id| {
+            !(96..=100).contains(&id) || screen_index::page_without_session(id, session).is_some()
+        }) {
             [None, None]
         } else {
             self.shown_frames(window)
@@ -5134,11 +5715,22 @@ impl Desktop {
                     self.system_panel(tab, window, cx),
                 ))
                 .into_any_element()
-        } else if let Some(id) = self
+        } else if let Some((id, line)) = self
             .screen_index
             .decision
             .filter(|_| state.page == Page::Chat && self.pane == Pane::Transcript)
+            .and_then(|id| {
+                screen_index::page_without_session(id, state.chat.selected_session.as_deref())
+                    .map(|line| (id, line))
+            })
         {
+            self.session_page(id, line, window, cx, palette)
+                .into_any_element()
+        } else if let Some(id) = self.screen_index.decision.filter(|id| {
+            screen_index::page_without_session(*id, None).is_none()
+                && state.page == Page::Chat
+                && self.pane == Pane::Transcript
+        }) {
             self.decision_page(id, window, cx, palette)
                 .into_any_element()
         } else {
@@ -5155,7 +5747,9 @@ impl Desktop {
                     self.chat(window, cx, submit.clone(), palette, &anchor)
                 }
                 Page::Settings => match self.access_card {
-                    Some(card) => self.access_panel(card, palette).into_any_element(),
+                    Some(card) => self
+                        .access_panel(card, window, cx, palette)
+                        .into_any_element(),
                     None => self.settings_panel(window, cx, palette).into_any_element(),
                 },
                 Page::Team if self.office_store.is_rendering() => {
@@ -5234,7 +5828,9 @@ impl Desktop {
                 }
             }
         };
-        let body = match self.sidebar_screen() {
+        let sidebar = self.sidebar_screen();
+        let railed = sidebar.is_some() || matches!(state.page, Page::Sessions | Page::Workspaces);
+        let body = match sidebar {
             Some(id) => {
                 let rail = self.pages_rail(id, window, cx, palette);
                 div()
@@ -5243,19 +5839,38 @@ impl Desktop {
                     .min_h_0()
                     .min_w_0()
                     .children(rail)
-                    .child(column().flex_1().min_w_0().min_h_0().child(body))
+                    .child(
+                        column()
+                            .scene_probe("railed-content")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .px(px(margin))
+                            .pt_3()
+                            .child(body),
+                    )
                     .into_any_element()
             }
             None => body,
         };
-        let strip = self.session_strip(&state, palette);
+        let strip = index_page
+            .is_none()
+            .then(|| self.session_strip(&state, palette))
+            .flatten();
         let office = state.page == Page::Team
             && self.office_store.is_rendering()
             && self.chrome_proposal.is_none()
             && self.management_console.open.is_none()
             && self.system.is_none();
         let top_bar = if office {
-            self.office_bar(width, palette)
+            self.pages_bar(
+                width,
+                palette,
+                "Project coordination",
+                Action::Intent(Intent::Show(Page::Chat)),
+            )
+        } else if let Some(entry) = index_page.and_then(screen_index::entry) {
+            self.pages_bar(width, palette, entry.group, Action::CloseIndexPage)
         } else {
             top_bar
         };
@@ -5267,7 +5882,7 @@ impl Desktop {
             .min_h_0()
             .flex_1()
             .when(
-                !atelier && state.page != Page::Settings && !office,
+                !atelier && state.page != Page::Settings && !railed && !office,
                 |page| page.px(px(margin)).pt_3(),
             )
             .children(strip)
@@ -5286,7 +5901,10 @@ impl Desktop {
                         .border_color(rgb(palette.divider))
                         .shadow(shell::paper_shadow(palette))
                         .text_size(px(13.))
-                        .child(crate::view::safe_text(notice)),
+                        .child(crate::view::safe_text(notice))
+                        .children(crate::team_control::is_shell_gone_notice(notice).then(|| {
+                            self.button("dismiss-notice", "Dismiss", None, Action::DismissNotice)
+                        })),
                 )
             })
             .child(body)
@@ -5302,7 +5920,7 @@ impl Desktop {
         } else {
             page.into_any_element()
         };
-        let show_ops_nav = self.shows_ops_nav() && !office;
+        let show_ops_nav = self.shows_ops_nav() && !office && index_page.is_none();
         let ops_nav = show_ops_nav.then(|| self.ops_nav(&state, palette, width));
         let content = div()
             .relative()
@@ -5693,21 +6311,44 @@ impl Desktop {
                 Read::Ready(data) => Some(data.revision),
                 _ => None,
             };
-            let filtered =
-                view::displayable(source_transcript, &state.connection).map(|messages| {
-                    let mut messages = messages.clone();
-                    view::filter_transcript(&mut messages, &query);
-                    messages
-                });
-            let status = state.chat.transcript_pages.as_ref().and_then(|history| {
-                if query.trim().is_empty() || history.page.before.is_none() {
-                    None
-                } else if history.error.is_some() {
+            let filtered = view::displayable(source_transcript, &state.connection).map(
+                |messages| match &state.chat.transcript_pages {
+                    Some(history) if !query.trim().is_empty() => history.matches(messages, &query),
+                    _ => {
+                        let mut messages = messages.clone();
+                        view::filter_transcript(&mut messages, &query);
+                        messages
+                    }
+                },
+            );
+            let older = state
+                .chat
+                .transcript_pages
+                .as_ref()
+                .filter(|_| !query.trim().is_empty())
+                .and_then(|history| Some((history, history.search_on(&query)?)));
+            let full = older.as_ref().is_some_and(|(history, _)| {
+                history
+                    .reading
+                    .search
+                    .as_ref()
+                    .is_some_and(|search| search.query == query.trim() && search.full())
+            });
+            let status = older.as_ref().and_then(|(history, _)| {
+                if history.error.is_some() {
                     Some("Search stopped: older history could not be read")
+                } else if full && !history.loading {
+                    None
                 } else {
                     Some("Searching…")
                 }
             });
+            let older = older
+                .filter(|(history, _)| (full || history.error.is_some()) && !history.loading)
+                .map(|(_, intent)| intent);
+            let matching = filtered
+                .as_ref()
+                .is_some_and(|items| !query.trim().is_empty() && !items.is_empty());
             let field = self.field("find", "Find in conversation", "", None, window, cx);
             body = body.child(
                 div()
@@ -5720,6 +6361,17 @@ impl Desktop {
                         filtered.as_ref().filter(|_| status.is_none()),
                         |bar, items| bar.child(format!("{} matching turns", items.len())),
                     )
+                    .children(older.map(|intent| {
+                        self.button(
+                            "older-matches",
+                            "Older matches",
+                            None,
+                            Action::Intent(intent),
+                        )
+                    }))
+                    .when(matching, |bar| {
+                        bar.child(self.button("open-match", "Open match", None, Action::OpenMatch))
+                    })
                     .child(self.button("clear-find", "Clear", None, Action::ClearFind))
                     .child(self.button("close-find", "Close find", None, Action::CloseFind)),
             );
@@ -5858,6 +6510,7 @@ impl Desktop {
                         .border_color(rgb(palette.danger_graphic))
                         .text_size(px(13.))
                         .text_color(rgb(palette.ink))
+                        .aria_label(gpui_view::said(view::safe_text(error)))
                         .child(view::safe_text(error)),
                 ),
             );
@@ -5868,6 +6521,7 @@ impl Desktop {
                     div()
                         .id("dot-thread-notice")
                         .role(Role::Status)
+                        .aria_label(gpui_view::said(view::safe_text(notice)))
                         .px_3()
                         .py_2()
                         .rounded(px(6.))
@@ -5928,51 +6582,32 @@ impl Desktop {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(
+                            .child(gpui_view::says(
                                 div()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.ink))
-                                    .child(heading),
-                            )
+                                    .text_color(rgb(palette.ink)),
+                                Role::Label,
+                                heading,
+                            ))
                             .child(
-                                div()
-                                    .font_family(crate::fonts::MONO_FAMILY)
-                                    .text_size(px(12.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(palette.danger_ink))
-                                    .child("▲ Action required"),
+                                gpui_view::named(
+                                    div()
+                                        .font_family(crate::fonts::MONO_FAMILY)
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(palette.danger_ink)),
+                                    Role::Label,
+                                    "Action required",
+                                )
+                                .child("▲ Action required"),
                             ),
                     );
-                if let Some(reason) = &request.reason {
-                    card = card.child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(palette.ink))
-                            .child(view::safe_text(reason)),
-                    );
-                }
-                if let Some(command) = &request.command {
-                    card = card.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(4.))
-                            .bg(rgb(palette.canvas))
-                            .border_1()
-                            .border_color(rgb(palette.divider))
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.ink))
-                            .child(format!("Command: {}", view::safe_text(command))),
-                    );
-                }
-                if let Some(cwd) = &request.cwd {
-                    card = card.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .child(format!("Directory: {}", view::safe_text(cwd))),
-                    );
-                }
+                card = card.children(dot_request_facts(
+                    request.reason.as_deref(),
+                    request.command.as_deref(),
+                    request.cwd.as_deref(),
+                    palette,
+                ));
                 match request.kind.as_str() {
                     "command-approval" | "file-change-approval" => {
                         let mut actions = div().flex().flex_wrap().gap_1();
@@ -6109,7 +6744,7 @@ impl Desktop {
         } else {
             self.composer.view().into_any_element()
         };
-        let send_enabled = !self.draft.text().trim().is_empty();
+        let send_enabled = !self.draft.unsendable();
         let composer = column()
             .scene_probe("composer-dock")
             .flex_none()
@@ -6517,6 +7152,17 @@ fn disabled(label: &str) -> impl IntoElement {
         .child(label.to_owned())
 }
 
+fn framed_field(id: &str) -> bool {
+    matches!(
+        id,
+        "settings-search"
+            | "sessions-search"
+            | "management-plugin-search"
+            | access::COMMAND_FIELD
+            | panels::RAIL_SEARCH_FIELD
+    )
+}
+
 fn field_hint(id: &str) -> &'static str {
     match id {
         "sessions-search" => "Search Sessions…",
@@ -6526,6 +7172,7 @@ fn field_hint(id: &str) -> &'static str {
         "model-search" => "Search models…",
         "service-provider-search" => "Search providers…",
         "palette" => "Search commands…",
+        access::COMMAND_FIELD => "Search commands",
         "settings-search" => "Search settings",
         "screen-index-search" => "Search screens by number or name…",
         "find" => "Find in conversation…",
@@ -6547,8 +7194,357 @@ fn field_hint(id: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_command_palette_page_says_what_its_search_looks_for() {
+        assert_eq!(field_hint(access::COMMAND_FIELD), "Search commands");
+        assert!(framed_field(access::COMMAND_FIELD));
+    }
+
+    #[test]
+    fn settings_pages_59_and_60_confirm_against_their_own_system_view_while_shown() {
+        use management::Tab;
+        assert_eq!(
+            shown_system(None, Page::Settings, 59, false),
+            Some(Tab::RemotePairing)
+        );
+        assert_eq!(
+            shown_system(None, Page::Settings, 60, false),
+            Some(Tab::Dots)
+        );
+        assert_eq!(shown_system(None, Page::Settings, 59, true), None);
+        assert_eq!(shown_system(None, Page::Chat, 60, false), None);
+        assert_eq!(shown_system(None, Page::Settings, 61, false), None);
+        assert_eq!(
+            shown_system(Some(Tab::Mcp), Page::Settings, 59, false),
+            Some(Tab::Mcp)
+        );
+    }
+
+    #[test]
+    fn an_open_page_is_read_again_for_the_chat_that_loaded_and_for_a_new_connection() {
+        use management::Tab;
+        let folder = ui::ModelSource::Directory(Some("/synthetic".into()));
+        let chat = ui::ModelSource::Session("ses_synthetic".into());
+        let panel = Some(Tab::AgentsSkills);
+        let first = due_system_read(None, Some(1), panel, None, folder.clone()).unwrap();
+        assert_eq!(
+            due_system_read(Some(&first), Some(1), panel, None, folder),
+            None
+        );
+        let loaded = due_system_read(Some(&first), Some(1), panel, None, chat.clone()).unwrap();
+        assert_eq!(loaded, (1, chat.clone(), Tab::AgentsSkills));
+        assert_eq!(
+            due_system_read(Some(&loaded), Some(1), panel, None, chat.clone()),
+            None
+        );
+        assert_eq!(
+            due_system_read(Some(&loaded), None, panel, None, chat.clone()),
+            None
+        );
+        assert_eq!(
+            due_system_read(Some(&loaded), Some(2), panel, None, chat.clone()),
+            Some((2, chat.clone(), Tab::AgentsSkills))
+        );
+        assert_eq!(
+            due_system_read(None, Some(2), Some(Tab::RemotePairing), None, chat),
+            None
+        );
+    }
+
     const REFUSED: &str =
         "Not sent: less than 256 MB free on this disk. Free some space, then send again.";
+
+    #[test]
+    fn the_window_and_its_meeting_window_never_share_a_claim() {
+        let (root, application_store) = kept_folder("claims");
+        let layout = root.join("layout.json");
+        let main = unsent_store(&layout, false);
+        let meeting = unsent_store(&layout, true);
+        let message = kept_message("msg_one", Some("ses_one"));
+        application_store.keep(&message).unwrap();
+        assert!(main.holds("msg_one"));
+        assert!(!meeting.holds("msg_one"));
+        meeting.release("msg_one");
+        assert!(meeting.keep(&message).is_err());
+        assert!(main.holds("msg_one"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_kept_picture_returns_with_the_draft_and_a_lost_one_is_named() {
+        let (_, mut drafts, _) = refused_fixture("ses_one");
+        let store = crate::unsent::Store::beside(&std::env::temp_dir().join("none"));
+        let mut active = DraftEditor::default();
+        drafts.show_unsent(
+            &[crate::unsent::Unsent {
+                id: "msg_one".into(),
+                session: Some("ses_one".into()),
+                text: "look [Image 1]".into(),
+                pictures: vec![crate::unsent::Picture {
+                    marker: "[Image 1]".into(),
+                    png: vec![1],
+                    ..Default::default()
+                }],
+                lost: vec!["@gone.txt".into()],
+                ..Default::default()
+            }],
+            &mut active,
+            &store,
+        );
+        assert_eq!(active.text(), "look [Image 1]\n\nNot restored: @gone.txt");
+        assert_eq!(active.kept, ["msg_one"]);
+        let kept = active.to_unsent("msg_one".into(), Some("ses_one".into()));
+        assert_eq!(kept.pictures.len(), 1);
+    }
+
+    fn kept_folder(name: &str) -> (std::path::PathBuf, crate::unsent::Store) {
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-drafts-{name}-{}-{}",
+            std::process::id(),
+            appkit::uuid("")
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::unsent::Store::beside(&root.join("preferences.json"));
+        (root, store)
+    }
+
+    fn kept_message(id: &str, session: Option<&str>) -> crate::unsent::Unsent {
+        crate::unsent::Unsent {
+            id: id.into(),
+            session_id: session.unwrap_or("ses_new").into(),
+            session: session.map(Into::into),
+            backend: Some("own".into()),
+            directory: Some("/work".into()),
+            refused: true,
+            ..Default::default()
+        }
+    }
+
+    fn picture(bytes: u8) -> crate::unsent::Picture {
+        crate::unsent::Picture {
+            marker: "[Image 1]".into(),
+            size: 1,
+            png: vec![bytes],
+            ..Default::default()
+        }
+    }
+
+    fn reopen(store: &crate::unsent::Store, owner: Option<&str>) -> (DraftSlots, DraftEditor) {
+        let mut drafts = DraftSlots {
+            owner: owner.map(Into::into),
+            ..Default::default()
+        };
+        let mut active = DraftEditor::default();
+        drafts.show_unsent(&store.take("own", false).messages, &mut active, store);
+        (drafts, active)
+    }
+
+    #[test]
+    fn a_refused_picture_without_text_survives_two_quits() {
+        let (root, store) = kept_folder("picture");
+        let mut message = kept_message("msg_one", Some("ses_one"));
+        message.pictures = vec![picture(1)];
+        store.keep(&message).unwrap();
+        store.release("msg_one");
+        for _ in 0..2 {
+            let (drafts, active) = reopen(&store, Some("ses_one"));
+            assert_eq!(active.text(), "[Image 1]");
+            drafts.keep_unsent(&active, &store, &State::default());
+            assert_eq!(store.read("msg_one").unwrap().pictures[0].png, [1]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_changed_picture_with_the_same_text_is_kept_at_quit() {
+        let (root, store) = kept_folder("changed");
+        let mut message = kept_message("msg_one", Some("ses_one"));
+        message.text = "[Image 1] ".into();
+        message.pictures = vec![picture(1)];
+        store.keep(&message).unwrap();
+        store.release("msg_one");
+        let (drafts, mut active) = reopen(&store, Some("ses_one"));
+        active.edit(String::new());
+        active.paste_image(vec![2, 2].into(), 0, 0).unwrap();
+        assert_eq!(active.text(), "[Image 1] ");
+        drafts.keep_unsent(&active, &store, &State::default());
+        assert_eq!(store.read("msg_one").unwrap().pictures[0].png, [2, 2]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_record_at_quit_stays_untouched_and_the_draft_is_saved_beside_it() {
+        let (root, store) = kept_folder("unreadable");
+        let mut message = kept_message("msg_one", Some("ses_one"));
+        message.text = "before".into();
+        store.keep(&message).unwrap();
+        store.release("msg_one");
+        let (drafts, mut active) = reopen(&store, Some("ses_one"));
+        std::fs::write(root.join("unsent/msg_one.json"), b"{").unwrap();
+        active.edit("after".into());
+        drafts.keep_unsent(&active, &store, &State::default());
+        assert_eq!(
+            std::fs::read(root.join("unsent/msg_one.json")).unwrap(),
+            b"{"
+        );
+        assert_eq!(store.read("msg_one_kept").unwrap().text, "after");
+        assert_eq!(store.take("own", false).unreadable, ["msg_one.json"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_draft_written_before_the_session_moved_is_kept_beside_the_stored_one_and_nothing_is_sent()
+    {
+        let (root, store) = kept_folder("session-moved");
+        let mut message = kept_message("msg_moved_ui", Some("ses_one"));
+        message.text = "before".into();
+        message.refused = false;
+        store.keep(&message).unwrap();
+        store.release("msg_moved_ui");
+        let record = root.join("unsent/msg_moved_ui.json");
+        let before = std::fs::read(&record).unwrap();
+        let drafts = DraftSlots {
+            owner: Some("ses_one".into()),
+            ..Default::default()
+        };
+        let mut active = DraftEditor::from_unsent(store.take("own", true).messages.remove(0));
+        active.edit("after".into());
+        let (mut state, ..) = refused_fixture("ses_one");
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_one".into(),
+            title: "Moved".into(),
+            directory: Some("/moved".into()),
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: false,
+            waiting: false,
+        });
+        drafts.keep_unsent(&active, &store, &state);
+        drafts.keep_unsent(&active, &store, &state);
+        assert_eq!(std::fs::read(&record).unwrap(), before);
+        let beside = store.read("msg_moved_ui_2").unwrap();
+        assert_eq!(
+            (beside.text.as_str(), beside.directory.as_deref()),
+            ("after", Some("/moved"))
+        );
+        assert!(store.take("own", true).messages.is_empty());
+        let mut held = store.take("own", false).messages;
+        assert_eq!(held.len(), 2);
+        for draft in &held {
+            let reason = draft.held_back().unwrap();
+            assert!(
+                reason.contains("/work") && reason.contains("/moved"),
+                "{reason}"
+            );
+        }
+        let mut shown = DraftEditor::from_unsent(held.remove(1));
+        let Some(Intent::Send(sent)) = shown.send(&state, None, || ui::DraftIds {
+            session_id: "ses_other".into(),
+            message_id: "msg_other".into(),
+        }) else {
+            panic!("a held draft can be sent by hand");
+        };
+        assert_eq!(
+            (sent.ids.session_id.as_str(), sent.ids.message_id.as_str()),
+            ("ses_one", "msg_moved_ui_2")
+        );
+        assert_eq!(std::fs::read(&record).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unsent_new_chat_reopens_with_its_folder_model_and_identity() {
+        let (root, store) = kept_folder("new-chat");
+        let mut message = kept_message("msg_one", None);
+        message.text = "start here".into();
+        message.model = Some(ui::ModelChoice {
+            identity: ui::ModelIdentity {
+                provider_id: "provider".into(),
+                id: "model".into(),
+            },
+            profile: None,
+            variant: None,
+        });
+        store.keep(&message).unwrap();
+        store.release("msg_one");
+        let (drafts, mut active) = reopen(&store, None);
+        assert_eq!(active.directory.as_deref(), Some("/work"));
+        drafts.keep_unsent(&active, &store, &State::default());
+        let kept = store.read("msg_one").unwrap();
+        assert_eq!(
+            (kept.directory, kept.model, kept.session_id, kept.backend),
+            (
+                message.directory.clone(),
+                message.model.clone(),
+                "ses_new".to_owned(),
+                message.backend.clone()
+            )
+        );
+        let (state, ..) = refused_fixture("unused");
+        let state = State {
+            chat: Default::default(),
+            ..state
+        };
+        let Some(Intent::Send(sent)) = active.send(&state, None, || ui::DraftIds {
+            session_id: "ses_other".into(),
+            message_id: "msg_other".into(),
+        }) else {
+            panic!("the restored chat can be sent");
+        };
+        assert_eq!(
+            (sent.ids.session_id.as_str(), sent.ids.message_id.as_str()),
+            ("ses_new", "msg_one")
+        );
+        assert!(matches!(
+            sent.target,
+            ui::DraftTarget::New { directory, model, .. }
+                if directory == message.directory && model == message.model
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_draft_refused_twice_is_not_removed_as_its_own_duplicate() {
+        let (root, store) = kept_folder("twice");
+        let mut message = kept_message("msg_one", Some("ses_one"));
+        message.text = "again".into();
+        store.keep(&message).unwrap();
+        store.release("msg_one");
+        let (drafts, mut active) = reopen(&store, Some("ses_one"));
+        let same = active.clone();
+        active = DraftEditor::default().followed_by(active).followed_by(same);
+        assert_eq!(active.kept, ["msg_one"]);
+        drafts.keep_unsent(&active, &store, &State::default());
+        assert!(store.read("msg_one").is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_kept_message_never_replaces_or_joins_a_draft_that_is_already_there() {
+        let (_, mut drafts, _) = refused_fixture("ses_one");
+        let store = crate::unsent::Store::beside(&std::env::temp_dir().join("none"));
+        let unsent = [crate::unsent::Unsent {
+            id: "msg_one".into(),
+            session: Some("ses_one".into()),
+            text: "waited".into(),
+            refused: true,
+            ..Default::default()
+        }];
+        let mut active = DraftEditor::default();
+        active.edit("typed".into());
+        assert!(drafts.show_unsent(&unsent, &mut active, &store).is_some());
+        assert!(drafts.show_unsent(&unsent, &mut active, &store).is_none());
+        assert_eq!(active.text(), "typed");
+        active.edit(String::new());
+        assert!(drafts.show_unsent(&unsent, &mut active, &store).is_some());
+        assert_eq!(active.text(), "waited");
+    }
 
     fn refused_fixture(shown: &str) -> (State, DraftSlots, gpui_view::TranscriptUi) {
         let mut state = State::default();
@@ -6578,6 +7574,7 @@ mod tests {
 
     fn refuse(state: &mut State, message_id: &str) {
         state.stale_sends.push(ui::StaleSend {
+            earlier: 0,
             ids: ui::DraftIds {
                 session_id: "ses_one".into(),
                 message_id: message_id.into(),
@@ -6591,6 +7588,60 @@ mod tests {
         let mut draft = DraftEditor::default();
         draft.edit(text.into());
         draft
+    }
+
+    #[test]
+    fn a_refused_new_chat_never_joins_a_new_chat_of_another_folder_or_record() {
+        for (folder, kept) in [("/other", None), ("/work", Some("msg_other"))] {
+            let (mut state, mut drafts, transcript_ui) = refused_fixture("ses_one");
+            state.chat.selected_session = None;
+            drafts.owner = None;
+            let mut queued = QueuedAnswerDrafts::default();
+            let mut sent = typed("first");
+            sent.directory = Some("/work".into());
+            record_sent(&mut queued, "msg_1", sent);
+            let mut draft = typed("second");
+            draft.directory = Some(folder.into());
+            draft.kept.extend(kept.map(String::from));
+            let mut marks = (0, 0);
+            state.stale_sends.push(ui::StaleSend {
+                earlier: 0,
+                ids: ui::DraftIds {
+                    session_id: String::new(),
+                    message_id: "msg_1".into(),
+                },
+                targets: Vec::new(),
+                reason: REFUSED.into(),
+            });
+
+            let outcome =
+                queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+
+            assert_eq!(draft.text(), "second");
+            assert!(!draft.kept.iter().any(|id| id == "msg_1"));
+            assert!(!drafts.loaded.contains_key("msg_1"));
+            assert_eq!(outcome.notice.as_deref(), Some(REFUSED));
+        }
+    }
+
+    #[test]
+    fn a_prompt_sent_again_and_refused_again_returns_again() {
+        let (mut state, mut drafts, transcript_ui) = refused_fixture("ses_one");
+        let mut queued = QueuedAnswerDrafts::default();
+        let mut draft = typed("look");
+        for earlier in 0..3 {
+            record_sent(&mut queued, "msg_1", std::mem::take(&mut draft));
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut (0, 0), &transcript_ui);
+            assert_eq!(draft.text(), "", "nothing returns before the next refusal");
+            state.stale_sends.clear();
+            refuse(&mut state, "msg_1");
+            state.stale_sends[0].earlier = earlier;
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut (0, 0), &transcript_ui);
+            assert_eq!(
+                (draft.text(), &draft.kept[..]),
+                ("look", &["msg_1".to_owned()][..])
+            );
+        }
     }
 
     #[test]
@@ -6748,6 +7799,102 @@ mod tests {
                 }
             );
         }
+    }
+
+    fn picked_state() -> State {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 5,
+            version: "test".into(),
+            pid: 1,
+        };
+        state
+    }
+
+    fn first_prompt(draft: &mut DraftEditor, state: &State) -> (String, Option<String>) {
+        let Some(Intent::Send(sent)) = draft.send(state, None, || ui::DraftIds {
+            session_id: "ses_next".into(),
+            message_id: "msg_next".into(),
+        }) else {
+            panic!("expected a new Session prompt")
+        };
+        let ui::DraftTarget::New { directory, .. } = sent.target else {
+            panic!("expected a new Session target")
+        };
+        (sent.text, directory)
+    }
+
+    #[test]
+    fn a_picked_folder_reaches_the_new_chat_already_shown_and_keeps_its_text() {
+        for (before, typed_first) in [
+            (None, ""),
+            (None, "Unsent notes"),
+            (Some("/previous"), "Unsent notes"),
+        ] {
+            let state = picked_state();
+            let mut drafts = DraftSlots::default();
+            let mut draft = typed(typed_first);
+            draft.directory = before.map(String::from);
+            let mut marks = (0, 0);
+            drafts.pick(&mut draft, "/picked".into());
+            drafts.sync(&mut draft, &state, &mut marks);
+            assert_eq!(draft.directory.as_deref(), Some("/picked"));
+            if typed_first.is_empty() {
+                draft.edit("New question".into());
+            }
+            let text = draft.text().to_owned();
+            assert_eq!(
+                first_prompt(&mut draft, &state),
+                (text, Some("/picked".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_picked_while_a_chat_is_open_replaces_the_waiting_new_chat_folder() {
+        let mut state = picked_state();
+        let mut drafts = DraftSlots::default();
+        let mut draft = typed("Unsent notes");
+        draft.directory = Some("/previous".into());
+        let mut marks = (0, 0);
+        state.chat.selected_session = Some("ses_current".into());
+        drafts.sync(&mut draft, &state, &mut marks);
+        drafts.pick(&mut draft, "/picked".into());
+        assert_eq!(draft.directory, None);
+        state.chat.selected_session = None;
+        drafts.sync(&mut draft, &state, &mut marks);
+        assert_eq!(
+            first_prompt(&mut draft, &state),
+            ("Unsent notes".into(), Some("/picked".into()))
+        );
+    }
+
+    #[test]
+    fn an_inherited_folder_fills_a_waiting_new_chat_that_has_none() {
+        let mut state = picked_state();
+        let mut drafts = DraftSlots::default();
+        let mut draft = typed("Unsent notes");
+        let mut marks = (0, 0);
+        state.chat.selected_session = Some("ses_current".into());
+        drafts.sync(&mut draft, &state, &mut marks);
+        drafts.start_in("/current".into());
+        state.chat.selected_session = None;
+        drafts.sync(&mut draft, &state, &mut marks);
+        assert_eq!(
+            first_prompt(&mut draft, &state),
+            ("Unsent notes".into(), Some("/current".into()))
+        );
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_named_instead_of_being_used() {
+        let folder = std::env::temp_dir().join(format!("new-chat-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.to_string_lossy().into_owned();
+        assert_eq!(missing_folder(&path), None);
+        std::fs::remove_dir(&folder).unwrap();
+        let message = missing_folder(&path).expect("a removed folder is reported");
+        assert!(message.contains(&path) && message.contains("no longer exists"));
     }
 
     #[test]
@@ -6958,6 +8105,7 @@ mod tests {
             loading: false,
             error: None,
             prepend: 0,
+            reading: Default::default(),
             page: crate::workspace::transcript_paging::Page::parse(
                 &serde_json::json!({
                     "session":{"id":"ses_same"}, "sourceEpoch":"primary",
@@ -7214,6 +8362,7 @@ mod tests {
             }],
         });
         state.stale_sends.push(ui::StaleSend {
+            earlier: 0,
             ids: sent.ids.clone(),
             targets: sent.answer_targets.clone(),
             reason: view::STALE_ANSWER.into(),
@@ -7260,7 +8409,7 @@ mod tests {
         let Some(Intent::Send(resent)) = retargeted_intent else {
             panic!("expected retargeted Intent::Send");
         };
-        assert_eq!(resent.ids.message_id, "msg_q3");
+        assert_eq!(resent.ids.message_id, "msg_q1");
         assert_eq!(resent.answer_targets.len(), 1);
         assert_eq!(resent.answer_targets[0].revision, 2);
     }
@@ -7315,6 +8464,7 @@ mod tests {
         store.clear_asks();
         draft.edit("Newer user edit".into());
         state.stale_sends.push(ui::StaleSend {
+            earlier: 0,
             ids: ui::DraftIds {
                 session_id: "ses_one".into(),
                 message_id: "msg_newer".into(),
@@ -7342,6 +8492,7 @@ mod tests {
         store.enter("ses_two");
         draft.edit("Session two unsent draft".into());
         state.stale_sends.push(ui::StaleSend {
+            earlier: 0,
             ids: ui::DraftIds {
                 session_id: "ses_one".into(),
                 message_id: "msg_cross".into(),
@@ -7448,6 +8599,7 @@ mod tests {
             outcome: ui::SendOutcome::Confirmed,
         });
         state.stale_sends.push(ui::StaleSend {
+            earlier: 0,
             ids: ui::DraftIds {
                 session_id: "ses_one".into(),
                 message_id: "msg_s1".into(),
@@ -7456,6 +8608,7 @@ mod tests {
             reason: view::STALE_ANSWER.into(),
         });
         state.stale_sends.push(ui::StaleSend {
+            earlier: 0,
             ids: ui::DraftIds {
                 session_id: "ses_one".into(),
                 message_id: "msg_s2".into(),
@@ -7503,6 +8656,61 @@ mod tests {
         assert_eq!(store.asks().len(), 1);
         assert_eq!(queued.deferred_len("ses_one"), 0);
         assert_eq!(queued.handled_stale_len(), 0);
+    }
+
+    #[test]
+    fn manage_on_a_session_whose_read_is_slow_or_failed_never_opens_without_its_title() {
+        let pending = PendingManageRow {
+            revision: 5,
+            session_id: "ses_other".into(),
+        };
+        let opening = Some((5, "ses_other".to_owned()));
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 5,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.page = Page::Chat;
+        state.chat.selected_session = Some("ses_other".into());
+        state.chat.transcript = Read::Loading;
+        assert_eq!(pending.poll(&state, opening.as_ref()), ManageRowPoll::Wait);
+
+        let mut failed = state.clone();
+        failed.chat.transcript = Read::Failed("Unavailable".into());
+        assert_eq!(
+            pending.poll(&failed, opening.as_ref()),
+            ManageRowPoll::Clear
+        );
+
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_other".into(),
+            title: "Release notes".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: false,
+            waiting: false,
+        });
+        state.chat.tool_session = Some(crate::session_tools::Session {
+            id: "ses_other".into(),
+            directory: "/synthetic".into(),
+            workspace_id: None,
+            parent_id: None,
+            btw: false,
+            standalone: false,
+        });
+        assert_eq!(pending.poll(&state, None), ManageRowPoll::Open);
+        assert_eq!(
+            session_tools::opening_title(&state, "ses_other"),
+            "Release notes"
+        );
     }
 
     #[test]
@@ -7698,6 +8906,7 @@ mod tests {
         assert_eq!(queued.pending_len(), 2);
 
         state.stale_sends.push(ui::StaleSend {
+            earlier: 0,
             ids: ui::DraftIds {
                 session_id: "ses_one".into(),
                 message_id: "msg_fast_1".into(),
@@ -7713,6 +8922,7 @@ mod tests {
         assert_eq!(queued.pending_len(), 1);
 
         state.stale_sends.push(ui::StaleSend {
+            earlier: 0,
             ids: ui::DraftIds {
                 session_id: "ses_one".into(),
                 message_id: "msg_fast_2".into(),
@@ -7777,5 +8987,31 @@ mod tests {
         assert_eq!(whitespace_draft.text(), "   ");
         assert_eq!(whitespace_caret, 3);
         assert!(!whitespace_sync);
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+    use crate::gpui_view::spoken_log;
+
+    #[test]
+    fn a_dot_approval_is_heard_with_its_reason_command_and_directory() {
+        spoken_log::take();
+        let facts = dot_request_facts(
+            Some("Needs network access"),
+            Some("bun install"),
+            Some("/work/app"),
+            crate::presentation::shell_palette("dark", true),
+        );
+        assert_eq!(facts.len(), 3);
+        assert_eq!(
+            spoken_log::names(),
+            [
+                "Needs network access",
+                "Command: bun install",
+                "Directory: /work/app"
+            ]
+        );
     }
 }

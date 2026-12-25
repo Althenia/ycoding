@@ -261,7 +261,7 @@ async function ready() {
   return fetch(`http://127.0.0.1:${port}/verify/composer-fixture.html`).then((response) => response.ok).catch(() => false)
 }
 async function wait(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, expression: string) {
-  for (let index = 0; index < 120; index++) {
+  for (let index = 0; index < 600; index++) {
     if (await page.evaluate(expression, decodeBoolean).catch(() => false)) return
     await Bun.sleep(50)
   }

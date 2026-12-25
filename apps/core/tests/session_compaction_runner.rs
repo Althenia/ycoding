@@ -66,6 +66,49 @@ async fn scripted(
     scripted_with(replies, || std::future::ready(())).await
 }
 
+async fn received(stream: &mut compio::net::TcpStream) -> JsonValue {
+    let mut request = Vec::new();
+    let boundary = loop {
+        let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
+        assert!(read > 0);
+        request.extend_from_slice(&buffer[..read]);
+        if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            break boundary + 4;
+        }
+    };
+    let header = std::str::from_utf8(&request[..boundary]).unwrap();
+    let length = header
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|value| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap();
+    let authorization = header
+        .lines()
+        .find_map(|line| {
+            line.split_once(':')
+                .filter(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.trim().to_string())
+        })
+        .unwrap_or_default();
+    while request.len() - boundary < length {
+        let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
+        assert!(read > 0);
+        request.extend_from_slice(&buffer[..read]);
+    }
+    let mut body =
+        parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap()).unwrap();
+    if let JsonValue::Object(body) = &mut body {
+        body.insert(
+            "_testAuthorization".into(),
+            JsonValue::String(authorization.as_str().into()),
+        );
+    }
+    body
+}
+
 async fn scripted_with<F: Future<Output = ()>>(
     replies: Vec<(u16, String)>,
     on_request: impl Fn() -> F + 'static,
@@ -80,46 +123,7 @@ async fn scripted_with<F: Future<Output = ()>>(
     let task = ycoding_core::exec::spawn_local(async move {
         for (status, reply) in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let boundary = loop {
-                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
-                assert!(read > 0);
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                    break boundary + 4;
-                }
-            };
-            let header = std::str::from_utf8(&request[..boundary]).unwrap();
-            let length = header
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|value| value.trim().parse::<usize>().unwrap())
-                })
-                .unwrap();
-            let authorization = header
-                .lines()
-                .find_map(|line| {
-                    line.split_once(':')
-                        .filter(|(key, _)| key.eq_ignore_ascii_case("authorization"))
-                        .map(|(_, value)| value.trim().to_string())
-                })
-                .unwrap_or_default();
-            while request.len() - boundary < length {
-                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
-                assert!(read > 0);
-                request.extend_from_slice(&buffer[..read]);
-            }
-            let mut body =
-                parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
-                    .unwrap();
-            if let JsonValue::Object(body) = &mut body {
-                body.insert(
-                    "_testAuthorization".into(),
-                    JsonValue::String(authorization.as_str().into()),
-                );
-            }
+            let body = received(&mut stream).await;
             send.try_send(body).unwrap();
             on_request().await;
             let kind = if status == 200 {
@@ -513,6 +517,141 @@ async fn ingress_switch_preserves_active_work_for_refused_and_valid_targets() {
     coordinator.shutdown().await.unwrap();
 }
 
+fn picture(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(height.to_be_bytes());
+    bytes.resize(4_000, 0);
+    bytes
+}
+
+fn seed_answered(
+    store: &ycoding_store::Store,
+    file: Option<ycoding_schema::prompt::FileAttachment>,
+    system: i64,
+    tools: i64,
+) {
+    let files = file.map_or_else(String::new, |file| {
+        format!(r#","files":[{}]"#, text_of(file.encode()))
+    });
+    let rows = [
+        (
+            "user",
+            format!(r#"{{"text":"Look at this","time":{{"created":1,"consumed":1}}{files}}}"#),
+        ),
+        (
+            "assistant",
+            format!(
+                r#"{{"agent":"build","model":{{"providerID":"openai","id":"gpt-helper"}},"content":[{{"type":"text","text":"Seen"}}],"finish":"stop","time":{{"created":2,"completed":2}},"diagnostics":{{"contextBreakdown":{{"system":{system},"tools":{tools},"user":0,"assistant":0,"reasoning":0,"toolCalls":0,"other":0}}}}}}"#
+            ),
+        ),
+    ];
+    store
+        .submit(move |tx| {
+            for (seq, (kind, data)) in (1..).zip(rows) {
+                MessageTable::insert(
+                    tx,
+                    &Message {
+                        id: format!("msg_answered_{seq}").as_str().into(),
+                        session_id: "ses_one".into(),
+                        type_: kind.into(),
+                        seq,
+                        time_created: seq,
+                        time_updated: seq,
+                        data: parse_json(&data).unwrap(),
+                    },
+                )?;
+            }
+            SequenceTable::put(
+                tx,
+                &Sequence {
+                    aggregate_id: "ses_one".into(),
+                    seq: 2,
+                    owner_id: None,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+#[compio::test]
+async fn ingress_switch_counts_pictures_instructions_and_tools_and_keeps_the_model_that_fits() {
+    for (label, size, system, tools, switched, compacted) in [
+        ("text and tools fit", None, 2_000, 1_000, true, 0),
+        ("tools alone do not fit", None, 4_000, 2_000, false, 1),
+        ("small picture fits", Some((1_000, 750)), 100, 50, true, 0),
+        (
+            "large picture needs a summary",
+            Some((3_000, 1_600)),
+            200,
+            100,
+            true,
+            1,
+        ),
+        (
+            "large picture and tools never fit",
+            Some((3_000, 1_600)),
+            4_000,
+            2_000,
+            false,
+            1,
+        ),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        seed_context(&store);
+        let (endpoint, _requests, server) = server(vec![helper_reply(2)]).await;
+        let configured = services(&store, &endpoint, Default::default(), None);
+        let file = size.map(|(width, height)| ycoding_schema::prompt::FileAttachment {
+            content: configured
+                .attachments
+                .import(&picture(width, height))
+                .unwrap(),
+            mime: "image/png".into(),
+            name: Some("picture.png".into()),
+            description: None,
+            mention: None,
+        });
+        seed_answered(&store, file, system, tools);
+        select_current(&service, "gpt-helper").await;
+        let runner = Local::new(configured);
+        let coordinator = Coordinator::new(Arc::new(runner.clone()));
+        let id = session::Id::new("ses_one").unwrap();
+        let outcome = within(runner.switch_model(
+            &coordinator,
+            &id,
+            &selection(r#"{"providerID":"openai","id":"gpt-reasoning"}"#),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome == Outcome::Switched,
+            switched,
+            "{label}: {outcome:?}"
+        );
+        assert_eq!(
+            service.get(&id).unwrap().unwrap().model.unwrap().id,
+            if switched {
+                "gpt-reasoning"
+            } else {
+                "gpt-helper"
+            }
+            .into(),
+            "{label}"
+        );
+        assert_eq!(
+            count(&events(&store), "session.compaction.admitted.2"),
+            compacted,
+            "{label}"
+        );
+        drop(server);
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
 #[compio::test]
 async fn ingress_switch_refuses_a_target_whose_compaction_fails_and_keeps_the_prior_model() {
     let store = support::store();
@@ -520,7 +659,7 @@ async fn ingress_switch_refuses_a_target_whose_compaction_fails_and_keeps_the_pr
     seed_context(&store);
     seed_history(&store, "older answer. ".repeat(3000));
     select_current(&service, "gpt-tiny").await;
-    let runner = local(&store, "http://127.0.0.1:1");
+    let runner = without_summary_room(&store, "http://127.0.0.1:1", Default::default());
     let coordinator = Coordinator::new(Arc::new(runner.clone()));
     let id = session::Id::new("ses_one").unwrap();
     let outcome = within(runner.switch_model(
@@ -539,7 +678,7 @@ async fn ingress_switch_refuses_a_target_whose_compaction_fails_and_keeps_the_pr
     assert_eq!(blocked.target_safe_input_tokens.get(), 5_000);
     assert_eq!(
         blocked.required_reduction_tokens.get(),
-        blocked.current_context_tokens.get() - 5_000
+        blocked.current_context_tokens.get() - 5_000 + 1
     );
     let recorded = events(&store);
     assert_eq!(count(&recorded, "session.compaction.admitted.2"), 1);
@@ -638,7 +777,8 @@ async fn ingress_switch_rebinds_a_profile_for_the_same_model_and_clears_it_when_
 }
 
 #[compio::test]
-async fn ingress_compact_while_busy_joins_the_pending_job_without_interrupting_the_drain() {
+async fn ingress_compact_while_busy_replaces_a_waiting_job_of_other_settings_without_interrupting_the_drain()
+ {
     let store = support::store();
     let service = Service::new(store.client());
     seed_context(&store);
@@ -649,7 +789,7 @@ async fn ingress_compact_while_busy_joins_the_pending_job_without_interrupting_t
             AdmitInput {
                 id: None,
                 session: session::Id::new("ses_one").unwrap(),
-                trigger: session_compaction::Trigger::Mandatory,
+                trigger: session_compaction::Trigger::Automatic,
                 requested_through_message: session_message::Id::new("msg_old_assistant").unwrap(),
                 requested_through_seq: 2,
                 base_context_revision: 0,
@@ -672,11 +812,16 @@ async fn ingress_compact_while_busy_joins_the_pending_job_without_interrupting_t
     .unwrap();
     within(server).await.unwrap();
     assert!(requests.recv().await.is_ok());
-    assert_eq!(job.id, existing.id);
+    assert_eq!(job.id.as_str(), Some("cmp_manual"));
     assert_eq!(job.status.as_str(), Some("ended"));
+    let replaced = service
+        .compaction_job(&compaction_execution::job_id(&existing.id).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(replaced.error_code.unwrap().as_str(), Some("superseded"));
     assert!(coordinator.active().contains(&id));
     let recorded = events(&store);
-    assert_eq!(count(&recorded, "session.compaction.admitted.2"), 1);
+    assert_eq!(count(&recorded, "session.compaction.admitted.2"), 2);
     assert_eq!(count(&recorded, "session.compaction.ended.2"), 1);
     coordinator.shutdown().await.unwrap();
 }
@@ -784,6 +929,13 @@ fn local_with_resolver(
     Local::new(services(store, endpoint, helpers, skill_resolver))
 }
 
+fn test_policy() -> ycoding_core::session::compaction_policy::Resolved {
+    resolve(&[Info {
+        context_safety_margin_tokens: Some(1_000),
+        ..Info::default()
+    }])
+}
+
 fn services(
     store: &ycoding_store::Store,
     endpoint: &str,
@@ -842,10 +994,7 @@ fn services(
         executor: Arc::new(ycoding_ai::route::Executor::new(
             ycoding_ai::route::Executor::http_client().unwrap(),
         )),
-        compaction: resolve(&[Info {
-            context_safety_margin_tokens: Some(1_000),
-            ..Info::default()
-        }]),
+        compaction: test_policy(),
         guardrails: guardrails::guardrails(store),
         helpers,
         skill_resolver,
@@ -944,10 +1093,18 @@ fn seed_history(store: &ycoding_store::Store, big: String) {
 }
 
 async fn admit(service: &Service, text: &str) {
+    admit_as(service, "msg_input", text).await;
+}
+
+async fn admit_as(service: &Service, message: &str, text: &str) {
+    admit_in(service, "ses_one", message, text).await;
+}
+
+async fn admit_in(service: &Service, owner: &str, message: &str, text: &str) {
     service
         .admit(ycoding_core::session::pending::Request {
-            id: session_message::Id::new("msg_input").unwrap(),
-            session_id: session::Id::new("ses_one").unwrap(),
+            id: session_message::Id::new(message).unwrap(),
+            session_id: session::Id::new(owner).unwrap(),
             input: session_pending::Message::decode(
                 &parse_json(&format!(
                     r#"{{"type":"user","data":{{"text":{}}},"delivery":"steer"}}"#,
@@ -956,7 +1113,7 @@ async fn admit(service: &Service, text: &str) {
                 .unwrap(),
             )
             .unwrap(),
-            event_id: ycoding_schema::event::Id::new("evt_input").unwrap(),
+            event_id: ycoding_schema::event::Id::new(message.replacen("msg_", "evt_", 1)).unwrap(),
             created: 1,
         })
         .await
@@ -964,7 +1121,11 @@ async fn admit(service: &Service, text: &str) {
 }
 
 fn events(store: &ycoding_store::Store) -> Vec<(String, JsonValue)> {
-    let prefix = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"ses_one".into())]);
+    events_of(store, "ses_one")
+}
+
+fn events_of(store: &ycoding_store::Store, owner: &str) -> Vec<(String, JsonValue)> {
+    let prefix = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&owner.into())]);
     store
         .snapshot()
         .unwrap()
@@ -987,6 +1148,21 @@ fn events(store: &ycoding_store::Store) -> Vec<(String, JsonValue)> {
                 event.record.data,
             )
         })
+        .collect()
+}
+
+fn all_events(store: &ycoding_store::Store) -> Vec<(String, JsonValue)> {
+    store
+        .snapshot()
+        .unwrap()
+        .scan::<ycoding_store::session::EventTable>(
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            usize::MAX,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|event| (event.type_.as_str().unwrap().to_string(), event.data))
         .collect()
 }
 
@@ -1617,7 +1793,7 @@ async fn input_budget_regression_compacts_earlier_history_with_an_unfinished_ste
 }
 
 #[compio::test]
-async fn input_budget_regression_continues_compacting_after_two_admissions() {
+async fn input_budget_regression_compacts_many_small_turns_without_a_usable_helper_answer() {
     let store = support::store();
     let service = Service::new(store.client());
     seed_context(&store);
@@ -1649,11 +1825,7 @@ async fn input_budget_regression_continues_compacting_after_two_admissions() {
         count(&recorded, "session.compaction.ended.2"),
         count(&recorded, "session.compaction.failed.2")
     );
-    assert!(
-        count(&recorded, "session.compaction.ended.2") >= 3,
-        "{} compactions",
-        count(&recorded, "session.compaction.ended.2")
-    );
+    assert!(count(&recorded, "session.compaction.ended.2") >= 1);
     let mut bodies = Vec::new();
     while let Ok(body) = requests.try_recv() {
         bodies.push(body);
@@ -1683,7 +1855,14 @@ async fn input_budget_regression_first_request_does_not_reserve_the_full_unspeci
     let request = text_of(within(requests.recv()).await.unwrap());
     within(server).await.unwrap();
     assert!(request.contains("first request text."));
-    assert!(request.contains("\"max_tokens\":3000"));
+    let limit = request
+        .split("\"max_tokens\":")
+        .nth(1)
+        .and_then(|rest| rest.split([',', '}']).next())
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!((1_000..3_000).contains(&limit), "{limit}");
     assert_eq!(count(&events(&store), "session.compaction.admitted.2"), 0);
     coordinator.shutdown().await.unwrap();
 }
@@ -1958,19 +2137,9 @@ async fn stale_usage_from_a_retained_pre_compaction_assistant_does_not_block_a_s
         }
         Ok(())
     }).unwrap().wait().unwrap();
-    service
-        .compaction_admit(
-            AdmitInput {
-                trigger: session_compaction::Trigger::Consider,
-                ..through("msg_old_user", 1)
-            },
-            1,
-        )
-        .await
-        .unwrap();
     let (endpoint, _requests, helper_server) = server(vec![helper_reply(1)]).await;
     let mut configured = services(&store, &endpoint, Default::default(), None);
-    configured.compaction.keep_recent_messages = 0;
+    configured.compaction.keep_recent_messages = 1;
     let id = session::Id::new("ses_one").unwrap();
     let job = within(Local::new(configured).compact(&id, None))
         .await
@@ -2047,20 +2216,7 @@ async fn an_already_pending_job_is_settled_by_the_gate_instead_of_admitting_anot
     );
     admit(&service, "Answer the prompt").await;
     let existing = service
-        .compaction_admit(
-            AdmitInput {
-                id: None,
-                session: session::Id::new("ses_one").unwrap(),
-                trigger: session_compaction::Trigger::Mandatory,
-                requested_through_message: session_message::Id::new("msg_old_assistant").unwrap(),
-                requested_through_seq: 2,
-                base_context_revision: 0,
-                target_max_input_tokens: 4_200,
-                config_digest: "c".repeat(64),
-                pressure: None,
-            },
-            1,
-        )
+        .compaction_admit(through("msg_old_assistant", 2), 1)
         .await
         .unwrap();
     let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
@@ -2148,7 +2304,8 @@ async fn provider_overflow_after_a_tool_effect_does_not_repeat_the_effect() {
         (200, sse("Answer")),
     ])
     .await;
-    let configured = services(&store, &endpoint, Default::default(), None);
+    let mut configured = services(&store, &endpoint, Default::default(), None);
+    configure_model_limit(&mut configured, "gpt-reasoning", 50_000, 100);
     let calls = Arc::new(AtomicUsize::new(0));
     let called = calls.clone();
     let _registration = configured
@@ -2365,12 +2522,19 @@ fn through(message: &str, seq: i64) -> AdmitInput {
     AdmitInput {
         id: None,
         session: session::Id::new("ses_one").unwrap(),
-        trigger: session_compaction::Trigger::Mandatory,
+        trigger: session_compaction::Trigger::Automatic,
         requested_through_message: session_message::Id::new(message).unwrap(),
         requested_through_seq: seq,
         base_context_revision: 0,
-        target_max_input_tokens: 4_200,
-        config_digest: "c".repeat(64),
+        target_max_input_tokens: ycoding_core::session::compaction_gate::target_input_tokens(5_000),
+        config_digest: ycoding_core::session::compaction_policy::job_digest(
+            &test_policy(),
+            &ycoding_schema::model::Ref::decode(
+                &parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap(),
+            )
+            .unwrap(),
+            "openai-compatible-chat",
+        ),
         pressure: None,
     }
 }
@@ -2428,11 +2592,15 @@ async fn complete_compaction(
     let content = format!(
         r#"{{"schemaVersion":1,"baseContextRevision":0,"coveredThrough":{{"messageID":"{message}","seq":{seq}}},"protectedState":[],"exclusions":[],"inputTokens":10,"retainedTokens":5}}"#
     );
+    let manifest = parse_manifest(&parse_json(&content).unwrap()).unwrap();
+    let digest = ycoding_core::session::context_manifest::manifest_digest(&manifest);
     service
         .compaction_end(EndInput {
+            basis: None,
+            fence: None,
             id: session_compaction::Id::decode(&JsonValue::String(job.id.clone())).unwrap(),
             owner: "owner-a".into(),
-            manifest: parse_manifest(&parse_json(&content).unwrap()).unwrap(),
+            manifest,
             revision: 1,
             boundary: session_compaction::Boundary {
                 message_id: session_message::Id::new(message).unwrap(),
@@ -2447,9 +2615,8 @@ async fn complete_compaction(
             now: 40,
         })
         .await
-        .unwrap()
-        .manifest_digest
-        .unwrap()
+        .unwrap();
+    digest.as_str().into()
 }
 
 #[compio::test]
@@ -2514,7 +2681,7 @@ async fn input_budget_regression_rejects_a_mismatched_restored_manifest() {
         matches!(
             result,
             Err(ycoding_store::Error::Rejected(
-                "compaction context manifest does not match the revision"
+                "compaction context manifest does not match its digest"
             ))
         ),
         "{result:?}"
@@ -2662,6 +2829,218 @@ fn tiny_helper() -> helper::Settings {
     pinned(r#"{"providerID":"openai","id":"gpt-tiny"}"#)
 }
 
+/// A runner whose checkpoints may hold one byte, so that no summary fits.
+fn without_summary_room(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    helpers: helper::Settings,
+) -> Local {
+    let mut configured = services(store, endpoint, helpers, None);
+    configured.compaction.max_manifest_bytes = 1;
+    Local::new(configured)
+}
+
+fn configure(configured: &mut Services, settings: &str) {
+    let mut catalog = (*configured.models.catalog()).clone();
+    catalog.configure(&[parse_json(settings).unwrap()]).unwrap();
+    configured.models.replace(catalog).unwrap();
+}
+
+#[compio::test]
+async fn a_helper_that_cannot_keep_the_owners_limits_is_never_called_and_the_summary_is_local() {
+    let thinking = |endpoint: &str| {
+        format!(
+            r#"{{"providers":{{"anthropic":{{"package":"@ycoding-ai/ai/providers/anthropic","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}},"models":{{"thinker":{{"name":"Thinker","limit":{{"context":100000,"output":8000}},"settings":{{"providerOptions":{{"anthropic":{{"thinking":{{"type":"enabled","budgetTokens":2048}}}}}}}}}}}}}}}}}}"#
+        )
+    };
+    for (helper, limit) in [
+        (r#"{"providerID":"openai","id":"gpt-tiny"}"#, 0),
+        (r#"{"providerID":"anthropic","id":"thinker"}"#, 2_048),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        seed_context(&store);
+        seed_history(&store, "earlier answer detail. ".repeat(1_200));
+        admit(&service, "Answer the prompt").await;
+        let (endpoint, requests, server) = server(vec![sse("Answer")]).await;
+        let mut configured = services(&store, &endpoint, pinned(helper), None);
+        configure(&mut configured, &thinking(&endpoint));
+        configured.compaction.max_output_tokens = limit;
+        let coordinator = Coordinator::new(Arc::new(Local::new(configured)));
+        within(coordinator.run(&session::Id::new("ses_one").unwrap()))
+            .await
+            .unwrap();
+        within(server).await.unwrap();
+        coordinator.shutdown().await.unwrap();
+        let step = within(requests.recv()).await.unwrap();
+        assert_eq!(wire_field(&step, "model"), "gpt-reasoning");
+        assert!(ycoding_schema::stringify_json(&step).contains("<conversation-checkpoint>"));
+        assert!(requests.try_recv().is_err());
+        let recorded = events(&store);
+        assert_eq!(count(&recorded, "session.compaction.ended.2"), 1);
+        assert_eq!(count(&recorded, "session.compaction.failed.2"), 0);
+        assert!(
+            service
+                .get(&helper_session_of(&recorded))
+                .unwrap()
+                .is_none(),
+            "a helper that is not called has no Session"
+        );
+    }
+}
+
+#[compio::test]
+async fn a_helper_request_keeps_the_owners_output_limit() {
+    for (limit, sent) in [(700, 700.0), (5_000, 1_800.0), (0, 1_800.0)] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        seed_context(&store);
+        seed_history(&store, "earlier answer detail. ".repeat(1_200));
+        admit(&service, "Answer the prompt").await;
+        let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
+        let mut configured = services(
+            &store,
+            &endpoint,
+            pinned(r#"{"providerID":"openai","id":"gpt-helper"}"#),
+            None,
+        );
+        configure(
+            &mut configured,
+            r#"{"providers":{"openai":{"models":{"gpt-helper":{"body":{"max_completion_tokens":1800}}}}}}"#,
+        );
+        configured.compaction.max_output_tokens = limit;
+        let coordinator = Coordinator::new(Arc::new(Local::new(configured)));
+        within(coordinator.run(&session::Id::new("ses_one").unwrap()))
+            .await
+            .unwrap();
+        within(server).await.unwrap();
+        coordinator.shutdown().await.unwrap();
+        let JsonValue::Object(body) = within(requests.recv()).await.unwrap() else {
+            panic!("a request is an object")
+        };
+        assert_eq!(
+            body.get(&"max_completion_tokens".into()),
+            Some(&JsonValue::Number(sent)),
+            "limit {limit}"
+        );
+    }
+}
+
+/// Answers the first request with `opening` and then nothing until the caller hangs up, later ones
+/// with `Answer`.
+async fn stalling(
+    opening: Option<String>,
+) -> (
+    String,
+    async_channel::Receiver<()>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (ended, hung_up) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
+        let (mut stalled, _) = listener.accept().await.unwrap();
+        received(&mut stalled).await;
+        if let Some(opening) = opening {
+            stalled
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{opening}"
+                    )
+                    .into_bytes(),
+                )
+                .await
+                .0
+                .unwrap();
+        }
+        let holding = ycoding_core::exec::spawn_local(async move {
+            while matches!(stalled.read(Vec::with_capacity(16)).await.0, Ok(read) if read > 0) {}
+            ended.try_send(()).unwrap();
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        received(&mut stream).await;
+        let reply = sse("Answer");
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .into_bytes(),
+            )
+            .await
+            .0
+            .unwrap();
+        holding.await.unwrap();
+    });
+    (address, hung_up, task)
+}
+
+#[compio::test]
+async fn a_stalled_helper_ends_at_its_deadline_is_counted_once_and_frees_the_waiting_step() {
+    let delta = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"conversation_memory:\"},\"finish_reason\":null}]}\n\n";
+    for (opening, timeout_seconds, unbudgeted_seconds) in [
+        (None, 0, 1),
+        (Some(delta.to_owned()), 0, 1),
+        (Some(delta.to_owned()), 1, 600),
+    ] {
+        let case = format!("{opening:?} {timeout_seconds}");
+        let store = support::store();
+        let service = Service::new(store.client());
+        seed_context(&store);
+        seed_history(&store, "earlier answer detail. ".repeat(1_200));
+        admit(&service, "Answer the prompt").await;
+        let (endpoint, hung_up, server) = stalling(opening).await;
+        let mut configured = services(&store, &endpoint, Default::default(), None);
+        configured.compaction.timeout_seconds = timeout_seconds;
+        configured.compaction.unbudgeted_seconds = unbudgeted_seconds;
+        let generation = configured.generation.clone();
+        let coordinator = Coordinator::new(Arc::new(Local::new(configured)));
+        within(coordinator.run(&session::Id::new("ses_one").unwrap()))
+            .await
+            .unwrap();
+        within(hung_up.recv()).await.unwrap();
+        within(server).await.unwrap();
+        coordinator.shutdown().await.unwrap();
+        let recorded = events(&store);
+        assert_eq!(count(&recorded, "session.compaction.ended.2"), 1, "{case}");
+        assert_eq!(count(&recorded, "session.step.started.1"), 1, "{case}");
+        let helper = helper_session_of(&recorded);
+        let calls = requests_of(&store, helper.as_lossless().as_str().unwrap());
+        assert_eq!(calls.len(), 1, "{case}");
+        assert_eq!(calls[0].attempts, 1);
+        assert_eq!(
+            calls[0].outcome.as_ref().and_then(|value| value.as_str()),
+            Some("failed"),
+            "{case}"
+        );
+        assert_ne!(calls[0].usage_reported, Some(1), "{case}");
+        assert_eq!(
+            events_of(&store, helper.as_lossless().as_str().unwrap())
+                .iter()
+                .filter(|(name, _)| name.starts_with("session.provider.request.recorded"))
+                .count(),
+            1,
+            "{case}"
+        );
+        assert!(generation.live(&helper).is_none(), "{case}");
+    }
+}
+
+#[test]
+fn a_helper_deadline_always_exists() {
+    let now = std::time::Instant::now();
+    let after = |timeout_seconds| {
+        let policy = resolve(&[Info {
+            timeout_seconds: Some(timeout_seconds),
+            ..Info::default()
+        }]);
+        policy.helper_deadline(now).duration_since(now).as_secs()
+    };
+    assert_eq!([after(0), after(1), after(1_200)], [600, 1, 1_200]);
+    assert!(after(i64::MAX) >= 600);
+}
+
 #[compio::test]
 async fn w48_r1_an_unchanged_deterministic_failure_is_not_readmitted_and_fails_the_over_cap_step() {
     let store = support::store();
@@ -2676,7 +3055,11 @@ async fn w48_r1_an_unchanged_deterministic_failure_is_not_readmitted_and_fails_t
     );
     admit(&service, "Answer the prompt").await;
     let (endpoint, requests, server) = server(vec![]).await;
-    let coordinator = Coordinator::new(Arc::new(local_with(&store, &endpoint, tiny_helper())));
+    let coordinator = Coordinator::new(Arc::new(without_summary_room(
+        &store,
+        &endpoint,
+        tiny_helper(),
+    )));
     let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
     assert!(outcome.is_err());
     within(server).await.unwrap();
@@ -2705,7 +3088,11 @@ async fn w48_r2_a_new_complete_message_after_a_deterministic_failure_admits_exac
     select_current(&service, "gpt-reasoning").await;
     admit(&service, "Answer the prompt").await;
     let (endpoint, requests, server) = server(vec![]).await;
-    let coordinator = Coordinator::new(Arc::new(local_with(&store, &endpoint, tiny_helper())));
+    let coordinator = Coordinator::new(Arc::new(without_summary_room(
+        &store,
+        &endpoint,
+        tiny_helper(),
+    )));
     let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
     assert!(outcome.is_err());
     within(server).await.unwrap();
@@ -3285,112 +3672,6 @@ fn test_configuration(content: &str) -> Arc<ycoding_core::resources::config::Con
     Arc::new(configuration)
 }
 
-struct NoopExecution;
-impl ycoding_core::session::orchestration::Execution for NoopExecution {
-    fn wake(&self, _id: &session::Id) -> ycoding_core::session::run_coordinator::Outcome {
-        Ok(())
-    }
-    fn resume(&self, _id: &session::Id) -> RunFuture {
-        Box::pin(async { Ok(()) })
-    }
-    fn interrupt(&self, _id: &session::Id) -> RunFuture {
-        Box::pin(async { Ok(()) })
-    }
-}
-impl ycoding_core::tools::builtin::subagent::Execution for NoopExecution {
-    fn resume(&self, _id: session::Id) -> RunFuture {
-        Box::pin(async { Ok(()) })
-    }
-    fn interrupt(&self, _id: session::Id) -> RunFuture {
-        Box::pin(async { Ok(()) })
-    }
-    fn request_interrupt(
-        &self,
-        _id: &session::Id,
-    ) -> ycoding_core::session::run_coordinator::Outcome {
-        Ok(())
-    }
-}
-
-fn attach_session_tools(store: &ycoding_store::Store, configured: &mut Services) {
-    use ycoding_core::{
-        job::Jobs,
-        resources::decision,
-        session::orchestration::{self, Preflight},
-        tools::{
-            builtin::subagent::Subagent,
-            context::{
-                consumers::{SessionDependencies, SessionTools},
-                policy::LeafPolicy,
-            },
-            policy::{
-                Authority, Publisher, forms::Forms, helper::Models, permissions::Permissions,
-            },
-        },
-    };
-
-    let authority = Authority {
-        store: store.client(),
-        agents: Arc::new(|agent| {
-            Some((agent.cloned().unwrap_or_else(|| "build".into()), Vec::new()))
-        }),
-    };
-    let publisher: Publisher = Arc::new(|_| Ok(()));
-    let execution = Arc::new(NoopExecution);
-    let orchestration = Arc::new(orchestration::Service::new(
-        configured.store.clone(),
-        execution.clone(),
-    ));
-    let policy = Arc::new(LeafPolicy {
-        permissions: Permissions::new(
-            authority.clone(),
-            ycoding_schema::project_id::ProjectId::new("prj_one").unwrap(),
-            publisher.clone(),
-        ),
-        guardrails: configured.guardrails.clone(),
-    });
-    let tools = SessionTools::new(SessionDependencies {
-        subagent: Subagent {
-            store: configured.store.clone(),
-            orchestration,
-            preflight: Preflight::new(
-                configured.store.clone(),
-                configured.agents.clone(),
-                configured.models.clone(),
-                configured.credentials.clone(),
-            ),
-            execution,
-            policy,
-            jobs: Jobs::new(),
-            agents: configured.agents.clone(),
-            config: test_configuration("{}"),
-            collator: Arc::new(|left, right| left.cmp(right)),
-        },
-        forms: Forms::new(authority, publisher.clone()),
-        decisions: Arc::new(decision::Service {
-            generation: configured.generation.clone(),
-            clock: configured.clock.clone(),
-            store: configured.store.clone(),
-            agents: configured.agents.clone(),
-            models: Arc::new(Models {
-                standalone: None,
-                models: configured.models.clone(),
-                credentials: configured.credentials.clone(),
-                auth: Default::default(),
-                claude: None,
-                store: configured.store.clone(),
-                settings: configured.helpers.clone(),
-            }),
-            executor: configured.executor.clone(),
-            flights: Default::default(),
-        }),
-        publish: publisher,
-        compaction: configured.compaction,
-        attachments: configured.attachments.clone(),
-    });
-    configured.session_tools = Some(tools);
-}
-
 #[compio::test]
 async fn provider_reported_input_exceeding_cap_triggers_mandatory_compaction_despite_low_char_estimate()
  {
@@ -3446,59 +3727,1035 @@ async fn provider_reported_input_exceeding_cap_triggers_mandatory_compaction_des
     assert!(step.contains("Continue"));
 }
 
+async fn held_helper(
+    release: async_channel::Receiver<()>,
+    reply: String,
+) -> (
+    String,
+    async_channel::Receiver<(bool, String)>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (send, release, reply) = (send.clone(), release.clone(), reply.clone());
+            ycoding_core::exec::spawn_local(async move {
+                let mut request = Vec::new();
+                let (boundary, length) = loop {
+                    let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                    let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                    else {
+                        continue;
+                    };
+                    let length = String::from_utf8_lossy(&request[..end])
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    break (end + 4, length);
+                };
+                while request.len() - boundary < length {
+                    let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body = String::from_utf8(request[boundary..].to_vec()).unwrap();
+                let helper = body.contains("Output exactly one TOON document");
+                send.try_send((helper, body.clone())).unwrap();
+                let reply = if helper {
+                    release.recv().await.unwrap();
+                    let through = body
+                        .rsplit("up to and including ")
+                        .next()
+                        .and_then(|rest| rest.split('.').next())
+                        .and_then(|digits| digits.parse::<i64>().ok())
+                        .unwrap();
+                    helper_reply(through)
+                } else {
+                    reply
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(response.into_bytes()).await.0.unwrap();
+            })
+            .detach();
+        }
+    });
+    (address, receive, task)
+}
+
+fn reported(text: &str, prompt_tokens: i64) -> String {
+    sse(text).replace(
+        "\"prompt_tokens\":3",
+        &format!("\"prompt_tokens\":{prompt_tokens}"),
+    )
+}
+
+async fn recorded_event(store: &ycoding_store::Store, kind: &str) {
+    within(async {
+        while count(&events(store), kind) == 0 {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+async fn due_in_the_background(
+    store: &ycoding_store::Store,
+    release: async_channel::Receiver<()>,
+) -> (
+    Coordinator,
+    async_channel::Receiver<(bool, String)>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    let service = Service::new(store.client());
+    seed_context(store);
+    seed_turns(
+        store,
+        8,
+        400,
+        Some(r#"{"input":380000,"output":120,"reasoning":0,"cache":{"read":0,"write":0}}"#),
+    );
+    admit(&service, "First").await;
+    let (endpoint, requests, server) = held_helper(release, reported("Answer", 380_000)).await;
+    let mut configured = services(store, &endpoint, Default::default(), None);
+    configured.compaction = resolve(&[]);
+    configure_model_limit(&mut configured, "gpt-reasoning", 500_000, 128_000);
+    let coordinator = Coordinator::new(Arc::new(Local::new(configured)));
+    within(coordinator.run(&session::Id::new("ses_one").unwrap()))
+        .await
+        .unwrap();
+    (coordinator, requests, server)
+}
+
+async fn next_step(
+    requests: &async_channel::Receiver<(bool, String)>,
+    helpers: &mut usize,
+) -> String {
+    loop {
+        let (helper, body) = within(requests.recv()).await.unwrap();
+        if !helper {
+            return body;
+        }
+        *helpers += 1;
+    }
+}
+
 #[compio::test]
-async fn advisory_consider_and_advised_compaction_run_end_to_end_with_default_keep_recent_messages()
-{
-    for (reported_input, expected_trigger) in [(380_000_i64, "consider"), (460_000_i64, "advised")]
-    {
+async fn requests_that_fit_are_sent_and_answered_while_the_background_summary_is_held() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    let (release, held) = async_channel::bounded(1);
+    let (coordinator, requests, server) = due_in_the_background(&store, held).await;
+    let mut helpers = 0;
+    let first = next_step(&requests, &mut helpers).await;
+    assert!(!first.contains("<conversation-checkpoint>"));
+
+    admit_as(&service, "msg_second", "Second").await;
+    within(coordinator.run(&id)).await.unwrap();
+    let second = next_step(&requests, &mut helpers).await;
+    assert!(second.contains("Second") && !second.contains("<conversation-checkpoint>"));
+    let before = events(&store);
+    assert_eq!(count(&before, "session.step.ended.1"), 2);
+    assert_eq!(count(&before, "session.compaction.admitted.2"), 1);
+    assert_eq!(count(&before, "session.compaction.ended.2"), 0);
+
+    release.send(()).await.unwrap();
+    recorded_event(&store, "session.compaction.ended.2").await;
+    admit_as(&service, "msg_third", "Third").await;
+    within(coordinator.run(&id)).await.unwrap();
+    let third = next_step(&requests, &mut helpers).await;
+    assert!(third.contains("<conversation-checkpoint>"));
+    assert!(third.contains("Second") && third.contains("Third"));
+    assert_eq!(helpers, 1);
+    let after = events(&store);
+    assert_eq!(count(&after, "session.compaction.admitted.2"), 1);
+    for input in ["msg_second", "msg_third"] {
+        assert_eq!(
+            after
+                .iter()
+                .filter(|(kind, data)| kind == "session.input.promoted.1"
+                    && text_of(data.clone()).contains(input))
+                .count(),
+            1,
+            "{input}"
+        );
+    }
+    drop(server);
+    coordinator.shutdown().await.unwrap();
+}
+
+async fn select_variant(service: &Service) {
+    service
+        .publish(ycoding_store::session::NewEvent {
+            id: "evt_other_variant".into(),
+            aggregate_id: "ses_one".into(),
+            created: 50,
+            type_: "session.model.selected.1".into(),
+            data: parse_json(
+                r#"{"sessionID":"ses_one","model":{"providerID":"openai","id":"gpt-reasoning","variant":"high"}}"#,
+            )
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn a_background_summary_is_dropped_when_the_variant_changes_before_it_is_used() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let (release, held) = async_channel::bounded(1);
+    let (coordinator, requests, server) = due_in_the_background(&store, held).await;
+    while !within(requests.recv()).await.unwrap().0 {}
+    select_variant(&service).await;
+    release.send(()).await.unwrap();
+    recorded_event(&store, "session.compaction.failed.2").await;
+    let recorded = events(&store);
+    let (_, failed) = recorded
+        .iter()
+        .find(|(kind, _)| kind == "session.compaction.failed.2")
+        .unwrap();
+    assert!(text_of(failed.clone()).contains("superseded"));
+    assert_eq!(count(&recorded, "session.compaction.ended.2"), 0);
+    assert_eq!(count(&recorded, "session.step.failed.1"), 0);
+    drop(server);
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_requested_summary_is_rebuilt_when_the_variant_changes_before_it_is_used() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    seed_context(&store);
+    seed_turns(&store, 8, 400, None);
+    select_current(&service, "gpt-reasoning").await;
+    let (release, held) = async_channel::bounded(1);
+    let (endpoint, requests, server) = held_helper(held, sse("unused")).await;
+    let mut configured = services(&store, &endpoint, Default::default(), None);
+    configured.compaction = resolve(&[]);
+    configure_model_limit(&mut configured, "gpt-reasoning", 500_000, 128_000);
+    let runner = Local::new(configured);
+    let mut compacting = std::pin::pin!(within(runner.compact(&id, None)));
+    let asked = std::pin::pin!(requests.recv());
+    let futures_util::future::Either::Right((asked, _)) =
+        futures_util::future::select(&mut compacting, asked).await
+    else {
+        panic!("the summary ended before its helper was asked")
+    };
+    assert!(asked.unwrap().0);
+    select_variant(&service).await;
+    release.send(()).await.unwrap();
+    assert_eq!(compacting.await.unwrap().status.as_str(), Some("ended"));
+    let summary = activated_manifest(&store).summary.unwrap().text;
+    assert!(!summary.to_utf8().unwrap().contains("HELPER-OBJECTIVE-1"));
+    let recorded = events(&store);
+    assert_eq!(count(&recorded, "session.compaction.admitted.2"), 1);
+    assert_eq!(count(&recorded, "session.compaction.failed.2"), 0);
+    drop(server);
+}
+
+struct RemovingClock {
+    calls: std::sync::atomic::AtomicUsize,
+    at: usize,
+    store: ycoding_store::Client,
+}
+
+impl ycoding_core::session::runner::Clock for RemovingClock {
+    fn now(&self) -> i64 {
+        if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            let service = Service::new(self.store.clone());
+            std::thread::spawn(move || {
+                ycoding_core::exec::build_runtime()
+                    .unwrap()
+                    .block_on(async move {
+                        service
+                            .remove(&session::Id::new("ses_one").unwrap())
+                            .await
+                            .unwrap();
+                    });
+            })
+            .join()
+            .unwrap();
+        }
+        WallClock.now()
+    }
+    fn sleep(&self, milliseconds: u64) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        WallClock.sleep(milliseconds)
+    }
+}
+
+#[compio::test]
+async fn removing_the_session_at_any_moment_of_a_summary_leaves_no_helper_and_no_marker() {
+    let mut removed = 0;
+    for at in 1..=12 {
+        let store = support::store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        seed_context(&store);
+        seed_turns(&store, 8, 400, None);
+        select_current(&service, "gpt-reasoning").await;
+        let (endpoint, _requests, server) = scripted_with_helper(vec![(200, sse("unused"))]).await;
+        let mut configured = services(&store, &endpoint, Default::default(), None);
+        configured.compaction = resolve(&[]);
+        configure_model_limit(&mut configured, "gpt-reasoning", 500_000, 128_000);
+        configured.clock = Arc::new(RemovingClock {
+            calls: Default::default(),
+            at,
+            store: store.client(),
+        });
+        let compacted = within(Local::new(configured).compact(&id, None)).await;
+        if service.get(&id).unwrap().is_none() {
+            removed += 1;
+        } else {
+            assert_eq!(compacted.unwrap().status.as_str(), Some("ended"), "{at}");
+        }
+        let snapshot = store.snapshot().unwrap();
+        let sessions = snapshot
+            .scan::<ycoding_store::session::SessionTable>(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+                64,
+            )
+            .unwrap();
+        for row in &sessions {
+            let Some(parent) = &row.parent_id else {
+                continue;
+            };
+            assert!(
+                sessions.iter().any(|row| row.id == *parent),
+                "{at}: {:?} outlived its Session",
+                row.id
+            );
+        }
+        if service.get(&id).unwrap().is_none() {
+            assert!(
+                snapshot
+                    .get::<ycoding_store::resources::KvTable>(&ycoding_store::tuple_key(&[
+                        ycoding_store::KeyPart::String(&ycoding_store::session::source_key(
+                            id.as_lossless(),
+                        )),
+                    ]))
+                    .unwrap()
+                    .is_none(),
+                "{at}: the source marker outlived its Session"
+            );
+        }
+        drop(server);
+    }
+    assert!(removed >= 5, "{removed}");
+}
+
+fn new_id() -> session_compaction::Id {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    session_compaction::Id::decode(&JsonValue::String(format!("cmp_requested_{next}").into()))
+        .unwrap()
+}
+
+#[compio::test]
+async fn repeated_requests_with_one_id_share_one_summary_and_one_helper_request() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    seed_context(&store);
+    seed_turns(&store, 8, 400, None);
+    select_current(&service, "gpt-reasoning").await;
+    let (release, held) = async_channel::bounded(1);
+    let (endpoint, requests, server) = held_helper(held, sse("unused")).await;
+    let mut configured = services(&store, &endpoint, Default::default(), None);
+    configured.compaction = resolve(&[]);
+    configure_model_limit(&mut configured, "gpt-reasoning", 500_000, 128_000);
+    let runner = Local::new(configured);
+    let request = new_id();
+    let mut jobs = std::collections::BTreeSet::new();
+    for _ in 0..40 {
+        let (_, job) = within(runner.compact_admitted(&id, Some(request.clone())))
+            .await
+            .unwrap();
+        jobs.insert(job.id);
+    }
+    assert_eq!(jobs.len(), 1);
+    assert!(within(requests.recv()).await.unwrap().0);
+    release.send(()).await.unwrap();
+    recorded_event(&store, "session.compaction.ended.2").await;
+    let (_, settled) = within(runner.compact_admitted(&id, Some(request)))
+        .await
+        .unwrap();
+    assert_eq!(settled.status.as_str(), Some("ended"));
+    let recorded = events(&store);
+    assert_eq!(count(&recorded, "session.compaction.admitted.2"), 1);
+    assert_eq!(count(&recorded, "session.compaction.ended.2"), 1);
+    assert!(requests.try_recv().is_err());
+    drop(server);
+}
+
+fn copy_session(store: &ycoding_store::Store, owner: &str) {
+    let owner = ycoding_schema::LosslessString::from(owner);
+    store
+        .submit(move |tx| {
+            use ycoding_store::{IndexOrder, IndexQuery};
+            let from =
+                ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"ses_one".into())]);
+            let suffix = owner.to_utf8().unwrap();
+            let rename = |id: &ycoding_schema::LosslessString| {
+                format!("{}_{suffix}", id.to_utf8().unwrap())
+                    .as_str()
+                    .into()
+            };
+            let mut record = support::record(&suffix);
+            record.model = tx
+                .get::<ycoding_store::session::SessionTable>(&from)?
+                .unwrap()
+                .model;
+            ycoding_store::session::SessionTable::insert(tx, &record)?;
+            for row in tx.index_range::<MessageTable>(
+                "session_message_session_seq_idx",
+                IndexQuery {
+                    lower: std::ops::Bound::Unbounded,
+                    upper: std::ops::Bound::Unbounded,
+                    prefix: Some(&from),
+                    order: IndexOrder::Ascending,
+                    after: None,
+                    limit: 1_000,
+                },
+            )? {
+                let row = row.record;
+                MessageTable::insert(
+                    tx,
+                    &Message {
+                        id: rename(&row.id),
+                        session_id: owner.clone(),
+                        ..row
+                    },
+                )?;
+            }
+            RevisionTable::insert(
+                tx,
+                &Revision {
+                    session_id: owner.clone(),
+                    revision: 0,
+                    parent_revision: None,
+                    manifest_digest: None,
+                    covered_through_message_id: None,
+                    covered_through_seq: None,
+                    activation_event_id: None,
+                    activation_sequence: None,
+                    time_created: 0,
+                },
+            )?;
+            ContextStateTable::insert(
+                tx,
+                &ContextState {
+                    session_id: owner.clone(),
+                    status: "active".into(),
+                    revision: 0,
+                    manifest_digest: None,
+                    covered_through_message_id: None,
+                    covered_through_seq: None,
+                    activated_event_id: None,
+                    time_activated: None,
+                    error_code: None,
+                },
+            )?;
+            let sequence = tx.get::<SequenceTable>(&from)?.unwrap().seq;
+            SequenceTable::put(
+                tx,
+                &Sequence {
+                    aggregate_id: owner,
+                    seq: sequence,
+                    owner_id: None,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+fn settled_in(store: &ycoding_store::Store, owner: &str) -> usize {
+    let service = Service::new(store.client());
+    service
+        .compaction_history(&session::Id::new(owner).unwrap())
+        .unwrap()
+        .completed_count
+        .get() as usize
+}
+
+#[compio::test]
+async fn background_summaries_of_many_sessions_are_limited_and_every_answer_is_still_sent() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    seed_context(&store);
+    seed_turns(
+        &store,
+        8,
+        400,
+        Some(r#"{"input":380000,"output":120,"reasoning":0,"cache":{"read":0,"write":0}}"#),
+    );
+    let owners = ["ses_a", "ses_b", "ses_c", "ses_d", "ses_e", "ses_f"];
+    for owner in owners {
+        copy_session(&store, owner);
+        admit_in(&service, owner, &format!("msg_first_{owner}"), "First").await;
+    }
+    let (release, held) = async_channel::unbounded();
+    let (endpoint, requests, server) = held_helper(held, reported("Answer", 380_000)).await;
+    let mut configured = services(&store, &endpoint, Default::default(), None);
+    configured.compaction = resolve(&[]);
+    configure_model_limit(&mut configured, "gpt-reasoning", 500_000, 128_000);
+    let coordinator = Coordinator::new(Arc::new(Local::new(configured)));
+    for owner in owners {
+        within(coordinator.run(&session::Id::new(owner).unwrap()))
+            .await
+            .unwrap();
+    }
+    let recorded = all_events(&store);
+    assert_eq!(count(&recorded, "session.step.ended.1"), 6);
+    assert_eq!(count(&recorded, "session.compaction.admitted.2"), 4);
+    for _ in 0..4 {
+        release.send(()).await.unwrap();
+    }
+    within(async {
+        while count(&all_events(&store), "session.compaction.ended.2") < 4 {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    for owner in &owners[4..] {
+        assert_eq!(settled_in(&store, owner), 0);
+        admit_in(&service, owner, &format!("msg_second_{owner}"), "Second").await;
+        within(coordinator.run(&session::Id::new(*owner).unwrap()))
+            .await
+            .unwrap();
+        release.send(()).await.unwrap();
+        within(async {
+            while settled_in(&store, owner) == 0 {
+                ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
+    assert_eq!(
+        count(&all_events(&store), "session.compaction.admitted.2"),
+        6
+    );
+    assert_eq!(count(&all_events(&store), "session.step.failed.1"), 0);
+    drop(requests);
+    drop(server);
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn requested_summaries_of_many_sessions_wait_for_a_free_place() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    seed_context(&store);
+    seed_turns(&store, 8, 400, None);
+    select_current(&service, "gpt-reasoning").await;
+    let owners = ["ses_a", "ses_b", "ses_c", "ses_d", "ses_e", "ses_f"];
+    for owner in owners {
+        copy_session(&store, owner);
+    }
+    let (release, held) = async_channel::unbounded();
+    let (endpoint, requests, server) = held_helper(held, sse("unused")).await;
+    let mut configured = services(&store, &endpoint, Default::default(), None);
+    configured.compaction = resolve(&[]);
+    configure_model_limit(&mut configured, "gpt-reasoning", 500_000, 128_000);
+    let runner = Local::new(configured);
+    for owner in owners {
+        within(runner.compact_admitted(&session::Id::new(owner).unwrap(), None))
+            .await
+            .unwrap();
+    }
+    for _ in 0..4 {
+        assert!(within(requests.recv()).await.unwrap().0);
+    }
+    ycoding_core::exec::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(requests.try_recv().is_err());
+    assert_eq!(
+        count(&all_events(&store), "session.compaction.started.2"),
+        4
+    );
+    for freed in 1..=2 {
+        release.send(()).await.unwrap();
+        assert!(within(requests.recv()).await.unwrap().0, "{freed}");
+    }
+    for _ in 0..4 {
+        release.send(()).await.unwrap();
+    }
+    within(async {
+        while count(&all_events(&store), "session.compaction.ended.2") < 6 {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(count(&all_events(&store), "session.compaction.failed.2"), 0);
+    drop(server);
+}
+
+#[compio::test]
+async fn requests_beyond_the_limit_leave_nothing_behind_and_accepted_ones_stay_reachable() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    seed_context(&store);
+    seed_turns(&store, 8, 400, None);
+    select_current(&service, "gpt-reasoning").await;
+    let (release, held) = async_channel::unbounded();
+    let (endpoint, _requests, server) = held_helper(held, sse("unused")).await;
+    let mut configured = services(&store, &endpoint, Default::default(), None);
+    configured.compaction = resolve(&[]);
+    configure_model_limit(&mut configured, "gpt-reasoning", 500_000, 128_000);
+    let runner = Local::new(configured);
+    let mut accepted = Vec::new();
+    let refused = loop {
+        let name = format!("ses_wait_{}", accepted.len());
+        copy_session(&store, &name);
+        let owner = session::Id::new(name.as_str()).unwrap();
+        match within(runner.compact_admitted(&owner, None)).await {
+            Ok((request, _)) => accepted.push((owner, request)),
+            Err(_) => break owner,
+        }
+        assert!(accepted.len() <= 32);
+    };
+    assert!(accepted.len() >= 8);
+    within(async {
+        while count(&all_events(&store), "session.compaction.started.2") == 0 {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let running = accepted
+        .iter()
+        .find(|(_, request)| {
+            service
+                .compaction_job(request)
+                .unwrap()
+                .is_some_and(|job| job.status.as_str() == Some("running"))
+        })
+        .unwrap()
+        .clone();
+    let pending = accepted.last().unwrap().clone();
+    let admitted = count(&all_events(&store), "session.compaction.admitted.2");
+    assert_eq!(admitted, accepted.len());
+    for owner in [&refused, &running.0, &pending.0] {
+        let before = service.compaction_pending(owner).await.unwrap();
+        for detached in [true, false] {
+            let request = new_id();
+            let outcome = match detached {
+                true => within(runner.compact_admitted(owner, Some(request.clone())))
+                    .await
+                    .map(drop),
+                false => within(runner.compact(owner, Some(request.clone())))
+                    .await
+                    .map(drop),
+            };
+            assert!(
+                outcome
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Too many Sessions are waiting")
+            );
+            assert_eq!(
+                service.compaction_requested(owner, &request).await.unwrap(),
+                None
+            );
+        }
+        assert_eq!(service.compaction_pending(owner).await.unwrap(), before);
+    }
+    assert_eq!(service.compaction_pending(&refused).await.unwrap(), vec![]);
+    for (owner, request) in [&running, &pending] {
+        let (same, job) = within(runner.compact_admitted(owner, Some(request.clone())))
+            .await
+            .unwrap();
+        assert_eq!(&same, request);
+        assert_eq!(service.compaction_job(request).unwrap().unwrap().id, job.id);
+    }
+    assert_eq!(
+        count(&all_events(&store), "session.compaction.admitted.2"),
+        admitted
+    );
+
+    let late = accepted
+        .iter()
+        .chain(&accepted)
+        .map(|(owner, _)| (owner.clone(), new_id()))
+        .collect::<Vec<_>>();
+    let racing =
+        futures_util::future::join_all(late.iter().enumerate().map(|(index, (owner, request))| {
+            let (runner, release) = (runner.clone(), release.clone());
+            async move {
+                ycoding_core::exec::sleep(std::time::Duration::from_millis(index as u64)).await;
+                release.send(()).await.unwrap();
+                runner
+                    .compact_admitted(owner, Some(request.clone()))
+                    .await
+                    .is_ok()
+            }
+        }));
+    let outcomes = within(racing).await;
+    for _ in 0..200 {
+        release.send(()).await.unwrap();
+    }
+    within(async {
+        for (owner, _) in &accepted {
+            while !service.compaction_pending(owner).await.unwrap().is_empty() {
+                ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await;
+    for ((owner, request), taken) in late.iter().zip(outcomes) {
+        let job = service.compaction_requested(owner, request).await.unwrap();
+        assert_eq!(job.is_some(), taken);
+        assert!(job.is_none_or(|job| matches!(job.status.as_str(), Some("ended" | "failed"))));
+    }
+    for (owner, request) in &accepted {
+        let job = service.compaction_requested(owner, request).await.unwrap();
+        assert_eq!(job.unwrap().status.as_str(), Some("ended"));
+    }
+    let after = within(runner.compact(&refused, None)).await.unwrap();
+    assert_eq!(after.status.as_str(), Some("ended"));
+    drop(server);
+}
+
+fn seed_small(store: &ycoding_store::Store, count: i64) {
+    for first in (3..count).step_by(4_096) {
+        store
+            .submit(move |tx| {
+                let last = (first + 4_096).min(count);
+                for seq in first..last {
+                    MessageTable::insert(
+                        tx,
+                        &Message {
+                            id: format!("msg_small_{seq}").as_str().into(),
+                            session_id: "ses_one".into(),
+                            type_: "synthetic".into(),
+                            seq,
+                            time_created: seq,
+                            time_updated: seq,
+                            data: parse_json(&format!(
+                                r#"{{"text":"n","time":{{"created":{seq}}}}}"#
+                            ))
+                            .unwrap(),
+                        },
+                    )?;
+                }
+                SequenceTable::put(
+                    tx,
+                    &Sequence {
+                        aggregate_id: "ses_one".into(),
+                        seq: last - 1,
+                        owner_id: None,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+}
+
+#[compio::test]
+async fn a_history_of_too_many_messages_is_summarized_or_refused_on_every_route_and_never_cut() {
+    const CHAT: &str = "@ycoding-ai/ai/providers/openai-compatible";
+    const RESPONSES: &str = "@ycoding-ai/ai/providers/openai";
+    for (package, window, summary) in [
+        (CHAT, 1_000_000, true),
+        (CHAT, 1_000_000, false),
+        (RESPONSES, 1_000_000, false),
+        (RESPONSES, 12_000, false),
+    ] {
         let store = support::store();
         let service = Service::new(store.client());
         seed_context(&store);
-        seed_turns(
-            &store,
-            8,
-            400,
-            Some(&format!(
-                r#"{{"input":{reported_input},"output":120,"reasoning":0,"cache":{{"read":0,"write":0}}}}"#
-            )),
-        );
-        admit(&service, "Continue").await;
-        let (endpoint, requests, server) = scripted_with_helper(vec![(200, sse("Answer"))]).await;
+        seed_history(&store, "earlier answer".into());
+        seed_small(&store, 66_000);
+        admit(&service, "Answer the prompt").await;
+        let (endpoint, requests, server) = scripted_with_helper(match summary {
+            true => vec![(200, sse("Answer"))],
+            false => vec![],
+        })
+        .await;
         let mut configured = services(&store, &endpoint, Default::default(), None);
-        configured.compaction = resolve(&[]);
-        assert_eq!(configured.compaction.keep_recent_messages, 20);
-        assert_eq!(configured.compaction.context_safety_margin_tokens, 4_096);
-        configure_model_limit(&mut configured, "gpt-reasoning", 500_000, 128_000);
-        attach_session_tools(&store, &mut configured);
+        let mut catalog = (*configured.models.catalog()).clone();
+        catalog
+            .configure(&[parse_json(&format!(
+                r#"{{"providers":{{"openai":{{"package":"{package}"}}}}}}"#
+            ))
+            .unwrap()])
+            .unwrap();
+        configured.models.replace(catalog).unwrap();
+        configure_model_limit(&mut configured, "gpt-reasoning", window, 2_000);
+        configured.compaction = resolve(&[Info {
+            max_manifest_bytes: (!summary).then_some(1),
+            ..Info::default()
+        }]);
         let coordinator = Coordinator::new(Arc::new(Local::new(configured)));
-        let id = session::Id::new("ses_one").unwrap();
-        within(coordinator.run(&id)).await.unwrap();
-        within(server).await.unwrap();
-        coordinator.shutdown().await.unwrap();
-
+        let outcome = ycoding_core::exec::timeout(
+            std::time::Duration::from_secs(180),
+            coordinator.run(&session::Id::new("ses_one").unwrap()),
+        )
+        .await;
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.is_ok(), summary, "{package}: {outcome:?}");
         let recorded = events(&store);
-        assert_eq!(
-            count(&recorded, "session.compaction.admitted.2"),
-            1,
-            "{expected_trigger}"
-        );
-        let (job, _) = w40_job(&store, &recorded);
-        assert_eq!(job.trigger.as_str(), Some(expected_trigger));
-        assert_eq!(
-            count(&recorded, "session.compaction.ended.2"),
-            1,
-            "{expected_trigger}"
-        );
-
-        let steps = step_bodies(&drain_requests(&requests));
-        assert_eq!(steps.len(), 1, "{expected_trigger}");
-        let step = text_of(steps[0].clone());
-        assert!(
-            step.contains("<conversation-checkpoint>"),
-            "{expected_trigger}"
-        );
-        assert!(step.contains("Continue"), "{expected_trigger}");
+        assert_eq!(count(&recorded, "session.compaction.admitted.2"), 1);
+        if summary {
+            let steps = step_bodies(&drain_requests(&requests));
+            assert_eq!(steps.len(), 1);
+            let body = ycoding_schema::stringify_json(&steps[0]);
+            assert!(body.contains("<conversation-checkpoint>"));
+            assert!(body.contains("Answer the prompt"));
+        } else {
+            let failed = recorded
+                .iter()
+                .find(|(name, _)| name == "session.step.failed.1")
+                .map(|(_, data)| text_of(data.clone()))
+                .unwrap();
+            assert!(failed.contains("context.limit"), "{failed}");
+            assert!(failed.contains("too large to load"), "{failed}");
+        }
+        within(server).await.unwrap();
+        assert!(requests.try_recv().is_err());
+        assert_eq!(stored(&store, "msg_small_3").seq, 3);
+        assert_eq!(stored(&store, "msg_small_65999").seq, 65_999);
+        coordinator.shutdown().await.unwrap();
     }
+}
+
+#[compio::test]
+async fn a_requested_summary_that_cannot_start_is_settled_and_leaves_the_session_free() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    seed_context(&store);
+    seed_history(&store, "older answer. ".repeat(3000));
+    select_current(&service, "gpt-reasoning").await;
+    let request = new_id();
+    let pending = service
+        .compaction_request(
+            AdmitInput {
+                id: Some(request.clone()),
+                trigger: session_compaction::Trigger::Manual,
+                ..through("msg_old_assistant", 2)
+            },
+            false,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.status.as_str(), Some("pending"));
+    let revert = |kind: &str, now: i64, extra: &str| ycoding_store::session::NewEvent {
+        id: format!("evt_revert_{now}").as_str().into(),
+        aggregate_id: "ses_one".into(),
+        created: now,
+        type_: format!("session.revert.{kind}.1").as_str().into(),
+        data: parse_json(&format!(r#"{{"sessionID":"ses_one"{extra}}}"#)).unwrap(),
+    };
+    service
+        .publish(revert(
+            "staged",
+            60,
+            r#","revert":{"messageID":"msg_old_user"}"#,
+        ))
+        .await
+        .unwrap();
+    let (endpoint, requests, server) = server(vec![helper_reply(3)]).await;
+    let runner = local(&store, &endpoint);
+    assert!(
+        within(runner.compact(&id, Some(request.clone())))
+            .await
+            .is_err()
+    );
+    let job = || service.compaction_job(&request).unwrap().unwrap();
+    assert_eq!(job().status.as_str(), Some("failed"));
+    assert_eq!(
+        job().error_code.as_ref().and_then(|code| code.as_str()),
+        Some("cancelled")
+    );
+    let again = within(runner.compact(&id, Some(request.clone())))
+        .await
+        .unwrap();
+    assert_eq!(again, job());
+    assert!(requests.try_recv().is_err());
+    assert_eq!(service.compaction_pending(&id).await.unwrap(), vec![]);
+
+    service.publish(revert("cleared", 61, "")).await.unwrap();
+    let after = within(runner.compact(&id, None)).await.unwrap();
+    assert_eq!(after.status.as_str(), Some("ended"));
+    within(server).await.unwrap();
+    assert_eq!(count(&events(&store), "session.compaction.failed.2"), 1);
+}
+
+#[compio::test]
+async fn a_requested_summary_ends_before_whatever_the_session_is_still_answering() {
+    let tool = |state: &str| {
+        format!(
+            r#"{{"type":"tool","id":"call_1","name":"read","state":{state},"time":{{"created":1}}}}"#
+        )
+    };
+    let finished = tool(r#"{"status":"completed","input":{},"content":[],"structured":{}}"#);
+    let running = tool(r#"{"status":"running","input":{},"structured":{},"content":[]}"#);
+    let assistant = |content: &str, completed: bool| {
+        let completed = if completed { r#","completed":5"# } else { "" };
+        format!(
+            r#"{{"agent":"build","model":{{"providerID":"openai","id":"gpt-reasoning"}},"content":[{content}],"time":{{"created":4{completed}}}}}"#
+        )
+    };
+    let words = format!(
+        r#"{{"type":"text","text":"{}"}}"#,
+        "earlier detail ".repeat(400)
+    );
+    let row = |kind: char| match kind {
+        'u' => (
+            "user",
+            r#"{"text":"Question","time":{"created":1,"consumed":1}}"#.to_string(),
+        ),
+        'a' => ("assistant", assistant(&words, true)),
+        't' => ("assistant", assistant(&finished, true)),
+        'r' => ("assistant", assistant(&running, true)),
+        'o' => ("assistant", assistant(&words, false)),
+        's' => (
+            "synthetic",
+            r#"{"text":"Note","time":{"created":1}}"#.to_string(),
+        ),
+        other => panic!("{other}"),
+    };
+    for (history, expected) in [
+        ("uaua", Some(4)),
+        ("uau", Some(2)),
+        ("uaus", Some(2)),
+        ("uas", Some(3)),
+        ("uauao", Some(2)),
+        ("uaur", Some(2)),
+        ("uauto", Some(2)),
+        ("uaut", Some(4)),
+        ("uao", Some(2)),
+        ("u", None),
+        ("uo", None),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        seed_context(&store);
+        let rows = history.chars().map(row).collect::<Vec<_>>();
+        store
+            .submit(move |tx| {
+                let length = rows.len() as i64;
+                for (seq, (kind, data)) in (1..).zip(rows) {
+                    MessageTable::insert(
+                        tx,
+                        &Message {
+                            id: format!("msg_{seq}").as_str().into(),
+                            session_id: "ses_one".into(),
+                            type_: kind.into(),
+                            seq,
+                            time_created: seq,
+                            time_updated: seq,
+                            data: parse_json(&data).unwrap(),
+                        },
+                    )?;
+                }
+                let key =
+                    ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"ses_one".into())]);
+                let mut owner = tx
+                    .get::<ycoding_store::session::SessionTable>(&key)?
+                    .unwrap();
+                owner.model = Some(ycoding_store::session::Document::new(
+                    parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap(),
+                )?);
+                ycoding_store::session::SessionTable::put(tx, &owner)?;
+                SequenceTable::put(
+                    tx,
+                    &Sequence {
+                        aggregate_id: "ses_one".into(),
+                        seq: length,
+                        owner_id: None,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let result = within(
+            local(&store, "http://127.0.0.1:1")
+                .compact(&session::Id::new("ses_one").unwrap(), None),
+        )
+        .await;
+        assert_eq!(
+            admitted_boundaries(&store, &service)
+                .into_iter()
+                .map(|(_, seq)| seq)
+                .collect::<Vec<_>>(),
+            Vec::from_iter(expected),
+            "{history}: {result:?}"
+        );
+    }
+}
+
+#[compio::test]
+async fn an_unset_output_limit_is_lowered_to_what_the_window_has_left() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    seed_context(&store);
+    admit(&service, &"first request text. ".repeat(350)).await;
+    let (endpoint, requests, server) = server(vec![sse("Answer")]).await;
+    let mut configured = services(&store, &endpoint, Default::default(), None);
+    configure_model_limit(&mut configured, "gpt-reasoning", 20_000, 19_500);
+    let coordinator = Coordinator::new(Arc::new(Local::new(configured)));
+    within(coordinator.run(&session::Id::new("ses_one").unwrap()))
+        .await
+        .unwrap();
+    let request = within(requests.recv()).await.unwrap();
+    within(server).await.unwrap();
+    let JsonValue::Object(request) = request else {
+        panic!("a request is an object")
+    };
+    let Some(JsonValue::Number(limit)) = request.get(&"max_tokens".into()) else {
+        panic!("the request names its output limit")
+    };
+    assert!((10_000.0..19_000.0).contains(limit), "{limit}");
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_request_over_the_limit_joins_the_running_summary_and_is_sent_once_it_fits() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    let (release, held) = async_channel::bounded(1);
+    let (coordinator, requests, server) = due_in_the_background(&store, held).await;
+    let mut helpers = 0;
+    next_step(&requests, &mut helpers).await;
+
+    let paste = "pasted line. ".repeat(40_000);
+    admit_as(&service, "msg_paste", &paste).await;
+    let running = coordinator.run(&id);
+    let mut running = std::pin::pin!(within(running));
+    assert!(futures_util::poll!(&mut running).is_pending());
+    release.send(()).await.unwrap();
+    running.await.unwrap();
+    let step = next_step(&requests, &mut helpers).await;
+    assert!(step.contains("<conversation-checkpoint>"));
+    assert!(step.contains(&paste));
+    assert_eq!(helpers, 1);
+    let recorded = events(&store);
+    assert_eq!(count(&recorded, "session.compaction.admitted.2"), 1);
+    assert_eq!(count(&recorded, "session.compaction.ended.2"), 1);
+    assert_eq!(count(&recorded, "session.step.failed.1"), 0);
+    drop(server);
+    coordinator.shutdown().await.unwrap();
 }
 
 #[compio::test]
@@ -3641,6 +4898,8 @@ async fn fallback_model_with_prior_history_skips_over_cap_candidate_without_comp
     let (endpoint, requests, server) =
         scripted_with_helper(vec![quota, (200, sse("Answer"))]).await;
     let mut configured = services(&store, &endpoint, Default::default(), None);
+    configure_model_limit(&mut configured, "gpt-reasoning", 50_000, 100);
+    configure_model_limit(&mut configured, "gpt-helper", 50_000, 2_000);
     configure_model_limit(&mut configured, "gpt-tiny", 2_500, 100);
     configured.configuration = Some(test_configuration(
         r#"{"model_fallbacks":{"openai/gpt-reasoning":["openai/gpt-tiny","openai/gpt-helper"]}}"#,
@@ -3829,4 +5088,160 @@ async fn an_overflow_from_a_model_without_a_limit_is_not_retried_and_names_limit
         "{failed}"
     );
     coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_prompt_to_a_missing_agent_says_so_once_and_the_next_agent_is_told_to_start_it() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let runner = local(&store, "http://127.0.0.1:1");
+    let id = session::Id::new("ses_one").unwrap();
+    admit(&service, "start the work").await;
+    runner.switch_agent(&id, &"gone".into()).await.unwrap();
+    let coordinator = Coordinator::new(Arc::new(runner.clone()));
+    assert!(within(coordinator.run(&id)).await.is_err());
+    assert!(within(coordinator.run(&id)).await.is_err());
+    let failed = events(&store)
+        .into_iter()
+        .filter(|(type_, _)| type_ == "session.step.failed.1")
+        .map(|(_, data)| ycoding_schema::stringify_json(&data))
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].contains("gone") && failed[0].contains("Choose another agent"),
+        "{failed:?}"
+    );
+    assert!(runner.switch_agent(&id, &"build".into()).await.unwrap());
+    assert!(!runner.switch_agent(&id, &"build".into()).await.unwrap());
+}
+
+struct HistoryJudge {
+    ranks: bool,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl ycoding_core::resources::decision::engine::EngineBackend for HistoryJudge {
+    fn evaluate(
+        &self,
+        call: ycoding_core::resources::decision::engine::BackendCall,
+    ) -> ycoding_core::resources::decision::engine::BackendFuture {
+        let input = ycoding_schema::stringify_json(&call.input);
+        let count = input.matches(r#""excerpt":"#).count();
+        self.asked.lock().unwrap().push(input);
+        let order = (0..count)
+            .rev()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>();
+        let output = self.ranks.then(|| {
+            parse_json(
+                &serde_json::json!({"response":{"answers":[{"name":"history","type":"ranking","answer":null,"choice":null,"score":null,"text":null,"confidence":0.95,"ranking":order}]}})
+                    .to_string(),
+            )
+            .unwrap()
+        });
+        Box::pin(async move {
+            Ok(ycoding_core::resources::decision::engine::BackendResponse {
+                output: output.ok_or(ycoding_core::resources::decision::Error::ProviderFailed)?,
+                model: None,
+                usage: None,
+                usage_complete: true,
+                cached: false,
+                validation_failures: 0,
+            })
+        })
+    }
+}
+
+#[compio::test]
+async fn a_long_history_is_ranked_once_so_the_summary_reads_the_needed_part_whole() {
+    let whole = format!("answer: {}", "detail ".repeat(400).trim_end());
+    let mut read = Vec::new();
+    for ranks in [true, false] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        seed_context(&store);
+        seed_turns(&store, 16, 400, None);
+        admit(&service, "Continue with turn 13").await;
+        let (endpoint, requests, server) = scripted_with_helper(vec![(200, sse("Answer"))]).await;
+        let judge = Arc::new(HistoryJudge {
+            ranks,
+            asked: Default::default(),
+        });
+        let home = std::env::temp_dir().join(format!(
+            "ycoding-history-rank-{}-{ranks}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let context = ycoding_core::session::recall::Context {
+            memory: Arc::new(
+                ycoding_core::resources::memory::Service::new(
+                    ycoding_core::resources::memory::Options {
+                        home: home.clone(),
+                        data: home.join("data"),
+                        directory: home.clone(),
+                        repository: None,
+                        limits: Default::default(),
+                    },
+                )
+                .unwrap(),
+            ),
+            permissions: ycoding_core::tools::policy::permissions::Permissions::new(
+                ycoding_core::tools::policy::Authority {
+                    store: store.client(),
+                    agents: Arc::new(|_| Some(("build".into(), Default::default()))),
+                },
+                ycoding_schema::project_id::ProjectId::new("prj_one").unwrap(),
+                Arc::new(|_| Ok(())),
+            ),
+            ranking: Some(
+                ycoding_core::resources::decision::engine::DecisionEngine::with_backend(
+                    judge.clone(),
+                ),
+            ),
+        };
+        let mut configured = services(&store, &endpoint, Default::default(), None);
+        configured.compaction.max_internal_passes = 1;
+        configured.compaction.keep_recent_messages = 2;
+        let coordinator = Coordinator::new(Arc::new(Local::new(configured).with_recall(context)));
+        within(coordinator.run(&session::Id::new("ses_one").unwrap()))
+            .await
+            .unwrap();
+        within(server).await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        let recorded = events(&store);
+        assert_eq!(count(&recorded, "session.compaction.ended.2"), 1);
+        assert_eq!(count(&recorded, "session.step.started.1"), 1);
+        let asked = judge
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|input| input.contains("groupsOldestFirst"))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("latestRequest"));
+        let bodies = drain_requests(&requests);
+        let helper = bodies
+            .iter()
+            .map(|body| text_of(body.clone()))
+            .filter(|body| body.contains("Output exactly one TOON document"))
+            .collect::<Vec<_>>();
+        assert_eq!(helper.len(), 1);
+        assert_eq!(step_bodies(&bodies).len(), 1);
+        read.push(
+            (0..16)
+                .filter(|turn| helper[0].contains(&format!("Turn {turn} {whole}")))
+                .collect::<Vec<_>>(),
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    let (ranked, usual) = (&read[0], &read[1]);
+    assert!(usual.contains(&0), "{usual:?}");
+    assert!(!ranked.contains(&0), "{ranked:?}");
+    assert!(
+        ranked.iter().max() > usual.iter().max(),
+        "{ranked:?} {usual:?}"
+    );
 }

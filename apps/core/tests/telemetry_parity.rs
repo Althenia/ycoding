@@ -27,6 +27,7 @@ const CATALOG: Catalog = Catalog::new(
     1,
     &[
         TableDeclaration::of::<resources::ConsentTable>(),
+        TableDeclaration::of::<resources::KvTable>(),
         TableDeclaration::of::<resources::LatencyTable>(),
         TableDeclaration::of::<resources::SequenceTable>(),
         TableDeclaration::of::<resources::RequestTable>(),
@@ -98,6 +99,27 @@ async fn consent(service: &Service, enabled: bool) {
         })
         .await
         .unwrap();
+}
+
+async fn erased(store: &Store) {
+    ycoding_core::exec::timeout(Duration::from_secs(10), async {
+        loop {
+            let done = {
+                let snapshot = store.client().snapshot().unwrap();
+                let purging = snapshot
+                    .get::<analytics::DeliveryTable>(&[])
+                    .unwrap()
+                    .is_some_and(|state| state.purge_all || !state.purges.is_empty());
+                !purging && !resources::telemetry_erasure_owed(&snapshot).unwrap()
+            };
+            if done {
+                return;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn hold_writer(store: &Store) -> (Receipt<()>, mpsc::Sender<()>) {
@@ -228,6 +250,7 @@ async fn held_writer_preserves_append_and_revocation_order() {
             "revoke_first={revoke_first}"
         );
         let revoked = revoked.unwrap();
+        erased(&store).await;
         assert!(!revoked.enabled);
         assert_eq!(revoked.decided_at.get(), 42);
         assert_eq!(service.consent().unwrap().consent, Some(revoked));
@@ -299,6 +322,7 @@ async fn defaults_version_fences_opt_out_purge_and_no_disabled_writes() {
     assert_eq!(service.append(vec![sample()]).await, Err(Error::Disabled));
     assert!(service.list(None, None).await.unwrap().data.is_empty());
     consent(&service, false).await;
+    erased(&store).await;
     assert!(
         store
             .client()
@@ -310,6 +334,199 @@ async fn defaults_version_fences_opt_out_purge_and_no_disabled_writes() {
     );
     consent(&service, true).await;
     assert!(service.list(None, None).await.unwrap().data.is_empty());
+    store.shutdown().unwrap();
+}
+
+const OFF: telemetry::ConsentInput = telemetry::ConsentInput {
+    enabled: false,
+    notice_version: telemetry::NoticeVersion,
+};
+
+#[compio::test]
+async fn turning_off_answers_before_anything_is_erased_and_erases_behind() {
+    let (store, service, _) = world();
+    consent(&service, true).await;
+    service.append(vec![sample(); 3]).await.unwrap();
+    let revoked = service.set_consent(OFF).await.unwrap();
+    assert!(!revoked.enabled);
+    assert_eq!(count_rows(&store), 3);
+    assert!(service.list(None, None).await.unwrap().data.is_empty());
+    erased(&store).await;
+    assert_eq!(count_rows(&store), 0);
+    store.shutdown().unwrap();
+}
+
+#[compio::test]
+async fn turning_off_twice_then_on_at_once_erases_the_old_rows_and_keeps_the_new_ones() {
+    let (store, service, _) = world();
+    consent(&service, true).await;
+    service.append(vec![sample(); 3]).await.unwrap();
+    service.set_consent(OFF).await.unwrap();
+    service.set_consent(OFF).await.unwrap();
+    consent(&service, true).await;
+    assert_eq!(count_rows(&store), 0);
+    service.append(vec![sample()]).await.unwrap();
+    erased(&store).await;
+    assert_eq!(count_rows(&store), 1);
+    store.shutdown().unwrap();
+}
+
+#[compio::test]
+async fn an_erasure_owed_at_restart_is_finished_by_housekeeping() {
+    let (store, service, _) = world();
+    consent(&service, true).await;
+    service.append(vec![sample(); 3]).await.unwrap();
+    store
+        .client()
+        .submit(|tx| {
+            resources::ConsentTable::put(
+                tx,
+                &resources::Consent {
+                    id: 1,
+                    enabled: 0,
+                    notice_version: 1,
+                    decided_at: 0,
+                },
+            )?;
+            resources::begin_telemetry_erasure(tx, 0)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let (stop, shutdown) = see::sync::channel(false);
+    let task = service.housekeeping(shutdown, |_| {}).await.unwrap();
+    erased(&store).await;
+    assert_eq!(count_rows(&store), 0);
+    stop.send(true).unwrap();
+    ycoding_core::exec::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    store.shutdown().unwrap();
+}
+
+#[compio::test]
+async fn a_mirror_purge_left_by_0_4_6_stopped_while_turning_off_is_finished_by_housekeeping() {
+    let (store, service, _) = world();
+    store
+        .client()
+        .submit(|tx| {
+            resources::ConsentTable::put(
+                tx,
+                &resources::Consent {
+                    id: 1,
+                    enabled: 0,
+                    notice_version: 1,
+                    decided_at: 0,
+                },
+            )?;
+            analytics::privacy_changed(tx, Vec::new(), true).map(|_| ())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let (stop, shutdown) = see::sync::channel(false);
+    let task = service.housekeeping(shutdown, |_| {}).await.unwrap();
+    erased(&store).await;
+    stop.send(true).unwrap();
+    ycoding_core::exec::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    store.shutdown().unwrap();
+}
+
+#[compio::test]
+async fn a_mirror_purge_that_fails_stays_owed_and_is_finished_by_the_next_housekeeping() {
+    let store = Store::disposable(Options::core(), CATALOG, Metadata::new([1; 16], 1)).unwrap();
+    let service = Service::with_clock(store.client(), Arc::new(|| 0), Arc::new(Settings::default));
+    consent(&service, true).await;
+    service.append(vec![sample()]).await.unwrap();
+    service.set_consent(OFF).await.unwrap();
+    ycoding_core::exec::timeout(Duration::from_secs(10), async {
+        while resources::telemetry_erasure_owed(&store.client().snapshot().unwrap()).unwrap() {
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(count_rows(&store), 0);
+    let reports = report_support::start(store.client());
+    let (stop, shutdown) = see::sync::channel(false);
+    let task = service.housekeeping(shutdown, |_| {}).await.unwrap();
+    erased(&store).await;
+    stop.send(true).unwrap();
+    ycoding_core::exec::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(reports);
+    store.shutdown().unwrap();
+}
+
+async fn refuse_one_erase_batch(store: &Store) {
+    let (held, started) = mpsc::channel();
+    let (release, barrier) = mpsc::channel::<()>();
+    let writer = store
+        .client()
+        .submit(move |_| {
+            held.send(()).unwrap();
+            barrier.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut queued = Vec::new();
+    let refused = loop {
+        match store.client().submit_background(|_| Ok(())) {
+            Ok(receipt) => queued.push(receipt),
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(
+        refused,
+        ycoding_core::ycoding_store::Error::QueueFull
+    ));
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
+    release.send(()).unwrap();
+    ycoding_core::exec::timeout(Duration::from_secs(5), writer)
+        .await
+        .unwrap()
+        .unwrap();
+    for receipt in queued {
+        receipt.await.unwrap();
+    }
+}
+
+async fn turned_off_with_two_batches_owed() -> (ReportStore, Service) {
+    let (store, service, _) = world();
+    consent(&service, true).await;
+    for _ in 0..10 {
+        service.append(vec![sample(); 20]).await.unwrap();
+    }
+    service.set_consent(OFF).await.unwrap();
+    refuse_one_erase_batch(&store).await;
+    assert_eq!(count_rows(&store), 200);
+    (store, service)
+}
+
+#[compio::test]
+async fn an_erase_batch_the_store_refuses_is_retried_without_a_restart() {
+    let (store, _service) = turned_off_with_two_batches_owed().await;
+    erased(&store).await;
+    assert_eq!(count_rows(&store), 0);
+    store.shutdown().unwrap();
+}
+
+#[compio::test]
+async fn turning_on_after_a_refused_erase_batch_finishes_the_erasure_once() {
+    let (store, service) = turned_off_with_two_batches_owed().await;
+    consent(&service, true).await;
+    assert_eq!(count_rows(&store), 0);
+    service.append(vec![sample()]).await.unwrap();
+    ycoding_core::exec::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(count_rows(&store), 1);
+    erased(&store).await;
     store.shutdown().unwrap();
 }
 
@@ -472,17 +689,27 @@ async fn retired_operation_rows_do_not_use_page_slots_or_hide_current_samples() 
     assert!(last.cursor.next.is_none());
 }
 
-async fn finish_append_purge(store: &Store, service: &Service) {
-    assert!(matches!(
-        service.list(None, None).await,
-        Err(Error::Storage)
-    ));
-    let handle = store.client().analytics().unwrap();
-    ycoding_core::exec::spawn_blocking(move || {
-        while handle.maintain().unwrap() == analytics::Maintenance::Pending {}
-    })
-    .await
-    .unwrap();
+fn assert_trim_left_reports_readable(store: &Store) {
+    let delivery = store
+        .client()
+        .snapshot()
+        .unwrap()
+        .get::<analytics::DeliveryTable>(&[])
+        .unwrap()
+        .unwrap();
+    assert!(!delivery.purge_all);
+    assert_eq!(delivery.purges, vec![b"deleted-rows".to_vec()]);
+}
+
+fn privacy_generation(store: &Store) -> u64 {
+    store
+        .client()
+        .snapshot()
+        .unwrap()
+        .get::<analytics::DeliveryTable>(&[])
+        .unwrap()
+        .unwrap()
+        .privacy
 }
 
 #[compio::test]
@@ -510,7 +737,9 @@ async fn retention_boundary_read_write_housekeeping_and_ten_thousand_cap() {
             .await
             .unwrap();
     }
+    let before = privacy_generation(&store);
     service.append(vec![sample(), sample()]).await.unwrap();
+    assert_eq!(privacy_generation(&store), before);
     let snapshot = store.client().snapshot().unwrap();
     let rows = snapshot
         .scan::<resources::LatencyTable>(Bound::Unbounded, Bound::Unbounded, MAX_ROWS + 1)
@@ -518,11 +747,11 @@ async fn retention_boundary_read_write_housekeeping_and_ten_thousand_cap() {
     assert_eq!(rows.len(), MAX_ROWS);
     assert_eq!(rows[0].id, 4);
     drop(snapshot);
-    finish_append_purge(&store, &service).await;
+    assert_trim_left_reports_readable(&store);
     assert_eq!(service.list(None, None).await.unwrap().data.len(), 60);
     time.store(2 * RETENTION_MS + 2, Ordering::SeqCst);
     service.append(vec![sample()]).await.unwrap();
-    finish_append_purge(&store, &service).await;
+    assert_trim_left_reports_readable(&store);
     assert_eq!(service.list(None, None).await.unwrap().data.len(), 1);
     time.store(3 * RETENTION_MS + 3, Ordering::SeqCst);
     let (stop, shutdown) = see::sync::channel(false);
@@ -615,6 +844,7 @@ async fn consent_samples_and_sequence_survive_reopen() {
     );
     consent(&service, false).await;
     consent(&service, true).await;
+    erased(&store).await;
     service.append(vec![sample(), sample()]).await.unwrap();
     assert_eq!(
         service
@@ -645,6 +875,7 @@ async fn concurrent_revocation_never_leaves_old_or_post_opt_out_rows() {
     );
     assert!(appended == Ok(1) || appended == Err(Error::Disabled));
     revoked.unwrap();
+    erased(&store).await;
     assert_eq!(service.append(vec![sample()]).await, Err(Error::Disabled));
     assert!(service.list(None, None).await.unwrap().data.is_empty());
     store.shutdown().unwrap();
@@ -711,7 +942,7 @@ async fn an_append_prunes_rows_older_than_the_current_latency_days() {
     time.store(DAY + 1, Ordering::SeqCst);
     service.append(vec![sample()]).await.unwrap();
     assert_eq!(count_rows(&store), 1);
-    finish_append_purge(&store, &service).await;
+    assert_trim_left_reports_readable(&store);
     assert_eq!(service.list(None, None).await.unwrap().data.len(), 1);
     store.shutdown().unwrap();
 }
@@ -791,7 +1022,7 @@ async fn housekeeping_keeps_reports_fenced_after_a_purge_deadline_until_the_work
         load: |_, _| Ok(None),
         page: |_, _, _| {
             if PAGES.fetch_add(1, Ordering::SeqCst) == 0 {
-                std::thread::sleep(analytics::MAINTENANCE_DEADLINE + Duration::from_millis(100));
+                std::thread::sleep(analytics::REPORT_DEADLINE + Duration::from_millis(100));
             }
             Ok(Vec::new())
         },
@@ -810,6 +1041,11 @@ async fn housekeeping_keeps_reports_fenced_after_a_purge_deadline_until_the_work
         .await
         .unwrap();
     let reports = report_support::start_sources(client.clone(), SOURCES, false);
+    client
+        .submit(|tx| analytics::privacy_changed(tx, Vec::new(), true).map(|_| ()))
+        .unwrap()
+        .await
+        .unwrap();
     let (purged, settled) = futures_channel::oneshot::channel();
     let purged = std::sync::Mutex::new(Some(purged));
     let snapshot_client = client.clone();

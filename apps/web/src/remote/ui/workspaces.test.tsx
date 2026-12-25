@@ -106,3 +106,9 @@ describe("WorkspacesPage v3 interior (#81) static contracts", () => {
     expect(css).not.toMatch(/\.workspace-nav__chevron\s*\{\s*display:\s*none/)
   })
 })
+
+test("Workspaces keeps its counts and filter under More", async () => {
+  const source = await Bun.file(new URL("./workspaces.tsx", import.meta.url)).text()
+  const more = source.slice(source.indexOf('<details class="preferences__more"><summary>More</summary>'))
+  expect(more.slice(0, more.indexOf("</details>"))).toContain('aria-label="Filter workspaces"')
+})

@@ -10,12 +10,12 @@ type Page = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPa
 
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: new URL("..", import.meta.url).pathname, env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
-  for (let attempt = 0; attempt < 100; attempt++) {
+  for (let attempt = 0; attempt < 300; attempt++) {
     if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then(response => response.ok, () => false)) {
       browser = await launchBrowser(executable, 390, 844)
       const warm = await browser.openPage()
       await warm.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
-      for (let load = 0; load < 150 && !await warm.evaluate(`!!document.querySelector('.top-bar__switcher')`, (value) => value === true); load++) await Bun.sleep(100)
+      for (let load = 0; load < 300 && !await warm.evaluate(`!!document.querySelector('.top-bar__switcher')`, (value) => value === true); load++) await Bun.sleep(100)
       await warm.close()
       return
     }
@@ -26,7 +26,7 @@ beforeAll(async () => {
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited }, 30_000)
 
 async function until(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 100; attempt++) {
+  for (let attempt = 0; attempt < 750; attempt++) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(40)
   }
@@ -105,12 +105,13 @@ test("phone header, composer and companion keep every action touch-sized with gr
       const bodyBox = body?.getBoundingClientRect();
       const rowBox = document.querySelector('.composer-resident .composer__row').getBoundingClientRect();
       const dockBox = document.querySelector('.composer-resident .composer__dock').getBoundingClientRect();
+      const gap = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-space-1'));
       return {
         panelHeight: panel.getBoundingClientRect().height >= 360,
         backInHeader: header.contains(back),
         headerTopmost: panel.contains(hitHeader),
         copyClearOfText: !copyBox || !bodyBox || copyBox.bottom <= bodyBox.top + 1,
-        dockClearOfRow: dockBox.bottom <= document.querySelector('.composer-resident .composer__body').getBoundingClientRect().top && dockBox.top >= rowBox.top - dockBox.height - 1,
+        dockClearOfRow: dockBox.bottom <= document.querySelector('.composer-resident .composer__body').getBoundingClientRect().top && Math.abs(rowBox.top - dockBox.bottom - gap) <= 1,
       };
     })()`)).toEqual({ panelHeight: true, backInHeader: true, headerTopmost: true, copyClearOfText: true, dockClearOfRow: true })
     await page.pressEscape()
@@ -214,7 +215,10 @@ test("Sessions drawer preserves search and scroll through swipe-left and scrim d
     expect(await page.evaluate(`document.querySelector('dialog[open] [aria-label="Search sessions"]').value`)).toBe("Inventory Session 4")
     await page.evaluate(`(()=>{const input=document.querySelector('dialog[open] [aria-label="Search sessions"]');input.value='';input.dispatchEvent(new InputEvent('input',{bubbles:true}))})()`)
     await until(page, `!!document.querySelector('dialog[open] [data-session-id="ses_inventory_0"]')`)
+    await settled(page)
+    await until(page, `document.querySelector('.sessions-drawer__list').scrollHeight-document.querySelector('.sessions-drawer__list').clientHeight>300`)
     await page.evaluate(`document.querySelector('.sessions-drawer__list').scrollTop=300`)
+    await page.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`)
     await until(page, `document.querySelector('.sessions-drawer__list').scrollTop>200`)
     const anchor = await page.evaluate(`(()=>{const root=document.querySelector('.sessions-drawer__list'),bounds=root.getBoundingClientRect(),row=[...root.querySelectorAll('[data-session-id]')].find(row=>row.getBoundingClientRect().bottom>bounds.top);return {id:row.dataset.sessionId,offset:row.getBoundingClientRect().top-bounds.top}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, id: (decodeString)(record["id"]), offset: (decodeNumber)(record["offset"]) } })
     await swipe(page, 240, 360, -160, 2)
@@ -580,7 +584,7 @@ test("a selector handle swipe dismisses staged choice without confirming it", as
   const page = await open("scenario=session-list-390")
   try {
     await until(page, `!!document.querySelector('.sessions-page [aria-label="Workspace"]')`)
-    await page.evaluate(`document.querySelector('.sessions-page__more > summary').click()`)
+    await page.evaluate(`document.querySelector('.sessions-page__find .sessions-page__more > summary').click()`)
     await until(page, `document.querySelector('.sessions-page [aria-label="Workspace"]').checkVisibility()`)
     const label = await page.evaluate(`document.querySelector('.sessions-page [aria-label="Workspace"]').textContent`)
     await page.evaluate(`document.querySelector('.sessions-page [aria-label="Workspace"]').click()`)

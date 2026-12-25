@@ -1227,6 +1227,7 @@ fn fact(
         prompt_cache_key: "abcdefgh".into(),
         usage_reported: Some(1),
         cache_read_reported: None,
+        cache_write_reported: None,
         tokens: Document::new(parse_json(tokens).unwrap()).unwrap(),
         cost,
         timing: Some(
@@ -1565,7 +1566,7 @@ async fn expired_quota_publication_wakes_preparation_once() {
                     Some(100.0),
                     &Extra {
                         unit: Some("percent"),
-                        reset_at: Some(ORIGIN + 50),
+                        reset_at: Some(ORIGIN + 1_000),
                         ..Extra::default()
                     },
                 )],
@@ -1594,7 +1595,7 @@ async fn expired_quota_publication_wakes_preparation_once() {
             .unwrap()
     );
     wakes.store(0, Ordering::SeqCst);
-    ycoding_core::exec::sleep(Duration::from_millis(55)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(1_050)).await;
     assert!(usage.prepared(&location, 0).unwrap().is_none());
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert!(usage.prepared(&location, 0).unwrap().is_none());

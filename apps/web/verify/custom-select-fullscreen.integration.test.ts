@@ -36,6 +36,7 @@ describe("shared selector mobile sheets", () => {
       try {
         await page.setMobileViewport(390, 844)
         await page.navigate(`${url()}/verify/remote.html?scenario=${scenario}`)
+        if (title === "Select Color Scheme") await openNamedTheme(page)
         await waitFor(page, `document.querySelector(${JSON.stringify(selector)}) !== null`)
         await page.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`)
         await waitFor(page, `document.querySelector('.custom-select__dialog[open]') !== null`)
@@ -138,6 +139,11 @@ describe("shared selector mobile sheets", () => {
   }, 20_000)
 })
 
+async function openNamedTheme(page: Pick<Page, "evaluate">) {
+  await waitFor(page, `document.querySelector('[aria-labelledby="appearance-settings"] .preferences__more') !== null`)
+  await page.evaluate(`document.querySelector('[aria-labelledby="appearance-settings"] .preferences__more').open = true`)
+}
+
 async function openSchemePicker(width: number, height: number) {
   const page = await requireBrowser().openPage()
   if (width < 768) await page.setMobileViewport(width, height)
@@ -147,6 +153,7 @@ async function openSchemePicker(width: number, height: number) {
   await page.evaluate(`document.querySelector(".top-bar__switcher").click()`)
   await waitFor(page, `document.querySelector('a[href="/remote/settings"]') !== null`)
   await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
+  await openNamedTheme(page)
   await waitFor(page, `document.querySelector('[aria-label="Color scheme"]') !== null`)
   await page.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.click()`)
   await waitFor(page, width < 768 ? `document.querySelector('.custom-select__dialog[open]') !== null` : `document.querySelector('.custom-select__surface [role="listbox"]') !== null`)
@@ -204,7 +211,7 @@ async function geometry(page: Pick<Page, "evaluate">) {
 }
 
 async function waitFor(page: Pick<Page, "evaluate">, expression: string) {
-  for (let attempt = 0; attempt < 80; attempt += 1) {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(50)
   }

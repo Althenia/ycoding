@@ -692,6 +692,12 @@ impl Usage {
         }
         blocks.push(Block::Text(glyphs(&axis)));
         let total = &data.report["total"];
+        let cache = &total["tokens"]["cache"];
+        let input = if number(&cache["read"]) + number(&cache["write"]) > 0.0 {
+            "input with cache"
+        } else {
+            "input"
+        };
         if let Some(index) = chosen {
             let (time, date, row) = &days[index];
             let day = format!("{} {date}", WEEKDAYS[weekday(*time)]);
@@ -714,7 +720,7 @@ impl Usage {
                 Some(row) => {
                     let (low, high) = parts(row, metric);
                     format!(
-                        "input {} · output {} · total {}",
+                        "{input} {} · output {} · total {}",
                         format_number(low),
                         format_number(high),
                         token_total(row, format_number)
@@ -751,7 +757,7 @@ impl Usage {
                 .fold((0.0, 0.0), |sum, value| (sum.0 + value.0, sum.1 + value.1));
             blocks.push(Block::text(&[
                 span("█ ", SUCCESS),
-                span(&format!("input {}   ", compact_number(low)), TEXT),
+                span(&format!("{input} {}   ", compact_number(low)), TEXT),
                 span("▓ ", INFO),
                 span(
                     &format!(
@@ -898,6 +904,47 @@ mod tests {
     }
 
     #[test]
+    fn a_chart_whose_input_includes_cached_tokens_says_so() {
+        let (mut usage, mut requests) = app();
+        screen(&usage, (140, 60));
+        let request = ready_dashboard(&mut usage, requests.pop().unwrap())
+            .pop()
+            .unwrap();
+        usage.apply(Response {
+            request,
+            result: Ok(json!({"status":"ready","breakdown":{
+                "rows":[day("2026-12-22", 2000, 400, 3.0)],
+                "total":{"cost":3.0,"cacheReadReported":true,
+                    "tokens":{"input":2000,"output":400,"reasoning":0,"cache":{"read":900,"write":0}}}}})),
+        });
+        let shown = screen(&usage, (140, 60));
+        assert!(shown.contains("input with cache 2,000"), "{shown}");
+    }
+
+    #[test]
+    fn a_new_grouping_never_shows_the_rows_of_the_previous_one() {
+        let (mut usage, _) = app();
+        let monthly = VIEWS.iter().position(|view| *view == "monthly").unwrap();
+        table(
+            &mut usage,
+            monthly,
+            json!({"key":"2026-12","label":"2026-12","logical":1,"cost":1.0,
+                "tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}),
+        );
+        assert!(screen(&usage, (140, 60)).contains("2026-12"));
+        let keymap = crate::keymap::Keymap::default();
+        usage.key(Key::Char('b'), &keymap);
+        usage.frame((140, 60), 0.0, &keymap);
+        press(&mut usage, Key::Down);
+        let requests = press(&mut usage, Key::Enter);
+        assert!(
+            matches!(requests.as_slice(), [Request::Report { query, .. }] if query["group"] != "month")
+        );
+        let shown = screen(&usage, (140, 60));
+        assert!(!shown.contains("2026-12"), "{shown}");
+    }
+
+    #[test]
     fn overview_opens_on_seven_days_of_stacked_input_and_output_and_p_shows_four_weeks() {
         for size in SIZES {
             let (mut usage, mut requests) = app();
@@ -1016,6 +1063,55 @@ mod tests {
             let shown = screen(&usage, size);
             assert!(shown.contains("That Session no longer exists."), "{shown}");
         }
+    }
+
+    #[test]
+    fn performance_follows_the_chosen_window_and_task_and_prompt_rows_show_their_facts() {
+        let (mut usage, _) = app();
+        screen(&usage, (140, 42));
+        let stats = VIEWS.iter().position(|name| *name == "stats").unwrap();
+        let Request::Stats { query: all, .. } = usage.select_view(stats).remove(0) else {
+            panic!("stats read");
+        };
+        press(&mut usage, Key::Char('f'));
+        press(&mut usage, Key::Down);
+        let requests = press(&mut usage, Key::Enter);
+        let [Request::Stats { query: today, .. }] = requests.as_slice() else {
+            panic!("a new window reads stats again");
+        };
+        assert!(today["from"].as_i64() > all["from"].as_i64());
+
+        usage.table = false;
+        let reads = usage.select_view(10);
+        assert!(!reads.is_empty());
+        assert!(
+            reads
+                .iter()
+                .all(|read| matches!(read, Request::Report { .. } | Request::Chart { .. }))
+        );
+        usage.select_view(0);
+        table(
+            &mut usage,
+            10,
+            json!({"key":"turn","label":"msg_1","logical":1,"tokens":{"input":1200,"output":34,"reasoning":0,"cache":{"read":900,"write":0}}}),
+        );
+        let shown = screen(&usage, (140, 60));
+        for text in ["in 1,200", "out 34", "cached 900"] {
+            assert!(shown.contains(text), "{text}:\n{shown}");
+        }
+
+        table(
+            &mut usage,
+            11,
+            json!({"key":"task","label":"Audit","dimensions":{"sessionID":"ses_child"},"owner":{"sessionID":"ses_owner","title":"Release"},"duration":{"milliseconds":61000}}),
+        );
+        let shown = screen(&usage, (140, 60));
+        assert!(shown.contains("owner Release"), "{shown}");
+        let request = press(&mut usage, Key::Enter).pop().unwrap();
+        assert!(matches!(
+            &request,
+            Request::Source { target: Target::Session(id), .. } if id == "ses_child"
+        ));
     }
 
     #[test]

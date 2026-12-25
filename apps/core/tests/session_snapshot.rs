@@ -216,6 +216,35 @@ fn capture_outside_git_is_unavailable_and_restore_reports_the_failure() {
 }
 
 #[test]
+fn git_init_in_the_session_folder_is_captured_without_a_restart() {
+    let outside = Fixture::outside_any_repository();
+    outside.write("project/file.txt", "one\n");
+    let snapshots = GitSnapshots::new(
+        Arc::new(Git::new(16 * 1024 * 1024)),
+        outside.data(),
+        "global".into(),
+        "/".into(),
+        outside.project(),
+        true,
+    );
+    assert!(snapshots.capture().is_none());
+    assert_eq!(
+        snapshots.unavailable().as_deref(),
+        Some("the folder is not a Git repository")
+    );
+
+    git(&outside.project(), &["init"]);
+    let before = snapshots.capture().expect("a snapshot after git init");
+    outside.write("project/file.txt", "two\n");
+    snapshots
+        .restore(&[(relative("file.txt"), before)])
+        .unwrap();
+
+    assert_eq!(outside.read("project/file.txt"), "one\n");
+    assert_eq!(snapshots.unavailable(), None);
+}
+
+#[test]
 fn disabled_snapshots_capture_nothing_and_refuse_restore() {
     let fixture = Fixture::new();
     fixture.write("project/file.txt", "one\n");
@@ -577,7 +606,7 @@ async fn staged_transcript_benchmark() {
             .await
             .unwrap();
         assert_eq!(updated.watermark, Some(sequence));
-        assert!(updated.messages.iter().any(|message| matches!(message,
+        assert!(updated.messages.iter().any(|message| matches!(message.as_ref(),
             session_message::Info::Synthetic(row) if row.text.as_str() == Some(expected.as_str())
         )));
     }

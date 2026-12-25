@@ -1126,7 +1126,7 @@ async fn test046_runner_revert_restores_real_edit_and_write_tool_effects() {
     // Revert boundary: staging the revert restores the tracked file, and
     // clearing the staged revert re-applies the tool edit.
     let boundary = session_message::Id::new("msg_input").unwrap();
-    let plan = revert::plan(&store.snapshot().unwrap(), &id, &boundary).unwrap();
+    let plan = revert::plan(&store.client(), &id, &boundary).unwrap();
     assert_eq!(plan.len(), 2, "edit and write are both captured: {plan:?}");
     let session = service.get(&id).unwrap().unwrap();
     revert::stage(&service, snapshots.as_ref(), &session, &boundary, true, 3)
@@ -1595,6 +1595,7 @@ async fn execute_finishes_while_mcp_discovery_is_pending_and_uses_policy_for_mcp
         registry.clone(),
         fixture.policy.clone(),
         None,
+        None,
     );
     let _ = within(entered.wait()).await;
 
@@ -1847,6 +1848,7 @@ for line in sys.stdin:
         service.clone(),
         registry.clone(),
         fixture.policy.clone(),
+        None,
         None,
     );
     let advertised = ycoding_core::exec::timeout(WAIT, async {
@@ -2582,6 +2584,7 @@ async fn test048_service_disconnect_and_killed_peer_fail_the_held_tool_until_rec
         service.clone(),
         registry.clone(),
         fixture.policy.clone(),
+        None,
         None,
     );
     let call = || async {

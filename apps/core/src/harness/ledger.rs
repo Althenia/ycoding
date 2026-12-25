@@ -1,4 +1,4 @@
-use super::{Error, signal};
+use super::{Error, restore, signal};
 use crate::resources::{
     memory::{
         experience as stored,
@@ -227,6 +227,13 @@ pub fn repositories(data: &Path) -> io::Result<Vec<PathBuf>> {
 
 type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
 type Draw = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Restored {
+    pub restored: usize,
+    pub kept: Vec<PathBuf>,
+    pub missed: Vec<(PathBuf, String)>,
+}
 
 pub struct Ledger {
     directory: PathBuf,
@@ -601,13 +608,25 @@ impl Ledger {
         })
     }
 
-    pub fn restore(&self) -> Result<usize, Error> {
-        let archive = self.directory.join(OLD_ARCHIVE);
-        if !archive.is_dir() {
-            return Ok(0);
-        }
-        copy_missing(&archive, &self.directory.join(OLD)).map_err(unavailable)?;
-        Ok(old_lessons(&archive).map_err(unavailable)?.len())
+    pub fn restore(&self) -> Result<Restored, Error> {
+        let outcome = restore::copy_missing(&self.directory, OLD_ARCHIVE, OLD, &mut |_| None)
+            .map_err(unavailable)?;
+        let mut kept: BTreeSet<_> = outcome
+            .kept
+            .into_iter()
+            .filter(|(file, _)| lesson_file(file))
+            .map(|(_, present)| present)
+            .collect();
+        kept.extend(outcome.strays);
+        Ok(Restored {
+            restored: outcome
+                .placed
+                .iter()
+                .filter(|file| lesson_file(file))
+                .count(),
+            kept: kept.into_iter().collect(),
+            missed: outcome.missed,
+        })
     }
 }
 
@@ -708,38 +727,21 @@ fn walk(directory: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+fn lesson_file(file: &Path) -> bool {
+    file.extension().is_some_and(|extension| extension == "md")
+        && file
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "experiences")
+        && file
+            .file_name()
+            .is_some_and(|name| name != "index.md" && name != "log.md")
+}
+
 fn old_lessons(directory: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     walk(directory, &mut files)?;
-    files.retain(|file| {
-        file.extension().is_some_and(|extension| extension == "md")
-            && file
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|name| name == "experiences")
-            && file
-                .file_name()
-                .is_some_and(|name| name != "index.md" && name != "log.md")
-    });
+    files.retain(|file| lesson_file(file));
     files.sort();
     Ok(files)
-}
-
-fn copy_missing(from: &Path, to: &Path) -> io::Result<()> {
-    let mut files = Vec::new();
-    walk(from, &mut files)?;
-    for file in files {
-        let Ok(relative) = file.strip_prefix(from) else {
-            continue;
-        };
-        let target = to.join(relative);
-        if target.exists() {
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&file, &target)?;
-    }
-    Ok(())
 }

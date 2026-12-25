@@ -1,8 +1,11 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use gpui::{AnyElement, ImageFormat, ObjectFit, Role, ScrollHandle, div, img, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, App, Div, ImageFormat, ObjectFit, Role, ScrollHandle, Stateful, div, img,
+    prelude::*, px, rgb,
+};
 
-use crate::gpui_view::SceneProbe as _;
+use crate::gpui_view::action_button_with_context;
 use crate::{
     artifact::{
         ArtifactError, Command, FileBody, FilePreview, PositionBook, SaveState, SelectedFileState,
@@ -21,7 +24,7 @@ const FILTER_KINDS: [(&str, &str); 6] = [
     ("file", "Files"),
 ];
 
-fn image_format(mime: &str) -> Option<ImageFormat> {
+pub(crate) fn image_format(mime: &str) -> Option<ImageFormat> {
     match mime {
         "image/png" => Some(ImageFormat::Png),
         "image/jpeg" => Some(ImageFormat::Jpeg),
@@ -83,6 +86,20 @@ pub(crate) fn artifact_drawer_view(
     Some(render_drawer(drawer, submit, palette))
 }
 
+fn header_button(
+    id: &str,
+    label: &'static str,
+    palette: ShellPalette,
+    activate: Rc<dyn Fn(&mut App)>,
+) -> Stateful<Div> {
+    action_button_with_context(id.into(), label, label.into(), None, activate)
+        .border_1()
+        .border_color(rgb(palette.subtle))
+        .text_xs()
+        .text_color(rgb(palette.ink))
+        .hover(|s| s.bg(rgb(palette.hover)))
+}
+
 fn render_drawer(
     drawer: &ViewerState,
     submit: Rc<dyn Fn(Intent)>,
@@ -113,158 +130,99 @@ fn render_drawer(
     let mut header_actions = div().flex().items_center().gap_2();
     if can_step_back {
         let submit = submit.clone();
-        header_actions = header_actions.child(
-            div()
-                .id("artifact-drawer-back")
-                .cursor_pointer()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(palette.subtle))
-                .text_xs()
-                .text_color(rgb(palette.ink))
-                .hover(|s| s.bg(rgb(palette.hover)))
-                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                    submit(Intent::Artifact(Command::StepBack));
-                    cx.stop_propagation();
-                })
-                .child("Back"),
-        );
+        header_actions = header_actions.child(header_button(
+            "artifact-drawer-back",
+            "Back",
+            palette,
+            Rc::new(move |_| submit(Intent::Artifact(Command::StepBack))),
+        ));
     }
 
     if let Some(report_entry) = report_entry {
         let submit = submit.clone();
         let session_id = session_id.clone();
-        header_actions = header_actions.child(
-            div()
-                .id("artifact-drawer-open-report")
-                .cursor_pointer()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(palette.subtle))
-                .text_xs()
-                .text_color(rgb(palette.ink))
-                .hover(|s| s.bg(rgb(palette.hover)))
-                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                    submit(Intent::Artifact(Command::OpenReport {
-                        revision,
-                        session_id: session_id.clone(),
-                        report_entry: report_entry.clone(),
-                    }));
-                    cx.stop_propagation();
-                })
-                .child("Open report"),
-        );
+        header_actions = header_actions.child(header_button(
+            "artifact-drawer-open-report",
+            "Open report",
+            palette,
+            Rc::new(move |_| {
+                submit(Intent::Artifact(Command::OpenReport {
+                    revision,
+                    session_id: session_id.clone(),
+                    report_entry: report_entry.clone(),
+                }))
+            }),
+        ));
     }
 
     if let Some(source) = drawer.media_source() {
         let submit = submit.clone();
-        header_actions = header_actions.child(
+        header_actions = header_actions.child(header_button(
+            "artifact-drawer-play",
+            "Play",
+            palette,
+            Rc::new(move |_| submit(Intent::Artifact(Command::Play(source.clone())))),
+        ));
+    }
+    if let Some(target) = drawer.active_save_target() {
+        let saving = matches!(drawer.save, Some(SaveState::Saving { .. }));
+        let button = if saving {
             div()
-                .id("artifact-drawer-play")
-                .debug_selector(|| "artifact-drawer-play".into())
-                .cursor_pointer()
+                .id("artifact-drawer-save-original")
+                .debug_selector(|| "artifact-drawer-save-original".into())
                 .px_2()
                 .py_1()
                 .rounded(px(4.))
                 .border_1()
                 .border_color(rgb(palette.subtle))
                 .text_xs()
-                .text_color(rgb(palette.ink))
-                .hover(|s| s.bg(rgb(palette.hover)))
-                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                    submit(Intent::Artifact(Command::Play(source.clone())));
-                    cx.stop_propagation();
-                })
-                .child("Play"),
-        );
-    }
-    if let Some(target) = drawer.active_save_target() {
-        let saving = matches!(drawer.save, Some(SaveState::Saving { .. }));
-        let mut button = div()
-            .id("artifact-drawer-save-original")
-            .debug_selector(|| "artifact-drawer-save-original".into())
-            .px_2()
-            .py_1()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(rgb(palette.subtle))
-            .text_xs()
-            .text_color(rgb(if saving {
-                palette.secondary_ink
-            } else {
-                palette.ink
-            }))
-            .child(if saving { "Saving…" } else { "Save original" });
-        if !saving {
+                .text_color(rgb(palette.secondary_ink))
+                .child("Saving…")
+        } else {
             let submit = submit.clone();
             let session_id = session_id.clone();
-            button = button
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(palette.hover)))
-                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+            header_button(
+                "artifact-drawer-save-original",
+                "Save original",
+                palette,
+                Rc::new(move |_| {
                     submit(Intent::Artifact(Command::PromptSaveOriginal {
                         revision,
                         session_id: session_id.clone(),
                         target: target.clone(),
-                    }));
-                    cx.stop_propagation();
-                });
-        }
+                    }))
+                }),
+            )
+        };
         header_actions = header_actions.child(button);
     }
 
     {
         let expanded = drawer_expanded(&session_id, revision);
         let toggle_session = session_id.clone();
-        header_actions = header_actions.child(
-            div()
-                .id("artifact-drawer-expand")
-                .debug_selector(|| "artifact-drawer-expand".into())
-                .cursor_pointer()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(palette.subtle))
-                .text_xs()
-                .text_color(rgb(palette.ink))
-                .hover(|s| s.bg(rgb(palette.hover)))
-                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                    toggle_drawer_expanded(&toggle_session, revision);
-                    cx.refresh_windows();
-                    cx.stop_propagation();
-                })
-                .child(if expanded { "Collapse" } else { "Expand" }),
-        );
+        header_actions = header_actions.child(header_button(
+            "artifact-drawer-expand",
+            if expanded { "Collapse" } else { "Expand" },
+            palette,
+            Rc::new(move |cx| {
+                toggle_drawer_expanded(&toggle_session, revision);
+                cx.refresh_windows();
+            }),
+        ));
     }
 
     {
         let submit = submit.clone();
         let close_session = session_id.clone();
-        header_actions = header_actions.child(
-            div()
-                .id("artifact-drawer-close")
-                .scene_probe("artifact-drawer-close")
-                .cursor_pointer()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(palette.subtle))
-                .text_xs()
-                .text_color(rgb(palette.ink))
-                .hover(|s| s.bg(rgb(palette.hover)))
-                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                    clear_drawer_expanded(&close_session, revision);
-                    submit(Intent::Artifact(Command::Close));
-                    cx.stop_propagation();
-                })
-                .child("Close"),
-        );
+        header_actions = header_actions.child(header_button(
+            "artifact-drawer-close",
+            "Close",
+            palette,
+            Rc::new(move |_| {
+                clear_drawer_expanded(&close_session, revision);
+                submit(Intent::Artifact(Command::Close));
+            }),
+        ));
     }
 
     let body: AnyElement = match &drawer.content {
@@ -319,22 +277,12 @@ fn render_drawer(
                         }
                     };
                     filters = filters.child(
-                        div()
-                            .id(pill_id)
-                            .cursor_pointer()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(rgb(if active { palette.ink } else { palette.divider }))
-                            .bg(rgb(if active {
-                                palette.hover
-                            } else {
-                                palette.recess
-                            }))
-                            .text_xs()
-                            .text_color(rgb(palette.ink))
-                            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                        action_button_with_context(
+                            pill_id.into(),
+                            label,
+                            label.into(),
+                            Some(active),
+                            Rc::new(move |_: &mut App| {
                                 submit(Intent::Artifact(Command::Browse {
                                     revision,
                                     session_id: session_id.clone(),
@@ -342,9 +290,17 @@ fn render_drawer(
                                     kind_filter: owned_kind.clone(),
                                     query: query.clone(),
                                 }));
-                                cx.stop_propagation();
-                            })
-                            .child(label),
+                            }),
+                        )
+                        .border_1()
+                        .border_color(rgb(if active { palette.ink } else { palette.divider }))
+                        .bg(rgb(if active {
+                            palette.hover
+                        } else {
+                            palette.recess
+                        }))
+                        .text_xs()
+                        .text_color(rgb(palette.ink)),
                     );
                 }
 
@@ -378,33 +334,31 @@ fn render_drawer(
                     } else {
                         format!("{} · {}", entry.kind, format_size(entry.size))
                     };
+                    let row = div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.ink))
+                                .child(row_label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.tertiary_ink))
+                                .child(row_meta),
+                        );
                     rows = rows.child(
-                        div()
-                            .id(("artifact-row", index))
-                            .when(is_last_selected, |row| {
-                                row.debug_selector(|| "artifact-row-last-selected".into())
-                            })
-                            .cursor_pointer()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(rgb(if is_last_selected {
-                                palette.accent_line
-                            } else {
-                                palette.divider
-                            }))
-                            .bg(rgb(if is_last_selected {
-                                palette.selected
-                            } else {
-                                palette.sheet
-                            }))
-                            .hover(|s| s.bg(rgb(palette.hover)))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                        action_button_with_context(
+                            format!("artifact-row-{index}"),
+                            row,
+                            row_label,
+                            None,
+                            Rc::new(move |_: &mut App| {
                                 if let Some(resolved) = remember_resolved.as_ref() {
                                     remember_selected_entry(
                                         &remember_session,
@@ -419,20 +373,23 @@ fn render_drawer(
                                     session_id: session_id.clone(),
                                     entry: owned_entry.clone(),
                                 }));
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(palette.ink))
-                                    .child(row_label),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(palette.tertiary_ink))
-                                    .child(row_meta),
-                            ),
+                            }),
+                        )
+                        .when(is_last_selected, |row| {
+                            row.debug_selector(|| "artifact-row-last-selected".into())
+                        })
+                        .border_1()
+                        .border_color(rgb(if is_last_selected {
+                            palette.accent_line
+                        } else {
+                            palette.divider
+                        }))
+                        .bg(rgb(if is_last_selected {
+                            palette.selected
+                        } else {
+                            palette.sheet
+                        }))
+                        .hover(|s| s.bg(rgb(palette.hover))),
                     );
                 }
 
@@ -470,25 +427,23 @@ fn render_drawer(
                     let session_id = session_id.clone();
                     let remaining = total.saturating_sub(showing);
                     panel = panel.child(
-                        div()
-                            .id("artifact-load-more")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_1()
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(rgb(palette.subtle))
-                            .text_xs()
-                            .text_color(rgb(palette.ink))
-                            .hover(|s| s.bg(rgb(palette.hover)))
-                            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                        action_button_with_context(
+                            "artifact-load-more".into(),
+                            format!("Load more ({remaining} remaining)"),
+                            format!("Load more ({remaining} remaining)"),
+                            None,
+                            Rc::new(move |_: &mut App| {
                                 submit(Intent::Artifact(Command::LoadMore {
                                     revision,
                                     session_id: session_id.clone(),
                                 }));
-                                cx.stop_propagation();
-                            })
-                            .child(format!("Load more ({remaining} remaining)")),
+                            }),
+                        )
+                        .border_1()
+                        .border_color(rgb(palette.subtle))
+                        .text_xs()
+                        .text_color(rgb(palette.ink))
+                        .hover(|s| s.bg(rgb(palette.hover))),
                     );
                 }
 
@@ -762,7 +717,7 @@ fn render_file_preview(
                     .p_3()
                     .text_xs()
                     .text_color(rgb(palette.ink))
-                    .child(text.clone()),
+                    .child(preview_text(text.clone().into())),
             );
             if *truncated {
                 container = container.child(
@@ -788,6 +743,10 @@ fn render_file_preview(
     }
 
     container.into_any_element()
+}
+
+fn preview_text(text: gpui::SharedString) -> gpui::Stateful<gpui::Div> {
+    crate::gpui_view::says(gpui::div(), gpui::Role::Label, text)
 }
 
 #[cfg(test)]
@@ -1214,6 +1173,120 @@ mod tests {
     }
 
     #[gpui::test]
+    fn every_artifact_header_control_is_reached_and_activated_by_keyboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let palette = crate::presentation::shell_palette("dark", true);
+        let actions: Rc<RefCell<Vec<Intent>>> = Rc::default();
+        let submit_actions = actions.clone();
+        let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| {
+            submit_actions.borrow_mut().push(intent);
+        });
+
+        let mut state = drawer_state(11);
+        let (mut viewer, mut preview) = task_file("ses_owner", "ses_owner", "v1:16:1");
+        preview.mime = "video/mp4".into();
+        preview.body = FileBody::Metadata {
+            note: "video".into(),
+        };
+        viewer.revision = 11;
+        viewer.content = ViewerContent::File(preview);
+        state.chat.artifact = Some(viewer);
+
+        let (_, window) = cx.add_window_view(move |_, _| DrawerTestView {
+            state,
+            submit: submit.clone(),
+            palette,
+        });
+        window.run_until_parked();
+        for _ in 0..8 {
+            window.update(|window, cx| window.focus_next(cx));
+            window.simulate_keystrokes("enter");
+            window.run_until_parked();
+        }
+
+        let sent = actions.borrow();
+        assert!(
+            sent.iter()
+                .any(|intent| matches!(intent, Intent::Artifact(Command::Play(_))))
+        );
+        assert!(
+            sent.iter().any(|intent| matches!(
+                intent,
+                Intent::Artifact(Command::PromptSaveOriginal { .. })
+            ))
+        );
+        assert!(
+            sent.iter()
+                .any(|intent| matches!(intent, Intent::Artifact(Command::Close)))
+        );
+    }
+
+    #[gpui::test]
+    fn artifact_folder_filters_rows_and_paging_are_reached_and_activated_by_keyboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let palette = crate::presentation::shell_palette("dark", true);
+        let actions: Rc<RefCell<Vec<Intent>>> = Rc::default();
+        let submit_actions = actions.clone();
+        let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| {
+            submit_actions.borrow_mut().push(intent);
+        });
+
+        let mut state = drawer_state(13);
+        let (mut viewer, _) = task_file("ses_owner", "ses_owner", "v1:16:1");
+        viewer.revision = 13;
+        viewer.content = ViewerContent::Folder {
+            subpath: String::new(),
+            entries: vec![ArtifactEntry {
+                path: "videos".into(),
+                name: "videos".into(),
+                kind: "directory".into(),
+                mime: "inode/directory".into(),
+                size: 0,
+                modified_ms: 1,
+                revision: "v1:0:1".into(),
+                thumbnail: None,
+            }],
+            total_count: 2,
+            next_cursor: Some("v1:d:videos".into()),
+            report_entry: None,
+            kind_filter: String::new(),
+            query: String::new(),
+            directory_revision: "dir:v1".into(),
+            loading_more: false,
+            selected: None,
+        };
+        state.chat.artifact = Some(viewer);
+
+        let (_, window) = cx.add_window_view(move |_, _| DrawerTestView {
+            state,
+            submit: submit.clone(),
+            palette,
+        });
+        window.run_until_parked();
+        for _ in 0..24 {
+            window.update(|window, cx| window.focus_next(cx));
+            window.simulate_keystrokes("enter");
+            window.run_until_parked();
+        }
+
+        let sent = actions.borrow();
+        assert!(sent.iter().any(|intent| matches!(
+            intent,
+            Intent::Artifact(Command::Browse { kind_filter, .. }) if kind_filter == "video"
+        )));
+        assert!(sent.iter().any(|intent| matches!(
+            intent,
+            Intent::Artifact(Command::SelectEntry { entry, .. }) if entry.path == "videos"
+        )));
+        assert!(
+            sent.iter()
+                .any(|intent| matches!(intent, Intent::Artifact(Command::LoadMore { .. })))
+        );
+    }
+
+    #[gpui::test]
     fn artifact_drawer_toggles_expanded_width_and_resets_on_close(cx: &mut gpui::TestAppContext) {
         let palette = crate::presentation::shell_palette("dark", true);
         let submit: Rc<dyn Fn(Intent)> = Rc::new(|_| {});
@@ -1353,5 +1426,18 @@ mod tests {
 
         let (other_session, _) = task_file("ses_other", "ses_owner", "v1:16:1");
         assert_eq!(last_selected_entry(&other_session, "reports"), None);
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+    use crate::gpui_view::spoken_log;
+
+    #[test]
+    fn a_previewed_text_artifact_is_heard() {
+        spoken_log::take();
+        let _text = preview_text("release notes".into());
+        assert_eq!(spoken_log::names(), ["release notes"]);
     }
 }

@@ -181,6 +181,7 @@ const USAGE_RETRY_MIN: Duration = Duration::from_millis(100);
 const USAGE_RETRY_MAX: Duration = Duration::from_secs(1);
 
 struct Shared {
+    replies: replies::Replies,
     observation: OnceLock<ycoding_store::Observation>,
     client: Client,
     retained: usize,
@@ -634,6 +635,7 @@ impl UsagePublisher {
 }
 
 mod budget;
+mod replies;
 use budget::{Budget, Buffered, Resident};
 
 struct EntryItem {
@@ -979,6 +981,7 @@ impl Feed {
             max_ring_bytes,
             max_subscriber_bytes,
             process_budget,
+            replies: replies::Replies::default(),
             wakes: wake::Pool::new(),
             overflow_bursts: Mutex::default(),
             state: Mutex::new(State {
@@ -1125,6 +1128,11 @@ impl Feed {
 
     pub fn subscribers(&self) -> usize {
         lock(&self.0.state).entries.len()
+    }
+
+    /// What the replies now being written in one Session have produced, by message.
+    pub fn replies(&self, session: &session::Id) -> BTreeMap<LosslessString, JsonObject> {
+        self.0.replies.of(session)
     }
 
     pub fn publish(&self, event: Ephemeral) {
@@ -1483,7 +1491,8 @@ impl Feed {
 
     fn publish_all(&self, payloads: impl IntoIterator<Item = Payload>) {
         let started = Instant::now();
-        for payload in payloads {
+        for mut payload in payloads {
+            self.0.replies.observe(&mut payload);
             let mut event = Item {
                 position: 0,
                 payload,

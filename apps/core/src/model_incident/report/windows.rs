@@ -14,6 +14,13 @@ const WAITERS: usize = 64;
 static RESIDENT: Semaphore = Semaphore::new(2);
 static ARCHIVE: Semaphore = Semaphore::new(1);
 
+/// The places above belong to the whole process, so tests that rank take turns.
+#[cfg(test)]
+pub(super) async fn alone() -> async_lock::MutexGuard<'static, ()> {
+    static TURN: async_lock::Mutex<()> = async_lock::Mutex::new(());
+    TURN.lock().await
+}
+
 pub(super) type Ranked = Arc<[(Arc<Group>, Counts)]>;
 type Reply = Result<Ranked, ReportError>;
 type Waiter = oneshot::Sender<Reply>;
@@ -136,7 +143,7 @@ impl Index {
         limit: usize,
         deadline: Instant,
     ) -> Result<Page, ReportError> {
-        if Instant::now() >= deadline || !self.current(client) {
+        if Instant::now() >= deadline {
             return Err(TIMEOUT.into());
         }
         if window.to == Some(window.from) {
@@ -184,11 +191,7 @@ impl Index {
             let client = client.downgrade();
             if crate::exec::submit_projection(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let rows = index.rank(&client, window, deadline)?;
-                    if !index.current(&client.upgrade().ok_or(Error::Closed)?) {
-                        return Err(TIMEOUT);
-                    }
-                    Ok(rows)
+                    index.rank(&client, window, deadline)
                 }))
                 .map(|outcome| outcome.map_err(Arc::new));
                 let entry = match &result {
@@ -224,7 +227,7 @@ impl Index {
             .await
             .map_err(|_| TIMEOUT)?
             .map_err(|_| Error::Closed)??;
-        if Instant::now() >= deadline || !self.current(client) {
+        if Instant::now() >= deadline {
             return Err(TIMEOUT.into());
         }
         Ok(page(&rows, offset, limit))
@@ -243,6 +246,7 @@ mod tests {
 
     #[compio::test]
     async fn isolation_incident_one_deadline_includes_projection_and_ranking() {
+        let _alone = super::alone().await;
         let store = Store::disposable(
             Options::core(),
             native::catalog(native::DatabaseKind::Core),
@@ -295,7 +299,52 @@ mod tests {
     }
 
     #[compio::test]
-    async fn isolation_incident_report_retries_when_superseded_before_deadline() {
+    async fn isolation_incident_ready_index_still_answers_after_a_later_save() {
+        let _alone = super::alone().await;
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([68; 16], 1),
+        )
+        .unwrap();
+        let write = |id: &'static str, model: &'static str| {
+            store
+                .submit(move |tx| {
+                    PointTable::put(
+                        tx,
+                        &Point {
+                            time_created: 2,
+                            id: id.into(),
+                            kind: KIND_FALLBACK,
+                            provider_id: "provider".into(),
+                            model_id: model.into(),
+                            agent: "agent".into(),
+                        },
+                    )
+                })
+                .unwrap()
+        };
+        write("inc_saved", "model").await.unwrap();
+        let service = Service::new(store.client());
+        let ready = service.reports.ready().await.unwrap();
+        write("inc_later", "later").await.unwrap();
+        let window = Window {
+            from: 1,
+            to: Some(4),
+            by_agent: true,
+        };
+
+        let (total, _) = ready
+            .page(&store.client(), window, 0, 10)
+            .await
+            .expect("a later save does not take the list away");
+
+        assert_eq!(total, 1);
+    }
+
+    #[compio::test]
+    async fn isolation_incident_report_answers_from_the_ready_list_and_the_next_one_has_the_save() {
+        let _alone = super::alone().await;
         let store = Store::disposable(
             Options::core(),
             native::catalog(native::DatabaseKind::Core),
@@ -328,10 +377,11 @@ mod tests {
             offset: None,
             limit: None,
         };
-        let mut report = std::pin::pin!(service.report(input));
+        let mut report = std::pin::pin!(service.report(input.clone()));
+        let mut answered = std::task::Poll::Pending;
         service.reports.with_updates_held(|| {
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(report.as_mut().poll(&mut cx).is_pending());
+            answered = report.as_mut().poll(&mut cx);
             store
                 .submit(|tx| {
                     PointTable::put(
@@ -352,15 +402,20 @@ mod tests {
         });
         let next = service.reports.ready().await.unwrap();
         assert!(!Arc::ptr_eq(&prior, &next));
-        let result = report
-            .await
-            .expect("superseded report should retry with next ready index");
+        let result = match answered {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => report.await,
+        }
+        .expect("a report answers from the list that was ready when it was asked");
         assert_eq!(result.groups.get(), 1);
-        assert_eq!(result.rows[0].fallbacks.get(), 2);
+        assert_eq!(result.rows[0].fallbacks.get(), 1);
+        let next = service.report(input).await.unwrap();
+        assert_eq!(next.rows[0].fallbacks.get(), 2);
     }
 
     #[compio::test]
-    async fn isolation_incident_report_waits_out_a_commit_that_is_still_running() {
+    async fn isolation_incident_report_answers_while_a_commit_is_still_running() {
+        let _alone = super::alone().await;
         let store = Store::disposable(
             Options::core(),
             native::catalog(native::DatabaseKind::Core),
@@ -402,29 +457,27 @@ mod tests {
         let (committing, release, last) = hold();
         resume.send(()).unwrap();
         committing.recv().unwrap();
-        let mut report = std::pin::pin!(service.report(ReportInput {
-            group: ycoding_schema::model_incident::Group("agent".into()),
-            from: Some(1),
-            to: Some(4),
-            offset: None,
-            limit: None,
-        }));
-        let early =
-            crate::exec::timeout_at(Instant::now() + Duration::from_millis(300), report.as_mut())
-                .await;
+        let early = crate::exec::timeout_at(
+            Instant::now() + Duration::from_millis(300),
+            service.report(ReportInput {
+                group: ycoding_schema::model_incident::Group("agent".into()),
+                from: Some(1),
+                to: Some(4),
+                offset: None,
+                limit: None,
+            }),
+        )
+        .await;
         release.send(()).unwrap();
         first.await.unwrap();
         written.await.unwrap();
         last.await.unwrap();
-        assert!(
-            early.is_err(),
-            "the report failed while a commit was running: {early:?}"
-        );
-        assert_eq!(report.await.unwrap().groups.get(), 0);
+        assert_eq!(early.unwrap().unwrap().groups.get(), 0);
     }
 
     #[compio::test]
     async fn isolation_incident_deep_all_time_page_does_not_copy_the_ranking() {
+        let _alone = super::alone().await;
         let store = Store::disposable(
             Options::core(),
             native::catalog(native::DatabaseKind::Core),
@@ -480,6 +533,7 @@ mod tests {
     #[compio::test]
     async fn isolation_incident_overloaded_window_releases_cancelled_waiters_and_keeps_siblings_readable()
      {
+        let _alone = super::alone().await;
         let store = Store::disposable(
             Options::core(),
             native::catalog(native::DatabaseKind::Core),

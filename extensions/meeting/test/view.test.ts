@@ -3,6 +3,7 @@ import { runInNewContext } from "node:vm"
 import {
   canCatchup,
   catchupPayload,
+  chatNoteDraft,
   describeView,
   formatChatAuthor,
   formatQuestionSources,
@@ -548,4 +549,16 @@ test("actual AudioWorklet produces quarter-second monotonic frames and flushes t
   ])
   expect(frames.at(-1)?.type).toBe("flushed")
   expect(processor.process([[]], [[output]])).toBe(false)
+})
+
+describe("Added Google Meet chat text", () => {
+  test("keeps one note ID while the same text is retried and takes a new one for other text", () => {
+    let count = 0
+    const next = () => `note-${++count}`
+    const first = chatNoteDraft(undefined, "Alice", "Ship on Friday", next)
+    expect(first).toEqual({ sender: "Alice", text: "Ship on Friday", noteID: "note-1" })
+    expect(chatNoteDraft(first, "Alice", "Ship on Friday", next)).toEqual(first)
+    expect(chatNoteDraft(first, "Alice", "Ship on Monday", next).noteID).toBe("note-2")
+    expect(chatNoteDraft(first, "Bo", "Ship on Friday", next).noteID).toBe("note-3")
+  })
 })

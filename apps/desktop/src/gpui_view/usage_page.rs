@@ -10,6 +10,7 @@ use gpui::{
 
 use crate::{
     gpui_input::{Input, InputCommand, InputEvent},
+    gpui_view::SceneProbe,
     ui::{Intent, Read, State},
     usage::{
         ActivityDay, Control, FILTER_LABELS, Freshness, IncidentDetail, Ledger, LedgerMetric,
@@ -222,6 +223,7 @@ pub(super) fn hinted_field(
     div()
         .flex()
         .flex_col()
+        .gap(px(6.))
         .w(px(width))
         .child(shown)
         .child(input)
@@ -416,14 +418,14 @@ fn activity_grid(
                         .size(px(6.))
                         .role(Role::Group)
                         .aria_label(day.token_label.as_ref().map_or_else(
-                            || format!("{} UTC", day.date),
-                            |tokens| format!("{} UTC, {tokens}", day.date),
+                            || day.date.clone(),
+                            |tokens| format!("{}, {tokens}", day.date),
                         ))
                         .bg(rgb(palette.hover))
                         .child(div().size_full().bg(colors[day.level as usize]))
                 }))
         })))
-        .child("Less to more · shade represents tokens per UTC day")
+        .child("Less to more · shade represents tokens per day")
 }
 
 fn quota_windows(
@@ -1142,7 +1144,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                         .text_color(rgb(colors.secondary_ink))
                         .children(ledger.and_then(|ledger| {
                             Some(format!(
-                                "No requests from {} to {} UTC.",
+                                "No requests from {} to {}.",
                                 ledger.days.first()?.date,
                                 ledger.days.last()?.date
                             ))
@@ -1178,6 +1180,18 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
         ))
         .child(
             div()
+                .id("usage-ledger-cost")
+                .role(Role::Group)
+                .aria_label(kpi_label(
+                    "Recorded cost",
+                    &ledger
+                        .map_or(&Spend::Unreported, |ledger| &ledger.cost)
+                        .label(),
+                    ledger
+                        .and_then(|ledger| ledger.coverage)
+                        .map(|coverage| coverage.label())
+                        .as_deref(),
+                ))
                 .flex_1()
                 .min_w(px(150.))
                 .flex()
@@ -1483,6 +1497,38 @@ fn kpi_value_size(value: &str) -> f32 {
     (KPI_TEXT_TRACK / (chars * 0.6)).floor().clamp(22., 36.)
 }
 
+fn report_row_label(label: &str, lines: &[String]) -> String {
+    std::iter::once(label)
+        .chain(lines.iter().map(String::as_str))
+        .map(safe_text)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn spoken_figures(lines: &[String]) -> Vec<String> {
+    let mut spoken = lines.to_vec();
+    spoken.extend(
+        ["Input", "Output", "Cache read", "Cost"]
+            .into_iter()
+            .filter(|name| {
+                !lines.iter().any(|line| {
+                    line.strip_prefix(*name)
+                        .is_some_and(|rest| rest.starts_with(' '))
+                })
+            })
+            .map(|name| format!("{name} not reported")),
+    );
+    spoken
+}
+
+fn kpi_label(caption: &str, value: &str, note: Option<&str>) -> String {
+    let label = format!("{}: {}", safe_text(caption), safe_text(value));
+    match note {
+        Some(note) => format!("{label}, {}", safe_text(note)),
+        None => label,
+    }
+}
+
 fn kpi_card(
     id: &'static str,
     caption: &str,
@@ -1494,7 +1540,7 @@ fn kpi_card(
         .id(id)
         .debug_selector(move || id.into())
         .role(Role::Group)
-        .aria_label(format!("{}: {}", safe_text(caption), safe_text(value)))
+        .aria_label(kpi_label(caption, value, note))
         .min_w_0()
         .gap_2()
         .px(px(20.))
@@ -1617,6 +1663,9 @@ fn period_nav(
                 None,
                 Rc::new(move || prev_submit(Intent::Usage(Control::ShiftPeriod(-1)))),
             )
+            .flex()
+            .items_center()
+            .justify_center()
             .h(px(30.))
             .px_2()
             .rounded(px(6.))
@@ -1648,6 +1697,9 @@ fn period_nav(
                     }
                 }),
             )
+            .flex()
+            .items_center()
+            .justify_center()
             .h(px(30.))
             .px_2()
             .rounded(px(6.))
@@ -1670,6 +1722,9 @@ fn period_nav(
                     None,
                     Rc::new(move || reset_submit(Intent::Usage(Control::ResetPeriod))),
                 )
+                .flex()
+                .items_center()
+                .justify_center()
                 .h(px(30.))
                 .px_2()
                 .rounded(px(6.))
@@ -2096,7 +2151,7 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
             .id("usage-report-chart-legend")
             .debug_selector(|| "usage-report-chart-legend".into())
             .role(Role::Group)
-            .aria_label("Token breakdown legend")
+            .aria_label("Token breakdown legend, Input tokens, Output tokens")
             .flex()
             .flex_wrap()
             .items_center()
@@ -2341,7 +2396,8 @@ fn render(
             Rc::new(move || submit(Intent::Usage(Control::Refresh))),
         )
     };
-    let range = query.controls().then(|| {
+    let stats = query.view == View::Stats;
+    let range = (query.controls() || stats).then(|| {
         let ranges: [(&str, &str, Option<u64>); 4] = [
             ("all", "All time", None),
             ("1", "Today", Some(1)),
@@ -2352,9 +2408,14 @@ fn render(
             "usage-range",
             ranges
                 .into_iter()
+                .filter(|(_, _, days)| !stats || days.is_some())
                 .map(|(key, label, days)| {
                     let submit = submit.clone();
-                    let selected = query.custom.is_none() && query.days == days;
+                    let selected = if stats {
+                        days == Some(query.stats_days())
+                    } else {
+                        query.custom.is_none() && query.days == days
+                    };
                     let activate: Rc<dyn Fn(&mut App)> =
                         Rc::new(move |_| submit(Intent::Usage(Control::SetRange(days))));
                     (key, label.to_owned(), selected, activate)
@@ -2365,7 +2426,7 @@ fn render(
         )
     });
     let custom_range =
-        (query.custom.is_some()).then(|| desk::chip("Custom UTC range", Tone::Primary, colors));
+        (query.custom.is_some()).then(|| desk::chip("Custom range", Tone::Primary, colors));
     let control = |id: &str,
                    label: &str,
                    active: Option<bool>,
@@ -2469,7 +2530,7 @@ fn render(
         );
     } else if query.controls() {
         filters = filters.child(editor(
-            "UTC From..To",
+            "From..To",
             "",
             Control::CustomRange,
             &submit,
@@ -2619,7 +2680,10 @@ fn render(
                 div()
                     .id("usage-retained-details")
                     .role(Role::Group)
-                    .aria_label("Usage details")
+                    .aria_label(report_row_label(
+                        &format!("Usage details, {label}"),
+                        &spoken_figures(&detail.lines),
+                    ))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -2662,7 +2726,13 @@ fn render(
                 div()
                     .id("usage-accounting-details")
                     .role(Role::Group)
-                    .aria_label(safe_text(&detail.label))
+                    .aria_label(report_row_label(
+                        &detail.label,
+                        detail
+                            .detail
+                            .as_ref()
+                            .map_or(&detail.lines, |spoken| &spoken.lines),
+                    ))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -2700,7 +2770,18 @@ fn render(
                     .border_1()
                     .border_color(rgb(colors.divider))
                     .bg(rgb(colors.sheet))
+                    .children(state.usage_retries.iter().map(|(part, note)| {
+                        div()
+                            .id(format!("usage-retry-{part}"))
+                            .role(Role::Status)
+                            .child(safe_text(note.as_deref().unwrap_or("Retrying…")))
+                    }))
                     .children(report.incident_details.iter().map(|row| {
+                        let recent = if row.label == "Recent incidents" {
+                            report.recent_incidents.as_slice()
+                        } else {
+                            &[]
+                        };
                         div()
                             .flex()
                             .flex_col()
@@ -2709,7 +2790,37 @@ fn render(
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(safe_text(&row.label)),
                             )
-                            .children(row.lines.iter().map(|line| div().child(safe_text(line))))
+                            .children(row.lines.iter().enumerate().map(|(index, line)| {
+                                let incident = recent.get(index);
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(safe_text(line))
+                                    .children(incident.and_then(|incident| incident.absent))
+                                    .children(
+                                        incident.and_then(|incident| incident.retry.clone()).map(
+                                            |target| {
+                                                let submit = submit.clone();
+                                                action_button(
+                                                    format!(
+                                                        "usage-retry-incident-{}",
+                                                        target.request
+                                                    ),
+                                                    "Retry".into(),
+                                                    format!("Retry review for {}", safe_text(line)),
+                                                    None,
+                                                    Rc::new(move || {
+                                                        submit(Intent::Usage(
+                                                            Control::RetryIncident(target.clone()),
+                                                        ))
+                                                    }),
+                                                )
+                                            },
+                                        ),
+                                    )
+                            }))
                     })),
             );
         }
@@ -2974,7 +3085,7 @@ fn render(
                     desk::sheet_card(colors)
                         .id(format!("usage-row-{index}"))
                         .role(Role::Group)
-                        .aria_label(safe_text(&row.label))
+                        .aria_label(report_row_label(&row.label, &row.lines))
                         .gap_3()
                         .p_4()
                         .hover(move |style| style.shadow(desk::lifted(colors)))
@@ -3098,7 +3209,11 @@ fn render(
                         )
                         .when(more_open, |actions| {
                             actions
-                                .child(desk::chip("UTC", Tone::Quiet, colors))
+                                .child(desk::chip(
+                                    &crate::usage::Zone::default().label(),
+                                    Tone::Quiet,
+                                    colors,
+                                ))
                                 .child(refresh)
                         })
                         .child(
@@ -3140,6 +3255,7 @@ fn render(
         body = body.child(forms);
     }
     let page = div()
+        .scene_probe("usage-page")
         .id("usage-page")
         .role(Role::Group)
         .aria_label("Usage")
@@ -3506,6 +3622,84 @@ mod tests {
     fn the_usage_rail_names_the_limits_report_provider_limits() {
         assert_eq!(rail_label(View::Usage), "Provider limits");
         assert_eq!(rail_label(View::Incidents), "Incidents");
+    }
+
+    #[gpui::test]
+    fn a_recent_incident_with_a_retry_draws_a_button_that_sends_it(cx: &mut gpui::TestAppContext) {
+        use crate::usage::{IncidentRetry, RecentIncident, Report, Row};
+
+        struct IncidentsPage(State, Rc<RefCell<Vec<Intent>>>);
+
+        impl Render for IncidentsPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let sent = self.1.clone();
+                div()
+                    .w(px(1000.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.0,
+                        Rc::new(move |intent| sent.borrow_mut().push(intent)),
+                        crate::presentation::shell_palette("dark", false),
+                        px(960.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let target = IncidentRetry {
+            session: "ses_owner".into(),
+            request: "grd_waiting".into(),
+        };
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let (listed, record) = (target.clone(), sent.clone());
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Incidents;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 3,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 3,
+                value: Report {
+                    incident_details: vec![Row {
+                        label: "Recent incidents".into(),
+                        lines: vec!["Kind guardrail-escalated".into()],
+                        incident: None,
+                        accounting: None,
+                        detail: None,
+                        quota: None,
+                    }],
+                    recent_incidents: vec![RecentIncident {
+                        retry: Some(listed),
+                        absent: None,
+                    }],
+                    ..Default::default()
+                },
+            });
+            IncidentsPage(state, record)
+        });
+        let retry = cx
+            .debug_bounds("usage-retry-incident-grd_waiting")
+            .expect("retry button");
+        cx.simulate_click(retry.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(matches!(
+            sent.borrow().as_slice(),
+            [Intent::Usage(Control::RetryIncident(clicked))] if *clicked == target
+        ));
     }
 
     #[gpui::test]
@@ -4588,5 +4782,44 @@ mod tests {
         });
         assert!(cx.debug_bounds("usage-report-chart").is_some());
         assert!(cx.debug_bounds("usage-report-bar-0").is_some());
+    }
+
+    #[test]
+    fn usage_cost_card_is_read_with_its_estimate_note() {
+        assert_eq!(
+            kpi_label("Total spend", "$4.20", Some("estimate · not a bill")),
+            "Total spend: $4.20, estimate · not a bill"
+        );
+        assert_eq!(kpi_label("Recorded steps", "8", None), "Recorded steps: 8");
+    }
+
+    #[test]
+    fn usage_report_row_is_read_with_the_figures_it_draws() {
+        assert_eq!(
+            report_row_label(
+                "Total",
+                &["Total cost $0.50 recorded".into(), "p50 420 ms".into()]
+            ),
+            "Total, Total cost $0.50 recorded, p50 420 ms"
+        );
+        assert_eq!(report_row_label("Sessions", &[]), "Sessions");
+    }
+
+    #[test]
+    fn usage_details_name_every_figure_and_say_which_is_not_reported() {
+        assert_eq!(
+            spoken_figures(&[
+                "Input 12".into(),
+                "Cache write 3".into(),
+                "Cost $0.50".into()
+            ]),
+            [
+                "Input 12",
+                "Cache write 3",
+                "Cost $0.50",
+                "Output not reported",
+                "Cache read not reported",
+            ]
+        );
     }
 }

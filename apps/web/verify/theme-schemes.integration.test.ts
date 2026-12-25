@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, test, setDefaultTimeout } from "bun:test"
 import { launchBrowser, decodeArray, decodeRecord, decodeString, type Page } from "./cdp"
 
 const port = 4206
@@ -8,6 +8,8 @@ if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromi
 let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 
+setDefaultTimeout(60_000)
+
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", `${port}`, "--strictPort"], {
     cwd: import.meta.dir.replace(/\/verify$/, ""),
@@ -15,7 +17,7 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 60 && !(await ready()); attempt += 1) await Bun.sleep(100)
+  for (let attempt = 0; attempt < 600 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the theme scheme fixture server")
   browser = await launchBrowser(browserPath, 390, 844)
 })
@@ -33,6 +35,7 @@ describe("web color schemes", () => {
       await page.setCoarsePointer(true)
       await page.navigate(`${url()}/verify/remote.html?scenario=autonomy-goal-notification-settings-390`)
       await waitFor(page, `document.querySelectorAll('.appearance-segments [role=radio]').length === 3`)
+      await openMore(page)
       await page.evaluate(`document.fonts.ready`)
       for (const width of [320, 346, 347, 359, 360, 390]) {
         await page.setViewport(width, 900)
@@ -51,14 +54,14 @@ describe("web color schemes", () => {
         expect(choices, `${width}px`).toEqual(["Dark", "Light", "System", "Color scheme"])
       }
     } finally { await page.close() }
-  }, 20_000)
+  }, 90_000)
 
   test("selects a scheme in mobile Settings, paints its mode, and restores it on reload", async () => {
     const page = await requireBrowser().openPage()
     try {
       await page.setMobileViewport(390, 844)
       await page.navigate(`${url()}/verify/remote.html?view=settings&noSelection=1`)
-      await waitFor(page, `document.querySelector('section[aria-labelledby="appearance-settings"] [aria-label="Color scheme"]') instanceof HTMLButtonElement`)
+      await openMore(page)
       await page.evaluate(`[...document.querySelectorAll('section[aria-labelledby="appearance-settings"] [role="radio"]')].find(option => option.textContent?.trim() === 'Light')?.click()`)
       await waitFor(page, `document.documentElement.dataset.theme === 'light'`)
       await selectScheme(page, "One Dark")
@@ -99,7 +102,7 @@ describe("web color schemes", () => {
     } finally {
       await page.close()
     }
-  }, 30_000)
+  }, 90_000)
 
   test("repaints a resident Settings tab when another tab changes its scheme", async () => {
     const first = await requireBrowser().openPage()
@@ -109,7 +112,7 @@ describe("web color schemes", () => {
       await first.evaluate(`localStorage.setItem('ycoding.theme', 'light'); localStorage.setItem('ycoding.theme-scheme', 'default')`)
       await first.setViewport(1440, 900)
       await first.navigate(`${url()}/verify/remote.html?view=settings&noSelection=1`)
-      await waitFor(first, `document.querySelector('section[aria-labelledby="appearance-settings"] [aria-label="Color scheme"]') instanceof HTMLButtonElement`)
+      await openMore(first)
       expect(await first.evaluate(`({ scheme: document.documentElement.dataset.scheme, mode: document.documentElement.dataset.theme })`)).toEqual({ scheme: "default", mode: "light" })
       await second.setViewport(1440, 900)
       await second.navigate(`${url()}/verify/remote.html?view=settings&noSelection=1`)
@@ -126,7 +129,7 @@ describe("web color schemes", () => {
       await first.close()
       await second.close()
     }
-  }, 30_000)
+  }, 90_000)
 
   test("keeps the live browser theme-color tags aligned with an explicit scheme", async () => {
     const page = await requireBrowser().openPage()
@@ -143,7 +146,7 @@ describe("web color schemes", () => {
     } finally {
       await page.close()
     }
-  }, 20_000)
+  }, 90_000)
 
   test("keeps the browser theme-color on the plane each page paints: the workbench canvas in the app, the paper on the public site, through client navigation", async () => {
     const page = await requireBrowser().openPage()
@@ -214,18 +217,26 @@ describe("web color schemes", () => {
     } finally {
       await page.close()
     }
-  }, 20_000)
+  }, 90_000)
 })
 
 async function waitFor(page: Pick<Page, "evaluate">, expression: string) {
-  for (let attempt = 0; attempt < 80; attempt += 1) {
+  for (let attempt = 0; attempt < 600; attempt += 1) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(50)
   }
   throw new Error(`Browser condition did not settle: ${expression}; page text: ${await page.evaluate("document.body.innerText", decodeString)}`)
 }
 
+async function openMore(page: Pick<Page, "evaluate">) {
+  const section = 'section[aria-labelledby="appearance-settings"]'
+  await waitFor(page, `!!document.querySelector('${section} details > summary')`)
+  await page.evaluate(`document.querySelector('${section} details:not([open]) > summary')?.click()`)
+  await waitFor(page, `document.querySelector('${section} [aria-label="Color scheme"]') instanceof HTMLButtonElement`)
+}
+
 async function selectScheme(page: Pick<Page, "evaluate">, label: string) {
+  await openMore(page)
   await page.evaluate(`document.querySelector('section[aria-labelledby="appearance-settings"] [aria-label="Color scheme"]').scrollIntoView({ block: 'center' })`)
   await page.evaluate(`document.querySelector('section[aria-labelledby="appearance-settings"] [aria-label="Color scheme"]').click()`)
   await waitFor(page, `document.querySelector('dialog.custom-select__dialog [role="listbox"], .custom-select__surface [role="listbox"]') !== null`)

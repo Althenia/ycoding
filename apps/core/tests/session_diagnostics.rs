@@ -660,6 +660,7 @@ async fn helper_request_does_not_pollute_step_default_invalidation() {
                 attempts: 1,
                 usage_reported: true,
                 cache_read_reported: None,
+                cache_write_reported: None,
                 timing: None,
                 cost: None,
                 tokens: &tokens,

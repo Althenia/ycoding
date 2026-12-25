@@ -1,5 +1,5 @@
 import { joinParts } from "./usage-accounting"
-import { dailySpend, modelIdentity, reportCostText, type UsageDashboardReady, type UsageReport, type UsageReportRow } from "./usage-model"
+import { cacheReadFigure, cacheWriteFigure, dailySpend, modelIdentity, reportCostText, type UsageDashboardReady, type UsageReport, type UsageReportRow } from "./usage-model"
 
 export type UsageLive = UsageDashboardReady["live"]
 
@@ -72,8 +72,8 @@ export function generationFigures(live: UsageLive, monthly: UsageReport | undefi
     { id: "requests", label: "Requests", value: total === undefined ? "" : grouped.format(total.physical), note: "Provider requests this month" },
     { id: "tokens", label: "Input and output tokens", value: total === undefined ? "" : `${grouped.format(total.tokens.input)} in · ${grouped.format(total.tokens.output)} out`,
       note: total === undefined ? "" : `${grouped.format(total.tokens.reasoning)} reasoning tokens` },
-    { id: "cache", label: "Cache usage", value: total === undefined || total.tokens.cache.read === 0 && total.cacheReadReported !== true ? "" : `${grouped.format(total.tokens.cache.read)} read`,
-      note: total === undefined ? "" : `${grouped.format(total.tokens.cache.write)} written` },
+    { id: "cache", label: "Cache usage", value: total === undefined || cacheReadFigure(total) === undefined ? "" : `${cacheReadFigure(total)} read`,
+      note: total === undefined ? "" : cacheWriteFigure(total) === undefined ? "writes not reported" : `${cacheWriteFigure(total)} written` },
     { id: "cost", label: "Cost", value: total === undefined ? "" : reportCostText(total),
       note: total?.costProvenance === "current_catalog" ? "Estimate at current catalog prices" : total?.costProvenance === "recorded" ? "Recorded provider cost" : "An estimate, not a bill" },
     { id: "outcomes", label: "Request outcomes", value: outcomes === undefined ? "" : `${grouped.format(outcomes.completed)} completed · ${grouped.format(outcomes.failed)} failed · ${grouped.format(outcomes.cancelled)} cancelled`,

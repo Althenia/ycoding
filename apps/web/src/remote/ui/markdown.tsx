@@ -1,7 +1,7 @@
 import { For, Show, createContext, createMemo, createSignal, onCleanup, useContext, type JSX } from "solid-js"
 import { marked, type Token, type Tokens } from "marked"
-import { AtelierStream, composition, type Composition } from "@ycoding-ai/remote/atelier"
-import { NativeComposition, type AnswerOrigin } from "./native-composition"
+import { AtelierSpec, AtelierStream, composition, type Composition } from "@ycoding-ai/remote/atelier"
+import { interruptedUpdate, NativeComposition, type AnswerOrigin } from "./native-composition"
 import { Interleaved } from "./intelligent/interleaved"
 import { Icon } from "../../ui/icon"
 import { copyText } from "./clipboard"
@@ -339,9 +339,14 @@ function LegacyMarkdown(props: { readonly text: string; readonly assistant?: Ans
     if (!props.assistant || !props.text.includes("```ycoding-ui")) return undefined
     const result = composition(props.text)
     const remaining = new Map(result.components.map(item => [item.id, item]))
-    const blocks = new Map<Token, Composition>()
+    const blocks = new Map<Token, Composition & { readonly sourceHidden?: boolean }>()
     for (const token of tokens()) {
       if (token.type !== "code" || token.lang !== "ycoding-ui" || !token.raw.startsWith("```ycoding-ui")) continue
+      if (/"v"\s*:\s*2\b/.test(token.raw)) {
+        const fault = AtelierStream.compile(token.raw).issues[0]
+        if (fault) blocks.set(token, { components: [], issue: fault.code === "partial" ? interruptedUpdate : AtelierSpec.messages[fault.code], sourceHidden: true })
+        continue
+      }
       const block = composition(token.raw)
       const accepted = block.components.filter(item => remaining.delete(item.id))
       const issue = block.issue ?? (accepted.length !== block.components.length ? result.issue : undefined)

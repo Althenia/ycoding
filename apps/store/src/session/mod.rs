@@ -1,7 +1,9 @@
 pub mod attachment;
+pub mod captured;
 mod cleanup;
 pub(crate) mod codec;
 pub mod collection;
+mod compaction_source;
 pub mod diagnostics;
 mod operations;
 pub mod prepared;
@@ -10,6 +12,7 @@ mod tables;
 pub mod transcript;
 pub use cleanup::*;
 pub use codec::Document;
+pub use compaction_source::*;
 pub use operations::*;
 pub use tables::*;
 

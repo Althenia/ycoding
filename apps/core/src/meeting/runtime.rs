@@ -2,7 +2,7 @@ use super::BoxFuture;
 use super::audio::{
     AudioError, AudioInput, AudioProcessor, Options as AudioOptions, reconcile_overlap,
 };
-use super::bridge::CaptureMessage;
+use super::bridge::{CaptureMessage, ChatNote, ChatOutcome, parse_meet};
 use super::capture::{
     NativeCapture, SystemAudioTap, TapSource, native_capture_supported, native_failure_reason,
 };
@@ -10,7 +10,7 @@ use super::config::{AnalysisModel, ConfigError, MeetingConfig, TranscriptionConf
 use super::intelligence::{Generate, Intelligence, Mcp, Settings};
 use super::owner::Update;
 use super::pcm::{AudioChunk, AudioSource};
-use super::store::{Change, MeetingDatabase, StoreError, now, to_store, uuid};
+use super::store::{CaptureMeeting, Change, MeetingDatabase, StoreError, now, to_store, uuid};
 use super::transcription::{
     TranscribeContext, Transcript, TranscriptionError, TranscriptionProvider, create_provider,
     install_model, list_models, sanitize_error,
@@ -23,7 +23,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
-use ycoding_schema::JsonValue;
+use ycoding_schema::{JsonValue, meeting::Phase};
 use ycoding_store::meeting as records;
 
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -148,6 +148,7 @@ struct State {
     changing: bool,
     last_heartbeat: Instant,
     microphone: bool,
+    pause: Option<(String, bool, u64)>,
     provisional: Option<Value>,
     previous: HashMap<String, Value>,
     shutdown: bool,
@@ -179,6 +180,7 @@ struct Control {
     config: Option<Value>,
     authorized: bool,
     confirmed: bool,
+    meet: Option<String>,
 }
 
 impl MeetingRuntime {
@@ -228,6 +230,7 @@ impl MeetingRuntime {
                 changing: false,
                 last_heartbeat: Instant::now(),
                 microphone: false,
+                pause: None,
                 provisional: None,
                 previous: HashMap::new(),
                 shutdown: false,
@@ -244,6 +247,88 @@ impl MeetingRuntime {
 
     pub fn config(&self) -> MeetingConfig {
         self.state().config.clone()
+    }
+
+    pub fn capture_meeting(
+        &self,
+        id: Option<&str>,
+    ) -> Result<Option<CaptureMeeting>, RuntimeError> {
+        let (armed, active, pause) = {
+            let state = self.state();
+            (
+                state.provider.is_some(),
+                state.active.clone(),
+                state.pause.clone(),
+            )
+        };
+        let meeting = match id {
+            Some(id) => self
+                .database
+                .capture_meeting(id, armed, active.as_deref())?,
+            None => self.database.running_capture(armed, active.as_deref())?,
+        };
+        Ok(meeting.map(|mut meeting| {
+            if let Some((id, paused, changed)) = pause
+                && id == meeting.meeting_id
+            {
+                meeting.paused = paused && matches!(meeting.phase, Phase::Ready | Phase::Listening);
+                meeting.revision = meeting.revision.max(changed);
+            }
+            meeting
+        }))
+    }
+
+    pub async fn stop_capture(&self, id: &str) -> Result<(), RuntimeError> {
+        self.control(json!({ "action": "stop", "meetingID": id }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn retry_capture(&self, id: &str) -> Result<(), RuntimeError> {
+        self.control(json!({ "action": "retry", "meetingID": id }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn pause_capture(
+        self: &Arc<Self>,
+        id: &str,
+        paused: bool,
+    ) -> Result<CaptureMeeting, RuntimeError> {
+        let _turn = self.control_turn.lock().await;
+        let meeting = self.capture_meeting(Some(id))?;
+        let Some(meeting) =
+            meeting.filter(|meeting| matches!(meeting.phase, Phase::Ready | Phase::Listening))
+        else {
+            return fail("Retry or start the meeting before pausing it");
+        };
+        if meeting.paused == paused {
+            return Ok(meeting);
+        }
+        let audio = {
+            let mut state = self.state();
+            state.pause = Some((
+                id.to_owned(),
+                paused,
+                chrono::Utc::now().timestamp_millis().max(0) as u64,
+            ));
+            state.last_heartbeat = Instant::now();
+            state
+                .audio
+                .clone()
+                .filter(|_| paused && state.active.as_deref() == Some(id))
+        };
+        if let Some(audio) = audio {
+            audio.flush().await?;
+            let fresh = AudioProcessor::new(self.audio_options(id, &self.config()))?;
+            self.state().audio = Some(fresh);
+        }
+        self.capture_meeting(Some(id))?
+            .ok_or_else(|| RuntimeError("Meeting not found".into()))
+    }
+
+    fn paused(&self, id: &str) -> bool {
+        matches!(&self.state().pause, Some((meeting, true, _)) if meeting == id)
     }
 
     pub fn status(&self, meeting_id: Option<&str>) -> Result<Value, RuntimeError> {
@@ -328,6 +413,72 @@ impl MeetingRuntime {
         }
         let _turn = self.control_turn.lock().await;
         self.mutate(input).await
+    }
+
+    pub async fn add_chat_note(&self, note: ChatNote) -> Result<ChatOutcome, RuntimeError> {
+        let _turn = self.control_turn.lock().await;
+        let (id, incremental) = {
+            let state = self.state();
+            if state.shutdown {
+                return fail("Meeting runtime is closing");
+            }
+            (
+                state.active.clone().or_else(|| state.selected.clone()),
+                state.config.analysis.incremental,
+            )
+        };
+        let Some(meeting) = id
+            .map(|id| self.database.get_meeting(&id))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(ChatOutcome::Inactive);
+        };
+        let id = meeting["id"].as_str().unwrap_or_default().to_owned();
+        let start_ms = meeting["createdAt"]
+            .as_str()
+            .and_then(|created| chrono::DateTime::parse_from_rfc3339(created).ok())
+            .map_or(0, |created| {
+                (chrono::Utc::now().timestamp_millis() - created.timestamp_millis()).max(0)
+            });
+        let outcome = self
+            .database
+            .append_segment(&json!({
+                "id": format!("{id}:chat:{}", note.note_id),
+                "meetingID": id,
+                "source": "chat",
+                "speakerID": chat_speaker(note.sender.as_deref()),
+                "startMs": start_ms,
+                "endMs": start_ms + 1,
+                "rawText": note.text,
+                "text": note.text.trim(),
+                "model": "google-meet-chat",
+                "createdAt": now(),
+            }))
+            .await?;
+        if outcome == ChatOutcome::Added && incremental {
+            self.analyze_later(&id, false, false);
+        }
+        Ok(outcome)
+    }
+
+    pub async fn associate_meet(&self, code: Option<String>) -> Result<bool, RuntimeError> {
+        let _turn = self.control_turn.lock().await;
+        let id = {
+            let state = self.state();
+            if state.shutdown {
+                return fail("Meeting runtime is closing");
+            }
+            state.active.clone().or_else(|| state.selected.clone())
+        };
+        let Some(id) = id else {
+            return Ok(false);
+        };
+        if self.database.get_meeting(&id)?.is_none() {
+            return Ok(false);
+        }
+        self.database.set_meet(&id, code.as_deref()).await?;
+        Ok(true)
     }
 
     async fn mutate(&self, input: Control) -> Result<Value, RuntimeError> {
@@ -425,7 +576,7 @@ impl MeetingRuntime {
                     .await
                     .map_err(RuntimeError)?;
             }
-            "retry" => self.retry(&id).await?,
+            "retry" => self.resume_interrupted(&id).await?,
             "confirm" | "reject-finding" => self.review_finding(&id, &input).await?,
             "correct" => self.correct(&id, &input).await?,
             "delete" => {
@@ -437,7 +588,13 @@ impl MeetingRuntime {
                 if !input.confirmed || !idle {
                     return fail("Deletion needs confirmation and an idle meeting runtime");
                 }
+                let surfaces_older = self
+                    .capture_meeting(None)?
+                    .is_none_or(|meeting| meeting.meeting_id == id);
                 self.database.delete_meeting(&id).await?;
+                if surfaces_older && let Some(older) = self.capture_meeting(None)? {
+                    self.stop(&older.meeting_id).await?;
+                }
                 let mut state = self.state();
                 if state.selected.as_deref() == Some(&id) {
                     state.selected = None;
@@ -467,6 +624,14 @@ impl MeetingRuntime {
         if backlog {
             return fail("Explicitly retry retained failed audio before arming another meeting");
         }
+        let code = match &input.meet {
+            Some(meet) => Some(
+                parse_meet(meet)
+                    .flatten()
+                    .ok_or_else(|| RuntimeError(INVALID_COMMAND.into()))?,
+            ),
+            None => self.open_call_meet()?,
+        };
         self.load().await?;
         let model = self.config().analysis.model;
         let session = (self.create_session)(input.session_id.clone(), model)
@@ -480,11 +645,25 @@ impl MeetingRuntime {
                 &session,
             )
             .await?;
+        if let Some((id, code)) = meeting["id"].as_str().zip(code) {
+            self.database.set_meet(id, Some(&code)).await?;
+        }
         let mut state = self.state();
         state.previous.clear();
         state.selected = meeting["id"].as_str().map(str::to_owned);
         drop(state);
         self.status(None)
+    }
+
+    fn open_call_meet(&self) -> Result<Option<String>, RuntimeError> {
+        let Some(id) = self.state().selected.clone() else {
+            return Ok(None);
+        };
+        Ok(self
+            .database
+            .get_meeting(&id)?
+            .filter(|meeting| matches!(meeting["status"].as_str(), Some("ready" | "interrupted")))
+            .and_then(|meeting| meeting["meet"]["code"].as_str().map(str::to_owned)))
     }
 
     fn exists(&self, id: &str) -> bool {
@@ -750,11 +929,15 @@ impl MeetingRuntime {
                     }),
                 },
             ),
-            CaptureMessage::Stop { .. } => {
+            CaptureMessage::Stop { reason, .. } => {
                 let Some(id) = self.owner_of(&capture_id)? else {
                     return Ok(json!({ "stop": true }));
                 };
-                self.stop(&id).await?;
+                if reason == "user" {
+                    self.stop(&id).await?;
+                } else {
+                    self.interrupt(&id).await?;
+                }
                 Ok(json!({ "stop": true }))
             }
             CaptureMessage::Audio {
@@ -942,6 +1125,9 @@ impl MeetingRuntime {
         let Some(audio) = audio else {
             return Ok(NativeAudioOutcome::Stopped);
         };
+        if self.paused(meeting_id) {
+            return Ok(NativeAudioOutcome::Accepted);
+        }
         match audio.accept(input) {
             Ok(accepted) => {
                 if !accepted.duplicate {
@@ -1032,6 +1218,9 @@ impl MeetingRuntime {
         };
         if input.source == AudioSource::Microphone && !microphone {
             return fail("Microphone capture was not enabled");
+        }
+        if self.paused(id) {
+            return Ok(json!({ "accepted": true, "duplicate": false }));
         }
         match audio.accept(input) {
             Ok(accepted) => {
@@ -1305,6 +1494,43 @@ impl MeetingRuntime {
         Ok(())
     }
 
+    async fn resume_interrupted(&self, id: &str) -> Result<(), RuntimeError> {
+        let Some(meeting) = self.capture_meeting(Some(id))? else {
+            return fail("Select a capture meeting before retrying");
+        };
+        if meeting.phase == Phase::Left {
+            return self.retry(id).await;
+        }
+        if self
+            .capture_meeting(None)?
+            .is_none_or(|running| running.meeting_id != id)
+        {
+            return fail("Select the current meeting before retrying");
+        }
+        match meeting.phase {
+            Phase::Ready => return Ok(()),
+            Phase::Listening => return self.retry(id).await,
+            Phase::Reconnecting => (),
+            _ => return fail("Wait for capture to finish before retrying"),
+        }
+        let retained = {
+            let state = self.state();
+            state.audio.is_some() && state.audio_meeting_id.as_deref() == Some(id)
+        };
+        if retained {
+            self.retry(id).await?;
+        }
+        self.load().await?;
+        self.finalize_recovered(id).await?;
+        self.database
+            .update_meeting(id, Some("ready"), Change::Clear, Change::Clear)
+            .await?;
+        let mut state = self.state();
+        state.selected = Some(id.to_owned());
+        state.pause = None;
+        Ok(())
+    }
+
     async fn retry(&self, id: &str) -> Result<(), RuntimeError> {
         let (audio, retained, provider, shutdown) = {
             let state = self.state();
@@ -1352,19 +1578,26 @@ impl MeetingRuntime {
 
     pub async fn stop(&self, id: &str) -> Result<(), RuntimeError> {
         if self.state().active.as_deref() != Some(id) {
+            let interrupted = self
+                .database
+                .get_meeting(id)?
+                .is_some_and(|row| row["status"] == "interrupted");
             self.finalize_recovered(id).await?;
             self.database
                 .update_meeting(id, Some("stopped"), Change::Keep, Change::Keep)
                 .await?;
+            if interrupted {
+                self.analyze_later(id, true, false);
+            }
             return Ok(());
         }
         self.state().changing = true;
-        let outcome = self.stop_active(id).await;
+        let outcome = self.stop_active(id, false).await;
         self.state().changing = false;
         outcome
     }
 
-    async fn stop_active(&self, id: &str) -> Result<(), RuntimeError> {
+    async fn stop_active(&self, id: &str, interrupted: bool) -> Result<(), RuntimeError> {
         self.database
             .update_meeting(id, Some("stopping"), Change::Keep, Change::Keep)
             .await?;
@@ -1385,17 +1618,25 @@ impl MeetingRuntime {
         self.database
             .update_meeting(
                 id,
-                Some("stopped"),
+                Some(if interrupted {
+                    "interrupted"
+                } else {
+                    "stopped"
+                }),
                 Change::Keep,
                 match detail {
                     Some(detail) => Change::Set(format!(
                         "{detail}; retained failed audio requires explicit retry in this process"
                     )),
+                    None if interrupted => Change::Set(
+                        "Capture source disconnected. Retry continues this meeting; Stop ends it."
+                            .into(),
+                    ),
                     None => Change::Clear,
                 },
             )
             .await?;
-        self.analyze_later(id, true, false);
+        self.analyze_later(id, !interrupted, false);
         Ok(())
     }
 
@@ -1414,19 +1655,18 @@ impl MeetingRuntime {
                 _ => return Ok(()),
             }
         };
-        self.stop(&id).await?;
-        self.database
-            .update_meeting(
-                &id,
-                Some("interrupted"),
-                Change::Keep,
-                Change::Set(
-                    "Capture source disconnected. Re-arm and start from the live page to record again."
-                        .into(),
-                ),
-            )
-            .await?;
-        Ok(())
+        self.interrupt(&id).await
+    }
+
+    async fn interrupt(&self, id: &str) -> Result<(), RuntimeError> {
+        let _turn = self.control_turn.lock().await;
+        if self.state().active.as_deref() != Some(id) {
+            return Ok(());
+        }
+        self.state().changing = true;
+        let outcome = self.stop_active(id, true).await;
+        self.state().changing = false;
+        outcome
     }
 
     async fn configure(&self, next: MeetingConfig) -> Result<(), RuntimeError> {
@@ -1677,6 +1917,19 @@ fn intelligence_settings(config: &MeetingConfig) -> Settings {
     }
 }
 
+fn chat_speaker(sender: Option<&str>) -> String {
+    let collapsed = sender
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let capped: String = collapsed.chars().take(48).collect();
+    match capped.trim() {
+        "" => "chat:participant".into(),
+        name => format!("chat:{name}"),
+    }
+}
+
 fn record(value: &Value) -> Result<JsonValue, ycoding_store::Error> {
     to_store(value).map_err(|_| ycoding_store::Error::Rejected("meeting record is not valid JSON"))
 }
@@ -1721,7 +1974,7 @@ fn parse_control(value: &Value) -> Result<Control, RuntimeError> {
             Some(_) => Err(invalid()),
         }
     };
-    const KEYS: [&str; 12] = [
+    const KEYS: [&str; 13] = [
         "action",
         "meetingID",
         "sessionID",
@@ -1734,6 +1987,7 @@ fn parse_control(value: &Value) -> Result<Control, RuntimeError> {
         "config",
         "authorized",
         "confirmed",
+        "meet",
     ];
     if map.keys().any(|key| !KEYS.contains(&key.as_str())) {
         return Err(invalid());
@@ -1756,6 +2010,7 @@ fn parse_control(value: &Value) -> Result<Control, RuntimeError> {
         config: map.get("config").cloned(),
         authorized: literal("authorized")?,
         confirmed: literal("confirmed")?,
+        meet: text("meet", 512)?,
     })
 }
 

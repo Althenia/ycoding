@@ -109,6 +109,7 @@ mod updates;
 mod usage;
 mod view;
 mod voice;
+mod whole;
 mod wire;
 mod wires;
 mod workspaces;
@@ -151,6 +152,7 @@ fn subcommand_position(args: &[std::ffi::OsString]) -> Option<usize> {
 
 fn dispatch(args: Vec<std::ffi::OsString>) -> ExitCode {
     use launch::{Arguments, Invocation, USAGE, VERSION};
+    #[cfg(target_os = "macos")]
     if matches!(args.as_slice(), [arg] if arg == "--ycoding-clipboard-write-helper") {
         return match clipboard::write_helper() {
             Ok(()) => ExitCode::SUCCESS,

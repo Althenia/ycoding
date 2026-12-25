@@ -1473,7 +1473,6 @@ fn board_and_timeline_review_recovery_in_place() {
         for size in [(80, 24), (160, 48)] {
             let mut app = live_session();
             app.sheets.view = view;
-            app.sheets.chosen = true;
             app.draft.insert("Keep this draft");
             let recovery = decision::Pending::parse(
                 decision::Kind::Review,

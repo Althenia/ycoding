@@ -47,6 +47,13 @@ fn listed<'a>(state: &'a State, id: &str) -> Option<&'a ui::SessionRow> {
     }
 }
 
+pub(super) fn opening_title(state: &State, id: &str) -> String {
+    manage::record_for(state.chat.session.as_ref(), id)
+        .or_else(|| listed(state, id))
+        .map(|row| row.title.clone())
+        .unwrap_or_default()
+}
+
 impl Tab {
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -158,8 +165,10 @@ pub(super) enum Event {
     SelectToolCall(String, String),
     ToggleRecall(String),
     ToggleRecallWithheld(String),
+    RecallPage(recall::RecallPage),
     CopyText(String, &'static str),
     OpenSessionsLibrary,
+    ViewContext,
     OpenSession(String),
 }
 
@@ -169,7 +178,7 @@ pub(super) struct Editor {
     generation: u64,
     opener: Option<FocusHandle>,
     focus: FocusHandle,
-    tab: Tab,
+    pub(super) tab: Tab,
     input: Option<Input>,
     pending_edit: Option<ui::PendingInput>,
     pending_ticket: Option<u64>,
@@ -199,6 +208,7 @@ pub(super) struct Editor {
     tool_turn_filter: Option<String>,
     selected_tool_call: Option<(String, String)>,
     expanded_recalls: Vec<String>,
+    recall_page: recall::RecallPage,
     reply_to: Option<String>,
     withheld_recalls: Vec<String>,
 }
@@ -223,6 +233,22 @@ impl Editor {
                 Owner::Session(owner) => state.chat.tool_session.as_ref() == Some(owner),
                 Owner::NewChat(_) => state.chat.session.is_none(),
             }
+    }
+
+    fn follow_reconnect(&mut self, state: &State) {
+        if !keeps_place(self.tab, &self.owner, state) {
+            return;
+        }
+        if let (Some(revision), Some(session), Owner::Session(owner)) = (
+            state.connection.revision(),
+            state.chat.tool_session.as_ref(),
+            &mut self.owner,
+        ) && owner.id == session.id
+        {
+            *owner = session.clone();
+            self.generation = state.connection.generation;
+            self.revision = Some(revision);
+        }
     }
 
     fn record<'a>(&self, state: &'a State) -> Option<&'a ui::SessionRow> {
@@ -399,6 +425,7 @@ impl Desktop {
             tool_turn_filter: None,
             selected_tool_call: None,
             expanded_recalls: Vec::new(),
+            recall_page: Default::default(),
             reply_to: None,
             withheld_recalls: Vec::new(),
         };
@@ -462,10 +489,7 @@ impl Desktop {
         };
         self.pane = Pane::Transcript;
         let initial_text = if tab == Tab::Manage {
-            manage::record_for(self.state.chat.session.as_ref(), &owner.id)
-                .or_else(|| listed(&self.state, &owner.id))
-                .map(|row| row.title.clone())
-                .unwrap_or_default()
+            opening_title(&self.state, &owner.id)
         } else if tab == Tab::Goal {
             self.current_goal_text()
         } else {
@@ -507,6 +531,7 @@ impl Desktop {
             tool_turn_filter: None,
             selected_tool_call: None,
             expanded_recalls: Vec::new(),
+            recall_page: Default::default(),
             reply_to: None,
             withheld_recalls: Vec::new(),
         };
@@ -810,10 +835,13 @@ impl Desktop {
                 self.new_assistance = None;
             }
         }
+        if let Some(editor) = &mut self.tools {
+            editor.follow_reconnect(&self.state);
+        }
         let Some(editor) = &self.tools else {
             return;
         };
-        if !editor.current(&self.state) {
+        if !editor.current(&self.state) && !keeps_place(editor.tab, &editor.owner, &self.state) {
             self.close_tools(window, cx);
             return;
         }
@@ -1304,9 +1332,14 @@ impl Desktop {
                     editor.withheld_recalls.push(id);
                 }
             }
+            Event::RecallPage(page) => editor.recall_page = page,
             Event::CopyText(text, note) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(view::safe_text(&text)));
                 editor.notice = Some(note.into());
+            }
+            Event::ViewContext => {
+                self.close_tools(window, cx);
+                self.open_screen_destination(14, window, cx);
             }
             Event::OpenSessionsLibrary => {
                 self.close_tools(window, cx);
@@ -1742,20 +1775,16 @@ impl Desktop {
                 editor
                     .input
                     .as_ref()
-                    .filter(|_| editor.tab != Tab::SideChat),
+                    .filter(|_| !matches!(editor.tab, Tab::SideChat | Tab::Manage | Tab::Goal)),
                 |body, input| {
                     body.child(panels::caps(editor.field().unwrap_or_default(), palette))
                         .child(
                             panels::field_frame(input.view().into_any_element(), palette)
                                 .max_w_full()
-                                .when(
-                                    matches!(editor.tab, Tab::Manage | Tab::PromptMap),
-                                    |frame| frame.h(px(38.)),
-                                )
-                                .when(
-                                    !matches!(editor.tab, Tab::Manage | Tab::PromptMap),
-                                    |frame| frame.h(px(130.)).py_2(),
-                                ),
+                                .when(editor.tab == Tab::PromptMap, |frame| frame.h(px(38.)))
+                                .when(editor.tab != Tab::PromptMap, |frame| {
+                                    frame.h(px(130.)).py_2()
+                                }),
                         )
                 },
             );
@@ -1774,7 +1803,12 @@ impl Desktop {
                     editor.move_directory.as_deref(),
                     has_revert,
                     can_write,
-                    editor.input.is_some(),
+                    editor.input.as_ref().map(|input| {
+                        panels::field_frame(input.view().into_any_element(), palette)
+                            .max_w_full()
+                            .h(px(38.))
+                            .into_any_element()
+                    }),
                     &buttons,
                 ));
             }
@@ -1821,6 +1855,7 @@ impl Desktop {
                     &self.state,
                     &editor.expanded_recalls,
                     &editor.withheld_recalls,
+                    &editor.recall_page,
                     &buttons,
                 ));
             }
@@ -1874,7 +1909,12 @@ impl Desktop {
                         }
                     }
                     Some((_, Inspection::Error(error))) => {
-                        content = content.child(view::safe_text(error))
+                        let error = view::safe_text(error);
+                        content = content.child(crate::gpui_view::spoken(
+                            gpui::Role::Alert,
+                            error.clone(),
+                            error,
+                        ))
                     }
                     _ if editor.directory().is_none() => {
                         content = content.child("This Session has no folder for IDE discovery.")
@@ -1908,9 +1948,15 @@ impl Desktop {
             }
             Tab::SideChat => {
                 let mut message = editor.input.as_ref().map(|input| {
-                    panels::field_frame(input.view().into_any_element(), palette)
-                        .max_w_full()
-                        .h(px(38.))
+                    column()
+                        .gap_1()
+                        .child(panels::caps(editor.field().unwrap_or_default(), palette))
+                        .child(
+                            panels::field_frame(input.view().into_any_element(), palette)
+                                .max_w_full()
+                                .h(px(38.)),
+                        )
+                        .scene_probe("side-chat-message")
                 });
                 if let Owner::Session(owner) = &editor.owner {
                     if let Some(parent_id) = owner.parent_id.as_deref().filter(|_| owner.btw) {
@@ -1945,11 +1991,35 @@ impl Desktop {
                             |row| view::safe_text(&row.title),
                         );
                         content = content.child(
-                            card(palette)
-                                .child(panels::caps("Parent conversation", palette))
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pb_3()
+                                .border_b_1()
+                                .border_color(rgb(palette.divider))
+                                .child(
+                                    column()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.ink))
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(palette.secondary_ink))
+                                                .child("Parent conversation"),
+                                        ),
+                                )
                                 .child(buttons.action_id(
                                     "side-chat-parent".into(),
-                                    &title,
+                                    "Open",
                                     true,
                                     Event::Close,
                                 )),
@@ -2008,19 +2078,26 @@ impl Desktop {
                         ))));
                     }
                 }
+                let first = view::visible(&self.state.sessions, editor.revision).is_none_or(|page| {
+                    !page.items.iter().any(|row| {
+                        matches!(&editor.owner, Owner::Session(owner) if row.parent_id.as_deref() == Some(owner.id.as_str()))
+                    })
+                });
                 content = content.children(message.take());
-                content = content.child(self.side_models(editor, &buttons)).child(
-                    buttons.action(
-                        "Open side chat",
-                        can_submit_work
-                            && editor.input.is_some()
-                            && editor
-                                .model
-                                .as_ref()
-                                .is_none_or(|choice| valid_model(&self.state, editor, choice)),
-                        Event::Submit,
-                    ),
-                );
+                content = content
+                    .when(first, |body| body.child(self.side_models(editor, &buttons)))
+                    .child(
+                        buttons.action(
+                            "Open side chat",
+                            can_submit_work
+                                && editor.input.is_some()
+                                && editor
+                                    .model
+                                    .as_ref()
+                                    .is_none_or(|choice| valid_model(&self.state, editor, choice)),
+                            Event::Submit,
+                        ),
+                    );
             }
             Tab::Assist if has_session => {
                 if let Some(predict) = editor.assist {
@@ -2161,8 +2238,8 @@ impl Desktop {
                         _ => (item.status.as_str(), item.cols, item.rows, item.exit_code),
                     };
                     content = content.child(title("Terminal details"))
-                        .child(view::safe_text(&format!("Command: {command}\nDirectory: {}\nStatus: {status}\nProcess: {}\nSize: {cols} × {rows}", item.directory, item.pid)))
-                        .when_some(exit_code, |body, code| body.child(format!("Exit code: {code}")))
+                        .child(heard_line(view::safe_text(&format!("Command: {command}\nDirectory: {}\nStatus: {status}\nProcess: {}\nSize: {cols} × {rows}", item.directory, item.pid))))
+                        .when_some(exit_code, |body, code| body.child(heard_line(format!("Exit code: {code}"))))
                         .child(self.inspector_panel(editor, &buttons));
                 }
             }
@@ -2219,6 +2296,9 @@ impl Desktop {
             previous: policy.goal.clone(),
             policy_revision: policy.revision,
         });
+        let complete = goal
+            .clone()
+            .map(|(text, status)| ui::SessionManage::CompleteGoal { text, status });
         let clear = goal
             .clone()
             .map(|(text, status)| ui::SessionManage::StopGoal { text, status });
@@ -2235,7 +2315,9 @@ impl Desktop {
             None => ("GOAL", "Goal not read yet".to_owned()),
         };
         let can_update = update.clone().is_some_and(&allowed);
+        let can_complete = complete.clone().is_some_and(&allowed);
         let can_clear = clear.clone().is_some_and(&allowed);
+        let completes = self.current_companion_completes_goal();
         column()
             .gap(px(14.))
             .child(atelier::empty::scenery_banner(
@@ -2249,6 +2331,13 @@ impl Desktop {
                 920.,
                 false,
             ))
+            .when_some(editor.input.as_ref(), |body, input| {
+                body.child(panels::caps("Goal", palette)).child(
+                    panels::field_frame(input.view().into_any_element(), palette)
+                        .max_w_full()
+                        .h(px(44.)),
+                )
+            })
             .when(policy.is_none(), |body| {
                 body.child(
                     div()
@@ -2273,6 +2362,14 @@ impl Desktop {
                         can_update,
                         update.map_or(Event::Refresh, Event::Manage),
                     ))
+                    .when(completes, |row| {
+                        row.child(buttons.action_id(
+                            "session-goal-complete".into(),
+                            "Mark complete",
+                            can_complete,
+                            complete.map_or(Event::Refresh, Event::Manage),
+                        ))
+                    })
                     .child(buttons.action_id(
                         "session-goal-clear".into(),
                         "Clear",
@@ -2284,7 +2381,7 @@ impl Desktop {
                 div()
                     .text_size(px(13.))
                     .text_color(rgb(palette.secondary_ink))
-                    .child("The agent marks a goal complete after it verifies the result."),
+                    .child("The agent also marks a goal complete after it verifies the result."),
             )
     }
 
@@ -2299,24 +2396,6 @@ impl Desktop {
     ) -> AnyElement {
         let palette = buttons.palette;
         let busy = editor.busy();
-        let mut others = div()
-            .id("session-tool-tabs")
-            .role(Role::Group)
-            .aria_label("Session action")
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .pt_4()
-            .border_t_1()
-            .border_color(rgb(palette.divider));
-        for &tab in tabs(editor) {
-            others = others.child(buttons.choice(
-                tab.label(),
-                editor.tab == tab,
-                !busy,
-                Event::Tab(tab),
-            ));
-        }
         let header = div()
             .flex()
             .flex_wrap()
@@ -2343,15 +2422,17 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .when(matches!(editor.owner, Owner::Session(_)), |actions| {
-                        actions.child(buttons.action(
-                            "Refresh Session state",
-                            !busy,
-                            Event::Refresh,
-                        ))
-                    })
-                    .child(self.button("session-tool-palette", "\u{2318}", None, Action::Palette))
-                    .child(buttons.action("Close", true, Event::Close)),
+                    .when(
+                        editor.error.is_some() && matches!(editor.owner, Owner::Session(_)),
+                        |actions| {
+                            actions.child(buttons.action(
+                                "Refresh Session state",
+                                !busy,
+                                Event::Refresh,
+                            ))
+                        },
+                    )
+                    .child(self.button("session-tool-palette", "\u{2318}", None, Action::Palette)),
             );
         let escape = buttons.emit.clone();
         let body = div()
@@ -2419,8 +2500,7 @@ impl Desktop {
                                             Action::OpenScreen(14),
                                         )),
                                 )
-                            })
-                            .child(others),
+                            }),
                     ),
             );
         div()
@@ -2638,9 +2718,12 @@ fn terminal_screen(
     action: impl Fn(TerminalCommand) + 'static,
 ) -> impl IntoElement {
     let focus = focus.clone();
+    let contents = gpui::SharedString::from(contents);
     div()
         .id("terminal-screen")
+        .role(gpui::Role::Terminal)
         .aria_label("Terminal output and keyboard input")
+        .aria_value(crate::gpui_view::said(contents.clone()))
         .track_focus(&focus)
         .tab_stop(true)
         .focus_visible(move |style| {
@@ -2796,6 +2879,16 @@ pub(super) fn card(palette: ShellPalette) -> Div {
         .w_full()
 }
 
+pub(super) fn offline_card(reason: &str, palette: ShellPalette) -> Div {
+    card(palette)
+        .child(status_badge("Offline", palette.warning_ink, palette))
+        .child(crate::gpui_view::says(
+            div(),
+            gpui::Role::Status,
+            reason.to_owned(),
+        ))
+}
+
 pub(super) fn status_badge(text: &str, color: u32, palette: ShellPalette) -> Div {
     div()
         .flex()
@@ -2809,16 +2902,32 @@ pub(super) fn status_badge(text: &str, color: u32, palette: ShellPalette) -> Div
         .border_color(rgb(palette.divider))
         .bg(rgb(palette.recess))
         .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(color)))
-        .child(
-            shell::mono()
-                .text_size(px(11.))
-                .text_color(rgb(color))
-                .child(view::safe_text(text)),
-        )
+        .child(crate::gpui_view::says(
+            shell::mono().text_size(px(11.)).text_color(rgb(color)),
+            gpui::Role::Label,
+            view::safe_text(text),
+        ))
 }
 
-pub(super) fn code_well(text: String, palette: ShellPalette) -> Div {
-    shell::mono()
+pub(super) fn heard_line(text: String) -> gpui::Stateful<Div> {
+    crate::gpui_view::says(div(), gpui::Role::Label, text)
+}
+
+pub(super) fn read_failed(error: &str, palette: ShellPalette) -> Div {
+    card(palette)
+        .child(status_badge("Read failed", palette.danger_ink, palette))
+        .child(crate::gpui_view::says(
+            div()
+                .text_size(px(12.5))
+                .text_color(rgb(palette.danger_ink)),
+            gpui::Role::Alert,
+            view::safe_text(error),
+        ))
+}
+
+pub(super) fn code_well(text: String, palette: ShellPalette) -> gpui::Stateful<Div> {
+    let shown = view::safe_text(&text);
+    let element = shell::mono()
         .w_full()
         .min_w_0()
         .p_3()
@@ -2828,8 +2937,8 @@ pub(super) fn code_well(text: String, palette: ShellPalette) -> Div {
         .border_color(rgb(palette.field_edge))
         .text_size(px(12.))
         .line_height(px(18.))
-        .text_color(rgb(palette.ink))
-        .child(view::safe_text(&text))
+        .text_color(rgb(palette.ink));
+    crate::gpui_view::says(element, gpui::Role::Label, shown)
 }
 
 impl ToolControls {
@@ -3126,9 +3235,39 @@ fn tool_panel(
     )
 }
 
+fn keeps_place(tab: Tab, owner: &Owner, state: &State) -> bool {
+    tab == Tab::Recall
+        && state.page == Page::Chat
+        && matches!(owner, Owner::Session(owner) if state.chat.selected_session.as_ref() == Some(&owner.id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reconnect_keeps_the_recall_view_of_the_same_session_and_no_other_sheet() {
+        let owner = Owner::Session(crate::session_tools::Session {
+            id: "ses_a".into(),
+            directory: "/work".into(),
+            workspace_id: None,
+            parent_id: None,
+            btw: false,
+            standalone: false,
+        });
+        let mut state = ui::State {
+            page: ui::Page::Chat,
+            ..ui::State::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Reconnecting;
+        state.chat.selected_session = Some("ses_a".into());
+        assert!(keeps_place(Tab::Recall, &owner, &state));
+        assert!(!keeps_place(Tab::Manage, &owner, &state));
+        state.chat.selected_session = Some("ses_b".into());
+        assert!(!keeps_place(Tab::Recall, &owner, &state));
+        state.chat.selected_session = None;
+        assert!(!keeps_place(Tab::Recall, &owner, &state));
+    }
 
     #[test]
     fn a_reply_keeps_its_chosen_side_chat_and_only_a_plain_draft_queues() {
@@ -3141,6 +3280,38 @@ mod tests {
         assert_eq!(queueable(&draft), Some("Run the voice tests".into()));
         draft.edit("/pending".into());
         assert_eq!(queueable(&draft), None);
+    }
+
+    #[gpui::test]
+    fn an_offline_session_tool_says_why_to_a_screen_reader(cx: &mut gpui::TestAppContext) {
+        struct Offline;
+        impl Render for Offline {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let state = State::default();
+                let buttons = ToolControls {
+                    palette: presentation::shell_palette("dark", true),
+                    emit: Rc::new(|_| {}),
+                };
+                column()
+                    .child(pending::render(&state, false, &buttons))
+                    .child(tool_details::render(&state, false, None, None, &buttons))
+                    .child(prompt_map::render(&state, "", None, true, &buttons))
+            }
+        }
+        crate::gpui_view::spoken_log::take();
+        let (_, cx) = cx.add_window_view(|_, _| Offline);
+        cx.run_until_parked();
+        let names = crate::gpui_view::spoken_log::names();
+        for reason in [
+            "Reconnect to inspect or modify the pending message queue.",
+            "Reconnect to inspect tool inputs, outputs, and statuses.",
+            "Reconnect to inspect turns in the Prompt map.",
+        ] {
+            assert!(
+                names.iter().any(|name| name == reason),
+                "{reason}: {names:?}"
+            );
+        }
     }
 
     #[test]
@@ -3418,5 +3589,50 @@ mod managed_row_tests {
         let record = manage::record_for(state.chat.session.as_ref(), "ses_managed")
             .or_else(|| listed(&state, "ses_managed"));
         assert_eq!(record.map(|row| row.title.as_str()), Some("Managed"));
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+    use crate::gpui_view::spoken_log;
+
+    #[gpui::test]
+    fn terminal_tool_and_command_text_is_heard(cx: &mut gpui::TestAppContext) {
+        let palette = crate::presentation::shell_palette("dark", true);
+        let focus = cx.update(|cx| cx.focus_handle());
+        spoken_log::take();
+        let scroll = gpui::ScrollHandle::new();
+        let _screen = terminal_screen(
+            &focus,
+            &scroll,
+            "$ bun test\n1 fail".into(),
+            false,
+            palette,
+            |_| {},
+        );
+        let _output = code_well("Command: bun test\nexit 1".into(), palette);
+        let _facts = heard_line("Exit code: 1".into());
+        assert_eq!(
+            spoken_log::names(),
+            [
+                "$ bun test\n1 fail",
+                "Command: bun test\nexit 1",
+                "Exit code: 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_session_tool_read_is_heard_with_its_reason() {
+        spoken_log::take();
+        let _card = read_failed(
+            "The pending queue could not be read",
+            crate::presentation::shell_palette("dark", true),
+        );
+        assert_eq!(
+            spoken_log::names(),
+            ["Read failed", "The pending queue could not be read"]
+        );
     }
 }

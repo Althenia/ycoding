@@ -139,13 +139,13 @@ async fn side_chat_cursors_seek_through_tied_times_and_non_chat_siblings() {
 
 #[compio::test]
 async fn family_shell_location_cap_counts_distinct_locations_not_children() {
-    let fixture = Fixture::new().await;
-    let list = async || {
+    let mut fixture = Fixture::new().await;
+    let list = async |fixture: &Fixture| {
         scoped_request(
             fixture.environment(true),
             "session.team.shell.list",
             support::session_scope(&fixture.root),
-            v5::SessionTeamShellListRequest {}.encode_to_vec(),
+            v5::SessionTeamShellListRequest { additions: None }.encode_to_vec(),
         )
         .await
     };
@@ -159,30 +159,38 @@ async fn family_shell_location_cap_counts_distinct_locations_not_children() {
         )
         .await;
     }
-    let jobs = list().await;
+    let jobs = list(&fixture).await;
     assert_eq!(jobs.type_name, v5::SessionTeamShellListResult::full_name());
     let jobs = decode_strict::<v5::SessionTeamShellListResult>(&jobs.payload).unwrap();
     assert!(jobs.data.items.is_empty() && !jobs.truncated);
-    for n in 0..15 {
-        let path = fixture.path.join(format!("distinct-{n}"));
-        std::fs::create_dir(&path).unwrap();
+    for n in 0..14 {
+        let directory = fixture.add_platform(&format!("distinct-{n}")).await;
         create(
             &format!("{}_distinct_{n}", fixture.root),
             &fixture.project,
-            path.to_str().unwrap(),
+            &directory,
             Some(&fixture.root),
             "build",
         )
         .await;
     }
-    let error = list().await;
-    assert_eq!(error.type_name, v5::ConnectorError::full_name());
-    assert_eq!(
-        decode_strict::<v5::ConnectorError>(&error.payload)
-            .unwrap()
-            .code,
-        2
-    );
+    let jobs = list(&fixture).await;
+    assert_eq!(jobs.type_name, v5::SessionTeamShellListResult::full_name());
+    let jobs = decode_strict::<v5::SessionTeamShellListResult>(&jobs.payload).unwrap();
+    assert!(jobs.data.items.is_empty() && !jobs.truncated);
+    let directory = fixture.add_platform("one-too-many").await;
+    create(
+        &format!("{}_one_too_many", fixture.root),
+        &fixture.project,
+        &directory,
+        Some(&fixture.root),
+        "build",
+    )
+    .await;
+    let jobs = list(&fixture).await;
+    assert_eq!(jobs.type_name, v5::SessionTeamShellListResult::full_name());
+    let jobs = decode_strict::<v5::SessionTeamShellListResult>(&jobs.payload).unwrap();
+    assert!(jobs.data.items.is_empty() && jobs.truncated);
     fixture.close().await;
 }
 

@@ -53,7 +53,7 @@ pub async fn report(
     .map_err(failure)?
     .map_err(Failure::Unavailable)?;
     Ok(v5::UsageReportResult {
-        data: session_read_models::wire_report(&report)?,
+        data: session_read_models::wire_report(&report, invocation.additions(request.additions))?,
     })
 }
 

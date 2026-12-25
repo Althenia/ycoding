@@ -171,13 +171,12 @@ function statusFor(connection: OfficeInput["connection"], member: ReturnType<typ
   if (detail?.status === "interrupted") return "interrupted"
   if (!member) return "unknown"
   if (!member.executing) return "idle"
-  if (detail?.compacting) return "compacting"
   return member.activity?.kind === "thinking" ? "thinking" : member.activity?.kind === "tool" ? "tool" : "working"
 }
 
 function roomActivity(member: ReturnType<typeof familyMember>, status: OfficeStatus): OfficeActivity | undefined {
   if (status === "idle" || status === "unknown") return undefined
-  if (status === "attention" || status === "compacting" || member?.activity?.kind === "thinking") return "hold"
+  if (status === "attention" || member?.activity?.kind === "thinking") return "hold"
   const rooms = { research: "research", qa: "verify", meeting: "coordinate", developer: "implement", hold: "hold" } as const
   return member?.activity ? rooms[member.activity.room] : undefined
 }
@@ -187,7 +186,6 @@ function memberLabel(member: ReturnType<typeof familyMember>, status: OfficeStat
   if (status === "attention") return "Needs your decision"
   if (status === "failed") return "Session failed"
   if (status === "interrupted") return "Interrupted"
-  if (status === "compacting") return "Compacting context"
   if (status === "offline") return "Machine offline"
   if (status === "reconnecting") return "Reconnecting"
   return member?.activity?.text ?? "Preparing next step"

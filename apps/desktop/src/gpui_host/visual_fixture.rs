@@ -169,11 +169,11 @@ pub(crate) fn record(name: &str, bounds: Bounds<gpui::Pixels>) {
 }
 
 pub fn parse_viewport(value: &str) -> Result<(u16, u16), String> {
-    let invalid = || "viewport must be WIDTHxHEIGHT within 640×480 and 2560×4000".to_owned();
+    let invalid = || "viewport must be WIDTHxHEIGHT within 480×360 and 2560×4000".to_owned();
     let (width, height) = value.split_once('x').ok_or_else(invalid)?;
     let width = width.parse().map_err(|_| invalid())?;
     let height = height.parse().map_err(|_| invalid())?;
-    if !(640..=2560).contains(&width) || !(480..=4000).contains(&height) {
+    if !(480..=2560).contains(&width) || !(360..=4000).contains(&height) {
         return Err(invalid());
     }
     Ok((width, height))
@@ -1111,6 +1111,7 @@ fn fixture_png() -> Vec<u8> {
 
 fn fixture_context() -> Read<model::Context> {
     Read::Ready(model::Context {
+        completes_goal: true,
         policy: Ok(model::SessionPolicy {
             configured_modes: None,
             goal: None,
@@ -1126,7 +1127,7 @@ fn fixture_context() -> Read<model::Context> {
         defaults: Err("Defaults are not part of this fixture.".into()),
         guardrails: Err("Guardrails are not part of this fixture.".into()),
         tasks: Ok(Vec::new()),
-        compactions: Ok(Vec::new()),
+        compactions: Ok(Default::default()),
     })
 }
 
@@ -1678,7 +1679,9 @@ impl Application for Fixture {
                         ui::ModelChange {
                             revision: *revision,
                             choice: Some(choice.clone()),
-                            failure: None
+                            failure: (choice.identity.provider_id == REFUSED_PROVIDER).then(|| {
+                                crate::workspace::WorkspaceError::Refused(REFUSED_MODEL.into())
+                            }),
                         }
                     )
                     .is_none()
@@ -1836,6 +1839,7 @@ pub fn capture_frames(
                     let directory = &snapshot.meeting.directory;
                     let meeting = (!directory.is_empty())
                         .then(|| meeting::Panel::new(Some(directory.clone())));
+                    crate::fonts::register(cx.text_system()).expect("fixture fonts");
                     match Desktop::new_window(app.clone(), layout, meeting, window, cx) {
                         Ok(mut desktop) => {
                             desktop.appearance = presentation::Presentation {
@@ -3981,6 +3985,51 @@ pub fn landing_slash_journey(viewport: Option<&str>) -> Result<(), String> {
 }
 
 /// Opt-in AppKit journey: clicking a starter card fills the draft and focuses the composer.
+pub fn library_more_journey(viewport: Option<&str>) -> Result<(), String> {
+    let mut phase = 0;
+    run_click_journey(
+        viewport,
+        Scene::AtelierSessions.state(),
+        "More shows Edit pins and Search Sessions, and both work.",
+        |_| {},
+        move |desktop, window, cx| {
+            let click = |name: &str, window: &mut Window, cx: &mut App| {
+                let [x, y, width, height] = probe(name)?;
+                click_at(window, cx, x + width / 2., y + height / 2.);
+                Some(())
+            };
+            match phase {
+                0 => {
+                    if probe("pin-mode").is_some() || probe("search-sessions").is_some() {
+                        return Some(Err("Edit pins or Search shows before More".into()));
+                    }
+                    click("session-library-more", window, cx)?;
+                }
+                1 => {
+                    let (pin, search) = (probe("pin-mode")?, probe("search-sessions")?);
+                    println!(
+                        "{}",
+                        serde_json::json!({"pin-mode": pin, "search-sessions": search})
+                    );
+                    click("pin-mode", window, cx)?;
+                }
+                2 => {
+                    if !desktop.pin_mode {
+                        return Some(Err("Edit pins did not start pin editing".into()));
+                    }
+                    probe("session-pin-ses_test")?;
+                    desktop.inputs.get("sessions-search")?.set_text("carrier");
+                    click("search-sessions", window, cx)?;
+                }
+                _ => return desktop.searched.then_some(Ok(())),
+            }
+            phase += 1;
+            window.refresh();
+            None
+        },
+    )
+}
+
 pub fn landing_click_journey(viewport: Option<&str>) -> Result<(), String> {
     let mut clicked = false;
     run_click_journey(
@@ -4060,6 +4109,85 @@ pub fn first_send(viewport: Option<&str>) -> Result<(), String> {
                 return None;
             }
             Some(Ok(()))
+        },
+    )
+}
+
+const REFUSED_PROVIDER: &str = "refused";
+const REFUSED_MODEL: &str =
+    "Target model is unavailable. Refresh the model catalog and select an available model.";
+
+pub fn custom_model_journey(viewport: Option<&str>) -> Result<(), String> {
+    const EMPTY: &str = "Enter the provider ID and the model ID.";
+    let mut phase = 0;
+    run_click_journey(
+        viewport,
+        Scene::AtelierModel.state(),
+        "A typed provider and model ID reaches the Session as entered, and a refusal says why.",
+        |desktop| {
+            MIRROR_COMPOSER.set(false);
+            desktop.atelier_view = crate::atelier::View::Canvas;
+            let _ = desktop.sender.try_send(Action::CustomModel(false));
+        },
+        move |desktop, window, cx| {
+            let apply = |window: &mut Window, cx: &mut App| {
+                let [x, y, width, height] = probe("custom-model-apply")?;
+                click_at(window, cx, x + width / 2., y + height / 2.);
+                Some(())
+            };
+            match phase {
+                0 => apply(window, cx)?,
+                1 => {
+                    if desktop.notice() != Some(EMPTY) {
+                        return None;
+                    }
+                    if !desktop.custom_model || !desktop.state.model_changes.is_empty() {
+                        return Some(Err("An empty entry closed the form or was sent".into()));
+                    }
+                    desktop
+                        .inputs
+                        .get("custom-model-provider")?
+                        .set_text(REFUSED_PROVIDER);
+                    desktop
+                        .inputs
+                        .get("custom-model-id")?
+                        .set_text("  acme/code-9 ");
+                    apply(window, cx)?;
+                }
+                _ => {
+                    let change = desktop.state.model_changes.get(SESSION_ID)?;
+                    if desktop.pane != Pane::Transcript {
+                        return None;
+                    }
+                    let entered = ui::ModelChoice {
+                        identity: ui::ModelIdentity {
+                            id: "acme/code-9".into(),
+                            provider_id: REFUSED_PROVIDER.into(),
+                        },
+                        profile: None,
+                        variant: None,
+                    };
+                    if change.choice.as_ref() != Some(&entered) {
+                        return Some(Err(format!("Sent {:?}", change.choice)));
+                    }
+                    let footer = desktop.footer_facts().model.unwrap_or_default();
+                    return Some(
+                        if desktop.notice() == Some(REFUSED_MODEL)
+                            && footer.starts_with("Not applied · Retry:")
+                        {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "The refusal shows {:?} and {footer:?}",
+                                desktop.notice()
+                            ))
+                        },
+                    );
+                }
+            }
+            phase += 1;
+            window.refresh();
+            None
         },
     )
 }

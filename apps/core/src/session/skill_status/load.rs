@@ -393,6 +393,7 @@ impl Index {
 fn coverage(snapshot: &Snapshot, raw: &[u8]) -> Result<Option<i64>, Error> {
     Ok(snapshot
         .get::<ManifestTable>(raw)?
+        .filter(|blob| crate::session::model_history::authentic(blob, &blob.digest))
         .and_then(|blob| context_manifest::parse_manifest(blob.content.value()).ok())
         .and_then(|m| m.summary)
         .map(|s| s.covered_through.seq.get()))

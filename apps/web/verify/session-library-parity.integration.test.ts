@@ -253,6 +253,7 @@ const snapshotScript = `(() => {
       actions,
     }
   })
+  document.querySelector('.sessions-page__find > .sessions-page__more:not([open]) > summary')?.click()
   const pageText = document.querySelector('.sessions-page')?.textContent ?? ''
   return {
     h1: document.querySelector('h1.page-head__title')?.textContent?.trim() ?? '',
@@ -342,6 +343,7 @@ const setSearch = (value: string) =>
 
 const selectWorkspaceOption = (label: string) =>
   `(async () => {
+    document.querySelector('.sessions-page__find > .sessions-page__more:not([open]) > summary')?.click()
     const trigger = document.querySelector('.sessions-page__workspace-select button[aria-haspopup]')
     if (!trigger) throw new Error('Workspace selector trigger missing')
     trigger.click()

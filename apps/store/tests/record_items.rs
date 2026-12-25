@@ -196,6 +196,28 @@ fn one_unreadable_record_is_reported_in_place_and_its_neighbours_are_still_read(
             .collect::<Vec<_>>(),
         [Ok(1), Err(false), Ok(3)]
     );
+    let mut visited = Vec::new();
+    snapshot
+        .index_range_visit::<session::MessageTable>(
+            "session_message_session_seq_idx",
+            IndexQuery {
+                prefix: None,
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                after: None,
+                order: IndexOrder::Descending,
+                limit: usize::MAX,
+            },
+            |_, row| {
+                visited.push(row.map(|row| row.seq).map_err(|error| error.stops_start()));
+                Ok(match visited.len() {
+                    2 => std::ops::ControlFlow::Break(()),
+                    _ => std::ops::ControlFlow::Continue(()),
+                })
+            },
+        )
+        .unwrap();
+    assert_eq!(visited, [Ok(3), Err(false)]);
     drop(snapshot);
 
     let newest_first = |tx: &mut ycoding_store::Write<'_>| {

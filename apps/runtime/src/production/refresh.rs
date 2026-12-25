@@ -5,6 +5,7 @@ use std::{
 };
 use ycoding_core::{
     extension::SessionServices,
+    resources::account_connectors::chatgpt::FirstWait,
     resources::config::Entry,
     session::{run_coordinator, runner},
     ycoding_schema::location,
@@ -146,6 +147,8 @@ impl Drop for Lease {
     }
 }
 
+static FIRST_CONNECTOR_LIST: FirstWait = FirstWait::new();
+
 impl Factory {
     pub(super) fn refresh(
         &self,
@@ -159,70 +162,89 @@ impl Factory {
             let info = info.clone();
             let scope = scope.clone();
             Box::pin(async move {
-                ycoding_core::exec::spawn_blocking(move || {
-                    let scope = scope.upgrade().ok_or(run_coordinator::Error::Closed)?;
-                    let locations = locations.upgrade().ok_or(run_coordinator::Error::Closed)?;
-                    let published = locations.loaded_groups().iter().flatten().any(|services| {
-                        services.info.directory == scope.location.directory
-                            && services.info.workspace_id == scope.location.workspace_id
-                            && services.production.as_ref().is_some_and(|composed| {
-                                composed.generation == scope.generation
-                                    && Arc::ptr_eq(&composed.scope_view, &scope)
-                                    && !composed.closed.load(std::sync::atomic::Ordering::Acquire)
-                            })
-                    });
-                    if let Some((services, lease)) = scope.services(published)? {
-                        return Ok(runner::Refreshed {
-                            runner: services.runner,
-                            generate: services.generate,
-                            owner: lease,
-                        });
-                    }
-                    let current = locations
-                        .location(
-                            info.directory.as_lossless(),
-                            info.workspace_id.as_ref().map(|id| id.as_lossless()),
-                        )
-                        .map_err(|_| run_coordinator::Error::Closed)?;
-                    let composed = current
-                        .production
-                        .as_ref()
-                        .ok_or(run_coordinator::Error::Closed)?;
-                    let configuration = composed.configuration.snapshot().map_err(|_| {
-                        configuration_error("Location configuration could not be read")
-                    })?;
-                    if configuration.entries != composed.configuration.entries {
-                        let cause = crate::locations::ReloadCause {
-                            name: "configuration_changed_before_step",
-                            file: changed_source(
-                                &configuration.entries,
-                                &composed.configuration.entries,
-                            ),
-                        };
-                        locations
-                            .reload_changed_generation(&info, composed.generation, cause)
-                            .map_err(|_| {
-                                configuration_error("Location configuration could not be reloaded")
-                            })?;
-                    }
-                    let current = locations
-                        .location(
-                            info.directory.as_lossless(),
-                            info.workspace_id.as_ref().map(|id| id.as_lossless()),
-                        )
-                        .map_err(|_| run_coordinator::Error::Closed)?;
-                    let composed = current
-                        .production
-                        .as_ref()
-                        .ok_or(run_coordinator::Error::Closed)?;
-                    Ok(runner::Refreshed {
-                        runner: composed.runner.clone(),
-                        generate: composed.session_generate.clone(),
-                        owner: current,
-                    })
-                })
+                let (refreshed, connectors) = ycoding_core::exec::spawn_blocking(
+                    move || -> Result<_, run_coordinator::Error> {
+                        let scope = scope.upgrade().ok_or(run_coordinator::Error::Closed)?;
+                        let locations =
+                            locations.upgrade().ok_or(run_coordinator::Error::Closed)?;
+                        let published =
+                            locations.loaded_groups().iter().flatten().any(|services| {
+                                services.info.directory == scope.location.directory
+                                    && services.info.workspace_id == scope.location.workspace_id
+                                    && services.production.as_ref().is_some_and(|composed| {
+                                        composed.generation == scope.generation
+                                            && Arc::ptr_eq(&composed.scope_view, &scope)
+                                            && !composed
+                                                .closed
+                                                .load(std::sync::atomic::Ordering::Acquire)
+                                    })
+                            });
+                        if let Some((services, lease)) = scope.services(published)? {
+                            return Ok((
+                                runner::Refreshed {
+                                    runner: services.runner,
+                                    generate: services.generate,
+                                    owner: lease,
+                                },
+                                None,
+                            ));
+                        }
+                        let current = locations
+                            .location(
+                                info.directory.as_lossless(),
+                                info.workspace_id.as_ref().map(|id| id.as_lossless()),
+                            )
+                            .map_err(|_| run_coordinator::Error::Closed)?;
+                        let composed = current
+                            .production
+                            .as_ref()
+                            .ok_or(run_coordinator::Error::Closed)?;
+                        let configuration = composed.configuration.snapshot().map_err(|_| {
+                            configuration_error("Location configuration could not be read")
+                        })?;
+                        if configuration.entries != composed.configuration.entries {
+                            let cause = crate::locations::ReloadCause {
+                                name: "configuration_changed_before_step",
+                                file: changed_source(
+                                    &configuration.entries,
+                                    &composed.configuration.entries,
+                                ),
+                            };
+                            locations
+                                .reload_changed_generation(&info, composed.generation, cause)
+                                .map_err(|_| {
+                                    configuration_error(
+                                        "Location configuration could not be reloaded",
+                                    )
+                                })?;
+                        }
+                        let current = locations
+                            .location(
+                                info.directory.as_lossless(),
+                                info.workspace_id.as_ref().map(|id| id.as_lossless()),
+                            )
+                            .map_err(|_| run_coordinator::Error::Closed)?;
+                        let composed = current
+                            .production
+                            .as_ref()
+                            .ok_or(run_coordinator::Error::Closed)?;
+                        let connectors = composed.chatgpt_listing.clone();
+                        Ok((
+                            runner::Refreshed {
+                                runner: composed.runner.clone(),
+                                generate: composed.session_generate.clone(),
+                                owner: current,
+                            },
+                            Some(connectors),
+                        ))
+                    },
+                )
                 .await
-                .map_err(|_| run_coordinator::Error::Closed)?
+                .map_err(|_| run_coordinator::Error::Closed)??;
+                if let Some(connectors) = connectors {
+                    connectors.wait(&FIRST_CONNECTOR_LIST).await;
+                }
+                Ok(refreshed)
             })
         }))
     }

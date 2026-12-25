@@ -215,10 +215,6 @@ const toolNavigation: readonly RemoteMessageView[] = [
   ...new URLSearchParams(location.search).has("olderTools") ? longMessages("later", 50) : [],
 ]
 const [messages, setMessages] = createSignal(new URLSearchParams(location.search).has("sessionTools") ? toolNavigation : markdown ? markdownMessages : dotSteerMode ? dotSteerMessages : longMode ? longMessages("long", 150) : synthetic ? syntheticMessages(synthetic === "compacted") : fileChangesMode ? fileChangeMessages : costsMode ? costMessages : toolOutput === "long-lines" ? shellLayoutMessages : toolOutput !== null ? outputMessages : historyMode ? navigationMessages.slice(12) : imagesMode ? imageMessages : oversizedMode ? [{ kind: "oversized", id: "msg_big", projected: !pendingOversized, state: pendingOversized ? "pending" : "loading" }] as const : navigation ? navigationMessages : runningStep ? runningMessages : visibility ? visibilityMessages : notification ? notificationMessages : compactionMode ? compactionMessages : initial)
-const [compactionHistory, setCompactionHistory] = createSignal(compactionMode && compactionMode !== "old" ? {
-  data: [{ jobID: "cmp_old", trigger: "auto", status: "completed" as const, metrics: { ...compressionMetrics, inputTokens: 500, retainedTokens: 200 }, created: 2 }, { jobID: "cmp_live", trigger: "manual", status: "running" as const, created: 3 }],
-  truncated: compactionMode === "truncated", completedBefore: compactionMode === "truncated" ? 2 : 0, completedCount: compactionMode === "truncated" ? 3 : 1, totalSavedTokens: compactionMode === "truncated" ? 900 : 300,
-} : undefined)
 const [history, setHistory] = createSignal<{ readonly status: "idle" | "loading"; readonly before?: string }>(historyMode || longMode ? { status: "idle", before: "older" } : { status: "idle" })
 
 function syntheticMessages(compacted: boolean): readonly RemoteMessageView[] {
@@ -252,7 +248,7 @@ const store = createRemoteStore({
 })
 if (imagesMode) store.connect("dev_1")
 const fixtureState = { ...store.state(), activeSessionID: "ses_a", activeDeviceID: "dev_1", live: { sessionID: "ses_a", status: "live", verified: true } as const }
-const fixtureSnapshot = () => ({ ...fixtureState, history: history(), view: costsMode ? { ...createSessionView("ses_a"), messages: messages(), promptCosts: [costUnit("msg_cost_known", false), costUnit("msg_cost_partial", true)], promptCostState: "ready" as const } : fileChangesMode ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages(), capturedChanges } : compactionMode ? { ...createSessionView("ses_a"), compactionHistory: compactionHistory() } : fileChangeStatus() === "running" ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages() } : fixtureState.view })
+const fixtureSnapshot = () => ({ ...fixtureState, history: history(), view: costsMode ? { ...createSessionView("ses_a"), messages: messages(), promptCosts: [costUnit("msg_cost_known", false), costUnit("msg_cost_partial", true)], promptCostState: "ready" as const } : fileChangesMode ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages(), capturedChanges } : fileChangeStatus() === "running" ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages() } : fixtureState.view })
 Object.defineProperty(store, "container", { value: new Store(fixtureSnapshot()) })
 createRoot(() => createEffect(() => store.container.setState(() => fixtureSnapshot())))
 Object.defineProperty(store, "loadOlderMessages", { value: async () => {
@@ -273,10 +269,6 @@ if (fileChangesMode) Object.assign(window, { setFileChangeStatus: (status: Sessi
 } })
 if (compactionMode) Object.assign(window, { compactionUpdate: () => {
   setMessages((current) => current.map((message) => message.kind === "compaction" ? { ...message, id: "msg_compact", status: "completed", trigger: "manual", metrics: compressionMetrics } : message))
-  if (compactionMode !== "old") setCompactionHistory({ data: [
-    { jobID: "cmp_old", trigger: "auto", status: "completed", metrics: { ...compressionMetrics, inputTokens: 500, retainedTokens: 200 }, created: 2 },
-    { jobID: "cmp_live", trigger: "manual", status: "completed", metrics: compressionMetrics, created: 3 },
-  ], truncated: compactionMode === "truncated", completedBefore: compactionMode === "truncated" ? 2 : 0, completedCount: compactionMode === "truncated" ? 4 : 2, totalSavedTokens: compactionMode === "truncated" ? 1_500 : 900 })
 } })
 if (compactionMode) Object.assign(window, { compactionFail: () => {
   setMessages((current) => current.map((message) => message.kind === "compaction" ? { ...message, status: "failed", failureCode: "cancelled" } : message))

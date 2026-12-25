@@ -247,27 +247,23 @@ fn activity(builder: &mut Builder, app: &App) {
 fn running(builder: &mut Builder, app: &App) {
     let title = field(&app.transcript.info, "title").unwrap_or_default();
     let room = width(builder);
-    line(
-        builder,
-        &"▁▁▂▃▂▁▁▃▅▆▅▃▂▁▂▂▁▃▄▃▂▁▁"
-            .chars()
-            .take(room)
-            .collect::<String>(),
-        INFO,
-        false,
-    );
+    let (stars, sun) = sky(room);
+    let mut row = Canvas::new(builder.cols);
+    row.put(3, &stars, INFO, false);
+    row.put(3 + sun, "☀", WARNING, true);
+    builder.rows.push(row);
+    line(builder, &landscape(room), INFO, false);
     line(builder, &format!("YCODING / {title}"), SUCCESS, true);
-    let shells = app
-        .shells
-        .iter()
-        .filter(|shell| shell.status() == "running")
-        .count();
     line(
         builder,
         &format!(
-            "{} active tasks · {} subagents · {shells} shells",
-            app.subagents + shells,
-            app.subagents
+            "{} · {} · {}",
+            crate::sheet_view::noun(
+                &crate::composer::active_label(app, app.subagents),
+                "active task"
+            ),
+            crate::sheet_view::plural(app.subagents, "subagent"),
+            crate::sheet_view::noun(&crate::composer::running_label(app), "shell")
         ),
         TEXT,
         false,
@@ -279,6 +275,115 @@ fn running(builder: &mut Builder, app: &App) {
     builder.blank();
     link(builder, "View team", Command::Swarm);
     link(builder, "View projects", Command::Projects);
+}
+
+pub(crate) enum Summary {
+    Sky(String, usize),
+    Landscape(String),
+    Title(String),
+    Text(String),
+    Heading(String),
+    Detail(String),
+    Links,
+}
+
+pub(crate) fn live_summary(app: &App, width: usize) -> Vec<Summary> {
+    let now = app.presentation_time();
+    let tasks = subagent_page(app)
+        .map_or(&[][..], |page| page.tasks.as_slice())
+        .iter()
+        .filter(|task| live(task))
+        .collect::<Vec<_>>();
+    let shells = app
+        .shells
+        .iter()
+        .filter(|shell| shell.status() == "running")
+        .collect::<Vec<_>>();
+    let subagents = tasks.len().max(app.subagents);
+    if subagents + shells.len() == 0 {
+        return Vec::new();
+    }
+    let row = |label: &str, value: &str| {
+        let value = crate::terminal::safe(value);
+        let used = crate::terminal::cell_width(&value);
+        let label = crate::terminal::trim_cells(
+            &crate::terminal::safe(label),
+            width.saturating_sub(used + 1),
+        );
+        let gap = width.saturating_sub(crate::terminal::cell_width(&label) + used);
+        format!("{label}{}{value}", " ".repeat(gap))
+    };
+    let title = field(&app.transcript.info, "title").unwrap_or_default();
+    let (stars, sun) = sky(width);
+    let mut lines = vec![
+        Summary::Sky(stars, sun),
+        Summary::Landscape(landscape(width)),
+        Summary::Title(format!("YCODING / {}", crate::terminal::safe(title))),
+        Summary::Text(format!(
+            "{} · {} · {}",
+            crate::sheet_view::noun(
+                &crate::composer::active_label(app, subagents),
+                "active task"
+            ),
+            crate::sheet_view::plural(subagents, "subagent"),
+            crate::sheet_view::noun(&crate::composer::running_label(app), "shell")
+        )),
+        Summary::Links,
+    ];
+    if !tasks.is_empty() {
+        lines.push(Summary::Heading(row(
+            &format!("SUBAGENTS {}", tasks.len()),
+            "ELAPSED",
+        )));
+        for task in tasks {
+            let child = field(task, "sessionID").unwrap_or_default();
+            let name = field(task, "description").unwrap_or(child);
+            let owner = field(task, "agent").filter(|value| !value.is_empty());
+            let title = owner.map_or_else(|| name.to_owned(), |agent| format!("{agent} · {name}"));
+            lines.push(Summary::Text(row(&title, &age(task, now))));
+        }
+    }
+    if !shells.is_empty() {
+        lines.push(Summary::Heading(row(
+            &format!("SHELLS {}", crate::composer::running_label(app)),
+            "ELAPSED",
+        )));
+        for shell in shells {
+            lines.push(Summary::Text(row(
+                shell.command(),
+                &crate::shell::elapsed(&shell.info, now),
+            )));
+            lines.push(Summary::Detail(crate::terminal::safe(&shell.label)));
+        }
+    }
+    lines
+}
+
+fn sky(width: usize) -> (String, usize) {
+    let sun = width * 4 / 5;
+    let stars = "  ✦       ·     ✧          ·   "
+        .chars()
+        .cycle()
+        .take(width)
+        .enumerate()
+        .map(|(col, glyph)| if col.abs_diff(sun) <= 2 { ' ' } else { glyph })
+        .collect();
+    (stars, sun)
+}
+
+fn landscape(width: usize) -> String {
+    "▁▁▂▃▂▁▁▃▅▆▅▃▂▁▂▂▁▃▄▃▂▁▁"
+        .chars()
+        .cycle()
+        .take(width)
+        .collect()
+}
+
+fn live(task: &Value) -> bool {
+    matches!(
+        field(task, "state"),
+        Some("starting" | "running" | "waiting" | "cancelling" | "supervising")
+    )
 }
 
 fn tasks(builder: &mut Builder, app: &App) {
@@ -314,7 +419,7 @@ fn tasks(builder: &mut Builder, app: &App) {
     builder.blank();
     fitted(
         builder,
-        &format!("SHELLS {}", running.len()),
+        &format!("SHELLS {}", crate::composer::running_label(app)),
         "ELAPSED",
         INFO,
     );
@@ -334,11 +439,7 @@ fn age(task: &Value, now: u64) -> String {
     let Some(started) = task["time"]["created"].as_u64() else {
         return NOT_REPORTED.to_owned();
     };
-    let live = matches!(
-        field(task, "state"),
-        Some("starting" | "running" | "waiting" | "cancelling" | "supervising")
-    );
-    let end = if live {
+    let end = if live(task) {
         now
     } else {
         task["time"]["updated"].as_u64().unwrap_or(now)
@@ -457,6 +558,44 @@ fn review(builder: &mut Builder, app: &App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn running_work_is_summarised_with_elapsed_time_and_owner() {
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/tmp/ycoding/summary".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        assert!(super::live_summary(&app, 60).is_empty());
+        app.shells = vec![crate::shell::Shell {
+            id: "sh_one".into(),
+            owner: "ses_one".into(),
+            session: "Release plan".into(),
+            label: "Builder".into(),
+            location: None,
+            info: serde_json::json!({"command":"cargo test","status":"running"}),
+        }];
+        let text = super::live_summary(&app, 60)
+            .into_iter()
+            .filter_map(|line| match line {
+                super::Summary::Text(text)
+                | super::Summary::Heading(text)
+                | super::Summary::Detail(text) => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "1 active task · 0 subagents · 1 shell",
+            "SHELLS 1",
+            "cargo test",
+            "Builder",
+        ] {
+            assert!(text.contains(expected), "{expected}:\n{text}");
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -117,6 +117,7 @@ fn read(session: &str, message: &str) -> v5::SessionMessageRequest {
             session_id: text(session),
             message_id: text(message),
         },
+        query: None,
     }
 }
 

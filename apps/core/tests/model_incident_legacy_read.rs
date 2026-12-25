@@ -157,12 +157,15 @@ async fn a_stored_human_decision_is_read_as_client_and_the_row_stays_human() {
         .wait()
         .unwrap();
     let recent = Service::new(store.client())
-        .recent(RecentInput {
-            provider: provider::Id(s("openai")),
-            model: s("gpt"),
-            agent: None,
-            limit: None,
-        })
+        .recent(
+            RecentInput {
+                provider: provider::Id(s("openai")),
+                model: s("gpt"),
+                agent: None,
+                limit: None,
+            },
+            |_| std::future::ready(false),
+        )
         .await
         .unwrap();
     assert_eq!(

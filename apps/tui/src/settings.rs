@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(footer("Help").as_deref(), Some("⌃o h"));
         assert_eq!(footer("Switch session").as_deref(), Some("⌃o l"));
         assert_eq!(footer("Exit the app").as_deref(), Some("⌃o e"));
-        assert_eq!(footer("Pending prompts").as_deref(), Some("⌃o q"));
+        assert_eq!(footer("Pending prompts").as_deref(), Some("⌃o shift+q"));
         assert_eq!(footer("Pending decisions").as_deref(), Some("⌃o r"));
         app.modal = Modal::None;
 
@@ -694,7 +694,7 @@ mod tests {
             .collect::<Vec<_>>();
         for expected in [
             ("Switch session", "⌃x l"),
-            ("Exit the app", "⌃c, ⌃d"),
+            ("Exit the app", "⌃c, ⌃d, ⌃x q"),
             ("Toggle subagent picker", "↓, ⌃x ↓"),
             ("Model cycle reverse", "shift+f2"),
             ("Variant cycle", "⌃t"),
@@ -705,7 +705,6 @@ mod tests {
         assert_eq!(app.keymap.display("project_members"), "⌃x p");
         app.modal = Modal::None;
         assert!(matches!(app.react(Key::Ctrl('c'), size), Some(Next::None)));
-        assert!(matches!(app.react(Key::CtrlCPress, size), Some(Next::None)));
         assert!(app.react(Key::CtrlCPress, size).is_none());
     }
 
@@ -810,7 +809,7 @@ mod tests {
     #[test]
     fn a_settings_file_that_cannot_be_used_is_named_on_screen_and_kept() {
         let mut broken = vec![
-            Fixture::new("broken", Some("{ \"mouse\": false,")),
+            Fixture::new("broken-object", Some("{ \"mouse\": false,")),
             Fixture::new("not-an-object", Some("[1]")),
         ];
         let linked = Fixture::new("dangling", None);

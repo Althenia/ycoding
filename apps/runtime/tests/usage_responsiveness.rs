@@ -45,6 +45,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
                     continuation: "full".into(),
                     usage_reported: Some(1),
                     cache_read_reported: None,
+                    cache_write_reported: None,
                     timing: None,
                     cost: None,
                     tokens: Document::new(
@@ -108,6 +109,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
         let payload = match name {
             "usage.get" => v5::UsageGetRequest {}.encode_to_vec(),
             "usage.report" => v5::UsageReportRequest {
+                additions: None,
                 query: v5::SessionUsageReportQuery {
                     group: 1,
                     ..Default::default()
@@ -122,6 +124,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
             }
             .encode_to_vec(),
             _ => v5::SessionUsageReportRequest {
+                additions: None,
                 params: v5::SessionUsageReportRequestParams {
                     session_id: text("ses_get"),
                 },
@@ -290,6 +293,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
             operation_id: operation("usage.report").operation_id,
             scope: machine(),
             payload: v5::UsageReportRequest {
+                additions: None,
                 query: v5::SessionUsageReportQuery {
                     group: 1,
                     ..Default::default()

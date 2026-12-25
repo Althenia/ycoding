@@ -14,8 +14,8 @@ use ycoding_schema::{
 use ycoding_store::{
     Client, Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
     session::{
-        EventTable, InstructionStateTable, PendingTable, SessionTable, Task, TaskTable, Todo,
-        TodoStateTable, TodoTable,
+        EventTable, InstructionStateTable, PendingTable, Session, SessionTable, Task, TaskTable,
+        Todo, TodoStateTable, TodoTable,
     },
     tuple_key,
 };
@@ -149,6 +149,61 @@ pub fn capture(snapshot: &Snapshot, id: &session::Id) -> Result<DatabaseCapture,
 
 pub fn capture_in(tx: &mut Write<'_>, id: &session::Id) -> Result<DatabaseCapture, Error> {
     read(&mut Reader::Transaction(tx), id).map(|(capture, _)| capture)
+}
+
+/// Whether every listed source still has the state it had when `entries` were read.
+pub(super) fn unchanged_in(
+    tx: &mut Write<'_>,
+    id: &session::Id,
+    entries: &[ProtectedStateEntry],
+) -> Result<bool, Error> {
+    let owner = key(id.as_lossless());
+    let Some(session) = tx.get::<SessionTable>(&owner)? else {
+        return Ok(false);
+    };
+    let reader = &mut Reader::Transaction(tx);
+    let autonomy = current_autonomy(reader, id, &session)?;
+    for entry in entries {
+        let current = match entry.source {
+            ProtectedStateSource::Guardrails => continue,
+            ProtectedStateSource::Todos => (
+                reader
+                    .get::<TodoStateTable>(&owner)?
+                    .map_or(Ok(0), |state| revision(state.revision))?,
+                None,
+            ),
+            ProtectedStateSource::Goal => (
+                revision(session.autonomy_revision)?,
+                Some(digest(&goal_json(&autonomy))),
+            ),
+            ProtectedStateSource::Autonomy => (
+                revision(session.autonomy_revision)?,
+                Some(digest(&autonomy.encode())),
+            ),
+            ProtectedStateSource::Permissions => (
+                latest_sequence(reader, id, PERMISSION_EVENTS)?,
+                Some(digest(&permission_ceiling(&session)?.encode())),
+            ),
+            ProtectedStateSource::Instructions => {
+                (latest_sequence(reader, id, INSTRUCTION_EVENTS)?, None)
+            }
+            ProtectedStateSource::PendingWork => {
+                (latest_sequence(reader, id, PENDING_EVENTS)?, None)
+            }
+            ProtectedStateSource::Orchestration => {
+                (revision(session.orchestration_revision)?, None)
+            }
+        };
+        let read = i64::try_from(current.0).unwrap_or(i64::MAX);
+        if entry.revision.get() != read
+            || current
+                .1
+                .is_some_and(|digest| entry.digest.as_str() != Some(digest.as_str()))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub fn load<E>(
@@ -312,36 +367,9 @@ fn read(
     let pending_sequence = latest_sequence(reader, id, PENDING_EVENTS)?;
     let permission_sequence = latest_sequence(reader, id, PERMISSION_EVENTS)?;
 
-    let mut autonomy = autonomy::State::read(session.autonomy.as_ref());
-    let root_execution = {
-        let mut family_reader = match reader {
-            Reader::Snapshot(snapshot) => super::family::Reader::Snapshot(snapshot),
-            Reader::Transaction(tx) => super::family::Reader::Transaction(tx),
-        };
-        let root_id = super::family::root(&mut family_reader, id.as_lossless())?;
-        match root_id {
-            Some(root) if root != *id.as_lossless() => reader
-                .get::<SessionTable>(&key(&root))?
-                .and_then(|row| autonomy::State::read(row.autonomy.as_ref()).execution),
-            _ => autonomy.execution,
-        }
-    };
-    if let Some(mode) = root_execution {
-        autonomy.execution = Some(mode);
-    }
+    let autonomy = current_autonomy(reader, id, &session)?;
     let execution = autonomy.execution_mode();
-    let permission_ceiling = orchestration::inherit_permission_ceiling(
-        None,
-        session
-            .permission
-            .as_ref()
-            .map(|document| document.domain())
-            .transpose()?
-            .as_ref(),
-    );
-    let revision = |value: i64| {
-        u64::try_from(value).map_err(|_| Error::Rejected("negative live-state revision"))
-    };
+    let permission_ceiling = permission_ceiling(&session)?;
     let autonomy_revision = revision(session.autonomy_revision)?;
     let todo_digest = match &todo_state {
         Some(state) => state
@@ -450,6 +478,45 @@ fn read(
         },
         tasks,
     ))
+}
+
+fn revision(value: i64) -> Result<u64, Error> {
+    u64::try_from(value).map_err(|_| Error::Rejected("negative live-state revision"))
+}
+
+fn permission_ceiling(session: &Session) -> Result<Ruleset, Error> {
+    Ok(orchestration::inherit_permission_ceiling(
+        None,
+        session
+            .permission
+            .as_ref()
+            .map(|document| document.domain())
+            .transpose()?
+            .as_ref(),
+    ))
+}
+
+fn current_autonomy(
+    reader: &mut Reader<'_, '_>,
+    id: &session::Id,
+    session: &Session,
+) -> Result<autonomy::State, Error> {
+    let mut autonomy = autonomy::State::read(session.autonomy.as_ref());
+    let root = super::family::root(
+        &mut match reader {
+            Reader::Snapshot(snapshot) => super::family::Reader::Snapshot(snapshot),
+            Reader::Transaction(tx) => super::family::Reader::Transaction(tx),
+        },
+        id.as_lossless(),
+    )?;
+    if let Some(root) = root.filter(|root| root != id.as_lossless())
+        && let Some(mode) = reader
+            .get::<SessionTable>(&key(&root))?
+            .and_then(|row| autonomy::State::read(row.autonomy.as_ref()).execution)
+    {
+        autonomy.execution = Some(mode);
+    }
+    Ok(autonomy)
 }
 
 fn todo_item(todo: &Todo) -> Result<TodoItem, Error> {

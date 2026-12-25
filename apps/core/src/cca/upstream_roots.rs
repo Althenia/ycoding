@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, sync::OnceLock};
 
 mod bundled;
 mod certificate;
+#[cfg(target_os = "macos")]
 pub(crate) mod macos;
 pub(crate) mod platform;
 pub(crate) mod windows;

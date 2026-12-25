@@ -169,29 +169,17 @@ pub(super) fn render(
                 .into_any_element();
         }
         Read::Failed(error) => {
-            return body
-                .child(
-                    card(palette)
-                        .child(status_badge("Read failed", palette.danger_ink, palette))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(rgb(palette.danger_ink))
-                                .child(view::safe_text(error)),
-                        ),
-                )
-                .into_any_element();
+            return body.child(read_failed(error, palette)).into_any_element();
         }
         _ => {}
     }
 
     let Some(messages) = view::displayable(&state.chat.transcript, &state.connection) else {
         return body
-            .child(
-                card(palette)
-                    .child(status_badge("Offline", palette.warning_ink, palette))
-                    .child("Reconnect to inspect turns in the Prompt map."),
-            )
+            .child(offline_card(
+                "Reconnect to inspect turns in the Prompt map.",
+                palette,
+            ))
             .into_any_element();
     };
 
@@ -199,56 +187,25 @@ pub(super) fn render(
     let all_turns = collect_turns(messages);
     let turns = filter_turns(&all_turns, query);
 
-    body = body.child(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                shell::mono()
-                    .text_size(px(11.5))
-                    .text_color(rgb(palette.tertiary_ink))
-                    .child(format!(
-                        "{} of {} turn{} in loaded window",
-                        turns.len(),
-                        all_turns.len(),
-                        if all_turns.len() == 1 { "" } else { "s" }
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(buttons.action_id(
-                        "prompt-map-open-timeline".into(),
-                        "Timeline",
-                        true,
-                        Event::OpenTimeline,
-                    ))
-                    .child(buttons.action_id(
-                        "prompt-map-fork-session".into(),
-                        "Fork conversation",
-                        can_write,
-                        Event::Manage(ui::SessionManage::Fork),
-                    )),
-            ),
-    );
-
     if all_turns.is_empty() {
         body = body.child(card(palette).child("No user prompts in the loaded transcript window."));
     } else if turns.is_empty() {
         body = body.child(card(palette).child("No turns match the current filter."));
     } else {
         for turn in turns {
-            let mut meta = div().flex().flex_wrap().items_center().gap_2().child(
-                shell::mono()
-                    .text_size(px(11.5))
-                    .text_color(rgb(palette.current_ink))
-                    .child(format!("Turn {}", turn.index)),
-            );
+            let mut meta =
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(crate::gpui_view::says(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink)),
+                        gpui::Role::Label,
+                        format!("Turn {}", turn.index),
+                    ));
             if turn.streaming {
                 meta = meta.child(status_badge("Streaming", palette.current_ink, palette));
             }
@@ -262,26 +219,10 @@ pub(super) fn render(
             if turn.has_attachments {
                 meta = meta.child(status_badge("Attached", palette.secondary_ink, palette));
             }
-            let counts = format!(
-                "{} repl{} · {} tool{}",
-                turn.reply_count,
-                if turn.reply_count == 1 { "y" } else { "ies" },
-                turn.tool_count,
-                if turn.tool_count == 1 { "" } else { "s" },
-            );
             let mut actions = div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .child(buttons.primary_action_id(
-                    format!("prompt-map-focus-{}", turn.message_id),
-                    "Jump in Focus",
-                    true,
-                    Event::JumpTurn {
-                        message_id: turn.message_id.clone(),
-                        view: crate::atelier::View::Focus,
-                    },
-                ))
                 .child(buttons.action_id(
                     format!("prompt-map-board-{}", turn.message_id),
                     "Open in Board",
@@ -322,39 +263,51 @@ pub(super) fn render(
                 ));
             }
             body = body.child(
-                card(palette)
+                column()
                     .id(format!("prompt-map-turn-{}", turn.message_id))
                     .debug_selector({
                         let id = format!("prompt-map-turn-{}", turn.message_id);
                         move || id
                     })
+                    .gap_2()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(rgb(palette.divider))
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(meta)
+                            .child(crate::gpui_host::icons::icon(
+                                crate::gpui_host::icons::Icon::Map,
+                                16.,
+                                palette.current_ink,
+                            ))
                             .child(
-                                shell::mono()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(palette.tertiary_ink))
-                                    .child(counts),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .text_color(rgb(palette.ink))
-                            .child(view::safe_text(&turn.preview)),
-                    )
-                    .child(
-                        shell::mono()
-                            .text_size(px(11.))
-                            .text_color(rgb(palette.tertiary_ink))
-                            .child(view::safe_text(&turn.message_id)),
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(crate::gpui_view::says(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.ink)),
+                                        gpui::Role::Label,
+                                        view::safe_text(&turn.preview),
+                                    ))
+                                    .child(meta),
+                            )
+                            .child(buttons.action_id(
+                                format!("prompt-map-focus-{}", turn.message_id),
+                                "Jump in Focus",
+                                true,
+                                Event::JumpTurn {
+                                    message_id: turn.message_id.clone(),
+                                    view: crate::atelier::View::Focus,
+                                },
+                            )),
                     )
                     .child(actions),
             );
@@ -363,9 +316,21 @@ pub(super) fn render(
 
     body.child(
         div()
-            .text_size(px(11.5))
-            .text_color(rgb(palette.tertiary_ink))
-            .child("After jumping, return from the workspace header. Fork before prompt copies only earlier messages. Fork conversation copies all of it."),
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(buttons.action_id(
+                "prompt-map-fork-session".into(),
+                "Fork conversation",
+                can_write,
+                Event::Manage(ui::SessionManage::Fork),
+            ))
+            .child(buttons.action_id(
+                "prompt-map-open-timeline".into(),
+                "Timeline",
+                true,
+                Event::OpenTimeline,
+            )),
     )
     .into_any_element()
 }
@@ -521,5 +486,47 @@ mod tests {
         assert!(cx.debug_bounds("prompt-map-turn-u1").is_some());
         assert!(cx.debug_bounds("prompt-map-focus-u1").is_some());
         assert!(cx.debug_bounds("prompt-map-tools-u1").is_some());
+    }
+
+    #[gpui::test]
+    fn prompt_map_turns_are_heard_with_number_and_preview(cx: &mut gpui::TestAppContext) {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 9,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.connection.generation = 2;
+        state.chat.selected_session = Some("ses_1".into());
+        state.chat.transcript = Read::Ready(ui::AtRevision {
+            revision: 9,
+            value: vec![message("u1", true, "Fix fonts", Vec::new())],
+        });
+        struct View {
+            state: State,
+        }
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::gpui_view::spoken_log::take();
+                render(
+                    &self.state,
+                    "",
+                    None,
+                    true,
+                    &ToolControls {
+                        palette: presentation::shell_palette("dark", true),
+                        emit: Rc::new(|_| {}),
+                    },
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(move |_, _| View { state });
+        cx.run_until_parked();
+        let names = crate::gpui_view::spoken_log::names();
+        assert!(names.iter().any(|name| name == "Fix fonts"), "{names:?}");
+        assert!(
+            names.iter().any(|name| name.starts_with("Turn ")),
+            "{names:?}"
+        );
     }
 }

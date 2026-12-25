@@ -481,10 +481,18 @@ fn option_row(width: usize, grid: Grid, item: &Item, active: bool) -> Line {
     } else {
         grid.value.saturating_sub(9)
     };
-    cells.push((6, clip(&item.title, label_room), style(TEXT, bg, active)));
+    cells.push((
+        6,
+        terminal::trim_cells(&item.title, label_room),
+        style(TEXT, bg, active),
+    ));
     if !item.footer.is_empty() {
         let room = grid.right.saturating_sub(grid.value);
-        cells.push((grid.value, clip(&item.footer, room), style(TEXT, bg, true)));
+        cells.push((
+            grid.value,
+            terminal::trim_cells(&item.footer, room),
+            style(TEXT, bg, true),
+        ));
     }
     if let Some(description) = &item.description {
         let start = if item.footer.is_empty() {
@@ -493,7 +501,11 @@ fn option_row(width: usize, grid: Grid, item: &Item, active: bool) -> Line {
             (grid.value + terminal::cell_width(&item.footer) + 3).max(grid.description)
         };
         let room = grid.right.saturating_sub(start);
-        cells.push((start, clip(description, room), style(SUBDUED, bg, false)));
+        cells.push((
+            start,
+            terminal::trim_cells(description, room),
+            style(SUBDUED, bg, false),
+        ));
     }
     let mut line = row(width, cells);
     if active {
@@ -502,20 +514,6 @@ fn option_row(width: usize, grid: Grid, item: &Item, active: bool) -> Line {
         }
     }
     line
-}
-
-fn clip(text: &str, room: usize) -> String {
-    let mut used = 0;
-    let mut kept = String::new();
-    for part in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
-        let cells = terminal::cell_width(part);
-        if used + cells > room {
-            break;
-        }
-        used += cells;
-        kept.push_str(part);
-    }
-    kept
 }
 
 pub(crate) fn hint(text: &str) -> Vec<(String, ContentStyle)> {

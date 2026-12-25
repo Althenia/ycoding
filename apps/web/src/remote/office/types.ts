@@ -1,6 +1,6 @@
 export type OfficeStatus =
   | "unknown" | "idle" | "working" | "thinking" | "tool"
-  | "attention" | "compacting" | "interrupted" | "failed" | "offline" | "reconnecting"
+  | "attention" | "interrupted" | "failed" | "offline" | "reconnecting"
 
 export type OfficePreferences = {
   readonly version: 1
@@ -31,7 +31,6 @@ export type SelectedSession = {
   readonly requestCount: number
   readonly activeTool?: string
   readonly activity?: OfficeActivity
-  readonly compacting: boolean
   readonly thinking: boolean
   readonly assistantExcerpt?: string
   readonly unknownOutcome: boolean

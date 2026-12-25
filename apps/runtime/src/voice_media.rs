@@ -36,6 +36,17 @@ pub(crate) struct Registry {
     epochs: Mutex<Epochs>,
 }
 
+impl Registry {
+    pub(crate) fn active(&self) -> bool {
+        !self
+            .epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            .is_empty()
+    }
+}
+
 impl Core {
     pub fn register_voice_handler(&self, handler: Arc<dyn VoiceHandler>) -> Result<(), VoiceError> {
         self.voice_media

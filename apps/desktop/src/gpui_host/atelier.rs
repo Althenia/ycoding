@@ -1,4 +1,5 @@
 use std::{cell::Cell, collections::HashSet};
+use ycoding_client::transcript::Place;
 
 use gpui::{Bounds, Pixels, SharedString, Stateful, canvas as drawing, point};
 
@@ -109,7 +110,7 @@ impl Desktop {
             .and_then(|key| key.current(state).map(|item| (key, item)));
         let older = state.chat.transcript_pages.as_ref().filter(|history| {
             state.chat.selected_session.as_deref() == Some(history.page.session.as_str())
-                && history.page.before.is_some()
+                && (history.page.before.is_some() || history.page.gap.is_some())
                 && matches!(&state.chat.transcript, Read::Ready(read) if read.revision == history.revision)
         });
         let mut pending = revision
@@ -146,7 +147,7 @@ impl Desktop {
                     owner: item.owner_session_id.clone(),
                 })
                 .collect(),
-            older_history: older.is_some(),
+            older_history: older.is_some_and(|history| history.page.before.is_some()),
             picked: None,
             live: self.live_sheet(),
         };
@@ -159,20 +160,33 @@ impl Desktop {
             } else {
                 "Older history"
             };
-            if enabled && let Some(cursor) = &history.page.before {
-                self.button(
-                    "atelier-older",
-                    label,
-                    None,
-                    Action::Intent(Intent::MoreTranscript {
-                        revision: history.revision,
-                        session_id: history.page.session.clone(),
-                        cursor: cursor.clone(),
-                    }),
-                )
-            } else {
-                gpui_view::disabled_button("atelier-older".into(), label, label.into())
-            }
+            let page = &history.page;
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(page.before.as_ref().map(|cursor| {
+                    if enabled {
+                        self.button(
+                            "atelier-older",
+                            label,
+                            None,
+                            Action::Intent(history.read(Place::Before(cursor.clone()))),
+                        )
+                    } else {
+                        gpui_view::disabled_button("atelier-older".into(), label, label.into())
+                    }
+                }))
+                .when(enabled && page.paged && page.before.is_some(), |row| {
+                    row.child(self.button(
+                        "atelier-first",
+                        "First messages",
+                        None,
+                        Action::Intent(history.read(Place::Oldest)),
+                    ))
+                })
+                .children(gpui_view::history_gap(state, &submit))
         });
         let measured = self.atelier_floating.clone();
         let floating = measured.get();
@@ -1551,6 +1565,7 @@ impl Desktop {
                             inspectable.then_some(inspected),
                             activate,
                         )
+                        .aria_description(gpui_view::said(sheet_words(&placed.sheet, unit)))
                         .track_focus(focus)
                         .w_full()
                         .min_w_0()
@@ -1772,6 +1787,44 @@ fn sheet_label(placed: &Placed, unit: &atelier::Unit) -> String {
         Sheet::Gate(gate) => format!("Review {}", view::safe_text(&gate.title)),
         Sheet::Live(live) => format!("Open live control · {}", live.title),
     }
+}
+
+fn sheet_words(sheet: &Sheet, unit: &atelier::Unit) -> String {
+    let mut words = Vec::new();
+    match sheet {
+        Sheet::Prompt => words.extend(unit.prompt.clone()),
+        Sheet::Agent => {
+            words.push(format!("{:?}", unit.status));
+            words.extend(unit.answer.clone());
+            words.extend(unit.failure().map(str::to_owned));
+        }
+        Sheet::Subagent(child) => {
+            words.push(child.status.clone());
+            words.extend(child.progress.clone());
+        }
+        Sheet::Diff {
+            files,
+            additions,
+            deletions,
+            excerpt,
+            ..
+        } => {
+            words.push(format!("+{additions} −{deletions}"));
+            words.extend(files.iter().map(|file| file.path.clone()));
+            words.extend(excerpt.iter().map(|change| change.text.clone()));
+        }
+        Sheet::Gate(gate) => words.push(gate.title.clone()),
+        Sheet::Live(live) => {
+            words.push(live.state.to_string());
+            words.extend(live.step.clone());
+            words.extend(live.outcome.clone());
+            if live.decisions > 0 {
+                words.push("Decision waiting on this Mac".into());
+            }
+        }
+        Sheet::More(_) | Sheet::Shells { .. } => {}
+    }
+    view::safe_text(&words.join("\n"))
 }
 
 fn gate_header(gate: &Gate, palette: ShellPalette) -> Div {
@@ -3081,5 +3134,32 @@ mod tests {
         assert_eq!(super::super::motion::breath(0.), 0.);
         assert!((super::super::motion::breath(0.5) - 1.).abs() < 1e-6);
         assert!(super::super::motion::breath(1.).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+
+    #[test]
+    fn a_board_sheet_is_described_by_the_prompt_and_answer_it_draws() {
+        let mut unit = atelier::units(
+            &[ui::Message {
+                id: "prompt".into(),
+                created: 1,
+                streaming: false,
+                author: "You".into(),
+                text: "Check the layout".into(),
+                from_user: true,
+                delivery: ui::DeliveryStatus::Read,
+                parts: Vec::new(),
+                rating: None,
+            }],
+            true,
+        )
+        .remove(0);
+        unit.answer = Some("The sidebar overlaps the composer".into());
+        assert!(sheet_words(&Sheet::Prompt, &unit).contains("Check the layout"));
+        assert!(sheet_words(&Sheet::Agent, &unit).contains("The sidebar overlaps the composer"));
     }
 }

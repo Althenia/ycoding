@@ -333,8 +333,8 @@ async fn shared_context_provenance_is_internal_and_retries_keep_the_first_admiss
                 .await
                 .unwrap();
         } else if phase == 2 {
-            // Exercise the supported retention boundary, including a completed
-            // local compaction and its persisted manifest/checkpoint coverage.
+            // Exercise a store whose covered rows an earlier version removed after
+            // a completed local compaction.
             let client = store.client();
             let session = session_id.as_lossless().as_str().unwrap();
             checkpoint::session(&client, session);
@@ -356,11 +356,7 @@ async fn shared_context_provenance_is_internal_and_retries_keep_the_first_admiss
             )
             .await;
             assert!(execution.active().is_empty());
-            let pruned = service
-                .prune_compacted(session_id, 110, Vec::new)
-                .await
-                .unwrap();
-            assert!(pruned.messages > 0);
+            checkpoint::remove_covered(&client, session, checkpoint::seq(&client, &boundary));
             let input_id = session_message::Id::new("msg_internal_shared").unwrap();
             assert!(service.pending(&input_id).unwrap().is_none());
             assert!(service.message(&input_id).unwrap().is_none());

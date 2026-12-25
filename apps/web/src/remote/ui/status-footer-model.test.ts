@@ -44,6 +44,8 @@ describe("status footer items", () => {
     expect(counts({ ...page, shells: rows, shellTruncated: false })).toEqual(["subagents 7", "shells 1"])
     expect(counts({ ...page, shells: [] })).toEqual(["subagents 7"])
     expect(counts({ ...page, shells: rows, shellTruncated: true })).toEqual(["subagents 7", "shells 1+"])
+    expect(counts({ ...page, shells: rows, shellTruncated: true, shellRunningTruncated: false })).toEqual(["subagents 7", "shells 1"])
+    expect(counts({ ...page, shells: rows, shellTruncated: true, shellRunningTruncated: true })).toEqual(["subagents 7", "shells 1+"])
     expect(counts({ ...page, activeTotal: undefined, shells: [] })).toEqual(["subagents 1+"])
     expect(counts({ ...page, activeTotal: undefined, next: undefined, tasks: [], shells: [] })).toEqual([])
   })
@@ -91,13 +93,15 @@ describe("status footer items", () => {
     expect(items.find((item) => item.key === "goal")).toEqual({ key: "goal", text: "Goal 3", tone: "accent" })
   })
 
-  test("a missing cache ratio omits the cache meter, never zero, and a reported one is a whole percent", () => {
+  test("a missing cache ratio reads not reported, never zero, and a reported one is a whole percent", () => {
     const contextWindow = { model, used: 42_000, limit: 100_000 }
     const unreported = footerStatus(session({ model, contextWindow }), undefined)
     expect(unreported.meters).toEqual([
       { key: "context", text: "ctx 42%", tone: "success" },
     ])
     expect(unreported.meters.map((item) => item.text).join(" ")).not.toMatch(/cache 0%/)
+    const silent = footerStatus(session({ model, contextWindow: { ...contextWindow, stepDiagnostics: { uncachedInput: 10, output: 5, reasoning: 0 } } }), undefined)
+    expect(silent.meters.find((item) => item.key === "cache")).toEqual({ key: "cache", text: "cache not reported", tone: "label" })
     const reported = footerStatus(session({ model, contextWindow: { ...contextWindow, stepDiagnostics: { uncachedInput: 10, output: 5, reasoning: 0, hitRatio: 0.876 } } }), undefined)
     expect(reported.meters.find((item) => item.key === "cache")).toEqual({ key: "cache", text: "cache 88%", tone: "accent" })
     expect(footerStatus(undefined, undefined).meters).toEqual([])

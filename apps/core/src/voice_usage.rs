@@ -102,6 +102,7 @@ pub async fn record(
                     continuation: "full",
                     attempts: 1,
                     cache_read_reported: cache.map(|_| true),
+                    cache_write_reported: None,
                     usage_reported: usage::reported(Some(&report)),
                     timing: None,
                     cost: None,

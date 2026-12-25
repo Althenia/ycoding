@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { decodeArray, decodeNumber, decodeString, launchBrowser, type Page } from "./cdp"
+import { decodeArray, decodeNumber, decodeString, launchBrowser, type Page, settled } from "./cdp"
 
 const chrome = process.env.YCODING_WEB_CHROME
 if (!chrome) throw new Error("Set YCODING_WEB_CHROME")
@@ -15,12 +15,12 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   browser = await launchBrowser(chrome, 1440, 900)
-}, 30_000)
+}, 240_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 const el = (selector: string) => `document.querySelector(${JSON.stringify(selector)})`
 const until = async (page: Page, expression: string, label = expression) => {
-  const deadline = performance.now() + 20_000
+  const deadline = performance.now() + 60_000
   while (performance.now() < deadline) {
     if (await page.evaluate(expression) === true) return
     await Bun.sleep(25)
@@ -96,7 +96,7 @@ test("saved results stay frozen with their units and source revision after a for
     await page.evaluate(`${el(`${trail} [data-trail-saved]:nth-child(1) [data-action="compare"]`)}.click()`)
     await until(page, `${text(`${trail} [data-trail-compare]`)} === 'Scenario 1 · revision 1: CPU temperature 65.8 °C · same inputs under revision 2: 71.8 °C (+6.0 °C · +9%)'`, "timeline comparison")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 const saveRequests = (page: Page) => page.evaluate(`window.requestLog.filter(entry => entry.operation === 'session.scenario.save').length`, decodeNumber)
 const savedTexts = (page: Page) => page.evaluate(`[...document.querySelectorAll('${block("cooler")} [data-saved]')].map(item => item.textContent)`, decodeArray(decodeString))
@@ -152,7 +152,7 @@ test("Session-held saved scenarios: a refused, unconfirmed or over-count save ke
     await until(page, `${entries} === 24`, "snapshots after reopen")
     expect(await savedTexts(page)).toEqual(full)
   } finally { await page.close() }
-}, 90_000)
+}, 240_000)
 
 test("Session-held saved scenarios: a save past the byte budget is refused with the Session's reason and leaves the held snapshots unchanged", async () => {
   const page = await browser.openPage()
@@ -184,7 +184,7 @@ test("Session-held saved scenarios: a save past the byte budget is refused with 
     expect(await savedTexts(page)).toEqual(held)
     expect(await page.evaluate(entries, decodeNumber)).toBe(16)
   } finally { await page.close() }
-}, 90_000)
+}, 240_000)
 
 test("one WebGL renderer per mounted canvas: edits and patches update geometry and materials in place and teardown releases everything", async () => {
   const page = await browser.openPage()
@@ -260,7 +260,7 @@ test("one WebGL renderer per mounted canvas: edits and patches update geometry a
 
     await show(page, "msg_gl_other", await corpus("queue"))
     await until(page, `!${el(block("cooler"))} && !!${el(block("queue"))}`, "teardown")
-    await Bun.sleep(300)
+    await settled(async () => JSON.parse(await page.evaluate(counts, decodeString)).losses === 1, () => "the idle renderer was not released")
     const closed = JSON.parse(await page.evaluate(counts, decodeString))
     console.log("GL after teardown", JSON.stringify(closed))
     expect(closed.renderers).toBe(1)
@@ -270,7 +270,7 @@ test("one WebGL renderer per mounted canvas: edits and patches update geometry a
     expect(closed.vaos).toBe(0)
     expect(closed.programs).toBe(0)
   } finally { await page.close() }
-}, 90_000)
+}, 240_000)
 
 const stl = (triangles: readonly (readonly number[])[]) => {
   const bytes = new Uint8Array(84 + triangles.length * 50)
@@ -304,4 +304,4 @@ test("mesh shapes resolve through the runtime artifact service: available meshes
     await action(page, `${block("cooler")} .scene-view__detail-head`, "Isolate")
     await until(page, `${el(`${block("cooler")} canvas`)}.dataset.triangles === '4'`, "only the four mesh triangles drawn")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)

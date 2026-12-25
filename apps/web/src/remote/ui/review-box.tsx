@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, 
 import { Icon, type IconName } from "../../ui/icon"
 import { useRemote } from "../context"
 import type { FormAnswerView, ReviewItemView, ReviewReason, SessionView } from "../projection"
-import { permissionDisplay } from "../projection"
+import { permissionDisplay, toolSummary } from "../projection"
 import type { ReviewDecision } from "../store"
 import { SkillConflict } from "./skill-conflict"
 import { WaitingRequests } from "./pending-decisions"
@@ -12,7 +12,7 @@ import { TeamAnswerForm } from "./subagent-bar"
 import { onScreenEvent } from "./intelligent/screen-events"
 import { parseScreenHash } from "./screen-index-model"
 import { createDocumentVisibility } from "./visibility"
-import { formatElapsed } from "./team-model"
+import { formatElapsed, readableSessionTitle } from "./team-model"
 import { DecisionProvenance, GuardrailDecisionRows } from "./decision-grades"
 import { escalationText, type GuardrailDecisionView } from "../decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
@@ -219,7 +219,7 @@ export function ReviewBox(props: {
                 <Icon class="review-box__icon" name={kindIcon[entry().kind]} size={18} />
                 <span class="visually-hidden">{kindLabel[entry().kind]}: </span>
                 <strong>{reviewSummary(entry())}</strong>
-                <span>{attribution(entry())} · Waiting {formatElapsed(entry().created, now())}</span>
+                <span>{attribution(entry())} · {reviewAge(entry().created, now())}</span>
               </button>
             </li>}</Show>
           }}</For></ul>
@@ -322,7 +322,6 @@ export function TeamReviewPage(props: {
         <Show when={items().length > 0}><span class="request__note">{items().length} waiting</span></Show>
       </div>
       <Show when={hasSession()} fallback={<p role="status">Select a Session to inspect pending review items.</p>}>
-        <SkillConflict />
         <Show when={failed()}><p class="request__note" role="alert">Review items could not be loaded. <button type="button" class="button button--secondary button--small" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
         <Show when={props.review() === undefined}><p role="status">Gathering what needs you…</p></Show>
         <Show when={props.review()?.status === "unsupported"}><p role="status">Review is unavailable on this machine.</p></Show>
@@ -332,9 +331,10 @@ export function TeamReviewPage(props: {
             const item = () => items().find((entry) => entry.itemID === id)
             return <Show when={item()}>{entry => <li>
               <button type="button" data-review-row={id} aria-pressed={selected() === id} onKeyDown={event => handleListKeyDown(event, index())} onClick={() => openRow(id, index())}>
-                <strong>{kindLabel[entry().kind]}</strong>
-                <span>{attribution(entry())} · Waiting {formatElapsed(entry().created, now())}</span>
-                <span>{reviewSummary(entry())}</span>
+                <Icon class="review-box__icon" name={kindIcon[entry().kind]} size={18} />
+                <span class="visually-hidden">{kindLabel[entry().kind]}: </span>
+                <strong>{reviewSummary(entry())}</strong>
+                <span>{attribution(entry())} · {reviewAge(entry().created, now())}</span>
               </button>
             </li>}</Show>
           }}</For></ul>
@@ -347,6 +347,7 @@ export function TeamReviewPage(props: {
             <Show when={!selected() && items().length > 0}><p>Select an item to review.</p></Show>
           </div>
         </div>
+        <details class="preferences__more"><summary>More</summary><SkillConflict /></details>
       </Show>
     </section>
   )
@@ -372,6 +373,26 @@ export function DecisionHistoryPage(props: {
     : remote.state().view?.id === remote.state().activeSessionID
       ? remote.state().view?.guardrailDecisions
       : undefined
+  const messages = createMemo(() => {
+    const view = remote.state().view
+    return new Map(view?.id === remote.state().activeSessionID ? view?.messages.map(message => [message.id, message] as const) : [])
+  })
+  const sessionLabel = createMemo(() => {
+    const state = remote.state()
+    const title = state.sessions.find(session => session.id === state.activeSessionID)?.title
+    return title ? readableSessionTitle(title) : "This Session"
+  })
+  const describeDecision = (decision: GuardrailDecisionView) => {
+    const origin = decision.source
+    const message = origin?.type === "tool" && decision.sessionID === remote.state().activeSessionID ? messages().get(origin.messageID) : undefined
+    const tool = message?.kind === "assistant" && origin?.type === "tool"
+      ? message.parts.find(part => part.kind === "tool" && part.callID === origin.callID)
+      : undefined
+    return {
+      action: tool?.kind === "tool" ? toolSummary(tool) : origin?.type === "external" ? "External invocation" : undefined,
+      source: sessionLabel(),
+    }
+  }
   const automaticCount = createMemo(() => filterDecisionHistory(outcomes() ?? [], "automatic").length)
   const manualCount = createMemo(() => filterDecisionHistory(outcomes() ?? [], "manual").length)
   const filtered = createMemo(() => filterDecisionHistory(outcomes() ?? [], filter()))
@@ -381,7 +402,7 @@ export function DecisionHistoryPage(props: {
         <p class="request__note">Guardrail decisions for this Session</p>
         <Show when={outcomes() !== undefined} fallback={<p role="status">Guardrail decisions have not been read yet.</p>}>
           <Show when={filtered().length > 0} fallback={<p>{outcomes()!.length === 0 ? "No recorded guardrail decisions." : `No ${filter()} guardrail decisions.`}</p>}>
-            <GuardrailDecisionRows decisions={filtered()} list />
+            <GuardrailDecisionRows decisions={filtered()} list describe={describeDecision} />
           </Show>
         </Show>
       </Show>
@@ -514,12 +535,12 @@ export function ReviewItemCard(props: {
       <dl class="request__fields">
         <dt>Session</dt><dd><button type="button" class="button button--ghost button--small" onClick={() => props.onOpenSession(props.item().sessionID)}>{attribution(props.item())}</button></dd>
         <dt>Reason</dt><dd>{reasonLabel[props.item().reason]}</dd>
-        <Show when={item().tools.length > 0}><dt>Tools</dt><dd><For each={item().tools}>{(tool) => <p class="request__tool-line" data-recovery-tool><code>{tool.name}</code><span> · call </span><code>{tool.callID}</code><span> · message </span><code>{tool.messageID}</code></p>}</For></dd></Show>
+        <Show when={item().tools.length > 0}><dt>Tools</dt><dd><For each={item().tools}>{(tool) => <p class="request__tool-line" data-recovery-tool><code>{tool.name}</code><span data-detail> · call <code>{tool.callID}</code></span></p>}</For></dd></Show>
       </dl>
       <p class="request__note">This subagent was working when the service restarted. These tool calls may or may not have finished, so their results are unknown. Continue resumes it; Stop leaves it stopped, and you can still Continue it later from Team.</p>
       <div class="request__footer"><div class="request__actions">
-        <button type="button" class="button button--ghost button--small" disabled={busy()} onClick={() => decide({ kind: "recovery", choice: "continue" })}>Continue</button>
-        <button type="button" class="button button--ghost button--small" disabled={busy()} onClick={() => decide({ kind: "recovery", choice: "stop" })}>Stop</button>
+        <button type="button" class="button button--primary button--small" disabled={busy()} onClick={() => decide({ kind: "recovery", choice: "continue" })}>Continue</button>
+        <button type="button" class="button button--secondary button--small" disabled={busy()} onClick={() => decide({ kind: "recovery", choice: "stop" })}>Stop</button>
       </div></div>
     </>}</Show>
     <Show when={mutation()}>{(entry) => <p class="request__note" role={entry().state === "sending" ? "status" : "alert"}>{entry().state === "sending" ? "Sending your decision…" : entry().detail}</p>}</Show>
@@ -561,6 +582,10 @@ const reasonLabel: Readonly<Record<ReviewReason, string>> = {
   defer_entry: "Pending when the family entered defer",
   sleep_entry: "Pending when the family entered defer",
   restart: "The service restarted while this subagent was working",
+}
+
+export function reviewAge(created: number, now: number) {
+  return created > 0 ? `Waiting ${formatElapsed(created, now)}` : "Age: Not reported"
 }
 
 function attribution(item: ReviewItemView) {

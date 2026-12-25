@@ -237,6 +237,7 @@ async fn retrieval_scenarios_reject_noise_handle_empty_and_stale_and_preserve_pr
     let recall = Context {
         memory: service.clone(),
         permissions: fixture.authority.permissions(),
+        ranking: None,
     };
 
     let mut base = llm::Request::new(llm::Model {
@@ -362,4 +363,45 @@ async fn retrieval_scenarios_reject_noise_handle_empty_and_stale_and_preserve_pr
     let (_, _, _, wire_b) = run_recall(&recall, &session, &base, "OAUTH_REFRESH_TTL").await;
     assert_eq!(wire_a, wire_b);
     fixture.cleanup();
+}
+
+#[test]
+fn shipped_instructions_start_model_runs_only_when_the_user_asks_for_them() {
+    let rule = "Start an evaluation, test session, grader or A/B run on a model only when the user asks for it in this request";
+    let shipped = [
+        ("base.md", BASE_PROMPT),
+        ("project.md", prompts::PROJECT),
+        ("main.md", prompts::MAIN),
+        ("child.md", prompts::CHILD),
+        (
+            "autonomous.md",
+            include_str!("../src/resources/command/commands/dev/autonomous.md"),
+        ),
+        (
+            "learn.md",
+            include_str!("../src/resources/command/commands/learn.md"),
+        ),
+    ];
+    for (name, text) in &shipped[..2] {
+        assert!(text.contains(rule), "{name} must state the rule");
+    }
+    assert!(prompts::MAIN.contains("Only when the user asks for live runs in this request"));
+    assert!(prompts::CHILD.contains("start no Session or model run"));
+    for (name, text) in shipped {
+        for order in [
+            "an A/B run, one commit",
+            "give evaluators",
+            "have evaluators",
+            "Then run the affected scenarios once",
+            "may evaluate each revision",
+            "evaluation only",
+            "Delegate only evaluation",
+            "rerun both tasks",
+        ] {
+            assert!(
+                !text.contains(order),
+                "{name} still orders model runs: {order}"
+            );
+        }
+    }
 }

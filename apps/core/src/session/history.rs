@@ -1,18 +1,24 @@
 use super::{
-    history_pruning::{Floor, checkpoint_message, retained_floor},
+    history_pruning::{ContextFloor, checkpoint_message, context_floor},
     info, key,
     model_history::Plan,
+    readable::{Needle, Part},
     store::Service,
-    transcript,
+    transcript::{self, Place},
 };
-use std::{borrow::Borrow, collections::BTreeSet, ops::Bound};
+use std::{
+    borrow::Borrow,
+    collections::BTreeSet,
+    ops::{Bound, ControlFlow, Range},
+    sync::Arc,
+};
 use ycoding_schema::{
     DomainDecode, JsonValue, LosslessString, session,
     session_cache_diagnostics::{GenerationLive, GenerationSpeedHistory},
     session_message,
 };
 use ycoding_store::{
-    Error, IndexCursor, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot,
+    Client, Error, IndexCursor, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot,
     analytics::operations::{Metric, Outcome, record},
     session::{self as tables, EventTable, Message, MessageTable, SessionTable},
     tuple_key,
@@ -20,6 +26,7 @@ use ycoding_store::{
 
 const OBSERVATION_PAGE: usize = 100;
 const OBSERVATION_SOURCES: usize = 3;
+const ROWS_PER_SNAPSHOT: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
@@ -37,29 +44,66 @@ pub struct Entry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionSnapshot {
     pub session: session::Info,
-    pub messages: Vec<session_message::Info>,
+    pub messages: Vec<Arc<session_message::Info>>,
     pub before: Option<String>,
+    pub after: Option<String>,
     pub cursors: Vec<String>,
     pub revisions: Vec<String>,
     pub watermark: Option<i64>,
     pub generation_speed: Option<GenerationSpeedHistory>,
+    focus: usize,
 }
 
 impl SessionSnapshot {
-    pub fn retain_newest(&mut self, limit: usize) {
-        let start = self.messages.len().saturating_sub(limit);
-        if start > 0 && limit > 0 {
+    /// Keeps `limit` messages next to the place the caller asked for and returns their former range.
+    pub fn shrink(&mut self, limit: usize) -> Range<usize> {
+        let (length, limit) = (self.messages.len(), limit.max(1));
+        let start = self
+            .focus
+            .saturating_sub(limit / 2)
+            .min(length.saturating_sub(limit));
+        let end = (start + limit).min(length);
+        if start > 0 {
             self.before = Some(self.cursors[start].clone());
-            self.messages.drain(..start);
-            self.cursors.drain(..start);
-            self.revisions.drain(..start);
         }
+        if end < length {
+            self.after = Some(self.cursors[end - 1].clone());
+        }
+        fn keep<T>(rows: &mut Vec<T>, range: &Range<usize>) {
+            rows.truncate(range.end);
+            rows.drain(..range.start);
+        }
+        let range = start..end;
+        keep(&mut self.messages, &range);
+        keep(&mut self.cursors, &range);
+        keep(&mut self.revisions, &range);
+        self.focus = self.focus.saturating_sub(start);
+        range
+    }
+}
+
+/// Where in a Session's history a page is read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Position {
+    #[default]
+    Newest,
+    Oldest,
+    Before(String),
+    After(String),
+    Around(session_message::Id),
+}
+
+impl From<Option<&str>> for Position {
+    fn from(before: Option<&str>) -> Self {
+        before.map_or(Self::Newest, |cursor| Self::Before(cursor.into()))
     }
 }
 
 pub struct SnapshotHeadRequest<'a> {
     pub known: &'a LosslessString,
     pub source_epoch: &'a str,
+    /// Encoded bytes the page and one of its rows may take. Another limit is another page.
+    pub bounds: (u64, u64),
 }
 
 pub struct SnapshotHead {
@@ -71,6 +115,39 @@ struct WindowEntries<T> {
     entries: Vec<T>,
     before: Option<String>,
     cursors: Vec<String>,
+}
+
+/// Bytes of an excerpt the model reads at once.
+const EXCERPT_BYTES: u64 = 8 * 1024;
+const EXCERPT_BEFORE_MATCH: u64 = 1024;
+
+/// Which piece of earlier history the model asks for.
+pub enum Earlier {
+    /// The newest message that holds this text, before a message or cursor.
+    Search(String, Option<String>),
+    /// The text of one message from this byte on.
+    At(session_message::Id, u64),
+}
+
+#[derive(Default)]
+pub struct Excerpt {
+    pub piece: Option<Piece>,
+    /// Where the same search goes on.
+    pub before: Option<LosslessString>,
+}
+
+pub struct Piece {
+    pub message: session_message::Id,
+    pub role: LosslessString,
+    pub created: i64,
+    pub found: Option<u64>,
+    pub part: Part,
+}
+
+/// What a snapshot is asked for: a page of messages, or the Session state alone.
+enum Read {
+    Page(Place),
+    State,
 }
 
 fn snapshot_session(snapshot: &Snapshot, id: &session::Id) -> Result<tables::Session, Error> {
@@ -87,15 +164,37 @@ fn snapshot_watermark(snapshot: &Snapshot, id: &session::Id) -> Result<Option<i6
     Ok((sequence >= 0).then_some(sequence))
 }
 
-fn page_boundary(
+fn message_sequence(
+    snapshot: &Snapshot,
     id: &session::Id,
-    limit: usize,
-    before: Option<&str>,
-) -> Result<Option<i64>, Error> {
-    if !(1..=200).contains(&limit) {
-        return Err(invalid_cursor());
-    }
-    before.map(|value| cursor(id, value)).transpose()
+    message: &session_message::Id,
+) -> Result<i64, Error> {
+    snapshot
+        .get::<MessageTable>(&key(message.as_lossless()))?
+        .filter(|row| &row.session_id == id.as_lossless())
+        .map(|row| row.seq)
+        .ok_or(Error::Domain {
+            kind: "invalid_cursor",
+            message: "Message not found in this Session's history",
+        })
+}
+
+/// A page can go on from a cursor or from any message of the Session.
+fn edge(snapshot: &Snapshot, id: &session::Id, value: &str) -> Result<i64, Error> {
+    cursor(id, value).or_else(|error| match session_message::Id::new(value) {
+        Ok(message) if value.starts_with("msg_") => message_sequence(snapshot, id, &message),
+        _ => Err(error),
+    })
+}
+
+fn place(snapshot: &Snapshot, id: &session::Id, position: &Position) -> Result<Place, Error> {
+    Ok(match position {
+        Position::Newest => Place::Newest,
+        Position::Oldest => Place::Oldest,
+        Position::Before(value) => Place::Before(edge(snapshot, id, value)?),
+        Position::After(value) => Place::After(edge(snapshot, id, value)?),
+        Position::Around(message) => Place::Around(message_sequence(snapshot, id, message)?),
+    })
 }
 
 impl Service {
@@ -106,16 +205,10 @@ impl Service {
         before: Option<&str>,
         activity: &crate::generation_activity::Service,
     ) -> Result<SessionSnapshot, Error> {
-        let before = page_boundary(id, limit, before)?;
-        self.snapshot_prepared(
-            self.pipeline.transcript_snapshot()?,
-            id,
-            limit,
-            before,
-            activity,
-            None,
-        )
-        .map(|(page, _)| page)
+        let snapshot = self.pipeline.transcript_snapshot()?;
+        let page = Read::Page(place(&snapshot, id, &before.into())?);
+        self.snapshot_prepared(snapshot, id, limit, page, activity, None)
+            .map(|(page, _)| page)
     }
 
     pub async fn snapshot_staged_async(
@@ -130,27 +223,160 @@ impl Service {
             .map(|(snapshot, _)| snapshot)
     }
 
+    /// The page around the next message that holds `text`, found and read in one snapshot. Without a
+    /// match the page has no messages and a cursor when more history is left to search.
+    pub async fn search_snapshot_async(
+        &self,
+        id: &session::Id,
+        limit: usize,
+        text: &str,
+        position: Position,
+        activity: &crate::generation_activity::Service,
+    ) -> Result<(SessionSnapshot, Option<session_message::Id>), Error> {
+        let (store, id, activity) = (self.clone(), id.clone(), activity.clone());
+        let text = text.to_owned();
+        self.pipeline
+            .read_transcript(move |snapshot| {
+                snapshot_session(&snapshot, &id)?;
+                let from = place(&snapshot, &id, &position)?;
+                let found = match Needle::new(&text) {
+                    Some(needle) => transcript::search(&snapshot, &id, &needle, from)?,
+                    None => transcript::Search::Exhausted,
+                };
+                if let transcript::Search::Match(seq, message) = found {
+                    let message = session_message::Id::new(message)
+                        .map_err(super::projector::record_error)?;
+                    let (page, _) = store.snapshot_prepared(
+                        snapshot,
+                        &id,
+                        limit,
+                        Read::Page(Place::Around(seq)),
+                        &activity,
+                        None,
+                    )?;
+                    return Ok((page, Some(message)));
+                }
+                let (mut page, _) =
+                    store.snapshot_prepared(snapshot, &id, limit, Read::State, &activity, None)?;
+                if let transcript::Search::Unfinished(seq) = found {
+                    let cursor = Some(encode_owner_cursor(&owner(&id), seq));
+                    match from {
+                        Place::Oldest | Place::After(_) => page.after = cursor,
+                        Place::Newest | Place::Before(_) | Place::Around(_) => page.before = cursor,
+                    }
+                }
+                Ok((page, None))
+            })
+            .await
+    }
+
+    /// An exact piece of the messages before `until`, for the model of this Session. A staged revert
+    /// and messages only the runtime wrote stay out. A search without a match says where to go on.
+    pub async fn earlier_async(
+        &self,
+        id: &session::Id,
+        until: Option<session_message::Id>,
+        wanted: Earlier,
+    ) -> Result<Excerpt, Error> {
+        let id = id.clone();
+        self.pipeline
+            .read_transcript(move |snapshot| {
+                let session = info::from_row(&snapshot_session(&snapshot, &id)?)?;
+                let mut end = i64::MAX;
+                for message in until
+                    .iter()
+                    .chain(session.revert.iter().map(|r| &r.message_id))
+                {
+                    end = end.min(message_sequence(&snapshot, &id, message)?);
+                }
+                let (message, offset, needle) = match wanted {
+                    Earlier::At(message, offset) => (message, offset, None),
+                    Earlier::Search(text, before) => {
+                        if let Some(before) = before {
+                            end = end.min(edge(&snapshot, &id, &before)?);
+                        }
+                        let Some(needle) = Needle::for_model(&text) else {
+                            return Ok(Excerpt::default());
+                        };
+                        match transcript::search(&snapshot, &id, &needle, Place::Before(end))? {
+                            transcript::Search::Match(_, message) => {
+                                let message = session_message::Id::new(message)
+                                    .map_err(super::projector::record_error)?;
+                                (message, 0, Some(needle))
+                            }
+                            transcript::Search::Unfinished(seq) => {
+                                return Ok(Excerpt {
+                                    before: Some(encode_owner_cursor(&owner(&id), seq).into()),
+                                    ..Default::default()
+                                });
+                            }
+                            transcript::Search::Exhausted => return Ok(Excerpt::default()),
+                        }
+                    }
+                };
+                let _turn = transcript::decoding_turn(i64::MAX);
+                let row = snapshot
+                    .get::<MessageTable>(&key(message.as_lossless()))?
+                    .filter(|row| &row.session_id == id.as_lossless() && row.seq < end)
+                    .filter(|row| {
+                        matches!(row.type_.as_str(), Some("user" | "assistant" | "shell"))
+                    })
+                    .ok_or(Error::Domain {
+                        kind: "not_found",
+                        message: "No earlier message with this ID can be read in this Session",
+                    })?;
+                let role = row.type_.clone();
+                let created = row.time_created;
+                let info = row.into_info()?;
+                let found = needle.and_then(|needle| needle.find(&info, 0));
+                let offset = found.map_or(offset, |(start, _)| {
+                    start.saturating_sub(EXCERPT_BEFORE_MATCH)
+                });
+                let mut part = Part::for_model(offset, EXCERPT_BYTES);
+                super::readable::read(&info, &mut part);
+                Ok(Excerpt {
+                    before: found.map(|_| message.as_lossless().clone()),
+                    piece: Some(Piece {
+                        message,
+                        role,
+                        created,
+                        found: found.map(|(start, _)| start),
+                        part,
+                    }),
+                })
+            })
+            .await
+    }
+
     pub async fn snapshot_conditional_async(
         &self,
         id: &session::Id,
         limit: usize,
-        before: Option<&str>,
+        position: impl Into<Position>,
         activity: &crate::generation_activity::Service,
         request: Option<SnapshotHeadRequest<'_>>,
     ) -> Result<(SessionSnapshot, Option<SnapshotHead>), Error> {
-        let before = page_boundary(id, limit, before)?;
+        let position = position.into();
         let (store, id, activity) = (self.clone(), id.clone(), activity.clone());
-        let request =
-            request.map(|request| (request.known.clone(), request.source_epoch.to_owned()));
+        let request = request.map(|request| {
+            (
+                request.known.clone(),
+                request.source_epoch.to_owned(),
+                request.bounds,
+            )
+        });
         self.pipeline
             .read_transcript(move |snapshot| {
-                let request = request
-                    .as_ref()
-                    .map(|(known, source_epoch)| SnapshotHeadRequest {
-                        known,
-                        source_epoch,
-                    });
-                store.snapshot_prepared(snapshot, &id, limit, before, &activity, request)
+                let request =
+                    request
+                        .as_ref()
+                        .map(|(known, source_epoch, bounds)| SnapshotHeadRequest {
+                            known,
+                            source_epoch,
+                            bounds: *bounds,
+                        });
+                let page = Read::Page(place(&snapshot, &id, &position)?);
+                store.snapshot_prepared(snapshot, &id, limit, page, &activity, request)
             })
             .await
     }
@@ -160,24 +386,34 @@ impl Service {
         snapshot: Snapshot,
         id: &session::Id,
         limit: usize,
-        before: Option<i64>,
+        wanted: Read,
         activity: &crate::generation_activity::Service,
         request: Option<SnapshotHeadRequest<'_>>,
     ) -> Result<(SessionSnapshot, Option<SnapshotHead>), Error> {
+        if !(1..=200).contains(&limit) {
+            return Err(invalid_cursor());
+        }
         let session = info::from_row(&snapshot_session(&snapshot, id)?)?;
         let watermark = snapshot_watermark(&snapshot, id)?;
         let cache = self.pipeline.transcript_cache();
-        let read = cache.window(&snapshot, id, limit, before)?;
+        let place = match &wanted {
+            Read::Page(place) => *place,
+            Read::State => Place::Newest,
+        };
+        let newest = place == Place::Newest;
+        let read = cache.window(&snapshot, id, limit, place)?;
         let rows = &read.page.rows;
         let has_older = read.page.has_older;
 
-        let head = request.filter(|_| before.is_none()).map(|request| {
+        let head = request.filter(|_| newest).map(|request| {
             let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
             digest.update(&tuple_key(&[
                 KeyPart::String(&request.source_epoch.into()),
                 KeyPart::String(id.as_lossless()),
                 KeyPart::U64(limit as u64),
                 KeyPart::U64(u64::from(has_older)),
+                KeyPart::U64(request.bounds.0),
+                KeyPart::U64(request.bounds.1),
             ]));
             for row in rows {
                 digest.update(&tuple_key(&[
@@ -197,7 +433,7 @@ impl Service {
         });
 
         let boundary = session.revert.as_ref().map(|revert| &revert.message_id);
-        let generation_speed = if before.is_none()
+        let generation_speed = if newest
             && boundary.is_none()
             && let Some((model, live)) = activity.current(id)
         {
@@ -238,18 +474,25 @@ impl Service {
             generation_speed,
             messages: Vec::new(),
             before: None,
+            after: None,
             cursors: Vec::new(),
             revisions: Vec::new(),
+            focus: 0,
         };
-        let bodies = !head.as_ref().is_some_and(|head| head.unchanged);
+        let bodies =
+            matches!(wanted, Read::Page(_)) && !head.as_ref().is_some_and(|head| head.unchanged);
         let window = cache.finish(&snapshot, read, bodies)?;
         drop(snapshot);
         if bodies {
             page.messages = window.messages();
             page.cursors = window.cursors.clone();
             page.revisions = window.revisions.clone();
-            if has_older {
+            page.focus = window.focus(place);
+            if window.has_older {
                 page.before = page.cursors.first().cloned();
+            }
+            if window.has_newer {
+                page.after = page.cursors.last().cloned();
             }
         }
         Ok((page, head))
@@ -383,11 +626,12 @@ fn entry(row: Message) -> Option<Entry> {
     })
 }
 
-pub(super) fn all_readable(
-    snapshot: &Snapshot,
+pub(super) fn read_each(
+    client: &Client,
     session: &LosslessString,
     lower: Bound<i64>,
     upper: Bound<i64>,
+    mut visit: impl FnMut(i64, session_message::Info),
 ) -> Result<bool, Error> {
     let bound = |bound: Bound<i64>| {
         bound.map(|seq| tuple_key(&[KeyPart::String(session), KeyPart::I64(seq)]))
@@ -396,27 +640,33 @@ pub(super) fn all_readable(
     let prefix = key(session);
     let mut after = None;
     loop {
-        let page = snapshot.index_range_each::<MessageTable>(
-            "session_message_session_seq_idx",
-            IndexQuery {
-                lower: lower.as_ref().map(Vec::as_slice),
-                upper: upper.as_ref().map(Vec::as_slice),
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: 128,
-            },
-        )?;
-        if page
-            .iter()
-            .any(|(_, record)| !record.as_ref().is_ok_and(|row| row.info().is_ok()))
-        {
-            return Ok(false);
+        let snapshot = client.snapshot()?;
+        for _ in 0..ROWS_PER_SNAPSHOT {
+            let Some((cursor, record)) = snapshot
+                .index_range_each::<MessageTable>(
+                    "session_message_session_seq_idx",
+                    IndexQuery {
+                        lower: lower.as_ref().map(Vec::as_slice),
+                        upper: upper.as_ref().map(Vec::as_slice),
+                        prefix: Some(&prefix),
+                        order: IndexOrder::Ascending,
+                        after: after.as_ref(),
+                        limit: 1,
+                    },
+                )?
+                .pop()
+            else {
+                return Ok(true);
+            };
+            after = Some(cursor);
+            let Some((seq, info)) = record
+                .ok()
+                .and_then(|row| row.info().ok().map(|info| (row.seq, info)))
+            else {
+                return Ok(false);
+            };
+            visit(seq, info);
         }
-        let Some((last, _)) = page.last() else {
-            return Ok(true);
-        };
-        after = Some(last.clone());
     }
 }
 
@@ -438,7 +688,7 @@ pub fn latest_compaction(snapshot: &Snapshot, id: &session::Id) -> Result<Option
 }
 
 pub fn load(snapshot: &Snapshot, id: &session::Id) -> Result<Vec<session_message::Info>, Error> {
-    let floor = retained_floor(snapshot, id)?;
+    let floor = context_floor(snapshot, id)?;
     let mut entries = entries(snapshot, id)?;
     if let Some(checkpoint) = floor.checkpoint {
         entries.insert(0, checkpoint_message(&checkpoint)?);
@@ -475,6 +725,45 @@ pub(crate) fn entries_after(
         after = rows.last().map(|row| row.cursor.clone());
         messages.extend(rows.into_iter().filter_map(|row| entry(row.record)));
     }
+}
+
+/// Visits messages one row at a time, in order, until `visit` breaks. Unusable rows are reported and left out.
+pub(crate) fn visit(
+    snapshot: &Snapshot,
+    session: &LosslessString,
+    lower: Bound<i64>,
+    upper: Bound<i64>,
+    order: IndexOrder,
+    mut visit: impl FnMut(Message, session_message::Info) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
+    let bound = |bound: Bound<i64>| {
+        bound.map(|seq| tuple_key(&[KeyPart::String(session), KeyPart::I64(seq)]))
+    };
+    let (lower, upper) = (bound(lower), bound(upper));
+    snapshot.index_range_visit::<MessageTable>(
+        "session_message_session_seq_idx",
+        IndexQuery {
+            lower: lower.as_ref().map(Vec::as_slice),
+            upper: upper.as_ref().map(Vec::as_slice),
+            prefix: Some(&key(session)),
+            order,
+            after: None,
+            limit: usize::MAX,
+        },
+        |cursor, record| {
+            let row = match record {
+                Ok(row) => row,
+                Err(_) => {
+                    report(session, &cursor.primary_key, crate::skip::UNREADABLE);
+                    return Ok(ControlFlow::Continue(()));
+                }
+            };
+            match message_info(&row) {
+                Some(info) => visit(row, info),
+                None => Ok(ControlFlow::Continue(())),
+            }
+        },
+    )
 }
 
 pub(crate) fn latest_user(
@@ -530,10 +819,10 @@ pub fn transcript(
     Ok(messages)
 }
 
-fn retained_notices(
+fn context_notices(
     snapshot: &Snapshot,
     id: &session::Id,
-    floor: &Floor,
+    floor: &ContextFloor,
     lower: Bound<i64>,
     before: Option<i64>,
 ) -> Result<Vec<Entry>, Error> {
@@ -573,7 +862,7 @@ pub fn window(
     if !(1..=200).contains(&limit) {
         return Err(invalid_cursor());
     }
-    let floor = retained_floor(snapshot, id)?;
+    let floor = context_floor(snapshot, id)?;
     let upper = before.map_or(Bound::Unbounded, Bound::Excluded);
     let rows = message_page(
         snapshot,
@@ -617,7 +906,7 @@ fn finish_window<T: Borrow<Entry> + From<Entry>>(
     id: &session::Id,
     limit: usize,
     before: Option<i64>,
-    floor: &Floor,
+    floor: &ContextFloor,
     entries: Vec<T>,
     has_older: bool,
 ) -> Result<WindowEntries<T>, Error> {
@@ -627,7 +916,7 @@ fn finish_window<T: Borrow<Entry> + From<Entry>>(
     } else {
         floor.lower
     };
-    let notices = retained_notices(snapshot, id, floor, lower, before)?
+    let notices = context_notices(snapshot, id, floor, lower, before)?
         .into_iter()
         .filter(|notice| {
             before.is_none_or(|before| notice.seq < before)
@@ -798,12 +1087,11 @@ pub fn latest(
     id: &session::Id,
     type_: &str,
 ) -> Result<Option<session_message::Info>, Error> {
-    let lower = retained_floor(snapshot, id)?.lower;
     Ok(type_rows(
         snapshot,
         id,
         type_,
-        lower,
+        Bound::Unbounded,
         Bound::Unbounded,
         IndexOrder::Descending,
         None,
@@ -820,17 +1108,10 @@ pub(crate) fn latest_is_unreadable(
 ) -> Result<bool, Error> {
     let type_ = LosslessString::from(type_);
     let prefix = tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::String(&type_)]);
-    let lower = retained_floor(snapshot, id)?.lower.map(|seq| {
-        tuple_key(&[
-            KeyPart::String(id.as_lossless()),
-            KeyPart::String(&type_),
-            KeyPart::I64(seq),
-        ])
-    });
     let newest = snapshot.index_range_each::<MessageTable>(
         "session_message_session_type_seq_idx",
         IndexQuery {
-            lower: lower.as_ref().map(Vec::as_slice),
+            lower: Bound::Unbounded,
             upper: Bound::Unbounded,
             prefix: Some(&prefix),
             order: IndexOrder::Descending,
@@ -856,11 +1137,10 @@ pub fn recent(
     id: &session::Id,
     limit: usize,
 ) -> Result<Vec<session_message::Info>, Error> {
-    let lower = retained_floor(snapshot, id)?.lower;
     Ok(message_page(
         snapshot,
         id.as_lossless(),
-        lower,
+        Bound::Unbounded,
         Bound::Unbounded,
         IndexOrder::Descending,
         None,
@@ -876,7 +1156,7 @@ pub fn unsettled_tool_messages(
     snapshot: &Snapshot,
     id: &session::Id,
 ) -> Result<Vec<session_message::Info>, Error> {
-    let lower = retained_floor(snapshot, id)?.lower;
+    let lower = context_floor(snapshot, id)?.lower;
     let mut after = None;
     let mut unsettled = Vec::new();
     loop {

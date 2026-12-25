@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 
 pub use erasure::{ErasurePhase, MeetingStore};
 pub use operations::{
-    approvals, checkpoints, clear_optional_fields, correct_segment, create_meeting, delete_meeting,
-    findings, get_meeting, jobs, list_meetings, next_sequence, next_sequence_tx,
-    pending_participant, plan, proposals, put_approval, put_checkpoint, put_finding, put_job,
-    put_plan, put_proposal, put_reference, put_segment, recover, references, release_participant,
-    retain, segments, update_meeting,
+    Appended, append_segment, approvals, checkpoints, clear_optional_fields, correct_segment,
+    create_meeting, delete_meeting, findings, get_meeting, jobs, list_meetings, next_sequence,
+    next_sequence_tx, pending_participant, plan, proposals, put_approval, put_checkpoint,
+    put_finding, put_job, put_plan, put_proposal, put_reference, put_segment, recover, references,
+    release_participant, retain, segments, update_meeting,
 };
 pub use tables::{
     ApprovalTable, CheckpointTable, FindingTable, JobTable, Meeting, MeetingTable, PlanTable,

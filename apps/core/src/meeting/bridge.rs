@@ -15,13 +15,21 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+pub use ycoding_store::meeting::Appended as ChatOutcome;
 
 const MAX_BODY: usize = 1_048_576;
 const MAX_VIEW_BODY: usize = 16_384;
 const MAX_DRAIN: usize = 8 * MAX_BODY;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
-const VIEW_ROUTES: [&str; 4] = ["/view/state", "/view/control", "/view/ask", "/view/capture"];
+const VIEW_ROUTES: [&str; 6] = [
+    "/view/state",
+    "/view/control",
+    "/view/ask",
+    "/view/capture",
+    "/view/chat-note",
+    "/view/meet",
+];
 const OWNER_ROUTE: &str = "/view/owner/settings";
 const VIEW_FIELDS: [&str; 12] = [
     "meeting",
@@ -76,6 +84,13 @@ impl CaptureMessage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatNote {
+    pub note_id: String,
+    pub sender: Option<String>,
+    pub text: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallbackFailed;
 
@@ -87,6 +102,18 @@ pub trait Handlers: Send + Sync + 'static {
         None
     }
     fn ask(&self, _question: String) -> Option<BoxFuture<'_, Result<Value, CallbackFailed>>> {
+        None
+    }
+    fn chat_note(
+        &self,
+        _note: ChatNote,
+    ) -> Option<BoxFuture<'_, Result<ChatOutcome, CallbackFailed>>> {
+        None
+    }
+    fn associate_meet(
+        &self,
+        _code: Option<String>,
+    ) -> Option<BoxFuture<'_, Result<bool, CallbackFailed>>> {
         None
     }
     fn owner_read(&self) -> Option<BoxFuture<'_, Result<Value, CallbackFailed>>> {
@@ -436,6 +463,8 @@ async fn route(shared: &Arc<Shared>, request: Request) -> Reply {
     match path.as_str() {
         "/view/control" => view_control(shared, body).await,
         "/view/ask" => view_ask(shared, body).await,
+        "/view/chat-note" => view_chat_note(shared, body).await,
+        "/view/meet" => view_meet(shared, body).await,
         OWNER_ROUTE => owner_update(shared, body).await,
         "/control" => control(shared, body).await,
         _ => {
@@ -516,6 +545,109 @@ async fn view_ask(shared: &Arc<Shared>, body: Value) -> Reply {
         );
     }
     reply(200, answer)
+}
+
+async fn view_meet(shared: &Arc<Shared>, body: Value) -> Reply {
+    let Some(code) = body
+        .get("meet")
+        .and_then(Value::as_str)
+        .filter(|_| exact_keys(&body, &["meet"]))
+        .and_then(parse_meet)
+    else {
+        return reply(400, json!({ "error": "invalid_meet" }));
+    };
+    let status = if code.is_some() {
+        "associated"
+    } else {
+        "cleared"
+    };
+    match run_optional(shared.handlers.clone(), move |handlers| {
+        handlers.associate_meet(code)
+    })
+    .await
+    {
+        Some(None) => reply(503, json!({ "error": "meet_unavailable" })),
+        Some(Some(Ok(true))) => reply(200, json!({ "status": status })),
+        Some(Some(Ok(false))) => reply(409, json!({ "error": "no_meeting" })),
+        _ => reply(500, json!({ "error": "meet_failed" })),
+    }
+}
+
+pub fn parse_meet(input: &str) -> Option<Option<String>> {
+    let lower = input.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Some(None);
+    }
+    let code = match lower
+        .strip_prefix("https://")
+        .unwrap_or(&lower)
+        .strip_prefix("meet.google.com/")
+    {
+        Some(path) => path.split(['?', '#']).next()?.trim_end_matches('/'),
+        None => &lower,
+    };
+    ycoding_schema::meeting::meet_code(code)
+        .filter(|found| *found == code)
+        .map(|found| Some(found.to_owned()))
+}
+
+async fn view_chat_note(shared: &Arc<Shared>, body: Value) -> Reply {
+    if body.get("consent") != Some(&Value::Bool(true)) {
+        return reply(400, json!({ "error": "consent_required" }));
+    }
+    let Some(note) = parse_chat_note(&body) else {
+        return reply(400, json!({ "error": "invalid_chat_note" }));
+    };
+    match run_optional(shared.handlers.clone(), move |handlers| {
+        handlers.chat_note(note)
+    })
+    .await
+    {
+        Some(None) => reply(503, json!({ "error": "chat_note_unavailable" })),
+        Some(Some(Ok(ChatOutcome::Added))) => reply(200, json!({ "status": "added" })),
+        Some(Some(Ok(ChatOutcome::Duplicate))) => reply(200, json!({ "status": "duplicate" })),
+        Some(Some(Ok(ChatOutcome::Conflict))) => {
+            reply(409, json!({ "error": "chat_note_conflict" }))
+        }
+        Some(Some(Ok(ChatOutcome::Inactive))) => {
+            reply(409, json!({ "error": "meeting_not_active" }))
+        }
+        _ => reply(500, json!({ "error": "chat_note_failed" })),
+    }
+}
+
+fn parse_chat_note(value: &Value) -> Option<ChatNote> {
+    let map = value.as_object()?;
+    if map
+        .keys()
+        .any(|key| !["noteID", "sender", "text", "consent"].contains(&key.as_str()))
+    {
+        return None;
+    }
+    let note_id = map.get("noteID")?.as_str().filter(|id| identifier(id))?;
+    let text = map
+        .get("text")?
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && text.encode_utf16().count() <= 4000)?;
+    let sender = match map.get("sender") {
+        None => None,
+        Some(sender) => Some(sender.as_str().filter(|sender| {
+            sender.encode_utf16().count() <= 80 && !sender.chars().any(|character| character < ' ')
+        })?),
+    };
+    Some(ChatNote {
+        note_id: note_id.into(),
+        sender: sender.map(str::to_owned),
+        text: text.into(),
+    })
+}
+
+fn identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 async fn owner_read(shared: &Arc<Shared>) -> Reply {
@@ -701,12 +833,7 @@ fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
 pub fn parse_capture(value: &Value) -> Option<CaptureMessage> {
     let map = value.as_object()?;
     let capture_id = map.get("captureID")?.as_str()?;
-    if capture_id.is_empty()
-        || capture_id.len() > 128
-        || !capture_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-    {
+    if !identifier(capture_id) {
         return None;
     }
     let capture_id = capture_id.to_owned();

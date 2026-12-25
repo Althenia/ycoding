@@ -13,7 +13,33 @@ pub(crate) enum Stage {
     Profile(Value),
     Speed(Value),
     Variant(Value, Option<String>),
+    Custom(Box<Custom>),
 }
+
+#[derive(Default)]
+pub(crate) struct Custom {
+    pub provider: crate::composer_editor::Editor,
+    pub model: crate::composer_editor::Editor,
+    pub focus: usize,
+    pub waiting: bool,
+    pub refusal: Option<String>,
+}
+
+pub(crate) fn configured(providers: &[Value]) -> Vec<(String, String)> {
+    providers
+        .iter()
+        .flat_map(|provider| {
+            let name = provider["id"].as_str().unwrap_or_default();
+            provider["configured"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(move |id| Some((name.to_owned(), id.as_str()?.to_owned())))
+        })
+        .collect()
+}
+
+const CUSTOM: &str = "Custom model";
 
 fn model_ref(model: &Value) -> Value {
     json!({"providerID":model["providerID"], "id":model["id"]})
@@ -156,6 +182,7 @@ pub(crate) enum Pick {
     Model(Value),
     Profile(Value, Option<String>),
     Selection(Value),
+    Custom,
 }
 
 pub(crate) fn is_antigravity(model: &Value) -> bool {
@@ -321,8 +348,95 @@ pub(crate) fn panel(
     app: &crate::session::App,
     size: (usize, usize),
 ) -> Option<crate::dialog::Panel> {
+    if let crate::session::Modal::Models {
+        stage: Stage::Custom(custom),
+        ..
+    } = &app.modal
+    {
+        return Some(custom_panel(custom, &app.providers, size));
+    }
     let picker = dialog_state(app, size)?;
     render_picker(app, size, &picker)
+}
+
+fn custom_panel(
+    custom: &Custom,
+    providers: &[Value],
+    size: (usize, usize),
+) -> crate::dialog::Panel {
+    use crate::dialog::{PANEL, SUBDUED, TEXT, style};
+    let (x, _, width, _) = crate::dialog::palette_geometry(size);
+    let content = width.saturating_sub(6).max(1);
+    let row = |text: &str, ink, bold| {
+        crate::dialog::row(
+            width,
+            vec![(
+                3,
+                crate::terminal::trim_cells(text, content),
+                style(ink, PANEL, bold),
+            )],
+        )
+    };
+    let field = |label: &str, editor: &crate::composer_editor::Editor, focused: bool| {
+        let cursor = if focused { "▏" } else { "" };
+        format!("{label}: {}{cursor}", crate::terminal::safe(&editor.text()))
+    };
+    let mut lines = vec![
+        row(CUSTOM, TEXT, true),
+        row(
+            &field("Provider ID", &custom.provider, custom.focus == 0),
+            TEXT,
+            false,
+        ),
+        row(
+            &field("Model ID", &custom.model, custom.focus == 1),
+            TEXT,
+            false,
+        ),
+    ];
+    let configured = configured(providers);
+    if !configured.is_empty() {
+        let shown = size.1.saturating_sub(12).clamp(1, 8);
+        let first = custom.focus.saturating_sub(2 + shown - 1);
+        lines.push(row("Configured in providers", SUBDUED, false));
+        for (index, (provider, model)) in configured.iter().enumerate().skip(first).take(shown) {
+            let focused = custom.focus == index + 2;
+            let mark = if focused { "› " } else { "  " };
+            lines.push(row(
+                &crate::terminal::safe(&format!("{mark}{provider}/{model}")),
+                TEXT,
+                focused,
+            ));
+        }
+        if configured.len() > first + shown {
+            lines.push(row(
+                &format!("and {} more", configured.len() - first - shown),
+                SUBDUED,
+                false,
+            ));
+        }
+    }
+    if custom.waiting {
+        lines.push(row("Asking the runtime…", SUBDUED, false));
+    }
+    if let Some(refusal) = &custom.refusal {
+        for text in crate::terminal::wrap(refusal, content).into_iter().take(4) {
+            lines.push(row(&text, crate::chrome::ERROR, false));
+        }
+    }
+    lines.push(row(
+        "↑↓ choose · enter use model · esc close",
+        SUBDUED,
+        false,
+    ));
+    crate::dialog::Panel {
+        x,
+        y: 0,
+        width,
+        lines,
+        cursor: None,
+    }
+    .centered(size)
 }
 
 fn render_picker(
@@ -439,6 +553,7 @@ pub(crate) fn title<'a>(stage: &Stage, models: &[Value], providers: &'a [Value])
         Stage::Profile(_) => "Select profile",
         Stage::Speed(_) => "Select speed",
         Stage::Variant(..) => "Select variant",
+        Stage::Custom(_) => CUSTOM,
     }
 }
 
@@ -448,6 +563,15 @@ pub(crate) fn hit(
     row: usize,
     col: usize,
 ) -> Option<usize> {
+    if matches!(
+        &app.modal,
+        crate::session::Modal::Models {
+            stage: Stage::Custom(_),
+            ..
+        }
+    ) {
+        return None;
+    }
     let picker = dialog_state(app, size)?;
     let panel = render_picker(app, size, &picker)?;
     if !(panel.x..panel.x + panel.width.min(crate::dialog::PANEL_WIDTH)).contains(&col) {
@@ -762,9 +886,14 @@ pub(crate) async fn refresh_provider_catalog(
         .map_err(|_| std::io::Error::other(format!("{operation} timed out")))?
         .map_err(|error| std::io::Error::other(format!("{operation} failed: {error}")))?;
         let mut result = crate::wire::decode(result)?;
+        let configured = result["configured"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
         result["data"]
             .as_array_mut()
             .map(std::mem::take)
+            .map(|data| (data, configured))
             .ok_or_else(|| std::io::Error::other("Invalid provider model catalog"))
     };
     let limits = async {
@@ -778,8 +907,18 @@ pub(crate) async fn refresh_provider_catalog(
         ))
         .await
     };
-    let (mut models, providers, limits) =
+    let ((mut models, configured), (mut providers, _), limits) =
         futures_util::try_join!(read("model.list"), read("provider.list"), limits)?;
+    for entry in &mut providers {
+        let ids = configured
+            .iter()
+            .filter(|model| model["providerID"] == entry["id"])
+            .map(|model| model["id"].clone())
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            entry["configured"] = Value::Array(ids);
+        }
+    }
     let limits = limits
         .into_iter()
         .filter_map(|limit| {
@@ -979,6 +1118,15 @@ pub(crate) fn list_options(
     if matches!(stage, Stage::List) && "auto".starts_with(&filter.trim().to_lowercase()) {
         rows.insert(0, OptionRow::new("Auto", Pick::Selection(Value::Null)));
     }
+    if matches!(stage, Stage::List)
+        && CUSTOM
+            .to_lowercase()
+            .contains(&filter.trim().to_lowercase())
+    {
+        let mut custom = OptionRow::new(CUSTOM, Pick::Custom);
+        custom.category = "Not listed".into();
+        rows.push(custom);
+    }
     rows
 }
 
@@ -1010,7 +1158,7 @@ pub(crate) fn options(
                 .unwrap_or_default();
             rows = catalog_rows(&scoped, None, providers, !filter.trim().is_empty());
         }
-        Stage::Provider { loading: true, .. } => {}
+        Stage::Provider { loading: true, .. } | Stage::Custom(_) => {}
         Stage::Profile(_) => {
             let Some(model) = stage.model(models) else {
                 return rows;
@@ -1187,6 +1335,96 @@ mod tests {
 
     fn picker_buffer(app: &App, size: (usize, usize)) -> crate::testing::Grid {
         crate::testing::grid(&crate::view::frame(app, size))
+    }
+
+    #[test]
+    fn a_custom_model_is_applied_only_when_the_runtime_accepts_it() {
+        let mut app = routed_picker();
+        let size = (100, 40);
+        let choose = |app: &mut App| {
+            app.modal = crate::session::Modal::Models {
+                selected: 0,
+                filter: Default::default(),
+                stage: Stage::List,
+            };
+            for character in "custom".chars() {
+                app.press(Key::Char(character), size);
+            }
+            app.press(Key::Enter, size);
+            for key in [
+                Key::Paste("acme".into()),
+                Key::Tab,
+                Key::Paste("tiny-1".into()),
+                Key::Enter,
+            ] {
+                app.press(key, size);
+            }
+        };
+        choose(&mut app);
+        let call = app.take_custom_switch().expect("switch");
+        assert_eq!(call.operation, "session.switchModel");
+        assert_eq!(
+            call.request["payload"],
+            json!({"model":{"providerID":"acme","id":"tiny-1"}})
+        );
+        assert!(app.take_custom_switch().is_none());
+        app.settle_model_switch(Err(crate::session::Settlement::Rejected(
+            "Unknown provider acme".into(),
+        )));
+        let shown = crate::view::frame(&app, size)
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("Unknown provider acme"), "{shown}");
+        assert!(!app.preferred_models.contains_key(&app.id));
+        choose(&mut app);
+        app.take_custom_switch().expect("switch");
+        app.settle_model_switch(Ok(json!({"data":{}})));
+        assert!(matches!(app.modal, crate::session::Modal::None));
+    }
+
+    #[test]
+    fn the_custom_form_lists_the_models_configured_under_providers() {
+        let mut app = routed_picker();
+        app.providers = vec![
+            json!({"id":"acme","name":"Acme","configured":["tiny-1","tiny-2"]}),
+            json!({"id":"openai","name":"OpenAI"}),
+        ];
+        app.modal = crate::session::Modal::Models {
+            selected: 0,
+            filter: Default::default(),
+            stage: Stage::Custom(Box::default()),
+        };
+        let shown = rendered_picker(&app, (100, 40)).join("\n");
+        assert!(shown.contains("Configured in providers"), "{shown}");
+        assert!(shown.contains("acme/tiny-1"), "{shown}");
+        assert!(shown.contains("acme/tiny-2"), "{shown}");
+        app.providers = vec![json!({"id":"openai","name":"OpenAI"})];
+        let shown = rendered_picker(&app, (100, 40)).join("\n");
+        assert!(!shown.contains("Configured in providers"), "{shown}");
+    }
+
+    #[test]
+    fn a_configured_model_is_chosen_with_the_arrow_keys_and_enter() {
+        let mut app = routed_picker();
+        let size = (100, 40);
+        app.providers = vec![json!({"id":"acme","name":"Acme","configured":["tiny-1","tiny-2"]})];
+        app.modal = crate::session::Modal::Models {
+            selected: 0,
+            filter: Default::default(),
+            stage: Stage::Custom(Box::default()),
+        };
+        app.press(Key::Up, size);
+        let shown = rendered_picker(&app, size).join("\n");
+        assert!(shown.contains("› acme/tiny-2"), "{shown}");
+        app.press(Key::Enter, size);
+        let call = app.take_custom_switch().expect("switch");
+        assert_eq!(
+            call.request["payload"],
+            json!({"model":{"providerID":"acme","id":"tiny-2"}})
+        );
     }
 
     #[test]

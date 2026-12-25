@@ -408,3 +408,24 @@ test("VoiceAudioPage keeps both cloud providers switchable and opens the one scr
   expect(html).toContain("configured for Gemini Live")
   expect(html).toContain("vesper")
 })
+
+test("VoiceAudioPage states once, above the controls, why cloud voice cannot be used", async () => {
+  const page = await import("./voice-audio-page")
+  const preference = await import("../voice-preference")
+  preference.setVoiceBusy(false)
+  const issue = "Voice is off. Set voice.enable to true in ycoding.json."
+  const readings = (html: string) => html.replace(/<[^>]*>/g, "\n")
+  for (const readiness of [
+    { ready: false, enabled: false, configured: false, setupIssue: issue },
+    { ready: false, enabled: false, configured: false, setupIssue: issue, voiceRoutes: { choices: [] } },
+  ]) {
+    for (const screen of [28, 46] as const) {
+      const html = renderToString(() => page.VoiceAudioPage({ screen, readiness, initial: { ...preference.defaultVoicePreferences, source: "geminiLive", chat: "geminiLive" } }))
+      expect(readings(html).split(issue).length - 1).toBe(1)
+      expect(html).not.toContain("has no Gemini Live account")
+      expect(html).not.toContain('class="voice-page__badge">Profile error')
+      expect(html.indexOf(issue, html.indexOf('class="voice-page__notice"'))).toBeLessThan(html.indexOf('class="voice-page__grid"'))
+      expect(readings(html).split("Preview unavailable").length - 1).toBe(1)
+    }
+  }
+})

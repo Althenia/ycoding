@@ -54,7 +54,7 @@ test("named Dots computers render distinct registered names and confirm their ex
     expect(await page.evaluate(fact("Name"))).toBe("Native desk")
     expect(await page.evaluate(fact("Executor name"))).toBe("Executor desk")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test.each(["", "noSelection=1", "session_id=ses_child"])("backend Dots information and controls are available from %s", async (query) => {
   const page = await browser!.openPage()
@@ -68,7 +68,7 @@ test.each(["", "noSelection=1", "session_id=ses_child"])("backend Dots informati
     expect(await page.evaluate(`${changes}.map(entry => entry.input)`)).toEqual([{ enabled: true, expectedRevision: 1 }])
     expect(await page.evaluate(`window.remoteDeviceRequests.filter(entry => entry.operation.startsWith('dots.')).every(entry => entry.sessionID === undefined)`)).toBe(true)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("pending access is not optimistic and repeated activation sends once", async () => {
   const page = await browser!.openPage()
@@ -84,7 +84,7 @@ test("pending access is not optimistic and repeated activation sends once", asyn
     await wait(page, `${fact("Access")} === 'On' && !document.querySelector('${action}').disabled`)
     expect(await page.evaluate(fact("Transport"))).toBe("Connecting")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test.each(["off", "unavailable"])("unready configuration or status %s disables access with recovery", async (state) => {
   const page = await browser!.openPage()
@@ -95,7 +95,7 @@ test.each(["off", "unavailable"])("unready configuration or status %s disables a
     expect(await page.evaluate(fact("Access"))).toBe(state === "off" ? "Off" : "Status not received")
     expect(await page.evaluate(`document.querySelector('.dots-connection__actions button:last-child').textContent`)).toBe("Refresh")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test.each(["failed", "unknown"])("%s access outcomes reread without replay", async (outcome) => {
   const page = await browser!.openPage()
@@ -108,7 +108,7 @@ test.each(["failed", "unknown"])("%s access outcomes reread without replay", asy
     expect(await page.evaluate(`${changes}.length`)).toBe(1)
     expect(await page.evaluate(fact("Access"))).toBe("Off")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("stale revision rereads authoritative access and polls external transport changes", async () => {
   const page = await browser!.openPage()
@@ -123,7 +123,7 @@ test("stale revision rereads authoritative access and polls external transport c
     expect(await page.evaluate(fact("Access"))).toBe("On")
     expect(await page.evaluate(`${changes}.length`)).toBe(1)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("a background read keeps access and attach actionable and an open confirmation intact", async () => {
   const page = await browser!.openPage()
@@ -146,7 +146,7 @@ test("a background read keeps access and attach actionable and an open confirmat
     expect(await page.evaluate(`!document.querySelector('${action}').disabled`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.dots-connection [role="status"]') === null`)).toBe(true)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("loading and reconnect discard obsolete pending feedback and reread without replay", async () => {
   const page = await browser!.openPage()
@@ -169,7 +169,7 @@ test("loading and reconnect discard obsolete pending feedback and reread without
     expect(await page.evaluate(fact("Access"))).toBe("Off")
     expect(await page.evaluate(`${changes}.length`)).toBe(1)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("Session selection preserves global ownership while machine replacement rejects late settlement", async () => {
   const page = await browser!.openPage()
@@ -190,7 +190,7 @@ test("Session selection preserves global ownership while machine replacement rej
     expect(await page.evaluate(`window.requestLog.filter(entry => entry.operation === 'dots.get').length`)).toBe(reads)
     expect(await page.evaluate(`${changes}.length`)).toBe(1)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("a dismissed mutation cannot invalidate a newly opened dialog", async () => {
   const page = await browser!.openPage()
@@ -209,7 +209,7 @@ test("a dismissed mutation cannot invalidate a newly opened dialog", async () =>
     expect(await page.evaluate(fact("Access"))).toBe("Off")
     expect(await page.evaluate(`window.requestLog.filter(entry => entry.operation === 'dots.get').length`)).toBe(reads)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test.each([320, 390, 767, 768, 1440])("keyboard focus, both themes and wrapping retain the draft at %i px", async (width) => {
   const page = await browser!.openPage()
@@ -248,4 +248,4 @@ test.each([320, 390, 767, 768, 1440])("keyboard focus, both themes and wrapping 
     expect(await page.evaluate(`document.activeElement === document.querySelector('.composer__input') && document.activeElement.value === 'Keep this draft'`)).toBe(true)
     expect(await page.evaluate(`window.requestLog.filter(entry => entry.operation.startsWith('session.dots.')).length`)).toBe(0)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)

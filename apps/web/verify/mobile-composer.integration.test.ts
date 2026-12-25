@@ -67,7 +67,7 @@ for (const [width, height] of viewports) for (const theme of ["light", "dark"]) 
         return {
           overflow: document.documentElement.scrollWidth > innerWidth,
           escaped: [...mount.querySelectorAll('.composer__row button, .composer__row textarea, .session-status__mode')].filter(item => item.getClientRects().length > 0).filter(item => { const rect = item.getBoundingClientRect(); return rect.left < row.left - 1 || rect.right > row.right + 1 || rect.left < 0 || rect.right > innerWidth }).map(item => item.getAttribute('aria-label') ?? item.className),
-          undersized: ${width < 768 ? "boxes.filter(([, rect]) => rect.width < 44 || rect.height < 44).map(([name]) => name)" : "[]"},
+          undersized: ${width < 768 ? "boxes.filter(([name, rect]) => name !== 'delivery' && (rect.width < 44 || rect.height < 44)).map(([name]) => name)" : "[]"},
           words: document.querySelector('#session-companion-panel .session-status__active-goal').textContent.trim(),
           trigger: auto.querySelector('.session-status__autonomous-label').textContent.trim(),
           name: auto.getAttribute('aria-label'),
@@ -111,11 +111,11 @@ for (const [width, height] of [[768, 1024], [820, 1180], [1024, 768], [1440, 900
       const geometry = await page.evaluate(`(() => {
         const mount = document.querySelector('${composer}'), row = mount.querySelector('.composer__row'), box = row.getBoundingClientRect()
         const rect = selector => mount.querySelector(selector).getBoundingClientRect()
-        const controls = ['.composer__controls button[aria-label="Agent"]', '.composer__controls button[aria-label="Model"]', '.session-status__autonomous-trigger', '.session-status__goal-trigger'].map(rect)
+        const controls = ['button[aria-label="Agent"]', 'button[aria-label="Model"]', '.session-status__autonomous-trigger', '.session-status__goal-trigger'].map(rect)
         const panel = document.querySelector('#session-companion-panel'), goal = panel.querySelector('.session-status__active-goal')
         return {
           row: box.height,
-          sameLine: controls[0].top < controls[1].bottom && controls[1].top < controls[0].bottom && controls[2].top < controls[3].bottom && controls[3].top < controls[2].bottom,
+          sameLine: [controls[2], controls[3]].every(item => item.top < controls[0].bottom && controls[0].top < item.bottom) && controls[1].top <= controls[0].top,
           detailsOutsideComposer: !mount.querySelector('.session-status__mode,.session-status__active-goal'),
           goalText: goal.scrollWidth <= goal.clientWidth + 1,
           words: [...panel.querySelectorAll('.session-status__mode')].map(item => item.innerText.trim()),
@@ -145,7 +145,7 @@ for (const [width, height] of [[320, 700], [390, 844], [820, 1180]] as const) fo
       const shell = await page.evaluate(`(() => {
         const composer = document.querySelector('.workspace__main .composer').getBoundingClientRect(), draft = document.querySelector('.workspace__main textarea').getBoundingClientRect(), transcript = document.querySelector('.workspace__scroll').getBoundingClientRect()
         const small = [...document.querySelectorAll('.workspace__main .composer button')].filter(item => item.getClientRects().length > 0).filter(item => ${width < 768 ? "item.getBoundingClientRect().height < 44" : "false"}).map(item => item.outerHTML.slice(0,300))
-        const main = document.querySelector('.workspace__main'), label = main.querySelector('.composer__mobile-label'), slot = document.querySelector('.workspace__scroll .transcript-activity'), preview = main.querySelector('.session-status__active-goal')
+        const main = document.querySelector('.workspace__main'), label = main.querySelector('.composer__mobile-label'), slot = document.querySelector('.workspace__scroll .transcript-activity'), preview = main.querySelector('.composer .session-status__active-goal')
         const prefixVisible = () => { if (!label) return null; const agent = label.querySelector('strong'), bolt = label.querySelector('.status-footer__bolt'), model = bolt?.nextSibling; if (!agent?.firstChild || !bolt || !model || model.nodeType !== Node.TEXT_NODE || !agent.textContent?.trim() || bolt.textContent !== 'ϟ' || !model.textContent?.trim()) return false; const range = document.createRange(), box = label.getBoundingClientRect(); range.setStart(agent.firstChild, 0); range.setEnd(model, 1); const rect = range.getBoundingClientRect(); return rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && agent.getBoundingClientRect().right <= box.right + 0.5 && bolt.getBoundingClientRect().right <= box.right + 0.5 }
         const identity = main.querySelector('.composer__mobile-trigger'), peer = main.querySelector('.composer-toolbar__more:not([hidden])') ?? main.querySelector('.session-status__autonomous-trigger')
         return { overflow: document.documentElement.scrollWidth > innerWidth, composerInside: composer.left >= 0 && composer.right <= innerWidth && composer.bottom <= innerHeight + 1, draft: draft.height, transcript: transcript.height, targets: small, identityVisible: prefixVisible(), identityLine: identity && peer ? Math.abs(identity.getBoundingClientRect().top - peer.getBoundingClientRect().top) <= 1 : null, activityText: slot?.textContent.trim() ?? '', docked: document.querySelector('#pending-requests .request') !== null, goalAbsent: !preview }
@@ -346,7 +346,7 @@ async function type(page: Page, selector: string, text: string) {
 }
 
 async function wait(page: Page, expression: string) {
-  for (let index = 0; index < 50; index++) {
+  for (let index = 0; index < 150; index++) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(100)
   }

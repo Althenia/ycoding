@@ -1,6 +1,8 @@
+use std::ops::Bound;
 use ycoding_schema::{LosslessString, domain, parse_json};
 use ycoding_store::{
-    Catalog, Metadata, Options, Store, TableDeclaration, analytics, project, resources, session,
+    Catalog, Error, KeyPart, Metadata, Options, Store, TableDeclaration, analytics, project,
+    resources, session, tuple_key,
 };
 
 fn core_catalog() -> Catalog {
@@ -299,4 +301,186 @@ fn deleting_session_removes_claude_binding_kv_entry() {
             .unwrap()
             .is_some()
     );
+}
+
+fn put_summary(tx: &mut ycoding_store::Write<'_>, digest: &LosslessString) -> Result<(), Error> {
+    session::hold_manifest(tx, digest)?;
+    session::ManifestTable::put(
+        tx,
+        &session::Manifest {
+            digest: digest.clone(),
+            schema_version: 1,
+            content: json_doc("{}"),
+            input_tokens: 10,
+            retained_tokens: 5,
+            time_created: 1,
+        },
+    )
+}
+
+fn put_revision(
+    tx: &mut ycoding_store::Write<'_>,
+    owner: &str,
+    revision: i64,
+    digest: Option<LosslessString>,
+) -> Result<(), Error> {
+    session::RevisionTable::put(
+        tx,
+        &session::Revision {
+            session_id: owner.into(),
+            revision,
+            parent_revision: (revision > 0).then(|| revision - 1),
+            manifest_digest: digest,
+            covered_through_message_id: None,
+            covered_through_seq: None,
+            activation_event_id: None,
+            activation_sequence: None,
+            time_created: 1,
+        },
+    )
+}
+
+fn summary_digest(index: i64) -> LosslessString {
+    format!("{index:064x}").into()
+}
+
+fn has_summary(store: &Store, index: i64) -> bool {
+    store
+        .snapshot()
+        .unwrap()
+        .get::<session::ManifestTable>(&tuple_key(&[KeyPart::String(&summary_digest(index))]))
+        .unwrap()
+        .is_some()
+}
+
+fn reclaim_once(store: &Store) -> bool {
+    store.submit(session::reclaim_next).unwrap().wait().unwrap()
+}
+
+#[test]
+fn deleting_a_session_with_thousands_of_compactions_finishes_in_small_writes() {
+    const COMPACTIONS: i64 = 12_000;
+    let store = new_store();
+    store
+        .submit(|tx| {
+            for id in ["s1", "kept"] {
+                session::SessionTable::put(tx, &make_session(id.into()))?;
+            }
+            put_summary(tx, &summary_digest(0))?;
+            put_revision(tx, "kept", 0, Some(summary_digest(0)))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    for start in (0..COMPACTIONS).step_by(1_000) {
+        store
+            .submit(move |tx| {
+                for index in start..start + 1_000 {
+                    let digest = summary_digest(index);
+                    put_summary(tx, &digest)?;
+                    put_revision(tx, "s1", index, Some(digest.clone()))?;
+                    session::JobTable::put(
+                        tx,
+                        &session::Job {
+                            id: format!("cmp_{index:06}").into(),
+                            session_id: "s1".into(),
+                            legacy_input_id: None,
+                            trigger: "manual".into(),
+                            requested_through_message_id: "msg_1".into(),
+                            requested_through_seq: 1,
+                            base_context_revision: index,
+                            target_max_input_tokens: Some(100),
+                            config_digest: Some(digest_hex('c')),
+                            status: "ended".into(),
+                            lease_owner: None,
+                            lease_expires_at: None,
+                            attempts: 1,
+                            manifest_digest: Some(digest),
+                            error_code: None,
+                            error_message: None,
+                            time_created: 1,
+                            time_started: Some(1),
+                            time_ended: Some(2),
+                            usage_anchor: None,
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    assert!(
+        store
+            .submit(|tx| session::delete(tx, &"s1".into()))
+            .unwrap()
+            .wait()
+            .unwrap()
+    );
+    assert!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<session::SessionTable>(&tuple_key(&[KeyPart::String(&"s1".into())]))
+            .unwrap()
+            .is_none()
+    );
+    let mut writes = 0;
+    while reclaim_once(&store) {
+        writes += 1;
+        assert!(writes < 1_000, "the deletion never finishes");
+    }
+    let snapshot = store.snapshot().unwrap();
+    assert!(
+        snapshot
+            .scan::<session::JobTable>(Bound::Unbounded, Bound::Unbounded, 1)
+            .unwrap()
+            .is_empty()
+    );
+    let revisions = snapshot
+        .scan::<session::RevisionTable>(Bound::Unbounded, Bound::Unbounded, 2)
+        .unwrap();
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(revisions[0].session_id, "kept".into());
+    let summaries = snapshot
+        .scan::<session::ManifestTable>(Bound::Unbounded, Bound::Unbounded, 2)
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].digest, summary_digest(0));
+}
+
+#[test]
+fn a_summary_used_again_while_a_deletion_is_finished_is_kept() {
+    for writes_before in 0..4 {
+        let store = new_store();
+        store
+            .submit(|tx| {
+                for id in ["s1", "s2"] {
+                    session::SessionTable::put(tx, &make_session(id.into()))?;
+                }
+                for index in [1, 2] {
+                    put_summary(tx, &summary_digest(index))?;
+                    put_revision(tx, "s1", index - 1, Some(summary_digest(index)))?;
+                }
+                session::delete(tx, &"s1".into())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        for _ in 0..writes_before {
+            reclaim_once(&store);
+        }
+        store
+            .submit(|tx| {
+                put_summary(tx, &summary_digest(1))?;
+                put_revision(tx, "s2", 0, Some(summary_digest(1)))
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        while reclaim_once(&store) {}
+        assert!(has_summary(&store, 1), "lost after {writes_before} writes");
+        assert!(!has_summary(&store, 2));
+    }
 }

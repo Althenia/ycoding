@@ -28,7 +28,11 @@ impl Render for Workspace {
             .flex_col()
             .child(gpui_view::workspace_rows(
                 &self.state,
-                Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                Rc::new(move |intent| {
+                    if !matches!(intent, Intent::ReadBranch { .. }) {
+                        actions.borrow_mut().push(intent)
+                    }
+                }),
                 None,
                 master_draft,
                 None,
@@ -372,6 +376,7 @@ fn project_board_sections_collapse_independently(cx: &mut TestAppContext) {
             }],
             ..Default::default()
         }),
+        open: true,
     });
     let (_, cx) = cx.add_window_view(move |_, _| Workspace {
         state,
@@ -515,6 +520,8 @@ fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut Test
         state,
         actions: output,
     });
+    let more = cx.debug_bounds("team-options").unwrap().center();
+    cx.simulate_click(more, Default::default());
     let tab = cx
         .debug_bounds("team-ops-views-subagents")
         .expect("Subagents tab");
@@ -531,8 +538,6 @@ fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut Test
     );
     assert!(cx.debug_bounds("team-table-columns").is_some());
     assert!(cx.debug_bounds("team-selected-ses_first").is_some());
-    let more = cx.debug_bounds("team-options").unwrap().center();
-    cx.simulate_click(more, Default::default());
     let grid = cx.debug_bounds("team-layout-grid").unwrap().center();
     cx.simulate_click(grid, Default::default());
     assert!(cx.debug_bounds("team-table-columns").is_none());
@@ -644,6 +649,8 @@ fn team_and_usage_retain_content_read_only_across_reconnect_gap(cx: &mut TestApp
         state,
         actions: output,
     });
+    let more = cx.debug_bounds("team-options").unwrap().center();
+    cx.simulate_click(more, Default::default());
     let tab = cx
         .debug_bounds("team-ops-views-subagents")
         .expect("Subagents tab");
@@ -937,7 +944,11 @@ fn workspaces_actions_lead_with_a_filled_new_chat_and_each_invokes(cx: &mut Test
             let screens = self.screens.clone();
             div().size_full().child(gpui_view::workspace_catalog(
                 &self.state,
-                Rc::new(move |intent| intents.borrow_mut().push(intent)),
+                Rc::new(move |intent| {
+                    if !matches!(intent, Intent::ReadBranch { .. }) {
+                        intents.borrow_mut().push(intent)
+                    }
+                }),
                 None,
                 gpui_view::WorkspaceActions {
                     add_folder: Some(Rc::new(move || *add_folders.borrow_mut() += 1)),
@@ -1234,6 +1245,8 @@ fn team_shows_the_master_above_indented_children_in_aligned_single_line_columns(
         state,
         actions: Rc::new(RefCell::new(Vec::new())),
     });
+    let more = cx.debug_bounds("team-options").unwrap().center();
+    cx.simulate_click(more, Default::default());
     let tab = cx
         .debug_bounds("team-ops-views-subagents")
         .expect("Subagents tab");
@@ -1357,6 +1370,8 @@ fn team_kill_shell_distinguishes_requested_accepted_failed_and_exited(cx: &mut T
         state,
         actions: output,
     });
+    let more = cx.debug_bounds("team-options").unwrap().center();
+    cx.simulate_click(more, Default::default());
     let tab = cx
         .debug_bounds("team-ops-views-subagents")
         .expect("Subagents tab");

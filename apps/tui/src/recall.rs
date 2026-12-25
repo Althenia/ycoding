@@ -4,7 +4,7 @@ use crate::{
     wire,
 };
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use ycoding_client::Client;
 pub(crate) use ycoding_client::recall::Recall;
@@ -39,7 +39,9 @@ impl Places {
             ..Self::default()
         };
         for (index, entry) in entries.iter().enumerate() {
-            if entry["data"]["outcome"] == "abstained" && !entry["cue"].is_object() {
+            if entry["data"]["outcome"] == "restored"
+                || (entry["data"]["outcome"] == "abstained" && !entry["cue"].is_object())
+            {
                 continue;
             }
             let created = entry["time"]["created"].as_u64().unwrap_or_default();
@@ -82,9 +84,8 @@ fn places(app: &crate::session::App) -> Rc<Places> {
 }
 
 fn visible(message: &Value) -> bool {
-    message["type"] != "compaction"
-        && !(matches!(wire::field(message, "type"), Some("system" | "synthetic"))
-            && crate::message::internal(message))
+    !matches!(wire::field(message, "type"), Some("system" | "synthetic"))
+        || !crate::message::internal(message)
 }
 
 enum Run {
@@ -257,45 +258,89 @@ impl<'a> Sequence<'a> {
     }
 }
 
-/// The newest receipts of the loaded history, oldest first, and whether older ones were left out.
-pub(crate) fn newest(app: &crate::session::App, limit: usize) -> (Vec<&Value>, bool) {
-    let messages = &app.transcript.messages;
-    let shown = messages
-        .iter()
-        .filter(|message| visible(message))
-        .filter_map(|message| wire::field(message, "id"))
-        .collect::<HashSet<_>>();
-    let oldest = messages
-        .iter()
-        .filter(|message| visible(message))
-        .filter_map(|message| message["time"]["created"].as_u64())
-        .min();
-    let mut entries = app
-        .recall
-        .entries
-        .iter()
-        .rev()
-        .take_while(|entry| {
-            oldest
-                .zip(entry["time"]["created"].as_u64())
-                .is_none_or(|(oldest, created)| created >= oldest)
-        })
-        .filter(|entry| {
-            activation_ids(entry).any(|id| {
-                app.transcript
-                    .find(id)
-                    .is_some_and(|message| message["type"] == "skill")
-            }) || match wire::field(&entry["cue"], "messageID") {
-                Some(id) => shown.contains(id),
-                None => oldest.is_some(),
-            }
-        })
-        .take(limit + 1)
-        .collect::<Vec<_>>();
-    let left_out = entries.len() > limit || app.recall.older_left_out;
-    entries.truncate(limit);
-    entries.reverse();
-    (entries, left_out)
+pub(crate) const PAGE: usize = 200;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Turn {
+    #[default]
+    Newest,
+    Oldest,
+    Before(String),
+    From(String),
+}
+
+pub(crate) struct Listing<'a> {
+    pub(crate) entries: Vec<(&'a Value, ycoding_client::recall::Summary)>,
+    pub(crate) older: Option<Turn>,
+    pub(crate) newer: Option<Turn>,
+}
+
+pub(crate) fn listing<'a>(app: &'a crate::session::App, turn: &Turn) -> Listing<'a> {
+    let entries = &app.recall.entries;
+    let at = |id: &str| {
+        entries
+            .iter()
+            .position(|entry| wire::field(entry, "id") == Some(id))
+    };
+    let listed = |(index, entry): (usize, &'a Value)| {
+        ycoding_client::recall::listed(entry).map(|summary| (index, entry, summary))
+    };
+    let forward = match turn {
+        Turn::Oldest => Some(0),
+        Turn::From(id) => at(id),
+        Turn::Newest | Turn::Before(_) => None,
+    };
+    let page = match forward {
+        Some(start) => entries
+            .iter()
+            .enumerate()
+            .skip(start)
+            .filter_map(listed)
+            .take(PAGE)
+            .collect::<Vec<_>>(),
+        None => {
+            let end = match turn {
+                Turn::Before(id) => at(id).unwrap_or(entries.len()),
+                _ => entries.len(),
+            };
+            let mut page = entries[..end]
+                .iter()
+                .enumerate()
+                .rev()
+                .filter_map(listed)
+                .take(PAGE)
+                .collect::<Vec<_>>();
+            page.reverse();
+            page
+        }
+    };
+    let id = |entry: &Value| wire::field(entry, "id").map(str::to_owned);
+    let older = page.first().and_then(|(first, entry, _)| {
+        entries[..*first]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(listed)
+            .and_then(|_| id(entry))
+            .map(Turn::Before)
+    });
+    let newer = page.last().and_then(|(last, _, _)| {
+        entries
+            .iter()
+            .enumerate()
+            .skip(last + 1)
+            .find_map(listed)
+            .and_then(|(_, entry, _)| id(entry))
+            .map(Turn::From)
+    });
+    Listing {
+        entries: page
+            .into_iter()
+            .map(|(_, entry, summary)| (entry, summary))
+            .collect(),
+        older,
+        newer,
+    }
 }
 
 #[cfg(test)]
@@ -447,7 +492,7 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     #[test]
-    fn resident_recall_follows_loaded_history_and_compaction_boundary() {
+    fn resident_recall_follows_loaded_history() {
         let mut app = crate::session::App::new(
             ycoding_client::Location {
                 directory: "/synthetic".into(),
@@ -473,10 +518,7 @@ mod tests {
             .messages
             .insert(0, json!({"id":"past","type":"user","time":{"created":5}}));
         assert_eq!(resident_entries(&app).count(), 3);
-        app.transcript.messages = vec![
-            json!({"id":"compact","type":"compaction","time":{"created":25}}),
-            json!({"id":"after","type":"user","time":{"created":28}}),
-        ];
+        app.transcript.messages = vec![json!({"id":"after","type":"user","time":{"created":28}})];
         assert_eq!(
             resident_entries(&app)
                 .map(|v| v["id"].as_str().unwrap())

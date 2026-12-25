@@ -1,4 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::Duration,
+};
+
+use serde_json::Value;
 
 const MAX_SETTLED_MESSAGES_PER_SESSION: usize = 256;
 const MAX_SETTLED_PARTS_PER_SESSION: usize = 1024;
@@ -34,9 +39,82 @@ impl DeltaKey {
     }
 }
 
+pub const LIVE_METADATA: &str = "ycoding.live";
+pub const OFFSET_METADATA: &str = "ycoding.offset";
+pub const REREAD_EVERY: Duration = Duration::from_secs(2);
+
+/// Where a fragment fell against the text already held. Positions count UTF-16 code units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offer {
+    Grown,
+    Known,
+    Gap,
+    Settled,
+}
+
+/// The position a delta event names, absent on an older service.
+pub fn delta_offset(event: &Value) -> Option<usize> {
+    event["metadata"][OFFSET_METADATA]
+        .as_f64()
+        .map(|offset| offset as usize)
+}
+
+fn units(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
+}
+
+fn after_units(text: &str, skip: usize) -> &str {
+    let mut passed = 0;
+    for (index, character) in text.char_indices() {
+        if passed >= skip {
+            return &text[index..];
+        }
+        passed += character.len_utf16();
+    }
+    ""
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Held {
+    text: String,
+    units: usize,
+    full: bool,
+    ahead: BTreeMap<usize, String>,
+}
+
+impl Held {
+    fn bytes(&self) -> usize {
+        self.text.len() + self.ahead.values().map(String::len).sum::<usize>()
+    }
+
+    fn shown(&self) -> Option<&str> {
+        (self.ahead.is_empty() || !self.text.is_empty()).then_some(self.text.as_str())
+    }
+
+    fn push(&mut self, delta: &str) {
+        let kept = truncate_utf8(delta, MAX_PART_DELTA_BYTES.saturating_sub(self.text.len()));
+        self.full |= kept.len() < delta.len();
+        self.units += units(kept);
+        self.text.push_str(kept);
+    }
+
+    fn drain_ahead(&mut self) {
+        while let Some(piece) = self.ahead.first_entry() {
+            if *piece.key() > self.units {
+                break;
+            }
+            let (offset, delta) = piece.remove_entry();
+            self.push(after_units(&delta, self.units - offset));
+        }
+        if self.full {
+            self.ahead.clear();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveOverlay {
-    buffers: BTreeMap<DeltaKey, String>,
+    buffers: BTreeMap<DeltaKey, Held>,
     buffer_order: VecDeque<DeltaKey>,
     active_bytes: usize,
     settled_parts: BTreeSet<DeltaKey>,
@@ -77,19 +155,109 @@ impl LiveOverlay {
         if self.is_part_settled(&key) {
             return None;
         }
-        let is_new = !self.buffers.contains_key(&key);
-        let buffer = self.buffers.entry(key.clone()).or_default();
-        let old_len = buffer.len();
-        if replace {
-            buffer.clear();
-            buffer.push_str(truncate_utf8(delta, MAX_PART_DELTA_BYTES));
-        } else {
-            let room = MAX_PART_DELTA_BYTES.saturating_sub(buffer.len());
-            if room > 0 {
-                buffer.push_str(truncate_utf8(delta, room));
+        self.change(&key, |held| {
+            if replace {
+                *held = Held::default();
+            }
+            held.push(delta);
+        });
+        self.buffers.get(&key).map(|held| held.text.as_str())
+    }
+
+    /// Adds a delta that names where it starts, so words already held are never added twice and
+    /// words that arrive ahead of the held text wait for the ones before them.
+    pub fn offer(
+        &mut self,
+        session_id: impl Into<String>,
+        message_id: impl Into<String>,
+        part: DeltaPart,
+        offset: Option<usize>,
+        delta: &str,
+    ) -> Offer {
+        let key = DeltaKey::new(session_id, message_id, part);
+        if self.is_part_settled(&key) {
+            return Offer::Settled;
+        }
+        let mut result = Offer::Known;
+        self.change(&key, |held| {
+            if held.full && offset.is_some() {
+                return;
+            }
+            let start = offset.unwrap_or(held.units);
+            if start > held.units {
+                let waiting: usize = held.ahead.values().map(String::len).sum();
+                if waiting + delta.len() <= MAX_PART_DELTA_BYTES {
+                    held.ahead.insert(start, delta.to_owned());
+                }
+                result = Offer::Gap;
+                return;
+            }
+            let before = held.units;
+            held.push(after_units(delta, held.units - start));
+            held.drain_ahead();
+            if held.units > before {
+                result = Offer::Grown;
+            }
+        });
+        result
+    }
+
+    /// Takes the text a snapshot reports for a part still being written, when it has more than is
+    /// held.
+    pub fn resume(
+        &mut self,
+        session_id: impl Into<String>,
+        message_id: impl Into<String>,
+        part: DeltaPart,
+        text: &str,
+    ) {
+        let key = DeltaKey::new(session_id, message_id, part);
+        if text.is_empty() || self.is_part_settled(&key) {
+            return;
+        }
+        self.change(&key, |held| {
+            if units(text) > held.units {
+                held.text.clear();
+                held.units = 0;
+                held.full = false;
+                held.push(text);
+                held.drain_ahead();
+            }
+        });
+    }
+
+    /// The text, thinking and tool input a snapshot message carries under its live metadata.
+    pub fn resume_message(&mut self, session_id: &str, message_id: &str, message: &Value) {
+        let live = &message["metadata"][LIVE_METADATA];
+        let fragments = [
+            ("text", DeltaPart::Text as fn(usize) -> DeltaPart),
+            ("reasoning", DeltaPart::Reasoning as fn(usize) -> DeltaPart),
+        ];
+        for (kind, part) in fragments {
+            for (ordinal, text) in live[kind].as_object().into_iter().flatten() {
+                if let (Ok(ordinal), Some(text)) = (ordinal.parse(), text.as_str()) {
+                    self.resume(session_id, message_id, part(ordinal), text);
+                }
             }
         }
-        let new_len = buffer.len();
+        for (call, tool) in live["tool"].as_object().into_iter().flatten() {
+            if let Some(input) = tool["input"].as_str() {
+                self.resume(
+                    session_id,
+                    message_id,
+                    DeltaPart::ToolInput(call.clone()),
+                    input,
+                );
+            }
+        }
+    }
+
+    fn change(&mut self, key: &DeltaKey, edit: impl FnOnce(&mut Held)) {
+        let is_new = !self.buffers.contains_key(key);
+        let held = self.buffers.entry(key.clone()).or_default();
+        let old_len = held.bytes();
+        edit(held);
+        let new_len = held.bytes();
         self.active_bytes = self
             .active_bytes
             .saturating_sub(old_len)
@@ -101,7 +269,7 @@ impl LiveOverlay {
             let Some(oldest) = self.buffer_order.pop_front() else {
                 break;
             };
-            if oldest == key {
+            if &oldest == key {
                 self.buffer_order.push_back(oldest);
                 if self.buffer_order.len() <= 1 {
                     break;
@@ -109,10 +277,9 @@ impl LiveOverlay {
                 continue;
             }
             if let Some(evicted) = self.buffers.remove(&oldest) {
-                self.active_bytes = self.active_bytes.saturating_sub(evicted.len());
+                self.active_bytes = self.active_bytes.saturating_sub(evicted.bytes());
             }
         }
-        self.buffers.get(&key).map(String::as_str)
     }
 
     pub fn settle_part(
@@ -123,10 +290,11 @@ impl LiveOverlay {
     ) -> Option<String> {
         let key = DeltaKey::new(session_id, message_id, part);
         let removed = self.buffers.remove(&key);
-        if let Some(ref text) = removed {
-            self.active_bytes = self.active_bytes.saturating_sub(text.len());
+        if let Some(ref held) = removed {
+            self.active_bytes = self.active_bytes.saturating_sub(held.bytes());
             self.buffer_order.retain(|existing| existing != &key);
         }
+        let removed = removed.and_then(|held| held.shown().map(str::to_owned));
         if self.is_message_settled(&key.session_id, &key.message_id) {
             return removed;
         }
@@ -177,7 +345,7 @@ impl LiveOverlay {
         self.buffers.retain(|key, value| {
             let keep = key.session_id != session_id || key.message_id != message_id;
             if !keep {
-                self.active_bytes = self.active_bytes.saturating_sub(value.len());
+                self.active_bytes = self.active_bytes.saturating_sub(value.bytes());
             }
             keep
         });
@@ -228,8 +396,13 @@ impl LiveOverlay {
         }
     }
 
+    /// Whether anything is kept for a part, shown or still waiting for the words before it.
+    pub fn holds(&self, key: &DeltaKey) -> bool {
+        self.buffers.contains_key(key)
+    }
+
     pub fn buffer(&self, key: &DeltaKey) -> Option<&str> {
-        self.buffers.get(key).map(String::as_str)
+        self.buffers.get(key).and_then(Held::shown)
     }
 
     pub fn message_buffers<'a>(
@@ -239,7 +412,8 @@ impl LiveOverlay {
     ) -> impl Iterator<Item = (&'a DeltaPart, &'a str)> {
         self.buffers.iter().filter_map(move |(key, value)| {
             (key.session_id == session_id && key.message_id == message_id)
-                .then_some((&key.part, value.as_str()))
+                .then(|| value.shown().map(|text| (&key.part, text)))
+                .flatten()
         })
     }
 
@@ -258,7 +432,7 @@ impl LiveOverlay {
         self.buffers.retain(|key, value| {
             let keep = key.session_id != session_id || key.message_id != message_id;
             if !keep {
-                self.active_bytes = self.active_bytes.saturating_sub(value.len());
+                self.active_bytes = self.active_bytes.saturating_sub(value.bytes());
             }
             keep
         });
@@ -290,7 +464,7 @@ impl LiveOverlay {
         self.buffers.retain(|key, value| {
             let keep = key.session_id != session_id;
             if !keep {
-                self.active_bytes = self.active_bytes.saturating_sub(value.len());
+                self.active_bytes = self.active_bytes.saturating_sub(value.bytes());
             }
             keep
         });
@@ -544,5 +718,86 @@ mod tests {
         assert_eq!(overlay.buffer(&first_key), None);
         let newest_key = DeltaKey::new("ses_17", "msg_17", DeltaPart::Text(0));
         assert_eq!(overlay.buffer(&newest_key).map(str::len), Some(512 * 1024));
+    }
+
+    fn text(overlay: &LiveOverlay) -> Option<&str> {
+        overlay.buffer(&DeltaKey::new("ses_1", "msg_1", DeltaPart::Text(0)))
+    }
+
+    fn offer(overlay: &mut LiveOverlay, offset: usize, delta: &str) -> Offer {
+        overlay.offer("ses_1", "msg_1", DeltaPart::Text(0), Some(offset), delta)
+    }
+
+    fn resume(overlay: &mut LiveOverlay, live: &str) {
+        overlay.resume_message(
+            "ses_1",
+            "msg_1",
+            &serde_json::json!({"metadata": {"ycoding.live": {"text": {"0": live}}}}),
+        );
+    }
+
+    #[test]
+    fn text_from_a_snapshot_and_positioned_deltas_show_every_word_once() {
+        let mut overlay = LiveOverlay::new();
+        resume(&mut overlay, "Hello wor");
+        assert_eq!(offer(&mut overlay, 0, "Hello "), Offer::Known);
+        assert_eq!(offer(&mut overlay, 6, "world"), Offer::Grown);
+        assert_eq!(offer(&mut overlay, 11, "!"), Offer::Grown);
+        assert_eq!(text(&overlay), Some("Hello world!"));
+        resume(&mut overlay, "Hello");
+        assert_eq!(text(&overlay), Some("Hello world!"));
+    }
+
+    #[test]
+    fn deltas_ahead_of_the_held_text_wait_until_the_words_before_them_arrive() {
+        let mut overlay = LiveOverlay::new();
+        assert_eq!(offer(&mut overlay, 6, "wor"), Offer::Gap);
+        assert_eq!(offer(&mut overlay, 9, "ld"), Offer::Gap);
+        assert_eq!(text(&overlay), None);
+        assert_eq!(overlay.message_buffers("ses_1", "msg_1").count(), 0);
+        resume(&mut overlay, "Hello w");
+        assert_eq!(text(&overlay), Some("Hello world"));
+
+        assert_eq!(offer(&mut overlay, 14, "end"), Offer::Gap);
+        assert_eq!(text(&overlay), Some("Hello world"));
+        assert_eq!(offer(&mut overlay, 11, " to"), Offer::Grown);
+        assert_eq!(text(&overlay), Some("Hello world toend"));
+    }
+
+    #[test]
+    fn positions_count_utf16_units_and_never_split_a_character() {
+        let mut overlay = LiveOverlay::new();
+        resume(&mut overlay, "ไทย 🙂");
+        assert_eq!(offer(&mut overlay, 4, "🙂 ดี"), Offer::Grown);
+        assert_eq!(text(&overlay), Some("ไทย 🙂 ดี"));
+        assert_eq!(offer(&mut overlay, 5, "x"), Offer::Known);
+    }
+
+    #[test]
+    fn a_delta_without_a_position_is_appended_as_an_older_service_sends_it() {
+        let mut overlay = LiveOverlay::new();
+        for delta in ["ab", "ab"] {
+            overlay.offer("ses_1", "msg_1", DeltaPart::Text(0), None, delta);
+        }
+        assert_eq!(text(&overlay), Some("abab"));
+    }
+
+    #[test]
+    fn nothing_returns_once_a_part_has_finished() {
+        let mut overlay = LiveOverlay::new();
+        overlay.settle_part("ses_1", "msg_1", DeltaPart::Text(0));
+        resume(&mut overlay, "late");
+        assert_eq!(offer(&mut overlay, 0, "late"), Offer::Settled);
+        assert_eq!(text(&overlay), None);
+    }
+
+    #[test]
+    fn a_part_cut_at_the_size_limit_asks_for_nothing_more() {
+        let mut overlay = LiveOverlay::new();
+        let long = "a".repeat(MAX_PART_DELTA_BYTES);
+        assert_eq!(offer(&mut overlay, 0, &long), Offer::Grown);
+        assert_eq!(offer(&mut overlay, long.len(), "b"), Offer::Known);
+        assert_eq!(offer(&mut overlay, long.len() + 1, "c"), Offer::Known);
+        assert_eq!(overlay.active_bytes(), MAX_PART_DELTA_BYTES);
     }
 }

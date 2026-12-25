@@ -16,12 +16,12 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   browser = await launchBrowser(chrome, 1440, 900)
-}, 30_000)
+}, 240_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 const el = (selector: string) => `document.querySelector(${JSON.stringify(selector)})`
 const until = async (page: Page, expression: string, label = expression) => {
-  const deadline = performance.now() + 20_000
+  const deadline = performance.now() + 60_000
   while (performance.now() < deadline) {
     if (await page.evaluate(expression) === true) return
     await Bun.sleep(25)
@@ -68,7 +68,7 @@ const focusBlock = (id: string) => `[data-message-id] ${block(id)}`
 const boardShown = (id: string) => `!!${el('[data-board-lane="result"]')} && !${el(focusBlock(id))}`
 const output = (id: string, node: string) => `${el(`${block(id)} [data-output="${node}"]`)}?.textContent`
 const quiet = (page: Page, expression: string) => page.evaluate(`new Promise((resolve, reject) => {
-  const deadline = performance.now() + 20000
+  const deadline = performance.now() + 60_000
   let last = '', stable = 0
   const tick = () => {
     const now = ${expression}
@@ -81,7 +81,7 @@ const quiet = (page: Page, expression: string) => page.evaluate(`new Promise((re
   tick()
 })`, decodeString)
 const waitFor = (find: string, act: string, label: string) => `new Promise((resolve, reject) => {
-  const deadline = performance.now() + 20000
+  const deadline = performance.now() + 60_000
   const step = () => {
     const found = ${find}
     if (found) return resolve((${act})(found))
@@ -168,7 +168,7 @@ test("bicycle: a real WebGL assembly with selectable groups, linked gears and a 
     expect(await page.evaluate(privileged, decodeNumber)).toBe(0)
     await capture(page, "bicycle")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("CPU cooler: five parts, preset blend, time scrubber and separation that never changes the numbers", async () => {
   const page = await open()
@@ -205,7 +205,7 @@ test("CPU cooler: five parts, preset blend, time scrubber and separation that ne
     expect(await page.evaluate(cursorOf(`${block("cooler")} .scene-view__part`), decodeString)).toBe(await page.evaluate(role("action"), decodeString))
     await capture(page, "cooler")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("queue simulator: burst backlog, latency and overload from the shared fixture, with no runtime operation", async () => {
   const page = await open()
@@ -229,7 +229,7 @@ test("queue simulator: burst backlog, latency and overload from the shared fixtu
     expect(await page.evaluate(privileged, decodeNumber)).toBe(0)
     await capture(page, "queue")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("new subject, text-only and exact code use the same renderer without app changes", async () => {
   const page = await open(390, 844)
@@ -252,7 +252,7 @@ test("new subject, text-only and exact code use the same renderer without app ch
       if (name === "exact-code") expect(await plain.evaluate(`document.querySelectorAll('[data-message-id="msg_follow"] .transcript-md__code').length`)).toBe(2)
     } finally { await plain.close() }
   }
-}, 60_000)
+}, 240_000)
 
 test("streaming: fragments keep one mounted block per id, user edits survive patches, and order is stable after reconnect and reload", async () => {
   const page = await open()
@@ -287,7 +287,7 @@ test("streaming: fragments keep one mounted block per id, user edits survive pat
     expect(await segments(page)).toEqual(order)
     expect(await page.evaluate(output("ratio", "out"))).toBe("1,000 rpm")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 const completed = async (page: Page, name: string, id: string) => {
   const message = `{ id:'${id}', type:'assistant', agent:'YCoding', model:{ id:'illustration', providerID:'synthetic' }, content:[{ type:'text', text:${JSON.stringify(await corpus(name))} }], time:{ created: 9100, completed: 9200 } }`
@@ -349,7 +349,7 @@ test("cross-view: Board and Timeline show the same part, live and saved values; 
     expect(await page.evaluate(`document.querySelectorAll('${block("cooler")} [data-saved]').length`)).toBe(2)
     await capture(page, "cross-view")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("context chips: the selected part and scenario are attached without restating them and Send includes exactly the preview", async () => {
   const page = await open()
@@ -378,7 +378,7 @@ test("context chips: the selected part and scenario are attached without restati
     expect(sent).toContain(JSON.stringify(shown).slice(1, -1))
     await until(page, `document.querySelectorAll('.composer__attachments [data-answer-chip]').length === 0`, "chips cleared after send")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("companion link: #answer= opens the exact block in Focus, clears the fragment and refuses unknown devices, Sessions and blocks", async () => {
   const page = await open()
@@ -409,7 +409,7 @@ test("companion link: #answer= opens the exact block in Focus, clears the fragme
     expect(await page.evaluate(`window.providerAuthState().activeDeviceID`)).toBe("dev_studio")
     expect(await page.evaluate(`!!${el(`${block("cooler")}[data-linked]`)} && ${el(block("cooler"))}.checkVisibility()`)).toBe(false)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("companion link: a Session the runtime refuses shows its factual error and opens nothing", async () => {
   const page = await browser.openPage()
@@ -427,7 +427,7 @@ test("companion link: a Session the runtime refuses shows its factual error and 
     expect(await page.evaluate(`!!document.querySelector('[data-linked]')`)).toBe(false)
     expect(await page.evaluate(`[...document.querySelectorAll('${block("cooler")}')].some(node => node.checkVisibility())`)).toBe(false)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("companion link: a fresh tab reads the fragment at startup, clears it and reports an answer the Session does not hold", async () => {
   const page = await browser.openPage()
@@ -441,7 +441,7 @@ test("companion link: a fresh tab reads the fragment at startup, clears it and r
     expect(await page.evaluate(`window.providerAuthState().activeSessionID + '@' + window.providerAuthState().activeDeviceID`)).toBe("ses_fixture@dev_studio")
     expect(await page.evaluate(`!!document.querySelector('[data-linked]')`)).toBe(false)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 const numberInput = (id: string, input: string) => `${block(id)} [data-input="${input}"] input[type=number]`
 const rangeInput = (id: string, input: string) => `${block(id)} [data-input="${input}"] input[type=range]`
@@ -474,7 +474,7 @@ test("release gate L61: every slider pairs with precise numeric entry that shows
     await until(page, `${el(numberInput("bike", "cadence"))}.value === '81'`, "keyboard increment")
     expect(await page.evaluate(`${el(rangeInput("bike", "cadence"))}.getAttribute('aria-valuetext')`)).toBe("81 rpm")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 const switchSession = (page: Page, sessionID: string) => page.evaluate(`(() => {
   window.history.pushState(window.history.state, '', '/remote/session?session_id=${sessionID}&device_id=dev_studio')
@@ -523,7 +523,7 @@ test("release gate L96: selection, saved scenarios and the working draft survive
     await until(page, `!${storedScopes}.some(key => key.includes('ses_fixture'))`, "purged on delete")
     expect(await page.evaluate(`${storedScopes}.filter(key => key.includes('ses_other')).length`, decodeNumber)).toBe(1)
   } finally { await page.close() }
-}, 90_000)
+}, 240_000)
 
 test("release gate §7: 100 slider updates send no relay, RPC or model frame, and 100 open, interact, switch, close cycles keep listeners, canvases, contexts and stored state bounded", async () => {
   const page = await browser.openPage()

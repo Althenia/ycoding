@@ -9,7 +9,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{JsonValue, LosslessString, permission, session_error};
@@ -267,6 +270,26 @@ pub struct Registry {
     disabled_tools: Mutex<BTreeSet<String>>,
     image_limits: image::Limits,
     collator: Arc<super::code_mode::Collation>,
+    connectors_pending: AtomicBool,
+    search_ranking: std::sync::OnceLock<(
+        crate::resources::decision::engine::DecisionEngine,
+        super::materialization::HookRegistration,
+    )>,
+}
+
+fn memory_read(event: &super::materialization::AfterEvent) -> Option<String> {
+    let JsonValue::Object(input) = &event.input else {
+        return None;
+    };
+    let text = |key: &str| match input.get(&key.into()) {
+        Some(JsonValue::String(value)) => value.to_utf8().ok(),
+        _ => None,
+    };
+    (event.tool == "memory"
+        && text("action")? == "read"
+        && text("scope").is_none_or(|scope| scope == "repository"))
+    .then(|| text("id"))
+    .flatten()
 }
 
 impl Registry {
@@ -293,7 +316,32 @@ impl Registry {
             disabled_tools: Mutex::new(disabled_tools),
             image_limits,
             collator,
+            connectors_pending: AtomicBool::new(false),
+            search_ranking: Default::default(),
         }
+    }
+    pub(crate) fn set_connectors_pending(&self, pending: bool) {
+        self.connectors_pending.store(pending, Ordering::Release);
+    }
+    pub(crate) fn connectors_pending(&self) -> bool {
+        self.connectors_pending.load(Ordering::Acquire)
+    }
+    pub fn set_search_ranking(&self, engine: crate::resources::decision::engine::DecisionEngine) {
+        let feedback = engine.clone();
+        let memory_reads = self.hooks.after(Arc::new(move |event| {
+            if let (Some(id), false) = (
+                memory_read(&event),
+                matches!(event.result, ycoding_ai::llm::ToolResultValue::Error(_)),
+            ) {
+                feedback.needed(
+                    &event.context.session_id,
+                    crate::resources::decision::workflows::RECALL,
+                    &id,
+                );
+            }
+            Box::pin(async move { Ok(event) })
+        }));
+        let _ = self.search_ranking.set((engine, memory_reads));
     }
     pub(crate) fn settle_builtins(&self, builtins: &crate::extension::plugin::Builtins) {
         *self
@@ -552,7 +600,10 @@ impl Registry {
                 Entry {
                     tool: Arc::new(
                         super::builtin::execute::Execute::new(codemode, self.collator.clone())
-                            .with_hooks(self.hooks.clone()),
+                            .with_hooks(self.hooks.clone())
+                            .with_search_ranking(
+                                self.search_ranking.get().map(|(engine, _)| engine.clone()),
+                            ),
                     ),
                     name: "execute".into(),
                     namespace: None,

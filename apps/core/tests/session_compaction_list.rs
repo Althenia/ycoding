@@ -248,6 +248,98 @@ fn indexed_history_preserves_totals_and_promotes_the_next_job_after_removal() {
 }
 
 #[test]
+fn the_whole_history_is_counted_once_and_says_when_its_start_is_gone() {
+    use ycoding_core::session::compaction_list::Original;
+    use ycoding_store::TableSpec;
+    let store = support::store();
+    store
+        .submit(|tx| SessionTable::insert(tx, &support::record("ses_empty")))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let user = |seq: i64| Message {
+        type_: "user".into(),
+        ..row(
+            "ses_one",
+            format!("msg_u{seq:05}"),
+            seq,
+            r#"{"time":{"created":1},"text":"twelve bytes"}"#,
+        )
+    };
+    let compaction = |seq: i64, boundary: i64| {
+        let text = data(&format!("cmp_{seq}"), "completed", seq, 1);
+        let boundary = format!(r#""seq":{boundary}}}"#);
+        row(
+            "ses_one",
+            format!("msg_c{seq}"),
+            seq,
+            &text.replace(r#""seq":0}"#, &boundary),
+        )
+    };
+    let mut rows = (1..=6_000).map(user).collect::<Vec<_>>();
+    rows.extend([compaction(6_001, 3_000), compaction(6_002, 6_000)]);
+    seed(&store, rows);
+    let reads = store.read_statement(usize::MAX);
+    let service = Service::new(reads.client().clone());
+    let original = || service.original_history(&id("ses_one")).unwrap().unwrap();
+    let whole = original();
+    assert_eq!((whole.messages, whole.complete), (6_000, true));
+    assert_eq!(
+        whole.earliest.as_ref().unwrap().0.as_str(),
+        Some("msg_u00001")
+    );
+    assert!(whole.estimated_tokens > 6_000 * 3);
+
+    seed(&store, vec![user(6_003)]);
+    let before = reads.usage().rows;
+    let next = original();
+    assert_eq!(next.messages, 6_001);
+    assert!(next.estimated_tokens > whole.estimated_tokens);
+    let read = reads.usage().rows - before;
+    assert!(read < 1_100, "one new message read {read} rows");
+
+    let remove = |from: i64, to: i64| {
+        store
+            .submit(move |tx| {
+                for seq in from..=to {
+                    let gone = row("ses_one", format!("msg_u{seq:05}"), seq, "{}");
+                    tx.delete::<MessageTable>(&MessageTable::primary_key(&gone))?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    };
+    remove(1, 3_000);
+    let partial = original();
+    assert_eq!((partial.messages, partial.complete), (3_001, false));
+    assert_eq!(partial.earliest.unwrap().0.as_str(), Some("msg_u03001"));
+    remove(3_001, 6_000);
+    let pruned = original();
+    assert_eq!((pruned.messages, pruned.complete), (1, false));
+    assert_eq!(pruned.earliest.unwrap().0.as_str(), Some("msg_u06003"));
+    assert_eq!(
+        service.original_history(&id("ses_empty")).unwrap().unwrap(),
+        Original {
+            messages: 0,
+            estimated_tokens: 0,
+            earliest: None,
+            complete: true,
+        }
+    );
+    let states = ["failed", "pending", "running", "completed"];
+    let rows = states.iter().zip(1..).map(|(status, seq)| {
+        let text = data(&format!("cmp_only_{seq}"), status, seq, 1);
+        row("ses_empty", format!("msg_only_{seq}"), seq, &text)
+    });
+    seed(&store, rows.collect());
+    let only = service.original_history(&id("ses_empty")).unwrap().unwrap();
+    assert_eq!((only.messages, only.estimated_tokens), (0, 0));
+    assert_eq!(only.earliest, None);
+}
+
+#[test]
 fn an_empty_session_has_an_empty_history_and_a_missing_session_is_not_found() {
     let (_store, service) = seeded();
     assert_eq!(
@@ -559,4 +651,199 @@ fn removing_a_session_discards_history_totals_and_skill_metadata_together() {
             .len(),
         0
     );
+}
+
+fn page(
+    service: &Service,
+    session: &str,
+    before: Option<&str>,
+) -> (Vec<String>, i64, Option<String>) {
+    let page = service
+        .compaction_history_page(&id(session), before, 10)
+        .unwrap();
+    (
+        page.history
+            .data
+            .iter()
+            .map(|job| match field(&job.encode(), "jobID") {
+                JsonValue::String(id) => id.to_utf8().unwrap(),
+                _ => panic!("job ID expected"),
+            })
+            .collect(),
+        page.history.completed_before.get(),
+        page.older,
+    )
+}
+
+#[test]
+fn every_page_counts_exactly_the_completed_jobs_it_does_not_show() {
+    use ycoding_store::TableSpec;
+    let (store, _service) = seeded();
+    let reads = store.read_statement(usize::MAX);
+    let service = Service::new(reads.client().clone());
+    let mut known = (0..JOBS)
+        .map(|index| (job_id(index), status(index) == "completed"))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let change = |rows: Vec<Message>| {
+        store
+            .submit(move |tx| {
+                for row in &rows {
+                    MessageTable::put(tx, row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    };
+    let settled = |index: i64| {
+        row(
+            "ses_one",
+            format!("msg_{}", job_id(index)),
+            1000 - index,
+            &data(&job_id(index), "completed", created(index), index),
+        )
+    };
+    let mut seen = Vec::new();
+    let mut before = None;
+    for turn in 0.. {
+        let read = reads.usage().rows;
+        let (jobs, elsewhere, older) = page(&service, "ses_one", before.as_deref());
+        assert!(
+            reads.usage().rows - read <= 16,
+            "page {turn} read {} rows",
+            reads.usage().rows - read
+        );
+        assert_eq!(
+            elsewhere,
+            known
+                .iter()
+                .filter(|(job, completed)| **completed && !jobs.contains(job))
+                .count() as i64,
+            "page {turn}"
+        );
+        assert_eq!(
+            page(&service, "ses_one", before.as_deref()),
+            (jobs.clone(), elsewhere, older.clone())
+        );
+        seen.splice(0..0, jobs);
+        let Some(older) = older else { break };
+        assert!(older.encode_utf16().count() <= 256);
+        before = Some(older);
+        match turn {
+            0 => {
+                change(vec![settled(97), settled(7)]);
+                known.insert(job_id(97), true);
+                known.insert(job_id(7), true);
+            }
+            1 => {
+                store
+                    .submit(|tx| {
+                        for index in [50, 104] {
+                            tx.delete::<MessageTable>(&MessageTable::primary_key(&row(
+                                "ses_one",
+                                format!("msg_{}", job_id(index)),
+                                0,
+                                "{}",
+                            )))?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap()
+                    .wait()
+                    .unwrap();
+                known.remove(&job_id(50));
+                known.remove(&job_id(104));
+            }
+            _ => {
+                let index = JOBS + turn;
+                change(vec![row(
+                    "ses_one",
+                    format!("msg_new_{index}"),
+                    3_000 + index,
+                    &data(&job_id(index), "completed", 9_000 + index, index),
+                )]);
+                known.insert(job_id(index), true);
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        (0..JOBS)
+            .filter(|index| *index != 50)
+            .map(job_id)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_cursor_names_one_entry_of_one_session_and_everything_else_is_refused() {
+    let (store, service) = seeded();
+    let long = format!("cmp_{}", "x".repeat(400));
+    seed(
+        &store,
+        (0..12)
+            .map(|index| {
+                row(
+                    "ses_two",
+                    format!("msg_long_{index}"),
+                    100 + index,
+                    &data(&format!("{long}{index}"), "completed", 6_000, index),
+                )
+            })
+            .collect(),
+    );
+    let (_, _, older) = page(&service, "ses_two", None);
+    let older = older.unwrap();
+    assert!(older.encode_utf16().count() <= 256, "{}", older.len());
+    assert_eq!(page(&service, "ses_two", Some(&older)).0.len(), 3);
+
+    let (_, _, own) = page(&service, "ses_one", None);
+    let own = own.unwrap();
+    let parts = own.split('.').collect::<Vec<_>>();
+    let changed = |index: usize, value: &str| {
+        let mut parts = parts.clone();
+        parts[index] = value;
+        parts.join(".")
+    };
+    for cursor in [
+        older,
+        String::new(),
+        "1.1.1.1.cmp_job001".into(),
+        format!("{own}.1"),
+        changed(1, "1"),
+        changed(1, "-9223372036854775808"),
+        changed(1, "99999999999999999999"),
+        changed(2, "1"),
+        changed(3, "cmp_job001"),
+        "x".repeat(10_000),
+    ] {
+        assert!(
+            matches!(
+                service.compaction_history_page(&id("ses_one"), Some(&cursor), 10),
+                Err(Error::Domain {
+                    kind: "invalid_cursor",
+                    ..
+                })
+            ),
+            "{cursor:.80}"
+        );
+    }
+    let boundary = page(&service, "ses_one", None).0[0].clone();
+    store
+        .submit(move |tx| {
+            use ycoding_store::TableSpec;
+            let gone = row("ses_one", format!("msg_{boundary}"), 0, "{}");
+            tx.delete::<MessageTable>(&MessageTable::primary_key(&gone))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(matches!(
+        service.compaction_history_page(&id("ses_one"), Some(&own), 10),
+        Err(Error::Domain {
+            kind: "invalid_cursor",
+            ..
+        })
+    ));
 }

@@ -243,15 +243,15 @@ async fn trusted_observations_have_correct_roles_and_invalid_or_duplicate_projec
         )
         .unwrap();
     assert!(matches!(
-        snapshot.messages[0],
+        *snapshot.messages[0],
         session_message::Info::Synthetic(_)
     ));
     assert!(matches!(
-        snapshot.messages[1],
+        *snapshot.messages[1],
         session_message::Info::System(_)
     ));
     assert!(matches!(
-        snapshot.messages[2],
+        *snapshot.messages[2],
         session_message::Info::Synthetic(_)
     ));
     let mut invalid = event("session.synthetic", "evt_invalid", 4, r#", "text":4"#);

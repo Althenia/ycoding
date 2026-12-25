@@ -239,6 +239,9 @@ impl Catalog {
         self.antigravity_route == crate::tools::builtin::antigravity::Route::Acp
             && crate::tools::builtin::antigravity::selected_for(selection, self.antigravity_route)
     }
+    pub fn configured_models(&self) -> impl Iterator<Item = &(provider::Id, model::Id)> {
+        self.configured_models.iter()
+    }
     fn custom_accounting_model(&self, model: &model::Info) -> bool {
         self.compatible_endpoints.contains(&model.provider_id)
             && self

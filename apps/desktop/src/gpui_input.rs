@@ -650,6 +650,7 @@ fn native_color(rgb: u32) -> Retained<AnyObject> {
 }
 
 pub(crate) const COMPOSER_HEIGHT: f32 = 26.;
+pub(crate) const FIELD_HEIGHT: f32 = 29.;
 
 fn interface_font() -> Result<Retained<AnyObject>, String> {
     crate::fonts::load_appkit_font(crate::fonts::appkit_interface_asset(), 13.)
@@ -717,16 +718,18 @@ impl Input {
             let _: () = msg_send![&*editor, setAutoresizingMask: 2_usize];
             let _: () =
                 msg_send![&*editor, setMaxSize: NativeSize { width: f64::MAX, height: f64::MAX }];
+            let layout: *mut AnyObject = msg_send![&*editor, layoutManager];
+            let line: f64 = msg_send![layout, defaultLineHeightForFont: &*font];
             let inset = if image_paste {
-                let layout: *mut AnyObject = msg_send![&*editor, layoutManager];
-                let line: f64 = msg_send![layout, defaultLineHeightForFont: &*font];
                 let style: Retained<AnyObject> = msg_send![class!(NSMutableParagraphStyle), new];
                 let _: () = msg_send![&*style, setMinimumLineHeight: line];
                 let _: () = msg_send![&*style, setMaximumLineHeight: line];
                 let _: () = msg_send![&*editor, setDefaultParagraphStyle: &*style];
                 ((f64::from(COMPOSER_HEIGHT) - line) / 2.).max(0.)
-            } else {
+            } else if multiline {
                 4.
+            } else {
+                ((f64::from(FIELD_HEIGHT) - line) / 2.).max(0.)
             };
             let _: () = msg_send![&*editor, setTextContainerInset: NativeSize { width: 5.0, height: inset }];
             let container: *mut AnyObject = msg_send![&*editor, textContainer];

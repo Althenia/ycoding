@@ -86,7 +86,7 @@ impl SkillTool {
         }
         let messages = self
             .sessions
-            .transcript(&context.session_id)
+            .context(&context.session_id)
             .map_err(|_| unable(&id))?;
         let active = skill_status::list(&messages, &[])
             .into_iter()

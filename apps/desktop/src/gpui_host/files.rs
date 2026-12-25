@@ -1,7 +1,8 @@
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui::{
-    ClipboardItem, Context, Div, FontWeight, Role, SharedString, Window, div, prelude::*, px, rgb,
+    ClipboardItem, Context, Div, FontWeight, ObjectFit, Role, SharedString, Window, div, img,
+    prelude::*, px, rgb,
 };
 
 use super::{Desktop, Pane, Root};
@@ -852,7 +853,7 @@ impl Desktop {
                     let is_dir = item.directory;
                     let kind = files::file_kind_label(&item.path, is_dir);
                     let display_name = if is_dir {
-                        format!("{}/", view::safe_text(&item.path))
+                        view::folder_label(&item.path)
                     } else {
                         view::safe_text(&item.path)
                     };
@@ -1035,7 +1036,23 @@ impl Desktop {
                             ),
                     )
                     .child(actions);
-                if preview.binary {
+                if let Some((mime, bytes)) = &preview.picture
+                    && let Some(format) = crate::gpui_view::image_format(mime)
+                {
+                    card = card.child(
+                        div()
+                            .id("workspace-file-picture")
+                            .role(Role::Image)
+                            .aria_label(format!("{}, picture", view::safe_text(&preview.path)))
+                            .child(
+                                img(Arc::new(gpui::Image::from_bytes(format, bytes.clone())))
+                                    .id("workspace-file-image")
+                                    .object_fit(ObjectFit::Contain)
+                                    .w_full()
+                                    .h(px(320.)),
+                            ),
+                    );
+                } else if preview.binary {
                     card = card.child(note("Binary file preview is omitted.", palette));
                 } else if let Some(text) = &preview.text {
                     card = card.child(code_box("workspace-file-code", text.clone(), palette));
@@ -1105,10 +1122,6 @@ impl Desktop {
                         group.additions,
                         group.deletions
                     ),
-                    palette,
-                ))
-                .child(note(
-                    &format!("Message · {}", view::safe_text(&group.message)),
                     palette,
                 ));
             let mut actions = div().flex().flex_wrap().gap(px(6.));
@@ -1503,7 +1516,12 @@ impl Desktop {
                         .filter(|msg| msg.from_user && !msg.id.trim().is_empty())
                         .rev()
                         .take(10)
-                        .map(|msg| (msg.id.clone(), view::safe_text(&msg.text)))
+                        .map(|msg| {
+                            (
+                                msg.id.clone(),
+                                restore_turn_title(&view::safe_text(&msg.text)),
+                            )
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1614,6 +1632,7 @@ impl Desktop {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.danger_ink))
+                            .aria_label(crate::gpui_view::said("Restore these files?"))
                             .child("Restore these files?"),
                     )
                     .child(note(
@@ -1713,11 +1732,7 @@ impl Desktop {
                 let selected = id == boundary_id;
                 let pick = id.clone();
                 let sender = self.sender.clone();
-                let title = if summary.trim().is_empty() {
-                    id.clone()
-                } else {
-                    format!("{id} · {summary}")
-                };
+                let title = summary.clone();
                 picker = picker.child(
                     div()
                         .id(("restore-boundary", index))
@@ -1797,13 +1812,12 @@ impl Desktop {
                                 .font_family(MONO)
                                 .text_xs()
                                 .text_color(rgb(palette.ink))
-                                .child(view::safe_text(&file.path))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(rgb(palette.secondary_ink))
-                                        .child(format!("+{} −{}", file.additions, file.deletions)),
-                                ),
+                                .child(restore_file_path(&file.path))
+                                .child(crate::gpui_view::says(
+                                    div().flex_none().text_color(rgb(palette.secondary_ink)),
+                                    gpui::Role::Label,
+                                    format!("+{} −{}", file.additions, file.deletions),
+                                )),
                         );
                     if !file.patch.trim().is_empty() {
                         card = card.child(render_patch_preview(
@@ -1823,7 +1837,12 @@ impl Desktop {
                     palette,
                 ));
             }
-            None => panel = panel.child(note("Captured file list unavailable.", palette)),
+            None => {
+                panel = panel.child(note(
+                    &captured_files_missing(&self.state.chat.files),
+                    palette,
+                ));
+            }
         }
 
         if let Some(status) = &self.files_panel.copy_status {
@@ -2697,13 +2716,46 @@ fn render_mcp_mode_tabs(
     bar
 }
 
+const TURN_TITLE: usize = 40;
+
+fn restore_turn_title(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty());
+    match line {
+        None => "Turn without text".into(),
+        Some(line) if line.chars().count() <= TURN_TITLE => line.into(),
+        Some(line) => format!(
+            "{}…",
+            line.chars().take(TURN_TITLE).collect::<String>().trim_end()
+        ),
+    }
+}
+
+fn captured_files_missing<T>(read: &crate::ui::Read<T>) -> String {
+    match read {
+        crate::ui::Read::Loading => "Reading the captured files…".into(),
+        crate::ui::Read::Failed(error) => {
+            format!(
+                "Captured files could not be read: {}",
+                view::safe_text(error)
+            )
+        }
+        _ => "Captured file list unavailable.".into(),
+    }
+}
+
 fn render_patch_preview(
     id: (&'static str, usize),
     patch_text: &str,
     split: bool,
     palette: ShellPalette,
 ) -> gpui::Stateful<Div> {
-    let mut container = div().id(id).w_full().min_w_0().overflow_x_scroll();
+    let mut container = div()
+        .id(id)
+        .role(Role::Label)
+        .aria_label(crate::gpui_view::said(patch_text.to_owned()))
+        .w_full()
+        .min_w_0()
+        .overflow_x_scroll();
     if let Some(parsed) = patch::parse(patch_text) {
         let rows = if split { parsed.split } else { parsed.unified };
         let mut diff_box = div()
@@ -2732,6 +2784,8 @@ fn render_patch_preview(
 fn code_box(id: &'static str, text: String, palette: ShellPalette) -> gpui::Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Label)
+        .aria_label(crate::gpui_view::said(text.clone()))
         .w_full()
         .min_w_0()
         .overflow_x_scroll()
@@ -2745,6 +2799,10 @@ fn code_box(id: &'static str, text: String, palette: ShellPalette) -> gpui::Stat
         .text_xs()
         .text_color(rgb(palette.ink))
         .child(text)
+}
+
+fn restore_file_path(path: &str) -> gpui::Stateful<Div> {
+    crate::gpui_view::says(div(), gpui::Role::Label, view::safe_text(path))
 }
 
 fn note(text: &str, palette: ShellPalette) -> Div {
@@ -2764,6 +2822,7 @@ fn alert(text: &str, palette: ShellPalette) -> gpui::Stateful<Div> {
         .role(Role::Alert)
         .text_xs()
         .text_color(rgb(palette.danger_ink))
+        .aria_label(crate::gpui_view::said(text.to_owned()))
         .child(text.to_owned())
 }
 
@@ -2888,6 +2947,33 @@ fn danger_button(
         button = button.cursor_pointer().on_click(move |_, _, _| on_click());
     }
     button
+}
+
+#[cfg(test)]
+mod restore_row_tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_row_is_a_short_line_of_what_was_asked() {
+        assert_eq!(restore_turn_title("Add the changelog"), "Add the changelog");
+        assert_eq!(restore_turn_title("\n  Fix it \nmore"), "Fix it");
+        assert_eq!(restore_turn_title("  "), "Turn without text");
+        let long = restore_turn_title(&"word ".repeat(40));
+        assert!(long.ends_with('…') && long.chars().count() <= 41, "{long}");
+    }
+
+    #[test]
+    fn a_missing_file_list_says_why() {
+        use crate::ui::Read;
+        assert_eq!(
+            captured_files_missing::<()>(&Read::Loading),
+            "Reading the captured files…"
+        );
+        assert!(
+            captured_files_missing::<()>(&Read::Failed("Session changes read timed out.".into()))
+                .ends_with("timed out.")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3113,6 +3199,45 @@ mod tests {
         assert!(
             missing.is_empty(),
             "interactive tabs/buttons missing .aria_label: {missing:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+    use crate::gpui_view::spoken_log;
+
+    #[test]
+    fn file_content_and_patches_are_heard_as_shown() {
+        let palette = crate::presentation::shell_palette("dark", true);
+        spoken_log::take();
+        let _content = code_box("file-content", "def greet(name):".into(), palette);
+        let patch = "@@ -1 +1 @@\n-old line\n+new line";
+        let _patch = render_patch_preview(("restore-patch-scroll", 0), patch, false, palette);
+        let names = spoken_log::names();
+        assert!(
+            names.iter().any(|name| name == "def greet(name):"),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|name| name == patch), "{names:?}");
+    }
+
+    #[test]
+    fn a_file_error_and_the_files_to_restore_are_heard() {
+        let palette = crate::presentation::shell_palette("dark", true);
+        spoken_log::take();
+        let _alert = alert(
+            "Restore failed: the folder is not a Git repository",
+            palette,
+        );
+        let _path = restore_file_path("src/app.py");
+        assert_eq!(
+            spoken_log::names(),
+            [
+                "Restore failed: the folder is not a Git repository",
+                "src/app.py"
+            ]
         );
     }
 }

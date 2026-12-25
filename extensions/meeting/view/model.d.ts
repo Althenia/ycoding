@@ -23,6 +23,12 @@ export function ownerBindingStatus(
   binding?: { server?: string; write?: string; writeCapability?: string },
   servers?: Array<{ name?: string; status?: string }>,
 ): string
+export function chatNoteDraft(
+  previous: { sender: string; text: string; noteID: string } | undefined,
+  sender: string,
+  text: string,
+  createID: () => string,
+): { sender: string; text: string; noteID: string }
 export function formatSeconds(value: unknown): string
 export function describeView(view: ViewInput): {
   phase: "setup" | "live" | "finalizing" | "recovery" | "review"

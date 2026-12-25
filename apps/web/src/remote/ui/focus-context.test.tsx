@@ -6,6 +6,7 @@ import { createRemoteHttp } from "../http"
 import { boundContextHistory, contextHistoryLimit, createSessionView, readSnapshot } from "../projection"
 import { createRemoteStore, type RemoteStoreState } from "../store"
 import { FocusContext } from "./focus-context"
+import { originalHistory } from "./focus-context-model"
 
 function render(state: Partial<RemoteStoreState>): string {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
@@ -40,7 +41,8 @@ test("Context opens with the measured window, every category and its sections wi
   expect(visible).toContain("Reported tokens 1,234")
   expect(visible).toContain("No context measurements yet.")
   expect(visible).toContain("This response did not include cache counts.")
-  expect(visible).not.toMatch(/Not reported|costCoverage|observedGenerationDurationNs|incomplete|unreported/i)
+  expect(visible).toContain("Cache hit not reported")
+  expect(visible.replace("Cache hit not reported", "")).not.toMatch(/Not reported|costCoverage|observedGenerationDurationNs|incomplete|unreported/i)
   expect(html).not.toMatch(/aria-expanded="false"[^>]*>\s*<span>Estimated input/)
 })
 
@@ -264,6 +266,13 @@ test("Context history renders compaction-metric turns even when raw contextHisto
   expect(visible).toContain("240k → 136k")
 })
 
+test("the whole stored history is named with its size, its first message and what is gone", () => {
+  expect(originalHistory({ messages: 1_204, estimatedTokens: 2_104_000, earliestMessageID: "msg_first", complete: false }))
+    .toBe("Whole history: 1,204 messages, about 2,104,000 tokens (estimate). The first one stored is msg_first. Earlier messages are no longer stored.")
+  expect(originalHistory({ messages: 0, estimatedTokens: 0, complete: true }))
+    .toBe("Whole history: 0 messages, about 0 tokens (estimate). No message is stored.")
+})
+
 test("FocusContext passes real goal.text and renders child.gapNote plus exact token count tooltips", async () => {
   const source = await Bun.file(`${import.meta.dir}/focus-context.tsx`).text()
   expect(source).toContain("autonomy?.goal?.text")
@@ -336,4 +345,11 @@ test("A model without a context limit reads as unknown, never as an empty or ful
   expect(visible).toContain("This model has no known context limit, so its window is unknown. Set limit.context to measure it.")
   expect(visible).toContain("— used")
   expect(visible).not.toMatch(/NaN|Infinity|\b0% used|100% used|The model changed/)
+})
+
+test("the Context source select names an untitled Session the way the rest of the page does, never by its timestamp", () => {
+  const html = render({ view: { ...screenshot, title: "New session - 2026-12-26T06:20:00.000Z" } })
+  const options = html.slice(html.indexOf('id="focus-context-source"'), html.indexOf("</select>"))
+  expect(text(options)).toContain("New session")
+  expect(options).not.toContain("2026-12-26T")
 })

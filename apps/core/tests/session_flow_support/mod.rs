@@ -642,6 +642,8 @@ pub fn session_tools_registry(client: &ycoding_store::Client) -> Arc<Registry> {
         (
             "goal".into(),
             Arc::new(Goal {
+                jobs: Default::default(),
+                active: Arc::new(Vec::new),
                 autonomy: ycoding_core::session::autonomy::Service::new(client.clone()),
                 sessions: ycoding_core::session::store::Service::new(client.clone()),
                 policy: Arc::new(LeafPolicy {

@@ -939,11 +939,12 @@ fn native_goal_rechecks_selected_session_busy_state_and_baseline_before_replacem
         policy_revision: Some(revision),
     };
     panel.context = ui::Read::Ready(PolicyContext {
+        completes_goal: true,
         policy: Ok(policy.clone()),
         defaults: Err(String::new()),
         guardrails: Err(String::new()),
         tasks: Ok(vec![]),
-        compactions: Ok(vec![]),
+        compactions: Ok(Default::default()),
     });
     state.companion = Some(panel);
     for duplicate in ["Initial", "Update"] {

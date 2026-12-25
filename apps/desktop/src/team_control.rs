@@ -25,6 +25,32 @@ impl ShellAction {
     }
 }
 
+pub(crate) const SHELL_GONE: &str = "This shell is no longer reported for the current family.";
+const SHELL_GONE_END: &str = "is gone. Nothing was stopped, restarted or removed.";
+
+pub(crate) fn shell_gone_notice(command: &str) -> String {
+    let command = command.trim();
+    let mut name: String = command
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(80)
+        .collect();
+    if name.len() < command.len() {
+        name.push('…');
+    }
+    if name.is_empty() {
+        format!("Not sent: that shell {SHELL_GONE_END}")
+    } else {
+        format!("Not sent: the shell “{name}” {SHELL_GONE_END}")
+    }
+}
+
+pub(crate) fn is_shell_gone_notice(notice: &str) -> bool {
+    notice.starts_with("Not sent: ") && notice.ends_with(SHELL_GONE_END)
+}
+
 pub fn validate_shell_id(shell_id: &str) -> Result<&str, WorkspaceError> {
     let len = shell_id.encode_utf16().count();
     if !(4..=128).contains(&len) {
@@ -259,6 +285,7 @@ pub struct ShellControls {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ShellRequest {
+    pub command: String,
     pub revision: u64,
     pub master_id: String,
     pub shell_id: String,
@@ -351,12 +378,28 @@ impl ShellControls {
             }
             shell.owner_session_id.clone()
         };
+        let command = match &state.team_shell_records {
+            crate::ui::Read::Ready(records) => records
+                .value
+                .iter()
+                .find(|record| record.id == shell_id)
+                .map(|record| record.command.clone()),
+            _ => None,
+        }
+        .or_else(|| {
+            state
+                .team_shell_controls
+                .result(revision, &master_id, &shell_id)
+                .map(|result| result.request.command.clone())
+        })
+        .unwrap_or_default();
         let controls = &mut state.team_shell_controls;
         controls.results.retain(|_, entry| {
             entry.request.master_id == master_id && entry.request.revision == revision
         });
         controls.sequence = controls.sequence.wrapping_add(1);
         let request = ShellRequest {
+            command,
             revision,
             master_id,
             shell_id,

@@ -3,7 +3,7 @@ use crate::{
     session::{
         autonomy::State as Autonomy,
         history::{self, type_rows},
-        history_pruning::retained_floor,
+        history_pruning::context_floor,
         key,
         prompt_cache::{canonical_json, sha256},
         review_fold::{DECIDED, DEFERRED, WITHDRAWN},
@@ -184,7 +184,7 @@ fn read_local(snapshot: &Snapshot, id: &session::Id) -> Result<Local, Error> {
     let task = snapshot.get::<TaskTable>(&key(id.as_lossless()))?;
     let delegated = task.is_some();
     let recent = history::recent(snapshot, id, RECENT_MESSAGES)?;
-    let floor = retained_floor(snapshot, id)?;
+    let floor = context_floor(snapshot, id)?;
     let floor_seq = match floor.lower {
         Bound::Included(seq) => seq,
         Bound::Excluded(seq) => seq + 1,

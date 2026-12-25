@@ -930,7 +930,3 @@ impl GoalDecisions {
 pub(crate) fn readable(text: &LosslessString) -> String {
     String::from_utf16_lossy(&text.code_units().collect::<Vec<_>>())
 }
-
-pub use crate::resources::decision::workflows::{
-    GoalAction, GoalActionInput, GoalActionOutcome, assess_goal_action,
-};

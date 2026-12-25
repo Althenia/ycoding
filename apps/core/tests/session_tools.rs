@@ -36,10 +36,7 @@ use ycoding_core::{
         store, title,
     },
     tools::{
-        builtin::{
-            conversation_compact::{self, Advisor},
-            subagent::{self, Subagent},
-        },
+        builtin::subagent::{self, Subagent},
         code_mode::Cancellation,
         context::{
             Context,
@@ -55,7 +52,7 @@ use ycoding_core::{
 };
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, ObjectEncoder, form, parse_json, session,
-    session_compaction, session_message, session_pending,
+    session_message, session_pending,
 };
 use ycoding_store::{
     KeyPart,
@@ -413,6 +410,9 @@ impl subagent::Execution for Execution {
         self.coordinator
             .request_interrupt(id, run_coordinator::InterruptReason::User)
     }
+    fn active(&self) -> Vec<session::Id> {
+        self.coordinator.active()
+    }
 }
 
 #[path = "session_support/untitled.rs"]
@@ -448,6 +448,14 @@ impl Harness {
         config: &str,
         limits: ycoding_core::process::guardrails::Limits,
     ) -> Self {
+        Self::judged(title_mode, config, limits, None).await
+    }
+    async fn judged(
+        title_mode: TitleMode,
+        config: &str,
+        limits: ycoding_core::process::guardrails::Limits,
+        decisions: Option<decision::engine::DecisionEngine>,
+    ) -> Self {
         let fixture = ToolFixture::new().with_guardrail_limits(limits);
         let server = Server::new().await;
         let mut source = parse_json(include_str!(
@@ -473,6 +481,15 @@ impl Harness {
             parse_json(r#"{"input":1,"output":2,"cache_read":0.1,"cache_write":0.5}"#).unwrap(),
         );
         models.insert("gpt-reasoning".into(), JsonValue::Object(model));
+        if config.contains("gpt-small") {
+            let Some(JsonValue::Object(mut small)) = models.get(&"gpt-reasoning".into()).cloned()
+            else {
+                panic!()
+            };
+            small.insert("id".into(), JsonValue::String("gpt-small".into()));
+            small.insert("name".into(), JsonValue::String("GPT Small".into()));
+            models.insert("gpt-small".into(), JsonValue::Object(small));
+        }
         provider.insert("models".into(), JsonValue::Object(models));
         providers.insert("openai".into(), JsonValue::Object(provider));
         let mut catalog = Catalog::new(models_dev::normalize(&source).unwrap());
@@ -616,8 +633,10 @@ impl Harness {
                 jobs: jobs.clone(),
                 agents: agents.clone(),
                 config: config.clone(),
+                decisions,
                 collator: Arc::new(|left, right| left.cmp(right)),
             },
+            compaction: Default::default(),
             forms: forms.clone(),
             decisions: Arc::new(decision::Service {
                 generation: generation.clone(),
@@ -635,9 +654,9 @@ impl Harness {
                 }),
                 executor: executor.clone(),
                 flights: Default::default(),
+                feedback: Default::default(),
             }),
             publish: fixture.authority.publisher(),
-            compaction: Default::default(),
             attachments: attachments.clone(),
         });
         let registration = registry
@@ -683,6 +702,7 @@ impl Harness {
             jobs: self.jobs.clone(),
             agents: self.agents.clone(),
             config: self.config.clone(),
+            decisions: None,
             collator: Arc::new(|left, right| left.cmp(right)),
         }
     }
@@ -1840,6 +1860,88 @@ async fn subagent_launch_is_background_runs_real_runner_and_records_child_ceilin
     h.close().await;
 }
 
+struct ModelJudge {
+    release: async_channel::Receiver<()>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl decision::engine::EngineBackend for ModelJudge {
+    fn evaluate(&self, call: decision::engine::BackendCall) -> decision::engine::BackendFuture {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(ycoding_schema::stringify_json(&call.input));
+        let release = self.release.clone();
+        Box::pin(async move {
+            let _ = release.recv().await;
+            Err(decision::Error::ProviderFailed)
+        })
+    }
+}
+
+#[compio::test]
+async fn an_open_child_model_is_only_compared_and_never_delays_or_changes_the_child() {
+    let fallbacks = r#"{"model_fallbacks":{"openai/gpt-reasoning":["openai/gpt-small"]}}"#;
+    for (name, config, model, asked) in [
+        ("open with a fallback", fallbacks, "", true),
+        (
+            "named by the caller",
+            fallbacks,
+            r#","model":{"providerID":"openai","id":"gpt-reasoning"}"#,
+            false,
+        ),
+        ("no second model", "{}", "", false),
+    ] {
+        let (release, held) = async_channel::unbounded();
+        let judge = Arc::new(ModelJudge {
+            release: held,
+            asked: Mutex::new(Vec::new()),
+        });
+        let h = Harness::judged(
+            TitleMode::Local,
+            config,
+            Default::default(),
+            Some(decision::engine::DecisionEngine::with_backend(
+                judge.clone(),
+            )),
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let result = h
+            .call(
+                "subagent",
+                &format!(
+                    r#"{{"agent":"explore","description":"Review","prompt":"Review the parser"{model}}}"#
+                ),
+            )
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(3), "{name}");
+        let id = child(&result);
+        let job = within(h.jobs.wait(id.as_lossless().as_str().unwrap(), None)).await;
+        assert_eq!(job.info.unwrap().status, job::Status::Completed, "{name}");
+        if asked {
+            within(async {
+                while judge.asked.lock().unwrap().is_empty() {
+                    ycoding_core::exec::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+        }
+        let seen = judge.asked.lock().unwrap().clone();
+        assert_eq!(seen.len(), usize::from(asked), "{name}");
+        for question in seen {
+            assert!(question.contains("Review the parser"));
+            assert!(question.contains("openai/gpt-reasoning"));
+            assert!(question.contains("openai/gpt-small"));
+        }
+        let used = h.store.get(&id).unwrap().unwrap().model.unwrap();
+        assert_eq!(used.provider_id.0.as_str(), Some("openai"), "{name}");
+        assert_eq!(used.id.as_str(), Some("gpt-reasoning"), "{name}");
+        release.close();
+        h.close().await;
+    }
+}
+
 #[compio::test]
 async fn blocked_subagent_requests_record_the_reason_and_never_create_a_child() {
     let h = Harness::limited(
@@ -2383,6 +2485,25 @@ async fn decision_refusal_remains_uncertainty_and_missing_usage_is_not_reported_
     h.close().await;
 }
 
+fn assert_corrected(first: &JsonValue, second: &JsonValue) {
+    let wire = |body: &JsonValue| {
+        serde_json::from_str::<serde_json::Value>(&ycoding_schema::stringify_json(body)).unwrap()
+    };
+    let (mut first, mut second) = (wire(first), wire(second));
+    let before = first["input"].take();
+    let mut after = second["input"].take();
+    assert_eq!(first, second);
+    let after = after.as_array_mut().unwrap();
+    let correction = after.pop().unwrap();
+    assert_eq!(before.as_array().unwrap(), after);
+    assert!(
+        correction
+            .to_string()
+            .contains("Your previous reply was rejected and is not used."),
+        "{correction}"
+    );
+}
+
 #[compio::test]
 async fn decision_invalid_output_provider_failure_unsettled_and_tool_injection_fail_closed_with_bounded_recovery()
  {
@@ -2398,12 +2519,17 @@ async fn decision_invalid_output_provider_failure_unsettled_and_tool_injection_f
         } else {
             2
         };
+        let corrected = matches!(reply, Reply::Text(_) | Reply::Tool(_));
         h.server.set(reply);
         assert!(h.call("decision", request()).await.output.is_none());
         {
             let seen = h.server.seen.lock().unwrap();
             assert_eq!(seen.len(), attempts);
-            assert!(seen.windows(2).all(|pair| pair[0] == pair[1]));
+            if corrected {
+                assert_corrected(&seen[0], &seen[1]);
+            } else {
+                assert!(seen.windows(2).all(|pair| pair[0] == pair[1]));
+            }
         }
         assert_eq!(h.ledger().len(), attempts);
         h.close().await;
@@ -3165,510 +3291,6 @@ async fn transient_generation_cancels_provider_without_recording_or_promoting_in
 }
 
 #[compio::test]
-async fn compaction_advisor_rearms_normal_pressure_skips_helpers_and_retries_failed_rising_edges() {
-    let h = Harness::new(TitleMode::Local, "{}").await;
-    let advisor = Advisor::new(
-        h.store.clone(),
-        ycoding_core::session::compaction_policy::Resolved {
-            context_safety_margin_tokens: 0,
-            advisory: ycoding_core::session::compaction_policy::Advisory::Thresholds {
-                consider_percent: 65,
-                strongly_advised_percent: 85,
-            },
-            ..Default::default()
-        },
-    );
-    let resolved = h
-        .models
-        .resolve(
-            &h.store.get(&h.context().session_id).unwrap().unwrap(),
-            &ycoding_schema::model::Ref::decode(
-                &parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap(),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let mut request = llm::Request::new(resolved.model);
-    request.system = vec!["x".repeat(240).as_str().into()];
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    for (window, agent, expected) in [
-        (90, "compaction", 0),
-        (100, "test", 0),
-        (90, "test", 1),
-        (90, "test", 2),
-        (70, "test", 3),
-        (60, "test", 3),
-        (90, "test", 3),
-        (100, "test", 3),
-        (90, "test", 4),
-    ] {
-        let calls = calls.clone();
-        let result = advisor
-            .observe(
-                conversation_compact::Context {
-                    session: &h.context().session_id,
-                    agent: &agent.into(),
-                    capabilities: Some(ycoding_core::session::context_pressure::Capabilities {
-                        context_window_tokens: window,
-                        max_output_tokens: 0,
-                        context_safety_margin_tokens: 0,
-                    }),
-                    request: &request,
-                    observed_input_tokens: None,
-                },
-                |trigger, estimate| {
-                    assert!(estimate > 0);
-                    calls.lock().unwrap().push(trigger);
-                    Err(
-                        ycoding_core::session::compaction_job::CompactionError::Conflict {
-                            id: None,
-                            message: "No completed compaction boundary is available".into(),
-                        },
-                    )
-                },
-            )
-            .await;
-        assert_eq!(calls.lock().unwrap().len(), expected);
-        if expected == 0 || window == 60 || window == 100 || (window == 90 && expected == 3) {
-            assert!(result.is_ok());
-        } else {
-            assert!(result.is_err());
-        }
-    }
-    assert!(h.events().is_empty());
-    h.close().await;
-}
-
-#[compio::test]
-async fn compaction_advisor_rising_edge_admits_one_real_durable_job_without_a_model_tool() {
-    let h = Harness::new(TitleMode::Local, "{}").await;
-    h.prompt("First boundary", "first").await;
-    within(h.execution.coordinator.run(&h.context().session_id))
-        .await
-        .unwrap();
-    h.fixture
-        .authority
-        .store
-        .submit(|tx| {
-            ycoding_store::session::RevisionTable::put(
-                tx,
-                &ycoding_store::session::Revision {
-                    session_id: "ses_tool".into(),
-                    revision: 0,
-                    parent_revision: None,
-                    manifest_digest: None,
-                    covered_through_message_id: None,
-                    covered_through_seq: None,
-                    activation_event_id: None,
-                    activation_sequence: None,
-                    time_created: 0,
-                },
-            )?;
-            ycoding_store::session::ContextStateTable::put(
-                tx,
-                &ycoding_store::session::ContextState {
-                    session_id: "ses_tool".into(),
-                    status: "active".into(),
-                    revision: 0,
-                    manifest_digest: None,
-                    covered_through_message_id: None,
-                    covered_through_seq: None,
-                    activated_event_id: None,
-                    time_activated: None,
-                    error_code: None,
-                },
-            )
-        })
-        .unwrap()
-        .await
-        .unwrap();
-    let policy = ycoding_core::session::compaction_policy::Resolved {
-        context_safety_margin_tokens: 0,
-        advisory: ycoding_core::session::compaction_policy::Advisory::Thresholds {
-            consider_percent: 65,
-            strongly_advised_percent: 85,
-        },
-        ..Default::default()
-    };
-    let advisor = Advisor::new(h.store.clone(), policy);
-    let resolved = h
-        .models
-        .resolve(
-            &h.store.get(&h.context().session_id).unwrap().unwrap(),
-            &ycoding_schema::model::Ref::decode(
-                &parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap(),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let mut request = llm::Request::new(resolved.model);
-    request.system = vec!["x".repeat(240).as_str().into()];
-    let boundary = h
-        .store
-        .model_history(&h.context().session_id)
-        .unwrap()
-        .pop()
-        .unwrap();
-    let session_message::Info::Assistant(assistant) = boundary.message else {
-        panic!()
-    };
-    let result = advisor
-        .observe(
-            conversation_compact::Context {
-                session: &h.context().session_id,
-                agent: &"test".into(),
-                capabilities: Some(ycoding_core::session::context_pressure::Capabilities {
-                    context_window_tokens: 90,
-                    max_output_tokens: 0,
-                    context_safety_margin_tokens: 0,
-                }),
-                request: &request,
-                observed_input_tokens: None,
-            },
-            |trigger, estimate| {
-                Ok(ycoding_core::session::compaction_job::AdmitInput {
-                    id: None,
-                    session: h.context().session_id,
-                    trigger,
-                    requested_through_message: assistant.id,
-                    requested_through_seq: boundary.seq,
-                    base_context_revision: 0,
-                    target_max_input_tokens: 50,
-                    config_digest: ycoding_core::session::compaction_policy::admission_digest(
-                        &policy,
-                    ),
-                    pressure: Some(session_compaction::Pressure {
-                        estimated_input_tokens: ycoding_schema::schema::NonNegativeInt::new(
-                            estimate,
-                        )
-                        .unwrap(),
-                        safe_input_tokens: ycoding_schema::schema::NonNegativeInt::new(90).unwrap(),
-                    }),
-                })
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(result.status.as_str(), Some("pending"));
-    assert_eq!(
-        h.store
-            .compaction_pending(&h.context().session_id)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(
-        advisor
-            .observe(
-                conversation_compact::Context {
-                    session: &h.context().session_id,
-                    agent: &"test".into(),
-                    capabilities: Some(ycoding_core::session::context_pressure::Capabilities {
-                        context_window_tokens: 90,
-                        max_output_tokens: 0,
-                        context_safety_margin_tokens: 0,
-                    }),
-                    request: &request,
-                    observed_input_tokens: None,
-                },
-                |_, _| panic!("same pressure must not readmit")
-            )
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        h.events()
-            .iter()
-            .filter(|event| event.type_.as_str() == Some("session.compaction.admitted.2"))
-            .count(),
-        1
-    );
-    h.close().await;
-}
-
-#[compio::test]
-async fn compaction_advisor_uses_observed_input_tokens_and_reset_failed_unlatches_retry() {
-    let h = Harness::new(TitleMode::Local, "{}").await;
-    h.prompt("First boundary", "first").await;
-    within(h.execution.coordinator.run(&h.context().session_id))
-        .await
-        .unwrap();
-    h.fixture
-        .authority
-        .store
-        .submit(|tx| {
-            ycoding_store::session::RevisionTable::put(
-                tx,
-                &ycoding_store::session::Revision {
-                    session_id: "ses_tool".into(),
-                    revision: 0,
-                    parent_revision: None,
-                    manifest_digest: None,
-                    covered_through_message_id: None,
-                    covered_through_seq: None,
-                    activation_event_id: None,
-                    activation_sequence: None,
-                    time_created: 0,
-                },
-            )?;
-            ycoding_store::session::ContextStateTable::put(
-                tx,
-                &ycoding_store::session::ContextState {
-                    session_id: "ses_tool".into(),
-                    status: "active".into(),
-                    revision: 0,
-                    manifest_digest: None,
-                    covered_through_message_id: None,
-                    covered_through_seq: None,
-                    activated_event_id: None,
-                    time_activated: None,
-                    error_code: None,
-                },
-            )
-        })
-        .unwrap()
-        .await
-        .unwrap();
-    let policy = ycoding_core::session::compaction_policy::Resolved {
-        context_safety_margin_tokens: 50,
-        advisory: ycoding_core::session::compaction_policy::Advisory::Thresholds {
-            consider_percent: 70,
-            strongly_advised_percent: 90,
-        },
-        ..Default::default()
-    };
-    let advisor = Advisor::new(h.store.clone(), policy);
-    let session_id = h.context().session_id;
-    let resolved = h
-        .models
-        .resolve(
-            &h.store.get(&session_id).unwrap().unwrap(),
-            &ycoding_schema::model::Ref::decode(
-                &parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap(),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let mut request = llm::Request::new(resolved.model);
-    request.messages = vec![llm::Message::user("tiny")];
-    let boundary = h.store.model_history(&session_id).unwrap().pop().unwrap();
-    let session_message::Info::Assistant(assistant) = boundary.message else {
-        panic!()
-    };
-    let capabilities = ycoding_core::session::context_pressure::Capabilities {
-        context_window_tokens: 1_000,
-        max_output_tokens: 0,
-        context_safety_margin_tokens: 50,
-    };
-    let admit_input = |trigger: session_compaction::Trigger, pressure: i64| {
-        ycoding_core::session::compaction_job::AdmitInput {
-            id: None,
-            session: session_id.clone(),
-            trigger,
-            requested_through_message: assistant.id.clone(),
-            requested_through_seq: boundary.seq,
-            base_context_revision: 0,
-            target_max_input_tokens: 700,
-            config_digest: ycoding_core::session::compaction_policy::admission_digest(&policy),
-            pressure: Some(session_compaction::Pressure {
-                estimated_input_tokens: ycoding_schema::schema::NonNegativeInt::new(pressure)
-                    .unwrap(),
-                safe_input_tokens: ycoding_schema::schema::NonNegativeInt::new(950).unwrap(),
-            }),
-        }
-    };
-    let cancel_job = |store: &store::Service, job: &ycoding_store::session::Job| {
-        let store = store.clone();
-        let id = session_compaction::Id::decode(&JsonValue::String(job.id.clone())).unwrap();
-        async move {
-            store
-                .compaction_fail(ycoding_core::session::compaction_job::FailInput {
-                    id,
-                    owner: None,
-                    code: session_compaction::FailureCode::Cancelled,
-                    now: 10,
-                })
-                .await
-                .unwrap();
-        }
-    };
-
-    let first = advisor
-        .observe(
-            conversation_compact::Context {
-                session: &session_id,
-                agent: &"test".into(),
-                capabilities: Some(capabilities),
-                request: &request,
-                observed_input_tokens: Some(750),
-            },
-            |trigger, pressure| {
-                assert_eq!(trigger, session_compaction::Trigger::Consider);
-                assert_eq!(pressure, 750);
-                Ok(admit_input(trigger, pressure))
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.trigger.as_str(), Some("consider"));
-    assert!(
-        advisor
-            .observe(
-                conversation_compact::Context {
-                    session: &session_id,
-                    agent: &"test".into(),
-                    capabilities: Some(capabilities),
-                    request: &request,
-                    observed_input_tokens: Some(750),
-                },
-                |_, _| panic!("latched consider must not readmit")
-            )
-            .await
-            .unwrap()
-            .is_none()
-    );
-
-    cancel_job(&h.store, &first).await;
-    advisor.reset_failed(&session_id, session_compaction::Trigger::Consider);
-    let retried = advisor
-        .observe(
-            conversation_compact::Context {
-                session: &session_id,
-                agent: &"test".into(),
-                capabilities: Some(capabilities),
-                request: &request,
-                observed_input_tokens: Some(750),
-            },
-            |trigger, pressure| {
-                assert_eq!(trigger, session_compaction::Trigger::Consider);
-                assert_eq!(pressure, 750);
-                Ok(admit_input(trigger, pressure))
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(retried.trigger.as_str(), Some("consider"));
-
-    cancel_job(&h.store, &retried).await;
-    let advised = advisor
-        .observe(
-            conversation_compact::Context {
-                session: &session_id,
-                agent: &"test".into(),
-                capabilities: Some(capabilities),
-                request: &request,
-                observed_input_tokens: Some(920),
-            },
-            |trigger, pressure| {
-                assert_eq!(trigger, session_compaction::Trigger::Advised);
-                assert_eq!(pressure, 920);
-                Ok(admit_input(trigger, pressure))
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(advised.trigger.as_str(), Some("advised"));
-
-    cancel_job(&h.store, &advised).await;
-    advisor.reset_failed(&session_id, session_compaction::Trigger::Advised);
-    assert!(
-        advisor
-            .observe(
-                conversation_compact::Context {
-                    session: &session_id,
-                    agent: &"test".into(),
-                    capabilities: Some(capabilities),
-                    request: &request,
-                    observed_input_tokens: Some(750),
-                },
-                |_, _| panic!("resetting advised must keep consider latched")
-            )
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let advised_retry = advisor
-        .observe(
-            conversation_compact::Context {
-                session: &session_id,
-                agent: &"test".into(),
-                capabilities: Some(capabilities),
-                request: &request,
-                observed_input_tokens: Some(920),
-            },
-            |trigger, pressure| {
-                assert_eq!(trigger, session_compaction::Trigger::Advised);
-                assert_eq!(pressure, 920);
-                Ok(admit_input(trigger, pressure))
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(advised_retry.trigger.as_str(), Some("advised"));
-
-    cancel_job(&h.store, &advised_retry).await;
-    advisor.record_mandatory(&session_id);
-    assert!(
-        advisor
-            .observe(
-                conversation_compact::Context {
-                    session: &session_id,
-                    agent: &"test".into(),
-                    capabilities: Some(capabilities),
-                    request: &request,
-                    observed_input_tokens: Some(920),
-                },
-                |_, _| panic!("mandatory latch must suppress advised")
-            )
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        advisor
-            .observe(
-                conversation_compact::Context {
-                    session: &session_id,
-                    agent: &"test".into(),
-                    capabilities: Some(capabilities),
-                    request: &request,
-                    observed_input_tokens: Some(100),
-                },
-                |_, _| panic!("normal pressure must not admit")
-            )
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let rearmed = advisor
-        .observe(
-            conversation_compact::Context {
-                session: &session_id,
-                agent: &"test".into(),
-                capabilities: Some(capabilities),
-                request: &request,
-                observed_input_tokens: Some(750),
-            },
-            |trigger, pressure| Ok(admit_input(trigger, pressure)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(rearmed.trigger.as_str(), Some("consider"));
-    h.close().await;
-}
-
-#[compio::test]
 async fn transient_generation_with_a_tampered_attachment_degrades_to_metadata_without_durable_mutation()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -4158,6 +3780,7 @@ async fn helper_model_resolution_cancels_decision_title_image_and_generate_befor
                         models: models.clone(),
                         executor: h.executor.clone(),
                         flights: Default::default(),
+                        feedback: Default::default(),
                     };
                     assert_eq!(
                         service
@@ -4328,7 +3951,6 @@ async fn helper_stream_keeps_catalog_priced_zero_separate_from_unreported_price(
     let request = helper::request(
         &info,
         &resolved,
-        &agent.permissions,
         agent.system.iter().cloned().map(Into::into).collect(),
         vec![llm::Message::user("Judge")],
     );
@@ -4626,7 +4248,7 @@ async fn decision_graded_choice_with_a_pick_or_missing_grades_fails_closed_after
         {
             let seen=h.server.seen.lock().unwrap();
             assert_eq!(seen.len(), 2);
-            assert_eq!(seen[0],seen[1]);
+            assert_corrected(&seen[0], &seen[1]);
         }
         assert_eq!(h.ledger().len(), 2);
         h.close().await;
@@ -4701,6 +4323,169 @@ fn set_call(context: &mut ycoding_core::tools::context::Context, call: &str) {
         },
     );
     context.invocation_id = call.into();
+}
+
+#[compio::test]
+async fn the_model_reads_exact_earlier_text_of_its_own_session_only() {
+    let h = Harness::new(TitleMode::Local, "{}").await;
+    let filler = "ก".repeat(20_000);
+    let tool = |id: &str, name: &str, input: &str, content: &str| {
+        format!(
+            r#"{{"type":"tool","id":"{id}","name":"{name}","time":{{"created":1}},"state":{{"status":"completed","input":{input},"structured":{{}},"content":[{{"type":"text","text":"{content}"}}]}}}}"#
+        )
+    };
+    let reply = |content: &str| {
+        format!(
+            r#"{{"time":{{"created":1,"completed":2}},"agent":"build","model":{{"id":"m","providerID":"p"}},"content":[{content}]}}"#
+        )
+    };
+    let user = |text: &str| format!(r#"{{"time":{{"created":1}},"text":"{text}"}}"#);
+    let large = tool(
+        "call_1",
+        "read",
+        "{}",
+        &format!("{filler}port 4711 needle{filler}"),
+    );
+    let looked = tool(
+        "call_2",
+        "session_control",
+        r#"{"search":"needle"}"#,
+        "needle again",
+    );
+    let own = [
+        ("msg_h1", "user", user("The first needle")),
+        ("msg_h2", "assistant", reply(&large)),
+        (
+            "msg_h3",
+            "assistant",
+            reply(&format!(
+                r#"{{"type":"reasoning","text":"needle thought"}},{looked}"#
+            )),
+        ),
+        ("msg_h4", "synthetic", user("needle for the runtime")),
+        ("msg_h5", "user", user("needle taken back")),
+        (
+            "msg_h6",
+            "assistant",
+            reply(r#"{"type":"text","text":"needle now"}"#),
+        ),
+    ];
+    let rows = own
+        .iter()
+        .map(|(id, type_, data)| ("ses_tool", *id, *type_, data.clone()))
+        .chain([("ses_other", "msg_o1", "user", user("foreign needle"))])
+        .enumerate()
+        .map(
+            |(index, (session, id, type_, data))| ycoding_store::session::Message {
+                id: id.into(),
+                session_id: session.into(),
+                type_: type_.into(),
+                seq: 1_000 + index as i64,
+                data: parse_json(&data).unwrap(),
+                time_created: 1,
+                time_updated: 1,
+            },
+        )
+        .collect::<Vec<_>>();
+    h.fixture
+        .authority
+        .store
+        .submit(move |tx| {
+            let key = tuple_key(&[KeyPart::String(&"ses_tool".into())]);
+            let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+            SessionTable::insert(
+                tx,
+                &ycoding_store::session::Session {
+                    id: "ses_other".into(),
+                    ..row.clone()
+                },
+            )?;
+            for row in &rows {
+                ycoding_store::session::MessageTable::insert(tx, row)?;
+            }
+            row.revert = Some(ycoding_store::session::Document::new(
+                parse_json(r#"{"messageID":"msg_h5"}"#).unwrap(),
+            )?);
+            SessionTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let ask = async |input: String| {
+        let mut context = h.context();
+        context.source = ycoding_schema::tool_invocation::Source::Assistant(
+            ycoding_schema::tool_invocation::AssistantSource {
+                message_id: ycoding_schema::session_message::Id::new("msg_h6").unwrap(),
+                call_id: "call_history".into(),
+            },
+        );
+        let input = parse_json(&input).unwrap();
+        within(
+            h.registry
+                .materialize(&[])
+                .invoke("session_control", input, context),
+        )
+        .await
+        .unwrap()
+    };
+    let read = async |input: &str| {
+        let result = ask(format!(r#"{{"action":"history",{input}}}"#)).await;
+        assert!(result.output.is_some(), "{:?}", result.result);
+        output(&result).clone()
+    };
+    let number = |value: &JsonValue, key: &str| {
+        let JsonValue::Number(value) = get(value, key) else {
+            panic!("{key} is no number")
+        };
+        *value as usize
+    };
+
+    let first = read(r#""search":"NEEDLE""#).await;
+    assert_eq!(text(get(&first, "messageID")), "msg_h2");
+    let excerpt = text(get(&first, "text"));
+    assert!(excerpt.contains("port 4711 needle"));
+    assert!(excerpt.len() <= 8 * 1024);
+    let older = read(r#""search":"needle","before":"msg_h2""#).await;
+    assert_eq!(text(get(&older, "messageID")), "msg_h1");
+    assert_eq!(text(get(&older, "text")), "The first needle");
+    let none = read(r#""search":"needle","before":"msg_h1""#).await;
+    assert_eq!(get(&none, "found"), &JsonValue::Bool(false));
+
+    let (mut joined, mut offset) = (String::new(), 0);
+    loop {
+        let part = read(&format!(r#""messageID":"msg_h2","offset":{offset}"#)).await;
+        joined.push_str(&text(get(&part, "text")));
+        if joined.len() == number(&part, "total") {
+            break;
+        }
+        offset = number(&part, "next");
+    }
+    assert_eq!(
+        joined,
+        format!("read {{}}\n\n{filler}port 4711 needle{filler}")
+    );
+
+    let hidden = read(r#""messageID":"msg_h3""#).await;
+    assert_eq!(text(get(&hidden, "text")), "");
+    for input in [
+        r#""messageID":"msg_h4""#,
+        r#""messageID":"msg_h5""#,
+        r#""messageID":"msg_h6""#,
+        r#""messageID":"msg_o1""#,
+        r#""search":"needle","before":"msg_o1""#,
+        r#""search":"needle","messageID":"msg_h1""#,
+        r#""search":"needle","sessionID":"ses_other""#,
+        r#""search":"""#,
+    ] {
+        let refused = ask(format!(r#"{{"action":"history",{input}}}"#)).await;
+        assert!(refused.output.is_none(), "{input}");
+        assert!(!format!("{:?}", refused.result).contains("foreign needle"));
+    }
+    h.fixture.deny("session_control", "history");
+    let denied = ask(r#"{"action":"history","search":"needle"}"#.into()).await;
+    assert!(denied.output.is_none());
+    assert!(!format!("{:?}", denied.result).contains("4711"));
+    h.close().await;
 }
 
 #[compio::test]
@@ -4786,57 +4571,5 @@ async fn session_control_reads_and_changes_only_current_metadata() {
             .unwrap(),
         snapshot
     );
-    h.close().await;
-}
-
-#[compio::test]
-async fn compaction_advisor_trusts_the_observed_downstream_pressure_over_the_transcript_estimate() {
-    let h = Harness::new(TitleMode::Local, "{}").await;
-    let session_id = h.context().session_id;
-    let resolved = h
-        .models
-        .resolve(
-            &h.store.get(&session_id).unwrap().unwrap(),
-            &ycoding_schema::model::Ref::decode(
-                &parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap(),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let mut request = llm::Request::new(resolved.model);
-    request.messages = vec![llm::Message::user("transcript ".repeat(280))];
-    let estimate =
-        ycoding_core::session::compaction_gate::estimated_provider_input_tokens(&request);
-    assert!((700..950).contains(&estimate), "{estimate}");
-    let advisor = Advisor::new(
-        h.store.clone(),
-        ycoding_core::session::compaction_policy::Resolved {
-            context_safety_margin_tokens: 50,
-            advisory: ycoding_core::session::compaction_policy::Advisory::Thresholds {
-                consider_percent: 70,
-                strongly_advised_percent: 90,
-            },
-            ..Default::default()
-        },
-    );
-    let observed = advisor
-        .observe(
-            conversation_compact::Context {
-                session: &session_id,
-                agent: &"test".into(),
-                capabilities: Some(ycoding_core::session::context_pressure::Capabilities {
-                    context_window_tokens: 1_000,
-                    max_output_tokens: 0,
-                    context_safety_margin_tokens: 50,
-                }),
-                request: &request,
-                observed_input_tokens: Some(260),
-            },
-            |_, _| panic!("26% downstream pressure must not admit advisory compaction"),
-        )
-        .await
-        .unwrap();
-    assert!(observed.is_none());
     h.close().await;
 }

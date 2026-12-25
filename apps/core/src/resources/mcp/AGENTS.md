@@ -35,6 +35,7 @@ Not here: the inbound MCP endpoint and Task MCP (`apps/runtime`, [Task MCP](../.
 - OAuth redirect URIs are classified by `validation.rs` (`loopback_redirect` decides the registered `application_type`); keep that check in one place.
 - Listing and connecting read no skill bytes. An MCP skill's `SKILL.md` and manifest files are fetched only when the skill is loaded after approval.
 - Output-schema validation is replaced atomically on each successful catalog read; calls in flight keep the validator they captured.
+- A server's question is bound to one request of one connection: `input_required` by the call that returned it, `elicitation/create` by its response stream or `_meta.relatedRequestId`, else by the only active call. Contradictory related IDs are declined, and the wait for an `input_required` answer ends with its connection. Never pick a Session by recency or server name ([configuration § MCP](../../../../../docs/configuration.md#mcp)).
 - Child processes go through `crate::platform::process` and must be owned and stopped with their `Connection`. Errors, events and logs carry no tokens, headers or environment values; app payloads are redacted with `crate::process::guardrails::redact_value` in `app.rs`.
 - Server instructions are untrusted text: each server's text is capped at `MAX_SERVER_BYTES`, ordering is deterministic, and it is rendered through `instructions.rs` only.
 - Dependencies: `cyper`, `../credential`, `../auth::{integration,page}`, `../config`, `crate::event_feed`, `crate::platform::process`.

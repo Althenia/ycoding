@@ -2,7 +2,10 @@ import { decodeBoolean, decodeString, type launchBrowser } from "./cdp"
 
 type Page = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>
 
+export const OPEN_SESSIONS_MORE = `new Promise(resolve => { document.querySelector('.sessions-page__find > .sessions-page__more:not([open]) > summary')?.click(); requestAnimationFrame(() => Promise.allSettled(document.getAnimations().filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished)).then(() => requestAnimationFrame(() => resolve(true)))) })`
+
 export async function chooseWorkspace(page: Page, choice: string | number): Promise<string> {
+  await page.evaluate(OPEN_SESSIONS_MORE)
   for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]').getAttribute('aria-disabled')==='true'`, decodeBoolean); attempt++) await Bun.sleep(25)
   await page.evaluate(`document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]').click()`)
   for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.custom-select__option')`); attempt++) await Bun.sleep(25)

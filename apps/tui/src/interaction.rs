@@ -53,6 +53,26 @@ enum Op {
     Control(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Capabilities { reveal: bool },
+    Reveal,
+}
+
+impl Step {
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Capabilities { .. } => "session.interaction.capabilities",
+            Self::Reveal => "session.interaction.request",
+        }
+    }
+}
+
+const MACOS_ONLY: &str =
+    "Live control opens only on the Mac that runs YCoding. Open it from a terminal there.";
+const NO_PILL: &str =
+    "The floating control is not available. Start the YCoding Mac helper, then press f.";
+
 impl Op {
     fn name(self) -> &'static str {
         match self {
@@ -80,20 +100,36 @@ pub(crate) struct State {
     session: Option<String>,
     status: Option<Status>,
     serial: u64,
+    pending_serial: u64,
     pending: Option<Op>,
     queued: Option<Call>,
     stale: bool,
     notice: Option<String>,
     correction: Option<String>,
+    show_me: bool,
+    step: Option<(u64, Step)>,
+    step_call: Option<Call>,
+    opened: Option<String>,
+    missing: Vec<&'static str>,
+    listen: bool,
+    browse: Option<&'static str>,
+    claims: Option<std::path::PathBuf>,
+}
+
+fn client_name() -> String {
+    format!("tui:{}", std::process::id())
 }
 
 pub(crate) struct Job {
     serial: u64,
     call: Call,
+    pill: bool,
 }
 
 pub(crate) struct Outcome {
     serial: u64,
+    pill: bool,
+    lost: bool,
     result: Result<Value, String>,
 }
 
@@ -104,12 +140,20 @@ impl Job {
             scope,
             request,
         } = self.call;
-        let result = wire::read(client, operation, scope, request)
-            .await
-            .map_err(|error| error.to_string());
+        let answer = wire::read(client, operation, scope, request).await;
+        let lost = answer.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::WouldBlock
+            )
+        });
         Outcome {
             serial: self.serial,
-            result,
+            pill: self.pill,
+            lost,
+            result: answer.map_err(|error| error.to_string()),
         }
     }
 }
@@ -360,6 +404,164 @@ pub(crate) fn observe(app: &mut App, event: &Value) {
     if field(event, "type") == Some("session.interaction.changed") {
         let session = event.get("data").and_then(|data| field(data, "sessionID"));
         invalidate(app, session);
+        if let Some(action) = event.get("data").and_then(|data| field(data, "pillAction"))
+            && session.is_some()
+            && session == app.id.as_deref()
+            && opened_here(app)
+        {
+            match action {
+                "listen" if !app.voice.is_active() => app.interaction.listen = toggle_voice(app),
+                "end_voice" => app.voice.stop(),
+                "settings" => {
+                    crate::controls::open_page(app, crate::pages::PageId::LiveControl);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn opened_here(app: &App) -> bool {
+    let state = &app.interaction;
+    let (Some(id), Some(claims)) = (app.id.as_deref(), state.claims.as_deref()) else {
+        return false;
+    };
+    state.opened.as_deref() == Some(id)
+        && ycoding_client::interaction::pill_claim(claims, id) == Some(client_name())
+}
+
+fn adopt(app: &mut App, id: &str) {
+    let state = &mut app.interaction;
+    if state.session.as_deref() != Some(id) {
+        *state = State {
+            session: Some(id.to_owned()),
+            serial: state.serial.wrapping_add(1),
+            stale: true,
+            show_me: state.show_me,
+            claims: state.claims.take(),
+            ..State::default()
+        };
+    }
+}
+
+fn step(app: &mut App, id: &str, step: Step) {
+    let state = &mut app.interaction;
+    state.serial = state.serial.wrapping_add(1);
+    state.step = Some((state.serial, step));
+    let mut request = json!({"params": {"sessionID": id}});
+    if step == Step::Reveal {
+        let control = if state.show_me { "show_me" } else { "attended" };
+        request["payload"] = json!({"platform": "macos", "control": control});
+        request["revealOnly"] = json!(true);
+    }
+    state.step_call = Some(Call {
+        operation: step.operation(),
+        scope: Scope::Session(id.to_owned()),
+        request,
+    });
+}
+
+pub(crate) fn open_pill(app: &mut App) {
+    let Some(id) = app.id.clone() else {
+        return;
+    };
+    adopt(app, &id);
+    if app.remote_runtime() || !cfg!(target_os = "macos") {
+        app.interaction.notice = Some(MACOS_ONLY.into());
+        return;
+    }
+    if !app.online {
+        app.interaction.notice = Some("Connect to the runtime, then press f.".into());
+        return;
+    }
+    if app.interaction.step.is_some() {
+        return;
+    }
+    app.interaction.notice = None;
+    if app.interaction.claims.is_none() {
+        app.interaction.claims = ycoding_client::interaction::pill_claims();
+    }
+    step(app, &id, Step::Capabilities { reveal: true });
+}
+
+pub(crate) fn focused(app: &mut App) {
+    let Some(id) = app.id.clone() else {
+        return;
+    };
+    if matches!(app.modal, Modal::Interaction)
+        && !app.interaction.missing.is_empty()
+        && app.interaction.step.is_none()
+        && app.online
+    {
+        step(app, &id, Step::Capabilities { reveal: false });
+    }
+}
+
+pub(crate) fn take_listen(app: &mut App) -> bool {
+    std::mem::take(&mut app.interaction.listen)
+}
+
+pub(crate) fn take_browse(app: &mut App) -> Option<&'static str> {
+    app.interaction.browse.take()
+}
+
+fn settle_step(app: &mut App, outcome: Outcome) {
+    let Some((serial, current)) = app.interaction.step else {
+        return;
+    };
+    if serial != outcome.serial {
+        return;
+    }
+    app.interaction.step = None;
+    let value = match outcome.result {
+        Ok(value) => value,
+        Err(error) => {
+            let label = if outcome.lost {
+                "Not confirmed, and not sent again"
+            } else {
+                "The floating control did not open"
+            };
+            app.interaction.notice = Some(format!("{label} · {}", bounded(&error, NOTICE_CHARS)));
+            return;
+        }
+    };
+    let Some(id) = app.id.clone() else {
+        return;
+    };
+    match current {
+        Step::Capabilities { reveal } => {
+            let data = &value["data"];
+            app.interaction.missing = ["accessibility", "screenRecording"]
+                .into_iter()
+                .filter(|name| data["capabilities"][*name] == "missing")
+                .collect();
+            if !reveal {
+                return;
+            }
+            if data["pill"] != true {
+                app.interaction.notice = Some(NO_PILL.into());
+                return;
+            }
+            step(app, &id, Step::Reveal);
+        }
+        Step::Reveal => {
+            app.interaction.opened = Some(id.clone());
+            if let Some(claims) = &app.interaction.claims
+                && let Err(error) =
+                    ycoding_client::interaction::claim_pill(claims, &id, &client_name())
+            {
+                app.interaction.notice = Some(format!(
+                    "The floating control opened, but its buttons cannot reach this terminal: {error}"
+                ));
+            }
+        }
+    }
+}
+
+fn missing_name(capability: &str) -> &'static str {
+    match capability {
+        "screenRecording" => "Screen Recording",
+        _ => "Accessibility",
     }
 }
 
@@ -376,6 +578,7 @@ fn mutate(app: &mut App, op: Op, extra: Value) {
     }
     let state = &mut app.interaction;
     state.serial = state.serial.wrapping_add(1);
+    state.pending_serial = state.serial;
     state.pending = Some(op);
     state.notice = None;
     state.queued = Some(session::session_call(op.name(), &id, payload));
@@ -426,6 +629,14 @@ pub(crate) fn disconnected(app: &mut App) {
     state.pending = None;
     state.queued = None;
     state.stale = true;
+    if state
+        .step
+        .take()
+        .is_some_and(|(_, step)| step == Step::Reveal)
+    {
+        state.notice = Some("Not confirmed, and not sent again · check the Mac".into());
+    }
+    state.step_call = None;
 }
 
 pub(crate) fn due(app: &mut App) -> Option<Job> {
@@ -433,18 +644,12 @@ pub(crate) fn due(app: &mut App) -> Option<Job> {
         return None;
     }
     let id = app.id.clone()?;
+    adopt(app, &id);
     let state = &mut app.interaction;
-    if state.session.as_deref() != Some(id.as_str()) {
-        *state = State {
-            session: Some(id.clone()),
-            serial: state.serial.wrapping_add(1),
-            stale: true,
-            ..State::default()
-        };
-    }
     if state.stale && state.pending.is_none() {
         state.stale = false;
         state.serial = state.serial.wrapping_add(1);
+        state.pending_serial = state.serial;
         state.pending = Some(Op::Read);
         state.queued = Some(Call {
             operation: Op::Read.name(),
@@ -452,16 +657,27 @@ pub(crate) fn due(app: &mut App) -> Option<Job> {
             request: json!({"params": {"sessionID": id}}),
         });
     }
-    let call = state.queued.take()?;
+    let Some(call) = state.queued.take() else {
+        let (serial, _) = state.step?;
+        return Some(Job {
+            serial,
+            call: state.step_call.take()?,
+            pill: true,
+        });
+    };
     Some(Job {
-        serial: state.serial,
+        serial: state.pending_serial,
         call,
+        pill: false,
     })
 }
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) {
+    if outcome.pill {
+        return settle_step(app, outcome);
+    }
     let state = &mut app.interaction;
-    if outcome.serial != state.serial {
+    if outcome.serial != state.pending_serial {
         return;
     }
     let Some(op) = state.pending.take() else {
@@ -529,6 +745,15 @@ pub(crate) fn key(app: &mut App, key: &Key) -> bool {
         Key::Escape => app.modal = Modal::None,
         Key::Char('v') => return toggle_voice(app),
         Key::Enter if current(app).is_none() => return toggle_voice(app),
+        Key::Char('f') => open_pill(app),
+        Key::Char('m') => app.interaction.show_me = !app.interaction.show_me,
+        Key::Char('o') => {
+            app.interaction.browse = app
+                .interaction
+                .missing
+                .first()
+                .map(|capability| crate::controls::settings_url(capability));
+        }
         Key::Char(INTERACTION_STOP) => stop(app),
         Key::Char(INTERACTION_RESUME) => resume(app),
         Key::Char(INTERACTION_PAUSE) => control(app, "pause"),
@@ -578,7 +803,7 @@ pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
         )
     };
     let wrapped = |lines: &mut Vec<_>, text: &str, ink, bold| {
-        for text in terminal::wrap(text, content.max(1)) {
+        for text in terminal::wrap_words(text, content.max(1)) {
             lines.push(row(&text, ink, bold));
         }
     };
@@ -643,6 +868,34 @@ pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
         }
         _ => lines.push(row("No live control in this Session", SUBDUED, false)),
     }
+    if app.interaction.correction.is_none() {
+        let mode = if app.interaction.show_me {
+            "Show me"
+        } else {
+            "Work with me"
+        };
+        lines.push(row(
+            &format!("f Open the floating control · {mode}"),
+            INFO,
+            false,
+        ));
+        lines.push(row("m Change mode", SUBDUED, false));
+        if !app.interaction.missing.is_empty() {
+            let names = app
+                .interaction
+                .missing
+                .iter()
+                .map(|capability| missing_name(capability))
+                .collect::<Vec<_>>()
+                .join(" and ");
+            wrapped(
+                &mut lines,
+                &format!("{names} access is missing. Press o to open Settings."),
+                WARNING,
+                false,
+            );
+        }
+    }
     let disabled_issue = (!app.capabilities.voice_ready()).then(|| app.capabilities.voice_issue());
     if app.interaction.correction.is_none() {
         if app.voice.is_active() {
@@ -660,7 +913,10 @@ pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
             lines.push(row("v Start Live Control voice [disabled]", WARNING, false));
             lines.push(row(&app.capabilities.voice_short(), WARNING, false));
             if let Some(issue) = &disabled_issue {
-                for text in terminal::wrap(issue, content.max(1)).into_iter().take(6) {
+                for text in terminal::wrap_words(issue, content.max(1))
+                    .into_iter()
+                    .take(6)
+                {
                     lines.push(row(&text, WARNING, false));
                 }
             }
@@ -670,7 +926,10 @@ pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
     if let Some(notice) = &app.interaction.notice
         && disabled_issue.as_deref() != Some(notice.as_str())
     {
-        for text in terminal::wrap(notice, content.max(1)).into_iter().take(3) {
+        for text in terminal::wrap_words(notice, content.max(1))
+            .into_iter()
+            .take(3)
+        {
             lines.push(row(&text, ERROR, false));
         }
     }

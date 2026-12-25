@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
@@ -335,12 +342,14 @@ fn process_crash_at_each_erasure_step_leaves_a_consistent_selected_database_and_
             .wait()
             .unwrap();
         store.shutdown().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "erasure_process_worker", "--ignored"])
-            .env("YCODING_MEETING_ERASURE_FILE", fixture.file())
-            .env("YCODING_MEETING_ERASURE_PHASE", format!("{phase:?}"))
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "erasure_process_worker", "--ignored"])
+                .env("YCODING_MEETING_ERASURE_FILE", fixture.file())
+                .env("YCODING_MEETING_ERASURE_PHASE", format!("{phase:?}")),
+            None,
+        )
+        .unwrap();
         assert_eq!(status.code(), Some(83), "phase {phase:?}");
         {
             let selected = meeting::open(fixture.file()).unwrap();

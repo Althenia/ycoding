@@ -1,13 +1,16 @@
 use super::{Error, roots};
 use crate::resources::{agent::prompts, command, discovery::markdown};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     fs,
     io::{self, ErrorKind, Write as _},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 use ycoding_schema::{JsonValue, stringify_json};
 
 const BACKUPS: &str = ".backups";
+const UNFINISHED: &str = "unfinished";
 const KEPT_BACKUPS: usize = 10;
 const COMMAND_SETTINGS: [&str; 3] = ["agent", "model", "subtask"];
 const UNREADABLE: &str = "its frontmatter cannot be read";
@@ -195,6 +198,9 @@ pub struct Report {
     pub saved_edits: Option<PathBuf>,
 }
 
+type Edits = Vec<(String, Vec<u8>)>;
+
+#[derive(Clone)]
 struct Change {
     path: String,
     before: Option<Vec<u8>>,
@@ -211,13 +217,18 @@ pub fn update(config: &Path, check: bool) -> Result<Report, Error> {
     if changes.is_empty() {
         return Ok(report);
     }
-    let backup = create_backup(config, &changes)?;
+    let (records, edits) = recorded(config, &changes)?;
+    let backup = create_backup(config, &records)?;
+    report.saved_edits = save_edits(&backup, edits)?;
     if let Err(error) = apply(config, &changes) {
-        if error.rolled_back {
-            let _ = fs::remove_dir_all(&backup);
+        if error.rolled_back
+            && let Some(made) = inspect(&backup)
+        {
+            let _ = remove(&made);
         }
         return Err(error.error);
     }
+    finish(&backup);
     prune_backups(&config.join(BACKUPS));
     report.backup = Some(backup);
     Ok(report)
@@ -225,31 +236,27 @@ pub fn update(config: &Path, check: bool) -> Result<Report, Error> {
 
 pub fn restore(config: &Path) -> Result<Report, Error> {
     let root = config.join(BACKUPS);
-    let Some(backup) = backups(&root)?.pop() else {
-        return Err(message(&root, "There is no update to restore".into()));
-    };
+    let nothing = || message(&root, "There is no update to restore".into());
+    if backups(&root)?.is_empty() {
+        return Err(nothing());
+    }
     let _lock = lock(config)?;
-    let manifest_path = backup.join("manifest");
-    let manifest = fs::read_to_string(&manifest_path)
-        .map_err(|cause| roots::io_error(&manifest_path, cause))?;
+    let Some(backup) = backups(&root)?.pop() else {
+        return Err(nothing());
+    };
     let mut report = Report {
         changes: Vec::new(),
         current: 0,
-        backup: Some(backup.clone()),
+        backup: Some(backup.folder.clone()),
         saved_edits: None,
     };
     let mut changes = Vec::new();
     let mut edits = Vec::new();
-    for line in manifest.lines() {
-        let Some((action, path)) = line.split_once(' ') else {
-            continue;
-        };
-        if !files().any(|file| file.path == path) {
-            continue;
-        }
+    for (added, path) in &backup.records {
+        let path = path.as_str();
         let current = read(config, path)?;
-        let written = read_optional(&backup.join("written").join(path))?;
-        if action == "added" {
+        let written = read_optional(&backup.folder.join("written").join(path))?;
+        if *added {
             match current {
                 None => report.current += 1,
                 Some(current) if Some(&current) == written.as_ref() => {
@@ -266,8 +273,7 @@ pub fn restore(config: &Path) -> Result<Report, Error> {
             }
             continue;
         }
-        let previous = read_optional(&backup.join("files").join(path))?
-            .ok_or_else(|| message(&backup, format!("The backup has no copy of {path}")))?;
+        let previous = kept_original(&backup.folder, path)?;
         if current.as_ref() == Some(&previous) {
             report.current += 1;
             continue;
@@ -284,15 +290,80 @@ pub fn restore(config: &Path) -> Result<Report, Error> {
             after: Some(previous),
         });
     }
-    if !edits.is_empty() {
-        let directory = unique_directory(&backup, &format!("edited-{}", timestamp()))?;
-        for (path, content) in edits {
-            write_new(&directory.join(path), &content)?;
-        }
-        report.saved_edits = Some(directory);
+    report.saved_edits = save_edits(&backup.folder, edits)?;
+    if !changes.is_empty() {
+        write_new(&backup.folder.join(UNFINISHED), b"")?;
     }
-    apply(config, &changes).map_err(|error| error.error)?;
+    if let Err(error) = apply(config, &changes) {
+        if error.rolled_back && !backup.unfinished {
+            finish(&backup.folder);
+        }
+        return Err(error.error);
+    }
+    finish(&backup.folder);
     Ok(report)
+}
+
+fn recorded(config: &Path, changes: &[Change]) -> Result<(Vec<Change>, Edits), Error> {
+    let mut records = changes.to_vec();
+    let mut edits = Vec::new();
+    let Some(interrupted) = backups(&config.join(BACKUPS))?
+        .pop()
+        .filter(|backup| backup.unfinished)
+    else {
+        return Ok((records, edits));
+    };
+    for (added, path) in &interrupted.records {
+        let path = path.as_str();
+        let original = if *added {
+            None
+        } else {
+            Some(kept_original(&interrupted.folder, path)?)
+        };
+        let written = read_optional(&interrupted.folder.join("written").join(path))?;
+        let current = read(config, path)?;
+        if current != original
+            && current != written
+            && let Some(edited) = &current
+        {
+            edits.push((path.to_owned(), edited.clone()));
+        }
+        match records.iter_mut().find(|record| record.path == path) {
+            Some(record) => record.before = original,
+            None if current != original => records.push(Change {
+                path: path.into(),
+                before: original,
+                after: written,
+            }),
+            None => {}
+        }
+    }
+    Ok((records, edits))
+}
+
+fn kept_original(backup: &Path, path: &str) -> Result<Vec<u8>, Error> {
+    read_optional(&backup.join("files").join(path))?
+        .ok_or_else(|| message(backup, format!("The backup has no copy of {path}")))
+}
+
+fn save_edits(backup: &Path, edits: Edits) -> Result<Option<PathBuf>, Error> {
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let directory = unique_directory(backup, &format!("edited-{}", timestamp()))?;
+    for (path, content) in edits {
+        write_new(&directory.join(path), &content)?;
+    }
+    Ok(Some(directory))
+}
+
+fn finish(backup: &Path) {
+    let marker = backup.join(UNFINISHED);
+    if let Err(error) = fs::remove_file(&marker)
+        && error.kind() != ErrorKind::NotFound
+    {
+        tracing::warn!(path = %marker.display(), %error, "Could not mark a config backup as finished");
+    }
 }
 
 fn plan(config: &Path) -> Result<(Vec<Change>, Report), Error> {
@@ -402,9 +473,16 @@ fn put(path: &Path, content: Option<&[u8]>) -> io::Result<()> {
     };
     let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(".update-{}.tmp", std::process::id()));
+    let mut unique = [0; 16];
+    SystemRandom::new()
+        .fill(&mut unique)
+        .map_err(|_| io::Error::other("no random bytes for a temporary file name"))?;
+    let temporary = parent.join(format!(".update-{:032x}.tmp", u128::from_ne_bytes(unique)));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
     let written = (|| {
-        let mut file = fs::File::create(&temporary)?;
         file.write_all(content)?;
         match fs::metadata(path) {
             Ok(metadata) => file.set_permissions(metadata.permissions())?,
@@ -438,6 +516,7 @@ fn lock(config: &Path) -> Result<fs::File, Error> {
         _ => {}
     }
     let path = root.join("lock");
+    refuse_symlink(&path)?;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -447,7 +526,8 @@ fn lock(config: &Path) -> Result<fs::File, Error> {
     match file.try_lock() {
         Ok(()) => {
             let ignore = root.join(".gitignore");
-            if read_optional(&ignore)?.is_none() {
+            if fs::symlink_metadata(&ignore).is_err_and(|cause| cause.kind() == ErrorKind::NotFound)
+            {
                 write_new(&ignore, b"*\n")?;
             }
             Ok(file)
@@ -499,11 +579,34 @@ fn create_backup(config: &Path, changes: &[Change]) -> Result<PathBuf, Error> {
         };
         manifest.push_str(&format!("{action} {}\n", change.path));
     }
+    write_new(&backup.join(UNFINISHED), b"")?;
     write_new(&backup.join("manifest"), manifest.as_bytes())?;
     Ok(backup)
 }
 
-fn backups(root: &Path) -> Result<Vec<PathBuf>, Error> {
+struct Backup {
+    folder: PathBuf,
+    records: Vec<(bool, String)>,
+    files: Vec<(PathBuf, Identity)>,
+    folders: Vec<PathBuf>,
+    unfinished: bool,
+    prunable: bool,
+}
+
+type Identity = (u64, Option<SystemTime>, u64, u64);
+
+fn identity(metadata: &fs::Metadata) -> Identity {
+    #[cfg(unix)]
+    let (node, links) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (metadata.ino(), metadata.nlink())
+    };
+    #[cfg(not(unix))]
+    let (node, links) = (0, 1);
+    (metadata.len(), metadata.modified().ok(), node, links)
+}
+
+fn backups(root: &Path) -> Result<Vec<Backup>, Error> {
     refuse_symlink(root)?;
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -513,36 +616,181 @@ fn backups(root: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut backups = Vec::new();
     for entry in entries {
         let path = entry.map_err(|cause| roots::io_error(root, cause))?.path();
-        if path.join("manifest").is_file() {
-            backups.push(path);
-        }
+        backups.extend(inspect(&path));
     }
-    backups.sort();
+    backups.sort_by(|left, right| left.folder.cmp(&right.folder));
     Ok(backups)
 }
 
+fn inspect(folder: &Path) -> Option<Backup> {
+    if !folder.file_name()?.to_str().is_some_and(is_stamp)
+        || !fs::symlink_metadata(folder).ok()?.is_dir()
+    {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).ok()? {
+            let path = entry.ok()?.path();
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            if metadata.is_dir() {
+                pending.push(path.clone());
+            } else if !metadata.is_file() || identity(&metadata).3 > 1 {
+                return None;
+            } else {
+                fs::File::open(&path).ok()?;
+            }
+            found.push((path, metadata));
+        }
+    }
+    let holds = |expected: PathBuf| {
+        found
+            .iter()
+            .any(|(path, metadata)| *path == expected && metadata.is_file())
+    };
+    let manifest = folder.join("manifest");
+    if !holds(manifest.clone()) {
+        return None;
+    }
+    let records = records(&fs::read_to_string(&manifest).ok()?)?;
+    if !records.iter().all(|(added, path)| {
+        holds(folder.join("written").join(path))
+            && (*added || holds(folder.join("files").join(path)))
+    }) {
+        return None;
+    }
+    let listed = |directory: &str, name: &str, updated: bool| {
+        records.iter().any(|(added, path)| {
+            !(updated && *added) && path.split_once('/') == Some((directory, name))
+        })
+    };
+    let mut unfinished = false;
+    let mut prunable = true;
+    for (path, metadata) in &found {
+        let parts = path
+            .strip_prefix(folder)
+            .ok()?
+            .iter()
+            .map(|part| part.to_str())
+            .collect::<Option<Vec<_>>>()?;
+        match (metadata.is_dir(), parts.as_slice()) {
+            (true, ["files" | "written"]) => {}
+            (true, ["files" | "written", directory]) if is_shipped_directory(directory) => {}
+            (true, [edited]) if is_edited(edited) => prunable = false,
+            (true, [edited, directory]) if is_edited(edited) && is_shipped_directory(directory) => {
+            }
+            (false, ["manifest"]) => {}
+            (false, ["unfinished"]) => unfinished = true,
+            (false, [.., name]) if is_leftover(name) => prunable = false,
+            (false, ["files", directory, name]) if listed(directory, name, true) => {}
+            (false, ["written", directory, name]) if listed(directory, name, false) => {}
+            (false, [edited, directory, name])
+                if is_edited(edited) && listed(directory, name, false) => {}
+            _ => return None,
+        }
+    }
+    let mut files = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    for (path, metadata) in found {
+        if metadata.is_dir() {
+            folders.push(path);
+        } else {
+            files.push((path, identity(&metadata)));
+        }
+    }
+    files.sort_by_key(|(path, _)| *path != manifest);
+    Some(Backup {
+        folder: folder.into(),
+        records,
+        files,
+        folders,
+        unfinished,
+        prunable: prunable && !unfinished,
+    })
+}
+
+fn records(manifest: &str) -> Option<Vec<(bool, String)>> {
+    let shipped = files().map(|file| file.path).collect::<Vec<_>>();
+    let mut records: Vec<(bool, String)> = Vec::new();
+    for line in manifest.lines() {
+        let (action, path) = line.split_once(' ')?;
+        let added = match action {
+            "added" => true,
+            "updated" => false,
+            _ => return None,
+        };
+        if !shipped.iter().any(|shipped| shipped == path)
+            || records.iter().any(|(_, seen)| seen == path)
+        {
+            return None;
+        }
+        records.push((added, path.to_owned()));
+    }
+    (!records.is_empty()).then_some(records)
+}
+
+fn is_stamp(name: &str) -> bool {
+    let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+    let mut parts = name.split('-');
+    let date = parts.next().unwrap_or_default();
+    let time = parts.next().unwrap_or_default();
+    let serial = parts.next();
+    parts.next().is_none()
+        && date.len() == 8
+        && time.len() == 6
+        && digits(date)
+        && digits(time)
+        && serial.is_none_or(|serial| {
+            serial
+                .parse::<u32>()
+                .is_ok_and(|number| number >= 2 && format!("{number:02}") == serial)
+        })
+}
+
+fn is_edited(name: &str) -> bool {
+    name.strip_prefix("edited-").is_some_and(is_stamp)
+}
+
+fn is_shipped_directory(name: &str) -> bool {
+    matches!(name, "prompts" | "agents" | "commands")
+}
+
+fn is_leftover(name: &str) -> bool {
+    name == ".DS_Store"
+        || name
+            .strip_prefix(".update-")
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 fn prune_backups(root: &Path) {
-    let Ok(backups) = backups(root) else {
+    let Ok(mut backups) = backups(root) else {
         return;
     };
+    backups.retain(|backup| backup.prunable);
     let excess = backups.len().saturating_sub(KEPT_BACKUPS);
     for backup in &backups[..excess] {
-        if holds_saved_edits(backup) {
+        let Some(checked) = inspect(&backup.folder).filter(|backup| backup.prunable) else {
             continue;
-        }
-        if let Err(error) = fs::remove_dir_all(backup) {
-            tracing::warn!(path = %backup.display(), %error, "Could not remove an old config backup");
+        };
+        if let Err(error) = remove(&checked) {
+            tracing::warn!(path = %checked.folder.display(), %error, "Could not remove an old config backup");
         }
     }
 }
 
-fn holds_saved_edits(backup: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(backup) else {
-        return true;
-    };
-    entries
-        .flatten()
-        .any(|entry| entry.file_name().to_string_lossy().starts_with("edited-"))
+fn remove(backup: &Backup) -> io::Result<()> {
+    for (path, checked) in &backup.files {
+        if identity(&fs::symlink_metadata(path)?) != *checked {
+            return Err(io::Error::other(format!(
+                "{} changed after it was checked",
+                path.display()
+            )));
+        }
+        fs::remove_file(path)?;
+    }
+    backup.folders.iter().rev().try_for_each(fs::remove_dir)
 }
 
 fn message(path: &Path, message: String) -> Error {

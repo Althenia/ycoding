@@ -556,7 +556,7 @@ Plugin and MCP lifecycles provide validation, permissions, cancellation, and cle
 
 `capabilities.tools` allows or denies tools by registered name, including MCP tools named `<server>_<tool>`, through the same catalog filter that permission rules use. `capabilities.tools.enabled: false` also removes `execute`.
 
-The built-in `decision` tool accepts `{ provider: "agent", request }` with JSON `state` and one to 32 named predicate, choice, score or text questions. Permission action `decision` governs the call. See [Decisions](./configuration.md#decisions) and [agent input and TOON](../specs/decisions.md#decision-agent-inputs). The hidden `decision` agent has every workspace write and execution tool denied and is not selectable as a foreground agent. A judgment from the `decision` tool never grants permission, approval or completion.
+The built-in `decision` tool accepts `{ provider: "agent", request }` with JSON `state` and one to 32 named predicate, choice, multiselect, score, ranking or text questions. Permission action `decision` governs the call. See [Decisions](./configuration.md#decisions) and [agent input and TOON](../specs/decisions.md#decision-agent-inputs). The hidden `decision` agent has every workspace write and execution tool denied and is not selectable as a foreground agent. A judgment from the `decision` tool never grants permission, approval or completion.
 
 Permissions, guardrails and answers are independent autonomy categories (`manual`, `approve_for_me`, `auto`); see [Autonomy](./runtime.md#autonomy) for `/defer`, `/approve-for-me`, `/sandbox`, and what each mode settles. A configured permission deny, a ceiling deny and a Project coordinator deny apply in every permission mode.
 

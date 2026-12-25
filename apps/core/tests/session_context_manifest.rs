@@ -30,7 +30,7 @@ fn message_item(
         position,
         terminal_seq: seq,
         input_kind: "user".into(),
-        payload: payload.clone(),
+        digest: payload_digest(payload),
         tokens,
         dependency_group: None,
         tool_call: None,
@@ -184,11 +184,12 @@ fn validation_requires_a_strict_token_reduction() {
 #[test]
 fn validation_rejects_mismatched_duplicate_payloads() {
     let (dup, mut evidence, mut candidate) = duplicate_evidence();
-    evidence.items[1].payload = parse_json(r#"{"type":"user","text":"other"}"#).unwrap();
+    evidence.items[1].digest =
+        payload_digest(&parse_json(r#"{"type":"user","text":"other"}"#).unwrap());
     let _ = dup;
     candidate.exclusions = vec![Exclusion::ExactDuplicate {
-        target: message_selector("msg_a", &payload_digest(&evidence.items[0].payload)),
-        evidence: message_selector("msg_b", &payload_digest(&evidence.items[1].payload)),
+        target: message_selector("msg_a", &evidence.items[0].digest),
+        evidence: message_selector("msg_b", &evidence.items[1].digest),
     }];
     let issues = validate(&ValidationInput {
         candidate,
@@ -224,7 +225,7 @@ fn candidates_decode_strictly_and_summaries_cover_history() {
     let summary = RollingSummary {
         text: "summary text".into(),
         covered_through: covered("msg_a", 5),
-        digest: payload_digest(&evidence.items[0].payload).into(),
+        digest: evidence.items[0].digest.as_str().into(),
     };
     let manifest = validate(&ValidationInput {
         candidate,

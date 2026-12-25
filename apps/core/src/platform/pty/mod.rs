@@ -216,6 +216,16 @@ impl Pty {
     pub fn directory(&self) -> &std::path::Path {
         &self.directory
     }
+    pub fn busy(&self) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.sessions.values().any(|session| {
+                session
+                    .state
+                    .lock()
+                    .is_ok_and(|active| active.info.status == Status::Running)
+            })
+        })
+    }
     pub fn new(directory: PathBuf) -> Self {
         let (mut events, events_rx) = async_broadcast::broadcast(128);
         events.set_overflow(true);

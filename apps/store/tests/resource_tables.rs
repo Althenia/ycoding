@@ -13,6 +13,16 @@ const ANALYTICS: Catalog = Catalog::new(
     ],
 );
 
+fn retire_covered(
+    tx: &mut ycoding_store::Write<'_>,
+    session: &str,
+    through: i64,
+) -> Result<(), Error> {
+    resources::cover_state(tx, &session.into(), 0, through)?;
+    while session::reclaim_next(tx)? {}
+    Ok(())
+}
+
 #[test]
 fn resources_declare_one_durable_external_invocation_authority() {
     let tables = resources::TABLES
@@ -160,12 +170,18 @@ fn request(id: &str, count: i64) -> resources::Request {
         continuation: "odd".into(),
         usage_reported: Some(1),
         cache_read_reported: Some(7),
+        cache_write_reported: None,
         timing: None,
         cost: None,
         tokens: doc(r#"{"input":-1,"output":2,"reasoning":3,"cache":{"read":0,"write":0}}"#),
         time_created: i64::MIN,
         usage_anchor: None,
     }
+}
+fn erase_telemetry(tx: &mut ycoding_store::Write<'_>) -> Result<(), Error> {
+    resources::begin_telemetry_erasure(tx, 0)?;
+    while resources::erase_telemetry_batch(tx)? {}
+    Ok(())
 }
 fn usage() -> resources::Usage {
     resources::Usage {
@@ -251,6 +267,64 @@ fn store() -> Store {
     let store = Store::disposable(Options::core(), catalog(), Metadata::new([3; 16], 7)).unwrap();
     seed(&store);
     store
+}
+
+#[test]
+fn an_erasure_spread_over_many_transactions_clears_timing_and_removes_no_request_or_usage() {
+    let store = store();
+    store
+        .submit(|tx| {
+            resources::UsageTable::put(tx, &usage())?;
+            for n in 0..300 {
+                let mut row = request(&format!("req_{n:03}"), n);
+                row.timing = Some(doc("{}"));
+                resources::RequestTable::put(tx, &row)?;
+            }
+            resources::begin_telemetry_erasure(tx, 0)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let requests = || {
+        store
+            .snapshot()
+            .unwrap()
+            .scan::<resources::RequestTable>(Bound::Unbounded, Bound::Unbounded, 400)
+            .unwrap()
+    };
+    let before = requests();
+    let used = store
+        .snapshot()
+        .unwrap()
+        .scan::<resources::UsageTable>(Bound::Unbounded, Bound::Unbounded, 10)
+        .unwrap();
+    let mut transactions = 0;
+    while store
+        .submit(resources::erase_telemetry_batch)
+        .unwrap()
+        .wait()
+        .unwrap()
+    {
+        transactions += 1;
+    }
+    assert!(transactions >= 3);
+    let erased = before
+        .into_iter()
+        .map(|mut row| {
+            row.timing = None;
+            row
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(requests(), erased);
+    assert_eq!(
+        store
+            .snapshot()
+            .unwrap()
+            .scan::<resources::UsageTable>(Bound::Unbounded, Bound::Unbounded, 10)
+            .unwrap(),
+        used
+    );
+    assert!(!resources::telemetry_erasure_owed(&store.snapshot().unwrap()).unwrap());
 }
 
 #[test]
@@ -1069,9 +1143,9 @@ fn provider_blob_restrict_capture_upsert_and_rebase_preserve_shared_content() {
                     data: JsonValue::Null,
                 },
             )?;
-            resources::rebase_state(tx, &"s".into(), -6)?;
+            retire_covered(tx, "s", -6)?;
             assert_eq!(resources::state_blob_references(tx, &new.digest)?, 1);
-            resources::rebase_state(tx, &"s".into(), -5)?;
+            retire_covered(tx, "s", -5)?;
             assert_eq!(resources::state_blob_references(tx, &new.digest)?, 0);
             assert!(
                 tx.get::<resources::StateBlobTable>(&key_of(&new.digest))?
@@ -1231,7 +1305,7 @@ fn consent_fences_retained_sources_and_purge_in_the_same_commit() {
     store
         .submit(|tx| {
             resources::ConsentTable::put(tx, &consent(1))?;
-            resources::purge_telemetry(tx)
+            erase_telemetry(tx)
         })
         .unwrap()
         .wait()
@@ -1685,7 +1759,7 @@ fn provider_link_counts_rebase_and_nonunique_indexes_cross_page_boundaries() {
     );
     store
         .submit(|tx| {
-            resources::rebase_state(tx, &"s".into(), 128)?;
+            retire_covered(tx, "s", 128)?;
             assert_eq!(resources::state_blob_references(tx, &hash())?, 1);
             session::delete(tx, &"s".into())?;
             assert_eq!(resources::state_blob_references(tx, &hash())?, 0);
@@ -1868,7 +1942,7 @@ fn latency_autoincrement_never_reuses_deleted_ids_and_preserves_retention_order_
         .submit(|tx| {
             let first = resources::append_latency(tx, 0, &latency(0).sample)?;
             assert_eq!(first.id, 1);
-            resources::LatencyTable::delete(tx, &resources::LatencyTable::primary_key(&first))?;
+            tx.delete::<resources::LatencyTable>(&resources::LatencyTable::primary_key(&first))?;
             let second = resources::append_latency(tx, -1, &latency(0).sample)?;
             assert_eq!(second.id, 2);
             resources::LatencyTable::insert(tx, &latency(14))?;
@@ -1884,7 +1958,7 @@ fn latency_autoincrement_never_reuses_deleted_ids_and_preserves_retention_order_
                 vec![2, 14]
             );
             for row in retained {
-                resources::LatencyTable::delete(tx, &resources::LatencyTable::primary_key(&row))?;
+                tx.delete::<resources::LatencyTable>(&resources::LatencyTable::primary_key(&row))?;
             }
             assert_eq!(resources::append_latency(tx, 1, &latency(0).sample)?.id, 16);
             assert_eq!(resources::seed_latency_sequence(tx, 100)?, 100);
@@ -1894,7 +1968,7 @@ fn latency_autoincrement_never_reuses_deleted_ids_and_preserves_retention_order_
                 resources::append_latency(tx, 1, &latency(0).sample)?.id,
                 201
             );
-            resources::purge_telemetry(tx)?;
+            erase_telemetry(tx)?;
             assert!(
                 tx.scan::<resources::LatencyTable>(Bound::Unbounded, Bound::Unbounded, 1)?
                     .is_empty()
@@ -1984,7 +2058,7 @@ fn latency_counter_sample_and_intent_rollback_together_and_overflow_latches() {
     store
         .submit(|tx| {
             resources::seed_latency_sequence(tx, i64::MAX)?;
-            resources::purge_telemetry(tx)
+            erase_telemetry(tx)
         })
         .unwrap()
         .wait()
@@ -2296,7 +2370,7 @@ fn revision_and_rebase_cascades_keep_payloads_a_retained_checkpoint_references()
     assert_eq!(references(&store, &kept), 1);
     link_reads_back(&store, "s", "mc", 0, &kept);
     store
-        .submit(|tx| resources::rebase_state(tx, &"s".into(), 1))
+        .submit(|tx| retire_covered(tx, "s", 1))
         .unwrap()
         .wait()
         .unwrap();
@@ -2304,7 +2378,7 @@ fn revision_and_rebase_cascades_keep_payloads_a_retained_checkpoint_references()
     assert_eq!(references(&store, &dropped_rebase), 1);
     link_reads_back(&store, "s", "m2", 0, &dropped_rebase);
     store
-        .submit(|tx| resources::rebase_state(tx, &"s".into(), 2))
+        .submit(|tx| retire_covered(tx, "s", 2))
         .unwrap()
         .wait()
         .unwrap();

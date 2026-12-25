@@ -8,7 +8,7 @@ export function scenario(kind: string): OfficeInput {
       { id: "session-b", title: "Another recorded session", agent: "Reviewer", archived: false },
       { id: "session-c", title: "Previously idle session", agent: "Planner", archived: false, running: false },
     ],
-    selected: { id: "session-a", status: "running", requestCount: 0, compacting: false, thinking: false, unknownOutcome: false },
+    selected: { id: "session-a", status: "running", requestCount: 0, thinking: false, unknownOutcome: false },
     familyActivity: { status: "ready", members: [{ sessionID: "session-a", executing: !["idle", "failed", "interrupted"].includes(kind),
       ...(["idle", "failed", "interrupted"].includes(kind) ? {} : { activity: kind === "thinking" ? { kind: "thinking", room: "hold", text: "Thinking" } as const
         : { kind: "tool", room: "developer", text: "Editing app.ts" } as const }) }] },
@@ -20,7 +20,6 @@ export function scenario(kind: string): OfficeInput {
   if (kind === "overflow") return { ...base, sessions: Array.from({ length: 40 }, (_, i) => ({ id: i === 0 ? "session-a" : `session-${i}`, title: `Synthetic session ${i}`, archived: false })) }
   const selected = base.selected!
   if (kind === "attention") return { ...base, selected: { ...selected, requestCount: 1 } }
-  if (kind === "compacting") return { ...base, selected: { ...selected, compacting: true } }
   if (kind === "tool") return { ...base, selected: { ...selected, activeTool: "shell", activity: "implement" } }
   if (kind === "thinking") return { ...base, selected: { ...selected, thinking: true } }
   if (kind === "failed") return { ...base, selected: { ...selected, status: "failed" } }

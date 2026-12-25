@@ -143,7 +143,8 @@ pub(crate) trait ClientHandler: Send + Sync + 'static {
         &self,
         request: JsonRpcRequest,
         cancelled: CancellationToken,
-    ) -> impl Future<Output = Result<Value, ErrorData>> + Send + '_;
+    ) -> impl Future<Output = Result<Value, ErrorData>> + Send + 'static;
+    fn handle_response(&self, _: &RequestId) {}
     fn handle_notification(
         &self,
         notification: JsonRpcNotification,
@@ -185,6 +186,7 @@ pub(crate) struct ClientPeer {
     client_meta: Arc<OnceLock<ClientRequestMeta>>,
     subscriptions: Arc<Mutex<HashMap<RequestId, async_channel::Sender<JsonRpcNotification>>>>,
     closed: Arc<AtomicBool>,
+    ended: CancellationToken,
 }
 
 impl ClientPeer {
@@ -201,10 +203,11 @@ impl ClientPeer {
             client_meta: Arc::new(OnceLock::new()),
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
             closed,
+            ended: CancellationToken::new(),
         }
     }
 
-    fn alloc_id(&self) -> RequestId {
+    pub(crate) fn alloc_id(&self) -> RequestId {
         RequestId::Number(self.next_id.fetch_add(1, Ordering::SeqCst) as i64)
     }
 
@@ -225,6 +228,10 @@ impl ClientPeer {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(crate) fn ended(&self) -> CancellationToken {
+        self.ended.clone()
     }
 
     pub(crate) fn is_transport_closed(&self) -> bool {
@@ -276,12 +283,12 @@ impl ClientPeer {
 
     pub(crate) async fn send_cancellable_request(
         &self,
+        id: RequestId,
         method: impl Into<String>,
         params: Option<Value>,
         app_read: bool,
         timeout: Option<Duration>,
     ) -> Result<RequestHandle, ServiceError> {
-        let id = self.alloc_id();
         let params = self.attach_request_meta(params, true);
         let (responder, rx) = oneshot::channel();
         let request = JsonRpcRequest {
@@ -289,6 +296,7 @@ impl ClientPeer {
             method: method.into(),
             params,
             app_read,
+            related: None,
         };
         self.outbound
             .send(Outbound::Request { request, responder })
@@ -360,6 +368,7 @@ impl ClientPeer {
             method: "subscriptions/listen".into(),
             params,
             app_read: false,
+            related: None,
         };
         if self
             .outbound
@@ -925,6 +934,7 @@ async fn run_client_loop<H, T>(
     T: Transport,
 {
     let outbound_rx = crate::exec::Drained::new(outbound_rx);
+    let ended = peer.ended().drop_guard();
     type PendingMap = HashMap<RequestId, oneshot::Sender<Result<Value, ServiceError>>>;
     let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
     let server_requests: Arc<Mutex<HashMap<RequestId, CancellationToken>>> =
@@ -1036,11 +1046,15 @@ async fn run_client_loop<H, T>(
                 };
                 match message {
                     JsonRpcMessage::Response(response) => {
+                        handler.handle_response(&response.id);
                         if let Some(responder) = remove_pending(&pending, &response.id) {
                             let _ = responder.send(Ok(response.result));
                         }
                     }
                     JsonRpcMessage::Error(error) => {
+                        if let Some(id) = &error.id {
+                            handler.handle_response(id);
+                        }
                         if let Some(id) = error.id
                             && let Some(responder) = remove_pending(&pending, &id)
                         {
@@ -1054,11 +1068,11 @@ async fn run_client_loop<H, T>(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(id.clone(), token.clone());
-                        let handler = handler.clone();
+                        let handled = handler.handle_request(request, token);
                         let outbound_tx = outbound_tx.clone();
                         let server_requests = server_requests.clone();
                         handler_tasks.spawn(async move {
-                            let reply = match handler.handle_request(request, token).await {
+                            let reply = match handled.await {
                                 Ok(result) => JsonRpcMessage::response(id.clone(), result),
                                 Err(error) => JsonRpcMessage::error(error, Some(id.clone())),
                             };
@@ -1114,6 +1128,7 @@ async fn run_client_loop<H, T>(
     }
 
     closed.store(true, Ordering::Release);
+    drop(ended);
     drop(outbound_rx);
     for (_, token) in server_requests
         .lock()
@@ -1139,12 +1154,12 @@ mod tests {
 
     struct Unused;
     impl ClientHandler for Unused {
-        async fn handle_request(
+        fn handle_request(
             &self,
             _: JsonRpcRequest,
             _: CancellationToken,
-        ) -> Result<Value, ErrorData> {
-            unreachable!("nothing is received")
+        ) -> impl Future<Output = Result<Value, ErrorData>> + Send + 'static {
+            std::future::poll_fn(|_| unreachable!("nothing is received"))
         }
         async fn handle_notification(&self, _: JsonRpcNotification) {
             unreachable!("nothing is received")
@@ -1182,7 +1197,7 @@ mod tests {
             closed.clone(),
         );
         let request = peer
-            .send_cancellable_request("tools/call", None, false, None)
+            .send_cancellable_request(peer.alloc_id(), "tools/call", None, false, None)
             .await
             .unwrap();
         let mut notification = std::pin::pin!(peer.send_cancelled(RequestId::Number(7), None));

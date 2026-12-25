@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 #[path = "../../core/tests/report_support/prepared.rs"]
 mod prepared_support;
 mod support;
@@ -330,6 +337,7 @@ fn request(id: &str, session: &str, order: i64, cost: f64) -> Request {
         continuation: "full".into(),
         usage_reported: Some(1),
         cache_read_reported: Some(1),
+        cache_write_reported: None,
         timing: None,
         cost: Some(cost),
         tokens: Document::new(
@@ -392,6 +400,7 @@ async fn insert_usage(usage: &mut Usage, from: usize, to: usize, sessions: &[&st
                             ),
                             usage_reported: Some(1),
                             cache_read_reported: ledger.cache_read_reported,
+                            cache_write_reported: ledger.cache_write_reported,
                             tokens: ledger.tokens,
                             cost: ledger.cost,
                             timing: ledger.timing,
@@ -441,6 +450,7 @@ async fn read_usage(client: &mut Client) -> Outcome {
             "usage.report",
             machine(),
             v5::UsageReportRequest {
+                additions: None,
                 query: v5::SessionUsageReportQuery {
                     group: 5,
                     time_zone: None,
@@ -527,6 +537,7 @@ fn snapshot_request(session: &str) -> Vec<u8> {
             before: None,
             known_head: None,
             transcript: None,
+            ..Default::default()
         },
     }
     .encode_to_vec()
@@ -916,6 +927,7 @@ async fn test_067_canonical_operations_and_report_reads_through_duckdb_outage_ov
             .await;
 
         let analytics = Analytics::start(&directory);
+        client = Client::open(server.address(), &[]).await.unwrap();
         assert_usage(read_usage(&mut client).await, &usage);
         assert_eq!(telemetry_items(&mut client).await, Ok(2));
 
@@ -927,12 +939,14 @@ async fn test_067_canonical_operations_and_report_reads_through_duckdb_outage_ov
             &["ses_flow_use0"],
         )
         .await;
+        client = Client::open(server.address(), &[]).await.unwrap();
         assert!(!delivery().valid);
         rejected(read_usage(&mut client).await);
         canonical
             .assert_operations(&mut client, "ses_flow_main", true)
             .await;
         let analytics = Analytics::start(&directory);
+        client = Client::open(server.address(), &[]).await.unwrap();
         assert!(delivery().valid);
         assert_usage(read_usage(&mut client).await, &usage);
 
@@ -941,11 +955,13 @@ async fn test_067_canonical_operations_and_report_reads_through_duckdb_outage_ov
         std::fs::copy(derived_file(&analytics_directory), &backup).unwrap();
         delete_usage(&mut usage, &["prq_flow_0", "prq_flow_3"]).await;
         let analytics = Analytics::start(&analytics_directory);
+        client = Client::open(server.address(), &[]).await.unwrap();
         assert_usage(read_usage(&mut client).await, &usage);
         let analytics_directory = analytics.stop();
 
         std::fs::copy(&backup, derived_file(&analytics_directory)).unwrap();
         let analytics = Analytics::start(&analytics_directory);
+        client = Client::open(server.address(), &[]).await.unwrap();
         assert_usage(read_usage(&mut client).await, &usage);
 
         let handle = flow().store.analytics().unwrap();
@@ -1013,8 +1029,16 @@ async fn test_067_canonical_operations_and_report_reads_through_duckdb_outage_ov
             other => assert_usage(other, &after),
         }
         usage = after;
+        while ycoding_core::ycoding_store::resources::telemetry_erasure_owed(
+            &flow().store.snapshot().unwrap(),
+        )
+        .unwrap()
+        {
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+        }
         flow().prepare_usage();
         flow().publish().await;
+        client = Client::open(server.address(), &[]).await.unwrap();
         assert_usage(read_usage(&mut client).await, &usage);
         assert_eq!(telemetry_items(&mut client).await, Ok(0));
         let disabled = rejected(
@@ -1066,6 +1090,7 @@ fn page_request(session: &str, before: Option<&str>) -> Vec<u8> {
             before: before.map(text),
             known_head: None,
             transcript: None,
+            ..Default::default()
         },
     }
     .encode_to_vec()
@@ -1282,17 +1307,19 @@ fn test_062_restarted_selection_and_history_serve_find_timeline_fork_and_export_
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     for mode in ["write", "read"] {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "report_flow_history_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("YCODING_REPORT_FLOW_STORE", directory.join("runtime.redb"))
-            .env("YCODING_REPORT_FLOW_MODE", mode)
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "report_flow_history_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("YCODING_REPORT_FLOW_STORE", directory.join("runtime.redb"))
+                .env("YCODING_REPORT_FLOW_MODE", mode),
+            None,
+        )
+        .unwrap();
         assert!(status.success(), "{mode} process");
     }
     std::fs::remove_dir_all(&directory).unwrap();

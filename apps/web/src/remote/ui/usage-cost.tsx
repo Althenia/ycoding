@@ -3,13 +3,13 @@ import { Portal } from "solid-js/web"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { costCoverage, forecastStatus, measuredSpeedLines, paceStatus, unitCostLines, type CostPresentation, type ForecastPresentation, type SpeedPresentation, type UnitCostPresentation } from "./usage-accounting"
-import { tokenFigure, usageCoverage, type UsageReportRow } from "./usage-model"
+import { cacheReadFigure, cacheWriteFigure, tokenFigure, usageCoverage, type UsageReportRow } from "./usage-model"
 import "./usage-cost.css"
 
 export function UsageStatisticsDetails(props: {
   readonly tokens: { readonly input: number; readonly output: number; readonly reasoning: number; readonly cache: { readonly read: number; readonly write: number } }
   readonly cost?: CostPresentation
-  readonly tokenCoverage?: Pick<UsageReportRow, "logical" | "usageReportedRequests">
+  readonly tokenCoverage?: Pick<UsageReportRow, "logical" | "usageReportedRequests" | "cacheReadReported" | "cacheWriteReported">
   readonly speed?: SpeedPresentation
 }) {
   const coverage = () => props.tokenCoverage ?? { logical: 0 }
@@ -17,7 +17,7 @@ export function UsageStatisticsDetails(props: {
   return <details class="usage-unit-cost__details usage-statistics-details"><summary><Icon name="chevron-right" size={12} /> Usage details</summary>
     <Show when={usageCoverage(coverage())}>{(note) => <p>{note()}</p>}</Show>
     <Show when={count(0) !== undefined}><p>Input {count(props.tokens.input)} · Output (excluding reported reasoning) {count(props.tokens.output)} · Reported reasoning {count(props.tokens.reasoning)}</p>
-    <p>Cache read {count(props.tokens.cache.read)} · Cache write {count(props.tokens.cache.write)}</p></Show>
+    <p>Cache read {cacheReadFigure({ ...coverage(), tokens: props.tokens }) ?? "not reported"} · Cache write {cacheWriteFigure({ ...coverage(), tokens: props.tokens }) ?? "not reported"}</p></Show>
     <Show when={props.cost}>{(cost) => <p>{costCoverage(cost())}</p>}</Show>
     <For each={measuredSpeedLines(props.speed)}>{(line) => <p>{line}</p>}</For>
   </details>

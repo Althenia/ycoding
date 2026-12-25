@@ -1,3 +1,4 @@
+import { CONVERSATION_FIND_EVENT } from "./conversation-find"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Icon, type IconName } from "../../ui/icon"
@@ -229,6 +230,7 @@ export function CommandPalette(props: {
     if (intent.type !== "model") requestClose?.()
     switch (intent.type) {
       case "compact": void remote.store.compactSession(); return
+      case "find": requestAnimationFrame(() => window.dispatchEvent(new Event(CONVERSATION_FIND_EVENT))); return
       case "interrupt": void remote.store.interrupt(); return
       case "stopGoal": void remote.store.stopGoal(); return
       case "approvalMode": {
@@ -281,7 +283,7 @@ export function CommandPalette(props: {
   return (
     <>
       <Show when={props.pageHost} keyed>{(host) => <Portal mount={host}>
-        <PaletteBody view={props.view} actions={actions()} catalog onBack={() => props.handlers.onReturnToIndex?.()} onClose={() => {}} onRun={run} />
+        <PaletteBody view={props.view} actions={actions()} catalog page onBack={() => {}} onClose={() => {}} onRun={run} />
       </Portal>}</Show>
       <Show when={open() || closing()}>
         <Show when={generation()} keyed>{(current) => (
@@ -343,6 +345,7 @@ function PaletteBody(props: {
   readonly view: RemoteView
   readonly actions: readonly PaletteAction[]
   readonly catalog: boolean
+  readonly page?: boolean
   readonly onBack: () => void
   readonly onClose: () => void
   readonly onRun: (action: PaletteAction) => void
@@ -408,9 +411,9 @@ function PaletteBody(props: {
   }
 
   return (
-    <div class={props.catalog ? "command-palette command-palette--catalog" : "command-palette"} data-filtered={filtered() ? "true" : undefined}>
+    <div class={props.catalog ? "command-palette command-palette--catalog" : "command-palette"} classList={{ "command-palette--page": props.page === true }} data-filtered={filtered() ? "true" : undefined}>
       <div class="command-palette__head">
-      <Show when={props.catalog}>
+      <Show when={props.catalog && !props.page}>
         <div class="command-palette__catalog-head">
           <button type="button" class="command-palette__catalog-back" aria-label="Back to all pages" onClick={() => props.onBack()}>
             <Icon name="arrow-left" size={16} />All pages

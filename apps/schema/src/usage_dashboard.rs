@@ -177,6 +177,7 @@ crate::schema::record_type!(Ready {
 pub enum Info {
     Preparing {
         quota: Option<Quota>,
+        notice: Option<LosslessString>,
     },
     Error {
         message: LosslessString,
@@ -190,6 +191,7 @@ impl DomainDecode for Info {
         match object.field::<LosslessString>("status")?.as_str() {
             Some("preparing") => Ok(Self::Preparing {
                 quota: object.optional("quota")?,
+                notice: object.optional("notice")?,
             }),
             Some("error") => Ok(Self::Error {
                 message: object.field("message")?,
@@ -205,9 +207,10 @@ impl DomainDecode for Info {
 impl DomainEncode for Info {
     fn encode(&self) -> JsonValue {
         match self {
-            Self::Preparing { quota } => ObjectEncoder::new()
+            Self::Preparing { quota, notice } => ObjectEncoder::new()
                 .field("status", "preparing")
                 .optional("quota", quota)
+                .optional("notice", notice)
                 .finish(),
             Self::Error { message, quota } => ObjectEncoder::new()
                 .field("status", "error")

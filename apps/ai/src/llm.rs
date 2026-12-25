@@ -329,6 +329,51 @@ pub struct Caller {
     pub agent: LosslessString,
     pub message_id: LosslessString,
 }
+impl Model {
+    /// Lowers every output limit this model brings to `limit`, also one its own body sets.
+    pub fn cap_output(&mut self, limit: f64) {
+        self.defaults.output_limit = Some(
+            self.unset_output_tokens()
+                .map_or(limit, |present| present.min(limit)),
+        );
+        let present = self.route.defaults.http.overlay(&self.defaults.http).body;
+        for name in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+            let above = present
+                .as_ref()
+                .and_then(|body| json::get(body, name))
+                .and_then(json::number)
+                .is_some_and(|present| present > limit);
+            if above {
+                json::set(
+                    self.defaults
+                        .http
+                        .body
+                        .get_or_insert_with(|| JsonValue::Object(Default::default())),
+                    name,
+                    JsonValue::Number(limit),
+                );
+            }
+        }
+    }
+
+    /// The output limit a request without its own one is sent with.
+    pub fn unset_output_tokens(&self) -> Option<f64> {
+        self.defaults.output_limit.or_else(|| {
+            (self.route.protocol.id() == "anthropic-messages").then(|| {
+                self.route
+                    .defaults
+                    .output_limit
+                    .unwrap_or(crate::anthropic::DEFAULT_OUTPUT_TOKENS)
+            })
+        })
+    }
+}
+struct OutputNeed {
+    window: Option<f64>,
+    thinking: Option<f64>,
+    least: f64,
+    limit: Option<f64>,
+}
 impl Request {
     pub fn new(model: Model) -> Self {
         Self {
@@ -349,6 +394,137 @@ impl Request {
             caller: None,
         }
     }
+    fn merged_provider_options(&self) -> Option<JsonValue> {
+        [
+            self.model.route.defaults.provider_options.as_ref(),
+            self.model.defaults.provider_options.as_ref(),
+            self.provider_options.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .reduce(|a, b| json::merge(&a, &b))
+    }
+
+    fn merged_http(&self) -> HttpOptions {
+        self.model
+            .route
+            .defaults
+            .http
+            .overlay(&self.model.defaults.http)
+            .overlay(&self.http)
+    }
+
+    /// The window, the least output and the output limit this request is sent with, on the routes
+    /// whose provider refuses input and output limit together above the window. The window is absent
+    /// for a model without a known one.
+    fn output_need(&self) -> Option<OutputNeed> {
+        let protocol = self.model.route.protocol.id();
+        if !matches!(protocol, "anthropic-messages" | "openai-chat") {
+            return None;
+        }
+        let window = self
+            .model
+            .defaults
+            .context_limit
+            .filter(|window| *window > 0.0);
+        let body = self.merged_http().body;
+        let fixed = body.as_ref().and_then(|body| {
+            ["max_tokens", "max_completion_tokens"]
+                .iter()
+                .find_map(|name| json::get(body, name).and_then(json::number))
+        });
+        let thinking = (protocol == "anthropic-messages")
+            .then(|| {
+                crate::anthropic::thinking_budget(
+                    self.merged_provider_options().as_ref(),
+                    body.as_ref(),
+                )
+            })
+            .flatten();
+        Some(OutputNeed {
+            window,
+            thinking,
+            least: fixed
+                .unwrap_or(1.0)
+                .max(thinking.map_or(1.0, |budget| budget + 1.0)),
+            limit: fixed.or_else(|| {
+                self.model
+                    .route
+                    .defaults
+                    .generation
+                    .overlay(&self.model.defaults.generation)
+                    .overlay(&self.generation)
+                    .max_tokens
+                    .or(self.model.unset_output_tokens())
+            }),
+        })
+    }
+
+    /// The most input that leaves room for the least output this request needs. Enabled thinking
+    /// needs more than its budget.
+    pub fn most_input_tokens(&self) -> Option<i64> {
+        let need = self.output_need()?;
+        need.window.map(|window| (window - need.least) as i64)
+    }
+
+    /// Lowers the output limit to what the window has left next to the input. Refuses when the input
+    /// leaves less than this request needs.
+    pub fn fit_output(&mut self, input_tokens: i64) -> Result<(), crate::Error> {
+        self.generation.max_tokens = self.fitted_output_tokens(input_tokens)?;
+        Ok(())
+    }
+
+    pub fn fitted_output_tokens(&self, input_tokens: i64) -> Result<Option<f64>, crate::Error> {
+        let Some(need) = self.output_need() else {
+            return Ok(self.generation.max_tokens);
+        };
+        if let (Some(limit), Some(thinking)) = (need.limit, need.thinking)
+            && limit <= thinking
+        {
+            return Err(crate::Error::invalid(format!(
+                "The output limit of {limit} tokens must be larger than the thinking budget of {thinking} tokens. Raise the output limit or choose a lower thinking level"
+            )));
+        }
+        let Some(window) = need.window else {
+            return Ok(self.generation.max_tokens);
+        };
+        let room = window - input_tokens as f64;
+        if room < need.least {
+            let mut failure = crate::Error::invalid(format!(
+                "The request needs {input_tokens} input tokens and at least {} output tokens, but the model takes {} tokens together. Choose a lower thinking level or a model with a larger window, or shorten the request",
+                need.least, window
+            ));
+            failure.context_overflow = true;
+            return Err(failure);
+        }
+        Ok(need
+            .limit
+            .map(|limit| limit.min(room))
+            .or(self.generation.max_tokens))
+    }
+
+    /// This request with other messages, without copying the present ones.
+    pub fn with_messages(&self, messages: Vec<Message>) -> Self {
+        Self {
+            id: self.id.clone(),
+            model: self.model.clone(),
+            system: self.system.clone(),
+            messages,
+            current_input_ids: self.current_input_ids.clone(),
+            history_anchor_id: self.history_anchor_id.clone(),
+            tools: self.tools.clone(),
+            tool_choice: self.tool_choice.clone(),
+            generation: self.generation.clone(),
+            provider_options: self.provider_options.clone(),
+            http: self.http.clone(),
+            cache: self.cache.clone(),
+            response_format: self.response_format.clone(),
+            metadata: self.metadata.clone(),
+            caller: self.caller.clone(),
+        }
+    }
+
     pub fn resolved(&self) -> Self {
         let mut request = self.clone();
         request.generation = self
@@ -361,22 +537,8 @@ impl Request {
         if !self.model.supports_temperature {
             request.generation.temperature = None;
         }
-        request.http = self
-            .model
-            .route
-            .defaults
-            .http
-            .overlay(&self.model.defaults.http)
-            .overlay(&self.http);
-        request.provider_options = [
-            self.model.route.defaults.provider_options.as_ref(),
-            self.model.defaults.provider_options.as_ref(),
-            self.provider_options.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .reduce(|a, b| json::merge(&a, &b));
+        request.http = self.merged_http();
+        request.provider_options = self.merged_provider_options();
         request
     }
 }

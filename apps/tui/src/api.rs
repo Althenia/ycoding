@@ -430,7 +430,7 @@ pub(crate) fn run(request: Request) -> io::Result<()> {
     use std::io::Write;
     let runtime = compio::runtime::Runtime::new()?;
     runtime.block_on(async {
-        let args = crate::launch::Arguments::operator(request.server, request.standalone);
+        let args = crate::launch::Arguments::operator(request.server.clone(), request.standalone);
         let location = args.location()?;
         let never = std::future::pending::<()>();
         let mut never = std::pin::pin!(never);
@@ -441,7 +441,9 @@ pub(crate) fn run(request: Request) -> io::Result<()> {
         };
         let result = async {
             let client = target.connect_operator().await?;
-            let result = if request.stream {
+            let result = if request.stream && request.operation == "session.log" {
+                session_log(&client, &request).await
+            } else if request.stream {
                 let mut stream = client
                     .subscribe(
                         &request.operation,
@@ -489,6 +491,134 @@ pub(crate) fn run(request: Request) -> io::Result<()> {
         let closed = target.close().await;
         result.and(closed)
     })
+}
+
+#[cfg(unix)]
+const LOG_REST_PAGE: u64 = 16;
+
+#[cfg(unix)]
+async fn session_log(client: &ycoding_client::Client, request: &Request) -> io::Result<()> {
+    let follow = request.body["query"]["follow"] == true;
+    let mut body = request.body.clone();
+    let mut cursor = body["query"]["after"].as_u64();
+    let mut synced = false;
+    loop {
+        let before = cursor;
+        let mut stream = client
+            .subscribe(
+                &request.operation,
+                request.scope.clone(),
+                crate::wire::encode(body.clone()),
+            )
+            .await
+            .map_err(client_error)?;
+        let cut = loop {
+            match stream.next().await {
+                Ok(Some(event)) => {
+                    let event = crate::wire::decode(event)?;
+                    if event["type"] == "log.synced" && std::mem::replace(&mut synced, true) {
+                        continue;
+                    }
+                    cursor = event["durable"]["seq"].as_u64().or(cursor);
+                    print_event(&event)?;
+                }
+                Ok(None) => break None,
+                Err(error @ ycoding_client::Error::ResyncRequired(_))
+                    if !error.track_terminal() && !error.source_changed() =>
+                {
+                    break Some(error);
+                }
+                Err(error) => return Err(client_error(error)),
+            }
+        };
+        if synced && !follow {
+            return Ok(());
+        }
+        let watermark = read_log_rest(client, request, &mut cursor).await?;
+        if !follow {
+            let mut marker = json!({
+                "type": "log.synced",
+                "sourceEpoch": client.source_epoch(),
+                "aggregateID": body["params"]["sessionID"],
+            });
+            if let Some(watermark) = watermark {
+                marker["seq"] = json!(watermark);
+            }
+            return print_event(&marker);
+        }
+        if cursor == before {
+            return cut.map_or(Ok(()), |cut| Err(client_error(cut)));
+        }
+        if let Some(cursor) = cursor {
+            body["query"]["after"] = json!(cursor);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn read_log_rest(
+    client: &ycoding_client::Client,
+    request: &Request,
+    cursor: &mut Option<u64>,
+) -> io::Result<Option<u64>> {
+    loop {
+        let after = *cursor;
+        let mut query = json!({"limit": LOG_REST_PAGE});
+        if let Some(after) = after {
+            query["after"] = json!(after);
+        }
+        let page = client
+            .call(
+                "session.log.read",
+                request.scope.clone(),
+                crate::wire::encode(json!({"params": request.body["params"], "query": query})),
+            )
+            .await
+            .map_err(client_error)?;
+        let page = crate::wire::decode(page)?;
+        let items = page["data"]["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut last = after;
+        for event in items {
+            if event["sourceEpoch"] != client.source_epoch() {
+                return Err(error(
+                    "The runtime restarted while the log was being read. Read the log again.",
+                ));
+            }
+            if event["durable"]["aggregateID"] != request.body["params"]["sessionID"] {
+                return Err(error("The log read returned another Session's event"));
+            }
+            let seq = event["durable"]["seq"].as_u64();
+            if seq <= last {
+                return Err(error("The log read returned events out of order"));
+            }
+            last = seq;
+        }
+        let next = page["data"]["next"].as_u64();
+        if let Some(next) = next.filter(|next| Some(*next) <= after || Some(*next) < last) {
+            return Err(error(format!(
+                "The log read did not advance: next {next} is not past the last event"
+            )));
+        }
+        for event in items {
+            print_event(event)?;
+        }
+        *cursor = next.or(last);
+        if next.is_none() {
+            return Ok(page["data"]["watermark"].as_u64());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn print_event(event: &Value) -> io::Result<()> {
+    println!(
+        "data: {}\n",
+        serde_json::to_string(event).map_err(io::Error::other)?
+    );
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -119,15 +119,24 @@ fn window_does_not_decode_the_next_page_sentinel() {
         history::cursor(&id(), first.before.as_deref().unwrap()).unwrap(),
         3
     );
+    let damaged = service
+        .snapshot(
+            &id(),
+            1,
+            first.before.as_deref(),
+            &ycoding_core::generation_activity::Service::new(0, 0),
+        )
+        .unwrap();
+    let [shown] = damaged.messages.as_slice() else {
+        panic!(
+            "one row stands for the damaged message: {:?}",
+            damaged.messages
+        );
+    };
+    assert_eq!(shown.id().as_lossless().as_str(), Some("msg_1"));
     assert!(
-        service
-            .snapshot(
-                &id(),
-                1,
-                first.before.as_deref(),
-                &ycoding_core::generation_activity::Service::new(0, 0)
-            )
-            .is_err()
+        ycoding_schema::stringify_json(&shown.encode())
+            .contains("can't be read. It is still stored.")
     );
     assert_eq!(
         history::window(&store.snapshot().unwrap(), &id(), 1, Some(1))
@@ -174,7 +183,7 @@ fn cursor_matches_committed_ts_wire_encoding_and_rejects_wrong_owners_or_noncano
 }
 
 #[test]
-fn completed_legacy_checkpoint_stops_history_but_running_and_current_markers_do_not() {
+fn completed_legacy_checkpoint_bounds_the_context_and_leaves_the_history_whole() {
     let store = support::store();
     store.submit(|tx| {
         MessageTable::insert(tx, &message(1))?;
@@ -191,9 +200,20 @@ fn completed_legacy_checkpoint_stops_history_but_running_and_current_markers_do_
             &ycoding_core::generation_activity::Service::new(0, 0),
         )
         .unwrap();
-    assert_eq!(window.messages.len(), 3);
+    let shown = window
+        .messages
+        .iter()
+        .map(|message| message.id().as_lossless().to_utf8().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(shown, ["msg_1", "msg_3", "msg_5", "msg_7"]);
     assert!(window.before.is_none());
-    assert_eq!(service.context(&id()).unwrap(), window.messages);
+    assert!(
+        service
+            .context(&id())
+            .unwrap()
+            .iter()
+            .eq(window.messages[1..].iter().map(AsRef::as_ref))
+    );
     assert_eq!(
         history::latest_compaction(&store.snapshot().unwrap(), &id()).unwrap(),
         Some(3)

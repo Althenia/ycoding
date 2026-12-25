@@ -108,7 +108,7 @@ pub(crate) fn ranked_implicit(
     use crate::resources::recall::{
         candidate::Query,
         document::{Activation, Document, Fields, Kind, Lifecycle, Scope, Source},
-        evidence::{Evidence, common, words},
+        evidence::{Evidence, whole_tag, words},
         hybrid::{Calibration, Retriever},
         index::Entry,
     };
@@ -256,7 +256,7 @@ pub(crate) fn ranked_implicit(
         .iter()
         .filter(|c| {
             matches!(c.method, Method::Semantic | Method::Rrf)
-                || c.reason == Reason::ExactTag && !words.iter().all(|word| common(word))
+                || whole_tag(c.reason, &words)
                 || evidence.strong(&c.id, &words)
         })
         .filter_map(|c| {
@@ -464,7 +464,7 @@ pub(crate) fn automatic_key(
     .into()
 }
 
-fn automatic_prefix(session_id: &ycoding_schema::session::Id) -> String {
+pub(crate) fn automatic_prefix(session_id: &ycoding_schema::session::Id) -> String {
     use ycoding_schema::DomainEncode;
     format!(
         "skill-automatic:{}:",
@@ -592,13 +592,6 @@ pub(crate) fn acknowledge_cues(
         }
     }
     Ok(())
-}
-
-pub(crate) fn remove_automatic(
-    tx: &mut ycoding_store::Write<'_>,
-    session_id: &ycoding_schema::session::Id,
-) -> Result<(), ycoding_store::Error> {
-    ycoding_store::resources::remove_kv_prefix(tx, &automatic_prefix(session_id).into())
 }
 
 pub(crate) fn mark_origin(

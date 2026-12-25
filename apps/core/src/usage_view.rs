@@ -9,13 +9,13 @@ use std::{
     ops::Bound,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
 use ycoding_schema::{
-    LosslessString, location, model, provider, provider_request, session, session_message_id,
-    usage_anchor,
+    DomainDecode, DomainEncode, JsonValue, LosslessString, location, model, provider,
+    provider_request, session, session_message_id, usage_anchor,
 };
 use ycoding_store::Decimal;
 use ycoding_store::{
@@ -29,6 +29,9 @@ use ycoding_store::{
     tuple_key,
     usage_cells::UnpricedTable,
 };
+
+const BUILD_STEPS: u8 = 4;
+const MINIMUM_REFRESH: Duration = Duration::from_secs(1);
 
 pub const USAGE_SOURCE_TABLES: &[&str] = &[
     RequestTable::NAME,
@@ -45,6 +48,7 @@ pub const USAGE_SOURCE_TABLES: &[&str] = &[
 
 pub type PricingReader = Arc<dyn Fn(&PricingRef) -> Result<Option<Pricing>, Error> + Send + Sync>;
 type PriceCache = BTreeMap<PricingRef, (Instant, Option<Pricing>)>;
+type PriceList = Vec<(PricingRef, Option<Pricing>)>;
 
 impl PricingRef {
     pub fn resolve(&self, catalog: &Catalog, saved: &[credential::Info]) -> Option<Pricing> {
@@ -84,6 +88,9 @@ pub struct Service {
     price_epochs: Arc<Mutex<BTreeMap<analytics::UsagePriceKey, u64>>>,
     canonical_capacity_blocked: Arc<AtomicBool>,
     last_standard_now: Arc<Mutex<Option<i64>>>,
+    last_build: Arc<Mutex<Option<(Instant, Duration)>>>,
+    retained_prices: Arc<Mutex<Option<PriceList>>>,
+    stage: Arc<AtomicU8>,
     governor: Option<Arc<Governor>>,
 }
 
@@ -115,6 +122,9 @@ impl Service {
             price_epochs: Arc::default(),
             canonical_capacity_blocked: Arc::default(),
             last_standard_now: Arc::default(),
+            last_build: Arc::default(),
+            retained_prices: Arc::default(),
+            stage: Arc::default(),
             governor: None,
         }
     }
@@ -140,26 +150,158 @@ impl Service {
         location: Option<&location::Ref>,
         change: impl FnOnce() -> T,
     ) -> T {
-        let mut epoch = self.epoch.lock().unwrap_or_else(PoisonError::into_inner);
-        let result = change();
-        *epoch = epoch.wrapping_add(1);
-        let mut prices = self.prices.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut epochs = self
-            .price_epochs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        prices.retain(|reference, _| {
-            let matches = location.is_none_or(|location| {
-                reference.directory == *location.directory.as_lossless()
-                    && reference.workspace_id.as_ref()
-                        == location.workspace_id.as_ref().map(|id| id.as_lossless())
+        let result = {
+            let mut epoch = self.epoch.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = change();
+            *epoch = epoch.wrapping_add(1);
+            let mut prices = self.prices.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut epochs = self
+                .price_epochs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            prices.retain(|reference, _| {
+                let matches = location.is_none_or(|location| {
+                    reference.directory == *location.directory.as_lossless()
+                        && reference.workspace_id.as_ref()
+                            == location.workspace_id.as_ref().map(|id| id.as_lossless())
+                });
+                if matches {
+                    epochs.insert(reference.key(), *epoch);
+                }
+                !matches
             });
-            if matches {
-                epochs.insert(reference.key(), *epoch);
-            }
-            !matches
-        });
+
+            result
+        };
+        self.hold_retained();
         result
+    }
+
+    fn hold_retained(&self) {
+        if self
+            .retained_prices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|prices| !prices.is_empty())
+            && let Ok(handle) = self.sessions.client.analytics()
+            && let Err(error) = handle.hold_retained()
+        {
+            tracing::warn!("Retained Usage figures could not be withheld ({error})");
+        }
+    }
+
+    pub fn retain(&self) -> Result<(), Error> {
+        let handle = self
+            .sessions
+            .client
+            .analytics()
+            .map_err(usage_read::analytics_error)?;
+        handle
+            .keep_prices(self.encoded_prices())
+            .and_then(|()| handle.retain_presentations())
+            .map_err(usage_read::analytics_error)
+    }
+
+    pub fn rebuilding_notice(&self) -> Option<LosslessString> {
+        let after_update = self
+            .sessions
+            .client
+            .analytics()
+            .ok()?
+            .usage_rebuild()
+            .ok()??;
+        let update = if after_update {
+            " after the update"
+        } else {
+            ""
+        };
+        let step = match self.stage.load(Ordering::Relaxed) {
+            0 => String::new(),
+            step => format!(" Step {step} of {BUILD_STEPS}."),
+        };
+        Some(format!("Usage is being rebuilt{update}. Nothing was lost.{step}").into())
+    }
+
+    fn encoded_prices(&self) -> JsonValue {
+        let mut prices = self
+            .retained_prices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<BTreeMap<_, _>>();
+        prices.extend(
+            self.prices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .map(|(reference, (_, value))| (reference.clone(), value.clone())),
+        );
+        JsonValue::Array(prices.iter().map(encode_price).collect())
+    }
+
+    pub fn restore(&self) -> Result<(), Error> {
+        let handle = self
+            .sessions
+            .client
+            .analytics()
+            .map_err(usage_read::analytics_error)?;
+        let Some(stored) = handle
+            .restore_presentations()
+            .map_err(usage_read::analytics_error)?
+        else {
+            return Ok(());
+        };
+        let Some(prices) = decode_prices(&stored) else {
+            return handle
+                .forget_retained()
+                .map_err(usage_read::analytics_error);
+        };
+        *self
+            .retained_prices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(prices);
+        self.recheck_retained()
+    }
+
+    pub fn recheck_retained(&self) -> Result<(), Error> {
+        let handle = self
+            .sessions
+            .client
+            .analytics()
+            .map_err(usage_read::analytics_error)?;
+        if !handle
+            .retained_held()
+            .map_err(usage_read::analytics_error)?
+        {
+            return Ok(());
+        }
+        let prices = self
+            .retained_prices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default();
+        for (reference, value) in &prices {
+            match self.pricing.as_ref().map(|reader| reader(reference)) {
+                Some(Ok(current)) if current == *value => {}
+                Some(Err(_)) => return Ok(()),
+                Some(Ok(_)) | None => {
+                    *self
+                        .retained_prices
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = None;
+                    return handle
+                        .forget_retained()
+                        .map_err(usage_read::analytics_error);
+                }
+            }
+        }
+        handle
+            .release_retained()
+            .map_err(usage_read::analytics_error)
     }
 
     pub fn location_changed(&self, location: &location::Ref) {
@@ -328,6 +470,37 @@ impl Service {
         usage_read::retain_standard_presentations(client, &active)
     }
 
+    pub fn refresh_in(&self) -> Result<Option<Duration>, Error> {
+        let Some((built, took)) = *self
+            .last_build
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        else {
+            return Ok(None);
+        };
+        let handle = self
+            .sessions
+            .client
+            .analytics()
+            .map_err(usage_read::analytics_error)?;
+        if !handle
+            .usage_outdated()
+            .map_err(usage_read::analytics_error)?
+        {
+            return Ok(None);
+        }
+        let wait = (took * 4)
+            .max(MINIMUM_REFRESH)
+            .saturating_sub(built.elapsed());
+        if !wait.is_zero() {
+            return Ok(Some(wait));
+        }
+        Ok(handle
+            .presentations_pending()
+            .map_err(usage_read::analytics_error)?
+            .then_some(MINIMUM_REFRESH))
+    }
+
     fn publish_inner(&self) -> Result<bool, Error> {
         let handle = self
             .sessions
@@ -345,7 +518,12 @@ impl Service {
             .map_err(|_| Error::Rejected("Usage prices unavailable"))?
             .values()
             .any(|(at, value)| value.is_none() && at.elapsed() >= Duration::from_secs(60));
-        if published.is_some() && !expired_price {
+        if published.is_some()
+            && !expired_price
+            && !handle
+                .usage_outdated()
+                .map_err(usage_read::analytics_error)?
+        {
             let _ = usage_read::register_standard_summary(&self.sessions.client);
             return Ok(true);
         }
@@ -356,6 +534,7 @@ impl Service {
                 .map_err(|_| Error::Rejected("Usage epoch unavailable"))?;
             *epoch = epoch.wrapping_add(1);
         }
+        let started = Instant::now();
         let fence = {
             let snapshot = self.sessions.client.snapshot()?;
             if !ycoding_store::usage_cells::ready(&snapshot)? {
@@ -389,23 +568,29 @@ impl Service {
                 if reused {
                     return Ok(());
                 }
+                self.stage.store(1, Ordering::Relaxed);
                 self.prepare(&handle, &build)?;
+                self.stage.store(2, Ordering::Relaxed);
                 self.prepare_prices(&handle, &build)?;
+                self.stage.store(3, Ordering::Relaxed);
                 self.prepare_buckets(&handle, &build)?;
+                self.stage.store(4, Ordering::Relaxed);
                 prepare_costs(&self.sessions.client, &handle, &build, self.governor())
             })
             .and_then(|()| {
-                let versions = {
-                    let snapshot = self.sessions.client.snapshot()?;
-                    UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES)
-                        .ok_or_else(|| usage_read::analytics_error(analytics::Error::Unavailable))?
-                };
                 handle
-                    .publish_usage(build, versions)
+                    .keep_prices(self.encoded_prices())
+                    .and_then(|()| handle.publish_usage(build))
                     .map_err(usage_read::analytics_error)
             });
+        self.stage.store(0, Ordering::Relaxed);
         match result {
             Ok(()) => {
+                *self
+                    .last_build
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) =
+                    Some((Instant::now(), started.elapsed()));
                 let now = self
                     .last_standard_now
                     .lock()
@@ -1205,6 +1390,77 @@ fn readable<T: TableSpec>(
             (key, row)
         })
         .collect())
+}
+
+fn encode_price((reference, value): (&PricingRef, &Option<Pricing>)) -> JsonValue {
+    let optional = |value: &Option<LosslessString>| {
+        value.as_ref().map_or(JsonValue::Null, DomainEncode::encode)
+    };
+    let costs =
+        |costs: &[model::Cost]| JsonValue::Array(costs.iter().map(DomainEncode::encode).collect());
+    JsonValue::Array(vec![
+        reference.directory.encode(),
+        optional(&reference.workspace_id),
+        reference.provider.encode(),
+        reference.model.encode(),
+        optional(&reference.profile),
+        value.as_ref().map_or(JsonValue::Null, |pricing| {
+            JsonValue::Array(vec![costs(&pricing.provider), costs(&pricing.router)])
+        }),
+    ])
+}
+
+fn decode_prices(stored: &JsonValue) -> Option<Vec<(PricingRef, Option<Pricing>)>> {
+    let JsonValue::Array(rows) = stored else {
+        return None;
+    };
+    rows.iter()
+        .map(|row| {
+            let JsonValue::Array(parts) = row else {
+                return None;
+            };
+            let [directory, workspace, provider, model, profile, value] = parts.as_slice() else {
+                return None;
+            };
+            let required = |value: &JsonValue| LosslessString::decode(value).ok();
+            let optional = |value: &JsonValue| match value {
+                JsonValue::Null => Some(None),
+                value => required(value).map(Some),
+            };
+            let costs = |value: &JsonValue| {
+                let JsonValue::Array(costs) = value else {
+                    return None;
+                };
+                costs
+                    .iter()
+                    .map(|cost| model::Cost::decode(cost).ok())
+                    .collect::<Option<Vec<_>>>()
+            };
+            let pricing = match value {
+                JsonValue::Null => None,
+                JsonValue::Array(sides) => {
+                    let [provider, router] = sides.as_slice() else {
+                        return None;
+                    };
+                    Some(Pricing {
+                        provider: costs(provider)?,
+                        router: costs(router)?,
+                    })
+                }
+                _ => return None,
+            };
+            Some((
+                PricingRef {
+                    directory: required(directory)?,
+                    workspace_id: optional(workspace)?,
+                    provider: required(provider)?,
+                    model: required(model)?,
+                    profile: optional(profile)?,
+                },
+                pricing,
+            ))
+        })
+        .collect()
 }
 
 fn acquire_optional_slice(

@@ -226,12 +226,15 @@ async fn an_unreadable_incident_is_left_out_of_recent_incidents() {
         reopen_with_cut_record::<IncidentTable>(&directory, store, |row| row.id == s("inc_one"));
 
     let recent = model_incident::Service::new(store.client())
-        .recent(model_incident::RecentInput {
-            provider: provider::Id(s("openai")),
-            model: s("gpt"),
-            agent: None,
-            limit: None,
-        })
+        .recent(
+            model_incident::RecentInput {
+                provider: provider::Id(s("openai")),
+                model: s("gpt"),
+                agent: None,
+                limit: None,
+            },
+            |_| async { false },
+        )
         .await
         .unwrap();
 

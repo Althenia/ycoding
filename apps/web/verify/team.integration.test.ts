@@ -596,7 +596,7 @@ test("managed child bar navigates siblings and parent while BTW retains its comp
     expect(await page.evaluate(`document.querySelector('textarea[aria-label="Message main session"], textarea[aria-label="Message BTW"]') === null`)).toBe(true)
     await page.evaluate(`document.querySelector('.subagent-bar [aria-label="Subagent details"]').click()`)
     expect(await page.evaluate(`document.querySelector('dialog[aria-label="Subagent details"][open]')?.textContent ?? ''`)).toContain("100% hit")
-    expect(await page.evaluate(`document.querySelector('dialog[aria-label="Subagent details"][open]')?.textContent ?? ''`)).toContain("no read count · no write count")
+    expect(await page.evaluate(`document.querySelector('dialog[aria-label="Subagent details"][open]')?.textContent ?? ''`)).toContain("read not reported · write not reported")
     await page.pressEscape()
     await page.evaluate(`document.querySelector('.subagent-bar [aria-label="Next subagent"]').click()`)
     expect(await page.evaluate(`window.teamSelected()`)).toBe("ses_done")
@@ -627,6 +627,7 @@ test("phone subagent context keeps task details out of the reading area", async 
       await page.evaluate(`document.querySelector('[aria-label="Jump to top"]')?.click()`)
       for (let attempt = 0; attempt < 80 && !await page.evaluate(`(() => {const row=document.querySelector('[data-message-id="msg_user"]'), root=document.querySelector('.workspace__scroll'); return row !== null && row.getBoundingClientRect().top >= root.getBoundingClientRect().top && row.getBoundingClientRect().top < root.getBoundingClientRect().bottom})()`); attempt += 1) await page.evaluate(`new Promise(resolve => requestAnimationFrame(resolve))`)
       expect(await page.evaluate(`(() => {const row=document.querySelector('[data-message-id="msg_user"]'), root=document.querySelector('.workspace__scroll'); return row !== null && row.getBoundingClientRect().top >= root.getBoundingClientRect().top && row.getBoundingClientRect().top < root.getBoundingClientRect().bottom})()`)).toBe(true)
+      for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop !== 0`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('.conversation-pane')?.textContent.includes('Refactor the session sync and run the targeted tests.') ?? false`)).toBe(true)
       const layout = await page.evaluate(`(() => {
         const bar = document.querySelector('.subagent-bar')

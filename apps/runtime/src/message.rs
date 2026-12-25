@@ -129,12 +129,7 @@ macro_rules! metadata {
     };
 }
 
-const TRIGGER: &[(&str, i32)] = &[
-    ("consider", 1),
-    ("advised", 2),
-    ("mandatory", 3),
-    ("manual", 4),
-];
+const TRIGGER: &[(&str, i32)] = &[("mandatory", 3), ("manual", 4)];
 const REASON: &[(&str, i32)] = &[("auto", 1), ("manual", 2)];
 
 pub fn message(info: &session_message::Info) -> R<v5::SessionMessageInfo> {

@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use ycoding_core::{coordination::runtime::TaskOptions, event_feed::Scope};
 
 #[path = "session_support/coordination_admission.rs"]
@@ -6,13 +13,14 @@ use support::{fixture, id, message, quiesce, send, send_to, trace};
 
 #[test]
 fn project_settlement_completes_on_a_small_stack() {
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
+    let status = child_output::status(
+        std::process::Command::new(std::env::current_exe().unwrap()).args([
             "--exact",
             "processing_project_settlement_dispatches_a_dependent_task_on_a_small_stack",
-        ])
-        .status()
-        .unwrap();
+        ]),
+        None,
+    )
+    .unwrap();
     assert!(status.success(), "small-stack settlement failed: {status}");
 }
 

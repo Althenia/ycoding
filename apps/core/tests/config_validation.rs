@@ -697,8 +697,8 @@ fn rejects_distinct_nested_constraints_without_inventing_defaults() {
         ),
         (
             r#"{"compaction":{"advisory":{"consider_percent":80,"strongly_advised_percent":80},"max_manifest_bytes":1}}"#,
-            r#"{"compaction":{"max_manifest_bytes":1}}"#,
-            vec!["$.compaction.advisory"],
+            r#"{"compaction":{"advisory":{"consider_percent":80,"strongly_advised_percent":80},"max_manifest_bytes":1}}"#,
+            vec![],
         ),
         (
             r#"{"mcp":{"servers":{"bad":{"type":"remote","url":"https://example.com","oauth":{"callback_port":65536}},"good":{"type":"remote","url":"https://example.com","oauth":false}}}}"#,

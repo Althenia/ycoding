@@ -2,6 +2,8 @@ mod menus;
 mod sessions;
 mod turn;
 
+pub(crate) use menus::current_tool;
+
 use crate::{
     atelier,
     chrome::{self, BACKGROUND, INFO, LABEL, RAISED, SUBDUED, SUCCESS, TEXT},
@@ -36,6 +38,7 @@ pub(crate) struct Cursor {
     pub(crate) expanded: Option<usize>,
     pub(crate) target: Option<String>,
     pub(crate) writing: Option<String>,
+    pub(crate) turn: crate::recall::Turn,
     scroll: Option<usize>,
 }
 
@@ -53,8 +56,10 @@ pub(crate) enum Act {
     Copy(String),
     Tab(usize),
     Expand(usize),
+    Turn(crate::recall::Turn),
     Mention,
     EditGoal,
+    VoiceSettings,
     Switch(String),
     Side(Key),
     Focus(String),
@@ -140,7 +145,7 @@ impl Page {
     fn blocks(&self, app: &App) -> Vec<Block> {
         match self.kind {
             Kind::Attach => menus::attach(),
-            Kind::More => menus::more(),
+            Kind::More => menus::more(app),
             Kind::Location => sessions::location(app),
             Kind::Manage => sessions::manage(app),
             Kind::Goal => turn::goal(app),
@@ -443,13 +448,21 @@ pub(crate) fn popup(app: &App, page: &Page, frame: &mut Frame) {
     let width = 34.min(frame.width);
     let laid = page.layout(app, width, 2, RAISED);
     let height = laid.lines.len() + 3;
-    let top = if page.kind == Kind::More {
-        1
-    } else {
-        frame.lines.len().saturating_sub(height + 6)
-    };
+    let top = frame.lines.len().saturating_sub(height + 6);
+    let more = (page.kind == Kind::More)
+        .then(|| {
+            frame.lines.iter().rev().find_map(|line| {
+                line.text
+                    .find("  more")
+                    .map(|at| terminal::cell_width(&line.text[..at]) + 2)
+            })
+        })
+        .flatten();
     let left = if matches!(page.kind, Kind::VoiceMenu | Kind::MeetingMenu) {
         frame.width.saturating_sub(width + 1)
+    } else if let Some(more) = more {
+        more.saturating_sub(2)
+            .min(frame.width.saturating_sub(width))
     } else {
         1.min(frame.width.saturating_sub(width))
     };
@@ -587,17 +600,9 @@ mod tests {
         app.capabilities.loaded = true;
         app.capabilities.voice_setup_issue = Some("No voice profile is configured".into());
         app.capabilities.meeting_setup_issue = Some("No meeting profile is configured".into());
-        for (kind, issue, settings) in [
-            (
-                Kind::VoiceMenu,
-                "No voice profile",
-                Act::Run(Command::Settings),
-            ),
-            (
-                Kind::MeetingMenu,
-                "No meeting profile",
-                Act::Run(Command::MeetingDefaults),
-            ),
+        for (kind, issue) in [
+            (Kind::VoiceMenu, "No voice profile"),
+            (Kind::MeetingMenu, "No meeting profile"),
         ] {
             let mut page = Page::open(kind);
             let mut base = Frame {
@@ -613,7 +618,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(shown.contains(issue), "{shown}");
-            assert_eq!(page.key(&app, &Key::Enter, SIZE), Some(settings));
+            assert_eq!(page.key(&app, &Key::Enter, SIZE), Some(Act::VoiceSettings));
         }
     }
 
@@ -648,5 +653,31 @@ mod tests {
             assert!(shown.contains(label), "{label} missing in {shown}");
         }
         assert_eq!(page.key(&app, &Key::Escape, SIZE), Some(Act::Close));
+    }
+
+    #[test]
+    fn more_tools_opens_above_the_word_that_opened_it() {
+        let app = app();
+        let page = Page::open(Kind::More);
+        let mut base = Frame {
+            width: SIZE.0,
+            lines: vec![chrome::empty(SIZE.0); SIZE.1],
+            cursor: None,
+        };
+        let word = format!("{}  more", " ".repeat(40));
+        base.lines[SIZE.1 - 3] = chrome::line(
+            vec![(style(TEXT, BACKGROUND, false), word)],
+            SIZE.0,
+            BACKGROUND,
+        );
+        popup(&app, &page, &mut base);
+        let (row, line) = base
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("Sessions"))
+            .expect("menu");
+        assert!(row > SIZE.1 / 4, "{row}");
+        assert!(line.text.find("Sessions").is_some_and(|at| at >= 40));
     }
 }

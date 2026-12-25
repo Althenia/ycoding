@@ -88,7 +88,6 @@ describe("office adapter", () => {
       status: "running",
       agent: "build",
       requestCount: 0,
-      compacting: false,
       thinking: false,
       unknownOutcome: false,
     })
@@ -101,12 +100,12 @@ describe("office adapter", () => {
     expect(selected({ view: selectedView("ses_a", [assistant("msg_1", [tool("read", "completed")])]) })?.activeTool).toBeUndefined()
     expect(selected({ view: selectedView("ses_a", [assistant("msg_1", [{ kind: "text", ordinal: 0, text: "Hi" }, { kind: "reasoning", ordinal: 1, text: "…" }])]) })?.thinking).toBe(true)
     expect(selected({ view: selectedView("ses_a", [assistant("msg_1", [{ kind: "reasoning", ordinal: 0, text: "…" }, { kind: "text", ordinal: 1, text: "Answer" }])]) })?.thinking).toBe(false)
-    expect(selected({ view: selectedView("ses_a", [{ kind: "compaction", id: "cmp_1", status: "running" }]) })?.compacting).toBe(true)
-    expect(selected({ view: selectedView("ses_a", [{ kind: "compaction", id: "cmp_1", status: "failed" }]) })?.compacting).toBe(false)
   })
 
-  test("an admitted compaction is not active until it starts", () => {
-    expect(selected({ view: selectedView("ses_a", [{ kind: "compaction", id: "cmp_1", status: "pending" }]) })?.compacting).toBe(false)
+  test("a compaction changes nothing a teammate shows", () => {
+    const work = [assistant("msg_1", [tool("bash", "running")])]
+    for (const status of ["pending", "running", "completed", "failed"] as const)
+      expect(selected({ view: selectedView("ses_a", [...work, { kind: "compaction", id: "cmp_1", status }]) })).toEqual(selected({ view: selectedView("ses_a", work) }))
   })
 
   test("classifies the projected running tool and shell command without inferring from transcript text", () => {

@@ -467,3 +467,8 @@ test("artifact-dock.tsx resolves local preview opener lazily via findLocalRow on
   const source = readFileSync(new URL("./artifact-dock.tsx", import.meta.url), "utf8")
   expect(source).toContain("openLocalFile(item, () => findLocalRow(item.id) ?? event.currentTarget)")
 })
+
+test("the Artifact viewer page keeps Open file under More and the shelf on the page", async () => {
+  const source = await Bun.file(new URL("./artifact-dock.tsx", import.meta.url)).text()
+  expect(source).toMatch(/<details class="preferences__more"><summary>More<\/summary><button[^\n]*>Open file<\/button><\/details>\n\s*<Show when=\{sessionID\(\)\}>/)
+})

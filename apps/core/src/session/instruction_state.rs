@@ -1,6 +1,6 @@
 use super::{history::Entry, key, projector::record_error, store::Service};
 use crate::skip;
-use std::ops::Bound;
+use std::{collections::VecDeque, ops::Bound};
 use ycoding_schema::{
     JsonObject, JsonPath, JsonValue, LosslessString, ObjectDecoder, instruction, session,
     session_message,
@@ -9,13 +9,20 @@ use ycoding_store::{
     Error, IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
     session::{
         Document, Event, EventTable, InstructionState, InstructionStateTable, MessageTable,
-        Session, SessionTable, TranscriptEpochTable, TranscriptRowTable, transcript::NOTICE,
-        transcript_row_key,
+        RevisionTable, Session, SessionTable, TranscriptEpochTable, TranscriptRowTable,
+        transcript::NOTICE, transcript_row_key,
     },
     tuple_key,
 };
 
 pub(super) const EMPTY_FORK_EPOCH: i64 = -1;
+const WRITE_ROWS: usize = 1024;
+const PAGE: usize = 128;
+const STATE_ATTEMPTS: usize = 3;
+const LONG_HISTORY: Error = Error::Domain {
+    kind: "instruction_history_long",
+    message: "The instruction history is prepared in the background",
+};
 const UPDATE: &str = "session.instructions.updated.2";
 const EVENT_TYPE_INDEX: &str = "event_aggregate_type_seq_idx";
 const RELEVANT: &[&str] = &[
@@ -95,45 +102,49 @@ impl EventBounds {
     }
 }
 
+type Updates = Vec<(IndexCursor, Result<Event, Error>)>;
+
 impl Reader<'_, '_> {
     fn session(&mut self, id: &session::Id) -> Result<Option<Session>, Error> {
         match self {
             Self::Snapshot(snapshot) => snapshot.get::<SessionTable>(&key(id.as_lossless())),
-            Self::Transaction(tx) => tx.get::<SessionTable>(&key(id.as_lossless())),
+            Self::Transaction(tx) => Ok(tx
+                .get_each::<SessionTable>(&key(id.as_lossless()))?
+                .and_then(Result::ok)),
         }
     }
 
-    fn events(
+    fn updates(
+        &mut self,
+        bounds: &EventBounds,
+        after: Option<&IndexCursor>,
+    ) -> Result<Updates, Error> {
+        let query = bounds.query(IndexOrder::Ascending, after, PAGE);
+        match self {
+            Self::Snapshot(snapshot) => {
+                snapshot.index_range_each::<EventTable>(EVENT_TYPE_INDEX, query)
+            }
+            Self::Transaction(tx) => tx.index_range_each::<EventTable>(EVENT_TYPE_INDEX, query),
+        }
+    }
+
+    fn copied_checkpoints(
         &mut self,
         id: &session::Id,
-        type_: &str,
-        lower: Bound<i64>,
-        upper: Bound<i64>,
-    ) -> Result<Vec<Event>, Error> {
-        let bounds = EventBounds::new(id, type_, lower, upper);
-        let mut after = None;
-        let mut events = Vec::new();
-        loop {
-            let query = bounds.query(IndexOrder::Ascending, after.as_ref(), 128);
-            let rows = match self {
-                Self::Snapshot(snapshot) => {
-                    snapshot.index_range::<EventTable>(EVENT_TYPE_INDEX, query)?
-                }
-                Self::Transaction(tx) => tx.index_range::<EventTable>(EVENT_TYPE_INDEX, query)?,
-            };
-            if rows.is_empty() {
-                return Ok(events);
-            }
-            after = rows.last().map(|row| row.cursor.clone());
-            events.extend(rows.into_iter().map(|row| row.record));
-        }
-    }
-
-    fn copied_checkpoints(&mut self, id: &session::Id) -> Result<Vec<i64>, Error> {
+        budget: &mut usize,
+    ) -> Result<Vec<i64>, Error> {
+        let first = tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::I64(0)]);
+        let inherited = match self {
+            Self::Snapshot(snapshot) => snapshot.get::<RevisionTable>(&first)?,
+            Self::Transaction(tx) => tx.get::<RevisionTable>(&first)?,
+        };
         let type_ = LosslessString::from("synthetic");
         let prefix = tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::String(&type_)]);
         let mut after = None;
-        let mut checkpoints = Vec::new();
+        let mut checkpoints = inherited
+            .and_then(|revision| revision.covered_through_seq)
+            .into_iter()
+            .collect::<Vec<_>>();
         loop {
             let query = IndexQuery {
                 lower: Bound::Unbounded,
@@ -154,9 +165,11 @@ impl Reader<'_, '_> {
                 )?,
             };
             if rows.is_empty() {
+                checkpoints.sort_unstable();
                 checkpoints.dedup();
                 return Ok(checkpoints);
             }
+            *budget = budget.checked_sub(rows.len()).ok_or(LONG_HISTORY)?;
             after = rows.last().map(|(cursor, _)| cursor.clone());
             for row in rows.into_iter().filter_map(|(_, row)| {
                 row.inspect_err(|_| {
@@ -177,6 +190,17 @@ impl Reader<'_, '_> {
             }
         }
     }
+}
+
+fn readable((cursor, row): (IndexCursor, Result<Event, Error>)) -> Option<Event> {
+    row.inspect_err(|_| {
+        skip::report(
+            "instructions",
+            &skip::item(&cursor.primary_key),
+            skip::UNREADABLE,
+        )
+    })
+    .ok()
 }
 
 type Segment = (session::Id, Option<i64>);
@@ -214,31 +238,116 @@ fn upper_bound(through: Option<i64>, before: Option<i64>) -> Bound<i64> {
     }
 }
 
-fn events(
+#[allow(clippy::too_many_arguments)]
+fn each_event(
     reader: &mut Reader<'_, '_>,
     segments: &[Segment],
     types: &[&str],
     after: Option<i64>,
     lower: Bound<i64>,
     before: Option<i64>,
-) -> Result<Vec<Event>, Error> {
+    budget: &mut usize,
+    mut visit: impl FnMut(Event) -> Result<(), Error>,
+) -> Result<(), Error> {
     let lower = match (lower, after) {
         (Bound::Included(from), Some(after)) if from > after => Bound::Included(from),
         (Bound::Excluded(from), Some(after)) => Bound::Excluded(from.max(after)),
         (_, Some(after)) => Bound::Excluded(after),
         (lower, None) => lower,
     };
-    let mut events = Vec::new();
     for (id, through) in segments {
         let upper = upper_bound(*through, before);
-        let mut rows = Vec::new();
-        for type_ in types {
-            rows.extend(reader.events(id, type_, lower, upper)?);
+        let mut streams = types
+            .iter()
+            .map(|type_| Stream::new(EventBounds::new(id, type_, lower, upper)))
+            .collect::<Vec<_>>();
+        loop {
+            let mut next = None;
+            for (index, stream) in streams.iter_mut().enumerate() {
+                if let Some(seq) = stream.head(reader, budget)?
+                    && next.is_none_or(|(first, _)| seq < first)
+                {
+                    next = Some((seq, index));
+                }
+            }
+            let Some(event) = next.and_then(|(_, index)| streams[index].rows.pop_front()) else {
+                break;
+            };
+            visit(event)?;
         }
-        rows.sort_by_key(|event| event.seq);
-        events.extend(rows);
     }
+    Ok(())
+}
+
+struct Stream {
+    bounds: EventBounds,
+    after: Option<IndexCursor>,
+    rows: VecDeque<Event>,
+    ended: bool,
+}
+
+impl Stream {
+    fn new(bounds: EventBounds) -> Self {
+        Self {
+            bounds,
+            after: None,
+            rows: VecDeque::new(),
+            ended: false,
+        }
+    }
+
+    fn head(
+        &mut self,
+        reader: &mut Reader<'_, '_>,
+        budget: &mut usize,
+    ) -> Result<Option<i64>, Error> {
+        while self.rows.is_empty() && !self.ended {
+            let rows = reader.updates(&self.bounds, self.after.as_ref())?;
+            *budget = budget.checked_sub(rows.len()).ok_or(LONG_HISTORY)?;
+            match rows.last() {
+                Some((cursor, _)) => self.after = Some(cursor.clone()),
+                None => self.ended = true,
+            }
+            self.rows.extend(rows.into_iter().filter_map(readable));
+        }
+        Ok(self.rows.front().map(|event| event.seq))
+    }
+}
+
+fn events(
+    reader: &mut Reader<'_, '_>,
+    segments: &[Segment],
+    after: Option<i64>,
+    lower: Bound<i64>,
+    before: Option<i64>,
+) -> Result<Vec<Event>, Error> {
+    let mut events = Vec::new();
+    each_event(
+        reader,
+        segments,
+        &[UPDATE],
+        after,
+        lower,
+        before,
+        &mut { usize::MAX },
+        |event| {
+            events.push(event);
+            Ok(())
+        },
+    )?;
     Ok(events)
+}
+
+pub(super) fn readable_delta(event: &Event) -> Option<instruction::Delta> {
+    delta(event)
+        .inspect_err(|_| {
+            skip::report(
+                "instructions",
+                &event.id.to_utf8().unwrap_or_default(),
+                skip::UNREADABLE,
+            )
+        })
+        .ok()
 }
 
 fn delta(event: &Event) -> Result<instruction::Delta, Error> {
@@ -249,70 +358,121 @@ fn delta(event: &Event) -> Result<instruction::Delta, Error> {
         .map_err(record_error)
 }
 
-fn fold(
-    id: &session::Id,
-    events: &[Event],
-    checkpoints: &[i64],
-    mut state: Option<InstructionState>,
-) -> Result<Option<InstructionState>, Error> {
-    let mut checkpoint = 0;
-    let apply_checkpoint = |state: &mut Option<InstructionState>, seq: i64| {
-        if let Some(state) = state {
-            state.epoch_start = seq;
-            state.through_seq = state.through_seq.max(seq);
-            state.initial_values = state.current_values.clone();
-        }
-    };
-    for event in events {
-        while checkpoints
-            .get(checkpoint)
-            .is_some_and(|&seq| seq < event.seq)
+struct Folding<'a> {
+    id: &'a session::Id,
+    checkpoints: &'a [i64],
+    state: Option<Instructions>,
+}
+
+struct Instructions {
+    epoch_start: i64,
+    through_seq: i64,
+    initial: instruction::Values,
+    current: instruction::Values,
+}
+
+impl Instructions {
+    fn start_epoch(&mut self, seq: i64) {
+        self.epoch_start = seq;
+        self.through_seq = self.through_seq.max(seq);
+        self.initial = self.current.clone();
+    }
+}
+
+impl<'a> Folding<'a> {
+    fn new(
+        id: &'a session::Id,
+        checkpoints: &'a [i64],
+        state: Option<InstructionState>,
+    ) -> Result<Self, Error> {
+        let state = state
+            .map(|state| {
+                Ok::<_, Error>(Instructions {
+                    epoch_start: state.epoch_start,
+                    through_seq: state.through_seq,
+                    initial: state.initial_values.domain()?,
+                    current: state.current_values.domain()?,
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            id,
+            checkpoints,
+            state,
+        })
+    }
+
+    fn checkpoints_before(&mut self, seq: i64) {
+        while let [checkpoint, rest @ ..] = self.checkpoints
+            && *checkpoint < seq
         {
-            apply_checkpoint(&mut state, checkpoints[checkpoint]);
-            checkpoint += 1;
+            if let Some(state) = &mut self.state {
+                state.start_epoch(*checkpoint);
+            }
+            self.checkpoints = rest;
         }
+    }
+
+    fn event(&mut self, event: &Event) {
+        self.checkpoints_before(event.seq);
         match event.type_.as_str() {
-            Some("session.moved.1" | "session.revert.committed.1") => state = None,
+            Some("session.moved.1" | "session.revert.committed.1") => self.state = None,
             Some("session.compaction.ended.1" | "session.compaction.ended.2") => {
-                if let Some(state) = &mut state {
-                    state.epoch_start = event.seq;
-                    state.through_seq = event.seq;
-                    state.initial_values = state.current_values.clone();
+                if let Some(state) = &mut self.state {
+                    state.start_epoch(event.seq);
                 }
             }
             Some(UPDATE) => {
-                let current = state
-                    .as_ref()
-                    .map(|state| state.current_values.domain())
-                    .transpose()?
-                    .unwrap_or_else(|| instruction::Values(JsonObject::new()));
-                let current = Document::from_domain(&crate::instructions::apply_hash_delta(
-                    &current,
-                    &delta(event)?,
-                ))?;
-                match &mut state {
+                let delta =
+                    readable_delta(event).unwrap_or_else(|| instruction::Delta(JsonObject::new()));
+                match &mut self.state {
                     Some(state) => {
                         state.through_seq = event.seq;
-                        state.current_values = current;
+                        state.current =
+                            crate::instructions::apply_hash_delta(&state.current, &delta);
                     }
                     None => {
-                        state = Some(InstructionState {
-                            session_id: id.as_lossless().clone(),
+                        let current = crate::instructions::apply_hash_delta(
+                            &instruction::Values(JsonObject::new()),
+                            &delta,
+                        );
+                        self.state = Some(Instructions {
                             epoch_start: event.seq,
                             through_seq: event.seq,
-                            initial_values: current.clone(),
-                            current_values: current,
-                        })
+                            initial: current.clone(),
+                            current,
+                        });
                     }
                 }
             }
             _ => {}
         }
     }
-    for &seq in &checkpoints[checkpoint..] {
-        apply_checkpoint(&mut state, seq);
+
+    fn finish(mut self) -> Result<Option<InstructionState>, Error> {
+        self.checkpoints_before(i64::MAX);
+        self.state
+            .map(|state| {
+                Ok(InstructionState {
+                    session_id: self.id.as_lossless().clone(),
+                    epoch_start: state.epoch_start,
+                    through_seq: state.through_seq,
+                    initial_values: Document::from_domain(&state.initial)?,
+                    current_values: Document::from_domain(&state.current)?,
+                })
+            })
+            .transpose()
     }
-    Ok(state)
+}
+
+fn fold(
+    id: &session::Id,
+    event: &Event,
+    state: Option<InstructionState>,
+) -> Result<Option<InstructionState>, Error> {
+    let mut folding = Folding::new(id, &[], state)?;
+    folding.event(event);
+    folding.finish()
 }
 
 pub(super) fn prepared(
@@ -408,7 +568,7 @@ fn read_in(
 ) -> Result<Option<InstructionState>, Error> {
     let mut reader = Reader::Snapshot(snapshot);
     let copied = (segments.len() > 1)
-        .then(|| reader.copied_checkpoints(id))
+        .then(|| reader.copied_checkpoints(id, &mut { usize::MAX }))
         .transpose()?;
     if let Some(cached) = snapshot.get::<InstructionStateTable>(&key(id.as_lossless()))? {
         let mut stale = copied
@@ -430,19 +590,34 @@ fn read_in(
             return Ok(Some(cached));
         }
     }
-    let checkpoints = match copied {
-        Some(checkpoints) => checkpoints,
-        None => reader.copied_checkpoints(id)?,
+    fold_history(&mut reader, id, segments, &mut { usize::MAX })
+}
+
+fn fold_history(
+    reader: &mut Reader<'_, '_>,
+    id: &session::Id,
+    segments: &[Segment],
+    budget: &mut usize,
+) -> Result<Option<InstructionState>, Error> {
+    let checkpoints = match segments.len() {
+        1 => Vec::new(),
+        _ => reader.copied_checkpoints(id, budget)?,
     };
-    let rows = events(
-        &mut reader,
+    let mut folding = Folding::new(id, &checkpoints, None)?;
+    each_event(
+        reader,
         segments,
         RELEVANT,
         None,
         Bound::Unbounded,
         None,
+        budget,
+        |event| {
+            folding.event(&event);
+            Ok(())
+        },
     )?;
-    fold(id, &rows, &checkpoints, None)
+    folding.finish()
 }
 
 pub fn notices(
@@ -471,22 +646,19 @@ pub fn notices(
     events(
         &mut reader,
         &segments,
-        &[UPDATE],
         Some(state.epoch_start),
         lower,
         before,
     )?
-    .into_iter()
-    .map(|event| notice(&event))
-    .collect::<Result<Vec<_>, Error>>()
-    .map(|entries| entries.into_iter().flatten().collect())
+    .iter()
+    .filter_map(|event| notice(event).transpose())
+    .collect()
 }
 
 pub(super) fn notice(event: &Event) -> Result<Option<Entry>, Error> {
-    let delta = delta(event)?;
-    if delta.0.is_empty() {
+    let Some(delta) = readable_delta(event).filter(|delta| !delta.0.is_empty()) else {
         return Ok(None);
-    }
+    };
     Ok(Some(Entry {
         seq: event.seq,
         message: session_message::Info::System(session_message::System {
@@ -512,21 +684,82 @@ pub(super) fn notice(event: &Event) -> Result<Option<Entry>, Error> {
     }))
 }
 
-pub(super) fn updates_in(
+fn edge(
+    tx: &mut Write<'_>,
+    id: &session::Id,
+    type_: &str,
+    lower: Bound<i64>,
+    upper: Bound<i64>,
+    order: IndexOrder,
+) -> Result<Option<i64>, Error> {
+    let bounds = EventBounds::new(id, type_, lower, upper);
+    Ok(tx
+        .index_range_each::<EventTable>(EVENT_TYPE_INDEX, bounds.query(order, None, 1))?
+        .pop()
+        .and_then(|(cursor, _)| super::transcript::sequence(&cursor.logical_key)))
+}
+
+pub(super) fn first_displayed(tx: &mut Write<'_>, id: &session::Id) -> Result<Option<i64>, Error> {
+    let segments = lineage(&mut Reader::Transaction(tx), id, None, &mut Vec::new())?;
+    let mut from = (0, Bound::Unbounded);
+    for (position, (owner, through)) in segments.iter().enumerate().rev() {
+        let mut reset = None;
+        for type_ in ["session.moved.1", "session.revert.committed.1"] {
+            reset = reset.max(edge(
+                tx,
+                owner,
+                type_,
+                Bound::Unbounded,
+                upper_bound(*through, None),
+                IndexOrder::Descending,
+            )?);
+        }
+        if let Some(reset) = reset {
+            from = (position, Bound::Excluded(reset));
+            break;
+        }
+    }
+    let (position, mut lower) = from;
+    for (owner, through) in &segments[position..] {
+        let upper = upper_bound(*through, None);
+        if let Some(seq) = edge(tx, owner, UPDATE, lower, upper, IndexOrder::Ascending)? {
+            return Ok(Some(seq));
+        }
+        lower = Bound::Unbounded;
+    }
+    Ok(None)
+}
+
+pub(super) fn updates_after(
     tx: &mut Write<'_>,
     id: &session::Id,
     after: i64,
-) -> Result<Vec<Event>, Error> {
-    let mut reader = Reader::Transaction(tx);
-    let segments = lineage(&mut reader, id, None, &mut Vec::new())?;
-    events(
-        &mut reader,
-        &segments,
-        &[UPDATE],
-        Some(after),
-        Bound::Unbounded,
-        None,
-    )
+    limit: usize,
+) -> Result<(Vec<Event>, Option<i64>), Error> {
+    let segments = lineage(&mut Reader::Transaction(tx), id, None, &mut Vec::new())?;
+    let mut updates = Vec::new();
+    let mut examined = 0;
+    for (owner, through) in segments {
+        let bounds = EventBounds::new(
+            &owner,
+            UPDATE,
+            Bound::Excluded(after),
+            upper_bound(through, None),
+        );
+        let rows = tx.index_range_each::<EventTable>(
+            EVENT_TYPE_INDEX,
+            bounds.query(IndexOrder::Ascending, None, limit - examined),
+        )?;
+        examined += rows.len();
+        let last = rows
+            .last()
+            .and_then(|(cursor, _)| super::transcript::sequence(&cursor.logical_key));
+        updates.extend(rows.into_iter().filter_map(readable));
+        if examined == limit {
+            return Ok((updates, last));
+        }
+    }
+    Ok((updates, None))
 }
 
 pub(crate) fn updates(
@@ -536,30 +769,30 @@ pub(crate) fn updates(
 ) -> Result<Vec<Event>, Error> {
     let mut reader = Reader::Snapshot(snapshot);
     let segments = lineage(&mut reader, id, None, &mut Vec::new())?;
-    events(
-        &mut reader,
-        &segments,
-        &[UPDATE],
-        Some(after),
-        Bound::Unbounded,
-        None,
-    )
+    events(&mut reader, &segments, Some(after), Bound::Unbounded, None)
 }
 
 pub(crate) fn apply(tx: &mut Write<'_>, event: &Event) -> Result<(), Error> {
     let id = session::Id::new(event.aggregate_id.clone()).map_err(record_error)?;
+    if event.type_.as_str() == Some(UPDATE) {
+        delta(event)?;
+    }
     let primary = key(id.as_lossless());
     let state = match tx.get::<InstructionStateTable>(&primary)? {
-        Some(state) if state.through_seq < event.seq => {
-            fold(&id, std::slice::from_ref(event), &[], Some(state))?
-        }
+        Some(state) if state.through_seq < event.seq => fold(&id, event, Some(state))?,
         None if tx
             .get::<ycoding_store::session::TranscriptEpochTable>(&primary)?
             .is_some() =>
         {
-            fold(&id, std::slice::from_ref(event), &[], None)?
+            fold(&id, event, None)?
         }
-        _ => current(tx, &id)?,
+        _ => match current(tx, &id) {
+            Err(error) if is_long(&error) => {
+                tx.delete::<InstructionStateTable>(&primary)?;
+                return super::transcript::later_notices(tx, &id, event.seq - 1);
+            }
+            state => state?,
+        },
     };
     let Some(state) = state else {
         return Ok(());
@@ -569,7 +802,7 @@ pub(crate) fn apply(tx: &mut Write<'_>, event: &Event) -> Result<(), Error> {
     }
     if tx
         .get::<ycoding_store::session::TranscriptEpochTable>(&primary)?
-        .is_none_or(|old| old.start != state.epoch_start)
+        .is_none_or(|_| event.seq == state.epoch_start)
     {
         super::transcript::epoch(tx, id.as_lossless(), state.epoch_start)?;
     }
@@ -583,31 +816,90 @@ pub(super) fn advance_epoch(tx: &mut Write<'_>, event: &Event) -> Result<(), Err
         state.through_seq = event.seq;
         state.initial_values = state.current_values.clone();
         InstructionStateTable::put(tx, &state)?;
-    } else if tx
-        .get::<TranscriptEpochTable>(&primary)?
-        .is_some_and(|epoch| epoch.start == EMPTY_FORK_EPOCH)
-    {
-        return Ok(());
     }
-    super::transcript::epoch(tx, &event.aggregate_id, event.seq)
+    Ok(())
 }
 
-pub(crate) fn current(
+pub(super) fn current(
     tx: &mut Write<'_>,
     id: &session::Id,
 ) -> Result<Option<InstructionState>, Error> {
     let mut reader = Reader::Transaction(tx);
-    let checkpoints = reader.copied_checkpoints(id)?;
     let segments = lineage(&mut reader, id, None, &mut Vec::new())?;
-    let rows = events(
-        &mut reader,
-        &segments,
-        RELEVANT,
-        None,
-        Bound::Unbounded,
-        None,
-    )?;
-    fold(id, &rows, &checkpoints, None)
+    fold_history(&mut reader, id, &segments, &mut { WRITE_ROWS })
+}
+
+pub(super) fn stored_or_current(
+    tx: &mut Write<'_>,
+    id: &session::Id,
+) -> Result<Option<InstructionState>, Error> {
+    if let Some(stored) = tx.get::<InstructionStateTable>(&key(id.as_lossless()))?
+        && !has_newer(tx, id, stored.through_seq)?
+    {
+        return Ok(Some(stored));
+    }
+    current(tx, id)
+}
+
+fn has_newer(tx: &mut Write<'_>, id: &session::Id, through: i64) -> Result<bool, Error> {
+    for type_ in RELEVANT {
+        let newer = Bound::Excluded(through);
+        if edge(
+            tx,
+            id,
+            type_,
+            newer,
+            Bound::Unbounded,
+            IndexOrder::Ascending,
+        )?
+        .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn is_long(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Domain {
+            kind: "instruction_history_long",
+            ..
+        }
+    )
+}
+
+pub(super) struct Folded {
+    state: Option<InstructionState>,
+    through: i64,
+}
+
+pub(super) fn fold_snapshot(snapshot: &Snapshot, id: &session::Id) -> Result<Folded, Error> {
+    let through = snapshot
+        .get::<ycoding_store::session::SequenceTable>(&key(id.as_lossless()))?
+        .map_or(-1, |row| row.seq);
+    let mut reader = Reader::Snapshot(snapshot);
+    let segments = lineage(&mut reader, id, None, &mut Vec::new())?;
+    Ok(Folded {
+        state: fold_history(&mut reader, id, &segments, &mut { usize::MAX })?,
+        through,
+    })
+}
+
+pub(super) fn store_folded(
+    tx: &mut Write<'_>,
+    id: &session::Id,
+    folded: Folded,
+) -> Result<bool, Error> {
+    if has_newer(tx, id, folded.through)? {
+        return Ok(false);
+    }
+    match &folded.state {
+        Some(state) => InstructionStateTable::put(tx, state)?,
+        None => drop(tx.delete::<InstructionStateTable>(&key(id.as_lossless()))?),
+    }
+    Ok(true)
 }
 
 impl Service {
@@ -615,18 +907,21 @@ impl Service {
         &self,
         id: &session::Id,
     ) -> Result<Option<InstructionState>, Error> {
-        let id = id.clone();
-        self.client
-            .submit(move |tx| {
-                let state = current(tx, &id)?;
-                match &state {
-                    Some(state) => InstructionStateTable::put(tx, state)?,
-                    None => {
-                        tx.delete::<InstructionStateTable>(&key(id.as_lossless()))?;
-                    }
-                }
-                Ok(state)
-            })?
-            .await
+        for _ in 0..STATE_ATTEMPTS {
+            let (client, session) = (self.client.clone(), id.clone());
+            let folded =
+                crate::exec::spawn_blocking(move || fold_snapshot(&client.snapshot()?, &session))
+                    .await
+                    .map_err(|_| Error::Closed)??;
+            let (state, session) = (folded.state.clone(), id.clone());
+            if self
+                .client
+                .submit(move |tx| store_folded(tx, &session, folded))?
+                .await?
+            {
+                return Ok(state);
+            }
+        }
+        Err(LONG_HISTORY)
     }
 }

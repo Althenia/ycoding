@@ -71,7 +71,8 @@ export function footerStatus(view: SessionView | undefined, team: TeamPanelData 
   ], previous?.tail)
   const meters = footerItems(view === undefined ? [] : [
     ...(context ? [{ key: "context", text: `ctx ${context.usedPercent}%`, tone: "success" as const }] : []),
-    ...(hit === undefined ? [] : [{ key: "cache", text: `cache ${Math.round(hit * 100)}%`, tone: "accent" as const }]),
+    ...(hit !== undefined ? [{ key: "cache", text: `cache ${Math.round(hit * 100)}%`, tone: "accent" as const }]
+      : view.contextWindow?.stepDiagnostics ? [{ key: "cache", text: "cache not reported", tone: "label" as const }] : []),
   ], previous?.meters)
   return previous?.tail === tail && previous.meters === meters ? previous : { tail, meters }
 }

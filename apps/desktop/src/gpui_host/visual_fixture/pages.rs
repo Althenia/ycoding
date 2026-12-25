@@ -149,6 +149,7 @@ pub(super) fn models(source: ui::ModelSource) -> Read<ui::AtRevision<ui::ModelCa
     Read::Ready(ui::AtRevision {
         revision: 1,
         value: ui::ModelCatalog {
+            configured: Vec::new(),
             source,
             items: vec![ui::ModelItem {
                 identity: identity.clone(),

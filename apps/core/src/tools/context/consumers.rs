@@ -33,7 +33,6 @@ pub struct SessionTools {
     pub question: Arc<dyn Tool>,
     pub decision: Arc<dyn Tool>,
     pub todowrite: Arc<dyn Tool>,
-    pub conversation_compact: Arc<crate::tools::builtin::conversation_compact::Advisor>,
     pub task_complete: Arc<dyn Tool>,
     subagent_adapter: Arc<crate::tools::builtin::subagent::Subagent>,
     orchestration: Arc<crate::session::orchestration::Service>,
@@ -43,8 +42,8 @@ pub struct SessionDependencies {
     pub forms: crate::tools::policy::forms::Forms,
     pub decisions: Arc<crate::resources::decision::Service>,
     pub publish: crate::tools::policy::Publisher,
-    pub compaction: crate::session::compaction_policy::Resolved,
     pub attachments: Arc<crate::resources::attachment_store::Store>,
+    pub compaction: crate::session::compaction_policy::Resolved,
 }
 impl SessionTools {
     pub fn new(dependencies: SessionDependencies) -> Self {
@@ -74,6 +73,11 @@ impl SessionTools {
                 policy: subagent.policy.clone(),
             }),
             goal: Arc::new(Goal {
+                jobs: subagent.jobs.clone(),
+                active: {
+                    let execution = subagent.execution.clone();
+                    Arc::new(move || execution.active())
+                },
                 autonomy: crate::session::autonomy::Service::new(subagent.store.client.clone()),
                 sessions: subagent.store.clone(),
                 policy: subagent.policy.clone(),
@@ -92,12 +96,6 @@ impl SessionTools {
                 publish: dependencies.publish,
             }),
             task_complete: Arc::new(TaskComplete),
-            conversation_compact: Arc::new(
-                crate::tools::builtin::conversation_compact::Advisor::new(
-                    subagent.store.clone(),
-                    dependencies.compaction,
-                ),
-            ),
             orchestration: subagent.orchestration.clone(),
             subagent_adapter: subagent,
         }
@@ -148,7 +146,3 @@ impl ControlTools {
         ]
     }
 }
-
-pub use crate::resources::decision::workflows::{
-    ToolCandidate, ToolSelectionInput, ToolSelectionOutcome, select_relevant_tools,
-};

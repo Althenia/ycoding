@@ -471,3 +471,15 @@ describe("component-states model (screens 130-135)", () => {
     expect(phone).toContain("grid-template-columns: minmax(0, 1fr)")
   })
 })
+
+test("the auto-save preference is the shared switch, not an On button", async () => {
+  const source = await Bun.file(new URL("./component-states.tsx", import.meta.url)).text()
+  expect(source).not.toContain('{autoSave() ? "On" : "Off"}')
+  expect(source).toContain('<SwitchControl label="Auto-save drafts"')
+})
+
+test("component pages rail matches the Find a page rail: page icons, placeholder and no in-content All pages bar title", async () => {
+  const source = await Bun.file(new URL("./component-states.tsx", import.meta.url)).text()
+  expect(source).toContain('placeholder="Find a page"')
+  expect(source).toContain("<Icon name={suiteEntryIcon(item.number, \"layers\")} size={16} />")
+})

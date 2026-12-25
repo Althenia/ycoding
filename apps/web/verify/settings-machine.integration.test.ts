@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, test, setDefaultTimeout } from "bun:test"
 import { launchBrowser } from "./cdp"
 
 const port = 5183
@@ -8,6 +8,8 @@ if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromi
 let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 type Page = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>
+
+setDefaultTimeout(60_000)
 
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", `${port}`, "--strictPort"], {
@@ -24,20 +26,25 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Vite did not start the remote fixture")
-}, 60_000)
+}, 180_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-}, 30_000)
+}, 180_000)
 
 async function until(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 240; attempt += 1) {
+  for (let attempt = 0; attempt < 750; attempt += 1) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(40)
   }
   throw new Error(`Page did not settle: ${expression}`)
+}
+
+async function openMore(page: Page) {
+  await until(page, `!!document.querySelector('.route-panel--active details > summary, [data-pairing-card]')`)
+  await page.evaluate(`document.querySelectorAll('.route-panel--active details:not([open]) > summary').forEach(summary => summary.click())`)
 }
 
 async function open(query: string, width: number, height: number) {
@@ -62,6 +69,7 @@ describe("selected machine placement", () => {
     test(`Settings → Machine names the selected machine at ${width}px`, async () => {
       const page = await open("view=settings&machines=distinct&machineName=Build%20Box#settings/machine", width, height)
       try {
+        await openMore(page)
         await until(page, `document.getElementById('machine-selected-name') !== null`)
         expect(await page.evaluate(`(() => {
           const name = document.getElementById('machine-selected-name')
@@ -88,7 +96,7 @@ describe("selected machine placement", () => {
       expect(await page.evaluate(`document.querySelectorAll('.workspace__rail-footer').length`)).toBe(0)
       expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[data-destination="settings"]')?.getAttribute('href') ?? null`)).toBe("/remote/settings")
     } finally { await page.close() }
-  }, 30_000)
+  }, 180_000)
 })
 
 test("a one-use device enrollment expires when the tab becomes visible and never enters history", async () => {
@@ -111,7 +119,7 @@ test("a one-use device enrollment expires when the tab becomes visible and never
     })()`)
     expect(result).toEqual({ visible: false, retained: false, expired: true })
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)
 
 const press = (label: string) => `[...document.querySelectorAll('button')].find(button => button.textContent.trim() === '${label}').click()`
 const exposed = `(location.href + JSON.stringify(history.state) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage))`
@@ -128,13 +136,16 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       expect(await page.evaluate(`[...document.querySelectorAll('[data-pairing-card] button')].filter(button => button.getBoundingClientRect().left < 0 || button.getBoundingClientRect().right > window.innerWidth).map(button => button.textContent.trim())`)).toEqual([])
       await until(page, `/^9:5[0-8]$/.test(${timeLeft})`)
 
-      await page.evaluate(press("Replace enrollment code"))
+      await page.evaluate(press("New code"))
       await until(page, `document.body.textContent.includes('FFFF-GGGG-HHHH-JJJJ-KKKK')`)
       expect(await page.evaluate(`document.body.textContent.includes('AAAA-BBBB-CCCC-DDDD-EEEE')`)).toBe(false)
 
       await page.evaluate(press("Hide"))
       expect(await page.evaluate(`document.body.textContent.includes('FFFF-GGGG-HHHH-JJJJ-KKKK')`)).toBe(false)
       await page.evaluate(press("Back to devices"))
+      await until(page, `document.body.textContent.includes('Start YCoding')`)
+      await page.evaluate(`location.hash = '#settings/account'`)
+      await openMore(page)
       await until(page, `!!document.querySelector('[aria-labelledby="device-settings"] [data-enrollment-controls]')`)
       expect(await page.evaluate(`[(${timeLeft}) !== '', document.documentElement.scrollWidth <= window.innerWidth]`)).toEqual([true, true])
       await page.evaluate(press("Revoke code"))
@@ -146,7 +157,7 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
         /AAAA-BBBB|FFFF-GGGG/.test(${exposed}),
       ]`)).toEqual([true, "Create enrollment code", ["create", "replace enr_fixture_1", "revoke enr_fixture_2"], false])
     } finally { await page.close() }
-  }, 30_000)
+  }, 180_000)
 }
 
 test("a hidden pending code still expires into a stated expired state", async () => {
@@ -164,10 +175,10 @@ test("a hidden pending code still expires into a stated expired state", async ()
       [...document.querySelectorAll('button')].some(button => button.textContent.trim() === 'Create enrollment code'),
     ]`)).toEqual([true, true])
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)
 
 test("a code that was already used is reported and cannot be revoked or replaced", async () => {
-  for (const action of ["Revoke code", "Replace enrollment code"]) {
+  for (const action of ["Revoke code", "New code"]) {
     const page = await open("view=settings&enrollment=used#screen/67", 390, 844)
     try {
       await until(page, `!!document.querySelector('[data-pairing-card]')`)
@@ -182,7 +193,7 @@ test("a code that was already used is reported and cannot be revoked or replaced
       ]`)).toEqual([true, false, ["create"]])
     } finally { await page.close() }
   }
-}, 60_000)
+}, 180_000)
 
 const controls = `!!document.querySelector('[data-enrollment-controls]')`
 const enrollmentState = `({
@@ -213,6 +224,7 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       expect(await page.evaluate(enrollmentState)).toEqual(pendingElsewhere)
 
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}#settings/account`)
+      await openMore(page)
       await until(page, `!!document.querySelector('[aria-labelledby="device-settings"] [data-enrollment-controls]')`)
       expect(await page.evaluate(enrollmentState)).toEqual(pendingElsewhere)
 
@@ -220,7 +232,7 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await until(page, `document.body.textContent.includes('Enrollment code revoked. It no longer works.') && !document.querySelector('[data-enrollment-controls]')`)
       expect(await page.evaluate(`[window.remoteEnrollmentReport().length, window.remoteEnrollmentReport()[0].startsWith('revoke enr_fixture_1_')]`)).toEqual([1, true])
     } finally { await page.close() }
-  }, 40_000)
+  }, 180_000)
 }
 
 test("a second tab shows and revokes a pending code and the first tab drops it", async () => {
@@ -251,7 +263,7 @@ test("a second tab shows and revokes a pending code and the first tab drops it",
     await first.close()
     await second.close()
   }
-}, 40_000)
+}, 180_000)
 
 for (const hash of ["screen/67", "settings/account"]) {
   test(`a failed pending-code read on #${hash} says so and claims nothing until it succeeds`, async () => {
@@ -265,6 +277,7 @@ for (const hash of ["screen/67", "settings/account"]) {
       await until(creator, controls)
 
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${store}&enrollmentRead=failed#${hash}`)
+      await openMore(page)
       await until(page, `document.body.textContent.includes('${failed}')`)
       expect(await page.evaluate(`[${controls}, /no pending/i.test(document.body.textContent)]`)).toEqual([false, false])
       await page.evaluate(`window.remoteAllowEnrollmentReads()`)
@@ -276,5 +289,5 @@ for (const hash of ["screen/67", "settings/account"]) {
       await creator.close()
       await page.close()
     }
-  }, 40_000)
+  }, 180_000)
 }

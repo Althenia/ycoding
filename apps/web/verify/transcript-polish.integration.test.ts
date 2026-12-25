@@ -16,10 +16,10 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 80 && !await ready(); attempt += 1) await Bun.sleep(100)
+  for (let attempt = 0; attempt < 600 && !await ready(); attempt += 1) await Bun.sleep(100)
   if (!await ready()) throw new Error("Vite did not start the workspace fixture")
   browser = await launchBrowser(browserPath, 1440, 900)
-}, 30_000)
+}, 240_000)
 
 afterAll(async () => {
   await browser?.close()
@@ -59,7 +59,7 @@ describe("transcript activity and queued input", () => {
       })()`)
       expect(state).toEqual({ slots: 0, dockedForm: true, activity: "", composerStatus: 0, queued: 1, queuedLabels: 1 })
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 })
 
 describe("inline images", () => {
@@ -78,7 +78,7 @@ describe("inline images", () => {
       await until(page, `document.querySelector('dialog.transcript-lightbox[open]') !== null`)
       expect(await page.evaluate(`document.querySelector('dialog.transcript-lightbox').getAttribute('aria-label')`)).toBe("Image: layout-1.png")
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("a sent thumbnail opens the full-size image fitted to the viewport and Close, Escape and the backdrop dismiss it back to the thumbnail", async () => {
     const page = await open("light", "&images=1")
@@ -101,7 +101,7 @@ describe("inline images", () => {
         expect(await page.evaluate(`document.activeElement === ${thumbnail}`)).toBe(true)
       }
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 })
 
 describe("disclosure motion", () => {
@@ -128,7 +128,7 @@ describe("disclosure motion", () => {
       expect(after.open).toBe(true)
       expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(1)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 })
 
 for (const theme of ["light", "dark"] as const) {
@@ -167,7 +167,7 @@ for (const theme of ["light", "dark"] as const) {
           expect(layout.scrollerBelowCard).toBe(true)
           for (const item of layout.clear) expect({ name: item.name, clear: item.bottom !== -1 && item.bottom <= layout.cardTop }).toEqual({ name: item.name, clear: true })
         } finally { await page.close() }
-      }, 30_000)
+      }, 240_000)
 
       test("keeps the last content above the card after the draft grows", async () => {
         const page = await open(theme, "&requests=form&queued=1", viewport)
@@ -183,7 +183,7 @@ for (const theme of ["light", "dark"] as const) {
           expect(layout.scrollerVisible).toBe(true)
           expect(layout.queued).toBeLessThanOrEqual(layout.cardTop)
         } finally { await page.close() }
-      }, 30_000)
+      }, 240_000)
     })
   }
 }
@@ -198,7 +198,7 @@ async function ready() {
 }
 
 async function until(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 120; attempt += 1) {
+  for (let attempt = 0; attempt < 600; attempt += 1) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(50)
   }

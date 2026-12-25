@@ -1,14 +1,15 @@
 use crate::session::{
     key,
+    message_updater::update_message,
     projector::{insert_message, record_error},
 };
 use ycoding_schema::{
-    DomainEncode, JsonObject, JsonPath, JsonValue, ObjectDecoder, schema::DateTimeUtcFromMillis,
-    session_event, session_message, skill,
+    DomainEncode, JsonPath, ObjectDecoder, schema::DateTimeUtcFromMillis, session_event,
+    session_message, skill,
 };
 use ycoding_store::{
     Error, Write,
-    session::{Event, Message, MessageTable},
+    session::{Event, MessageTable},
 };
 
 pub fn apply(
@@ -65,42 +66,18 @@ pub fn apply(
                         .skill_deactivations
                         .get_or_insert_with(Vec::new)
                         .push(deactivation);
-                    rewrite(tx, &row, &session_message::Info::Skill(skill))
+                    update_message(tx, &row, &session_message::Info::Skill(skill))
                 }
                 session_message::Info::Assistant(mut assistant) => {
                     assistant
                         .skill_deactivations
                         .get_or_insert_with(Vec::new)
                         .push(deactivation);
-                    rewrite(tx, &row, &session_message::Info::Assistant(assistant))
+                    update_message(tx, &row, &session_message::Info::Assistant(assistant))
                 }
                 _ => Ok(()),
             }
         }
         _ => Err(Error::Rejected("Skill projection does not own this event")),
     }
-}
-
-fn rewrite(
-    tx: &mut Write<'_>,
-    row: &Message,
-    message: &session_message::Info,
-) -> Result<(), Error> {
-    let JsonValue::Object(value) = message.encode() else {
-        return Err(Error::Rejected("message must encode an object"));
-    };
-    let mut data = JsonObject::new();
-    for (key, value) in value
-        .iter()
-        .filter(|(key, _)| !matches!(key.as_str(), Some("id" | "type")))
-    {
-        data.insert(key.clone(), value.clone());
-    }
-    MessageTable::put(
-        tx,
-        &Message {
-            data: JsonValue::Object(data),
-            ..row.clone()
-        },
-    )
 }

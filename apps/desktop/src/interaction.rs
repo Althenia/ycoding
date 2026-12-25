@@ -29,6 +29,43 @@ pub(crate) struct Correction {
     request_id: String,
 }
 
+fn pill_claims() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("ycoding-pill-{}", std::process::id())));
+    }
+    ycoding_client::interaction::pill_claims()
+}
+
+fn pill_client() -> String {
+    format!("desktop:{}", std::process::id())
+}
+
+fn claim_pill(session_id: &str) {
+    if let Some(claims) = pill_claims() {
+        let _ = ycoding_client::interaction::claim_pill(&claims, session_id, &pill_client());
+    }
+}
+
+pub(crate) fn takes_pill_actions(session_id: &str) -> bool {
+    pill_claims()
+        .and_then(|claims| ycoding_client::interaction::pill_claim(&claims, session_id))
+        .is_none_or(|client| client == pill_client())
+}
+
+#[cfg(test)]
+mod pill_tests {
+    use super::*;
+
+    #[test]
+    fn a_client_stops_taking_pill_buttons_once_another_one_opens_the_pill() {
+        let claims = pill_claims().unwrap();
+        claim_pill("ses_pill");
+        assert!(takes_pill_actions("ses_pill"));
+        ycoding_client::interaction::claim_pill(&claims, "ses_pill", "tui:1").unwrap();
+        assert!(!takes_pill_actions("ses_pill"));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owner {
     pub revision: u64,
@@ -783,6 +820,7 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                 if !owner.local(workspace) {
                     return Output::Mutation(Err("Open Live control on this Mac."));
                 }
+                claim_pill(&owner.session.id);
                 return Output::Mutation(response(
                     "session.interaction.request",
                     json!({"payload":{"platform":"macos","control":mode.control()},"revealOnly":true}),
@@ -805,6 +843,7 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                 Command::Live(request, mode)
                     if owner.local(workspace) && valid_request(request) =>
                 {
+                    claim_pill(&owner.session.id);
                     let control = mode.control();
                     (
                         "session.interaction.request",

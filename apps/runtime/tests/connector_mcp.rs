@@ -191,6 +191,7 @@ const EXCLUDED: &[&str] = &[
     "mcp.add",
     "mcp.connect",
     "mcp.disconnect",
+    "mcp.resource.catalog",
     "integration.switches.get",
     "integration.switches.set",
     "agent.settings.get",
@@ -268,6 +269,7 @@ const EXCLUDED: &[&str] = &[
     "session.guardrail.request.retry",
     "session.interaction.capabilities",
     "session.interaction.control",
+    "session.interaction.detail",
     "session.interaction.preview",
     "session.interaction.resume",
     "session.interaction.status",
@@ -673,14 +675,14 @@ fn bound_operations_and_exclusions_partition_the_relay_allowlist() {
     assert!(bound.is_disjoint(&excluded));
     assert_eq!(bound.len(), 68);
     let partition = bound.union(&excluded).copied().collect::<BTreeSet<_>>();
-    assert_eq!(relay.len(), 160);
+    assert_eq!(relay.len(), 164);
     assert_eq!(partition, relay);
     let remote = OPERATION_IDS_BY_ROLE
         .iter()
         .find(|(role, _)| *role == v5::PeerRole::RemoteClient as i32)
         .unwrap()
         .1;
-    assert_eq!(remote.len(), 164);
+    assert_eq!(remote.len(), 168);
     for (name, id) in [
         ("remote.mcp.get", 3054),
         ("remote.mcp.set", 3055),

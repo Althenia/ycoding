@@ -1,0 +1,21 @@
+[
+  {"step": "oldest-glibc", "check": "glibc", "system": "ubuntu-23.10", "mode": "floor", "requires": [], "readings": ["ycoding-native", "ycoding-runtime", "ycoding-chrome-host"], "floor": "2.38"},
+  {"step": "oldest-glibc", "check": "version", "system": "ubuntu-23.10", "mode": "run", "requires": ["ycoding-tui {version}", "ycoding-runtime {version}"]},
+  {"step": "old-glibc-refusal", "check": "refusal", "system": "ubuntu-22.04", "mode": "glibc-2.35", "requires": ["PASS refused: install.sh on glibc 2.35 names glibc 2.38 and changes nothing", "PASS refused: ycoding update on glibc 2.35 names GLIBC_2.38 and changes nothing"]},
+  {"step": "journey-ubuntu-24.04-full", "check": "journey", "system": "ubuntu-24.04", "mode": "full", "requires": ["PASS full: removal leaves no process and keeps configuration"]},
+  {"step": "journey-ubuntu-24.04-restricted", "check": "journey", "system": "ubuntu-24.04", "mode": "restricted", "requires": ["PASS absent: removal leaves no process and keeps configuration", "PASS restricted: removal leaves no process and keeps configuration"]},
+  {"step": "journey-debian-13-full", "check": "journey", "system": "debian-13", "mode": "full", "requires": ["PASS full: removal leaves no process and keeps configuration"]},
+  {"step": "journey-debian-13-restricted", "check": "journey", "system": "debian-13", "mode": "restricted", "requires": ["PASS absent: removal leaves no process and keeps configuration", "PASS restricted: removal leaves no process and keeps configuration"]},
+  {"step": "browser-ubuntu-24.04", "check": "browser", "system": "ubuntu-24.04", "mode": "workspace", "requires": ["PASS browser: local Web app and local relay, built from the release source; the hosted ones were not tested"], "statement": "local Web app and local relay, built from the release source; the hosted ones were not tested"},
+  {"step": "browser-debian-13", "check": "browser", "system": "debian-13", "mode": "workspace", "requires": ["PASS browser: local Web app and local relay, built from the release source; the hosted ones were not tested"], "statement": "local Web app and local relay, built from the release source; the hosted ones were not tested"},
+  {"step": "sandbox-ubuntu-24.04-qemu", "check": "sandbox", "system": "ubuntu-24.04", "mode": "qemu", "journey": "journey-ubuntu-24.04-full", "journeyProves": true, "requires": ["PASS full: a command runs inside bubblewrap and cannot write outside the workspace"]},
+  {"step": "sandbox-debian-13-qemu", "check": "sandbox", "system": "debian-13", "mode": "qemu", "journey": "journey-debian-13-full", "requires": ["PASS full: a command runs inside bubblewrap and cannot write outside the workspace"]},
+  {"step": "suite-ubuntu-24.04-store", "check": "suite", "system": "ubuntu-24.04", "mode": "store", "requires": []},
+  {"step": "suite-ubuntu-24.04-core", "check": "suite", "system": "ubuntu-24.04", "mode": "core", "requires": []},
+  {"step": "suite-ubuntu-24.04-runtime", "check": "suite", "system": "ubuntu-24.04", "mode": "runtime", "requires": []},
+  {"step": "suite-ubuntu-24.04-tui", "check": "suite", "system": "ubuntu-24.04", "mode": "tui", "requires": []},
+  {"step": "suite-debian-13-store", "check": "suite", "system": "debian-13", "mode": "store", "requires": []},
+  {"step": "suite-debian-13-core", "check": "suite", "system": "debian-13", "mode": "core", "requires": []},
+  {"step": "suite-debian-13-runtime", "check": "suite", "system": "debian-13", "mode": "runtime", "requires": []},
+  {"step": "suite-debian-13-tui", "check": "suite", "system": "debian-13", "mode": "tui", "requires": []}
+]

@@ -1,5 +1,5 @@
 use crate::{
-    convert,
+    Locations, convert,
     dispatch::{Failure, Invocation},
     ids, platform_services,
 };
@@ -58,29 +58,61 @@ pub async fn recent(
     invocation: Invocation,
     request: v5::IncidentRecentRequest,
 ) -> Result<v5::IncidentRecentResult, Failure> {
-    let data = invocation
-        .core()?
+    let core = invocation.core()?;
+    let data = core
         .incidents
-        .recent(RecentInput {
-            provider: provider::Id(convert::domain(&request.query.provider)?),
-            model: convert::domain(&request.query.model)?,
-            agent: request
-                .query
-                .agent
-                .as_ref()
-                .map(convert::domain)
-                .transpose()?,
-            limit: request.query.limit.map(integer).transpose()?,
-        })
+        .recent(
+            RecentInput {
+                provider: provider::Id(convert::domain(&request.query.provider)?),
+                model: convert::domain(&request.query.model)?,
+                agent: request
+                    .query
+                    .agent
+                    .as_ref()
+                    .map(convert::domain)
+                    .transpose()?,
+                limit: request.query.limit.map(integer).transpose()?,
+            },
+            |target| waiting(core.locations.clone(), target),
+        )
         .await
         .map_err(failure)?;
     Ok(v5::IncidentRecentResult {
         data: v5::ModelIncidentRecent {
             items: v5::ModelIncidentRecentItems {
-                items: data.items.iter().map(wire_item).collect::<Result<_, _>>()?,
+                items: data
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let mut wire = wire_item(item)?;
+                        if !invocation.additions(request.additions) {
+                            wire.retry = None;
+                        }
+                        Ok::<_, Failure>(wire)
+                    })
+                    .collect::<Result<_, _>>()?,
             },
         },
     })
+}
+
+async fn waiting(locations: Locations, target: model_incident::Retry) -> bool {
+    let Ok(sets) = locations.session_policy_sets(&target.session_id).await else {
+        return false;
+    };
+    let guardrails = sets
+        .iter()
+        .map(|set| set.guardrails.clone())
+        .collect::<Vec<_>>();
+    ycoding_core::exec::spawn_read_blocking(move || {
+        guardrails.iter().any(|guardrails| {
+            guardrails
+                .request_snapshot(&target.session_id, &target.request_id)
+                .is_ok_and(|request| request.is_some())
+        })
+    })
+    .await
+    .unwrap_or(false)
 }
 
 pub async fn guidance_get(
@@ -194,6 +226,16 @@ fn wire_item(item: &model_incident::Item) -> Result<v5::ModelIncidentItem, Failu
                 Some("decision-model") => Ok(1),
                 Some("client") => Ok(3),
                 _ => Err(unrepresentable()),
+            })
+            .transpose()?,
+        retry: item
+            .retry
+            .as_ref()
+            .map(|target| {
+                Ok::<_, Failure>(v5::ModelIncidentItemRetry {
+                    session_id: convert::wire(target.session_id.as_lossless()),
+                    request_id: convert::identity(&target.request_id)?,
+                })
             })
             .transpose()?,
     })

@@ -372,26 +372,20 @@ fn the_tool_contract_declares_optional_grade_and_grades_and_documents_them() {
         assert!(description.contains(expected), "{expected}");
     }
     let input = stringify_json(contract.get(&"inputSchema".into()).unwrap());
-    assert!(
-        input.contains(r#""grade":{"anyOf":[{"type":"boolean"},{"type":"null"}]}"#),
+    assert_eq!(
+        input.matches(r#""grade":{"type":"boolean"}"#).count(),
+        1,
         "{input}"
     );
-    assert_eq!(input.matches(r#""grade":"#).count(), 1, "{input}");
     let output = stringify_json(contract.get(&"outputSchema".into()).unwrap());
-    assert!(
-        output.contains(r#""grades":{"anyOf":[{"type":"array""#),
+    assert_eq!(
+        output.matches(r#""grades":{"type":"array""#).count(),
+        1,
         "{output}"
     );
-    assert!(output.contains("500"), "{output}");
-    let required = output
-        .split(r#""required":["name","type","answer","choice","score","confidence"]"#)
-        .count();
-    assert_eq!(required, 2, "{output}");
-    assert!(
-        !output.contains(
-            r#""required":["name","type","answer","choice","score","confidence","grades"]"#
-        )
-    );
+    assert!(output.contains(r#""maxLength":500"#), "{output}");
+    let graded = r#""required":["name","type","answer","choice","score","confidence","grades"]"#;
+    assert_eq!(output.matches(graded).count(), 1, "{output}");
 }
 
 #[test]

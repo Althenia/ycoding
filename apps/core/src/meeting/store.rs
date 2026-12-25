@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
-use ycoding_schema::{JsonValue, LosslessString, parse_json, stringify_json};
+use ycoding_schema::{JsonValue, LosslessString, meeting::Phase, parse_json, stringify_json};
 use ycoding_store::meeting::{self as records, MeetingStore};
 use ycoding_store::{Client, Metadata, Snapshot, Write};
 
@@ -29,6 +29,44 @@ pub enum Change {
     Keep,
     Set(String),
     Clear,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureMeeting {
+    pub meeting_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub phase: Phase,
+    pub paused: bool,
+    pub revision: u64,
+}
+
+fn capture_row(row: &Value) -> bool {
+    !row["engineeringSessionID"].is_string()
+}
+
+fn capture_view(row: &Value, armed: bool, recording: Option<&str>) -> CaptureMeeting {
+    let field = |name: &str| row[name].as_str().unwrap_or_default().to_owned();
+    let meeting_id = field("id");
+    let live = recording == Some(meeting_id.as_str());
+    let phase = match row["status"].as_str() {
+        Some("ready") if armed => Phase::Ready,
+        Some("recording") if live => Phase::Listening,
+        Some("stopping") if live => Phase::Leaving,
+        Some("starting" | "ready" | "recording" | "stopping" | "interrupted") => {
+            Phase::Reconnecting
+        }
+        _ => Phase::Left,
+    };
+    CaptureMeeting {
+        session_id: field("sessionID"),
+        title: field("title"),
+        phase,
+        paused: false,
+        revision: chrono::DateTime::parse_from_rfc3339(&field("updatedAt"))
+            .map_or(0, |time| time.timestamp_millis().max(0) as u64),
+        meeting_id,
+    }
 }
 
 type Put = fn(&mut Write<'_>, &JsonValue) -> Result<(), ycoding_store::Error>;
@@ -129,6 +167,35 @@ impl MeetingDatabase {
             .transpose()
     }
 
+    pub fn capture_meeting(
+        &self,
+        id: &str,
+        armed: bool,
+        recording: Option<&str>,
+    ) -> Result<Option<CaptureMeeting>, StoreError> {
+        Ok(self
+            .get_meeting(id)?
+            .filter(capture_row)
+            .map(|row| capture_view(&row, armed, recording)))
+    }
+
+    pub fn running_capture(
+        &self,
+        armed: bool,
+        recording: Option<&str>,
+    ) -> Result<Option<CaptureMeeting>, StoreError> {
+        if let Some(active) = recording {
+            return self.capture_meeting(active, armed, recording);
+        }
+        Ok(self
+            .list_meetings("", 9_007_199_254_740_991)?
+            .into_iter()
+            .filter(capture_row)
+            .max_by(|a, b| a["createdAt"].as_str().cmp(&b["createdAt"].as_str()))
+            .map(|row| capture_view(&row, armed, None))
+            .filter(|meeting| meeting.phase != Phase::Left))
+    }
+
     pub fn list_meetings(&self, query: &str, limit: u64) -> Result<Vec<Value>, StoreError> {
         records::list_meetings(&self.client()?.snapshot()?, query, limit)?
             .iter()
@@ -188,8 +255,32 @@ impl MeetingDatabase {
         from_store(&updated)
     }
 
+    pub async fn set_meet(&self, id: &str, code: Option<&str>) -> Result<(), StoreError> {
+        let patch = code
+            .map(|code| {
+                to_store(&serde_json::json!({
+                    "meet": { "code": code, "url": format!("https://meet.google.com/{code}") }
+                }))
+            })
+            .transpose()?;
+        let key = LosslessString::from(id);
+        let now = now();
+        self.write(move |tx| match patch {
+            Some(patch) => records::update_meeting(tx, &key, &patch, &now),
+            None => records::clear_optional_fields(tx, &key, &["meet"], &now),
+        })
+        .await?;
+        Ok(())
+    }
+
     pub async fn put_segment(&self, segment: &Value) -> Result<(), StoreError> {
         self.put(records::put_segment, segment).await
+    }
+
+    pub async fn append_segment(&self, segment: &Value) -> Result<records::Appended, StoreError> {
+        let segment = to_store(segment)?;
+        self.write(move |tx| records::append_segment(tx, &segment))
+            .await
     }
 
     pub fn segments(&self, id: &str, after: i64, limit: u64) -> Result<Vec<Value>, StoreError> {

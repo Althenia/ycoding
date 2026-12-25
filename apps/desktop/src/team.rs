@@ -393,6 +393,20 @@ pub fn is_child_active(status: &str) -> bool {
     )
 }
 
+pub fn running_unlisted(reply: &Value) -> bool {
+    reply["running_truncated"]
+        .as_bool()
+        .unwrap_or(reply["truncated"] == true)
+}
+
+pub fn count_label(count: usize, partial: bool) -> String {
+    if partial {
+        format!("{count}+")
+    } else {
+        count.to_string()
+    }
+}
+
 pub fn is_shell_running(status: &str) -> bool {
     matches!(status, "running" | "starting")
 }

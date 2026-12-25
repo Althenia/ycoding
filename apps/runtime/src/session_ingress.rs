@@ -483,26 +483,41 @@ async fn compact(
         .as_ref()
         .map(convert::domain)
         .transpose()?;
-    let result = services
-        .runner
-        .compact(&id, job_id)
-        .await
-        .map_err(|error| match error {
-            IngressError::Compaction(error) => Failure::Conflict(format!(
-                "Compaction job ID conflicts with an existing durable record: {}{error}",
-                requested
-                    .as_ref()
-                    .map(|id: &LosslessString| format!("{}: ", convert::readable(id)))
-                    .unwrap_or_default()
-            )),
-            error => failure(error),
-        })?;
-    Ok(v5::SessionCompactResult {
-        data: compaction_result(&result)?,
-    })
+    let compacted = if request.payload.return_on_admission == Some(true) {
+        services
+            .runner
+            .compact_admitted(&id, job_id)
+            .await
+            .map(|(requested, job)| (Some(requested), job))
+    } else {
+        services
+            .runner
+            .compact(&id, job_id)
+            .await
+            .map(|job| (None, job))
+    };
+    let asked = request.payload.id.clone();
+    let (admitted, result) = compacted.map_err(|error| match error {
+        IngressError::Compaction(error) => Failure::Conflict(format!(
+            "Compaction job ID conflicts with an existing durable record: {}{error}",
+            requested
+                .as_ref()
+                .map(|id: &LosslessString| format!("{}: ", convert::readable(id)))
+                .unwrap_or_default()
+        )),
+        error => failure(error),
+    })?;
+    let mut data = compaction_result(&result, admitted.as_ref())?;
+    if let Some(asked) = asked.filter(|_| admitted.is_none()) {
+        data.id = asked;
+    }
+    Ok(v5::SessionCompactResult { data })
 }
 
-fn compaction_result(job: &Job) -> Result<v5::SessionCompactionResult, Failure> {
+fn compaction_result(
+    job: &Job,
+    request: Option<&session_compaction::Id>,
+) -> Result<v5::SessionCompactionResult, Failure> {
     let failure = job
         .error_code
         .as_ref()
@@ -532,9 +547,7 @@ fn compaction_result(job: &Job) -> Result<v5::SessionCompactionResult, Failure> 
         session_id: convert::wire(&job.session_id),
         trigger: match job.trigger.as_str() {
             Some("manual") => 4,
-            Some("consider") => 1,
-            Some("advised") => 2,
-            Some("mandatory") => 3,
+            Some("mandatory" | "consider" | "advised") => 3,
             _ => {
                 return Err(Failure::Unavailable(
                     "Compaction trigger is not representable".into(),
@@ -544,6 +557,8 @@ fn compaction_result(job: &Job) -> Result<v5::SessionCompactionResult, Failure> 
         status: match job.status.as_str() {
             Some("ended") => 1,
             Some("failed") => 2,
+            Some("pending") if request.is_some() => 3,
+            Some("running") if request.is_some() => 4,
             _ => return Err(Failure::Unavailable("Compaction has not settled".into())),
         },
         requested_through: v5::SessionCompactionBoundary {
@@ -552,6 +567,7 @@ fn compaction_result(job: &Job) -> Result<v5::SessionCompactionResult, Failure> 
         },
         time_created: job.time_created as f64,
         failure,
+        request_id: request.map(convert::identity).transpose()?,
     })
 }
 
@@ -588,7 +604,7 @@ async fn switch_agent(
 ) -> Result<v5::SessionSwitchAgentResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
     let (_location, _, services) = services(&invocation, &id).await?;
-    services
+    let replaced_missing = services
         .runner
         .switch_agent(&id, &convert::domain(&request.payload.agent)?)
         .await
@@ -596,6 +612,9 @@ async fn switch_agent(
     let core = invocation.core()?;
     let _ = core.execution.interrupt(&id).await;
     core.locations.cancel_session(&id).await?;
+    if replaced_missing {
+        let _ = core.execution.wake(&id);
+    }
     Ok(v5::SessionSwitchAgentResult { data: v5::Empty {} })
 }
 

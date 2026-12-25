@@ -124,6 +124,15 @@ pub enum ComposerAction {
 }
 
 #[derive(Clone, Default)]
+struct Origin {
+    backend: Option<String>,
+    session_id: String,
+    directory: Option<String>,
+    model: Option<ModelChoice>,
+    autonomy: Option<crate::ui::Autonomy>,
+}
+
+#[derive(Clone, Default)]
 pub struct DraftEditor {
     pub(crate) evidence: Vec<crate::atelier::Pin>,
     text: String,
@@ -134,6 +143,8 @@ pub struct DraftEditor {
     pub model: Option<(u64, Option<String>, ModelChoice)>,
     pub autonomy: Option<crate::ui::Autonomy>,
     awaiting: Option<(String, u64)>,
+    pub(crate) kept: Vec<String>,
+    origin: Option<Origin>,
     restored: Option<(String, std::sync::Arc<crate::session_tools::UndoDraft>)>,
 }
 
@@ -309,6 +320,96 @@ impl DraftEditor {
     }
 
     #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn from_unsent(message: crate::unsent::Unsent) -> Self {
+        let mut text = message.text;
+        for picture in message
+            .pictures
+            .iter()
+            .filter(|picture| !picture.png.is_empty())
+        {
+            if !text.contains(&picture.marker) {
+                text.push_str(&picture.marker);
+            }
+        }
+        if !message.lost.is_empty() {
+            text = format!("{text}\n\nNot restored: {}", message.lost.join(", "));
+        }
+        let new_chat = message.session.is_none();
+        Self {
+            kept: vec![message.id],
+            directory: message.directory.clone().filter(|_| new_chat),
+            origin: Some(Origin {
+                backend: message.backend,
+                session_id: message.session_id,
+                directory: message.directory,
+                model: message.model,
+                autonomy: message.autonomy,
+            }),
+            text,
+            picks: message.picks,
+            pastes: message.pastes,
+            images: message
+                .pictures
+                .into_iter()
+                .filter(|picture| !picture.png.is_empty())
+                .map(|picture| crate::ui::DraftImage {
+                    marker: picture.marker,
+                    png: picture.png.into(),
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn written_in(&self) -> Option<String> {
+        self.origin.as_ref()?.directory.clone()
+    }
+
+    pub(crate) fn to_unsent(&self, id: String, session: Option<String>) -> crate::unsent::Unsent {
+        let mut lost = Vec::new();
+        if !self.evidence.is_empty() {
+            lost.push("evidence references".to_owned());
+        }
+        if self.restored.is_some() {
+            lost.push("files from the undone message".to_owned());
+        }
+        let origin = self.origin.as_ref();
+        let new_chat = session.is_none();
+        crate::unsent::Unsent {
+            id,
+            session_id: session
+                .clone()
+                .or_else(|| origin.map(|origin| origin.session_id.clone()))
+                .unwrap_or_default(),
+            session,
+            backend: origin.and_then(|origin| origin.backend.clone()),
+            directory: self.directory.clone().filter(|_| new_chat),
+            model: self
+                .model
+                .as_ref()
+                .map(|(_, _, choice)| choice.clone())
+                .or_else(|| self.kept_model().cloned()),
+            autonomy: self
+                .autonomy
+                .or_else(|| origin.and_then(|origin| origin.autonomy)),
+            absorbed: Vec::new(),
+            moved: None,
+            refused: true,
+            answers: false,
+            text: self.text.clone(),
+            picks: self.picks.clone(),
+            pastes: self.pastes.clone(),
+            pictures: self
+                .images
+                .iter()
+                .map(crate::unsent::Picture::new)
+                .collect(),
+            lost,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn restore_refused(&mut self, refused: Self, after: usize) -> usize {
         let mut earlier = self.clone();
         earlier.edit(self.text[..after].to_owned());
@@ -350,6 +451,12 @@ impl DraftEditor {
             text = text.replace(&paste.label, &free);
             paste.label = free;
         }
+        for id in later.kept {
+            if !self.kept.contains(&id) {
+                self.kept.push(id);
+            }
+        }
+        self.origin = later.origin.or(self.origin);
         self.text = [std::mem::take(&mut self.text), text]
             .into_iter()
             .filter(|part| !part.is_empty())
@@ -369,6 +476,26 @@ impl DraftEditor {
         self.restored = self.restored.or(later.restored);
         self.awaiting = None;
         self
+    }
+
+    pub(crate) fn kept_model(&self) -> Option<&ModelChoice> {
+        self.origin
+            .as_ref()
+            .filter(|origin| origin.directory == self.directory)
+            .and_then(|origin| origin.model.as_ref())
+    }
+
+    pub(crate) fn unsendable(&self) -> bool {
+        crate::ui::blank_message(&self.text, self.images.len())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn blank(&self) -> bool {
+        self.unsendable()
+            && self.picks.is_empty()
+            && self.pastes.is_empty()
+            && self.evidence.is_empty()
+            && self.restored.is_none()
     }
 
     pub fn restore(&mut self, text: String, picks: Vec<MentionPick>) {
@@ -469,6 +596,7 @@ impl DraftEditor {
             self.pastes.clear();
             self.awaiting = None;
             self.restored = None;
+            self.origin = None;
         }
     }
 
@@ -530,7 +658,21 @@ impl DraftEditor {
         false
     }
 
+    fn follow_taken_ids(&mut self) {
+        let mut followed = Vec::with_capacity(self.kept.len());
+        for mut id in std::mem::take(&mut self.kept) {
+            while let Some(next) = crate::unsent::successor(&id) {
+                id = next;
+            }
+            if !followed.contains(&id) {
+                followed.push(id);
+            }
+        }
+        self.kept = followed;
+    }
+
     pub fn sync(&mut self, state: &State) {
+        self.follow_taken_ids();
         if let Some((text, ticket)) = &self.awaiting
             && state.session_action.completed == *ticket
         {
@@ -556,7 +698,7 @@ impl DraftEditor {
     }
 
     pub fn action(&self, state: &State) -> ComposerAction {
-        if !self.text.trim().is_empty() {
+        if !self.unsendable() {
             return ComposerAction::Send;
         }
         if state.chat.session.as_ref().is_some_and(|s| s.running)
@@ -573,7 +715,7 @@ impl DraftEditor {
         revert: Option<String>,
         ids: impl FnOnce() -> DraftIds,
     ) -> Option<Intent> {
-        if self.text.trim().is_empty()
+        if self.unsendable()
             || (!self.evidence.is_empty() && self.text.trim_start().starts_with('/'))
             || self.goal().is_some()
             || matches!(composer_slash(&self.text, &[]), SlashAction::Local { .. })
@@ -583,6 +725,10 @@ impl DraftEditor {
         let revision = state.connection.revision();
         let text = self.with_evidence(state)?;
         let mut ids = ids();
+        self.follow_taken_ids();
+        if let Some(kept) = self.kept.first() {
+            ids.message_id.clone_from(kept);
+        }
         let existing_session = state.chat.selected_session.as_deref().or_else(|| {
             state
                 .chat
@@ -618,12 +764,17 @@ impl DraftEditor {
                 }
                 Some(_) if revision.is_some() => return None,
                 Some((_, _, choice)) => Some(choice.clone()),
-                None => None,
+                None => self.kept_model().cloned(),
             };
+            if let Some(origin) = self.origin.as_ref().filter(|o| !o.session_id.is_empty()) {
+                ids.session_id.clone_from(&origin.session_id);
+            }
             DraftTarget::New {
                 directory,
                 model,
-                autonomy: self.autonomy,
+                autonomy: self
+                    .autonomy
+                    .or_else(|| self.origin.as_ref().and_then(|origin| origin.autonomy)),
             }
         };
         let restored = self
@@ -655,6 +806,8 @@ impl DraftEditor {
         self.picks.clear();
         self.images.clear();
         self.pastes.clear();
+        self.kept.clear();
+        self.origin = None;
         self.awaiting = None;
         self.restored = None;
         self.model = None;
@@ -1745,6 +1898,20 @@ pub(crate) struct ToolItem {
     pub copy_text: String,
 }
 
+impl ToolItem {
+    pub(crate) fn card_structured(&self) -> Option<&str> {
+        let shell_output = self.output.is_some()
+            && self.display_name == safe_text(&format_tool_name("shell", None).0);
+        self.structured.as_deref().filter(|_| !shell_output)
+    }
+}
+
+const AGENT_INSTRUCTION: &str = "You will be notified automatically when the command finishes. DO NOT sleep, poll, or proactively check on its progress.";
+
+fn without_agent_instruction(text: &str) -> String {
+    text.replace(AGENT_INSTRUCTION, "").trim_end().to_owned()
+}
+
 fn restates_content(result: &str, content: &[String]) -> bool {
     let shown = |text: &str| content.iter().any(|item| item.trim() == text.trim());
     shown(result)
@@ -1784,15 +1951,16 @@ pub(crate) fn build_tool_item(part: &crate::ui::MessagePart) -> Option<ToolItem>
     });
     let mut output_sections = Vec::new();
     for item in content {
+        let item = without_agent_instruction(item);
         if !item.trim().is_empty() {
-            output_sections.push(bounded_transcript_text(item));
+            output_sections.push(bounded_transcript_text(&item));
         }
     }
     if let Some(res) = result
         && !res.trim().is_empty()
         && !restates_content(res, content)
     {
-        output_sections.push(bounded_transcript_text(res));
+        output_sections.push(bounded_transcript_text(&without_agent_instruction(res)));
     }
     let output = (!output_sections.is_empty()).then(|| output_sections.join("\n\n"));
     let structured = structured
@@ -1812,7 +1980,10 @@ pub(crate) fn build_tool_item(part: &crate::ui::MessagePart) -> Option<ToolItem>
     if let Some(out) = &output {
         copy_parts.push(out.clone());
     }
-    if let Some(strct) = &structured {
+    if let Some(strct) = structured
+        .as_ref()
+        .filter(|_| name != "shell" || output.is_none())
+    {
         copy_parts.push(format!("Structured:\n```json\n{strct}\n```"));
     }
     if let Some(err) = &error {
@@ -1928,18 +2099,18 @@ pub(crate) fn message_markdown(message: &crate::ui::Message) -> String {
         .join("\n\n")
 }
 
-pub(crate) fn transcript_markdown(messages: &[crate::ui::Message]) -> String {
-    messages
-        .iter()
-        .filter_map(|message| {
-            let body = message_markdown(message);
-            if body.trim().is_empty() {
-                return None;
-            }
-            Some(format!("## {}\n\n{}", safe_text(&message.author), body))
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n---\n\n")
+pub(crate) fn append_transcript_markdown(markdown: &mut String, message: &crate::ui::Message) {
+    let body = message_markdown(message);
+    if body.trim().is_empty() {
+        return;
+    }
+    if !markdown.is_empty() {
+        markdown.push_str("\n\n---\n\n");
+    }
+    markdown.push_str("## ");
+    markdown.push_str(&safe_text(&message.author));
+    markdown.push_str("\n\n");
+    markdown.push_str(&body);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1997,41 +2168,7 @@ fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<Stri
         }
         MessagePart::Tool { .. } => build_tool_item(part)?.copy_text,
         MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
-        MessagePart::Compaction(compaction) => compaction_summary(compaction),
     })
-}
-
-pub(crate) fn compact_token_count(tokens: u64) -> String {
-    if tokens < 1_000 {
-        tokens.to_string()
-    } else {
-        format!("{}k", (tokens + 500) / 1_000)
-    }
-}
-
-pub(crate) fn compaction_summary(compaction: &crate::ui::Compaction) -> String {
-    match compaction.status.as_str() {
-        "pending" => "~ compaction pending".into(),
-        "running" => match compaction.trigger.as_deref() {
-            Some(trigger) => format!("~ compacting · {}", safe_text(trigger)),
-            None => "~ compacting".into(),
-        },
-        "completed" => match compaction.metrics {
-            Some(metrics) => format!(
-                "~ compacted · {} items excluded · {} → {} tokens",
-                metrics.excluded_messages,
-                compact_token_count(metrics.input_tokens),
-                compact_token_count(metrics.retained_tokens),
-            ),
-            None => "~ compacted".into(),
-        },
-        "failed" => match compaction.failure_code.as_deref() {
-            Some("cancelled") => "~ compaction cancelled".into(),
-            Some("superseded") => "~ compaction superseded".into(),
-            _ => "~ compaction failed".into(),
-        },
-        _ => String::new(),
-    }
 }
 
 fn bounded_transcript_text(text: &str) -> String {
@@ -2118,9 +2255,6 @@ pub(crate) fn transcript_blocks(
     presentation: crate::presentation::Presentation,
 ) -> Vec<TranscriptBlock> {
     use crate::ui::MessagePart;
-    if message.compaction().is_some() {
-        return Vec::new();
-    }
     if message.parts.is_empty() {
         return vec![TranscriptBlock::Text {
             index: 0,
@@ -2141,7 +2275,7 @@ pub(crate) fn transcript_blocks(
         .filter(|(_, part)| match part {
             MessagePart::Text(text) | MessagePart::Reply { text, .. } => !text.trim().is_empty(),
             MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
-            MessagePart::Compaction(_) | MessagePart::Unanswered => false,
+            MessagePart::Unanswered => false,
             _ => true,
         })
         .collect::<Vec<_>>();
@@ -2225,6 +2359,22 @@ pub(crate) fn transcript_blocks(
         }
     }
     blocks
+}
+
+pub(crate) fn bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024. * 1024.))
+    } else {
+        format!("{:.2} GiB", bytes as f64 / (1024. * 1024. * 1024.))
+    }
+}
+
+pub fn folder_label(path: &str) -> String {
+    format!("{}/", safe_text(path.trim_end_matches('/')))
 }
 
 pub fn safe_text(text: &str) -> String {
@@ -2648,7 +2798,7 @@ pub(crate) fn unanswered(
         && messages
             .iter()
             .rev()
-            .find(|row| !row.from_user && row.compaction().is_none())
+            .find(|row| !row.from_user)
             .is_some_and(|row| row.id == message.id)
         && !messages.iter().any(|row| row.streaming)
         && state
@@ -2712,7 +2862,7 @@ pub fn reply_footer(
     let latest = messages
         .iter()
         .rev()
-        .find(|row| !row.from_user && row.compaction().is_none() && !only_silence(row))
+        .find(|row| !row.from_user && !only_silence(row))
         .is_some_and(|row| row.id == message.id);
     let busy = state.chat.session.as_ref().is_some_and(|row| row.running)
         || messages.iter().any(|row| row.streaming);
@@ -3092,6 +3242,40 @@ mod transcript_link_and_tool_tests {
     }
 
     #[test]
+    fn a_background_shell_shows_no_agent_instruction_and_no_status_json() {
+        let part = crate::ui::MessagePart::Tool {
+            id: "call_1".into(),
+            name: "shell".into(),
+            status: "completed".into(),
+            input: String::new(),
+            content: vec![
+                "The command was moved to the background.".into(),
+                AGENT_INSTRUCTION.into(),
+            ],
+            executed: None,
+            time: crate::ui::ToolTime::default(),
+            structured: Some("{\n  \"background\": true\n}".into()),
+            result: None,
+            error: None,
+        };
+        let item = build_tool_item(&part).unwrap();
+        assert_eq!(
+            item.output.as_deref(),
+            Some("The command was moved to the background.")
+        );
+        assert!(
+            !item.copy_text.contains("DO NOT sleep"),
+            "{}",
+            item.copy_text
+        );
+        assert!(
+            !item.copy_text.contains("\"background\""),
+            "{}",
+            item.copy_text
+        );
+    }
+
+    #[test]
     fn a_result_that_restates_the_tool_content_is_shown_once() {
         let mut part = tool("shell", None);
         let crate::ui::MessagePart::Tool {
@@ -3395,5 +3579,71 @@ mod transcript_link_and_tool_tests {
                 "expected {change:?} to bypass uncertain lockout"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod taken_id_tests {
+    use super::*;
+
+    #[test]
+    fn a_draft_whose_id_another_owner_holds_leaves_under_the_next_id() {
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-taken-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::unsent::Store::beside(&root.join("preferences.json"));
+        let stored = crate::unsent::Unsent {
+            id: "msg_composer".into(),
+            session_id: "ses_one".into(),
+            session: Some("ses_one".into()),
+            backend: Some("own".into()),
+            directory: Some("/work".into()),
+            text: "theirs".into(),
+            ..Default::default()
+        };
+        store.keep(&stored).unwrap();
+        let before = std::fs::read(root.join("unsent/msg_composer.json")).unwrap();
+        let mut ours = stored.clone();
+        ours.backend = Some("other".into());
+        ours.text = "ours".into();
+        let mut draft = DraftEditor::from_unsent(ours.clone());
+        assert!(store.keep(&ours).is_err());
+        draft.kept.push("msg_composer".into());
+        let mut state = State::default();
+        state.chat.selected_session = Some("ses_one".into());
+        let mut synced = draft.clone();
+        synced.sync(&state);
+        assert_eq!(synced.kept, ["msg_composer_2"]);
+        let Some(Intent::Send(sent)) = draft.send(&state, None, || DraftIds {
+            session_id: "ses_fresh".into(),
+            message_id: "msg_fresh".into(),
+        }) else {
+            panic!("the draft was not sent");
+        };
+        assert_eq!(sent.ids.message_id, "msg_composer_2");
+        assert_eq!(sent.text, "ours");
+        assert_eq!(
+            std::fs::read(root.join("unsent/msg_composer.json")).unwrap(),
+            before
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod folder_label_tests {
+    use super::folder_label;
+
+    #[test]
+    fn a_folder_ends_with_one_slash_however_it_was_sent() {
+        assert_eq!(folder_label("docs"), "docs/");
+        assert_eq!(folder_label("docs/"), "docs/");
+        assert_eq!(folder_label("src/app/"), "src/app/");
     }
 }

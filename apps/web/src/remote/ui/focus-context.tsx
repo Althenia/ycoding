@@ -1,17 +1,19 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, onMount, type JSX } from "solid-js"
 import { Collapsible } from "../../ui/collapsible"
 import { Icon } from "../../ui/icon"
+import { RemoteLimits } from "@ycoding-ai/remote"
 import { usageURL } from "../alert"
 import { approvalWord, executionModeWord } from "../autonomy"
 import { useRemote } from "../context"
 import { createRemoteQuery } from "../query"
 import { contextBreakdownCategories, contextWindowDisplay, createSessionView, modelLabel, type ContextPoint } from "../projection"
 import { GuardrailDecisionRows } from "./decision-grades"
-import { arcDashLength, buildContextCategories, buildContextTurns, buildEmptyContextCategories, buildMeasuredSegments, buildRingArcs, compactTokens, formatDeltaTokens, parseScreenNumber, resolveContextSource, childContextNotice } from "./focus-context-model"
+import { arcDashLength, buildContextCategories, buildContextTurns, buildEmptyContextCategories, buildMeasuredSegments, buildRingArcs, compactTokens, formatDeltaTokens, originalHistory, parseScreenNumber, resolveContextSource, childContextNotice } from "./focus-context-model"
 import { transcriptContextMessages } from "./shell-model"
 import { sessionCostText } from "./status-footer-model"
 import { costCoverage, inclusiveCostText } from "./usage-accounting"
 import { zonedTime } from "./usage-model"
+import { readableSessionTitle } from "./team-model"
 import "./focus-context.css"
 
 const count = (value: number) => value.toLocaleString("en-US")
@@ -98,6 +100,8 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
     }
   })
 
+  createEffect(() => { if (state().activeSessionID !== undefined && parentView()?.watermark !== undefined) void remote.store.loadCompactions() })
+
   const activeChild = () => {
     const current = sourceResolution()
     if (current.kind !== "child") return undefined
@@ -157,6 +161,7 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
   const history = createMemo(() => activeView()?.contextHistory ?? [])
   const chart = createMemo(() => contextHistoryChart(history()))
   const compactionHistory = () => isChildSource() ? undefined : parentView()?.compactionHistory
+  const compactionBrowse = () => isChildSource() ? undefined : parentView()?.compactionBrowse
   const turnChart = createMemo(() => buildContextTurns(history(), compactionHistory()))
   const setSelectedTurn = (index: number | undefined) => pickTurn(index === undefined ? undefined : history()[index])
   const activeTurnIndex = createMemo(() => {
@@ -364,8 +369,8 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
               setSelectedTurn(undefined)
             }}
           >
-            <option value="">{parentView()?.title || "Current session"}</option>
-            <For each={tasks()}>{task => <option value={task.sessionID}>{task.description}</option>}</For>
+            <option value="">{parentView()?.title ? readableSessionTitle(parentView()?.title) : "Current session"}</option>
+            <For each={tasks()}>{task => <option value={task.sessionID}>{readableSessionTitle(task.description)}</option>}</For>
           </select>
           <Show when={isChildSource()}>
             <span class="focus-meta">Agent</span>
@@ -540,8 +545,8 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
           <div class="focus-context__compaction-detail" role="status">
             <strong>Compaction</strong>
             {detail().beforeTokens !== undefined && detail().afterTokens !== undefined
-              ? ` · ${compactTokens(detail().beforeTokens!)} → ${compactTokens(detail().afterTokens!)} (${formatDeltaTokens(detail().deltaTokens ?? 0)})`
-              : " · Token counts unavailable"}
+              ? `${compactTokens(detail().beforeTokens!)} → ${compactTokens(detail().afterTokens!)} (${formatDeltaTokens(detail().deltaTokens ?? 0)})`
+              : "Token counts unavailable"}
             {detail().source === "adjacent" ? " · from adjacent turns" : ""}
           </div>
         }</Show>
@@ -611,7 +616,7 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
         </div>
       </Show>
       <div class="focus-context__metrics" aria-label="Context metrics">
-        <span>Cache hit<b title={cacheHitMetric() ? undefined : "No cache hit ratio in this response"}>{cacheHitMetric() ?? "—"}</b></span>
+        <span>Cache hit<b title={cacheHitMetric() ? undefined : "No cache hit ratio in this response"}>{cacheHitMetric() ?? "not reported"}</b></span>
         <span>Session cost<b title={costMetric() ? undefined : usage()?.unavailable ? "Session usage read failed" : "No recorded cost yet"}>{costMetric() ?? "—"}</b></span>
         <a class="focus-context__metrics-link" href={state().activeDeviceID ? usageURL(state().activeDeviceID!) : "/remote/usage"}>
           Usage<Icon name="arrow-up-right" size={14} />
@@ -627,9 +632,9 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
     <section class="focus-row" aria-labelledby="focus-context-cache">
       <h3 id="focus-context-cache">Latest response cache</h3>
       <Show when={diagnostics()?.cacheRead !== undefined || diagnostics()?.cacheWrite !== undefined} fallback={<p class="focus-meta">This response did not include cache counts.</p>}>
-        <dl><Show when={diagnostics()?.cacheRead !== undefined}><div><dt>Cache read</dt><dd>{count(diagnostics()!.cacheRead!)} tokens</dd></div></Show>
-          <Show when={diagnostics()?.cacheWrite !== undefined}><div><dt>Cache write</dt><dd>{count(diagnostics()!.cacheWrite!)} tokens</dd></div></Show>
-          <Show when={diagnostics()?.hitRatio !== undefined}><div><dt>Hit ratio</dt><dd>{(diagnostics()!.hitRatio! * 100).toFixed(1)}%</dd></div></Show>
+        <dl><div><dt>Cache read</dt><dd>{diagnostics()?.cacheRead === undefined ? "not reported" : `${count(diagnostics()!.cacheRead!)} tokens`}</dd></div>
+          <div><dt>Cache write</dt><dd>{diagnostics()?.cacheWrite === undefined ? "not reported" : `${count(diagnostics()!.cacheWrite!)} tokens`}</dd></div>
+          <div><dt>Hit ratio</dt><dd>{diagnostics()?.hitRatio === undefined ? "not reported" : `${(diagnostics()!.hitRatio! * 100).toFixed(1)}%`}</dd></div>
           <div><dt>Uncached input</dt><dd>{count(diagnostics()!.uncachedInput)} tokens</dd></div>
         </dl>
       </Show>
@@ -666,7 +671,18 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
       <p>{modelLabel(contextWindow()?.model) ?? "No measured model yet"}</p><Show when={!isChildSource() && state().live?.cause}>{cause => <p role="alert">{cause().message}</p>}</Show>
       <Show when={diagnostics()}>{step => <dl><div><dt>Output</dt><dd>{count(step().output)} tokens</dd></div><div><dt>Reasoning</dt><dd>{count(step().reasoning)} tokens</dd></div></dl>}</Show>
     </Detail>
-    <Detail label="Compaction history"><For each={compactionHistory()?.data} fallback={<p>{compactionHistory() ? "No compactions." : isChildSource() ? "Compaction history is read from the parent session view." : "Compaction history has not been read yet."}</p>}>{job => <p>{job.trigger} · {job.status}{job.code ? ` · ${job.code}` : ""}{job.metrics ? ` · ${compactTokens(job.metrics.inputTokens)} → ${compactTokens(job.metrics.retainedTokens)}` : ""}</p>}</For></Detail>
+    <Detail label="Compaction history">
+      <Show when={compactionHistory()?.original}>{original => <p>{originalHistory(original())}</p>}</Show>
+      <Show when={compactionBrowse()?.page}>{page => <p class="focus-meta">Page {compactionBrowse()!.places.length + 1} · {count(page().completedBefore)} of {count(page().completedCount)} completed are on other pages</p>}</Show>
+      <Show when={compactionBrowse()?.read === "failed"}><p role="alert">These compactions could not be read.</p></Show>
+      <Show when={compactionBrowse()?.read !== undefined || compactionBrowse()?.page !== undefined || compactionHistory()?.older !== undefined || compactionHistory()?.moved}>
+        <p aria-busy={compactionBrowse()?.read === "loading"}>
+          <Show when={compactionBrowse()?.read === "failed"}><button type="button" class="button button--secondary button--small" onClick={() => void remote.store.stepCompactions(compactionBrowse()?.retry ?? "older")}>Try again</button></Show>
+          <Show when={compactionBrowse()?.read !== "failed" && (compactionBrowse()?.page === undefined || compactionBrowse()?.page?.older !== undefined)}><button type="button" class="button button--secondary button--small" disabled={compactionBrowse()?.read === "loading"} onClick={() => void remote.store.stepCompactions("older")}>{compactionBrowse()?.read === "loading" ? "Loading compactions" : "Show older compactions"}</button></Show>
+          <Show when={compactionBrowse()?.page}><button type="button" class="button button--secondary button--small" disabled={compactionBrowse()?.read === "loading"} onClick={() => void remote.store.stepCompactions("newer")}>Show newer compactions</button></Show>
+        </p>
+      </Show>
+      <For each={(compactionBrowse()?.page ?? compactionHistory())?.data} fallback={<p>{compactionHistory() ? "No compactions." : isChildSource() ? "Compaction history is read from the parent session view." : "Compaction history has not been read yet."}</p>}>{job => <p>{job.trigger} · {job.status}{job.code ? ` · ${job.code}` : ""}{job.metrics ? ` · ${compactTokens(job.metrics.inputTokens)} → ${compactTokens(job.metrics.retainedTokens)}` : ""}</p>}</For></Detail>
     <Show when={!isChildSource()}><Detail label="Guardrail decisions"><Show when={parentView()?.guardrailDecisions?.length} fallback={<p>{parentView()?.guardrailDecisions ? "No decisions." : "Guardrail decisions have not been read yet."}</p>}><GuardrailDecisionRows decisions={parentView()?.guardrailDecisions ?? []} /></Show></Detail></Show>
     <Detail label="Retained transcript messages"><For each={transcriptContextMessages(activeView()?.messages ?? [])} fallback={<p>No messages loaded.</p>}>{message => <p>{message.role} · {message.summary}</p>}</For></Detail>
     <Show when={!isChildSource()}><Detail label="Session policy"><Show when={policy()} fallback={<p>Session policy has not been read yet.</p>}>{autonomy => {

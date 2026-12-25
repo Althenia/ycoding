@@ -2,7 +2,7 @@ use maitake_sync::{Semaphore, WaitQueue};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ycoding_core::meeting::BoxFuture;
@@ -18,10 +18,10 @@ use ycoding_core::meeting::transcription::{
     ErrorKind, Health, TranscribeContext, Transcript, TranscriptionError, TranscriptionProvider,
     Translation,
 };
+use ycoding_core::ycoding_schema::meeting::Phase;
 
 const DEFAULT_MODEL: &str = "gemini-4-live-translate";
 const ALTERNATE_MODEL: &str = "gemini-4-live";
-static NEXT: AtomicU64 = AtomicU64::new(0);
 
 async fn bounded<T>(work: impl Future<Output = T>) -> T {
     ycoding_core::exec::timeout(Duration::from_secs(25), work)
@@ -124,17 +124,18 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
+        if !self.directory.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
     }
 }
 
 fn directory() -> PathBuf {
     let directory = std::env::temp_dir().join(format!(
-        "ycoding-meeting-runtime-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
+        "ycoding-meeting-runtime-{}",
+        ycoding_core::meeting::store::uuid().unwrap()
     ));
-    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::create_dir(&directory).unwrap();
     directory
 }
 
@@ -1960,4 +1961,211 @@ async fn status_reports_whether_native_system_audio_is_supported_on_this_platfor
         cfg!(target_os = "macos")
     );
     fixture.runtime.close().await.unwrap();
+}
+
+async fn armed(runtime: &Arc<MeetingRuntime>) -> String {
+    let view = runtime.control(json!({ "action": "start" })).await.unwrap();
+    view["meeting"]["id"].as_str().unwrap().to_owned()
+}
+
+fn phase(runtime: &Arc<MeetingRuntime>) -> Option<(String, Phase)> {
+    runtime
+        .capture_meeting(None)
+        .unwrap()
+        .map(|meeting| (meeting.meeting_id, meeting.phase))
+}
+
+async fn ended(runtime: &Arc<MeetingRuntime>, reason: &str) {
+    assert_eq!(
+        runtime
+            .capture(CaptureMessage::Stop {
+                capture_id: "capture".into(),
+                reason: reason.into()
+            })
+            .await
+            .unwrap(),
+        json!({ "stop": true })
+    );
+}
+
+async fn spoken(fixture: &Fixture, sequence: u64) {
+    assert_eq!(
+        fixture
+            .runtime
+            .capture(audio(sequence, sequence as f64 * 1000.0))
+            .await
+            .unwrap(),
+        json!({ "accepted": true, "duplicate": false })
+    );
+    fixture.runtime.settled().await;
+}
+
+fn talking() -> Script {
+    script(|call| async move {
+        Ok(said(
+            call.chunk.start_ms,
+            call.chunk.start_ms + 400.0,
+            "Speech",
+        ))
+    })
+}
+
+#[compio::test]
+async fn running_capture_meeting_is_none_until_one_is_started_and_gone_after_user_stop() {
+    bounded(async {
+        let fixture = fixture(talking()).await;
+        let runtime = &fixture.runtime;
+        assert_eq!(phase(runtime), None);
+        let id = armed(runtime).await;
+        assert_eq!(phase(runtime), Some((id.clone(), Phase::Ready)));
+        runtime.capture(start()).await.unwrap();
+        assert_eq!(phase(runtime), Some((id.clone(), Phase::Listening)));
+        ended(runtime, "user").await;
+        assert_eq!(phase(runtime), None);
+        assert_eq!(
+            runtime.capture_meeting(Some(&id)).unwrap().unwrap().phase,
+            Phase::Left
+        );
+        runtime.close().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn stop_sharing_keeps_the_meeting_and_retry_continues_it_with_its_transcript() {
+    bounded(async {
+        let fixture = fixture(talking()).await;
+        let runtime = &fixture.runtime;
+        let id = armed(runtime).await;
+        runtime.capture(start()).await.unwrap();
+        spoken(&fixture, 0).await;
+        ended(runtime, "track_ended").await;
+        assert_eq!(phase(runtime), Some((id.clone(), Phase::Reconnecting)));
+        assert!(!segments(&fixture, &id).is_empty());
+        ended(runtime, "delivery_unknown").await;
+        assert_eq!(phase(runtime), Some((id.clone(), Phase::Reconnecting)));
+
+        let before = segments(&fixture, &id);
+        let session = meeting(&fixture, &id)["sessionID"].clone();
+        fixture
+            .database
+            .rename_meeting(&id, "Renamed while offline")
+            .await
+            .unwrap();
+        runtime.retry_capture(&id).await.unwrap();
+        runtime.retry_capture(&id).await.unwrap();
+        let rearmed = runtime.capture_meeting(None).unwrap().unwrap();
+        assert_eq!(rearmed.title, "Renamed while offline");
+        assert_eq!(meeting(&fixture, &id)["sessionID"], session);
+        assert_eq!(segments(&fixture, &id), before);
+        assert_eq!(phase(runtime), Some((id.clone(), Phase::Ready)));
+        assert_eq!(
+            runtime.capture(start()).await.unwrap(),
+            json!({ "accepted": true })
+        );
+        assert_eq!(phase(runtime), Some((id.clone(), Phase::Listening)));
+        assert_eq!(
+            runtime.capture(audio(0, 2000.0)).await.unwrap(),
+            json!({ "accepted": true, "duplicate": false })
+        );
+        runtime.settled().await;
+        ended(runtime, "user").await;
+        assert_eq!(phase(runtime), None);
+        let after = segments(&fixture, &id);
+        assert!(after.starts_with(&before));
+        assert!(after.len() > before.len());
+        assert!(after.iter().all(|segment| segment["state"] == "final"));
+        runtime.close().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn paused_capture_meeting_transcribes_nothing_until_resumed() {
+    bounded(async {
+        let fixture = fixture(talking()).await;
+        let runtime = &fixture.runtime;
+        let id = armed(runtime).await;
+        runtime.capture(start()).await.unwrap();
+        let before = runtime.capture_meeting(None).unwrap().unwrap().revision;
+        let paused = runtime.pause_capture(&id, true).await.unwrap();
+        assert!(paused.paused);
+        assert_eq!(paused.phase, Phase::Listening);
+        assert!(paused.revision >= before);
+        spoken(&fixture, 0).await;
+        spoken(&fixture, 1).await;
+        assert!(segments(&fixture, &id).is_empty());
+
+        assert!(!runtime.pause_capture(&id, false).await.unwrap().paused);
+        spoken(&fixture, 2).await;
+        ended(runtime, "user").await;
+        runtime.settled().await;
+        let heard = segments(&fixture, &id);
+        assert!(!heard.is_empty());
+        assert!(
+            heard
+                .iter()
+                .all(|segment| segment["startMs"].as_f64().unwrap() >= 2000.0)
+        );
+        assert!(meeting(&fixture, &id)["error"].is_null());
+        assert!(runtime.pause_capture(&id, true).await.is_err());
+        runtime.close().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn capture_meeting_interrupted_by_a_restart_stays_running_and_can_be_stopped() {
+    bounded(async {
+        for recording in [false, true] {
+            let first = fixture(silent()).await;
+            let id = if recording {
+                arm(&first.runtime).await
+            } else {
+                armed(&first.runtime).await
+            };
+            first.runtime.close().await.unwrap();
+            let directory = {
+                let mut first = first;
+                std::mem::take(&mut first.directory)
+            };
+            std::fs::create_dir_all(&directory).unwrap();
+
+            let restarted = open(directory, silent(), base()).await;
+            let runtime = &restarted.runtime;
+            assert_eq!(phase(runtime), Some((id.clone(), Phase::Reconnecting)));
+            assert!(runtime.pause_capture(&id, true).await.is_err());
+            runtime.retry_capture(&id).await.unwrap();
+            assert_eq!(phase(runtime), Some((id.clone(), Phase::Ready)));
+            runtime.capture(start()).await.unwrap();
+            assert_eq!(phase(runtime), Some((id.clone(), Phase::Listening)));
+            runtime
+                .control(json!({ "action": "stop", "meetingID": id }))
+                .await
+                .unwrap();
+            assert_eq!(phase(runtime), None);
+            runtime.close().await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[compio::test]
+async fn only_the_newest_capture_meeting_runs_and_deleting_it_revives_none() {
+    bounded(async {
+        let fixture = fixture(silent()).await;
+        let runtime = &fixture.runtime;
+        let older = armed(runtime).await;
+        ycoding_core::exec::sleep(Duration::from_millis(5)).await;
+        let newest = armed(runtime).await;
+        assert!(runtime.retry_capture(&older).await.is_err());
+        assert_eq!(phase(runtime), Some((newest.clone(), Phase::Ready)));
+        runtime
+            .control(json!({ "action": "delete", "meetingID": newest, "confirmed": true }))
+            .await
+            .unwrap();
+        assert_eq!(phase(runtime), None);
+        runtime.close().await.unwrap();
+    })
+    .await;
 }

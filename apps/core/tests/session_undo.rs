@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use std::{
     fs,
     path::PathBuf,
@@ -1044,16 +1051,18 @@ async fn undo_works_whatever_git_default_object_format_differs_from_the_project(
             format!("[init]\n\tdefaultObjectFormat = {default}\n"),
         )
         .unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "undo_works_whatever_git_default_object_format_differs_from_the_project",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("GIT_CONFIG_GLOBAL", &config)
-            .env(FORMAT_CHILD, default)
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "undo_works_whatever_git_default_object_format_differs_from_the_project",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .env(FORMAT_CHILD, default),
+            None,
+        )
+        .unwrap();
         fs::remove_file(&config).unwrap();
         assert!(status.success(), "default {default}");
     }

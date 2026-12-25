@@ -53,6 +53,7 @@ pub(crate) fn since(created: Option<u64>, now: u64) -> String {
 
 pub(super) fn frame(
     request: &decision::Pending,
+    asker: &str,
     now: u64,
     (width, height): (usize, usize),
     left: usize,
@@ -72,7 +73,6 @@ pub(super) fn frame(
         )
     };
     let blank = || dialog::row(width, Vec::new());
-    let (_, asker) = request.asker();
     let mut lines = vec![
         row(vec![(
             0,
@@ -85,7 +85,7 @@ pub(super) fn frame(
             style(TEXT, PANEL, true),
         )]),
         blank(),
-        row(vec![(0, terminal::safe(&asker), style(TEXT, PANEL, true))]),
+        row(vec![(0, terminal::safe(asker), style(TEXT, PANEL, true))]),
         row(vec![(
             0,
             since(request.created(), now),

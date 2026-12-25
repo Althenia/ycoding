@@ -270,20 +270,35 @@ fn settings_voice_opens_as_a_page_with_every_section_and_narrow_windows_keep_tab
         Some(VoiceScreen::GeminiLive),
         Some(VoiceScreen::OpenaiRealtime),
         Some(VoiceScreen::PersonaAndSounds),
+        Some(VoiceScreen::VoiceBusy),
     ];
     for screen in pages {
         assert!(is_page(screen), "{screen:?}");
         assert_eq!(sections(screen, 1363., Tab::Voice), Tab::ALL.to_vec());
         assert_eq!(sections(screen, 800., Tab::Persona), vec![Tab::Persona]);
     }
-    for screen in [VoiceScreen::VoiceBusy, VoiceScreen::VoiceConversation] {
-        assert!(!is_page(Some(screen)));
-        assert_eq!(sections(Some(screen), 1363., Tab::Voice), vec![Tab::Voice]);
-    }
+    assert!(!is_page(Some(VoiceScreen::VoiceConversation)));
+    assert_eq!(
+        sections(Some(VoiceScreen::VoiceConversation), 1363., Tab::Voice),
+        vec![Tab::Voice]
+    );
 }
 
 #[test]
 fn the_recovery_waveform_draws_only_measured_levels() {
     assert!(wave_heights(&[]).is_empty());
     assert_eq!(wave_heights(&[0., 1., 2.]), vec![3., 32., 32.]);
+}
+
+#[test]
+fn the_wide_voice_conversation_page_keeps_the_pages_header() {
+    assert_eq!(
+        conversation_page(Some(VoiceScreen::VoiceConversation), 1363.),
+        Some(112)
+    );
+    assert_eq!(
+        conversation_page(Some(VoiceScreen::VoiceConversation), 700.),
+        None
+    );
+    assert_eq!(conversation_page(None, 1363.), None);
 }

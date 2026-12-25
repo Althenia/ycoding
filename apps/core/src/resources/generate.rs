@@ -219,6 +219,10 @@ impl Service {
             loaded.map_err(|error| provider_error(input.model.is_some(), error, &contextual))?;
         let mut request = llm::Request::new(model);
         request.messages.push(llm::Message::user(input.prompt));
+        let tokens = crate::session::compaction_gate::estimated_provider_input_tokens(&request);
+        request
+            .fit_output(tokens)
+            .map_err(|failure| Error::Selection(failure.message))?;
         let response = self
             .executor
             .generate(&request)

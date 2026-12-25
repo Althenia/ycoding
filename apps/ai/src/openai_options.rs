@@ -42,11 +42,24 @@ pub(crate) fn fixed_sampling(request: &Request) -> bool {
     gpt62(&request.model.id)
         || (direct_api(request) && crate::effort::astra63(id.strip_suffix("-fast").unwrap_or(id)))
 }
+pub(crate) fn alibaba_explicit_cache(request: &Request) -> bool {
+    request.cache != cache::Policy::None
+        && request.model.route.id == "openrouter-responses"
+        && request
+            .model
+            .id
+            .as_str()
+            .is_some_and(|id| id.trim_start_matches('~').starts_with("qwen/"))
+}
 pub fn breakpoints(request: &Request) -> bool {
-    cache::supports_prompt_cache_breakpoints(
-        &request.model.route.id,
-        request.model.id.as_str().unwrap_or(""),
-    )
+    alibaba_explicit_cache(request)
+        || cache::supports_prompt_cache_breakpoints(
+            &request.model.route.id,
+            request.model.id.as_str().unwrap_or(""),
+        )
+}
+pub(crate) fn listed_content(request: &Request) -> bool {
+    alibaba_explicit_cache(request) || breakpoints(request) && cache_options(request).is_some()
 }
 pub fn previous_response_id(request: &Request) -> Option<&LosslessString> {
     text(request, "previousResponseId").filter(|value| !value.is_empty())

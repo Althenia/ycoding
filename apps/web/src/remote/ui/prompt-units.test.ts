@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { readMessageList, type AssistantPart, type RemoteMessageView } from "../projection"
+import { applySessionEvent, createSessionView, readMessageList, readSnapshot, type AssistantPart, type RemoteMessageView } from "../projection"
 import { activityLabel, promptUnits } from "./prompt-units"
 import { liveStatusLine } from "./unit-status"
 
@@ -20,6 +20,32 @@ const session: readonly RemoteMessageView[] = [
 ]
 
 describe("prompt units", () => {
+  test("a corrected answer is the one final answer, live and after a reconnect, and its draft is not repeated", () => {
+    const answers = [["msg_draft", "Ports are eighty"], ["msg_fixed", "[80]"]] as const
+    const events = [
+      ["session.input.admitted", { inputID: "msg_ask", input: { type: "user", data: { text: "Return only JSON" }, delivery: "steer" } }],
+      ["session.input.promoted", { inputID: "msg_ask" }],
+      ["session.execution.started", {}],
+      ...answers.flatMap(([assistantMessageID, value]) => [
+        ["session.step.started", { assistantMessageID, agent: "build" }],
+        ["session.text.started", { assistantMessageID, ordinal: 0 }],
+        ["session.text.ended", { assistantMessageID, ordinal: 0, text: value }],
+        ["session.step.ended", { assistantMessageID, finish: "stop" }],
+      ] as const),
+      ["session.execution.succeeded", {}],
+    ] as const
+    const live = events.reduce((view, [type, data], index) => applySessionEvent(view, { type, data: { sessionID: "ses_a", ...data } }, index + 1), createSessionView("ses_a"))
+    const stored = readSnapshot({ session: { id: "ses_a" }, watermark: { seq: 12 }, messages: [
+      { id: "msg_ask", type: "user", text: "Return only JSON", time: { created: 1 } },
+      ...answers.map(([id, value], index) => ({ id, type: "assistant", agent: "build", content: [{ type: "text", text: value }], finish: "stop", time: { created: 4 + index * 4, completed: 7 + index * 4 } })),
+    ] })
+    for (const messages of [live.messages, stored?.messages ?? []]) {
+      const units = promptUnits(messages, live.status)
+      expect(units).toHaveLength(1)
+      expect(units[0]).toMatchObject({ status: "done", final: { messageID: "msg_fixed", ordinal: 0, text: "[80]" } })
+      expect(messages.flatMap((message) => message.kind === "assistant" ? message.parts.flatMap((part) => part.kind === "text" ? [part.text] : []) : [])).toEqual(["Ports are eighty", "[80]"])
+    }
+  })
   test("Timeline recovery does not promote a failed partial answer over the successful retry", () => {
     const failed = assistant("failed", [text(0, "Partial", "final_answer")], 2, { error: "Response interrupted" })
     const retry = assistant("retry", [text(0, "Checks failed.")], 4)

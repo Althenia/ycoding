@@ -134,52 +134,25 @@ instruction epoch. The selected agent is unchanged.
 when its active context state holds a valid local summary (the boundary message is
 present with the same ID, sequence and payload digest) and an `ended` compaction
 job carries the active manifest digest. Failed, remote and unended compactions do
-not qualify. Retained history starts after the later of the completed legacy
-checkpoint and the qualifying summary boundary. `transcript`, snapshot windows,
-`latest`, `recent` and unsettled tool reads use that floor; `context` keeps the
-legacy floor. The transcript and the oldest snapshot page start with a synthetic
-`msg_compaction_<manifest>` message described as `Compaction checkpoint` with
-`metadata.compactionCheckpoint { manifestDigest, through }`; cursors at or below
-the floor return only that message or nothing and end paging. Instruction notices
-below the floor are omitted. A qualifying checkpoint or a copied checkpoint
-message disables the sole-first-user shortcut.
+not qualify. The checkpoint bounds only what the model reads: `context` and
+`model_history` start at the synthetic `msg_compaction_<manifest>` message with
+`metadata.compactionCheckpoint { manifestDigest, through }`. `transcript`, snapshot
+windows, `latest` and `recent` read every stored message on both sides of it.
 
-`Service::prune_history(now, active)` sweeps qualifying checkpoints directly;
-`prune_compacted` handles one Session. These retention services are not activation
-or transcript-read side effects. Transactions scan at most 200 message candidates
-or 1,000 event candidates and resume with index cursors. Every batch rechecks
-Session existence, staged revert, executor activity, unchanged checkpoint digest
-and sequence, the boundary payload, the ended job and absence of pending/running
-jobs. Fork points and kept message/shell references are read in the transaction.
-Per-Session failures are returned without stopping the sweep. Repeated sweeps
-backfill existing checkpoints and count only actual deletions.
+Compaction deletes no message. `Service::prune_history` runs only the
+settled-execution pass (`history_pruning::settled`): it removes message-only events
+of settled executions and, after 24 idle hours, replaces images in completed tool
+results above the active boundary with a text note. Every batch rechecks Session
+existence, staged revert and executor activity. Per-Session failures are returned
+without stopping the sweep.
 
-Rows strictly below the boundary are deleted except the first user, all
-compaction messages and referenced fork points. Only message-only event types
-qualify; latest execution/step facts, latest observations per source and events
-referencing surviving messages remain. Admission/promotion, instruction,
-compaction, revert, task, file-change and usage facts remain. Error events expire
-below the largest local summary boundary covered by a job ended at least seven
-days ago, capped at the current checkpoint. Aggregate sequence, live state,
-usage totals and provider-request records are unchanged. The service does not
-compact the database file or delete files or blobs. Attachment references
-available only in deleted message rows cannot be read through the Session.
-
-Retrying a pruned promoted prompt recovers its original durable admission without
-recreating pending work. A later committed revert disables recovery; input-kind
-conflicts remain rejected.
-
-Fork and revert staging validate the target against a qualifying checkpoint
-before changing state or accessing snapshots. Missing targets or targets at/below
-the checkpoint return `history_pruned`, even when the row remains. Foreign
-messages stay `message_not_found`; without a checkpoint, missing targets stay
-not found. Fork publication and projection both check the boundary in their
-Store transaction. Forks copy the synthetic checkpoint and only later retained
-rows strictly before their optional target; without a target they copy all
-retained rows. Copied checkpoints need no copied manifest/job and suppress the
-sole-first-user shortcut. Revision 5 encodes rejection as `HistoryPrunedError {
-sessionID, messageID, message }` for `session.fork` and `session.revert.stage`.
-Its v5 payload retains exact UTF-16 identifier and diagnostic-text code units.
+Versions up to 0.4.6 deleted the covered messages. Retrying a prompt they pruned
+recovers its original durable admission without recreating pending work; a later
+committed revert disables recovery and input-kind conflicts remain rejected. Fork
+and revert staging to such a message return `history_pruned`, encoded by revision 5
+as `HistoryPrunedError { sessionID, messageID, message }`; foreign messages stay
+`message_not_found`. A fork copies the stored rows before its target together with
+the checkpoint in force there.
 
 ## Derived Session retention and maintenance ownership
 
@@ -1345,8 +1318,8 @@ wrap it as its `Generate` closure.
 
 `session::compaction_job` owns the compaction job lifecycle over the existing job
 table, one store transaction per transition. `compaction_admit` validates the
-active context revision and canonical boundary, reuses an existing active job for
-`consider` and `advised` triggers, answers a repeated identity idempotently or
+active context revision and canonical boundary, returns the existing active job to
+an automatic admission, answers a repeated identity idempotently or
 rejects a changed one, extends a compatible pending job's boundary, and supersedes
 an incompatible pending job as failed before admitting the new one.
 `compaction_claim` starts the oldest pending job or reclaims a running job only
@@ -1362,7 +1335,8 @@ admission.
 
 `session::compaction::manifest` builds the manifest of a claimed job from the
 canonical rows through its boundary. The uncovered rows (all of them for a
-`mandatory` job, otherwise all but the newest `keep_recent_messages`) become one
+job whose retained tail cannot reduce tokens, otherwise all but the newest
+`keep_recent_messages`) become one
 canonical TOON `conversation_memory` checkpoint (`session::summary_toon`,
 `session::compaction_summary`) that `context_manifest` validates against the
 token reduction and protected-state evidence. The helper model comes from
@@ -1396,14 +1370,14 @@ fails the job with the mapped failure code.
 Before each Step request the runner gates the local input estimate (and, when the
 request is not smaller than its raw estimate, the last assistant's provider-reported
 input and total tokens) against the hard cap, the context window minus the safety
-margin. Over the cap, the gate settles an already pending job; otherwise it admits a
-`mandatory` job when a complete boundary and an active context state exist, the
-request can be reduced (the system prompt, tools and the retained rows estimate
-below `consider_percent` of the context window, 70% by default, once every
-removable consumed user and completed assistant message is dropped) and no unchanged
-deterministic failure is remembered. A Step admits at most two jobs; each ended job
-clears the provider continuation and rebuilds the whole request from projected
-history. A provider context-overflow rejection received before any output evidence
+margin. From 70% of the cap (`context_pressure::COMPACTION_TRIGGER_PERCENT`) an
+automatic job is admitted and runs in the background while the request that noticed
+it is sent; the same check runs on the usage of a finished response. A background
+job needs a complete boundary, must save at least a tenth of the cap and is not
+admitted after three failed automatic jobs at the same context revision. At the cap
+the Step joins or admits the job, lends it its activation guard, waits for
+settlement and rebuilds the whole request from projected history. No job is admitted
+while an unchanged deterministic failure is remembered. A provider context-overflow rejection received before any output evidence
 keeps the same Step and assistant message, forces the gate to compact once more and
 sends one more physical attempt. The Step keeps one provider request across the
 restart: the rejected first attempt is not recorded separately, and the single
@@ -1771,7 +1745,9 @@ string `jobID`; legacy compactions without one are not counted. It returns the
 newest 100 jobs ordered by `time.created` then job ID ascending, `truncated`
 when more exist, `completedCount` and `totalSavedTokens` (the sum of
 `inputTokens - retainedTokens` of completed jobs) across all of them, and
-`completedBefore` as the completed jobs outside the window. Completed jobs carry
+`completedBefore` as the completed jobs that the returned page does not hold, older
+or newer, so `completedBefore` plus the completed jobs of any page is
+`completedCount`. Completed jobs carry
 `metrics`, failed jobs carry `code`. The history is decoded through
 `SessionCompaction.History`, so a record missing a required field is a `Record`
 error.

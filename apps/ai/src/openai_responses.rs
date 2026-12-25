@@ -395,6 +395,7 @@ fn flush_text(input: &mut Vec<JsonValue>, text: &mut Vec<&crate::llm::TextPart>)
 pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     let detail = openai_options::image_detail(request)?;
     let marked = openai_options::breakpoints(request);
+    let listed = openai_options::listed_content(request);
     let store = openai_options::store(request);
     let continuation =
         store == Some(true) && openai_options::previous_response_id(request).is_some();
@@ -484,7 +485,8 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
             }
             let block = text_block(
                 openai_shared::wrapped_system(message, "OpenAI Responses")?,
-                false,
+                openai_options::alibaba_explicit_cache(request)
+                    && message.content.iter().any(|part| part.cache().is_some()),
             );
             input.push(json::object([
                 ("role", s("user")),
@@ -712,8 +714,9 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                 )
             } else {
                 let text = part.result.to_text();
-                if marked && part.cache.is_some() && json::nonblank(&text) {
-                    JsonValue::Array(vec![text_block(text, true)])
+                let mark = marked && part.cache.is_some();
+                if (mark || listed) && json::nonblank(&text) {
+                    JsonValue::Array(vec![text_block(text, mark)])
                 } else {
                     s(text)
                 }
@@ -1860,6 +1863,7 @@ pub fn websocket_message(body: &JsonValue) -> Result<JsonValue, Error> {
 }
 pub fn websocket_transport() -> JsonTransport {
     let mut transport = JsonTransport::new(websocket_message);
+    transport.shared = true;
     transport.continuation = Some(Continuation {
         session: Arc::new(|request| {
             let value = openai_options::value(request, "responsesWebSocket")?;

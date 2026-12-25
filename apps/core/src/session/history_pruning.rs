@@ -1,26 +1,29 @@
 mod settled;
-use super::{history::Entry, key, model_history, store::Service};
+use super::{
+    context_manifest::{parse_manifest, payload_digest},
+    history::Entry,
+    key, model_history,
+    store::Service,
+};
 use crate::resources::attachment_store;
 use crate::skip;
 pub use settled::{SETTLE_GRACE_MS, TERMINALS};
 use std::{
-    cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Bound,
     sync::Arc,
 };
 use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonValue, LosslessString, session, session_message,
-    session_pending, usage_anchor,
+    DomainDecode, DomainEncode, JsonValue, LosslessString, schema::NonNegativeInt, session,
+    session_message, session_pending, usage_anchor,
 };
 use ycoding_store::{
     Client, Error, IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
     resources::{Migration, MigrationTable},
     session::{
-        AdmissionReceiptTable, AttachmentRetirement, AttachmentRetirementTable, ContextState,
-        ContextStateTable, Event, EventTable, Job, JobTable, ManifestTable, Message, MessageTable,
-        Pending, PendingTable, PruneBatch, RevisionTable, SessionTable, prune_events,
-        prune_messages,
+        AdmissionReceiptTable, AttachmentRetirementTable, ContextState, ContextStateTable,
+        Document, Event, EventTable, JobTable, Manifest, ManifestTable, Message, MessageTable,
+        Pending, PendingTable, Revision, RevisionTable, SessionTable,
     },
     tuple_key,
 };
@@ -32,19 +35,31 @@ pub struct Checkpoint {
     pub manifest_digest: LosslessString,
     pub text: LosslessString,
     pub activated: i64,
-    pub ended: i64,
-    pub job: LosslessString,
     pub state: ContextState,
 }
 
-pub(crate) struct Floor {
+pub(crate) struct ContextFloor {
     pub(crate) lower: Bound<i64>,
     pub(crate) checkpoint: Option<Checkpoint>,
 }
 
-/// The active valid local summary checkpoint of a Session whose manifest an ended compaction job carries.
 pub fn checkpoint(snapshot: &Snapshot, id: &session::Id) -> Result<Option<Checkpoint>, Error> {
-    let Some(state) = snapshot
+    let mut snapshot = snapshot;
+    read_checkpoint(&mut snapshot, id)
+}
+
+pub(crate) fn checkpoint_in(
+    tx: &mut Write<'_>,
+    id: &session::Id,
+) -> Result<Option<Checkpoint>, Error> {
+    read_checkpoint(tx, id)
+}
+
+fn read_checkpoint<R: ReadStore + ?Sized>(
+    store: &mut R,
+    id: &session::Id,
+) -> Result<Option<Checkpoint>, Error> {
+    let Some(state) = store
         .get::<ContextStateTable>(&key(id.as_lossless()))?
         .filter(|state| {
             state.status.as_str() == Some("active") && state.covered_through_seq.is_some()
@@ -52,30 +67,201 @@ pub fn checkpoint(snapshot: &Snapshot, id: &session::Id) -> Result<Option<Checkp
     else {
         return Ok(None);
     };
-    let Some(summary) = model_history::prepared_summary(snapshot, id, &state)? else {
-        return Ok(None);
-    };
-    let Some((job, ended)) = ended_job(id, |after| {
-        snapshot.index::<JobTable>(
-            "session_compaction_job_manifest_idx",
-            &key(&summary.digest),
-            after,
-            128,
-        )
-    })?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(Checkpoint {
+    summary(store, id, state)
+}
+
+fn summary<R: ReadStore + ?Sized>(
+    store: &mut R,
+    id: &session::Id,
+    state: ContextState,
+) -> Result<Option<Checkpoint>, Error> {
+    let blob = state
+        .manifest_digest
+        .as_ref()
+        .map(|digest| store.get::<ManifestTable>(&key(digest)))
+        .transpose()?
+        .flatten();
+    let summary = model_history::prepared_summary_from(id, &state, blob.as_ref(), |id| {
+        store.get::<MessageTable>(&key(id))
+    })?;
+    Ok(summary.map(|summary| Checkpoint {
         through: summary.sequence,
         boundary_id: summary.boundary_id,
         manifest_digest: summary.digest,
         text: summary.text,
         activated: summary.activated,
-        ended,
-        job,
         state,
     }))
+}
+
+pub(super) fn latest_revision(
+    tx: &mut Write<'_>,
+    session: &LosslessString,
+) -> Result<Option<Revision>, Error> {
+    let prefix = key(session);
+    let first = tx
+        .scan::<RevisionTable>(Bound::Included(&prefix), Bound::Unbounded, 1)?
+        .pop()
+        .filter(|revision| revision.session_id == *session);
+    let Some(mut latest) = first else {
+        return Ok(None);
+    };
+    let mut step = 1;
+    while step > 0 {
+        let next = tx.get::<RevisionTable>(&tuple_key(&[
+            KeyPart::String(session),
+            KeyPart::I64(latest.revision + step),
+        ]))?;
+        match next {
+            Some(revision) => {
+                latest = revision;
+                step *= 2;
+            }
+            None if step == 1 => step = 0,
+            None => step = (step / 4).max(1),
+        }
+    }
+    Ok(Some(latest))
+}
+
+pub(super) fn checkpoint_before(
+    tx: &mut Write<'_>,
+    id: &session::Id,
+    limit: i64,
+) -> Result<Option<Checkpoint>, Error> {
+    let session = id.as_lossless();
+    let mut next = match tx.get::<ContextStateTable>(&key(session))? {
+        Some(state) => tx.get::<RevisionTable>(&tuple_key(&[
+            KeyPart::String(session),
+            KeyPart::I64(state.revision),
+        ]))?,
+        None => latest_revision(tx, session)?,
+    };
+    let mut candidates = VecDeque::with_capacity(SUMMARY_CANDIDATES);
+    for _ in 0..REVISION_WALK {
+        let Some(revision) = next.take() else {
+            break;
+        };
+        let Some(covered) = revision.covered_through_seq else {
+            break;
+        };
+        let parent = revision.parent_revision;
+        if candidates.len() == SUMMARY_CANDIDATES {
+            candidates.pop_front();
+        }
+        candidates.push_back(revision);
+        if covered < limit {
+            break;
+        }
+        if let Some(parent) = parent {
+            next = tx.get::<RevisionTable>(&tuple_key(&[
+                KeyPart::String(session),
+                KeyPart::I64(parent),
+            ]))?;
+        }
+    }
+    for revision in candidates {
+        let found = summary(tx, id, revision_state(revision))?
+            .filter(|checkpoint| checkpoint.through < limit);
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn revision_state(revision: Revision) -> ContextState {
+    ContextState {
+        session_id: revision.session_id,
+        status: "active".into(),
+        revision: revision.revision,
+        manifest_digest: revision.manifest_digest,
+        covered_through_message_id: revision.covered_through_message_id,
+        covered_through_seq: revision.covered_through_seq,
+        time_activated: revision
+            .activation_event_id
+            .as_ref()
+            .map(|_| revision.time_created),
+        activated_event_id: revision.activation_event_id,
+        error_code: None,
+    }
+}
+
+pub(super) fn adopt(
+    tx: &mut Write<'_>,
+    owner: &LosslessString,
+    event: &Event,
+    revision: i64,
+    checkpoint: Option<(&Checkpoint, &LosslessString)>,
+) -> Result<(), Error> {
+    let manifest = checkpoint
+        .map(|(checkpoint, boundary)| {
+            adopted_manifest(tx, checkpoint, boundary, revision, event.created)
+        })
+        .transpose()?
+        .flatten();
+    let covered = manifest
+        .as_ref()
+        .and(checkpoint)
+        .map(|(checkpoint, boundary)| (boundary.clone(), checkpoint.through));
+    let (message, through) = covered.unzip();
+    let activation = manifest.as_ref().map(|_| event.id.clone());
+    let revision = Revision {
+        session_id: owner.clone(),
+        revision,
+        parent_revision: (revision > 0).then(|| revision - 1),
+        manifest_digest: manifest,
+        covered_through_message_id: message,
+        covered_through_seq: through,
+        activation_sequence: activation.as_ref().map(|_| event.seq),
+        activation_event_id: activation,
+        time_created: event.created,
+    };
+    RevisionTable::insert(tx, &revision)?;
+    ContextStateTable::put(tx, &revision_state(revision))
+}
+
+fn adopted_manifest(
+    tx: &mut Write<'_>,
+    checkpoint: &Checkpoint,
+    boundary: &LosslessString,
+    revision: i64,
+    now: i64,
+) -> Result<Option<LosslessString>, Error> {
+    let Some(mut manifest) = tx
+        .get::<ManifestTable>(&key(&checkpoint.manifest_digest))?
+        .and_then(|blob| parse_manifest(blob.content.value()).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(summary) = &mut manifest.summary else {
+        return Ok(None);
+    };
+    summary.covered_through.message_id =
+        session_message::Id::new(boundary.clone()).map_err(super::projector::record_error)?;
+    manifest.base_context_revision =
+        NonNegativeInt::new((revision - 1).max(0)).map_err(super::projector::record_error)?;
+    manifest.covered_through = summary.covered_through.clone();
+    manifest.exclusions.clear();
+    manifest.remote = None;
+    let (input_tokens, retained_tokens) = (manifest.input_tokens, manifest.retained_tokens);
+    let content = manifest.encode();
+    let digest = LosslessString::from(payload_digest(&content));
+    ycoding_store::session::hold_manifest(tx, &digest)?;
+    if tx.get::<ManifestTable>(&key(&digest))?.is_none() {
+        ManifestTable::insert(
+            tx,
+            &Manifest {
+                digest: digest.clone(),
+                schema_version: 1,
+                content: Document::new(content)?,
+                input_tokens,
+                retained_tokens,
+                time_created: now,
+            },
+        )?;
+    }
+    Ok(Some(digest))
 }
 
 pub fn checkpoint_message(checkpoint: &Checkpoint) -> Result<Entry, Error> {
@@ -90,150 +276,56 @@ pub fn checkpoint_message(checkpoint: &Checkpoint) -> Result<Entry, Error> {
     )
 }
 
-pub(crate) fn checkpoint_in(
-    tx: &mut Write<'_>,
-    id: &session::Id,
-) -> Result<Option<Checkpoint>, Error> {
-    let Some(state) = tx
-        .get::<ContextStateTable>(&key(id.as_lossless()))?
-        .filter(|state| {
-            state.status.as_str() == Some("active") && state.covered_through_seq.is_some()
-        })
-    else {
-        return Ok(None);
-    };
-    let blob = state
-        .manifest_digest
-        .as_ref()
-        .map(|digest| tx.get::<ManifestTable>(&key(digest)))
-        .transpose()?
-        .flatten();
-    let Some(summary) = model_history::prepared_summary_from(id, &state, blob.as_ref(), |id| {
-        tx.get::<MessageTable>(&key(id))
-    })?
-    else {
-        return Ok(None);
-    };
-    let ended = ended_job(id, |after| {
-        tx.index::<JobTable>(
-            "session_compaction_job_manifest_idx",
-            &key(&summary.digest),
-            after,
-            128,
-        )
-    })?;
-    Ok(ended.map(|(job, ended)| Checkpoint {
-        through: summary.sequence,
-        boundary_id: summary.boundary_id,
-        manifest_digest: summary.digest,
-        text: summary.text,
-        activated: summary.activated,
-        ended,
-        job,
-        state,
-    }))
-}
-
 pub(crate) fn validate_target(
     id: &session::Id,
-    message: Option<&Message>,
-    load: impl FnOnce() -> Result<Option<Checkpoint>, Error>,
-) -> Result<Option<Checkpoint>, Error> {
-    if message.is_some_and(|message| message.session_id != *id.as_lossless()) {
-        return Err(Error::Domain {
-            kind: "message_not_found",
-            message: "Message not found",
-        });
-    }
-    let checkpoint = load()?;
-    if checkpoint
-        .as_ref()
-        .is_some_and(|checkpoint| message.is_none_or(|message| message.seq <= checkpoint.through))
-    {
-        return Err(Error::Domain {
+    message: Option<Message>,
+    pruned: impl FnOnce() -> Result<bool, Error>,
+) -> Result<Message, Error> {
+    match message {
+        Some(message) if message.session_id == *id.as_lossless() => Ok(message),
+        None if pruned()? => Err(Error::Domain {
             kind: "history_pruned",
-            message: "history through the compaction checkpoint was removed",
-        });
-    }
-    if message.is_none() {
-        return Err(Error::Domain {
+            message: "an earlier version removed the history before the compaction summary",
+        }),
+        _ => Err(Error::Domain {
             kind: "message_not_found",
             message: "Message not found",
-        });
+        }),
     }
-    Ok(checkpoint)
 }
 
-/// First sequence of retained canonical history: past the completed legacy checkpoint and the qualifying summary checkpoint.
-pub(crate) fn retained_floor(snapshot: &Snapshot, id: &session::Id) -> Result<Floor, Error> {
+pub(crate) fn pruned(snapshot: &Snapshot, id: &session::Id) -> Result<bool, Error> {
+    let mut snapshot = snapshot;
+    boundary_gone(&mut snapshot, id)
+}
+
+pub(crate) fn pruned_in(tx: &mut Write<'_>, id: &session::Id) -> Result<bool, Error> {
+    boundary_gone(tx, id)
+}
+
+fn boundary_gone<R: ReadStore + ?Sized>(store: &mut R, id: &session::Id) -> Result<bool, Error> {
+    let Some(checkpoint) = read_checkpoint(store, id)? else {
+        return Ok(false);
+    };
+    Ok(store
+        .get::<MessageTable>(&key(&checkpoint.boundary_id))?
+        .is_none())
+}
+
+pub(crate) fn context_floor(snapshot: &Snapshot, id: &session::Id) -> Result<ContextFloor, Error> {
     let checkpoint = checkpoint(snapshot, id)?;
     let lower = match &checkpoint {
         Some(checkpoint) => Some(checkpoint.through.saturating_add(1)),
         None => super::history::latest_compaction(snapshot, id)?,
     }
     .map_or(Bound::Unbounded, Bound::Included);
-    Ok(Floor { lower, checkpoint })
-}
-
-fn ended_job(
-    id: &session::Id,
-    mut page: impl FnMut(Option<&[u8]>) -> Result<Vec<Job>, Error>,
-) -> Result<Option<(LosslessString, i64)>, Error> {
-    let mut after = None;
-    let mut ended = None;
-    loop {
-        let jobs = page(after.as_deref())?;
-        let Some(last) = jobs.last() else { break };
-        after = Some(JobTable::primary_key(last));
-        for job in jobs.into_iter().filter(|job| {
-            job.session_id == *id.as_lossless() && job.status.as_str() == Some("ended")
-        }) {
-            if let Some(time) = job.time_ended
-                && ended.as_ref().is_none_or(|(_, previous)| time > *previous)
-            {
-                ended = Some((job.id, time));
-            }
-        }
-    }
-    Ok(ended)
-}
-
-fn ended_jobs(snapshot: &Snapshot, id: &session::Id) -> Result<Vec<(Job, i64)>, Error> {
-    let status = LosslessString::from("ended");
-    let prefix = tuple_key(&[
-        KeyPart::String(&status),
-        KeyPart::Null,
-        KeyPart::String(id.as_lossless()),
-    ]);
-    let mut jobs = Vec::new();
-    let mut after = None;
-    loop {
-        let rows = snapshot.index_range::<JobTable>(
-            "session_compaction_job_recovery_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: 128,
-            },
-        )?;
-        let Some(last) = rows.last() else {
-            return Ok(jobs);
-        };
-        after = Some(last.cursor.clone());
-        jobs.extend(rows.into_iter().filter_map(|row| {
-            let ended = row.record.time_ended?;
-            Some((row.record, ended))
-        }));
-    }
+    Ok(ContextFloor { lower, checkpoint })
 }
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
-pub const ERROR_RETENTION: i64 = 7 * DAY;
 const SESSION_PAGE: usize = 200;
-const MESSAGE_BATCH: usize = 50;
+const REVISION_WALK: usize = 4096;
+const SUMMARY_CANDIDATES: usize = 5;
 const EVENT_BATCH: usize = 100;
 const RETIREMENT_PAGE: usize = 256;
 const RETIREMENT_DELETE_CHUNK: usize = 500;
@@ -272,12 +364,6 @@ const MESSAGE_EVENT_TYPES: [&str; 22] = [
     "session.execution.started.1",
     "session.execution.succeeded.1",
     "session.execution.interrupted.1",
-];
-const ERROR_EVENT_TYPES: [&str; 4] = [
-    "session.step.failed.1",
-    "session.tool.failed.1",
-    "session.execution.failed.1",
-    "session.compaction.failed.2",
 ];
 
 #[cfg(unix)]
@@ -328,24 +414,6 @@ pub struct Sweep {
     pub failures: Vec<(session::Id, Error)>,
 }
 
-struct Target {
-    session: LosslessString,
-    digest: LosslessString,
-    through: i64,
-    job: LosslessString,
-    state: ContextState,
-}
-
-#[derive(Clone)]
-struct EventPlan {
-    floor: i64,
-    error_floor: i64,
-    latest: BTreeSet<i64>,
-    messages: BTreeSet<LosslessString>,
-    shells: BTreeSet<LosslessString>,
-    admissions: BTreeMap<LosslessString, i64>,
-}
-
 impl Service {
     pub async fn prepare_history_pruning(&self, now: i64) -> Result<bool, Error> {
         let client = self.client.clone();
@@ -389,18 +457,15 @@ impl Service {
                     skip::report("history pruning", &id, skip::UNUSABLE);
                     continue;
                 };
-                for result in [
-                    self.prune_settled(&id, now, active.clone(), limit.clone())
-                        .await,
-                    self.prune_compacted(&id, now, active.clone()).await,
-                ] {
-                    match result {
-                        Ok(pruned) => {
-                            sweep.pruned.messages += pruned.messages;
-                            sweep.pruned.events += pruned.events;
-                        }
-                        Err(error) => sweep.failures.push((id.clone(), error)),
+                match self
+                    .prune_settled(&id, now, active.clone(), limit.clone())
+                    .await
+                {
+                    Ok(pruned) => {
+                        sweep.pruned.messages += pruned.messages;
+                        sweep.pruned.events += pruned.events;
                     }
+                    Err(error) => sweep.failures.push((id.clone(), error)),
                 }
                 crate::exec::yield_now().await;
             }
@@ -408,264 +473,6 @@ impl Service {
                 return Ok(sweep);
             };
             after = Some(next);
-        }
-    }
-
-    pub async fn prune_compacted<F>(
-        &self,
-        id: &session::Id,
-        now: i64,
-        active: F,
-    ) -> Result<Pruned, Error>
-    where
-        F: Fn() -> Vec<session::Id> + Clone + Send + 'static,
-    {
-        let client = self.client.clone();
-        let session_id = id.clone();
-        let Some(checkpoint) = crate::exec::spawn_blocking(move || {
-            let snapshot = client.snapshot()?;
-            checkpoint(&snapshot, &session_id)
-        })
-        .await
-        .map_err(|_| Error::WriterPanicked)??
-        else {
-            return Ok(Pruned::default());
-        };
-        let target = Arc::new(Target {
-            session: id.as_lossless().clone(),
-            digest: checkpoint.manifest_digest,
-            through: checkpoint.through,
-            job: checkpoint.job,
-            state: checkpoint.state,
-        });
-        self.prepare_admission_receipts(&target, &active).await?;
-        let mut backup_ready = false;
-        let Some(messages) = self
-            .batches(
-                target.clone(),
-                active.clone(),
-                now,
-                &mut backup_ready,
-                |tx, target, after, retain| {
-                    if after.is_none()
-                        && tx
-                            .get::<ycoding_store::session::TranscriptCheckpointTable>(&key(
-                                &target.session,
-                            ))?
-                            .is_none()
-                    {
-                        let id = session::Id::new(target.session.clone())
-                            .map_err(|_| Error::Incompatible("invalid checkpoint owner"))?;
-                        super::transcript::checkpoint(tx, &id)?;
-                    }
-                    let candidates = RefCell::new(BTreeSet::new());
-                    let batch = prune_messages(
-                        tx,
-                        &target.session,
-                        target.through.saturating_add(1),
-                        after,
-                        MESSAGE_BATCH,
-                        |message| {
-                            let keep = retain(
-                                message.type_.as_str() == Some("compaction")
-                                    && matches!(
-                                        field(&message.data, "jobID"),
-                                        Some(JsonValue::String(_))
-                                    ),
-                            );
-                            if !keep {
-                                candidates.borrow_mut().extend(
-                                    attachment_store::migration::managed_digests(&message.data),
-                                );
-                            }
-                            keep
-                        },
-                    )?;
-                    for digest in candidates.into_inner() {
-                        AttachmentRetirementTable::put(
-                            tx,
-                            &AttachmentRetirement {
-                                digest: digest.into(),
-                            },
-                        )?;
-                    }
-                    Ok(batch)
-                },
-            )
-            .await?
-        else {
-            return Ok(Pruned::default());
-        };
-        let plan = {
-            let client = self.client.clone();
-            let session_id = id.clone();
-            let target = target.clone();
-            Arc::new(
-                crate::exec::spawn_blocking(move || {
-                    event_plan(&client.snapshot()?, &session_id, &target, now)
-                })
-                .await
-                .map_err(|_| Error::WriterPanicked)??,
-            )
-        };
-        let events = self
-            .batches(
-                target,
-                active,
-                now,
-                &mut backup_ready,
-                move |tx, target, after, retain| {
-                    let mut plan = (*plan).clone();
-                    kept_messages(tx, target, &mut plan)?;
-                    let candidates = RefCell::new(BTreeSet::new());
-                    let batch = prune_events(
-                        tx,
-                        &target.session,
-                        plan.floor,
-                        after,
-                        EVENT_BATCH,
-                        |event| {
-                            let keep = retain(!deletable(event, &plan));
-                            if !keep {
-                                candidates.borrow_mut().extend(
-                                    attachment_store::migration::managed_digests(&event.data),
-                                );
-                            }
-                            keep
-                        },
-                    )?;
-                    for digest in candidates.into_inner() {
-                        AttachmentRetirementTable::put(
-                            tx,
-                            &AttachmentRetirement {
-                                digest: digest.into(),
-                            },
-                        )?;
-                    }
-                    Ok(batch)
-                },
-            )
-            .await?
-            .unwrap_or_default();
-        Ok(Pruned { messages, events })
-    }
-
-    async fn batches<F, S>(
-        &self,
-        target: Arc<Target>,
-        active: F,
-        now: i64,
-        backup_ready: &mut bool,
-        step: S,
-    ) -> Result<Option<usize>, Error>
-    where
-        F: Fn() -> Vec<session::Id> + Clone + Send + 'static,
-        S: Fn(
-                &mut Write<'_>,
-                &Target,
-                Option<&IndexCursor>,
-                &dyn Fn(bool) -> bool,
-            ) -> Result<PruneBatch, Error>
-            + Clone
-            + Send
-            + 'static,
-    {
-        let mut deleted = 0;
-        let mut after = None;
-        loop {
-            let (target, active, step, cursor) =
-                (target.clone(), active.clone(), step.clone(), after.clone());
-            let ready = *backup_ready;
-            let batch = self
-                .client
-                .submit_reclaim(move |tx| {
-                    if !eligible(tx, &target, &active())? {
-                        return Ok(None);
-                    }
-                    let found = Cell::new(false);
-                    let batch = step(tx, &target, cursor.as_ref(), &|retain| {
-                        if !ready && !retain {
-                            found.set(true);
-                        }
-                        !ready || retain
-                    })?;
-                    Ok(Some((batch, found.get())))
-                })?
-                .await?;
-            let Some((batch, needs_backup)) = batch else {
-                return Ok(Some(deleted));
-            };
-            if needs_backup {
-                if !self.prepare_history_pruning(now).await? {
-                    return Ok(None);
-                }
-                *backup_ready = true;
-                continue;
-            }
-            deleted += batch.deleted;
-            let Some(next) = batch.next else {
-                return Ok(Some(deleted));
-            };
-            after = Some(next);
-            crate::exec::yield_now().await;
-        }
-    }
-
-    async fn prepare_admission_receipts<F>(&self, target: &Target, active: &F) -> Result<(), Error>
-    where
-        F: Fn() -> Vec<session::Id> + Clone + Send + 'static,
-    {
-        let client = self.client.clone();
-        if crate::exec::spawn_blocking(move || {
-            Ok::<_, Error>(
-                client
-                    .snapshot()?
-                    .get::<MigrationTable>(&key(&ADMISSION_MIGRATION.into()))?
-                    .is_some(),
-            )
-        })
-        .await
-        .map_err(|_| Error::WriterPanicked)??
-        {
-            return Ok(());
-        }
-        let mut after = None;
-        loop {
-            let (target_session, target_digest, through, state, job, active, cursor) = (
-                target.session.clone(),
-                target.digest.clone(),
-                target.through,
-                target.state.clone(),
-                target.job.clone(),
-                active.clone(),
-                after.clone(),
-            );
-            let page = self
-                .client
-                .submit_background(move |tx| {
-                    let target = Target {
-                        session: target_session,
-                        digest: target_digest,
-                        through,
-                        state,
-                        job,
-                    };
-                    if !eligible(tx, &target, &active())? {
-                        return Ok(None);
-                    }
-                    Ok(Some(backfill_admission_page(
-                        tx,
-                        &target.session,
-                        target.through,
-                        cursor.as_ref(),
-                    )?))
-                })?
-                .await?;
-            let Some(Some(cursor)) = page else {
-                return Ok(());
-            };
-            after = Some(cursor);
-            crate::exec::yield_now().await;
         }
     }
 
@@ -716,7 +523,7 @@ impl Service {
                     let next = self
                         .client
                         .submit_background(move |tx| {
-                            backfill_admission_page(tx, &id, i64::MAX, start.as_ref())
+                            backfill_admission_page(tx, &id, start.as_ref())
                         })?
                         .await;
                     let next = match next {
@@ -774,7 +581,6 @@ impl Service {
 fn backfill_admission_page(
     tx: &mut Write<'_>,
     session: &LosslessString,
-    through: i64,
     cursor: Option<&IndexCursor>,
 ) -> Result<Option<IndexCursor>, Error> {
     let prefix = tuple_key(&[
@@ -793,9 +599,6 @@ fn backfill_admission_page(
         },
     )?;
     for row in &rows {
-        if row.record.seq > through {
-            break;
-        }
         let id = field(&row.record.data, "inputID")
             .ok_or(Error::Rejected("admitted input ID missing"))?;
         let id = session_message::Id::decode(id).map_err(super::projector::record_error)?;
@@ -842,64 +645,11 @@ fn backfill_admission_page(
             )?,
         )?;
     }
-    Ok(if rows.last().is_some_and(|row| row.record.seq > through) {
-        None
-    } else {
-        rows.last().map(|row| row.cursor.clone())
-    })
-}
-
-fn eligible(tx: &mut Write<'_>, target: &Target, active: &[session::Id]) -> Result<bool, Error> {
-    if active.iter().any(|id| id.as_lossless() == &target.session)
-        || super::execution::interrupted::open(tx, &target.session)?
-    {
-        return Ok(false);
-    }
-    let session_key = key(&target.session);
-    if tx
-        .get::<SessionTable>(&session_key)?
-        .is_none_or(|session| session.revert.is_some())
-    {
-        return Ok(false);
-    }
-    if !tx
-        .get::<ContextStateTable>(&session_key)?
-        .is_some_and(|state| state == target.state)
-    {
-        return Ok(false);
-    }
-    let session =
-        session::Id::new(target.session.clone()).map_err(|e| Error::Record(Box::new(e)))?;
-    if !checkpoint_in(tx, &session)?.is_some_and(|checkpoint| {
-        checkpoint.through == target.through && checkpoint.manifest_digest == target.digest
-    }) {
-        return Ok(false);
-    }
-    if !tx.get::<JobTable>(&key(&target.job))?.is_some_and(|job| {
-        job.session_id == target.session
-            && job.manifest_digest.as_ref() == Some(&target.digest)
-            && job.status.as_str() == Some("ended")
-            && job.time_ended.is_some()
-    }) {
-        return Ok(false);
-    }
-    for status in ["pending", "running"] {
-        if compacting(tx, status, &target.session)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(rows.last().map(|row| row.cursor.clone()))
 }
 
 trait ReadStore {
     fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error>;
-    fn index<T: TableSpec>(
-        &mut self,
-        index: &str,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<T::Record>, Error>;
     fn index_range<T: TableSpec>(
         &mut self,
         index: &str,
@@ -912,16 +662,6 @@ impl ReadStore for Write<'_> {
         Write::get::<T>(self, key)
     }
 
-    fn index<T: TableSpec>(
-        &mut self,
-        index: &str,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<T::Record>, Error> {
-        Write::index::<T>(self, index, prefix, after, limit)
-    }
-
     fn index_range<T: TableSpec>(
         &mut self,
         index: &str,
@@ -931,19 +671,9 @@ impl ReadStore for Write<'_> {
     }
 }
 
-impl ReadStore for Snapshot {
+impl ReadStore for &Snapshot {
     fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error> {
         Snapshot::get::<T>(self, key)
-    }
-
-    fn index<T: TableSpec>(
-        &mut self,
-        index: &str,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<T::Record>, Error> {
-        Snapshot::index::<T>(self, index, prefix, after, limit)
     }
 
     fn index_range<T: TableSpec>(
@@ -981,211 +711,6 @@ fn compacting<R: ReadStore + ?Sized>(
             return Ok(false);
         };
         after = Some(last.cursor.clone());
-    }
-}
-
-fn event_plan(
-    snapshot: &Snapshot,
-    id: &session::Id,
-    target: &Target,
-    now: i64,
-) -> Result<EventPlan, Error> {
-    let activation = snapshot
-        .get::<RevisionTable>(&tuple_key(&[
-            KeyPart::String(id.as_lossless()),
-            KeyPart::I64(target.state.revision),
-        ]))?
-        .and_then(|revision| revision.activation_sequence)
-        .unwrap_or(target.through);
-    let expired = ended_jobs(snapshot, id)?
-        .into_iter()
-        .filter(|(_, ended)| *ended <= now.saturating_sub(ERROR_RETENTION))
-        .filter_map(|(job, _)| job.manifest_digest)
-        .map(|digest| {
-            Ok(snapshot
-                .get::<ManifestTable>(&key(&digest))?
-                .and_then(|blob| covered_seq(blob.content.value())))
-        })
-        .collect::<Result<Vec<_>, Error>>()?
-        .into_iter()
-        .flatten()
-        .max();
-    Ok(EventPlan {
-        floor: activation,
-        error_floor: target.through.min(expired.unwrap_or(0)),
-        latest: latest_events(snapshot, &target.session)?,
-        messages: BTreeSet::new(),
-        shells: BTreeSet::new(),
-        admissions: BTreeMap::new(),
-    })
-}
-
-fn kept_messages(tx: &mut Write<'_>, target: &Target, plan: &mut EventPlan) -> Result<(), Error> {
-    let mut after_receipt = None;
-    loop {
-        let rows = tx.index_range::<AdmissionReceiptTable>(
-            "session_admission_receipt_session_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
-                prefix: Some(&key(&target.session)),
-                order: IndexOrder::Ascending,
-                after: after_receipt.as_ref(),
-                limit: 128,
-            },
-        )?;
-        let Some(last) = rows.last() else {
-            break;
-        };
-        after_receipt = Some(last.cursor.clone());
-        for row in rows {
-            let receipt = row.record;
-            if receipt.admitted_seq <= target.through
-                && tx.get::<PendingTable>(&key(&receipt.id))?.is_none()
-            {
-                plan.admissions.insert(receipt.id, receipt.admitted_seq);
-            }
-        }
-    }
-    let prefix = key(&target.session);
-    let upper = tuple_key(&[
-        KeyPart::String(&target.session),
-        KeyPart::I64(target.through.max(plan.floor)),
-    ]);
-    let mut after = None;
-    loop {
-        let rows = tx.index_range::<MessageTable>(
-            "session_message_session_seq_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Excluded(&upper),
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: 128,
-            },
-        )?;
-        let Some(last) = rows.last() else {
-            break;
-        };
-        after = Some(last.cursor.clone());
-        for row in rows {
-            if row.record.type_.as_str() == Some("shell")
-                && let Some(JsonValue::String(shell)) = field(&row.record.data, "shellID")
-            {
-                plan.shells.insert(shell.clone());
-            }
-            plan.messages.insert(row.record.id);
-        }
-    }
-    Ok(())
-}
-
-fn latest_events(snapshot: &Snapshot, session: &LosslessString) -> Result<BTreeSet<i64>, Error> {
-    let mut latest = BTreeSet::new();
-    for type_ in LATEST_TYPES
-        .iter()
-        .filter(|type_| **type_ != CONTEXT_OBSERVED)
-    {
-        let prefix = tuple_key(&[KeyPart::String(session), KeyPart::String(&(*type_).into())]);
-        latest.extend(
-            snapshot
-                .index_range::<EventTable>(
-                    "event_aggregate_type_seq_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&prefix),
-                        order: IndexOrder::Descending,
-                        after: None,
-                        limit: 1,
-                    },
-                )?
-                .into_iter()
-                .map(|row| row.record.seq),
-        );
-    }
-    let prefix = tuple_key(&[
-        KeyPart::String(session),
-        KeyPart::String(&CONTEXT_OBSERVED.into()),
-    ]);
-    let mut sources = BTreeMap::new();
-    let mut after = None;
-    loop {
-        let rows = snapshot.index_range::<EventTable>(
-            "event_aggregate_type_seq_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: 128,
-            },
-        )?;
-        let Some(last) = rows.last() else {
-            latest.extend(sources.into_values());
-            return Ok(latest);
-        };
-        after = Some(last.cursor.clone());
-        for row in rows {
-            let source = match field(&row.record.data, "source") {
-                Some(JsonValue::String(source)) => Some(source.clone()),
-                _ => None,
-            };
-            sources.insert(source, row.record.seq);
-        }
-    }
-}
-
-fn deletable(event: &Event, plan: &EventPlan) -> bool {
-    let type_ = event.type_.as_str().unwrap_or_default();
-    if type_ == "session.input.edited.1" && event.seq <= plan.floor {
-        return matches!(field(&event.data, "inputID"), Some(JsonValue::String(id)) if plan.admissions.get(id).is_some_and(|seq| *seq < event.seq));
-    }
-    if type_ == "session.input.admitted.1" && event.seq <= plan.floor {
-        return matches!(field(&event.data, "inputID"), Some(JsonValue::String(id)) if plan.admissions.get(id) == Some(&event.seq));
-    }
-    ((MESSAGE_EVENT_TYPES.contains(&type_) && event.seq < plan.floor)
-        || (ERROR_EVENT_TYPES.contains(&type_) && event.seq < plan.error_floor))
-        && !plan.latest.contains(&event.seq)
-        && !references(event, plan)
-}
-
-fn references(event: &Event, plan: &EventPlan) -> bool {
-    let names = |name: &str, set: &BTreeSet<LosslessString>| matches!(field(&event.data, name), Some(JsonValue::String(id)) if set.contains(id));
-    let projected = event
-        .id
-        .as_str()
-        .and_then(|id| id.get(4..))
-        .is_some_and(|suffix| {
-            plan.messages
-                .contains(&LosslessString::from(format!("msg_{suffix}").as_str()))
-        });
-    let inputs = matches!(
-        field(&event.data, "inputIDs"),
-        Some(JsonValue::Array(inputs)) if inputs
-            .iter()
-            .any(|input| matches!(input, JsonValue::String(id) if plan.messages.contains(id)))
-    );
-    let shell = matches!(
-        field(&event.data, "shell").and_then(|shell| field(shell, "id")),
-        Some(JsonValue::String(id)) if plan.shells.contains(id)
-    );
-    names("assistantMessageID", &plan.messages)
-        || names("activationMessageID", &plan.messages)
-        || projected
-        || inputs
-        || shell
-}
-
-fn covered_seq(manifest: &JsonValue) -> Option<i64> {
-    match field(manifest, "summary")
-        .and_then(|summary| field(summary, "coveredThrough"))
-        .and_then(|covered| field(covered, "seq"))
-    {
-        Some(JsonValue::Number(seq)) if *seq >= 0.0 && seq.fract() == 0.0 => Some(*seq as i64),
-        _ => None,
     }
 }
 

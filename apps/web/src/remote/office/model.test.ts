@@ -11,7 +11,7 @@ const selected = (kind: string) => model(kind).actors.find((actor) => actor.sele
 test('signed-out input has no session data', () => assert.equal(model('signed-out').actors.length, 0))
 test('missing selected device cannot display remembered sessions', () => assert.equal(projectOffice({ ...scenario('tool'), deviceID: undefined }, preferences).actors.length, 0))
 test('empty is empty, never demo data', () => assert.deepEqual(model('empty').actors, []))
-for (const [input, expected] of [['tool','tool'],['thinking','thinking'],['attention','attention'],['compacting','compacting'],['idle','idle'],['failed','failed'],['interrupted','interrupted'],['offline','offline'],['reconnecting','reconnecting']] as const) {
+for (const [input, expected] of [['tool','tool'],['thinking','thinking'],['attention','attention'],['idle','idle'],['failed','failed'],['interrupted','interrupted'],['offline','offline'],['reconnecting','reconnecting']] as const) {
   test(`selected ${input} projects as ${expected}`, () => assert.equal(selected(input).status, expected))
 }
 test('a family activity read keeps the root tool visible without the selected transcript', () => assert.equal(projectOffice({ ...scenario('tool'), selected: undefined }, preferences).actors[0]!.status, 'tool'))

@@ -79,6 +79,151 @@ fn relay_config(bridge: &Bridge) -> ServerConfig {
     ServerConfig::decode(&JsonValue::Object(config)).unwrap()
 }
 
+const IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct PrivateDirectory(std::path::PathBuf);
+
+impl PrivateDirectory {
+    fn create() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let nanoseconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let path =
+            std::env::temp_dir().join(format!("yc-idle-{}-{nanoseconds}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for PrivateDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct IdleRelay {
+    child: std::process::Child,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for IdleRelay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let Some(reader) = self.reader.take() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + IDLE_WAIT;
+        while !reader.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
+        } else if !std::thread::panicking() {
+            panic!("joining the reader: it did not end after the relay was killed");
+        }
+    }
+}
+
+fn readable_by(source: &impl std::os::fd::AsRawFd, deadline: std::time::Instant, stage: &str) {
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut waiting = libc::pollfd {
+            fd: source.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        match unsafe { libc::poll(&mut waiting, 1, remaining.as_millis() as libc::c_int) } {
+            1 => return,
+            0 => panic!("{stage}: nothing arrived within {IDLE_WAIT:?}"),
+            _ => {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted,
+                    "{stage}: {error}"
+                );
+            }
+        }
+    }
+}
+
+fn read_within(
+    source: &mut (impl std::io::Read + std::os::fd::AsRawFd),
+    buffer: &mut [u8],
+    stage: &str,
+) {
+    let deadline = std::time::Instant::now() + IDLE_WAIT;
+    let mut filled = 0;
+    while filled < buffer.len() {
+        readable_by(&*source, deadline, stage);
+        let count = source
+            .read(&mut buffer[filled..])
+            .unwrap_or_else(|error| panic!("{stage}: {error}"));
+        assert_ne!(count, 0, "{stage}: the relay closed early");
+        filled += count;
+    }
+}
+
+#[test]
+fn an_idle_relay_never_holds_up_a_reader_of_its_output() {
+    use std::io::{Read, Write};
+    use std::os::{fd::AsRawFd, unix::net::UnixListener};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = PrivateDirectory::create();
+    let socket = directory.0.join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut relay = IdleRelay {
+        child: Command::new(runtime_bin())
+            .arg("--ycoding-internal-provider-mcp-v1")
+            .env("YCODING_PROVIDER_MCP_SOCKET", &socket)
+            .env("YCODING_PROVIDER_MCP_CAPABILITY", "0".repeat(64))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        reader: None,
+    };
+    readable_by(
+        &listener,
+        std::time::Instant::now() + IDLE_WAIT,
+        "accepting the relay",
+    );
+    let (mut bridge, _) = listener.accept().expect("accepting the relay");
+    bridge.set_nonblocking(false).unwrap();
+    bridge.set_write_timeout(Some(IDLE_WAIT)).unwrap();
+    read_within(&mut bridge, &mut [0u8; 64], "reading the capability");
+    bridge.write_all(b"ready\n").expect("writing ready");
+    let mut output = relay.child.stdout.take().unwrap();
+    let mut line = [0u8; 6];
+    read_within(&mut output, &mut line, "reading ready from the relay");
+    assert_eq!(&line, b"ready\n");
+    std::thread::sleep(Duration::from_millis(200));
+    let flags = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) };
+    assert_ne!(flags, -1);
+    assert_ne!(
+        unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        -1
+    );
+    let (sender, read) = mpsc::channel();
+    relay.reader = Some(std::thread::spawn(move || {
+        let _ = sender.send(output.read(&mut [0u8; 1]).map_err(|error| error.kind()));
+    }));
+    assert_eq!(
+        read.recv_timeout(Duration::from_secs(5)),
+        Ok(Err(std::io::ErrorKind::WouldBlock)),
+        "reading the idle relay's output blocked"
+    );
+}
+
 #[compio::test]
 async fn provider_mcp_stdio_relay_speaks_2026_07_28_and_sep_2640_skills_end_to_end() {
     let runtime = runtime_bin();

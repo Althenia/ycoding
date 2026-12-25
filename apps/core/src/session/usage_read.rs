@@ -401,14 +401,19 @@ impl Read {
         id: &session::Id,
         selection: Selection,
     ) -> Result<BTreeSet<LosslessString>, Error> {
-        let root = self
-            .data
-            .sessions
-            .get(id.as_lossless())
-            .ok_or(Error::Domain {
+        let Some(root) = self.data.sessions.get(id.as_lossless()) else {
+            if self
+                .snapshot
+                .get::<SessionTable>(&super::key(id.as_lossless()))?
+                .is_some()
+            {
+                return Ok(BTreeSet::from([id.as_lossless().clone()]));
+            }
+            return Err(Error::Domain {
                 kind: "not_found",
                 message: "Session not found",
-            })?;
+            });
+        };
         let mut selected = BTreeSet::from([root.id.clone()]);
         if selection == Selection::Session {
             return Ok(selected);
@@ -683,12 +688,18 @@ fn session_summary(
         return Err(unavailable());
     }
     let handle = client.analytics().map_err(analytics_error)?;
-    let data = handle
+    let published = handle
         .usage_data_latest_in(snapshot)
-        .map_err(analytics_error)?
-        .ok_or_else(unavailable)?;
+        .map_err(analytics_error)?;
+    let retained = published.is_none() && handle.has_retained(snapshot).map_err(analytics_error)?;
+    let data = match published {
+        Some(data) => data,
+        None if retained => Arc::default(),
+        None => return Err(unavailable()),
+    };
     let cells = ycoding_store::usage_cells::session_totals(snapshot, id.as_lossless())?;
-    if cells.iter().any(|cell| cell.counts[7] > 0)
+    if !retained
+        && cells.iter().any(|cell| cell.counts[7] > 0)
         && !handle
             .is_active_usage_data(&data)
             .map_err(analytics_error)?
@@ -1109,7 +1120,7 @@ pub(crate) fn presentation_key(
 #[derive(Default)]
 struct Aggregate {
     counts: [i64; ycoding_store::usage_cells::COUNTS.len()],
-    amounts: [Decimal; 11],
+    amounts: [Decimal; ycoding_store::usage_cells::AMOUNTS.len()],
     generation_rate: f64,
     corrections: i64,
 }
@@ -1154,6 +1165,12 @@ impl Aggregate {
             Value::BigInt(self.counts[9]),
             Value::BigInt(self.counts[10]),
             Value::BigInt(self.counts[ycoding_store::usage_cells::USAGE_REPORTED]),
+            Value::Boolean(self.counts[18] == self.counts[0]),
+            if self.counts[19] > 0 && self.counts[19] == self.counts[5] {
+                Value::Blob(self.amounts[11].to_bytes()?)
+            } else {
+                Value::Null
+            },
         ]);
         reports::metrics(&values)
     }
@@ -1522,6 +1539,8 @@ impl Totals {
                     requests: metrics.logical,
                     tokens: metrics.tokens,
                     cache_read_reported: metrics.cache_read_reported,
+                    cache_write_reported: metrics.cache_write_reported,
+                    cache_reported_input: metrics.cache_reported_input,
                     cost: metrics.cost,
                     cost_provenance: metrics.cost_provenance,
                 })
@@ -1551,6 +1570,8 @@ impl Totals {
             }),
             cost_coverage: totals.cost_coverage,
             cache_read_reported: totals.cache_read_reported,
+            cache_write_reported: totals.cache_write_reported,
+            cache_reported_input: totals.cache_reported_input,
             models: (!models.is_empty()).then_some(models),
             latest_invalidation: latest.0,
             latest_namespace: latest.1,
@@ -1678,6 +1699,36 @@ struct Group {
     hour: i64,
     aggregate: Aggregate,
 }
+fn ancestor_agents(
+    read: &Read,
+    members: Option<&BTreeSet<LosslessString>>,
+    session: &LosslessString,
+) -> Result<BTreeSet<String>, Error> {
+    let mut agents = BTreeSet::new();
+    let mut seen = BTreeSet::from([session.clone()]);
+    let mut current = read
+        .data
+        .sessions
+        .get(session)
+        .and_then(|member| member.parent.clone());
+    while let Some(id) = current {
+        if !seen.insert(id.clone()) || members.is_some_and(|members| !members.contains(&id)) {
+            break;
+        }
+        let row = read
+            .snapshot
+            .read_statement(10_000)
+            .get::<SessionTable>(&super::key(&id))?;
+        agents.extend(row.and_then(|row| row.agent).map(|agent| text(&agent)));
+        current = read
+            .data
+            .sessions
+            .get(&id)
+            .and_then(|member| member.parent.clone());
+    }
+    Ok(agents)
+}
+
 fn report_groups(
     read: &Read,
     id: Option<&session::Id>,
@@ -1971,6 +2022,8 @@ fn report(
     let family = if id.is_some() { "session" } else { "backend" };
     let mut total = Aggregate::default();
     let mut groups = BTreeMap::<String, (u32, Group)>::new();
+    let mut inclusive = BTreeMap::<String, Aggregate>::new();
+    let mut lineage = BTreeMap::<LosslessString, BTreeSet<String>>::new();
     let mut histogram = Some(ExactHistogram::new(EXACT_HISTOGRAM_ENTRIES));
     let max_span = if matches!(grouping, "hour" | "day" | "month")
         && !matches!(requested_zone, None | Some(Zone::Iana(chrono_tz::UTC)))
@@ -1991,6 +2044,18 @@ fn report(
             }
             read.track(&row);
             total.add(&row)?;
+            if grouping == "agent" {
+                let session = &row.cell.dimensions.session_id;
+                if !lineage.contains_key(session) {
+                    let agents = ancestor_agents(read, members, session)?;
+                    lineage.insert(session.clone(), agents);
+                }
+                let mut agents = lineage[session].clone();
+                agents.insert(text(&row.cell.dimensions.agent));
+                for agent in agents {
+                    inclusive.entry(agent).or_default().add(&row)?;
+                }
+            }
             let mut destinations = Vec::new();
             for candidate in report_groups(read, id, grouping, requested_zone, &row)? {
                 let next = u32::try_from(groups.len() + 1)
@@ -2211,6 +2276,9 @@ fn report(
                         .ok_or(Error::Rejected("Missing Usage distribution"))?,
                 )?,
             );
+            if let Some(aggregate) = inclusive.get(&group.key) {
+                object = object.field("inclusive", &aggregate.metrics()?);
+            }
             if let Some(span) = temporal_span(input, &group.key)?
                 && group.aggregate.counts[12] > 0
             {

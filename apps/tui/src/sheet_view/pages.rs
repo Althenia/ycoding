@@ -1,7 +1,7 @@
 //! The Board and Timeline pages: an approval gate on top, then conversation, working result and
 //! saved items side by side, or the events beside the selected one's preview.
 
-use super::{Canvas, gate_rows};
+use super::{Canvas, gate_rows, plural};
 use crate::{
     atelier::{Hotspot, Intent},
     chrome::{BACKGROUND, ERROR, INFO, LABEL, SEPARATOR, SUBDUED, SUCCESS, TEXT, WARNING},
@@ -224,9 +224,14 @@ fn column(
     area: (usize, usize, usize),
 ) {
     match index {
-        0 => conversation(page, board, chosen, compacted(app), area),
-        1 if board.units.is_empty() && compacted(app) => {}
-        1 => result(page, board.units.get(chosen), area),
+        0 => conversation(page, board, chosen, area),
+        1 => result(
+            page,
+            app,
+            board.units.get(chosen),
+            chosen + 1 >= board.units.len(),
+            area,
+        ),
         _ => saved(page, app, board, area),
     }
 }
@@ -237,34 +242,17 @@ fn title(unit: &Unit) -> &str {
         .unwrap_or("Earlier prompt (history not loaded)")
 }
 
-fn compacted(app: &App) -> bool {
-    app.transcript
-        .messages
-        .iter()
-        .any(|message| message["type"] == "compaction" && message["status"] == "completed")
-}
-
 fn conversation(
     page: &mut Page,
     board: &Board,
     chosen: usize,
-    compacted: bool,
-    (x, mut y, limit): (usize, usize, usize),
+    (x, y, limit): (usize, usize, usize),
 ) {
-    let after = compacted && board.units.last().is_some_and(|unit| unit.compacted);
-    if compacted && !after {
-        page.put((x, y, limit), "Conversation compacted", SUBDUED, false);
-        y += 2;
-    } else if board.units.is_empty() {
+    if board.units.is_empty() {
         page.put((x, y, limit), "No messages yet", SUBDUED, false);
     }
-    let room = page.height.saturating_sub(y + if after { 2 } else { 0 }) / 2;
+    let room = page.height.saturating_sub(y) / 2;
     let first = chosen.saturating_sub(room.saturating_sub(1));
-    let listed = board.units.len().saturating_sub(first).min(room.max(1));
-    if after && first + listed == board.units.len() {
-        let below = y + listed * 2;
-        page.put((x, below, limit), "Conversation compacted", SUBDUED, false);
-    }
     for (offset, (index, unit)) in board
         .units
         .iter()
@@ -296,13 +284,52 @@ fn outcome(unit: &Unit) -> Color {
     }
 }
 
-fn result(page: &mut Page, unit: Option<&Unit>, (x, mut y, limit): (usize, usize, usize)) {
+fn running_work(page: &mut Page, app: &App, (x, y, limit): (usize, usize, usize)) -> bool {
+    use crate::rail::side::Summary;
+    let lines = crate::rail::side::live_summary(app, limit.saturating_sub(x));
+    let shown = !lines.is_empty();
+    for (row, line) in (y..page.height).zip(lines) {
+        let area = (x, row, limit);
+        match line {
+            Summary::Sky(stars, sun) => {
+                page.put(area, &stars, INFO, false);
+                page.put((x + sun, row, limit), "☀", WARNING, true);
+            }
+            Summary::Landscape(text) => page.put(area, &text, INFO, false),
+            Summary::Title(text) => page.put(area, &text, SUCCESS, true),
+            Summary::Text(text) => page.put(area, &text, TEXT, false),
+            Summary::Heading(text) => page.put(area, &text, LABEL, true),
+            Summary::Detail(text) => page.put(area, &text, SUBDUED, false),
+            Summary::Links => {
+                page.link(area, "↳ Team", INFO, Intent::Run(Command::Swarm));
+                page.link(
+                    (x + 10, row, limit),
+                    "↳ Review",
+                    INFO,
+                    Intent::Run(Command::Reviews),
+                );
+            }
+        }
+    }
+    shown
+}
+
+fn result(
+    page: &mut Page,
+    app: &App,
+    unit: Option<&Unit>,
+    latest: bool,
+    (x, mut y, limit): (usize, usize, usize),
+) {
+    if latest && running_work(page, app, (x, y, limit)) {
+        return;
+    }
     let Some(unit) = unit else {
         page.put((x, y, limit), "No result yet", SUBDUED, false);
         return;
     };
     page.put((x, y, limit), title(unit), TEXT, true);
-    let steps = format!("{} · {} steps", unit.outcome.word(), unit.steps);
+    let steps = format!("{} · {}", unit.outcome.word(), plural(unit.steps, "step"));
     page.put((x, y + 1, limit), &steps, outcome(unit), false);
     y += 3;
     if let Some(reason) = &unit.reason {
@@ -455,7 +482,7 @@ fn timeline(page: &mut Page, app: &App, board: &Board, chosen: usize, top: usize
             TEXT,
             Intent::Unit(unit.id.clone()),
         );
-        let steps = format!("{} · {} steps", unit.outcome.word(), unit.steps);
+        let steps = format!("{} · {}", unit.outcome.word(), plural(unit.steps, "step"));
         page.put((4, y + 2, list), &steps, LABEL, false);
         y += 4;
     }
@@ -474,6 +501,12 @@ fn timeline(page: &mut Page, app: &App, board: &Board, chosen: usize, top: usize
         Intent::Keys(vec![Key::Enter]),
     );
     if app.id.is_some() {
-        result(page, board.units.get(chosen), (x, start, width - 1));
+        result(
+            page,
+            app,
+            board.units.get(chosen),
+            chosen + 1 >= board.units.len(),
+            (x, start, width - 1),
+        );
     }
 }

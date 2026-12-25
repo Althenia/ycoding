@@ -67,6 +67,11 @@ export function ownerBindingStatus(binding, servers) {
   return `${state} · write requires approval${capability}`
 }
 
+export function chatNoteDraft(previous, sender, text, createID) {
+  if (previous?.sender === sender && previous.text === text) return previous
+  return { sender, text, noteID: createID() }
+}
+
 export function formatSeconds(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? `${value.toFixed(1)} s` : "Unreported"
 }

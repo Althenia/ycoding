@@ -192,7 +192,7 @@ fn basename(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-fn project_name(entry: &Value) -> Option<&str> {
+pub(crate) fn project_name(entry: &Value) -> Option<&str> {
     field(entry, "projectName").or_else(|| {
         field(entry, "projectWorktree")
             .map(basename)
@@ -1650,16 +1650,22 @@ fn tasks(
                         y,
                         right,
                         &format!(
-                            "◇ {} · lead session · {} agents · {} shells",
+                            "◇ {} · lead session · {} · {}",
                             data.title(root),
-                            data.rows
-                                .iter()
-                                .filter(|row| row.root == *root && row.kind == Kind::Agent)
-                                .count(),
-                            data.rows
-                                .iter()
-                                .filter(|row| row.root == *root && row.kind == Kind::Shell)
-                                .count()
+                            crate::sheet_view::plural(
+                                data.rows
+                                    .iter()
+                                    .filter(|row| row.root == *root && row.kind == Kind::Agent)
+                                    .count(),
+                                "agent"
+                            ),
+                            crate::sheet_view::plural(
+                                data.rows
+                                    .iter()
+                                    .filter(|row| row.root == *root && row.kind == Kind::Shell)
+                                    .count(),
+                                "shell"
+                            )
                         ),
                         TEXT,
                         true,
@@ -2130,7 +2136,7 @@ mod tests {
             panic!("o should open the agent's Session");
         };
         app.switch(id);
-        app.sheets.adapt(140);
+        app.set_terminal_width(140);
         assert_eq!(app.sheets.view, crate::sheet::View::Focus);
     }
 

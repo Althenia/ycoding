@@ -135,10 +135,6 @@ pub fn summarize<'a>(rows: impl Iterator<Item = (&'a Query, &'a Vec<String>)>) -
     Value::Object(groups.into_iter().map(|(k, v)| (k, v.json())).collect())
 }
 
-pub fn percentile(sorted: &[u128], pct: usize) -> u128 {
-    sorted[(sorted.len() * pct).div_ceil(100).max(1) - 1]
-}
-
 pub struct Usage {
     pub cpu_ms: u128,
     pub peak_rss_bytes: u64,

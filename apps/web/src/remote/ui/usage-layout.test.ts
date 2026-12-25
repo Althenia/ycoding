@@ -310,3 +310,9 @@ test("Usage has named view controls, a distinct Stats section, no duplicate Mana
   const tablet = css.match(/@container \(max-width: 1023px\) \{([\s\S]*?)\n\}/)?.[1] ?? ""
   expect(tablet).toContain(".usage-tiles { grid-template-columns: minmax(0, 1fr); }")
 })
+
+test("a long project path cannot squeeze the other report columns to a character per line", async () => {
+  const css = await Bun.file(new URL("./usage.css", import.meta.url)).text()
+  expect(css).toContain(".usage-table-wrap :is(td, thead th) { white-space: nowrap; }")
+  expect(css).toContain(".usage-table-wrap tbody th { min-inline-size: 16ch; overflow-wrap: anywhere; }")
+})

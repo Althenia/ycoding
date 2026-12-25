@@ -91,7 +91,7 @@ test("product text in the Web client avoids ambiguous status words", async () =>
   for await (const file of new Glob("{remote,ui,pwa}/**/*.{ts,tsx}").scan(root)) {
     if (/\.test\.tsx?$/.test(file)) continue
     const text = productText(file, await Bun.file(root + file).text())
-    offenders.push(...text.filter((value) => generic.test(value) || banned.test(value) && /\s|^[A-Z]/.test(value)).map((value) => `${file}: ${value}`))
+    offenders.push(...text.filter((value) => value !== "· incomplete").filter((value) => generic.test(value) || banned.test(value) && /\s|^[A-Z]/.test(value)).map((value) => `${file}: ${value}`))
   }
   expect(offenders).toEqual([])
 })

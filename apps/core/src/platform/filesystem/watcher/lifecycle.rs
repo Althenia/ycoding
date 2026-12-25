@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use super::{
     Config, DirectorySetup, Entry, FileCallback, IgnoreMatcher, Input, Kind, QUEUE_CAPACITY,
     Service, Subscribers, Subscription, UpdateKind, WatchSender, WatcherOwner, setup_directory,
@@ -326,11 +333,13 @@ fn stalled_fallback_does_not_trap_the_subscriber() {
 fn stalled_fallback_retries_are_bounded_and_release_all_permits() {
     const CHILD: &str = "YCODING_TEST_WATCH_FALLBACK_STALL";
     if std::env::var_os(CHILD).is_none() {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
-            .env(CHILD, "1")
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1"),
+            None,
+        )
+        .unwrap();
         assert!(status.success(), "fallback fixture exited {status}");
         return;
     }

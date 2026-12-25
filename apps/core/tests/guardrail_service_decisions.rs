@@ -141,9 +141,9 @@ fn private_provenance(events: &[JsonValue]) {
 }
 
 #[compio::test]
-async fn manual_waits_for_a_human_and_auto_approves_every_ask_with_or_without_defer() {
+async fn manual_waits_for_a_human_and_auto_approves_every_ask_from_readable_rules() {
     for (mode, deferred) in [("manual", false), ("auto", false), ("auto", true)] {
-        for config in [settings(), invalid()] {
+        for (config, readable) in [(settings(), true), (invalid(), false)] {
             let harness = Harness::new();
             let root = harness.fixture.session_with(
                 "ses_root",
@@ -157,7 +157,7 @@ async fn manual_waits_for_a_human_and_auto_approves_every_ask_with_or_without_de
             }
             let service = service(&harness, config);
             let admission = service.assert(input(&root, COMMAND)).unwrap();
-            if mode == "auto" {
+            if mode == "auto" && readable {
                 assert_eq!(admission.effect, Effect::Allow, "{mode} {deferred}");
                 assert!(admission.request.is_none());
                 admission.reservation.unwrap().release();
@@ -165,6 +165,15 @@ async fn manual_waits_for_a_human_and_auto_approves_every_ask_with_or_without_de
                     guardrail::DecidedData::decode(&harness.event("guardrail.decided").await)
                         .unwrap();
                 assert_eq!(decided.decision, guardrail::Decision::Allow);
+            } else if deferred {
+                assert_eq!(admission.effect, Effect::Ask, "{mode} {readable}");
+                assert!(matches!(
+                    settled(admission.wait.unwrap()).await,
+                    Err(guardrails::Error::Deferred { .. })
+                ));
+                assert_eq!(harness.reviews.list(&root).unwrap().len(), 1);
+                assert!(durable(&harness, &root, "session.guardrail.approved.1").is_empty());
+                continue;
             } else {
                 assert_eq!(admission.effect, Effect::Ask);
                 let request = admission.request.unwrap();

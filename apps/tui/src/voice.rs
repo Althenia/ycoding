@@ -148,6 +148,10 @@ impl Voice {
             && capabilities.selected_voice_route_by_id(saved).is_none()
     }
 
+    pub(crate) fn selected_voice(&self) -> String {
+        terminal::safe(&self.preferences.effective_voice(self.provider))
+    }
+
     pub(crate) fn route_summary(&self, capabilities: &Capabilities) -> String {
         if let Some(id) = self.route_id.as_deref()
             && let Some(route) = capabilities.selected_voice_route_by_id(id)
@@ -665,7 +669,7 @@ impl Voice {
                 _ => WARNING,
             };
             let issue = self.error.as_deref().unwrap_or(&expected_issue);
-            for text in terminal::wrap(issue, content_width.max(1))
+            for text in terminal::wrap_words(issue, content_width.max(1))
                 .into_iter()
                 .take(6)
             {
@@ -762,7 +766,7 @@ impl Voice {
             ));
             lines.push(row("Esc close", SUBDUED, PANEL, false));
             if let Some(error) = self.error.as_deref().or(self.audition.error.as_deref()) {
-                for text in terminal::wrap(error, content_width.max(1))
+                for text in terminal::wrap_words(error, content_width.max(1))
                     .into_iter()
                     .take(3)
                 {
@@ -773,7 +777,7 @@ impl Voice {
         if self.device.is_some()
             && let Some(error) = &self.error
         {
-            for text in terminal::wrap(error, content_width.max(1))
+            for text in terminal::wrap_words(error, content_width.max(1))
                 .into_iter()
                 .take(3)
             {

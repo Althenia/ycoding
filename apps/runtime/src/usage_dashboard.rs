@@ -62,7 +62,7 @@ pub async fn read(
         usage_dashboard::Info::Ready(ready) => {
             ready.quota = matching_quota(Some(&ready.revision), quota, selected.as_deref());
         }
-        usage_dashboard::Info::Preparing { quota: slot }
+        usage_dashboard::Info::Preparing { quota: slot, .. }
         | usage_dashboard::Info::Error { quota: slot, .. } => {
             *slot = Some(matching_quota(None, quota, selected.as_deref()));
         }
@@ -153,6 +153,7 @@ mod tests {
             r#"{"status":"preparing"}"#,
             r#"{"status":"error","message":"Synthetic preparation failed"}"#,
             r#"{"status":"preparing","quota":{"status":"preparing"}}"#,
+            r#"{"status":"preparing","notice":"Usage is being rebuilt. Nothing was lost."}"#,
             r#"{"status":"error","message":"Synthetic preparation failed","quota":{"status":"error","message":"Provider quotas are unavailable"}}"#,
         ] {
             let value = usage_dashboard::Info::decode(

@@ -683,7 +683,7 @@ pub struct ContextItem {
     pub position: i64,
     pub terminal_seq: i64,
     pub input_kind: String,
-    pub payload: JsonValue,
+    pub digest: String,
     pub tokens: i64,
     pub dependency_group: Option<String>,
     pub tool_call: Option<ToolCall>,
@@ -973,7 +973,7 @@ pub fn remote(input: RemoteInput) -> Result<Manifest, RemoteError> {
 }
 
 pub fn selector(item: &ContextItem) -> TargetSelector {
-    let digest = payload_digest(&item.payload).into();
+    let digest = item.digest.as_str().into();
     match item.kind {
         ContextItemKind::Message => TargetSelector::Message(MessageSelector {
             message_id: item.message_id.clone(),
@@ -1565,7 +1565,7 @@ fn validate_reason(
     match exclusion {
         Exclusion::ExactDuplicate { .. } => {
             if target.input_kind != retained.input_kind
-                || payload_digest(&target.payload) != payload_digest(&retained.payload)
+                || target.digest != retained.digest
                 || item_identity(target) == item_identity(retained)
             {
                 add_issue(

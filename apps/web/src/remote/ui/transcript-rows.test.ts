@@ -29,10 +29,10 @@ test("places hydrated rejections before later messages and leaves queued input l
     .toEqual(["before", "guardrail:one", "guardrail:two", "later", "queued"])
 })
 
-test("renders no settled row without resident chat, including while only pending input or a compaction is resident", () => {
+test("renders no settled row without resident chat, including while only pending input or a compaction is loaded", () => {
   expect(keys([], [decision("retained", 3)])).toEqual([])
   expect(keys([{ ...user("queued", 2), state: "pending" }], [decision("retained", 3)])).toEqual(["queued"])
-  expect(keys([{ kind: "compaction", id: "compact", status: "running", created: 1 }], [decision("retained", 3)])).toEqual(["compact"])
+  expect(keys([{ kind: "compaction", id: "compact", status: "running", created: 1 }], [decision("retained", 3)])).toEqual([])
 })
 
 test("approved decisions never render while a rejection interleaves chronologically", () => {
@@ -72,16 +72,22 @@ test("overlapping tools preserve the latest completion before later untimed text
   expect(keys(messages, [decision("overlap", 25)])).toEqual(["assistant", "guardrail:overlap", "assistant:text:2"])
 })
 
-test("settled rows start at the first resident chat message, so compacted history and checkpoints hide covered rejections only in display", () => {
-  const decisions = [decision("covered", 3), decision("retained", 12)]
-  const completed: RemoteMessageView = { kind: "compaction", id: "compact", status: "completed", boundaryMessageID: "covered", created: 20 }
-  const checkpoint: RemoteMessageView = { kind: "synthetic", id: "checkpoint", text: "summary", metadata: { compactionCheckpoint: { through: 4 } }, created: 20 }
-  for (const marker of [completed, checkpoint]) {
-    expect(keys([marker, user("retained", 10)], decisions)).toEqual([...(marker.kind === "compaction" ? ["compact"] : []), "retained", "guardrail:retained"])
-    expect(keys([marker], decisions)).toEqual(marker.kind === "compaction" ? ["compact"] : [])
+test("settled rejections start at the first loaded chat message and a compaction moves none of them", () => {
+  const decisions = [decision("unloaded", 3), decision("covered", 11), decision("retained", 22)]
+  const chat = [user("before", 10), user("after", 20)]
+  const plain = keys(chat, decisions)
+  expect(plain).toEqual(["before", "guardrail:covered", "after", "guardrail:retained"])
+  const checkpoint: RemoteMessageView = { kind: "synthetic", id: "checkpoint", text: "summary", metadata: { compactionCheckpoint: { through: 4 } }, created: 2 }
+  for (const status of ["pending", "running", "completed", "failed"] as const) {
+    const marker: RemoteMessageView = { kind: "compaction", id: "compact", status, boundaryMessageID: "before", created: 2 }
+    for (const messages of [[marker, ...chat], [chat[0]!, marker, chat[1]!], [...chat, marker], [checkpoint, ...chat, marker]]) expect(keys(messages, decisions)).toEqual(plain)
+    expect(keys([marker], decisions)).toEqual([])
   }
-  expect(decisions.map((item) => item.requestID)).toEqual(["covered", "retained"])
-  expect(keys([{ ...completed, status: "running" }, user("retained", 10)], decisions)).toEqual(["compact", "retained", "guardrail:retained"])
+})
+
+test("items restored after a compaction add no row", () => {
+  const entry = foldRecallEvents([{ type: "session.recall.recorded", id: "recall_2", created: 2, data: { sessionID: "ses_a", key: "k", trigger: "compaction", methods: ["bm25"], outcome: "restored", elapsedMs: 1, injectedTokens: 5, items: [{ kind: "skill", id: "build", stage: "restored", method: "bm25", reason: "", source: { id: "skill:build", revision: "r1" } }] } }]).entries[0]!
+  expect(keys([user("prompt", 1), { kind: "recall", id: "recall_2", entry, created: 2 }], [])).toEqual(["prompt"])
 })
 
 test("a recall entry keeps its chronological place between the prompt and the reply", () => {

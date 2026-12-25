@@ -1,0 +1,197 @@
+{
+  "note": "Synthetic questions, labels and helper replies. Two candidates fit; useful is the labelled record. Even task numbers are held out.",
+  "examples": [
+    {
+      "session": "t1",
+      "query": "Why does the sandbox block writes to the cache?",
+      "candidates": [
+        "sandbox-overview",
+        "release-steps",
+        "sandbox-writable-paths"
+      ],
+      "useful": "sandbox-writable-paths",
+      "ranking": [
+        2,
+        0,
+        1
+      ],
+      "confidence": 0.92
+    },
+    {
+      "session": "t1",
+      "query": "Add a writable folder to the sandbox",
+      "candidates": [
+        "sandbox-overview",
+        "sandbox-history",
+        "sandbox-writable-paths"
+      ],
+      "useful": "sandbox-writable-paths",
+      "ranking": [
+        2,
+        0,
+        1
+      ],
+      "confidence": 0.9
+    },
+    {
+      "session": "t2",
+      "query": "Tag the next release",
+      "candidates": [
+        "release-notes-style",
+        "release-archive",
+        "release-tag-steps"
+      ],
+      "useful": "release-tag-steps",
+      "ranking": [
+        2,
+        0,
+        1
+      ],
+      "confidence": 0.88
+    },
+    {
+      "session": "t2",
+      "query": "Which name do release notes use?",
+      "candidates": [
+        "release-notes-style",
+        "release-archive",
+        "release-tag-steps"
+      ],
+      "useful": "release-notes-style",
+      "ranking": [
+        0,
+        2,
+        1
+      ],
+      "confidence": 0.86
+    },
+    {
+      "session": "t3",
+      "query": "Resume a paused upload",
+      "candidates": [
+        "upload-limits",
+        "upload-resume",
+        "upload-metrics"
+      ],
+      "useful": "upload-resume",
+      "ranking": [
+        1,
+        0,
+        2
+      ],
+      "confidence": 0.94
+    },
+    {
+      "session": "t3",
+      "query": "How large may an upload be?",
+      "candidates": [
+        "upload-limits",
+        "upload-resume",
+        "upload-metrics"
+      ],
+      "useful": "upload-limits",
+      "ranking": [
+        1,
+        2,
+        0
+      ],
+      "confidence": 0.7
+    },
+    {
+      "session": "t4",
+      "query": "A theme token looks wrong in dark mode",
+      "candidates": [
+        "theme-tokens",
+        "theme-export",
+        "theme-dark-contrast"
+      ],
+      "useful": "theme-dark-contrast",
+      "ranking": [
+        2,
+        0,
+        1
+      ],
+      "confidence": 0.83
+    },
+    {
+      "session": "t4",
+      "query": "Export the theme",
+      "candidates": [
+        "theme-tokens",
+        "theme-export",
+        "theme-dark-contrast"
+      ],
+      "useful": "theme-export",
+      "ranking": [
+        1,
+        0,
+        2
+      ],
+      "confidence": 0.9
+    },
+    {
+      "session": "t5",
+      "query": "Compact the closed store",
+      "candidates": [
+        "store-backup",
+        "store-metrics",
+        "store-compact-offline"
+      ],
+      "useful": "store-compact-offline",
+      "ranking": [
+        2,
+        1,
+        0
+      ],
+      "confidence": 0.91
+    },
+    {
+      "session": "t5",
+      "query": "Read the store size",
+      "candidates": [
+        "store-backup",
+        "store-metrics",
+        "store-compact-offline"
+      ],
+      "useful": "store-metrics",
+      "ranking": [
+        1,
+        0,
+        2
+      ],
+      "confidence": 0.4
+    },
+    {
+      "session": "t6",
+      "query": "Relay closes with 1002",
+      "candidates": [
+        "relay-overview",
+        "relay-close-codes",
+        "relay-deploy"
+      ],
+      "useful": "relay-close-codes",
+      "ranking": [
+        1,
+        0,
+        2
+      ],
+      "confidence": 0.89
+    },
+    {
+      "session": "t6",
+      "query": "Deploy the relay",
+      "candidates": [
+        "relay-overview",
+        "relay-close-codes",
+        "relay-deploy"
+      ],
+      "useful": "relay-deploy",
+      "ranking": [
+        2,
+        0,
+        1
+      ],
+      "confidence": 0.87
+    }
+  ]
+}

@@ -216,6 +216,48 @@ pub(crate) fn accounts(
     Ok(())
 }
 
+pub fn copy_accounts(
+    tx: &mut Write<'_>,
+    source: (&LosslessString, &LosslessString),
+    target: (&LosslessString, &LosslessString),
+) -> Result<(), Error> {
+    if !tx.registered::<AccountTable>() {
+        return Ok(());
+    }
+    let prefix = tuple_key(&[KeyPart::String(source.0)]);
+    let mut end = prefix.clone();
+    end.push(u8::MAX);
+    let mut lower = prefix;
+    while let Some(row) = tx
+        .scan::<AccountTable>(
+            std::ops::Bound::Included(lower.as_slice()),
+            std::ops::Bound::Excluded(end.as_slice()),
+            1,
+        )?
+        .pop()
+    {
+        let copied = tuple_key(&[
+            KeyPart::String(source.0),
+            KeyPart::String(&row.digest),
+            KeyPart::String(source.1),
+        ]);
+        if tx.get::<AccountTable>(&copied)?.is_some() {
+            AccountTable::put(
+                tx,
+                &Account {
+                    owner: target.0.clone(),
+                    digest: row.digest.clone(),
+                    assistant: target.1.clone(),
+                    count: 1,
+                },
+            )?;
+        }
+        lower = tuple_key(&[KeyPart::String(source.0), KeyPart::String(&row.digest)]);
+        lower.push(u8::MAX);
+    }
+    Ok(())
+}
+
 const COMPACTION_REQUEST: i64 = 0;
 const ENDED_JOB: i64 = 1;
 const EVENT_V1: i64 = 2;

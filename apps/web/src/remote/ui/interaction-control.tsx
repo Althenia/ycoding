@@ -146,6 +146,66 @@ function interactionPictureInPicture(view: () => InteractionView) {
   return { supported, phase, disabled: () => !frame() || phase() === "opening" || phase() === "open", open }
 }
 
+function createScreenPen() {
+  const [open, setOpen] = createSignal(false)
+  const [drawing, setDrawing] = createSignal(true)
+  const [ink, setInk] = createSignal(emptyInk)
+  let opener: HTMLButtonElement | undefined
+  const focus = () => opener?.focus({ preventScroll: true })
+  const close = () => {
+    setInk(endStroke)
+    setOpen(false)
+    focus()
+  }
+  const clear = () => {
+    setInk(emptyInk)
+    setOpen(false)
+  }
+  const escape = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || !open()) return
+    event.stopPropagation()
+    close()
+  }
+  const point = (event: PointerEvent & { currentTarget: SVGSVGElement }) =>
+    framePoint(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect())
+  const down = (event: PointerEvent & { currentTarget: SVGSVGElement }) => {
+    const start = point(event)
+    if (!open() || !drawing() || event.button !== 0 || !event.isPrimary || !start) return
+    event.currentTarget.setPointerCapture(event.pointerId)
+    event.preventDefault()
+    setInk((current) => beginStroke(current, start))
+  }
+  const move = (event: PointerEvent & { currentTarget: SVGSVGElement }) => {
+    const next = ink().drawing && event.currentTarget.hasPointerCapture(event.pointerId) ? point(event) : undefined
+    if (next) setInk((current) => extendStroke(current, next))
+  }
+  const up = (event: PointerEvent & { currentTarget: SVGSVGElement }) => {
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+    setInk(endStroke)
+  }
+  const Button = () => <button ref={opener} type="button" class="interaction-control__button interaction-control__draw" aria-label="Draw on this page" aria-pressed={open()} onClick={() => {
+    if (open()) return close()
+    setDrawing(true)
+    setOpen(true)
+  }}><Icon name="edit" size={14} /></button>
+  const Layer = () => <>
+    <Show when={open() || ink().strokes.length > 0}><Portal>
+      <svg class="interaction-control__screen-ink" data-pen={String(open() && drawing())} viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true" onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up}>
+        <For each={ink().strokes}>{(stroke) => <path d={strokePath(stroke)} />}</For>
+      </svg>
+    </Portal></Show>
+    <Show when={open()}><Portal>
+      <div class="interaction-draw-tools" role="toolbar" aria-label="Drawing tools">
+        <button type="button" class="interaction-control__button" aria-label="Toggle pen" aria-pressed={drawing()} onClick={() => { setInk(endStroke); setDrawing(!drawing()) }}>Pen</button>
+        <button type="button" class="interaction-control__button" aria-label="Undo stroke" data-tooltip="Undo" aria-disabled={ink().strokes.length === 0} onClick={() => { if (ink().strokes.length > 0) setInk(undoStroke) }}><Icon name="undo" size={14} /></button>
+        <button type="button" class="interaction-control__button" aria-label="Clear annotations" data-tooltip="Clear" aria-disabled={ink().strokes.length === 0} onClick={() => { if (ink().strokes.length > 0) setInk(emptyInk) }}><Icon name="eraser" size={14} /></button>
+        <button type="button" class="interaction-control__button" aria-label="Done drawing" onClick={close}>Done</button>
+      </div>
+    </Portal></Show>
+  </>
+  return { Button, Layer, clear, escape, focus }
+}
+
 export function InteractionControl(props: {
   readonly view: InteractionView
   readonly inlinePreview: boolean
@@ -211,7 +271,7 @@ export function InteractionControl(props: {
   let drag: Drag | undefined
   const interactive = (target: EventTarget | null) => target instanceof Element && target.closest("button, input, textarea, select, a") !== null
   const resize = () => {
-    clearScreenAnnotations()
+    pen.clear()
     setViewport({ width: window.innerWidth, height: window.innerHeight })
   }
   const cancelDrag = (event: KeyboardEvent) => {
@@ -222,22 +282,10 @@ export function InteractionControl(props: {
     setAnchor(current.prior)
     event.stopPropagation()
   }
-  const [screenPen, setScreenPen] = createSignal(false)
-  const [screenPenDraw, setScreenPenDraw] = createSignal(true)
-  const [screenInk, setScreenInk] = createSignal(emptyInk)
-  let penOpener: HTMLButtonElement | undefined
-  const closeScreenPen = () => {
-    setScreenInk(endStroke)
-    setScreenPen(false)
-    penOpener?.focus({ preventScroll: true })
-  }
-  const clearScreenAnnotations = () => {
-    setScreenInk(emptyInk)
-    setScreenPen(false)
-  }
+  const pen = createScreenPen()
   createEffect(on(() => [generation(), state()] as const, ([nextGen, nextState], previous) => {
     if (nextState !== "active" || stopping() || recovery() || (previous && previous[0] !== nextGen)) {
-      clearScreenAnnotations()
+      pen.clear()
     }
   }, { defer: true }))
   const onScreen = (event: Event) => {
@@ -246,10 +294,10 @@ export function InteractionControl(props: {
     const screen = typeof detail === "number" ? detail : (typeof detail === "object" && detail !== null ? Reflect.get(detail, "screen") : undefined)
     if (typeof screen !== "number" || !Number.isInteger(screen) || screen < 1 || screen > 135) return
     if (resolveInteractionScreen(screen) === "pen" && state() === "active" && floating()) {
-      penOpener?.focus({ preventScroll: true })
+      pen.focus()
       return
     }
-    clearScreenAnnotations()
+    pen.clear()
   }
   const dismissWithEscape = (event: KeyboardEvent) => {
     if (event.key !== "Escape") return
@@ -257,10 +305,7 @@ export function InteractionControl(props: {
       cancelDrag(event)
       return
     }
-    if (screenPen()) {
-      event.stopPropagation()
-      closeScreenPen()
-    }
+    pen.escape(event)
   }
   onMount(() => {
     window.addEventListener("focus", onReturn)
@@ -276,23 +321,6 @@ export function InteractionControl(props: {
       window.removeEventListener("ycoding-screen", onScreen)
     })
   })
-  const screenPoint = (event: PointerEvent & { currentTarget: SVGSVGElement }) =>
-    framePoint(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect())
-  const screenDown = (event: PointerEvent & { currentTarget: SVGSVGElement }) => {
-    const start = screenPoint(event)
-    if (!screenPen() || !screenPenDraw() || event.button !== 0 || !event.isPrimary || !start) return
-    event.currentTarget.setPointerCapture(event.pointerId)
-    event.preventDefault()
-    setScreenInk((current) => beginStroke(current, start))
-  }
-  const screenMove = (event: PointerEvent & { currentTarget: SVGSVGElement }) => {
-    const next = screenInk().drawing && event.currentTarget.hasPointerCapture(event.pointerId) ? screenPoint(event) : undefined
-    if (next) setScreenInk((current) => extendStroke(current, next))
-  }
-  const screenUp = (event: PointerEvent & { currentTarget: SVGSVGElement }) => {
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
-    setScreenInk(endStroke)
-  }
   const pointerDown = (event: PointerEvent & { currentTarget: HTMLElement }) => {
     if (!floating() || event.button !== 0 || !event.isPrimary || interactive(event.target)) return
     const at = position()
@@ -372,11 +400,7 @@ export function InteractionControl(props: {
         <Show when={!floating() ? interactionMachineLabel(props.view.status, props.machine) : undefined}>{(machine) => <span class="interaction-control__machine">{machine()}</span>}</Show>
       </span>
       <Show when={floating() && state() === "active"}>
-        <button ref={penOpener} type="button" class="interaction-control__button interaction-control__draw" aria-label="Draw on this page" aria-pressed={screenPen()} onClick={() => {
-          if (screenPen()) return closeScreenPen()
-          setScreenPenDraw(true)
-          setScreenPen(true)
-        }}><Icon name="crosshair" size={14} /></button>
+        <pen.Button />
       </Show>
       <Show when={state() === "active" && !recovery()}>
         <button type="button" class="interaction-control__button interaction-control__reveal" aria-label={props.view.revealed ? "Hide interaction preview" : "Show interaction preview"} aria-expanded={props.view.revealed} aria-disabled={busy()} aria-busy={busy()} onClick={() => { if (!busy()) props.onReveal(!props.view.revealed) }}><span class="interaction-control__text">{props.view.revealed ? "Hide preview" : "Show preview"}</span><Icon name={props.view.revealed ? "chevron-up" : "chevron-down"} size={14} /></button>
@@ -402,7 +426,7 @@ export function InteractionControl(props: {
         <button type="button" class="interaction-control__button interaction-control__stop-action" aria-label="Stop action" aria-disabled={priorityLocked("stop_action")} aria-busy={props.view.busy === "stop_action"} onClick={() => { if (!priorityLocked("stop_action")) props.onStopAction?.(current) }}>{props.view.busy === "stop_action" ? "Stopping action…" : "Stop action"}</button>
       }</Show>
       <Show when={generation()} keyed>{(current) =>
-        <button type="button" class="interaction-control__button interaction-control__stop" aria-label="Stop control" aria-disabled={stopping()} aria-busy={stopping()} onClick={() => { if (!stopping()) { clearScreenAnnotations(); props.onStop(current) } }}><Icon name="stop" size={14} /><span class="interaction-control__text">{stopping() ? "Stopping…" : "Stop control"}</span></button>
+        <button type="button" class="interaction-control__button interaction-control__stop" aria-label="Stop control" aria-disabled={stopping()} aria-busy={stopping()} onClick={() => { if (!stopping()) { pen.clear(); props.onStop(current) } }}><Icon name="stop" size={14} /><span class="interaction-control__text">{stopping() ? "Stopping…" : "Stop control"}</span></button>
       }</Show>
       <Show when={props.onRequest && (state() === "unavailable" || state() === "stopped") && props.view.busy === undefined}>
         <button type="button" class="interaction-control__button" onClick={() => props.onRequest?.("chrome")}>Request Chrome control</button>
@@ -450,19 +474,7 @@ export function InteractionControl(props: {
       <Show when={floating() && !remembered()}><p class="interaction-control__notice" role="status">Storage is off. This position lasts until you reload.</p></Show>
       <Show when={props.inlinePreview && props.view.revealed && state() === "active"}><InteractionPreview view={props.view} /></Show>
     </div>
-    <Show when={screenPen() || screenInk().strokes.length > 0}><Portal>
-      <svg class="interaction-control__screen-ink" data-pen={String(screenPen() && screenPenDraw())} viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true" onPointerDown={screenDown} onPointerMove={screenMove} onPointerUp={screenUp} onPointerCancel={screenUp} onLostPointerCapture={screenUp}>
-        <For each={screenInk().strokes}>{(stroke) => <path d={strokePath(stroke)} />}</For>
-      </svg>
-    </Portal></Show>
-    <Show when={screenPen()}><Portal>
-      <div class="interaction-draw-tools" role="toolbar" aria-label="Drawing tools">
-        <button type="button" class="interaction-control__button" aria-label="Toggle pen" aria-pressed={screenPenDraw()} onClick={() => { setScreenInk(endStroke); setScreenPenDraw(!screenPenDraw()) }}>Pen</button>
-        <button type="button" class="interaction-control__button" aria-label="Undo stroke" data-tooltip="Undo" aria-disabled={screenInk().strokes.length === 0} onClick={() => { if (screenInk().strokes.length > 0) setScreenInk(undoStroke) }}><Icon name="undo" size={14} /></button>
-        <button type="button" class="interaction-control__button" aria-label="Clear annotations" data-tooltip="Clear" aria-disabled={screenInk().strokes.length === 0} onClick={() => { if (screenInk().strokes.length > 0) setScreenInk(emptyInk) }}><Icon name="eraser" size={14} /></button>
-        <button type="button" class="interaction-control__button" aria-label="Done drawing" onClick={closeScreenPen}>Done</button>
-      </div>
-    </Portal></Show>
+    <pen.Layer />
   </section></Show>
 }
 
@@ -471,6 +483,11 @@ export function IdleControlPill(props: { readonly onSend: (text: string) => Prom
   const [text, setText] = createSignal("")
   const [note, setNote] = createSignal("")
   const [sending, setSending] = createSignal(false)
+  const pen = createScreenPen()
+  onMount(() => {
+    window.addEventListener("keydown", pen.escape, true)
+    onCleanup(() => window.removeEventListener("keydown", pen.escape, true))
+  })
   const send = async (event: SubmitEvent) => {
     event.preventDefault()
     if (!text().trim() || sending()) return
@@ -489,10 +506,13 @@ export function IdleControlPill(props: { readonly onSend: (text: string) => Prom
     </div>}</Show>
     <form class="interaction-control__steer" onSubmit={(event) => void send(event)}>
       <input class="interaction-control__field" type="text" aria-label="Ask YCoding" placeholder="Ask YCoding…" autocomplete="off" maxLength={steerLimit} value={text()} onInput={(event) => setText(event.currentTarget.value)} />
+      <pen.Button />
+      <button type="button" class="interaction-control__button" aria-label={connectedVoiceBusy() ? "Stop talking to YCoding" : "Talk to YCoding"} aria-pressed={connectedVoiceBusy()} onClick={() => setNote(invokeConnectedVoice()?.text ?? "")}><Icon name="microphone" size={14} /></button>
       <button type="submit" class="interaction-control__button" aria-label="Send to this Session" disabled={sending() || !text().trim()}><Icon name="arrow-up" size={14} /></button>
       <button type="button" class="interaction-control__button" aria-label="Close Live Control" onClick={props.onClose}><Icon name="close" size={14} /></button>
     </form>
     <span class="interaction-idle__note" role="status">{note()}</span>
+    <pen.Layer />
   </section>
 }
 
@@ -532,7 +552,9 @@ export function InteractionPreview(props: { readonly view: InteractionView }) {
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
     setInk(endStroke)
   }
-  return <figure class="interaction-preview" aria-label="Interaction preview">
+  let preview!: HTMLElement
+  onMount(() => preview.scrollIntoView({ block: "nearest" }))
+  return <figure ref={preview} class="interaction-preview" aria-label="Interaction preview">
     <figcaption>
       <span>Interaction preview</span>
       <Show when={scope() !== undefined}>

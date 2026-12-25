@@ -18,6 +18,7 @@ Not here: the Session hook that starts learning (`apps/core/src/session/runner/h
 | --- | --- |
 | `signal.rs` | `detect`: the first contrast in a run's messages, with bounded and redacted excerpts |
 | `ledger.rs` | `Ledger`: `record`, `offer`, `delivered`, `import`, `restore`, `status` |
+| `restore.rs` | Copies archived lesson files back through held directory handles, without following links or replacing a file |
 | `engine.rs` | `Engine`: `learn`, the `Lessons` implementation, the `Reflector` and `Events` traits and `Error` |
 | `approvals.rs` | Reader for `<state>/harness/approvals.json` |
 | `resources.rs` | Linux-only canonical-resource transactions (`#[cfg(target_os = "linux")]`) |
@@ -43,6 +44,6 @@ Not here: the Session hook that starts learning (`apps/core/src/session/runner/h
 ## Checks
 
 - `cargo test --locked -p ycoding-core --test harness_lessons --test harness_lifecycle --test session_harness_config`
-- `cargo test --locked -p ycoding-core --lib harness::` for the unit tests in `approvals.rs`, `resources.rs` and `comparison.rs`.
+- `cargo test --locked -p ycoding-core --lib harness::` for the unit tests in `approvals.rs`, `resources.rs`, `restore.rs` and `comparison.rs`.
 - `cargo test --locked -p ycoding-runtime --test harness_operator --test daily_workflows`
 - `cargo fmt --all -- --check` and `cargo clippy --locked -p ycoding-core --all-targets -- -D warnings`.

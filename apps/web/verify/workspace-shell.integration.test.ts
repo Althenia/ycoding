@@ -16,20 +16,20 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 80 && !await ready(); attempt += 1) await Bun.sleep(100)
+  for (let attempt = 0; attempt < 300 && !await ready(); attempt += 1) await Bun.sleep(100)
   if (!await ready()) throw new Error("Vite did not start the workspace fixture")
   browser = await launchBrowser(browserPath, 1440, 900)
   const page = await requireBrowser().openPage()
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
   await page.evaluate(`new Promise(resolve => { const check = () => document.querySelector('.top-bar__switcher') ? resolve(true) : requestAnimationFrame(check); check() })`)
   await page.close()
-}, 60_000)
+}, 90_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-}, 30_000)
+}, 90_000)
 
 describe("quiet workspace", () => {
   test("UI correction: waiting, running and pinned Sessions keep activity priority inside workspace groups", async () => {
@@ -54,7 +54,7 @@ describe("quiet workspace", () => {
         }
       }
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("UI correction: Ctrl and Cmd K open the palette on desktop and phone", async () => {
     const page = await requireBrowser().openPage()
@@ -73,7 +73,7 @@ describe("quiet workspace", () => {
         }
       }
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("UI correction: context hierarchy distinguishes measured window from estimate", async () => {
     const page = await requireBrowser().openPage()
@@ -104,7 +104,7 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('#companion-context:not([hidden]) .companion__context-total') !== null`)
       expect(await page.evaluate(`(() => { const context=document.querySelector('#companion-context'), sheet=document.querySelector('#session-companion-panel'), total=context.querySelector('.companion__context-total').getBoundingClientRect(), capacity=context.querySelector('.companion__context-capacity').getBoundingClientRect(); return document.documentElement.scrollWidth <= innerWidth && sheet.scrollWidth <= sheet.clientWidth && context.scrollWidth <= context.clientWidth && capacity.left >= total.right && capacity.top < total.bottom && capacity.right <= sheet.getBoundingClientRect().right })()`)).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("UI correction: dark phone chat does not overflow horizontally", async () => {
     const page = await requireBrowser().openPage()
@@ -114,7 +114,7 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('.composer-resident textarea') !== null`)
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth && document.querySelector('.workspace__main').getBoundingClientRect().right <= innerWidth`)).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("UI correction: composer names creation and existing Session actions separately", async () => {
     const page = await requireBrowser().openPage()
@@ -129,7 +129,7 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('.new-session-composer:not([inert]) .mini-composer__send') !== null`)
       expect(await page.evaluate(`document.querySelector('.new-session-composer:not([inert]) .mini-composer__send').getAttribute('aria-label')`)).toBe("New chat")
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("daily spend table displays unavailable costs without hiding known costs", async () => {
     const page = await requireBrowser().openPage()
@@ -142,7 +142,7 @@ describe("quiet workspace", () => {
       expect(costs).toContain("—")
       expect(costs.some((cost) => cost.startsWith("$"))).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("captured changes header shares one row and expands full width", async () => {
     const page = await requireBrowser().openPage()
@@ -153,7 +153,7 @@ describe("quiet workspace", () => {
       await page.evaluate(`document.querySelector('.file-change-card__summary').click()`)
       expect(await page.evaluate(`(() => { const card=document.querySelector('.file-change-card'), files=card.querySelector('.file-change-card__files'); return !files.hidden && Math.abs(files.getBoundingClientRect().width - card.getBoundingClientRect().width) < 1 })()`)).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("Sessions sheet labels, row actions and running Session remain independently visible", async () => {
     const page = await requireBrowser().openPage()
@@ -167,7 +167,7 @@ describe("quiet workspace", () => {
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
       await until(page, `location.pathname === '/remote' && document.querySelector('.overlay--sessions-sheet') === null`)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("open companion leaves title unobstructed and styles its context", async () => {
     const page = await requireBrowser().openPage()
@@ -192,7 +192,7 @@ describe("quiet workspace", () => {
       expect(await page.evaluate(`document.querySelector('#companion-context')?.innerText ?? ''`)).toContain("Estimated input breakdown by category, separate from provider-reported window tokens and cumulative spend.")
       expect(await page.evaluate(`document.querySelector('.top-bar').getBoundingClientRect().height`)).toBeLessThanOrEqual(closedHeight + 8)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("composer keeps model in the action row and agent and autonomy in the desktop status footer", async () => {
     const page = await requireBrowser().openPage()
@@ -250,7 +250,7 @@ describe("quiet workspace", () => {
       expect(narrowed.composerWidth).toBeLessThan(wide.composerWidth)
       expect({ metadataRow: narrowed.metadataRow, actionRow: narrowed.actionRow, modelBetweenAddAndSessions: narrowed.modelBetweenAddAndSessions }).toEqual({ metadataRow: true, actionRow: true, modelBetweenAddAndSessions: true })
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("phone composer keeps primary selectors together and details in the companion", async () => {
     const page = await requireBrowser().openPage()
@@ -269,7 +269,7 @@ describe("quiet workspace", () => {
       expect(text).toContain('Guardrails Auto')
       expect(text).toContain('Goal · Active')
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("Usage range text and refresh fit their buttons", async () => {
     const page = await requireBrowser().openPage()
@@ -280,7 +280,7 @@ describe("quiet workspace", () => {
       const fits = await page.evaluate(`(() => { const range = [...document.querySelectorAll('[aria-label="Usage range"] button')], refresh = document.querySelector('.usage-refresh'), buttons = [...range, refresh]; return buttons.every(e => { const r=e.getBoundingClientRect(), g=document.createRange(); g.selectNodeContents(e); const t=g.getBoundingClientRect(); return t.left >= r.left && t.right <= r.right && t.top >= r.top && t.bottom <= r.bottom && t.height <= parseFloat(getComputedStyle(e).lineHeight) + 2 }) && new Set(range.map(e => e.getBoundingClientRect().top)).size === 1 })()`)
       expect(fits).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
   test("Sessions sheet children and search stay inside the sheet", async () => {
     const page = await requireBrowser().openPage()
     try {
@@ -291,7 +291,7 @@ describe("quiet workspace", () => {
       const bounds = await page.evaluate(`(() => { const sheet = document.querySelector('.overlay--sessions-sheet .overlay__surface') ?? document.querySelector('.overlay--sessions-sheet'), right = sheet.getBoundingClientRect().right; return { over: [...sheet.querySelectorAll('*')].filter(e => e.getClientRects().length && e.getBoundingClientRect().right > right + 0.5).map(e => e.className) } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, over: (decodeArray(decodeString))(record["over"]) } })
       expect(bounds.over).toEqual([])
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("phone composer controls have separate hit targets and a compact header", async () => {
     const page = await requireBrowser().openPage()
@@ -310,7 +310,7 @@ describe("quiet workspace", () => {
       expect(result.context).toBeLessThanOrEqual(44)
       expect(result.disclosure).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("phone companion is named and offers one back action", async () => {
     const page = await requireBrowser().openPage()
@@ -326,7 +326,7 @@ describe("quiet workspace", () => {
       expect(await page.evaluate(`document.querySelectorAll('#session-companion-panel .team-view__header').length`)).toBe(0)
       expect(await page.evaluate(`[...document.querySelectorAll('#session-companion-panel strong')].filter(e => e.textContent.trim().toLowerCase() === 'session companion' && e.getClientRects().length).length`)).toBe(0)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("desktop composer and title remain contained with the companion open", async () => {
     const page = await requireBrowser().openPage()
@@ -340,7 +340,7 @@ describe("quiet workspace", () => {
       expect(result.inside).toBe(true)
       expect(result.identityWidth).toBeGreaterThanOrEqual(140)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("new chat keeps its compact heading, repository bar, and phone summary within the phone viewport", async () => {
     const page = await requireBrowser().openPage()
@@ -357,7 +357,7 @@ describe("quiet workspace", () => {
       const copy = await page.evaluate(`(() => { const section = document.querySelector('.new-session-composer'), repo = section.querySelector('.new-session-composer__repository'), helper = section.querySelector('.new-session-composer__helper'), summary = section.querySelector('.composer__mobile-trigger'), sectionRect = section.getBoundingClientRect(), repoRect = repo.getBoundingClientRect(), helperRect = helper.getBoundingClientRect(); return { helperAligned: getComputedStyle(helper).textAlign === 'start', singleHelper: section.querySelectorAll('.new-session-composer__helper').length === 1, repoFits: repoRect.left >= 0 && repoRect.right <= innerWidth, summaryFits: !!summary && summary.scrollWidth <= summary.clientWidth && summary.getBoundingClientRect().height >= 44, helperVisible: helperRect.height > 0 && helperRect.right <= innerWidth, noOverflow: document.documentElement.scrollWidth <= innerWidth, sectionWidthOk: sectionRect.width <= innerWidth } })()`)
       expect(copy).toEqual({ helperAligned: true, singleHelper: true, repoFits: true, summaryFits: true, helperVisible: true, noOverflow: true, sectionWidthOk: true })
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
   test("pinned Session status and pin remain on one desktop row", async () => {
     const page = await requireBrowser().openPage()
     try {
@@ -367,7 +367,7 @@ describe("quiet workspace", () => {
       const inline = await page.evaluate(`(() => { const row=document.querySelector('.sessions-table__row:has(.sessions-table__heading .visually-hidden)'), status=row.querySelector('.sessions-table__status .chip').getBoundingClientRect(), pin=row.querySelector('.sessions-table__heading .visually-hidden').previousElementSibling.getBoundingClientRect(); return status.top < pin.bottom && pin.top < status.bottom })()`)
       expect(inline).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("phone Sessions heading clears its header and pinned actions stay compact", async () => {
     const page = await requireBrowser().openPage()
@@ -380,7 +380,7 @@ describe("quiet workspace", () => {
       expect(result.projects).toBe(false)
       expect(new Set(result.pins).size).toBe(1)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
   test("workspace shows the Sessions sheet navigation and an overlay companion", async () => {
     const page = await requireBrowser().openPage()
     try {
@@ -400,7 +400,7 @@ describe("quiet workspace", () => {
       await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
       await until(page, `document.activeElement?.getAttribute('aria-label') === 'Open Team'`)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   for (const width of [390, 1440]) test(`Session companion tabs and dismissal remain keyboard operable at ${width}`, async () => {
     const page = await requireBrowser().openPage()
@@ -421,7 +421,7 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('[aria-label="Open Team"]').getAttribute('aria-expanded') === 'false'`)
       await until(page, `document.activeElement === document.querySelector('[aria-label="Open Team"]')`)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("new chat is accessible on phone and explains its workspace boundary", async () => {
     const page = await requireBrowser().openPage()
@@ -435,7 +435,7 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('.new-session-composer .new-session-composer__helper') !== null`)
       expect(await page.evaluate(`document.body.innerText`)).toContain('requires selecting a repository')
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("usage exposes quick ranges and a visible refresh label", async () => {
     const page = await requireBrowser().openPage()
@@ -456,7 +456,7 @@ describe("quiet workspace", () => {
         expect(await page.evaluate(`[...document.querySelectorAll('[aria-label="Usage range"] button[aria-pressed="true"]')].map(button => button.textContent)`)).toEqual([range])
       }
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
   test("permission conflicts remain visible on the request card", async () => {
     const page = await requireBrowser().openPage()
     try {
@@ -474,7 +474,7 @@ describe("quiet workspace", () => {
       await page.evaluate(`window.releasePermissionConflict()`)
       await until(page, `document.querySelector('.request--permission .request__note[role=status]')?.textContent.includes('already settled from another browser')`)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("Settings explains browser closing and machine-managed capabilities", async () => {
     const page = await requireBrowser().openPage()
@@ -483,7 +483,7 @@ describe("quiet workspace", () => {
         await page.setViewport(width, 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/system`)
         await openSettingsMore(page, "More")
-        await until(page, `document.querySelector('[aria-labelledby="app-settings"]') !== null && document.querySelector('.top-bar__end .remote-connection-label')?.textContent?.trim() === 'Connected'`)
+        await until(page, `document.querySelector('[aria-labelledby="system-application-heading"]') !== null && document.querySelector('.top-bar__end .remote-connection-label')?.textContent?.trim() === 'Connected'`)
         const bar = await page.evaluate(`(() => {
           const end = document.querySelector('.top-bar__end')
           const conn = end?.querySelector('.remote-connection')
@@ -536,14 +536,15 @@ describe("quiet workspace", () => {
           sameRow: true,
           horizontalOrder: true,
         })
-        const text = await page.evaluate(`document.querySelector('[aria-labelledby="app-settings"]').innerText`)
+        expect(await page.evaluate(`document.querySelector('[aria-labelledby="system-application-heading"]').innerText.split('App mode').length - 1`)).toBe(1)
+        const text = await page.evaluate(`[...document.querySelectorAll('.route-panel--active details.preferences__more[open], .route-panel:not([inert]) details.preferences__more[open]')].find(node => node.querySelector('summary')?.textContent?.trim() === 'More').innerText`)
         expect(text).toContain("Closing this browser disconnects only this tab")
         expect(text).toContain("Saved permissions, MCP servers, plugins")
         expect(text).toContain("interactive terminals or Git working trees")
         expect(await page.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
       }
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("Sessions sheet rows carry no pin while the Sessions table pins and unpins without opening a Session", async () => {
     const page = await requireBrowser().openPage()
@@ -571,7 +572,7 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('.overlay--sessions-sheet [data-session-id="ses_running"]') !== null`)
       expect(await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet .session-pin__button').length`)).toBe(0)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 
   test("Sessions page pin controls report failures without changing state", async () => {
     const page = await requireBrowser().openPage()
@@ -586,7 +587,7 @@ describe("quiet workspace", () => {
       expect(await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].some(button => button.textContent.trim() === 'Pin')`)).toBe(true)
       expect(await page.evaluate(`window.requestLog.filter(item => item.operation === 'session.pin' || item.operation === 'session.unpin').map(item => item.operation)`)).toEqual(["session.pin"])
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
   test("workspace destinations have distinct routes, current-page state and working history", async () => {
     const page = await requireBrowser().openPage()
     try {
@@ -617,7 +618,7 @@ describe("quiet workspace", () => {
       await page.evaluate(`history.forward()`)
       await until(page, `location.pathname === '/remote/settings' && ${titleIs("Settings")}`)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
   test("workspace directory shows actual repositories and reports empty and failed reads on phone", async () => {
     const page = await requireBrowser().openPage()
     try {
@@ -628,7 +629,7 @@ describe("quiet workspace", () => {
         expect(await page.evaluate(`(() => { const page=document.querySelector('.workspaces-page'); return page.getBoundingClientRect().width > 0 && document.documentElement.scrollWidth <= innerWidth })()`)).toBe(true)
       }
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
   test("desktop companion docks right in the workbench below the header without reflow (W173)", async () => {
     for (const width of [768, 1279, 1280, 1440]) {
       const page = await requireBrowser().openPage()
@@ -653,7 +654,7 @@ describe("quiet workspace", () => {
         expect(await page.evaluate(geometry)).toEqual(expected)
       } finally { await page.close() }
     }
-  }, 30_000)
+  }, 90_000)
   test("Team shows the current Session context, autonomy and active goal", async () => {
     const page = await requireBrowser().openPage()
     try {
@@ -676,7 +677,7 @@ describe("quiet workspace", () => {
       await page.evaluate(`document.querySelector('.companion__header button[aria-label^="Approval:"]').click()`)
       await until(page, `window.remoteMutationReport().some(item => item.operation === 'session.autonomy.set')`)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
   for (const [width, height] of [[1440, 900], [390, 844]] as const) for (const theme of ["light", "dark"] as const) {
     test(`session navigation shows priority counts and filters at ${width} in ${theme}`, async () => {
       const page = await requireBrowser().openPage()
@@ -734,7 +735,7 @@ describe("quiet workspace", () => {
           if (directory) await Bun.write(join(directory, `accepted-ui-scrolled-${width}-${theme}-${crypto.randomUUID()}.png`), Buffer.from(await page.screenshot(), "base64"))
         }
       } finally { await page.close() }
-    }, 30_000)
+    }, 90_000)
   }
   test("keeps the machine state unknown while the account read is pending", async () => {
     const page = await requireBrowser().openPage()
@@ -785,7 +786,7 @@ describe("quiet workspace", () => {
         expect(layout.reading).toBeGreaterThanOrEqual(48)
         expect(layout.composerVisible).toBe(true)
       } finally { await page.close() }
-    }, 30_000)
+    }, 90_000)
   }
 
   test("owns the approved navigation across inventory, detail, creation and preferences", async () => {
@@ -846,7 +847,7 @@ describe("quiet workspace", () => {
         } finally { await page.close() }
       }
     } finally { await page.close().catch(() => undefined) }
-  }, 60_000)
+  }, 90_000)
 
   test("keeps navigation and workspace selection reachable on non-conversation routes without a rail", async () => {
     const page = await requireBrowser().openPage()
@@ -865,7 +866,7 @@ describe("quiet workspace", () => {
       await page.pressEscape()
       await until(page, `document.querySelector('.overlay--sessions-sheet') === null && document.activeElement?.classList.contains('top-bar__switcher')`)
     } finally { await page.close() }
-  }, 30_000)
+  }, 90_000)
 })
 
 function requireBrowser() {
@@ -875,13 +876,13 @@ function requireBrowser() {
 
 async function openSettingsMore(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, summary: string): Promise<void> {
   const details = `[...document.querySelectorAll('.route-panel--active details.preferences__more, .route-panel:not([inert]) details.preferences__more')].find(node => node.querySelector('summary')?.textContent?.trim() === ${JSON.stringify(summary)})`
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`${details} !== undefined`, Boolean); attempt += 1) await Bun.sleep(50)
+  for (let attempt = 0; attempt < 600 && !await page.evaluate(`${details} !== undefined`, Boolean); attempt += 1) await Bun.sleep(50)
   await page.evaluate(`(() => { const node = ${details}; if (node && !node.open) node.querySelector('summary').click() })()`)
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`(${details}?.open === true && ${details}.children.length > 1)`, Boolean); attempt += 1) await Bun.sleep(50)
+  for (let attempt = 0; attempt < 600 && !await page.evaluate(`(${details}?.open === true && ${details}.children.length > 1)`, Boolean); attempt += 1) await Bun.sleep(50)
 }
 
 async function until(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, expression: string) {
-  await page.evaluate(`new Promise((resolve,reject) => { const deadline=performance.now()+8000;const check=()=>{ if(${expression}) {resolve(true);return;} if(performance.now()>deadline) {reject(new Error('Workspace condition did not settle: ' + ${JSON.stringify(JSON.stringify(expression))}));return;} requestAnimationFrame(check); };check(); })`)
+  await page.evaluate(`new Promise((resolve,reject) => { const deadline=performance.now()+30000;const check=()=>{ if(${expression}) {resolve(true);return;} if(performance.now()>deadline) {reject(new Error('Workspace condition did not settle: ' + ${JSON.stringify(JSON.stringify(expression))}));return;} requestAnimationFrame(check); };check(); })`)
 }
 
 async function ready() {

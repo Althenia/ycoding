@@ -13,10 +13,14 @@ pub mod facts;
 mod numeric;
 pub mod operations;
 pub mod reports;
+mod retained;
 mod state;
 mod usage;
 mod worker;
-pub use state::{Change, Delivery, DeliveryTable, Intent, IntentTable, privacy_changed, record};
+pub use state::{
+    Change, Delivery, DeliveryTable, Intent, IntentTable, expire, privacy_changed, record,
+    rows_deleted,
+};
 pub use usage::{
     USAGE_PROMOTED, USAGE_REVERTED, UsageAggregates, UsageBuild, UsageCorrection, UsageCost,
     UsageCostPrompt, UsageCostScope, UsageCostUnit, UsageCosts, UsageData, UsageFamily, UsageHint,
@@ -34,7 +38,9 @@ pub const MAINTENANCE_DEADLINE: Duration = Duration::from_secs(60);
 const PURGE_DEADLINE: Duration = Duration::from_secs(600);
 pub(super) const MAINTENANCE_SLICE_BUDGET: Duration = Duration::from_millis(2_500);
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
-const WORKER_SHUTDOWN: Duration = Duration::from_secs(2);
+const WORKER_SHUTDOWN: Duration = Duration::from_secs(30);
+const ABORTED_SHUTDOWN: Duration = Duration::from_secs(2);
+const RETIREMENT_POLL: Duration = Duration::from_millis(50);
 pub const REPORT_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub const ROW_BYTES: usize = 64 * 1024;
 pub const REPORT_ROWS: usize = 4096;
@@ -138,6 +144,10 @@ struct Presentations {
     sequence: u64,
     closed: bool,
     failed: bool,
+    retained: Option<retained::Retained>,
+    prices: Option<ycoding_schema::JsonValue>,
+    writer: Arc<Mutex<Option<retained::Written>>>,
+    upgraded: bool,
 }
 
 impl Presentations {
@@ -661,6 +671,7 @@ impl Engine {
         let worker_storage_exhausted = storage_exhausted.clone();
         let root = root.to_path_buf();
         let publication_root = root.clone();
+        let upgraded = retained::upgraded(&root);
         #[cfg(test)]
         let observer = numeric::STORAGE_OBSERVER.get();
         let writer = match thread::Builder::new()
@@ -691,7 +702,10 @@ impl Engine {
             store,
             writer: writer.thread().id(),
             shutdown,
-            presentations: Mutex::default(),
+            presentations: Mutex::new(Presentations {
+                upgraded,
+                ..Presentations::default()
+            }),
             usage: Mutex::default(),
             root: publication_root,
             root_stamp: Mutex::default(),
@@ -714,7 +728,13 @@ impl Engine {
     pub fn shutdown(mut self) -> Result<(), Error> {
         self.join()
     }
+    pub fn shutdown_within(mut self, patience: Duration) -> Result<(), Error> {
+        self.join_within(patience)
+    }
     fn join(&mut self) -> Result<(), Error> {
+        self.join_within(WORKER_SHUTDOWN)
+    }
+    fn join_within(&mut self, patience: Duration) -> Result<(), Error> {
         if self.writer.is_none() {
             return Ok(());
         }
@@ -735,7 +755,12 @@ impl Engine {
             .unwrap_or_else(|error| error.into_inner()) = usage::Stage::default();
         let writer = self.writer.take().expect("writer ownership checked");
         let shutdown = &self.handle.0.shutdown;
-        if !shutdown.wait_retired(WORKER_SHUTDOWN) {
+        let began = Instant::now();
+        while !shutdown.wait_retired(RETIREMENT_POLL) {
+            let bound = numeric::aborted_at().map_or(patience, |_| patience.min(ABORTED_SHUTDOWN));
+            if began.elapsed() < bound {
+                continue;
+            }
             let mut dispatch = shutdown.0.lock().unwrap_or_else(|error| error.into_inner());
             if !dispatch.finished {
                 dispatch.retiring = true;
@@ -774,6 +799,7 @@ struct Dispatch {
     active: Option<Cancellation>,
     operations: Option<Arc<operations::Stop>>,
     retiring: bool,
+    stopped: bool,
     finished: bool,
 }
 
@@ -808,10 +834,18 @@ impl Shutdown {
             .finished
     }
 
+    fn stopping(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .stopped
+    }
+
     pub fn stop(&self) {
         let (active, operations) = {
             let mut dispatch = self.0.lock().unwrap_or_else(|error| error.into_inner());
             dispatch.sender.take();
+            dispatch.stopped = true;
             (dispatch.active.take(), dispatch.operations.take())
         };
         if let Some(operations) = operations {
@@ -928,7 +962,7 @@ impl Handle {
         let publication = state
             .publication
             .as_ref()
-            .filter(|value| value.privacy_current_in(snapshot, &self.0.store))
+            .filter(|value| value.unrevoked(snapshot, &self.0.store))
             .map(|value| value.data.clone());
         if publication.is_none() {
             self.check_storage()?;
@@ -939,8 +973,31 @@ impl Handle {
         Ok(publication)
     }
 
+    pub fn usage_outdated(&self) -> Result<bool, Error> {
+        let publication = self
+            .0
+            .presentations
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .publication
+            .clone();
+        Ok(publication.is_some_and(|value| {
+            value.current(&self.0.store) && !value.fence.unchanged(&self.0.store)
+        }))
+    }
+
+    pub fn presentations_pending(&self) -> Result<bool, Error> {
+        Ok(!self
+            .0
+            .presentations
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .pending
+            .is_empty())
+    }
+
     pub fn is_active_usage_data(&self, data: &Arc<UsageData>) -> Result<bool, Error> {
-        if self.0.store.is_fenced() {
+        if self.0.store.is_fenced() || self.0.shutdown.stopping() {
             return Ok(false);
         }
         let state = self
@@ -1003,7 +1060,7 @@ impl Handle {
         let revision = state
             .publication
             .as_ref()
-            .filter(|value| value.source_current(&self.0.store))
+            .filter(|value| value.servable(&self.0.store))
             .map(|value| value.revision.clone());
         if revision.is_none() {
             self.check_storage()?;
@@ -1038,7 +1095,7 @@ impl Handle {
         let revision = state
             .publication
             .as_ref()
-            .filter(|value| value.privacy_current_in(snapshot, &self.0.store))
+            .filter(|value| value.unrevoked(snapshot, &self.0.store))
             .map(|value| value.revision.clone());
         if revision.is_none() {
             self.check_storage()?;
@@ -1106,11 +1163,17 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
+        let retained = self
+            .readable_retained(&state, snapshot)
+            .and_then(|retained| retained.get(key));
         let Some(publication) = state
             .publication
             .as_ref()
-            .filter(|value| value.privacy_current_in(snapshot, &self.0.store))
+            .filter(|value| value.unrevoked(snapshot, &self.0.store))
         else {
+            if retained.is_some() {
+                return Ok(retained);
+            }
             self.check_storage()?;
             if state.failed {
                 return Err(Error::Preparation);
@@ -1118,7 +1181,7 @@ impl Handle {
             return Ok(None);
         };
         let Some(entry) = state.ready.get(key) else {
-            return Ok(None);
+            return Ok(retained);
         };
         if let Some(value) = &entry.value
             && publication.verified(value)
@@ -1129,6 +1192,9 @@ impl Handle {
             && publication.verified(last_good)
         {
             return Ok(Some(last_good.clone()));
+        }
+        if retained.is_some() {
+            return Ok(retained);
         }
         if entry.value.is_none() && entry.retry_at.is_some_and(|retry| Instant::now() < retry) {
             return Err(Error::Preparation);
@@ -1154,11 +1220,30 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
+        let retained = self.readable_retained(&state, snapshot);
         let Some(publication) = state
             .publication
             .as_ref()
-            .filter(|value| value.privacy_current_in(snapshot, &self.0.store))
+            .filter(|value| value.unrevoked(snapshot, &self.0.store))
         else {
+            if let Some(retained) = retained {
+                let items = keys
+                    .iter()
+                    .map(|key| match retained.get(key) {
+                        Some(value) => PresentationRead::Ready(value),
+                        None => PresentationRead::Missing {
+                            standard: state.standard_keys.contains(key),
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                return Ok(Some(PresentationBatch {
+                    revision: retained.revision().clone(),
+                    consistent: items
+                        .iter()
+                        .all(|item| matches!(item, PresentationRead::Ready(_))),
+                    items,
+                }));
+            }
             self.check_storage()?;
             if state.failed {
                 return Err(Error::Preparation);
@@ -1271,6 +1356,9 @@ impl Handle {
                 }) {
                     return PresentationRead::Ready(last_good.clone());
                 }
+                if let Some(value) = retained.and_then(|retained| retained.get(key)) {
+                    return PresentationRead::Ready(value);
+                }
                 if entry.value.is_none() && entry.retry_at.is_some_and(|retry| now < retry) {
                     return PresentationRead::Failed;
                 }
@@ -1337,7 +1425,7 @@ impl Handle {
         let publication = state
             .publication
             .as_ref()
-            .filter(|value| value.source_current(&self.0.store))
+            .filter(|value| value.servable(&self.0.store))
             .cloned();
         if publication.is_none() {
             self.check_storage()?;
@@ -1436,7 +1524,7 @@ impl Handle {
         };
         let work = AtomicUsize::new(0);
         let drain = || self.drain_presentations(&work);
-        thread::scope(|scope| {
+        let prepared = thread::scope(|scope| {
             let mut workers = Vec::new();
             let mut result = Ok(());
             for _ in 1..pending.min(PRESENTATION_CONCURRENCY) {
@@ -1456,12 +1544,19 @@ impl Handle {
                 result = result.and(worker.join().unwrap_or(Err(Error::Unavailable)));
             }
             result
-        })
+        });
+        if let Err(error) = self.retain_presentations() {
+            tracing::warn!("Usage figures could not be retained ({error})");
+        }
+        prepared
     }
 
     fn drain_presentations(&self, work: &AtomicUsize) -> Result<(), Error> {
         let mut failure = None;
         while work.fetch_add(1, Ordering::Relaxed) < TOTAL_PRESENTATION_LIMIT {
+            if self.0.shutdown.stopping() {
+                break;
+            }
             let (key, queued, producer, publication) = {
                 let mut state = self
                     .0
@@ -1618,6 +1713,23 @@ impl Handle {
                 observer(PresentationChange::Settled { summary_ready });
             }
         }
+        let mut state = self
+            .0
+            .presentations
+            .lock()
+            .map_err(|_| Error::Unavailable)?;
+        let replaced = state.pending.is_empty()
+            && state.publication.as_ref().is_some_and(|publication| {
+                state.ready.values().any(|entry| {
+                    entry
+                        .value
+                        .as_ref()
+                        .is_some_and(|value| value.revision == publication.revision)
+                })
+            });
+        if replaced {
+            state.retained = None;
+        }
         failure.map_or(Ok(()), Err)
     }
 
@@ -1625,7 +1737,7 @@ impl Handle {
         let mut usage = self.usage_stage()?;
         if usage
             .published()
-            .is_ok_and(|value| value.source_current(&self.0.store))
+            .is_ok_and(|value| value.servable(&self.0.store))
         {
             return Ok(());
         }
@@ -1661,6 +1773,9 @@ impl Handle {
     }
 
     pub fn append_usage(&self, build: &UsageBuild, page: UsageStagePage) -> Result<(), Error> {
+        if self.0.shutdown.stopping() {
+            return Err(Error::Unavailable);
+        }
         let mut usage = self.usage_stage()?;
         if !usage.candidate(*build)?.current(&self.0.store) {
             return Err(Error::Unavailable);
@@ -1677,9 +1792,9 @@ impl Handle {
         Ok(read(usage.candidate_data(*build)?))
     }
 
-    pub fn publish_usage(&self, build: UsageBuild, versions: crate::Versions) -> Result<(), Error> {
+    pub fn publish_usage(&self, build: UsageBuild) -> Result<(), Error> {
         let mut usage = self.usage_stage()?;
-        usage.publish(&self.0.store, build, versions)?;
+        usage.publish(&self.0.store, build)?;
         self.update_usage(&usage)
     }
 
@@ -1687,7 +1802,7 @@ impl Handle {
         let mut usage = self.usage_stage()?;
         let current = usage
             .published()
-            .is_ok_and(|value| value.source_current(&self.0.store));
+            .is_ok_and(|value| value.servable(&self.0.store));
         usage.abort(build, failed && !current)?;
         self.update_usage(&usage)
     }
@@ -1983,7 +2098,7 @@ mod presentation_tests {
             delivery: UsageStageFence::capture_delivery(&snapshot, client)
                 .unwrap()
                 .unwrap(),
-            source_versions: versions.clone(),
+            source_versions: versions,
             epoch: Arc::new(Mutex::new(0)),
             expected_epoch: 0,
             price_epochs: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -1995,9 +2110,9 @@ mod presentation_tests {
         };
         usage::Publication {
             fence,
-            versions,
             revision: revision.into(),
             data: Arc::new(data),
+            revocation: 0,
         }
     }
 

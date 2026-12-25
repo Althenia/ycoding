@@ -150,7 +150,7 @@ pub(crate) fn terminal_title(app: &App) -> Option<String> {
     Some(format!("YC | {title}"))
 }
 
-fn default_title(title: &str) -> bool {
+pub(crate) fn default_title(title: &str) -> bool {
     let Some(stamp) = title
         .strip_prefix("New session - ")
         .or_else(|| title.strip_prefix("Child session - "))

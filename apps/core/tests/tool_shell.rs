@@ -500,9 +500,11 @@ async fn external_workdir_asks_external_directory_then_shell_and_denial_never_ex
 #[compio::test]
 async fn external_command_arguments_are_advisory_warnings_not_enforced_approval() {
     let harness = Harness::plain().await;
-    let outside = ToolFixture::new();
+    let outside = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("outside-the-location-{}", std::process::id()));
+    std::fs::create_dir_all(&outside).unwrap();
     rule(&harness.fixture, "external_directory", "*", "deny");
-    let target = outside.root.join("secret.txt");
+    let target = outside.join("secret.txt");
     std::fs::write(&target, "secret").unwrap();
     let output = harness
         .call(serde_json::json!({"background": false, "command": format!("cat {}", target.display())}))
@@ -518,10 +520,10 @@ async fn external_command_arguments_are_advisory_warnings_not_enforced_approval(
         texts[1],
         format!(
             "Warnings:\n- Command argument references external directory {}/*. Shell runs with host-user filesystem, process, and network authority; this scan is advisory only.\n\nCommand exited with code 0.",
-            outside.root.display()
+            outside.display()
         )
     );
-    outside.cleanup();
+    std::fs::remove_dir_all(outside).unwrap();
     harness.finish().await;
 }
 

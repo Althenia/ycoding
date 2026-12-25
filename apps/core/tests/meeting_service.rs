@@ -358,3 +358,313 @@ async fn the_expiry_timer_interrupts_a_capture_whose_source_stopped_sending_hear
     })
     .await;
 }
+
+async fn view_state(base: &str, key: &str) -> Value {
+    let response = ycoding_core::exec::http_client()
+        .unwrap()
+        .get(format!("{base}/view/state"))
+        .unwrap()
+        .header("authorization", format!("Bearer {key}"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+}
+
+async fn add_chat_text(base: &str, key: &str, note: &str, text: &str) -> (u16, Value) {
+    let response = ycoding_core::exec::http_client()
+        .unwrap()
+        .post(format!("{base}/view/chat-note"))
+        .unwrap()
+        .header("origin", base)
+        .unwrap()
+        .header("authorization", format!("Bearer {key}"))
+        .unwrap()
+        .header("content-type", "application/json")
+        .unwrap()
+        .body(
+            json!({ "noteID": note, "sender": " Alice  Doe ", "text": text, "consent": true })
+                .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (
+        status,
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap(),
+    )
+}
+
+#[compio::test]
+async fn chat_text_added_on_the_live_page_is_kept_once_in_order_and_survives_a_reload() {
+    bounded(async {
+        let directory = Directory::new();
+        let service = MeetingService::start(directory.options()).await.unwrap();
+        let control = Control::connect(&directory.0).unwrap();
+        let armed = control.send(&json!({ "action": "start" })).await.unwrap();
+        let id = armed["meeting"]["id"].as_str().unwrap().to_owned();
+        let base = service.url().to_owned();
+        let key = view_key(&directory.0).await;
+        let added = (200, json!({ "status": "added" }));
+        let duplicate = (200, json!({ "status": "duplicate" }));
+
+        assert_eq!(
+            add_chat_text(&base, &key, "one", "  Before audio ").await,
+            added
+        );
+        assert_eq!(
+            add_chat_text(&base, &key, "one", "  Before audio ").await,
+            duplicate
+        );
+        assert_eq!(
+            add_chat_text(&base, &key, "one", "Something else").await,
+            (409, json!({ "error": "chat_note_conflict" }))
+        );
+        post(
+            &base,
+            &key,
+            "/view/capture",
+            json!({ "type": "start", "captureID": "capture", "microphone": false }),
+        )
+        .await;
+        post(
+            &base,
+            &key,
+            "/view/capture",
+            json!({
+                "type": "audio", "captureID": "capture", "source": "remote", "sequence": 0,
+                "startMs": 0, "sampleRate": 16000, "pcm": samples_base64(&vec![0.2f32; 16000]),
+            }),
+        )
+        .await;
+        while view_state(&base, &key).await["segments"]
+            .as_array()
+            .unwrap()
+            .len()
+            < 2
+        {
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            add_chat_text(&base, &key, "two", "During audio").await,
+            added
+        );
+        post(
+            &base,
+            &key,
+            "/view/capture",
+            json!({ "type": "stop", "captureID": "capture", "reason": "user" }),
+        )
+        .await;
+        assert_eq!(
+            add_chat_text(&base, &key, "two", "During audio").await,
+            duplicate
+        );
+        assert_eq!(
+            add_chat_text(&base, &key, "three", "Too late").await,
+            (409, json!({ "error": "meeting_not_active" }))
+        );
+
+        let shown = view_state(&base, &key).await;
+        assert_eq!(shown, view_state(&base, &key).await);
+        service.shutdown().await.unwrap();
+        let reopened = MeetingDatabase::open(&directory.0.join("meetings.redb")).unwrap();
+        let segments = reopened.segments(&id, -1, 10).unwrap();
+        let kept: Vec<_> = segments
+            .iter()
+            .map(|segment| {
+                (
+                    segment["source"].as_str().unwrap(),
+                    segment["text"].as_str().unwrap(),
+                    segment["state"].as_str().unwrap(),
+                    segment["sequence"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("chat", "Before audio", "final", 1),
+                ("remote", "Service speech", "final", 2),
+                ("chat", "During audio", "final", 3),
+            ]
+        );
+        assert_eq!(segments[0]["speakerID"], "chat:Alice Doe");
+        reopened.close().await.unwrap();
+    })
+    .await;
+}
+
+const PAGE_SCRIPTS: [&str; 5] = [
+    include_str!("../../../extensions/meeting/view/app.js"),
+    include_str!("../../../extensions/meeting/view/capture.js"),
+    include_str!("../../../extensions/meeting/view/delivery.js"),
+    include_str!("../../../extensions/meeting/view/model.js"),
+    include_str!("../../../extensions/meeting/view/worklet.js"),
+];
+
+const PAGE_MARKUP: &str = include_str!("../../../extensions/meeting/view/index.html");
+
+fn page_requests() -> Vec<(String, &'static str)> {
+    let mut requests = Vec::new();
+    for source in PAGE_SCRIPTS.into_iter().chain([PAGE_MARKUP]) {
+        for (at, _) in source.match_indices("\"/view/") {
+            let (path, rest) = source[at + 1..].split_once('"').unwrap();
+            let before = &source[..at];
+            let methods: &[&str] = if before.ends_with("request(") {
+                if rest.starts_with(')') {
+                    &["GET"]
+                } else {
+                    &["POST"]
+                }
+            } else if before.ends_with("fetch(") {
+                let options = rest.split("signal").next().unwrap();
+                if options.contains("method: body ? \"POST\" : \"GET\"") {
+                    &["GET", "POST"]
+                } else if options.contains("method: \"POST\"") {
+                    &["POST"]
+                } else {
+                    &["GET"]
+                }
+            } else {
+                assert!(path.contains('.'), "unrecognised page call to {path}");
+                &["ASSET"]
+            };
+            requests.extend(methods.iter().map(|method| (path.to_owned(), *method)));
+        }
+    }
+    requests
+}
+
+#[compio::test]
+async fn every_path_and_method_the_meeting_page_calls_is_served() {
+    bounded(async {
+        let directory = Directory::new();
+        let service = MeetingService::start(directory.options()).await.unwrap();
+        let base = service.url().to_owned();
+        let requests = page_requests();
+        assert!(requests.iter().any(|(path, _)| path == "/view/capture"));
+        let mut missing = Vec::new();
+        for (path, method) in requests {
+            let client = ycoding_core::exec::http_client().unwrap();
+            let url = format!("{base}{path}");
+            let request = if method == "POST" {
+                client.post(url).unwrap().header("origin", &base).unwrap()
+            } else {
+                client.get(url).unwrap()
+            };
+            let status = request.send().await.unwrap().status().as_u16();
+            let served = if method == "ASSET" { 200 } else { 401 };
+            if status != served {
+                missing.push(format!("{method} {path}: {status}"));
+            }
+        }
+        assert_eq!(missing, Vec::<String>::new());
+        service.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn the_meet_link_saved_on_the_live_page_is_kept_shown_and_cleared() {
+    bounded(async {
+        let directory = Directory::new();
+        let service = MeetingService::start(directory.options()).await.unwrap();
+        let base = service.url().to_owned();
+        let control = Control::connect(&directory.0).unwrap();
+        let armed = control.send(&json!({ "action": "start" })).await.unwrap();
+        let id = armed["meeting"]["id"].as_str().unwrap().to_owned();
+        let key = view_key(&directory.0).await;
+        assert_eq!(
+            post(
+                &base,
+                &key,
+                "/view/meet",
+                json!({ "meet": "meet.google.com/abc-defg-hij" })
+            )
+            .await,
+            json!({ "status": "associated" })
+        );
+        assert_eq!(
+            view_state(&base, &key).await["meeting"]["meet"],
+            json!({ "code": "abc-defg-hij", "url": "https://meet.google.com/abc-defg-hij" })
+        );
+        service.shutdown().await.unwrap();
+        let reopened = MeetingDatabase::open(&directory.0.join("meetings.redb")).unwrap();
+        assert_eq!(
+            reopened.get_meeting(&id).unwrap().unwrap()["meet"]["code"],
+            "abc-defg-hij"
+        );
+        reopened.close().await.unwrap();
+
+        let service = MeetingService::start(directory.options()).await.unwrap();
+        let base = service.url().to_owned();
+        let control = Control::connect(&directory.0).unwrap();
+        let armed = control.send(&json!({ "action": "start" })).await.unwrap();
+        assert_eq!(armed["meeting"]["meet"]["code"], "abc-defg-hij");
+        let key = view_key(&directory.0).await;
+        for (meet, status) in [("abc-defg-hij", "associated"), ("", "cleared")] {
+            assert_eq!(
+                post(&base, &key, "/view/meet", json!({ "meet": meet })).await,
+                json!({ "status": status })
+            );
+        }
+        assert!(
+            view_state(&base, &key).await["meeting"]
+                .get("meet")
+                .is_none()
+        );
+        service.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn a_meeting_started_with_a_meet_link_shows_and_keeps_it_until_that_call_ends() {
+    bounded(async {
+        let directory = Directory::new();
+        let service = MeetingService::start(directory.options()).await.unwrap();
+        let base = service.url().to_owned();
+        let control = Control::connect(&directory.0).unwrap();
+        let link = json!({ "code": "abc-defg-hij", "url": "https://meet.google.com/abc-defg-hij" });
+        let armed = control
+            .send(&json!({ "action": "start", "meet": "meet.google.com/abc-defg-hij" }))
+            .await
+            .unwrap();
+        assert_eq!(armed["meeting"]["meet"], link);
+        let key = view_key(&directory.0).await;
+        assert_eq!(view_state(&base, &key).await["meeting"]["meet"], link);
+        service.shutdown().await.unwrap();
+
+        let service = MeetingService::start(directory.options()).await.unwrap();
+        let base = service.url().to_owned();
+        let control = Control::connect(&directory.0).unwrap();
+        let key = view_key(&directory.0).await;
+        assert_eq!(view_state(&base, &key).await["meeting"]["meet"], link);
+        let refused = control
+            .send(&json!({ "action": "start", "meet": "https://example.com/abc-defg-hij" }))
+            .await
+            .unwrap();
+        assert!(refused["error"].is_string());
+        let state = view_state(&base, &key).await;
+        assert_eq!(state["meetings"].as_array().unwrap().len(), 1);
+        assert_eq!(state["meeting"]["meet"], link);
+
+        let again = control.send(&json!({ "action": "start" })).await.unwrap();
+        assert_ne!(again["meeting"]["id"], armed["meeting"]["id"]);
+        assert_eq!(again["meeting"]["meet"], link);
+        let other = control
+            .send(&json!({ "action": "start", "meet": "xyz-abcd-efg" }))
+            .await
+            .unwrap();
+        assert_eq!(other["meeting"]["meet"]["code"], "xyz-abcd-efg");
+        control.send(&json!({ "action": "stop" })).await.unwrap();
+        let next = control.send(&json!({ "action": "start" })).await.unwrap();
+        assert!(next["meeting"].get("meet").is_none());
+        service.shutdown().await.unwrap();
+    })
+    .await;
+}

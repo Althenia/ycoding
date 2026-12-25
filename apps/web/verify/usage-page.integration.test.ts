@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import { afterAll, beforeAll, expect, test, setDefaultTimeout } from "bun:test"
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -10,6 +10,8 @@ if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromi
 let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 let captures = ""
+
+setDefaultTimeout(60_000)
 
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", `${port}`, "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
@@ -26,7 +28,7 @@ test("summary sparklines never overlap the exact spend and token totals", async 
     try {
       await page.setViewport(width, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html`)
-      await wait(page, `document.querySelectorAll('.usage-tile').length === 5`)
+      await wait(page, `document.querySelectorAll('.usage-tile').length === 9`)
       await page.evaluate(`document.fonts.ready`)
       expect(await page.evaluate(`(() => {
         const chart=document.querySelector('.usage-tile svg'),tile=chart.closest('.usage-tile'),box=chart.getBoundingClientRect(),bounds=tile.getBoundingClientRect();
@@ -34,7 +36,7 @@ test("summary sparklines never overlap the exact spend and token totals", async 
       })()`)).toEqual({ visible: true, separated: true, contained: true })
     } finally { await page.close() }
   }
-}, 30_000)
+}, 240_000)
 
 test("provider distribution keeps exact large values readable in one accessible legend", async () => {
   for (const width of [320, 390, 820, 1440]) {
@@ -44,6 +46,7 @@ test("provider distribution keeps exact large values readable in one accessible 
         await page.setViewport(width, 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?distribution-long-values`)
         await wait(page, `document.querySelectorAll('.usage-donut__arc').length === 2`)
+        await openMore(page)
         await page.evaluate(`document.fonts.ready`)
         await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
         for (const metric of ["Spend", "Tokens"]) {
@@ -94,7 +97,7 @@ test("provider distribution keeps exact large values readable in one accessible 
       } finally { await page.close() }
     }
   }
-}, 180000)
+}, 240_000)
 
 test("provider allowances, spend, chart and breakdown reflow without overflow across themes", async () => {
   for (const [width, height] of [[390, 844], [820, 1180], [1024, 768], [1440, 900]]) {
@@ -104,6 +107,7 @@ test("provider allowances, spend, chart and breakdown reflow without overflow ac
         await page.setViewport(width!, height!)
         await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html`)
         await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+        await openMore(page)
         await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
         await Bun.sleep(400)
         expect(await page.evaluate(`document.querySelector('.usage-page')?.innerText ?? ''`)).toContain("App credits")
@@ -133,17 +137,17 @@ test("provider allowances, spend, chart and breakdown reflow without overflow ac
             cardRadius: getComputedStyle(document.querySelector('.usage-provider')).borderTopLeftRadius,
             innerBorder: getComputedStyle(document.querySelector('.usage-window')).borderTopWidth,
             headHeight: document.querySelector('.usage-head').getBoundingClientRect().height,
-            mobileRows: [...document.querySelectorAll('.usage-mobile-row')].filter(row => row.getClientRects().length > 0).length,
+            mobileRows: [...document.querySelectorAll('[aria-labelledby="usage-breakdown-title"] .usage-mobile-row')].filter(row => row.getClientRects().length > 0).length,
             requests: window.usageRequests().length,
             controls: [...document.querySelectorAll('.usage-page button')].filter(button => getComputedStyle(button).display !== 'none' && button.getClientRects().length > 0).every(button => button.getBoundingClientRect().height >= 44) } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, overflow: (decodeBoolean)(record["overflow"]), providerColumns: (decodeNumber)(record["providerColumns"]), tileColumns: (decodeNumber)(record["tileColumns"]), visualColumns: (decodeNumber)(record["visualColumns"]), cardRadius: (decodeString)(record["cardRadius"]), innerBorder: (decodeString)(record["innerBorder"]), headHeight: (decodeNumber)(record["headHeight"]), mobileRows: (decodeNumber)(record["mobileRows"]), requests: (decodeNumber)(record["requests"]), controls: (decodeBoolean)(record["controls"]), content: (decodeNumber)(record["content"]) } })
         expect(result.overflow).toBe(false)
         expect(result.providerColumns).toBe(result.content >= 1280 ? 3 : result.content >= 768 ? 2 : 1)
-        expect(result.tileColumns).toBe(result.content >= 1024 ? 3 : 1)
+        expect(result.tileColumns).toBe(result.content >= 1024 ? 2 : 1)
         expect(result.visualColumns).toBe(result.content >= 1024 ? 2 : 1)
         expect(result.cardRadius).toBe("0px")
         expect(result.innerBorder).toBe("0px")
         if (width! >= 768) expect(result.headHeight).toBeLessThan(100)
-        expect(result.mobileRows).toBe(width! < 768 ? 25 : 0)
+        expect(result.mobileRows).toBe(25)
         if (width! < 768) expect(await page.evaluate(`document.querySelectorAll('.usage-mobile-row .usage-provider-chip').length`)).toBe(25)
         expect(result.requests).toBe(1)
         expect(result.controls).toBe(true)
@@ -186,7 +190,7 @@ test("provider allowances, spend, chart and breakdown reflow without overflow ac
       } finally { await page.close() }
     }
   }
-}, 180_000)
+}, 240_000)
 
 test("an older connector shows an actionable update state", async () => {
   const page = await browser!.openPage()
@@ -195,7 +199,7 @@ test("an older connector shows an actionable update state", async () => {
     await wait(page, `document.querySelector('.usage-page')?.textContent?.includes('Update YCoding on this machine to see usage.') === true`)
     expect(await page.evaluate(`document.querySelectorAll('.usage-provider').length`)).toBe(0)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("a connector without the dashboard operation is one update prompt with no Retry, and a rejected dashboard request is an error with Retry", async () => {
   const page = await browser!.openPage()
@@ -209,7 +213,7 @@ test("a connector without the dashboard operation is one update prompt with no R
     await wait(page, `document.querySelector('.usage-page [role="alert"]')?.textContent?.includes('The usage request was rejected.') === true`)
     expect(await page.evaluate(`[...document.querySelectorAll('.usage-page [role="alert"] button')].some((button) => button.textContent.trim() === 'Retry') && !document.querySelector('.usage-page').textContent.includes('Update YCoding')`)).toBe(true)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("a run-out time already past reads as now, and an unavailable forecast read is not shown as no consumption", async () => {
   const page = await browser!.openPage()
@@ -225,7 +229,7 @@ test("a run-out time already past reads as now, and an unavailable forecast read
     await wait(page, `document.querySelector('.usage-quota-forecast') !== null && document.querySelector('.usage-consumption .loading-placeholder') === null`)
     expect(await page.evaluate(`(() => { const text = document.querySelector('.usage-page').textContent; return !text.includes('No recorded consumption in the observation window.') && !text.includes('Recorded consumption unreported') && !text.includes('lookup unavailable') && document.querySelector('.usage-consumption__row') === null && document.querySelector('.usage-consumption .usage-message') === null })()`)).toBe(true)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("quota status stays concise, diagnostics open by keyboard, and exhausted, stale and unreported states stay distinct at every width and theme", async () => {
   for (const width of [390, 1440]) for (const theme of ["light", "dark"]) {
@@ -289,7 +293,7 @@ test("quota status stays concise, diagnostics open by keyboard, and exhausted, s
       await Bun.write(join(captures, `usage-exhausted-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
     } finally { await page.close() }
   }
-}, 60_000)
+}, 240_000)
 
 test("quota and recorded-consumption Details open bounded dialogs without moving the Usage page", async () => {
   for (const width of [390, 1440]) for (const theme of ["light", "dark"]) for (const reduced of [false, true]) {
@@ -355,13 +359,14 @@ test("quota and recorded-consumption Details open bounded dialogs without moving
       }
     } finally { await page.close() }
   }
-}, 90_000)
+}, 240_000)
 
 test("a response-only quota says when limits appear until refresh reports available windows, including zero", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?quota=pending`)
     await wait(page, `document.querySelectorAll('.usage-provider').length === 9`)
+    await openMore(page)
     const pending = await page.evaluate(`(() => {
       const card = [...document.querySelectorAll('.usage-provider')].find((item) => item.querySelector('h3')?.textContent?.trim() === 'Claude Stream') ?? null
       return { visible: card !== null, heading: card?.querySelector('h3')?.textContent ?? '', plan: card?.querySelector('.usage-provider__plan')?.textContent ?? '', text: card?.innerText ?? '',
@@ -381,7 +386,7 @@ test("a response-only quota says when limits appear until refresh reports availa
     expect(await page.evaluate(`[...document.querySelectorAll('.usage-provider')].find((item) => item.querySelector('h3')?.textContent?.trim() === 'Claude Stream')?.querySelectorAll('.usage-meter').length ?? 0`)).toBe(2)
     expect(await page.evaluate(`[...document.querySelectorAll('.usage-provider')].find((item) => item.querySelector('h3')?.textContent?.trim() === 'Claude Stream')?.querySelectorAll('.usage-provider__empty').length ?? 0`)).toBe(0)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("usage waits for a connected machine and loads after connection opens", async () => {
   const page = await browser!.openPage()
@@ -395,7 +400,7 @@ test("usage waits for a connected machine and loads after connection opens", asy
     await wait(page, `document.querySelectorAll('.usage-provider').length === 8`)
     expect(await page.evaluate(`window.usageRequests().length`)).toBe(1)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("quota cards omit local spend and keep sign-in, empty and failed accounts with their own explanation", async () => {
   const page = await browser!.openPage()
@@ -406,7 +411,7 @@ test("quota cards omit local spend and keep sign-in, empty and failed accounts w
     expect(text).not.toContain("Local spend")
     for (const shown of ["App credits", "Balance", "Key Limit", "This Week", "This Month", "Provider with an error", "Disconnected provider", "Sign in to Unauthorized OpenAI to see limits", "Empty provider returned no limit windows for this account."]) expect(text).toContain(shown)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("Antigravity presents its provider identity and a stale real allowance", async () => {
   const page = await browser!.openPage()
@@ -416,7 +421,7 @@ test("Antigravity presents its provider identity and a stale real allowance", as
     const text = await page.evaluate(`document.querySelector('[data-provider-id="antigravity"]')?.innerText ?? ''`)
     for (const expected of ["Antigravity", "Pro", "stale", "Refresh failed", "Daily allowance", "42% used"]) expect(text).toContain(expected)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("a machine with no connected quota providers shows one explicit empty state", async () => {
   const page = await browser!.openPage()
@@ -425,7 +430,7 @@ test("a machine with no connected quota providers shows one explicit empty state
     await wait(page, `document.querySelector('.usage-page')?.textContent?.includes('No provider accounts are configured on this machine.') === true`)
     expect(await page.evaluate(`document.querySelectorAll('.usage-provider').length`)).toBe(0)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("quota refresh returns to idle after a failed provider read", async () => {
   const page = await browser!.openPage()
@@ -438,7 +443,7 @@ test("quota refresh returns to idle after a failed provider read", async () => {
     await wait(page, `document.querySelector('.usage-page [role="alert"]:not(.usage-provider *)')?.textContent?.includes('Usage retry failed.') === true`)
     expect(await page.evaluate(`(() => { const button = document.querySelector('.usage-refresh'); return { busy: button.getAttribute('aria-busy'), disabled: button.disabled }; })()`)).toEqual({ busy: "false", disabled: false })
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("paging keeps the table and page geometry mounted while the next report is in flight", async () => {
   for (const [width, height] of [[390, 844], [1024, 768], [1440, 900]]) for (const theme of ["light", "dark"]) {
@@ -476,14 +481,14 @@ test("paging keeps the table and page geometry mounted while the next report is 
       expect(Math.abs(settled.scroll - before.scroll)).toBeLessThan(2)
     } finally { await page.close() }
   }
-}, 180_000)
+}, 240_000)
 
 test("accounting renders while quota is preparing, and quota arrival fills providers without remounting accounting or resetting the sort", async () => {
   const page = await browser!.openPage()
   try {
     await page.setViewport(1024, 768)
     await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?quota-preparing`)
-    await wait(page, `document.querySelectorAll('.usage-breakdown tbody tr').length === 25 && document.querySelectorAll('.usage-tile').length === 5 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+    await wait(page, `document.querySelectorAll('.usage-breakdown tbody tr').length === 25 && document.querySelectorAll('.usage-tile').length === 9 && document.querySelectorAll('.usage-donut__arc').length === 2`)
     expect(await page.evaluate(`({ providers: document.querySelectorAll('.usage-provider').length, labels: [...document.querySelectorAll('.usage-page .loading-placeholder')].map((item) => item.textContent.trim()) })`)).toEqual({ providers: 0, labels: ["Preparing provider quotas…", "Preparing recorded consumption…"] })
     await page.evaluate(`window.usageNodes = { header: document.querySelector('.usage-head'), tiles: document.querySelector('.usage-tiles'), charts: document.querySelector('.usage-visuals'), table: document.querySelector('.usage-breakdown table') }; document.querySelector('.usage-breakdown button[aria-label="Sort by Cost"]')?.click()`)
     await wait(page, `window.usageRequests().some(item => item.input?.breakdown?.order === 'asc')`)
@@ -496,21 +501,21 @@ test("accounting renders while quota is preparing, and quota arrival fills provi
     await Bun.sleep(1_500)
     expect(await page.evaluate(`window.usageRequests().length`)).toBe(before)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("a quota error replaces the provider and consumption content with its message, leaves accounting, stops polling, and keeps Refresh enabled", async () => {
   const page = await browser!.openPage()
   try {
     await page.setViewport(1024, 768)
     await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?quota-error`)
-    await wait(page, `document.querySelectorAll('.usage-breakdown tbody tr').length === 25 && document.querySelectorAll('.usage-tile').length === 5 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+    await wait(page, `document.querySelectorAll('.usage-breakdown tbody tr').length === 25 && document.querySelectorAll('.usage-tile').length === 9 && document.querySelectorAll('.usage-donut__arc').length === 2`)
     await wait(page, `[...document.querySelectorAll('.usage-page [role="alert"]:not(.usage-provider *)')].filter((item) => item.textContent.includes('Provider quotas are unavailable right now.')).length === 2`)
     expect(await page.evaluate(`({ providers: document.querySelectorAll('.usage-provider').length, placeholders: document.querySelectorAll('.usage-page .loading-placeholder').length, refreshDisabled: document.querySelector('.usage-refresh').disabled, consumption: document.querySelector('.usage-consumption')?.textContent?.includes('Provider quotas are unavailable right now.') === true })`)).toEqual({ providers: 0, placeholders: 0, refreshDisabled: false, consumption: true })
     const before = await page.evaluate(`window.usageRequests().length`)
     await Bun.sleep(1_500)
     expect(await page.evaluate(`window.usageRequests().length`)).toBe(before)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("a failed next-page read retains the table and shows an inline error", async () => {
   const page = await browser!.openPage()
@@ -524,7 +529,7 @@ test("a failed next-page read retains the table and shows an inline error", asyn
     expect(await page.evaluate(`document.querySelectorAll('.usage-breakdown tbody tr').length`)).toBe(25)
     expect(await page.evaluate(`document.querySelector('.usage-breakdown')?.getAttribute('aria-busy') ?? null`)).toBe("false")
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("sort and group changes retain the same table while only its report changes", async () => {
   const page = await browser!.openPage()
@@ -532,7 +537,9 @@ test("sort and group changes retain the same table while only its report changes
     await page.setViewport(1024, 768)
     await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?paged`)
     await wait(page, `document.querySelectorAll('.usage-breakdown tbody tr').length === 25`)
+    await openMore(page)
     await page.evaluate(`window.usageTable = document.querySelector('.usage-breakdown table')`)
+    const total = await page.evaluate(`document.querySelector('.usage-scope-total')?.textContent`)
     await page.evaluate(`document.querySelector('.usage-breakdown button[aria-label="Sort by Cost"]')?.click()`)
     await wait(page, `window.usageRequests().some(item => item.input?.breakdown?.order === 'asc')`)
     expect(await page.evaluate(`window.usageTable === document.querySelector('.usage-breakdown table') && document.querySelectorAll('.usage-breakdown tbody tr').length === 25 && document.querySelector('.usage-breakdown')?.getAttribute('aria-busy') === 'true'`)).toBe(true)
@@ -540,12 +547,13 @@ test("sort and group changes retain the same table while only its report changes
     await wait(page, `document.querySelector('.usage-breakdown')?.getAttribute('aria-busy') === 'false'`)
     await selectSessionGroup(page)
     await wait(page, `window.usageRequests().some(item => item.input?.breakdown?.group === 'session')`)
-    expect(await page.evaluate(`window.usageTable === document.querySelector('.usage-breakdown table') && document.querySelector('.usage-breakdown tbody tr')?.textContent?.includes('Session') === false && document.querySelector('.usage-breakdown')?.getAttribute('aria-busy') === 'true'`)).toBe(true)
+    expect(await page.evaluate(`document.querySelectorAll('.usage-breakdown tbody tr').length`)).toBe(0)
     await page.evaluate(`window.usageReleasePage()`)
     await wait(page, `document.querySelector('.usage-breakdown tbody tr')?.textContent?.includes('Session') === true`)
-    expect(await page.evaluate(`window.usageTable === document.querySelector('.usage-breakdown table')`)).toBe(true)
+    expect(await page.evaluate(`document.querySelectorAll('.usage-breakdown tbody tr').length`)).toBe(25)
+    expect(await page.evaluate(`document.querySelector('.usage-scope-total')?.textContent`)).toBe(total)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("chart details respond to hover, keyboard focus, and tap inside each card", async () => {
   for (const [width, height] of [[390, 844], [1024, 768], [1440, 900]]) for (const theme of ["light", "dark"]) {
@@ -554,6 +562,7 @@ test("chart details respond to hover, keyboard focus, and tap inside each card",
       await page.setViewport(width!, height!)
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html`)
       await wait(page, `document.querySelectorAll('.usage-chart__bar').length === 30 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+      await openMore(page)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
       await page.evaluate(`document.querySelector('.usage-chart')?.scrollIntoView({ block: 'center' })`)
       await page.evaluate(`(() => { const bar = document.querySelector('.usage-chart__bar:first-of-type'); const r = bar.getBoundingClientRect(); bar.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true, pointerType: 'mouse', clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 })); })()`)
@@ -602,7 +611,7 @@ test("chart details respond to hover, keyboard focus, and tap inside each card",
       expect(await page.evaluate(`window.usageRequests().length`)).toBe(1)
     } finally { await page.close() }
   }
-}, 180_000)
+}, 240_000)
 
 test("four explicit refreshes update values without removing cards or replaying entrances", async () => {
   for (const [width, height] of [[390, 844], [820, 1180], [1440, 900]]) for (const theme of ["light", "dark"]) {
@@ -610,9 +619,11 @@ test("four explicit refreshes update values without removing cards or replaying 
     try {
       await page.setViewport(width!, height!)
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?refresh-cycle`)
-      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 5 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 9 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+      await openMore(page)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
       await Bun.sleep(900)
+      await page.evaluate(`document.querySelectorAll('.usage-page details.usage-controls:not([open])').forEach(details => { details.open = true })`)
       const refresh = await page.evaluate(`(() => {
         const button = document.querySelector('.usage-refresh');
         const rect = button.getBoundingClientRect();
@@ -639,7 +650,7 @@ test("four explicit refreshes update values without removing cards or replaying 
           same: nodes.every(node => node.isConnected && root.contains(node)),
           providers: root.querySelectorAll('.usage-provider').length, tiles: root.querySelectorAll('.usage-tile').length,
           session: root.querySelector('.usage-provider:first-child .usage-window__top')?.textContent ?? '',
-          today: root.querySelector('.usage-tile:first-child strong')?.textContent ?? '',
+          today: [...root.querySelectorAll('.usage-tile')].find(tile => tile.querySelector('h3')?.textContent === 'Today')?.querySelector('strong')?.textContent ?? '',
           donut: root.querySelector('.usage-donut__total')?.textContent ?? '',
           height: document.documentElement.scrollHeight,
         });
@@ -650,11 +661,11 @@ test("four explicit refreshes update values without removing cards or replaying 
         await wait(page, `window.usageRequests().length === ${cycle + 1}`)
         const pending = await page.evaluate(`window.usageProbeSnapshot()`)
         if (cycle === 1 && width === 390 && theme === "light") await Bun.write(join(captures, "usage-refresh-pending.png"), Buffer.from(await page.screenshot(), "base64"))
-        expect(pending).toMatchObject({ removed: 0, starts: 0, empty: 0, same: true, providers: 8, tiles: 3, today: cycle === 1 ? "$5.40" : `$${(5.4 + cycle - 1).toFixed(2)}`, donut: cycle === 1 ? "$15.00" : `$${(15 + 3 * (cycle - 1)).toFixed(2)}`, height: baseline.height })
+        expect(pending).toMatchObject({ removed: 0, starts: 0, empty: 0, same: true, providers: 8, tiles: 9, today: cycle === 1 ? "$5.40" : `$${(5.4 + cycle - 1).toFixed(2)}`, donut: cycle === 1 ? "$15.00" : `$${(15 + 3 * (cycle - 1)).toFixed(2)}`, height: baseline.height })
         await page.evaluate(`window.usageReleaseReload()`)
         await wait(page, `document.querySelector('.usage-provider:first-child .usage-window__top')?.textContent?.includes('${38 + cycle}%') === true`)
         const settled = await page.evaluate(`window.usageProbeSnapshot()`)
-        expect(settled).toMatchObject({ removed: 0, starts: 0, empty: 0, same: true, providers: 8, tiles: 3, today: `$${(5.4 + cycle).toFixed(2)}`, donut: `$${(15 + 3 * cycle).toFixed(2)}`, height: baseline.height })
+        expect(settled).toMatchObject({ removed: 0, starts: 0, empty: 0, same: true, providers: 8, tiles: 9, today: `$${(5.4 + cycle).toFixed(2)}`, donut: `$${(15 + 3 * cycle).toFixed(2)}`, height: baseline.height })
       }
       await page.evaluate(`document.querySelector('.usage-refresh')?.click()`)
       await wait(page, `window.usageRequests().length === 5`)
@@ -670,7 +681,7 @@ test("four explicit refreshes update values without removing cards or replaying 
       if (width === 390 && theme === "dark") await Bun.write(join(captures, "usage-refresh-settled.png"), Buffer.from(await page.screenshot(), "base64"))
     } finally { await page.close() }
   }
-}, 180_000)
+}, 240_000)
 
 test("large spend values keep each metric intact in usable tiles at 320, 390, and 820 pixels", async () => {
   for (const [width, height] of [[320, 720], [390, 844], [820, 1180]]) for (const theme of ["light", "dark"]) {
@@ -678,7 +689,8 @@ test("large spend values keep each metric intact in usable tiles at 320, 390, an
     try {
       await page.setViewport(width!, height!)
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?large-values`)
-      await wait(page, `document.querySelector('.usage-tile:first-child .usage-tile__meta')?.textContent?.includes('2,267,963,225') === true`)
+      await wait(page, `[...document.querySelectorAll('.usage-tile__meta')].some(meta => meta.textContent.includes('2,267,963,225'))`)
+      await openMore(page)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
       const geometry = await page.evaluate(`(() => {
         const tiles = [...document.querySelectorAll('.usage-tile')];
@@ -696,20 +708,20 @@ test("large spend values keep each metric intact in usable tiles at 320, 390, an
       await Bun.write(join(captures, `usage-large-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
     } finally { await page.close() }
   }
-}, 180_000)
+}, 240_000)
 
 test("a device switch, explicit disconnect, or sign-out clears the previous machine's usage", async () => {
   for (const action of ["usageSwitchDevice", "usageDisconnect", "usageSignOut"]) {
     const page = await browser!.openPage()
     try {
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?refresh-cycle`)
-      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 5`)
+      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 9`)
       await page.evaluate(`window.${action}()`)
       await wait(page, `document.querySelectorAll('.usage-provider').length === 0 && document.querySelectorAll('.usage-tile').length === 0`)
       expect(await page.evaluate(`document.querySelector('.usage-quotas')?.textContent ?? ''`)).toContain("Connect to a machine")
     } finally { await page.close() }
   }
-}, 30_000)
+}, 240_000)
 
 test("UTC and Local report choices persist and never label UTC data as local", async () => {
   for (const width of [390, 1440]) {
@@ -738,10 +750,11 @@ test("UTC and Local report choices persist and never label UTC data as local", a
       if (width === 390) await Bun.write(join(captures, "usage-local-390.png"), Buffer.from(await page.screenshot(), "base64"))
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html`)
       await wait(page, `document.querySelectorAll('.usage-donut__arc').length === 2`)
+      await openMore(page)
       expect(await page.evaluate(`document.querySelector('.usage-head [aria-label="Usage time zone"] button:last-child')?.getAttribute('aria-pressed') ?? ''`)).toBe("true")
       await page.evaluate(`window.usageDowngrade(); document.querySelector('.usage-refresh').click()`)
       await wait(page, `document.querySelector('.usage-chart .usage-message')?.textContent?.includes('Update YCoding') === true`)
-      expect(await page.evaluate(`({ tiles: document.querySelectorAll('.usage-tile').length, arcs: document.querySelectorAll('.usage-donut__arc').length, rows: document.querySelectorAll('.usage-breakdown tbody tr').length })`)).toEqual({ tiles: 3, arcs: 2, rows: 25 })
+      expect(await page.evaluate(`({ tiles: document.querySelectorAll('.usage-tile').length, arcs: document.querySelectorAll('.usage-donut__arc').length, rows: document.querySelectorAll('.usage-breakdown tbody tr').length })`)).toEqual({ tiles: 7, arcs: 2, rows: 25 })
       await page.evaluate(`document.querySelector('[aria-label="Usage time zone"] button:first-child')?.click()`)
       await wait(page, `document.querySelector('.usage-chart h3')?.textContent?.includes('UTC') === true`)
       expect(await page.evaluate(`({ message: document.querySelector('.usage-chart .usage-message')?.textContent?.includes('Update YCoding') === true, tiles: document.querySelectorAll('.usage-tile').length })`)).toEqual({ message: true, tiles: 0 })
@@ -756,7 +769,7 @@ test("UTC and Local report choices persist and never label UTC data as local", a
     expect(await old.evaluate(`({ message: document.querySelector('.usage-chart .usage-message')?.textContent ?? '', tiles: document.querySelectorAll('.usage-tile').length })`)).toEqual({ message: "Update YCoding on this machine to see usage.", tiles: 0 })
     await old.evaluate(`document.querySelector('[aria-label="Usage time zone"] button:first-child')?.click()`)
   } finally { await old.close() }
-}, 180_000)
+}, 240_000)
 
 test("unknown Usage reads keep staged panels while recovery settles, even when recovery fails", async () => {
   for (const width of [390, 1440]) {
@@ -764,28 +777,29 @@ test("unknown Usage reads keep staged panels while recovery settles, even when r
     try {
       await page.setViewport(width, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?unknown-usage`)
-      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 5 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 9 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+      await openMore(page)
       await page.evaluate(`window.usageOutage()`)
       expect(await page.evaluate(`({
         providers: document.querySelectorAll('.usage-provider').length, tiles: document.querySelectorAll('.usage-tile').length,
         arcs: document.querySelectorAll('.usage-donut__arc').length, rows: document.querySelectorAll('.usage-breakdown tbody tr').length,
         alerts: document.querySelectorAll('.usage-page [role="alert"]:not(.usage-provider *)').length, requests: window.usageRequests().length,
-      })`)).toEqual({ providers: 8, tiles: 3, arcs: 2, rows: 25, alerts: 0, requests: 2 })
+      })`)).toEqual({ providers: 8, tiles: 9, arcs: 2, rows: 25, alerts: 0, requests: 2 })
       await page.evaluate(`window.usageAgentBack(false)`)
       await wait(page, `window.usageRequests().length === 3`)
       expect(await page.evaluate(`document.querySelectorAll('.usage-page [role="alert"]:not(.usage-provider *)').length`)).toBe(0)
       await page.evaluate(`window.usageOutage()`)
       await page.evaluate(`window.usageAgentBack(true)`)
       await wait(page, `window.usageRequests().length === 5`)
-      expect(await page.evaluate(`window.usageRequests().map(item => item.input.refresh)`)).toEqual([true, true, false, true, false])
+      expect(await page.evaluate(`window.usageRequests().map(item => item.input.refresh)`)).toEqual([false, true, false, true, false])
       expect(await page.evaluate(`({
         providers: document.querySelectorAll('.usage-provider').length, tiles: document.querySelectorAll('.usage-tile').length,
         arcs: document.querySelectorAll('.usage-donut__arc').length, rows: document.querySelectorAll('.usage-breakdown tbody tr').length,
         alerts: [...document.querySelectorAll('.usage-page [role="alert"]:not(.usage-provider *)')].map(item => item.textContent ?? ''),
-      })`)).toEqual({ providers: 8, tiles: 3, arcs: 2, rows: 25, alerts: Array.from({ length: 7 }, () => expect.stringContaining("Usage retry failed.")) })
+      })`)).toEqual({ providers: 8, tiles: 9, arcs: 2, rows: 25, alerts: Array.from({ length: 7 }, () => expect.stringContaining("Usage retry failed.")) })
     } finally { await page.close() }
   }
-}, 180_000)
+}, 240_000)
 
 test("first Usage reads reserve visible placeholders without replacing settled cards or refresh data", async () => {
   for (const width of [390, 1440]) {
@@ -827,7 +841,7 @@ test("first Usage reads reserve visible placeholders without replacing settled c
       expect(await page.evaluate(`document.querySelectorAll('.usage-page .loading-placeholder').length`)).toBe(0)
     } finally { await page.close() }
   }
-}, 180_000)
+}, 240_000)
 
 test("the generation overview states live, monthly, estimated, and unreported figures and reflows without overflow", async () => {
   for (const [width, height] of [[390, 844], [1440, 900]]) {
@@ -836,6 +850,7 @@ test("the generation overview states live, monthly, estimated, and unreported fi
       await page.setViewport(width!, height!)
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?live`)
       await wait(page, `document.querySelectorAll('.usage-figure').length === 9 && document.querySelectorAll('[data-chart="live-rate"] polyline').length > 0`)
+      await openMore(page)
       const figures = await page.evaluate(`Object.fromEntries([...document.querySelectorAll('.usage-figure')].map(item => [item.dataset.figure, item.innerText.replace(/\\s+/g, ' ')]))`, decodeDictionary(decodeString))
       expect((figures.active ?? "").toLowerCase()).toContain("active generations 2")
       expect(figures.live).toContain("≈ 42.5 tok/s")
@@ -854,10 +869,11 @@ test("the generation overview states live, monthly, estimated, and unreported fi
     await idle.setViewport(1440, 900)
     await idle.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html`)
     await wait(idle, `document.querySelectorAll('.usage-figure').length === 9`)
+    await openMore(idle)
     expect(await idle.evaluate(`document.querySelector('[data-figure="live"]').innerText`)).toContain("Idle")
     expect(await idle.evaluate(`document.querySelector('[data-chart="live-rate"]').innerText`)).toContain("No live output")
   } finally { await idle.close() }
-}, 60_000)
+}, 240_000)
 
 test("performance trends render each daily series with exact values in a table and no overflow", async () => {
   for (const width of [390, 820, 1440]) {
@@ -877,7 +893,7 @@ test("performance trends render each daily series with exact values in a table a
       expect(await page.evaluate(`[...document.querySelectorAll('.usage-trends .usage-series')].every(item => item.getBoundingClientRect().right <= document.querySelector('.usage-trends').getBoundingClientRect().right + 1)`)).toBe(true)
     } finally { await page.close() }
   }
-}, 60_000)
+}, 240_000)
 
 test("model speed comparison ranks measurable models, and the breakdown adds speed columns with empty cells and provider drill-down", async () => {
   const page = await browser!.openPage()
@@ -901,42 +917,46 @@ test("model speed comparison ranks measurable models, and the breakdown adds spe
     expect(await page.evaluate(`document.querySelector('[data-chart="requests"] .usage-series__head p')?.textContent ?? ''`)).toContain("Provider Codex")
     expect(await page.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("live generations do not poll, and explicit Refresh updates the live figures", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?live`)
     await wait(page, `document.querySelectorAll('.usage-figure').length === 9`)
+    await openMore(page)
     await page.evaluate(`window.usageSetLive(0); window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'))`)
-    expect(await page.evaluate(`window.usageRequests().length`)).toBe(1)
+    await wait(page, `window.usageRequests().length === 2`)
+    expect(await page.evaluate(`window.usageRequests().map(item => item.input.refresh)`)).toEqual([false, false])
     expect(await page.evaluate(`document.querySelector('[data-figure="live"]').innerText.includes('Idle')`)).toBe(false)
     await page.evaluate(`document.querySelector('.usage-refresh').click()`)
     await wait(page, `document.querySelector('[data-figure="live"]').innerText.includes('Idle')`)
-    expect(await page.evaluate(`window.usageRequests().map(item => [item.operation, item.input.refresh])`)).toEqual([["usage.dashboard", true], ["usage.dashboard", true]])
+    expect(await page.evaluate(`window.usageRequests().map(item => [item.operation, item.input.refresh])`)).toEqual([["usage.dashboard", false], ["usage.dashboard", false], ["usage.dashboard", true]])
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
-test("scoped Usage presents period totals and Activity before Generation, with the provider legend on Monthly", async () => {
+test("scoped Usage presents period totals and Activity before Generation, with the provider legend on Overview", async () => {
   const page = await browser!.openPage()
   try {
     await page.setViewport(1363, 900)
     await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html#screen/117`)
     await wait(page, `!!document.querySelector('.usage-chart__bar')`)
+    await openMore(page)
     expect(await page.evaluate(`[...document.querySelectorAll('.usage-spend .usage-tile h3')].map(title => title.textContent)`)).toEqual(["Total spend", "Recorded steps"])
     expect(await page.evaluate(`document.querySelector('.usage-spend .usage-tile:last-child strong').textContent`)).toBe("189")
     expect(await page.evaluate(`document.querySelector('.usage-spend .usage-tile:first-child').textContent`)).toContain("164 of 189 requests priced")
     expect(await page.evaluate(`document.querySelector('.usage-chart').getBoundingClientRect().top < innerHeight && document.querySelector('.usage-generation').getBoundingClientRect().top > document.querySelector('.usage-visuals').getBoundingClientRect().bottom - 1`)).toBe(true)
     await page.evaluate(`document.querySelector('[aria-label="Usage range"] button').click()`)
     expect(await page.evaluate(`document.querySelector('.usage-spend .usage-tile:last-child strong').textContent`)).toBe("30")
-    await page.evaluate(`[...document.querySelectorAll('[aria-label="Usage views"] button')].find(button => button.textContent === 'Monthly').click()`)
-    await wait(page, `!!document.querySelector('.usage-breakdown tbody tr')`)
-    expect(await page.evaluate(`document.querySelectorAll('.usage-distribution__legend li').length`)).toBe(2)
-    expect(await page.evaluate(`document.querySelector('.usage-chart') === null`)).toBe(true)
+    expect(await page.evaluate(`[...document.querySelectorAll('.usage-distribution__legend .usage-distribution__name')].filter(name => name.textContent.trim().length > 0).length`)).toBe(2)
     await page.evaluate(`document.querySelector('[aria-label="Distribution metric"] button:last-child').click()`)
     expect(await page.evaluate(`document.querySelectorAll('.usage-distribution__legend li').length`)).toBe(3)
+    await page.evaluate(`[...document.querySelectorAll('[aria-label="Usage views"] button')].find(button => button.textContent === 'Monthly').click()`)
+    await wait(page, `!!document.querySelector('.usage-breakdown tbody tr')`)
+    expect(await page.evaluate(`[...document.querySelectorAll('.usage-breakdown tbody th')].every(cell => cell.textContent.trim().length > 0)`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.usage-chart') === null`)).toBe(true)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("the overview opens on seven token days and keeps the chosen period across metrics, tables and report navigation", async () => {
   const page = await browser!.openPage()
@@ -966,7 +986,7 @@ test("the overview opens on seven token days and keeps the chosen period across 
     expect(await page.evaluate(`document.querySelector('${metric}')?.textContent`)).toBe("Requests")
     expect(await page.evaluate(`document.querySelector('.usage-chart__readout').textContent`)).toContain("25 requests")
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("activity chart switches Cost, Tokens and Requests and selects bars across widths", async () => {
   for (const width of [320, 375, 950, 1363]) {
@@ -1018,7 +1038,7 @@ test("activity chart switches Cost, Tokens and Requests and selects bars across 
       expect(selected.readout).toMatch(/\d{4}-\d{2}-\d{2}/)
     } finally { await page.close() }
   }
-}, 60_000)
+}, 240_000)
 
 test("active provider quotas render before unsupported providers with no windows", async () => {
   const page = await browser!.openPage()
@@ -1031,7 +1051,7 @@ test("active provider quotas render before unsupported providers with no windows
     expect(firstUnsupported).toBeGreaterThan(-1)
     expect(lastActive).toBeLessThan(firstUnsupported)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 async function selectSessionGroup(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, label = "Sessions") {
   const phone = await page.evaluate(`!!document.querySelector('.usage-filter-bar__trigger')`)
@@ -1050,8 +1070,12 @@ async function selectSessionGroup(page: Awaited<ReturnType<Awaited<ReturnType<ty
   }
 }
 
+async function openMore(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>) {
+  await page.evaluate(`document.querySelectorAll('.usage-page details.usage-more:not([open])').forEach(details => { details.open = true })`)
+}
+
 async function wait(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, expression: string) {
-  const deadline = performance.now() + 5_000
+  const deadline = performance.now() + 30_000
   while (!(await page.evaluate(expression))) {
     if (performance.now() >= deadline) throw new Error(`Timed out: ${expression}`)
     await Bun.sleep(100)

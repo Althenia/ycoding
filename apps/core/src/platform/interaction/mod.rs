@@ -765,6 +765,17 @@ impl Authority {
             .map(Entry::view)
             .unwrap_or_else(|| json!({"state":"unavailable"}))
     }
+    pub fn detail(&self, session: &str) -> Value {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.entries.get(session) else {
+            return json!({});
+        };
+        let mut detail = json!({"generation":entry.generation});
+        if let Some(target) = &entry.target {
+            detail["target"] = target["kind"].clone();
+        }
+        detail
+    }
     pub fn intent(&self, session: &str) -> Option<watch::Receiver<u64>> {
         self.state
             .lock()

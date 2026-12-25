@@ -298,6 +298,7 @@ mod tests {
 
     #[compio::test]
     async fn isolation_incident_late_archive_fill_cannot_mix_source_generations() {
+        let _alone = super::super::windows::alone().await;
         use ycoding_store::{Metadata, Options, Store, model_incident::Point, native};
         let store = Store::disposable(
             Options::core(),

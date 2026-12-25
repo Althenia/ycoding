@@ -5203,7 +5203,7 @@ pub fn real_backend_journey(
             move |window, cx| {
                 cx.new(|cx| {
                     window.resize(window_size);
-                    match Desktop::new_window(controller, layout_path, None, window, cx) {
+                    match Desktop::new(controller, layout_path, window, cx) {
                         Ok(mut desktop) => {
                             desktop.appearance = presentation::Presentation {
                                 theme: theme.as_str(),

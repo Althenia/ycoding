@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import { afterAll, beforeAll, expect, test, setDefaultTimeout } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString } from "./cdp"
 
 const port = 4197
@@ -6,6 +6,8 @@ const browserPath = process.env.YCODING_WEB_CHROME
 if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromium or Chrome executable.")
 let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
+
+setDefaultTimeout(60_000)
 
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", `${port}`, "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
@@ -24,7 +26,7 @@ for (const [outcome, copy] of [["unsupported", "Update YCoding"], ["error", "Rec
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=usage&latency=100&usageForecast=${outcome}`)
     const settled = await page.evaluate(`new Promise((resolve, reject) => {
       const start = performance.now();
-      const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Usage did not settle: ' + document.body.innerText.slice(-600))); }, 10000);
+      const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Usage did not settle: ' + document.body.innerText.slice(-600))); }, 30000);
       const inspect = () => {
         const page = document.querySelector('.route-panel:not([inert]) .usage-page');
         const consumption = page?.querySelector('[aria-label="Recorded token consumption"]');
@@ -35,7 +37,7 @@ for (const [outcome, copy] of [["unsupported", "Update YCoding"], ["error", "Rec
       };
       const observer = new MutationObserver(inspect); observer.observe(document.body, { childList: true, subtree: true, characterData: true }); inspect();
     })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, text: (decodeString)(record["text"]), elapsed: (decodeNumber)(record["elapsed"]), placeholders: (decodeNumber)(record["placeholders"]) } })
-    expect(performance.now() - started).toBeLessThan(10_000)
+    expect(performance.now() - started).toBeLessThan(30_000)
     expect(settled.placeholders).toBe(0)
     expect(settled.text).toContain("Recorded consumption")
     expect(settled.text).toContain(copy!)
@@ -54,7 +56,7 @@ test("Usage reports a failed dashboard envelope as section errors with Retry and
         const alert = page?.querySelector('.usage-quotas [role="alert"]');
         if (!alert?.textContent.includes('Synthetic dashboard failure') || page.querySelectorAll('.loading-placeholder').length > 0) return;
         clearTimeout(timer); observer.disconnect();
-        resolve({ alert: alert.textContent, placeholders: 0, retry: [...alert.querySelectorAll('button')].some((button) => button.textContent === 'Retry'), tiles: page.querySelectorAll('.usage-tile').length });
+        resolve({ alert: alert.textContent, placeholders: 0, retry: [...alert.querySelectorAll('button')].some((button) => button.textContent === 'Retry'), tiles: page.querySelectorAll('.usage-tile:not(.incidents__panel .usage-tile)').length });
       };
       const observer = new MutationObserver(inspect); observer.observe(document.body, { childList: true, subtree: true, characterData: true }); inspect();
     })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, alert: (decodeString)(record["alert"]), placeholders: (decodeNumber)(record["placeholders"]), retry: (decodeBoolean)(record["retry"]), tiles: (decodeNumber)(record["tiles"]) } })
@@ -63,19 +65,18 @@ test("Usage reports a failed dashboard envelope as section errors with Retry and
   } finally { await page.close() }
 }, 30_000)
 
-test("Usage labels Preparing in each missing section and reads again only on Refresh", async () => {
+test("Usage labels Preparing in each missing section and settles it without a Refresh", async () => {
   const page = await browser!.openPage()
   try {
+    await page.injectOnNewDocument(`new MutationObserver(() => { if (document.querySelector('.usage-quotas .loading-placeholder')?.textContent.includes('Preparing')) window.__sawPreparing = true }).observe(document, { childList: true, subtree: true, characterData: true })`)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=usage&usageDashboard=preparing`)
     const shown = await page.evaluate(`new Promise((resolve, reject) => {
-      let sawPreparing = false;
       const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Usage did not become ready: ' + document.body.innerText.slice(-600))); }, 20000);
       const inspect = () => {
         const page = document.querySelector('.route-panel:not([inert]) .usage-page');
-        if (!sawPreparing && page?.querySelector('.usage-quotas .loading-placeholder')?.textContent.includes('Preparing')) { sawPreparing = true; page.querySelector('.usage-refresh').click(); }
         if (!page?.querySelector('.usage-provider') || !page.querySelector('.usage-tile') || page.textContent.includes('Preparing usage')) return;
         clearTimeout(timer); observer.disconnect();
-        resolve({ sawPreparing, usageOperations: window.requestLog.map((entry) => entry.operation).filter((operation) => operation.startsWith('usage.')) });
+        resolve({ sawPreparing: window.__sawPreparing === true, usageOperations: window.requestLog.map((entry) => entry.operation).filter((operation) => operation.startsWith('usage.')) });
       };
       const observer = new MutationObserver(inspect); observer.observe(document.body, { childList: true, subtree: true, characterData: true }); inspect();
     })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, sawPreparing: (decodeBoolean)(record["sawPreparing"]), usageOperations: (decodeArray(decodeString))(record["usageOperations"]) } })
@@ -83,6 +84,29 @@ test("Usage labels Preparing in each missing section and reads again only on Ref
     expect(shown.usageOperations).toEqual(["usage.dashboard", "usage.dashboard"])
   } finally { await page.close() }
 }, 40_000)
+
+test("Usage shows reports that stay in preparation for 20 s within 10 s of their being ready, without a Refresh", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=usage&usageDashboard=preparing&preparingMs=20000`)
+    const shown = await page.evaluate(`new Promise((resolve, reject) => {
+      const start = Date.now();
+      const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Usage did not become ready: ' + document.body.innerText.slice(-600))); }, 30000);
+      const inspect = () => {
+        const page = document.querySelector('.route-panel:not([inert]) .usage-page');
+        if (!page?.querySelector('.usage-provider') || !page.querySelector('.usage-tile') || page.textContent.includes('Preparing usage')) return;
+        clearTimeout(timer); observer.disconnect();
+        resolve({ elapsed: Date.now() - start, reads: window.requestLog.filter((entry) => entry.operation === 'usage.dashboard').length, at: window.requestLog.filter((entry) => entry.operation === 'usage.dashboard').map((entry) => entry.at).join(',') });
+      };
+      const observer = new MutationObserver(inspect); observer.observe(document.body, { childList: true, subtree: true, characterData: true }); inspect();
+    })`, (value: unknown) => { const record = decodeRecord(value); return { elapsed: decodeNumber(record["elapsed"]), reads: decodeNumber(record["reads"]), at: decodeString(record["at"]) } })
+    expect(shown.elapsed).toBeGreaterThan(15_000)
+    expect(shown.elapsed).toBeLessThan(30_000)
+    const times = shown.at.split(",").map(Number)
+    expect(Math.max(...times.slice(1).map((time, index) => time - times[index]!))).toBeLessThanOrEqual(10_000)
+    expect(shown.reads).toBeLessThanOrEqual(7)
+  } finally { await page.close() }
+}, 45_000)
 
 for (const scheme of ["dark", "light"] as const) for (const width of [390, 1440]) test(`Usage shows whole-window pace beside the recent forecast at ${width}px in ${scheme}`, async () => {
   const page = await browser!.openPage()

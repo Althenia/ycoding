@@ -18,6 +18,7 @@ use crate::{
     ui::{self, Intent, Read},
     view::{ToolItem, TranscriptBlock},
 };
+use ycoding_client::transcript::Place;
 
 const DASH: f32 = 6.;
 const GAP: f32 = 5.;
@@ -47,10 +48,6 @@ struct Tool {
 }
 
 enum Entry<'a> {
-    Compaction {
-        message: &'a ui::Message,
-        compaction: &'a ui::Compaction,
-    },
     Prompt(&'a ui::Message),
     Thought {
         message: &'a ui::Message,
@@ -173,13 +170,6 @@ fn entries<'a>(
         if let Some(slot) = slots.get(index) {
             out.extend((!slot.is_empty()).then(|| Entry::Notices(slot.clone())));
         }
-        if let Some(compaction) = message.compaction() {
-            out.push(Entry::Compaction {
-                message,
-                compaction,
-            });
-            continue;
-        }
         if message.from_user {
             out.push(Entry::Prompt(message));
             continue;
@@ -241,7 +231,7 @@ pub fn running_tool(messages: &[ui::Message]) -> Option<String> {
     messages
         .iter()
         .rev()
-        .filter(|message| !message.from_user && message.compaction().is_none())
+        .filter(|message| !message.from_user)
         .flat_map(|message| message.parts.iter().rev())
         .find_map(|part| match part {
             ui::MessagePart::Tool {
@@ -263,10 +253,7 @@ pub fn live_activity(messages: &[ui::Message]) -> Option<String> {
     if let Some(tool) = running_tool(messages) {
         return Some(format!("{tool}…"));
     }
-    let last = messages
-        .iter()
-        .rev()
-        .find(|message| !message.from_user && message.compaction().is_none())?;
+    let last = messages.iter().rev().find(|message| !message.from_user)?;
     if !last.streaming {
         return None;
     }
@@ -304,20 +291,25 @@ pub(super) fn older_history(state: &ui::State, submit: &Rc<dyn Fn(Intent)>) -> V
         rows.push(if history.loading {
             "Reading older history…".into_any_element()
         } else if actionable {
-            let intent = Intent::MoreTranscript {
-                revision: history.revision,
-                session_id: history.page.session.clone(),
-                cursor: cursor.clone(),
-            };
-            let submit = submit.clone();
-            action_button(
-                "more-transcript".into(),
-                "Load older messages".into(),
-                "Load older messages".into(),
-                None,
-                Rc::new(move || submit(intent.clone())),
-            )
-            .into_any_element()
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(history_button(
+                    "more-transcript",
+                    "Load older messages",
+                    history.read(Place::Before(cursor.clone())),
+                    submit,
+                ))
+                .when(history.page.paged, |row| {
+                    row.child(history_button(
+                        "first-transcript",
+                        "Go to the first message",
+                        history.read(Place::Oldest),
+                        submit,
+                    ))
+                })
+                .into_any_element()
         } else {
             disabled_button(
                 "more-transcript".into(),
@@ -328,6 +320,159 @@ pub(super) fn older_history(state: &ui::State, submit: &Rc<dyn Fn(Intent)>) -> V
         });
     }
     rows
+}
+
+fn history_button(
+    id: &str,
+    label: &str,
+    intent: Intent,
+    submit: &Rc<dyn Fn(Intent)>,
+) -> gpui::Stateful<Div> {
+    let submit = submit.clone();
+    action_button(
+        id.into(),
+        label.into(),
+        label.into(),
+        None,
+        Rc::new(move || submit(intent.clone())),
+    )
+}
+
+/// Stands where messages between the reader and the newest ones are not loaded.
+pub(crate) fn history_gap(state: &ui::State, submit: &Rc<dyn Fn(Intent)>) -> Option<AnyElement> {
+    let history = state.chat.transcript_pages.as_ref()?;
+    let gap = history.page.gap.clone()?;
+    let actionable = state.connection.revision() == Some(history.revision)
+        && state.connection.generation == history.generation
+        && !history.loading;
+    let text = if history.page.paged {
+        "Newer messages in between are not loaded."
+    } else {
+        "Newer messages in between are not loaded. Go to the newest messages to read on."
+    };
+    Some(
+        div()
+            .id("transcript-gap")
+            .scene_probe("transcript-gap")
+            .role(Role::Group)
+            .aria_label(text)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .text_color(rgb(super::frame_palette().secondary_ink))
+            .child(text)
+            .when(history.page.paged, |row| {
+                row.child(if actionable {
+                    history_button(
+                        "newer-transcript",
+                        "Load newer messages",
+                        history.read(Place::After(gap)),
+                        submit,
+                    )
+                } else {
+                    disabled_button(
+                        "newer-transcript".into(),
+                        "Load newer messages",
+                        "Load newer messages".into(),
+                    )
+                })
+            })
+            .into_any_element(),
+    )
+}
+
+/// Lets a message that is too large to load whole be read part by part.
+pub(super) fn large_message(
+    state: &ui::State,
+    message: &str,
+    submit: &Rc<dyn Fn(Intent)>,
+    interaction: &TranscriptUi,
+    palette: ShellPalette,
+) -> Option<AnyElement> {
+    let history = state
+        .chat
+        .transcript_pages
+        .as_ref()
+        .filter(|history| history.page.large.contains(message))?;
+    let read = |offset| Intent::ReadMessagePart {
+        revision: history.revision,
+        session_id: history.page.session.clone(),
+        message: message.to_owned(),
+        offset,
+    };
+    let button = |name: &str, label: &str, offset| {
+        history_button(
+            &format!("message-part-{name}-{message}"),
+            label,
+            read(offset),
+            submit,
+        )
+    };
+    let block = div()
+        .id(format!("message-parts-{message}"))
+        .scene_probe("message-parts")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .min_w_0();
+    let part = history
+        .reading
+        .part
+        .as_ref()
+        .filter(|part| part.message == message)
+        .map(|part| &part.slice);
+    Some(
+        match part {
+            Some(Read::Ready(slice)) => {
+                let end = slice.next.unwrap_or(slice.total);
+                let (markdown, links) = crate::reasoning_markdown::plain_text_links(&slice.text);
+                let key = format!("part-{}", slice.offset);
+                block
+                    .child(div().text_color(rgb(palette.secondary_ink)).child(format!(
+                        "{} to {} of {}",
+                        crate::view::bytes(slice.offset),
+                        crate::view::bytes(end),
+                        crate::view::bytes(slice.total)
+                    )))
+                    .child(TranscriptText {
+                        id: format!("message-part-text-{message}-{}", slice.offset).into(),
+                        scope: Some(Scoper::new(interaction, message.to_owned()).scope(
+                            &key,
+                            &key,
+                            slice.text.clone(),
+                            None,
+                        )),
+                        text: slice.text.clone().into(),
+                        markdown,
+                        links,
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .when(slice.offset > 0, |row| {
+                                row.child(button(
+                                    "previous",
+                                    "Previous part",
+                                    slice.offset.saturating_sub(ui::SLICE_BYTES),
+                                ))
+                            })
+                            .children(slice.next.map(|next| button("next", "Next part", next))),
+                    )
+            }
+            Some(Read::Loading) => block.child("Reading this part…"),
+            Some(Read::Failed(error)) => block.child(crate::view::safe_text(error)).child(button(
+                "again",
+                "Read it again",
+                0,
+            )),
+            _ => block
+                .child("This message is shortened because it is very large.")
+                .child(button("first", "Read the whole message in parts", 0)),
+        }
+        .into_any_element(),
+    )
 }
 
 fn attachment_again(repeat: usize, control: AnyElement) -> AnyElement {
@@ -732,7 +877,7 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 
 fn entry_key(entry: &Entry<'_>) -> Option<String> {
     Some(match entry {
-        Entry::Compaction { message, .. } | Entry::Prompt(message) => {
+        Entry::Prompt(message) => {
             format!("message-{}", message.id)
         }
         Entry::Thought { message, index, .. } => format!("thought-{}-{index}", message.id),
@@ -743,6 +888,18 @@ fn entry_key(entry: &Entry<'_>) -> Option<String> {
         Entry::Gate { request, .. } => format!("gate-{}", request.id),
         Entry::Notices(_) => return None,
     })
+}
+
+fn entry_message<'a>(entry: &Entry<'a>) -> Option<&'a str> {
+    match entry {
+        Entry::Prompt(message)
+        | Entry::Thought { message, .. }
+        | Entry::Tool { message, .. }
+        | Entry::Reply { message, .. }
+        | Entry::Failure { message, .. }
+        | Entry::Captured(message) => Some(message.id.as_str()),
+        Entry::Gate { .. } | Entry::Notices(_) => None,
+    }
 }
 
 fn row(top_gap: f32) -> Div {
@@ -1168,81 +1325,6 @@ fn shimmer(palette: ShellPalette, beat: Beat) -> gpui::Canvas<()> {
     .h(px(18.))
 }
 
-pub(super) fn compaction_divider(
-    message: &ui::Message,
-    compaction: &ui::Compaction,
-    palette: ShellPalette,
-) -> Stateful<Div> {
-    let label = crate::view::compaction_summary(compaction);
-    let selector = format!("focus-compaction-{}", message.id);
-    let mut box_el = div()
-        .id(selector.clone())
-        .scene_probe("focus-compaction")
-        .debug_selector(move || selector)
-        .flex()
-        .flex_col()
-        .gap_2()
-        .w_full()
-        .min_w_0()
-        .py_2()
-        .font_family(desk::MONO)
-        .text_size(px(12.))
-        .line_height(px(18.))
-        .text_color(rgb(palette.secondary_ink))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .min_w_0()
-                .child(div().flex_1().h(px(1.)).bg(rgb(palette.subtle)))
-                .child(
-                    div()
-                        .flex_none()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(label),
-                )
-                .child(div().flex_1().h(px(1.)).bg(rgb(palette.subtle))),
-        );
-    if compaction.status == "completed"
-        && let Some(metrics) = compaction.metrics
-    {
-        let saved = metrics.input_tokens.saturating_sub(metrics.retained_tokens);
-        let reduction = if metrics.input_tokens > 0 {
-            ((saved as f64 / metrics.input_tokens as f64) * 100.0).round() as u64
-        } else {
-            0
-        };
-        let share = (reduction as f32 / 100.0).clamp(0.0, 1.0);
-        box_el = box_el
-            .child(
-                div()
-                    .w_full()
-                    .h(px(14.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(rgb(palette.subtle))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(share))
-                            .bg(rgb(palette.secondary_ink)),
-                    ),
-            )
-            .child(div().text_color(rgb(palette.ink)).child(format!(
-                "~{} tokens removed, {reduction}% reduction",
-                crate::view::compact_token_count(saved),
-            )))
-            .child(div().text_color(rgb(palette.tertiary_ink)).child(format!(
-                "Items: {} messages compressed",
-                metrics.excluded_messages
-            )));
-    }
-    box_el
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn focus_sheet(
     state: &ui::State,
@@ -1270,9 +1352,7 @@ pub fn focus_sheet(
         }
         _ => None,
     };
-    let has_compaction = messages
-        .is_some_and(|(messages, _)| messages.value.iter().any(|msg| msg.compaction().is_some()));
-    if units.is_empty() && !has_compaction && state.chat.pending_prompts(&[]).next().is_none() {
+    if units.is_empty() && state.chat.pending_prompts(&[]).next().is_none() {
         return div()
             .flex()
             .flex_col()
@@ -1330,7 +1410,7 @@ pub fn focus_sheet(
             && history.page.before.is_some()
     });
     let floor = transcript_notice::window_floor(values, has_older_history);
-    let listed = history.map_or(0, |history| history.list);
+    let listed = transcript_notice::window(state, history.map_or(0, |history| history.list));
     let slots = transcript_notice::slots(scope.unwrap_or_default(), listed, values, records, floor);
     let mut list = entries(values, &slots, presentation, &gates);
     let outgoing = state
@@ -1439,15 +1519,29 @@ pub fn focus_sheet(
         .collect::<std::collections::HashMap<_, _>>()
         .into_values()
         .collect::<HashSet<_>>();
+    let above_gap = state
+        .chat
+        .transcript_pages
+        .as_ref()
+        .filter(|history| history.page.gap.is_some())
+        .map(|history| history.page.above_gap());
+    let gap_at = above_gap.and_then(|above| {
+        list.iter()
+            .position(|entry| entry_message(entry).is_some_and(|id| !above.contains(id)))
+    });
+    let last_entries = list
+        .iter()
+        .enumerate()
+        .filter_map(|(position, entry)| Some((entry_message(entry)?, position)))
+        .collect::<std::collections::HashMap<_, _>>();
     for (position, entry) in list.iter().enumerate() {
+        if gap_at == Some(position)
+            && let Some(gap) = history_gap(state, &submit)
+        {
+            rows.push(row(0.).child(gap));
+        }
         let pushed = rows.len();
         match entry {
-            Entry::Compaction {
-                message,
-                compaction,
-            } => {
-                rows.push(row(0.).child(compaction_divider(message, compaction, palette)));
-            }
             Entry::Prompt(message) => {
                 let scoper = Scoper::new(interaction, message.id.clone());
                 let meta = prompts
@@ -1716,6 +1810,7 @@ pub fn focus_sheet(
                         message: &message.id,
                         index: *index,
                         text,
+                        running: message.streaming,
                         stale: actionable.is_none()
                             || state.chat.transcript_refresh_error.is_some(),
                         palette,
@@ -1908,12 +2003,19 @@ pub fn focus_sheet(
                 rows.push(row(4.).child(div().min_w_0().child(body)));
             }
         }
+        if let Some(message) = entry_message(entry)
+            && last_entries.get(message) == Some(&position)
+            && let Some(part) = large_message(state, message, &submit, interaction, palette)
+        {
+            rows.push(row(0.).child(part));
+        }
         if rows.len() > pushed
             && let Some(key) = entry_key(entry)
             && let Some(row) = rows.pop()
         {
             rows.push(row.child(transcript_notice::anchor_probe(
                 key,
+                entry_message(entry),
                 listed,
                 interaction.scroll(),
             )));

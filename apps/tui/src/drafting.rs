@@ -1898,6 +1898,7 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
             let shell = Shell {
                 id,
                 owner,
+                session: "Release plan".into(),
                 label: String::new(),
                 location,
                 info: Value::Null,
@@ -3158,6 +3159,23 @@ mod tests {
     }
 
     #[test]
+    fn a_long_skill_description_ends_in_an_ellipsis() {
+        let mut app = app();
+        typed(&mut app, "/skills", SIZE);
+        enter(&mut app, SIZE);
+        apply(
+            &mut app,
+            Outcome::Skills(Ok(vec![
+                json!({"id": "release", "name": "release", "scope": "project",
+                "description": "Prepare and verify every release artifact ".repeat(8)}),
+            ])),
+        );
+        let shown = render(&app, SIZE, None);
+        assert!(shown.contains("Prepare and verify"), "{shown}");
+        assert!(shown.contains('…'), "{shown}");
+    }
+
+    #[test]
     fn skills_dialog_retains_its_behavior_when_centered() {
         let mut failures = Vec::new();
         for size in [SIZE, (80, 24)] {
@@ -4077,6 +4095,7 @@ mod tests {
         let shell = |id: &str, status: &str| Shell {
             id: id.into(),
             owner: "ses_palette_keyboard".into(),
+            session: "Release plan".into(),
             label: "Main chat".into(),
             location: Some(app.location.clone()),
             info: json!({"id": id, "status": status, "command": "sleep 5", "time": {"started": 1}}),

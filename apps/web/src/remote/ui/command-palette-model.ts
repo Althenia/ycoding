@@ -21,6 +21,7 @@ export type PaletteGroup = (typeof paletteGroups)[number]
 
 export type PaletteIntent =
   | { readonly type: "compact" }
+  | { readonly type: "find" }
   | { readonly type: "interrupt" }
   | { readonly type: "stopGoal" }
   | { readonly type: "approvalMode"; readonly mode: AutonomyMode }
@@ -115,9 +116,13 @@ function sessionActions(context: PaletteContext): readonly PaletteAction[] {
     ? [{ id: "session.interaction.refresh", title: "Refresh interaction status", description: "Retry reading browser or desktop control status", group: "Session", keywords: "interaction browser macos chrome refresh status", intent: { type: "refreshInteraction" } }]
     : []
   if (!context.connected) return []
-  if (session.managedChild) return [...interrupt, ...interactionRefresh]
+  const find: PaletteAction[] = context.view === "/remote/session"
+    ? [{ id: "session.find", title: "Find in conversation", description: "Search every message of this conversation", group: "Session", keywords: "/find search text message history", intent: { type: "find" } }]
+    : []
+  if (session.managedChild) return [...interrupt, ...find, ...interactionRefresh]
   return [
     ...interrupt,
+    ...find,
     ...interactionRefresh,
     { id: "session.compact", title: "Compact session", description: "Summarize earlier context", group: "Session", keywords: "/compact /summarize summarize context", intent: { type: "compact" } },
     { id: "session.goal", title: "Set goal…", description: "Start an autonomous goal in the composer", group: "Session", keywords: "/goal autonomous autonomy", intent: { type: "draft", text: "/goal " } },

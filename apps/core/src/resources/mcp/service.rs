@@ -1,6 +1,8 @@
 use super::{
     app::{self, AppCall, AppView, Key, Ticket},
-    client::{Connection, Error, Hooks, Notification, ResourceGeneration, ToolResult},
+    client::{
+        Connection, ElicitationHandler, Error, Hooks, Notification, ResourceGeneration, ToolResult,
+    },
     configuration::{self, Definitions},
     instructions,
 };
@@ -153,6 +155,12 @@ impl Service {
                     (Authentication::default(), None)
                 };
             slots.insert(name, slot(config.clone(), authentication, registration));
+        }
+        let mut hooks = hooks;
+        if hooks.elicitation.is_none() {
+            hooks.elicitation = Some(Arc::new(|_, _, _| {
+                Box::pin(async { Ok(serde_json::json!({"action":"decline"})) })
+            }));
         }
         let service = Self(Arc::new(Inner {
             event_source: hooks.event_source.clone(),
@@ -510,13 +518,24 @@ impl Service {
         args: Value,
         signal: Option<watch::Receiver<bool>>,
     ) -> Result<ToolResult, Error> {
+        self.call_tool_asking(server, name, args, signal, None)
+            .await
+    }
+    async fn call_tool_asking(
+        &self,
+        server: &str,
+        name: &str,
+        args: Value,
+        signal: Option<watch::Receiver<bool>>,
+        asker: Option<&ElicitationHandler>,
+    ) -> Result<ToolResult, Error> {
         if signal.as_ref().is_some_and(|signal| *signal.borrow()) {
             return Err(Error::Cancelled);
         }
         self.client_or_reconnect(server)
             .await?
             .ok_or_else(|| Error::Connect("MCP server is not connected".into()))?
-            .call_tool(name, args, signal)
+            .call_tool_asking(name, args, signal, asker)
             .await
     }
     pub(crate) async fn call_registered_tool(
@@ -525,6 +544,7 @@ impl Service {
         name: &str,
         definition: &Value,
         arguments: Value,
+        asker: Option<ElicitationHandler>,
         current: impl FnOnce() -> bool,
     ) -> Result<Value, Error> {
         let slot = self.require(server)?;
@@ -548,7 +568,9 @@ impl Service {
         if !current() {
             return Err(Error::Cancelled);
         }
-        let result = connection.call_tool_response(name, arguments, None).await?;
+        let result = connection
+            .call_tool_response(name, arguments, None, asker.as_ref())
+            .await?;
         super::client::tool_result(&result)?;
         if result
             .get("isError")
@@ -674,10 +696,11 @@ impl Service {
         name: &str,
         args: Value,
         observe_app: bool,
+        asker: Option<ElicitationHandler>,
     ) -> Result<(ToolResult, Option<AppCall>), Error> {
         if !observe_app {
             return self
-                .call_tool(server, name, args, None)
+                .call_tool_asking(server, name, args, None, asker.as_ref())
                 .await
                 .map(|result| (result, None));
         }
@@ -707,7 +730,9 @@ impl Service {
             }
         };
         let input = uri.as_ref().and_then(|_| app::input(&args));
-        let raw = connection.call_tool_response(name, args, None).await?;
+        let raw = connection
+            .call_tool_response(name, args, None, asker.as_ref())
+            .await?;
         let result = super::client::tool_result(&raw)?;
         let app = uri.zip(input).and_then(|(uri, input)| {
             if result.is_error || !connection.complete_app_response(&raw) {
@@ -849,7 +874,9 @@ impl Service {
                 return Ok(None);
             }
         }
-        let raw = connection.call_tool_response(tool, args, None).await?;
+        let raw = connection
+            .call_tool_response(tool, args, None, None)
+            .await?;
         let state = slot.state.lock().await;
         if !current(&state)? {
             return Ok(None);

@@ -32,9 +32,10 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-16T10:40:08Z'
+  at: '2026-12-26T09:58:08Z'
 verified: []
 ---
+
 
 ## Components
 
@@ -66,7 +67,7 @@ YCoding stacks three transport layers: v5 is the application protocol of protobu
 
 Local clients can send 32 normal frames immediately, then pace further handoffs within the same 120-frame, 12.5-second send window. The caller’s timeout includes waiting for transmission.[^arch-doc]
 
-Native clients probe every 300 ms; the local server and remote agent probe every second. Local ends wait five seconds for the Pong and the relay connector 1.5 seconds. Ordinary connector retries start at 250 ms and cap at two seconds. The browser also caps ordinary reconnect delays at two seconds. It parks reconnects while offline and uses a one-second visible heartbeat with a slower hidden cadence. The v5 data handoff and QMux stream schedulers each rotate reliable, delta and bulk priorities in a 4:2:1 ratio without bypassing credit. Control traffic does not reset the rotation. Conflict delays are separate. On an agent reconnect, the relay continues processing results while it admits parked requests to the replacement leg. Failed downstream sends retire only their socket, and an unexpected live source-epoch change resynchronizes only the affected Session.[^arch-doc]
+Native clients probe every 300 ms, the local server every second and the remote agent every ten seconds, beside a free WebSocket ping every second. Local ends wait five seconds for the Pong and the relay connector 15 seconds. Ordinary connector retries start at 250 ms and cap at two seconds. The browser also caps ordinary reconnect delays at two seconds. It parks reconnects while offline. A visible page sends a Ping every five seconds and probes immediately when sending a request after one second without incoming traffic. A hidden page sends a Ping every 20 seconds and suspends the short response timer. The v5 data handoff and QMux stream schedulers each rotate reliable, delta and bulk priorities in a 4:2:1 ratio without bypassing credit. Control traffic does not reset the rotation. Conflict delays are separate. On an agent reconnect, the relay continues processing results while it admits parked requests to the replacement leg. Failed downstream sends retire only their socket, and an unexpected live source-epoch change resynchronizes only the affected Session.[^arch-doc]
 
 ## Events and Storage
 

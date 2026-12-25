@@ -39,7 +39,7 @@ fn frame(app: &App) -> String {
 }
 
 fn room(phase: &str, revision: u64) -> Value {
-    json!({"meeting_id":"meet_1","session_id":"ses_room","phase":phase,"revision":revision,"muted":false,"speaking_enabled":phase == "listening","mode":"when-addressed","speaking":false,"dropped_audio_ms":0})
+    json!({"meeting_id":"meet_1","session_id":"ses_room","phase":phase,"revision":revision,"live_provider":"google","muted":false,"speaking_enabled":phase == "listening","mode":"when-addressed","speaking":false,"dropped_audio_ms":0})
 }
 
 fn idle_room() -> Value {
@@ -108,7 +108,27 @@ fn idle() -> App {
     reply(&mut app, job, ready_caps());
     let snap = take(&mut app, "meeting.snapshot");
     reply(&mut app, snap, idle_room());
+    let list = take(&mut app, "meeting.list");
+    reply_list(&mut app, list, json!([]));
     app
+}
+
+fn reply_list(app: &mut App, job: Job, list: Value) {
+    apply(
+        app,
+        Outcome {
+            serial: job.serial,
+            result: Ok(list),
+        },
+    );
+}
+
+fn captured(phase: &str, revision: u64) -> Value {
+    let mut snap = room(phase, revision);
+    snap["mode"] = json!("listen");
+    snap["speaking_enabled"] = json!(false);
+    snap.as_object_mut().unwrap().remove("live_provider");
+    snap
 }
 
 #[test]
@@ -116,7 +136,7 @@ fn start_starts_capture_without_consent_or_setup_form_and_preserves_draft() {
     let mut app = idle();
     assert!(due(&mut app, Instant::now()).is_none());
     let text = frame(&app);
-    assert!(text.contains("Start meeting capture"), "{text}");
+    assert!(text.contains("Start recording"), "{text}");
     assert!(text.contains("Google Live · work-google"), "{text}");
     assert!(!text.contains("Join Google Meet"), "{text}");
     press(&mut app, Item::Start);
@@ -151,7 +171,7 @@ fn ready_room_opens_read_only_and_polls_until_denied() {
         text.contains("Google Meet · denied")
             && text.contains("Host declined admission")
             && text.contains("Private chat")
-            && text.contains("Start meeting capture"),
+            && text.contains("Start recording"),
         "{text}"
     );
     assert!(due(&mut app, Instant::now()).is_none());
@@ -540,7 +560,9 @@ async fn lost_start() {
     }
     apply(&mut app, late);
     assert!(capture(&app, "denial", SIZE).contains("Host declined admission"));
-    assert!(due(&mut app, Instant::now() + Duration::from_secs(60)).is_none());
+    let read = due(&mut app, Instant::now() + Duration::from_secs(60)).unwrap();
+    assert_eq!(read.call.operation, "meeting.snapshot");
+    assert!(read.call.request.get("meeting_id").is_none());
     client.shutdown().await.unwrap();
 }
 
@@ -559,12 +581,12 @@ fn workspace_setup_refuses_small_terminal_and_starts_with_selected_model() {
         json!({"providerID":"test","id":"engine","profiles":[{"name":"work"}]}),
     ];
     let text = capture(&app, "setup", SIZE);
-    assert!(text.contains("Start meeting capture"), "{text}");
+    assert!(text.contains("Start recording"), "{text}");
     let compact = capture(&app, "start-compact", (40, 14));
     assert!(
         compact
             .lines()
-            .any(|line| line.contains("Start meeting capture") && line.contains('▌'))
+            .any(|line| line.contains("Start recording") && line.contains('▌'))
     );
     app.press(Key::Enter, (27, 10));
     assert!(due(&mut app, Instant::now()).is_none());
@@ -721,7 +743,7 @@ fn disabled_meeting_renders_setup_issue_and_refuses_start() {
     reply(&mut app, snapshot, idle_room());
     let rendered = frame(&app);
     assert!(
-        rendered.contains("Start meeting capture [disabled]"),
+        rendered.contains("Start recording [disabled]"),
         "{rendered}"
     );
     assert!(rendered.contains("Meeting capture is off."), "{rendered}");
@@ -756,7 +778,7 @@ fn missing_profile_and_ready_footer_badges_are_omitted() {
     reply(&mut app, snapshot, idle_room());
     let rendered = frame(&app);
     assert!(
-        rendered.contains("Start meeting capture [disabled]"),
+        rendered.contains("Start recording [disabled]"),
         "{rendered}"
     );
     assert!(rendered.contains("Google Live profile unset"), "{rendered}");
@@ -874,7 +896,7 @@ fn capabilities_fallback_issue_names_provider_and_rpc_error_disables_start() {
     );
     let rendered = frame(&failed);
     assert!(
-        rendered.contains("Start meeting capture [disabled]"),
+        rendered.contains("Start recording [disabled]"),
         "{rendered}"
     );
     failed.press(Key::Enter, SIZE);
@@ -1271,6 +1293,8 @@ fn joining_a_link_starts_once_sends_saved_source_and_mic_and_retries_the_same_me
         reply(&mut app, snapshot, room("ready", 1));
         let text = testing::grid(&view::frame(&app, size)).rows().join("\n");
         assert!(text.contains("host is away"), "{text}");
+        let label = chat_label(&app).unwrap();
+        assert!(label.contains("host is away"), "{label}");
         press(&mut app, Item::Join);
         app.press(Key::Enter, SIZE);
         let retry = take(&mut app, "meeting.join");
@@ -1318,6 +1342,38 @@ fn an_ended_meeting_without_speech_says_so_and_keeps_its_notes() {
 }
 
 #[test]
+fn a_wide_silent_meeting_says_so_once_without_splitting_words() {
+    let mut app = live();
+    app.meeting.room = room("left", 2);
+    app.meeting.notes = json!({"meeting_id":"meet_1","segments":[],"findings":[],"proposals":[]});
+    app.meeting.screen = Screen::Transcript;
+    let shown = frame(&app);
+    assert!(shown.contains("LIVE NOTES"), "{shown}");
+    assert_eq!(shown.matches("No speech detected").count(), 1, "{shown}");
+    for word in ["transcript", "created", "defaults"] {
+        assert!(shown.contains(word), "{word}\n{shown}");
+    }
+}
+
+#[test]
+fn a_silent_meeting_offers_a_new_meeting_and_its_audio_sources() {
+    let mut app = live();
+    app.meeting.room = room("left", 2);
+    app.meeting.notes = json!({"meeting_id":"meet_1","segments":[],"findings":[],"proposals":[]});
+    app.meeting.screen = Screen::Transcript;
+    let shown = frame(&app);
+    for offered in ["n new", "a audio"] {
+        assert!(shown.contains(offered), "{offered}\n{shown}");
+    }
+    app.react(Key::Char('n'), (140, 42));
+    assert!(matches!(app.meeting.screen, Screen::Room));
+    app.meeting.screen = Screen::Transcript;
+    app.react(Key::Char('a'), (140, 42));
+    let shown = frame(&app);
+    assert!(shown.contains("Meeting defaults"), "{shown}");
+}
+
+#[test]
 fn a_wide_transcript_shows_the_live_notes_beside_it() {
     let mut app = live();
     app.meeting.screen = Screen::Transcript;
@@ -1349,7 +1405,14 @@ fn a_wide_transcript_shows_the_live_notes_beside_it() {
 fn an_idle_meeting_names_its_source_and_offers_past_meetings() {
     let mut app = idle();
     let shown = frame(&app);
-    for expected in ["New meeting", "Meet tab · mic off", "Recent meetings"] {
+    for expected in [
+        "New meeting",
+        "Meet tab",
+        "Mic off",
+        "Add Meet link",
+        "Search",
+        "Recent meetings",
+    ] {
         assert!(shown.contains(expected), "{expected}: {shown}");
     }
     press(&mut app, Item::Recent);
@@ -1364,5 +1427,342 @@ fn pause_and_the_microphone_choice_act_from_the_meeting_page() {
     assert_eq!(job.call.request["action"], "pause");
     let mut app = idle();
     press(&mut app, Item::Mic);
-    assert!(frame(&app).contains("mic on"));
+    assert!(frame(&app).contains("Mic on"));
+}
+
+#[test]
+fn the_meeting_chat_shows_why_a_join_failed() {
+    let mut app = live();
+    let mut failed = room("failed", 2);
+    failed["reason"] = json!("The host did not admit the participant");
+    app.meeting.request(&app.location, Op::Snapshot, json!({}));
+    let job = take(&mut app, "meeting.snapshot");
+    reply(&mut app, job, failed);
+    let label = chat_label(&app).unwrap();
+    assert!(
+        label.contains("failed · The host did not admit the participant"),
+        "{label}"
+    );
+    app.meeting.feedback = Some("Meeting workers are busy".into());
+    let label = chat_label(&app).unwrap();
+    assert!(label.contains("Meeting workers are busy"), "{label}");
+}
+
+#[test]
+fn an_open_meetings_screen_finds_a_meeting_started_elsewhere_and_drops_a_gone_one() {
+    let mut app = idle();
+    assert!(due(&mut app, Instant::now()).is_none());
+    let at = watch_at(&app).expect("an idle meetings screen reads again");
+    let job = due(&mut app, at).unwrap();
+    assert_eq!(job.call.operation, "meeting.snapshot");
+    reply(&mut app, job, room("listening", 1));
+    assert_eq!(app.meeting.phase(), "listening");
+    assert!(watch_at(&app).is_none());
+    let at = refresh_at(&app).unwrap();
+    let job = due(&mut app, at).unwrap();
+    reply(&mut app, job, room("left", 2));
+    let at = watch_at(&app).expect("a finished meeting is read again");
+    let job = due(&mut app, at).unwrap();
+    reply(&mut app, job, idle_room());
+    assert_eq!(app.meeting.phase(), "idle");
+}
+
+#[test]
+fn a_meeting_the_agent_started_keeps_its_recap_after_it_is_stopped_elsewhere() {
+    let mut app = idle();
+    let at = watch_at(&app).unwrap();
+    let job = due(&mut app, at).unwrap();
+    let capture = captured("listening", 1);
+    reply(&mut app, job, capture);
+    let items = presentation::items(&app.meeting);
+    assert!(items.contains(&Item::Pause));
+    assert!(items.contains(&Item::Leave));
+    assert!(items.contains(&Item::Transcript));
+    for hidden in [
+        Item::Mode,
+        Item::Enable,
+        Item::Mute,
+        Item::Interrupt,
+        Item::Speak,
+        Item::Join,
+    ] {
+        assert!(!items.contains(&hidden));
+    }
+    let at = refresh_at(&app).unwrap();
+    let job = due(&mut app, at).unwrap();
+    assert_eq!(job.call.operation, "meeting.snapshot");
+    assert!(job.call.request.get("meeting_id").is_none());
+    reply(&mut app, job, idle_room());
+    assert_eq!(app.meeting.phase(), "left");
+    let recap = take(&mut app, "meeting.intelligence");
+    assert_eq!(recap.call.request["meeting_id"], "meet_1");
+    reply(
+        &mut app,
+        recap,
+        json!({"meeting_id":"meet_1", "summary":"Shipped on Friday"}),
+    );
+    assert!(frame(&app).contains("Shipped on Friday"));
+}
+
+#[test]
+fn a_meeting_the_agent_started_whose_source_was_lost_is_retried() {
+    let mut app = idle();
+    let at = watch_at(&app).unwrap();
+    let job = due(&mut app, at).unwrap();
+    let capture = captured("reconnecting", 1);
+    reply(&mut app, job, capture);
+    assert!(frame(&app).contains("Retry"));
+    press(&mut app, Item::Pause);
+    let job = take(&mut app, "meeting.control");
+    assert_eq!(job.call.request["action"], "retry");
+    assert_eq!(job.call.request["meeting_id"], "meet_1");
+    reply(&mut app, job, captured("ready", 2));
+    assert!(frame(&app).contains("Press Start on the capture page"));
+    press(&mut app, Item::Pause);
+    let job = take(&mut app, "meeting.control");
+    assert_eq!(job.call.request["action"], "pause");
+    let mut paused = captured("ready", 3);
+    paused["reason"] = json!("Paused");
+    paused["muted"] = json!(true);
+    reply(&mut app, job, paused);
+    assert!(frame(&app).contains("Resume"));
+    press(&mut app, Item::Pause);
+    let job = take(&mut app, "meeting.control");
+    assert_eq!(job.call.request["action"], "resume");
+}
+
+#[test]
+fn meeting_home_moves_only_when_enabled_and_search_opens_the_selected_recap() {
+    let mut app = idle();
+    let size = (140, 42);
+    app.presentation_time = Some(0);
+    let shown = capture(&app, "home", size);
+    for label in [
+        "New meeting",
+        "Meet tab",
+        "Mic off",
+        "Add Meet link",
+        "Start recording",
+        "Recent meetings",
+        "Search",
+    ] {
+        assert!(shown.contains(label), "{label}: {shown}");
+    }
+    assert!(
+        shown
+            .chars()
+            .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+    );
+    app.presentation_time = Some(1000);
+    assert_ne!(shown, capture(&app, "moving", size));
+    app.settings.update(&["animations"], json!(false)).unwrap();
+    let still = capture(&app, "still", size);
+    app.presentation_time = Some(2000);
+    assert_eq!(still, capture(&app, "still", size));
+    app.press(Key::Char('/'), size);
+    app.press(Key::Paste("Design".into()), size);
+    app.press(Key::Enter, size);
+    let job = take(&mut app, "meeting.list");
+    assert_eq!(job.call.request["search"], "Design");
+    reply_list(
+        &mut app,
+        job,
+        json!([{"meeting_id":"recap_7", "title":"Design handoff", "created_at":"2026-12-16T09:00:00Z", "elapsed_ms":1574000}]),
+    );
+    let shown = capture(&app, "search", size);
+    for text in ["Design handoff", "2026-12-16", "26:14"] {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    app.press(Key::Enter, size);
+    let job = take(&mut app, "meeting.intelligence");
+    assert_eq!(job.call.request["meeting_id"], "recap_7");
+    reply(
+        &mut app,
+        job,
+        json!({"meeting_id":"recap_7", "summary":"Friday review"}),
+    );
+    assert!(frame(&app).contains("Friday review"));
+    app.press(Key::Escape, size);
+    assert!(frame(&app).contains("Design handoff"));
+    assert_eq!(app.draft.text(), "private code review");
+}
+
+#[test]
+fn activity_waits_for_real_speech_in_both_meeting_types_and_paused_audio_stays_quiet() {
+    for snapshot in [room, captured] {
+        let mut app = live();
+        app.meeting.room = snapshot("listening", 2);
+        press(&mut app, Item::Activity);
+        let job = take(&mut app, "meeting.intelligence");
+        reply(
+            &mut app,
+            job,
+            json!({"meeting_id":"meet_1", "segments":[{"id":"s1","source":"chat","text":"not speech"}]}),
+        );
+        assert!(frame(&app).contains("Waiting for speech"));
+        let at = refresh_at(&app).unwrap();
+        let poll = due(&mut app, at).unwrap();
+        reply(&mut app, poll, snapshot("listening", 3));
+        let audio = take(&mut app, "meeting.intelligence");
+        reply(
+            &mut app,
+            audio,
+            json!({"meeting_id":"meet_1", "segments":[{"id":"s2","source":"remote","text":"speech"}]}),
+        );
+        assert!(frame(&app).contains("Speech detected"));
+        let at = refresh_at(&app).unwrap();
+        let poll = due(&mut app, at).unwrap();
+        let mut paused = snapshot("listening", 4);
+        paused["reason"] = json!("Paused");
+        reply(&mut app, poll, paused);
+        assert!(!frame(&app).contains("Speech detected"));
+    }
+}
+
+#[test]
+fn asking_without_the_private_chat_returns_only_matching_evidence_and_opens_its_timestamp() {
+    let mut app = live();
+    app.id = Some("unrelated".into());
+    app.meeting.room = captured("listening", 3);
+    press(&mut app, Item::Ask);
+    let intel = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        intel,
+        json!({"meeting_id":"meet_1", "segments":[
+            {"id":"lost", "source":"gap", "text":"crash report unavailable"},
+            {"id":"chat", "source":"chat", "start_ms":458000, "text":"Mina will share the crash report on Friday."}
+        ]}),
+    );
+    app.press(Key::Paste("Who owns the crash report?".into()), SIZE);
+    assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+    let shown = frame(&app);
+    for expected in ["Mina", "7:38", "Meet chat"] {
+        assert!(shown.contains(expected), "{shown}");
+    }
+    assert!(!shown.contains("unavailable"));
+    let rows = testing::grid(&view::frame(&app, SIZE)).rows();
+    let row = rows.iter().position(|line| line.contains("7:38")).unwrap();
+    let col = rows[row].find("7:38").unwrap();
+    app.press(Key::Click { row, col }, SIZE);
+    assert_eq!(app.meeting.screen, Screen::Transcript);
+    assert_eq!(app.draft.text(), "private code review");
+    assert!(due(&mut app, Instant::now()).is_none());
+    app.press(Key::Escape, SIZE);
+    press(&mut app, Item::Ask);
+    let intel = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        intel,
+        json!({"meeting_id":"meet_1", "segments":[]}),
+    );
+    app.press(Key::Paste("Who owns the budget?".into()), SIZE);
+    app.press(Key::Enter, SIZE);
+    assert!(frame(&app).contains("No matching speech or Meet chat"));
+}
+
+#[test]
+fn retained_meeting_rename_copy_export_search_and_bookmarks_use_only_the_opened_record() {
+    let mut app = idle();
+    app.meeting.history = Some(vec![
+        json!({"meeting_id":"recap_2","title":"Release planning","status":"stopped"}),
+    ]);
+    press(&mut app, Item::Past(0));
+    let intel = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        intel,
+        json!({"meeting_id":"recap_2", "summary":"Friday release", "segments":[
+        {"id":"a", "source":"remote", "start_ms":2000, "text":"First words"},
+        {"id":"b", "source":"chat", "start_ms":55000, "text":"Share the checklist"}
+    ], "findings":[{"id":"one","status":"open","text":"Mali reviews","segment_ids":["b"]}]}),
+    );
+    assert!(
+        matches!(key(&mut app,Key::Char('y'),SIZE), Next::Copy(text) if text=="Friday release")
+    );
+    app.press(Key::Char('r'), SIZE);
+    app.press(Key::Paste("Roadmap".into()), SIZE);
+    app.press(Key::Enter, SIZE);
+    let rename = take(&mut app, "meeting.rename");
+    assert_eq!(rename.call.request["meeting_id"], "recap_2");
+    assert_eq!(rename.call.request["title"], "Roadmap");
+    apply(
+        &mut app,
+        Outcome {
+            serial: rename.serial,
+            result: Ok(json!({"meeting_id":"recap_2", "title":"Roadmap"})),
+        },
+    );
+    assert!(frame(&app).contains("Roadmap"));
+    app.press(Key::Char('e'), SIZE);
+    assert!(
+        matches!(key(&mut app,Key::Char('1'),SIZE), Next::Export("meeting-summary",text) if text.contains("Friday release") && text.contains("Mali reviews") && !text.contains("First words"))
+    );
+    app.press(Key::Left, SIZE);
+    app.press(Key::Home, SIZE);
+    app.press(Key::Char('b'), SIZE);
+    app.press(Key::Char('B'), SIZE);
+    assert!(frame(&app).contains("First words"));
+    assert!(!frame(&app).contains("Share the checklist"));
+    app.press(Key::Char('B'), SIZE);
+    app.press(Key::Char('/'), SIZE);
+    app.press(Key::Paste("checklist".into()), SIZE);
+    app.press(Key::Enter, SIZE);
+    assert!(!frame(&app).contains("First words"));
+    assert!(frame(&app).contains("Share the checklist"));
+    app.press(Key::Char('e'), SIZE);
+    assert!(
+        matches!(key(&mut app,Key::Char('2'),SIZE), Next::Export("meeting-transcript",text) if text.contains("First words") && text.contains("Share the checklist") && text.contains("0:55"))
+    );
+    app.press(Key::Escape, SIZE);
+    assert!(frame(&app).contains("Roadmap"));
+    assert_eq!(app.draft.text(), "private code review");
+}
+
+#[test]
+fn a_stopped_capture_reopens_from_recent_meetings_even_after_the_service_returns_idle() {
+    let mut app = live();
+    app.meeting.room = captured("listening", 3);
+    press(&mut app, Item::Leave);
+    let leave = take(&mut app, "meeting.leave");
+    reply(&mut app, leave, captured("left", 4));
+    let first = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        first,
+        json!({"meeting_id":"meet_1", "summary":"Draft recap"}),
+    );
+    assert!(frame(&app).contains("Draft recap"));
+    app.press(Key::Escape, SIZE);
+    assert!(frame(&app).contains("Recent meetings"));
+    let list = take(&mut app, "meeting.list");
+    reply_list(
+        &mut app,
+        list,
+        json!([{"meeting_id":"meet_1","title":"Planning","status":"stopped"}]),
+    );
+    app.press(Key::Escape, SIZE);
+    open(&mut app);
+    let current = take(&mut app, "meeting.snapshot");
+    assert!(current.call.request.get("meeting_id").is_none());
+    reply(&mut app, current, idle_room());
+    let list = take(&mut app, "meeting.list");
+    reply_list(
+        &mut app,
+        list,
+        json!([{"meeting_id":"meet_1","title":"Planning","status":"stopped"}]),
+    );
+    press(&mut app, Item::Past(0));
+    let intel = take(&mut app, "meeting.intelligence");
+    assert_eq!(intel.call.request["meeting_id"], "meet_1");
+    reply(
+        &mut app,
+        intel,
+        json!({"meeting_id":"meet_1", "summary":"Final recap"}),
+    );
+    let shown = frame(&app);
+    assert!(
+        shown.contains("Final recap") && !shown.contains("Draft recap"),
+        "{shown}"
+    );
 }

@@ -1102,7 +1102,7 @@ fn capture_source_parses_only_supported_wire_names() {
 }
 
 #[compio::test]
-async fn recents_reopen_and_rename_enforce_engineering_session_scope() {
+async fn recents_reopen_and_rename_include_captures_without_granting_an_engineering_session() {
     let directory = std::env::temp_dir().join(format!(
         "ycoding-meeting-recents-{}",
         super::super::store::uuid().unwrap()
@@ -1180,13 +1180,18 @@ async fn recents_reopen_and_rename_enforce_engineering_session_scope() {
     }
 
     let listed = list_from_database(&database, "", 10).await.unwrap();
-    assert_eq!(listed.len(), 2);
-    assert!(listed.iter().all(|row| row.meeting_id != "meet_tui"));
+    assert_eq!(listed.len(), 3);
+    let capture = listed
+        .iter()
+        .find(|row| row.meeting_id == "meet_tui")
+        .unwrap();
+    assert_eq!(capture.session_id, None);
     let eng = listed
         .iter()
         .find(|row| row.meeting_id == "meet_eng")
         .unwrap();
     assert_eq!(eng.elapsed_ms, Some(8500));
+    assert_eq!(eng.session_id.as_deref(), Some("ses_private"));
     let silent = listed
         .iter()
         .find(|row| row.meeting_id == "meet_silent")
@@ -1230,8 +1235,13 @@ async fn recents_reopen_and_rename_enforce_engineering_session_scope() {
         rename_in_database(&database, "meet_eng", "   ").await.err(),
         Some(Error::Invalid("Meeting title must be 1 to 256 characters"))
     );
+    let saved = rename_in_database(&database, "meet_tui", "  Capture notes  ")
+        .await
+        .unwrap();
+    assert_eq!(saved.title, "Capture notes");
+    assert_eq!(saved.session_id, None);
     assert_eq!(
-        rename_in_database(&database, "meet_tui", "Blocked")
+        rename_in_database(&database, "missing", "Blocked")
             .await
             .err(),
         Some(STALE)
@@ -1243,6 +1253,12 @@ async fn recents_reopen_and_rename_enforce_engineering_session_scope() {
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].title, "Mac beta launch");
     assert_eq!(recent[0].meeting_id, "meet_eng");
+    let capture = list_from_database(&reopened, "capture notes", 1)
+        .await
+        .unwrap();
+    assert_eq!(capture.len(), 1);
+    assert_eq!(capture[0].meeting_id, "meet_tui");
+    assert_eq!(capture[0].session_id, None);
     reopened.close().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }

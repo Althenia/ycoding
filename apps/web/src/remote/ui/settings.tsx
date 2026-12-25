@@ -389,14 +389,20 @@ export function ExternalNotificationSettings(): JSX.Element {
   </Section>
 }
 
+export function AppNotes(): JSX.Element {
+  return <>
+    <div class="defs__row"><span class="defs__key">Closing browser</span><span class="defs__value">Closing this browser disconnects only this tab; the enrolled machine and its running Sessions keep working.</span></div>
+    <div class="defs__row"><span class="defs__key">Managed on machine</span><span class="defs__value">Saved permissions, MCP servers, plugins, configuration diagnostics, and interactive terminals or Git working trees are managed in YCoding on the enrolled machine.</span></div>
+  </>
+}
+
 export function AppSettings(): JSX.Element {
   return <Section id="app-settings" category="App" title="App" hint="Review what closing this browser means for the enrolled machine.">
     <div class="defs__row">
       <span class="defs__key">Mode</span>
       <span class="defs__value" role="status">{pwaInstall.isInstalled() ? "Installed app" : "Browser"}</span>
     </div>
-    <div class="defs__row"><span class="defs__key">Closing browser</span><span class="defs__value">Closing this browser disconnects only this tab; the enrolled machine and its running Sessions keep working.</span></div>
-    <div class="defs__row"><span class="defs__key">Managed on machine</span><span class="defs__value">Saved permissions, MCP servers, plugins, configuration diagnostics, and interactive terminals or Git working trees are managed in YCoding on the enrolled machine.</span></div>
+    <AppNotes />
     <Show when={pwaInstall.canInstall()}>
       <div class="defs__row">
         <span class="defs__key">Install</span>
@@ -1370,8 +1376,13 @@ const qualityOptions: readonly { readonly id: OfficePreferences["quality"]; read
   { id: "battery", label: "Battery · 20 FPS" },
 ]
 
-export function OfficeSettings(props: { readonly office: OfficeSettingsStore }): JSX.Element {
+export function OfficeSettings(props: { readonly office: OfficeSettingsStore; readonly registerReset: (handler: (() => void) | undefined) => void }): JSX.Element {
   const [reset, setReset] = createSignal(false)
+  props.registerReset(() => {
+    props.office.reset()
+    setReset(true)
+  })
+  onCleanup(() => props.registerReset(undefined))
   const preferences = () => props.office.preferences()
   return (
     <Section
@@ -1388,29 +1399,10 @@ export function OfficeSettings(props: { readonly office: OfficeSettingsStore }):
         <SelectRow id="office-quality" label="Rendering quality" detail="Changing quality restarts only the office renderer, not the connection." options={qualityOptions} value={preferences().quality} onChange={(quality) => props.office.update({ quality })} />
         <SettingsMore summary="More">
         <ChoiceRow id="office-motion" label="Motion" detail="Your system's reduced-motion setting always applies." options={motionOptions} value={preferences().motion} onChange={(motion) => props.office.update({ motion })} />
-        <div class="list__row">
-          <span class="list__label">
-            <span id="office-reset">Reset office appearance</span>
-            <span class="list__detail" id="office-reset-detail">Restores these defaults and recenters the office. Sessions, drafts, and your account stay unchanged.</span>
-          </span>
-          <span class="list__control">
-            <button
-              type="button"
-              class="button button--secondary button--small"
-              aria-describedby="office-reset-detail"
-              onClick={() => {
-                props.office.reset()
-                setReset(true)
-              }}
-            >
-              Reset
-            </button>
-          </span>
-        </div>
         </SettingsMore>
       </div>
       <Show when={reset()}>
-        <p class="settings__hint" role="status">Office appearance reset.</p>
+        <p class="settings__hint" role="status">Office settings reset.</p>
       </Show>
     </Section>
   )

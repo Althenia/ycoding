@@ -64,6 +64,12 @@ pub struct Resolved {
     pub inherited: Inherited,
 }
 
+#[derive(Clone, Debug)]
+pub enum Marked {
+    Applied(Box<Applied>),
+    Refused(String),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Applied {
     pub revision: i64,
@@ -648,6 +654,81 @@ impl Service {
 
     pub async fn report(&self, id: &session::Id) -> Result<State, Error> {
         self.apply(id, None, State::report).await
+    }
+
+    pub async fn complete_checked(
+        &self,
+        id: &session::Id,
+        expected: Option<i64>,
+        jobs: crate::job::Jobs,
+        active: Vec<session::Id>,
+    ) -> Result<Marked, Error> {
+        let (service, owner) = (self.clone(), id.clone());
+        let (current, gate) = crate::exec::spawn_read_blocking(move || {
+            let current = service.snapshot(&owner)?;
+            let gate = current
+                .state
+                .goal
+                .as_ref()
+                .filter(|goal| goal.is_active())
+                .map(|goal| {
+                    super::verification::completion_gate(
+                        &service.client,
+                        &jobs,
+                        &active,
+                        &owner,
+                        goal,
+                    )
+                })
+                .transpose()?;
+            Ok::<_, Error>((current, gate))
+        })
+        .await
+        .map_err(|_| Error::Store(ycoding_store::Error::Rejected("Goal read unavailable")))??;
+        let unchanged = |current: Snapshot| {
+            Marked::Applied(Box::new(Applied {
+                revision: current.sequence,
+                state: current.state,
+                applied: false,
+            }))
+        };
+        if expected.is_some_and(|revision| revision != current.sequence) {
+            return Ok(unchanged(current));
+        }
+        let Some(gate) = gate else {
+            return Ok(
+                if current
+                    .state
+                    .goal
+                    .as_ref()
+                    .is_some_and(|goal| goal.status == super::GoalStatus::Completed)
+                {
+                    unchanged(current)
+                } else {
+                    Marked::Refused("Only an active goal can be marked complete".into())
+                },
+            );
+        };
+        if let Some(refusal) = gate.refusal {
+            return Ok(Marked::Refused(format!(
+                "{}\n{}",
+                refusal.reason, refusal.detail
+            )));
+        }
+        let applied = self
+            .settle_goal_if_current(
+                id,
+                current.sequence,
+                gate.fence,
+                crate::tools::code_mode::Cancellation::default(),
+                State::complete,
+            )
+            .await?;
+        Ok(if applied.applied {
+            Marked::Applied(Box::new(applied))
+        } else {
+            Marked::Refused("The Session changed while completion was checked. Try again.".into())
+        })
     }
 
     pub async fn complete(&self, id: &session::Id) -> Result<State, Error> {

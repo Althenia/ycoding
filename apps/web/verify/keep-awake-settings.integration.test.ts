@@ -147,7 +147,7 @@ describe("Settings Keep machine awake", () => {
       try {
         await until(page, `${label} === 'On' && !${control}.disabled`)
         expect(await page.evaluate(`${control}.checked`)).toBe(mode !== "sleep-held")
-        expect(await page.evaluate(detail)).toMatch(mode === "sleep-held" ? /Idle on; lid on.*deferred Session/ : /lid-closed keep-awake could not be armed/)
+        expect(await page.evaluate(detail)).toMatch(mode === "sleep-held" ? /Idle on; lid on.*deferred Session/ : /does not confirm lid-closed keep-awake/)
         expect(await page.evaluate(`${caution}.textContent`)).toMatch(/battery.*heat/)
       } finally {
         await page.close()

@@ -16,6 +16,8 @@ async fn a_stalled_typescript_client_resumes_from_the_durable_cursor_after_overf
             ..Budgets::default()
         };
         let server = start(configured, standard().unwrap()).await;
+        let id = ycoding_core::ycoding_schema::session::Id::new(SESSION).unwrap();
+        world().core.locations.session_async(&id).await.unwrap();
         let baseline = world().core.events.subscribers();
         let mut child = Worker::spawn(
             "events-ts-client.ts",

@@ -1,6 +1,8 @@
 import { createMutation } from "@tanstack/solid-query"
-import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js"
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js"
 import { pwaInstall } from "../../pwa/install"
+import { InstallPWAButton } from "../../pwa/install-button"
+import { chosenMachineGone } from "../preferences"
 import { catalogKey, type CatalogTarget } from "../catalog"
 import { useRemote } from "../context"
 import { keepAwakeBatteryCaution, keepAwakeView } from "../keep-awake"
@@ -13,8 +15,8 @@ import { effortLabel, modelSelection, orderedVariants, variantsForModel } from "
 import { navigateWorkspace } from "./composer-shortcuts"
 import { ModelControl } from "./model-control"
 import { formatQuotaInterval } from "./quota-interval"
-import { runtimeName, useAgentSettings } from "./agent-settings"
-import { AccountSettings, AppSettings, DeviceSettings, LatencySettings, MachineSettings } from "./settings"
+import { useAgentSettings, type AgentSettings } from "./agent-settings"
+import { AccountSettings, AppNotes, DeviceSettings, LatencySettings, MachineSettings } from "./settings"
 import { SegmentedControl, SettingsGroup, SettingsLink, SettingsMore, SettingsRow, SettingsValue } from "./settings-rows"
 import { summarizeConnection } from "../view-model"
 import { SwitchControl } from "./switch-control"
@@ -100,8 +102,8 @@ export function ModelsPage(props: CatalogProps) {
 export function ControlPage(props: { readonly openPrivacy: (source: HTMLElement) => void }) {
   return <>
     <SettingsGroup id="control-pill-heading" title="Control pill">
-      <SettingsRow label="Pill position" hint="Position not reported. Drag or recenter it in the YCoding Mac app."><button type="button" class="button preferences__select-action" disabled>Recenter</button></SettingsRow>
-      <SettingsRow label="Pause when I take over" hint="Stop automated input when you start typing. Always on; the Web cannot change it."><SwitchControl label="Pause when I take over" checked disabled onToggle={() => {}} /></SettingsRow>
+      <SettingsRow label="Pill position" hint="Drag or recenter it in the YCoding Mac app."><SettingsValue>Not reported by this machine</SettingsValue></SettingsRow>
+      <SettingsRow label="Pause when I take over" hint="Stop automated input when you start typing."><SettingsValue>Always on</SettingsValue></SettingsRow>
       <SettingsRow label="Screen highlights" hint="Show where YCoding is working. Change it in the YCoding Mac app."><SettingsValue>Setting not reported</SettingsValue></SettingsRow>
       <SettingsRow label="Stop immediately"><kbd>Esc</kbd></SettingsRow>
     </SettingsGroup>
@@ -110,6 +112,11 @@ export function ControlPage(props: { readonly openPrivacy: (source: HTMLElement)
       <SettingsLink label="Open Live Control" hint="Open the Live Control surface and screen overlays." onOpen={() => navigateWorkspace(43)} />
     </SettingsGroup>
   </>
+}
+
+export function backendName(runtime: AgentSettings["runtime"] | undefined, machine: string) {
+  if (runtime === "shared") return `Shared with other apps on ${machine}`
+  return runtime === "private" ? "Its own" : "Not reported by this machine"
 }
 
 export function MachinePage(props: { readonly phoneLayout: boolean; readonly recovery: boolean; readonly openDevices: (source: HTMLElement) => void }) {
@@ -121,9 +128,15 @@ export function MachinePage(props: { readonly phoneLayout: boolean; readonly rec
   const awake = () => keepAwakeView({ keepAwake: keepAwakeState(keepAwake()), reachable: reachable() })
   const machines = () => state().devices.filter((device) => device.status === "active" || device.id === state().activeDeviceID)
   const agentSettings = useAgentSettings()
+  const active = () => state().devices.find((device) => device.id === state().activeDeviceID)
+  const machineName = () => { const device = active(); return device ? remote.deviceName(device) : "that machine" }
+  const machineNotice = () => {
+    if (active() && !active()!.online) return "This machine is offline. YCoding keeps your choice and does not switch machines."
+    return !active() && state().notice === chosenMachineGone ? chosenMachineGone : "Which paired machine’s running backend this browser uses."
+  }
   return <>
     <SettingsGroup id="machine-connection-heading" title="Connection">
-      <SettingsRow label="Active machine">
+      <SettingsRow label="Active machine" hint={machineNotice()}>
         <select aria-label="Active machine" value={state().activeDeviceID ?? ""} disabled={machines().length === 0} onChange={(event) => {
           const next = event.currentTarget.value
           if (next && next !== state().activeDeviceID) remote.store.connect(next)
@@ -132,8 +145,8 @@ export function MachinePage(props: { readonly phoneLayout: boolean; readonly rec
           <For each={machines()}>{(device) => <option value={device.id} selected={device.id === state().activeDeviceID} disabled={!device.online && device.id !== state().activeDeviceID}>{remote.deviceName(device)}{device.online ? "" : " · Offline"}</option>}</For>
         </select>
       </SettingsRow>
-      <SettingsRow label="Backend" hint={`Use a shared runtime or start a dedicated one. In use: ${runtimeName(agentSettings.status()?.runtime)}.`} hintID="machine-page-backend">
-        <SegmentedControl label="Backend" describedBy="machine-page-backend" disabled value={agentSettings.status()?.runtime === "shared" ? "shared" : agentSettings.status()?.runtime === "private" ? "own" : undefined} options={[{ value: "shared", label: "Shared" }, { value: "own", label: "Own" }]} />
+      <SettingsRow label="Backend" hint="Starting a dedicated backend is only possible in YCoding on that machine.">
+        <SettingsValue>{backendName(reachable() ? agentSettings.status()?.runtime : undefined, machineName())}</SettingsValue>
       </SettingsRow>
       <SettingsRow label="Keep machine awake" hint={awake().checked ? keepAwakeBatteryCaution : awake().disabled ? awake().detail : "While this machine is connected."} hintID="machine-page-awake">
         <Show when={awake().retry}><button type="button" class="button button--small" aria-label="Retry Keep machine awake" onClick={() => void keepAwake().refetch()}>Retry</button></Show>
@@ -141,10 +154,8 @@ export function MachinePage(props: { readonly phoneLayout: boolean; readonly rec
       </SettingsRow>
     </SettingsGroup>
     <SettingsGroup id="machine-remote-heading" title="Remote & pairing">
-      <SettingsRow label="Remote access" hint="Manage access from your other devices. Turn it on or off in YCoding on that machine." hintID="machine-page-remote">
-        <Show when={reachable()} fallback={<SettingsValue>Not connected</SettingsValue>}>
-          <SwitchControl label="Remote access" describedBy="machine-page-remote" checked disabled onToggle={() => {}} />
-        </Show>
+      <SettingsRow label="Remote access" hint="Manage access from your other devices. Turn it on or off in YCoding on that machine.">
+        <SettingsValue>{reachable() ? "On" : "Not connected"}</SettingsValue>
       </SettingsRow>
       <SettingsLink label="Paired devices" hint="Registered devices and account details." onOpen={props.openDevices} />
     </SettingsGroup>
@@ -154,7 +165,7 @@ export function MachinePage(props: { readonly phoneLayout: boolean; readonly rec
   </>
 }
 
-function IntegrationSwitches() {
+export function useIntegrationSwitches() {
   const remote = useRemote()
   const scope = () => remote.state().activeDeviceID !== undefined && remote.state().transport.kind === "open" ? remote.scope() : undefined
   const [saving, setSaving] = createSignal(false)
@@ -182,14 +193,20 @@ function IntegrationSwitches() {
   const status = () => scope() ? query().data : undefined
   const save = async (input: { readonly plugins?: boolean; readonly mcpServers?: boolean }) => {
     const owner = scope()
-    if (!owner || saving()) return
+    if (!owner || saving()) return false
     setSaving(true)
     setFailure(undefined)
-    const outcome = await remote.store.link.request(owner, "integration.switches.set", { input: { payload: input } })
+    const outcome = await remote.store.link.request(owner, "integration.switches.set", { input })
     if (outcome.status !== "ok") setFailure(describeOutcome(outcome, "Integrations"))
     await query().refetch()
     setSaving(false)
+    return outcome.status === "ok"
   }
+  return { status, save, saving, failure }
+}
+
+function IntegrationSwitches() {
+  const { status, save, saving, failure } = useIntegrationSwitches()
   const row = (key: "plugins" | "mcpServers", label: string, hint: string) => (
     <SettingsRow label={label} hint={failure() ?? hint}>
       <Show when={status()} fallback={<SettingsValue>State not reported</SettingsValue>}>
@@ -243,8 +260,8 @@ export function IntegrationsPage(props: { readonly target?: CatalogTarget; reado
       <SettingsLink label="Dots connection" hint="Manage personal assistants for this machine." onOpen={props.dots} />
     </SettingsGroup>
     <SettingsGroup id="integrations-browser-heading" title="Browser">
-      <SettingsRow label="Browser profile" hint="Chosen on the machine when control starts; this page cannot read or change it." hintID="integrations-browser-profile">
-        <SegmentedControl label="Browser profile" describedBy="integrations-browser-profile" disabled value={undefined} options={[{ value: "isolated", label: "Isolated" }, { value: "current", label: "Current" }]} />
+      <SettingsRow label="Browser profile" hint="Chosen on the machine each time browser control starts.">
+        <SettingsValue>Chosen at each start</SettingsValue>
       </SettingsRow>
       <SettingsLink label="Saved permissions" hint="Review access on this device." onOpen={props.openPrivacy} />
     </SettingsGroup>
@@ -271,7 +288,10 @@ export function DiagnosticsPage(props: { readonly openMachine: (source: HTMLElem
   onCleanup(() => props.registerReset(undefined))
   return <>
     <SettingsGroup id="system-application-heading" title="Application">
-      <SettingsRow label="App mode"><SettingsValue>{pwaInstall.isInstalled() ? "Installed app" : "Browser"}</SettingsValue></SettingsRow>
+      <SettingsRow label="App mode"><SettingsValue><span role="status">{pwaInstall.isInstalled() ? "Installed app" : "Browser"}</span></SettingsValue></SettingsRow>
+      <Show when={pwaInstall.canInstall()}>
+        <SettingsRow label="Install"><SettingsValue><InstallPWAButton /></SettingsValue></SettingsRow>
+      </Show>
       <SettingsRow label="Check for updates" hint="YCoding on the enrolled machine looks for releases."><SettingsValue>{updates()}</SettingsValue></SettingsRow>
       <SettingsLink label="Machine status" hint="Your connection and background runtime." onOpen={props.openMachine} />
     </SettingsGroup>
@@ -286,7 +306,7 @@ export function DiagnosticsPage(props: { readonly openMachine: (source: HTMLElem
     </SettingsGroup>
     <Show when={details()}><LatencySettings /></Show>
     <SettingsMore summary="More">
-      <AppSettings />
+      <AppNotes />
     </SettingsMore>
   </>
 }

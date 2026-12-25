@@ -197,3 +197,21 @@ test("FocusChanges wires DiffCompare, ReviewChangesPanel, and ChangesRestore for
   expect(source).not.toContain("sessionStorage")
   expect(source).not.toContain('role="tab"')
 })
+
+test("the Changes companion leads with Compare revisions, open file diffs, Copy diff and Open conversation; the rest is under More", async () => {
+  const { FocusChanges } = await import("./focus-changes")
+  const html = renderToString(() => FocusChanges({
+    room: { events: () => [], tab: () => "Changes", setTab: () => undefined, changesView: createChangesViews() } as never,
+  }))
+  const lead = html.slice(0, html.indexOf("focus-changes__more"))
+  const more = html.slice(html.indexOf("focus-changes__more"))
+  for (const text of ['data-action="compare-revisions"', "2 files changed", "await player.preview(voice)", "min-height: 84px", 'data-action="copy-diff"', 'data-action="open-conversation"']) expect(lead).toContain(text)
+  for (const text of ['data-changes-section="restore"', "Refresh", "Open full changes page", 'data-action="open-review"', "Workspace files", "Entire Session"]) expect(more).toContain(text)
+})
+
+test("the Review files view puts Team review first and offers one View diff, with its own name on the sync note", () => {
+  const source = readFileSync(join(import.meta.dir, "review-changes-panel.tsx"), "utf8")
+  expect(source.indexOf('data-action="team-review"')).toBeLessThan(source.indexOf(">Review changes</h3>"))
+  expect(source.match(/data-action="view-diff"/g)).toHaveLength(1)
+  expect(source).toContain('<details class="preferences__more"><summary>About review marks</summary>')
+})

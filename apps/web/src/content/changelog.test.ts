@@ -6,7 +6,7 @@ const tags = ["Added", "Changed", "Fixed"] as const
 describe("release entries", () => {
   test("lists the current releases newest first", async () => {
     const versions = RELEASES.map((entry) => entry.version)
-    expect(versions).toEqual(["0.4.6", "0.4.5", "0.4.4", "0.4.3", "0.4.2", "0.4.1", "0.4.0", "0.3.9", "0.3.8", "0.3.7", "0.3.6", "0.3.5", "0.3.4", "0.3.3", "0.3.2", "0.3.1", "0.3.0", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"])
+    expect(versions).toEqual(["0.4.3-alpha.2", "0.4.3-alpha.1", "0.4.6", "0.4.5", "0.4.4", "0.4.3", "0.4.2", "0.4.1", "0.4.0", "0.3.9", "0.3.8", "0.3.7", "0.3.6", "0.3.5", "0.3.4", "0.3.3", "0.3.2", "0.3.1", "0.3.0", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"])
     expect(releaseYears(RELEASES)).toEqual(["2026"])
     const directory = new URL("../../../../docs/releases/", import.meta.url)
     const notes = Array.from(new Bun.Glob("v*.md").scanSync(Bun.fileURLToPath(directory)))
@@ -32,7 +32,31 @@ describe("release entries", () => {
   })
 
   test("counts the changes by category", () => {
-    expect(changeTagCounts(RELEASES)).toEqual({ Added: 90, Changed: 210, Fixed: 210 })
+    expect(changeTagCounts(RELEASES)).toEqual({ Added: 95, Changed: 222, Fixed: 217 })
+  })
+
+  test("the opt-in Ubuntu alpha identifies the Linux requirements and the exact download", async () => {
+    const note = await Bun.file(new URL("../../../../docs/releases/v0.4.3-alpha.2.md", import.meta.url)).text()
+    const entry = RELEASES[0]!
+    expect(entry.version).toBe("0.4.3-alpha.2")
+    expect(entry.title).toStartWith("Pre-release: ")
+    for (const text of [note, entry.changes.map((change) => change.text).join("\n")]) {
+      expect(text).toContain("Linux x64")
+      expect(text).toContain("AVX")
+      expect(text).toContain("glibc 2.38 or newer")
+    }
+    expect(note).toContain("ycoding-0.4.3-alpha.2-linux-x64.tar.gz")
+    expect(note).toContain("ycoding-0.4.3-alpha.2-checksums.txt")
+    expect(note).toContain("ycoding-native --standalone")
+    expect(note).not.toContain("0.4.7")
+  })
+
+  test("leaves no placeholder in the 0.4.3-alpha.2 note or its changelog entry", async () => {
+    const note = await Bun.file(new URL("../../../../docs/releases/v0.4.3-alpha.2.md", import.meta.url)).text()
+    const entry = RELEASES.find((release) => release.version === "0.4.3-alpha.2")!
+    for (const text of [note, entry.title, ...entry.changes.map((change) => change.text)]) {
+      expect(text).not.toMatch(/\[(?:blank|tbd|todo|fill|xxx)\b|\b(?:TBD|TODO|XXX)\b/i)
+    }
   })
 
   test("records the expected UTC release date for 0.4.0", () => {
@@ -59,7 +83,15 @@ describe("release entries", () => {
     expect(RELEASES.find((entry) => entry.version === "0.4.5")?.date).toBe("2026-12-24")
   })
 
+  test("records the expected UTC release date for 0.4.3-alpha.1", () => {
+    expect(RELEASES.find((entry) => entry.version === "0.4.3-alpha.1")?.date).toBe("2026-12-26")
+  })
+
   test("records the expected UTC release date for 0.4.6", () => {
     expect(RELEASES.find((entry) => entry.version === "0.4.6")?.date).toBe("2026-12-24")
+  })
+
+  test("records the expected UTC release date for 0.4.3-alpha.2", () => {
+    expect(RELEASES.find((entry) => entry.version === "0.4.3-alpha.2")?.date).toBe("2026-12-26")
   })
 })

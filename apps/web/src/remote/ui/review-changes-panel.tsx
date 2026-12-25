@@ -1,4 +1,5 @@
 import { For, Show, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { Icon } from "../../ui/icon"
 import "./review-changes-panel.css"
 
 export type ReviewableChangeFile = {
@@ -147,16 +148,10 @@ export function ReviewChangesPanel(props: ReviewChangesPanelProps): JSX.Element 
 
   return (
     <section class="review-changes" aria-label="Review changes">
-      <div class="review-changes__head">
-        <h3 class="review-changes__title">Review changes</h3>
-        <Show when={props.onOpenTeamReview}>
-          <button type="button" class="button button--ghost button--small" data-action="team-review" onClick={() => props.onOpenTeamReview?.()}>Team review</button>
-        </Show>
-      </div>
-
-      <Show when={props.persistence === "session-local"}>
-        <p class="review-changes__note">Review marks stay in this tab for the current revision and are not synced to the machine.</p>
+      <Show when={props.onOpenTeamReview}>
+        <button type="button" class="button button--ghost button--small review-changes__team" data-action="team-review" onClick={() => props.onOpenTeamReview?.()}><Icon name="check-all" size={16} />Team review</button>
       </Show>
+      <h3 class="review-changes__title">Review changes</h3>
 
       <Show when={entries().length > 0} fallback={<p class="review-changes__note">No changed files to review in this revision.</p>}>
         <ul class="review-changes__list" role="list">
@@ -167,10 +162,6 @@ export function ReviewChangesPanel(props: ReviewChangesPanelProps): JSX.Element 
               <li class="review-changes__row" data-review-file={entry.file.path}>
                 <div class="review-changes__file">
                   <span>{entry.file.path}</span>
-                  <span class="review-changes__counts">
-                    <span class="review-changes__added">+{entry.file.additions}</span>
-                    <span class="review-changes__removed">−{entry.file.deletions}</span>
-                  </span>
                 </div>
                 <Show when={entry.stale}>
                   <p class="review-changes__stale" data-review-stale="true" role="status">File changed since review · mark retired.</p>
@@ -192,15 +183,21 @@ export function ReviewChangesPanel(props: ReviewChangesPanelProps): JSX.Element 
                       </>
                     )}
                   </Show>
-                  <Show when={props.onOpenDiff}>
-                    <button type="button" class="button button--ghost button--small" data-action="view-diff" onClick={() => props.onOpenDiff?.(entry.file.path, entry.file.placementMessageID)}>View diff</button>
-                  </Show>
                 </div>
                 <Show when={error()}>{(msg) => <p class="review-changes__alert" role="alert">{msg()}</p>}</Show>
               </li>
             )
           }}</For>
         </ul>
+      </Show>
+      <Show when={props.onOpenDiff && entries()[0]}>
+        <button type="button" class="button button--ghost button--small review-changes__team" data-action="view-diff" onClick={() => {
+          const next = entries().find(entry => entry.status !== "reviewed") ?? entries()[0]
+          if (next) props.onOpenDiff?.(next.file.path, next.file.placementMessageID)
+        }}><Icon name="file" size={16} />View diff</button>
+      </Show>
+      <Show when={props.persistence === "session-local"}>
+        <details class="preferences__more"><summary>About review marks</summary><p class="review-changes__note">Review marks stay in this tab for the current revision and are not synced to the machine.</p></details>
       </Show>
     </section>
   )

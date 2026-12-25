@@ -156,6 +156,10 @@ pub fn failure(error: revert::Error, id: &session::Id) -> Failure {
         refused @ (revert::Error::Changed { .. }
         | revert::Error::Unrestorable { .. }
         | revert::Error::NoSnapshot { .. }) => Failure::Conflict(refused.to_string()),
+        revert::Error::Store(ycoding_core::ycoding_store::Error::Domain {
+            kind: "fork_copying" | "revert_finishing",
+            message,
+        }) => Failure::Conflict(message.into()),
         _ => Failure::Unavailable("Session revert unavailable".into()),
     }
 }

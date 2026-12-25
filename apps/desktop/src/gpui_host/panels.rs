@@ -263,6 +263,8 @@ impl Desktop {
             );
         }
 
+        let picker = (self.settings_page == 59)
+            .then(|| self.machine_picker(self.appearance.compact, palette));
         let mut machine = column()
             .gap(px(12.))
             .child(settings_pages::pref_row(
@@ -288,7 +290,8 @@ impl Desktop {
                 palette,
                 choice,
             ))
-            .child(controls);
+            .children(picker);
+        let mut connection_details = column().w_full().gap(px(12.));
         if view::shared_endpoint_visible(state.page, self.connection.mode) {
             let endpoint = self.connection.endpoint.clone();
             let field = self.field(
@@ -299,22 +302,33 @@ impl Desktop {
                 window,
                 cx,
             );
-            machine = machine
+            connection_details = connection_details
                 .child(hint(
                     "Shared endpoint (leave blank for managed discovery)",
                     palette,
                 ))
                 .child(field_frame(field, palette));
         }
-        machine = machine.child(caption(
+        connection_details = connection_details.child(caption(
             match active_mode {
                 Mode::Own => "Closing Desktop stops its private backend.",
                 Mode::Shared => "Closing Desktop leaves its shared backend running.",
             },
             palette,
         ));
+        let connection_details = controls.child(connection_details);
         let backend = self.backend_settings_sections(&state, palette);
+        let settled = state.connection.revision().is_some() && !changed;
         machine = machine.child(backend.machine);
+        machine = if settled {
+            machine.child(settings_pages::PrefMore::new(
+                "settings-connection-more",
+                vec![connection_details.into_any_element()],
+                palette,
+            ))
+        } else {
+            machine.child(connection_details)
+        };
 
         let compact = self.appearance.compact;
         let system_visible = view::visible(&state.system, state.connection.revision())
@@ -344,7 +358,7 @@ impl Desktop {
             ))
             .child(settings_pages::pref_switch_row(
                 "settings-automatic-updates".to_owned(),
-                "Automatic update checks",
+                "Check for updates",
                 if crate::updates::supported() {
                     "Look for releases and apply them when no Session is working."
                 } else {
@@ -370,6 +384,21 @@ impl Desktop {
                 self.sender.clone(),
                 palette,
             ))
+            .child({
+                let sender = self.sender.clone();
+                settings_pages::pref_link_row(
+                    "settings-machine-status".to_owned(),
+                    "Machine status",
+                    "Your connection and background runtime.",
+                    "Machine status",
+                    compact,
+                    palette,
+                    Rc::new(move || {
+                        let _ = sender.try_send(Action::SettingsPage(59));
+                    }),
+                )
+            })
+            .child(settings_pages::pref_heading("Diagnostics", false, palette))
             .child(settings_pages::pref_switch_row(
                 "settings-connection-details".to_owned(),
                 "Show connection details",
@@ -383,6 +412,20 @@ impl Desktop {
                     ..app
                 }),
             ));
+        updates_body = updates_body.child({
+            let sender = self.sender.clone();
+            settings_pages::pref_link_row(
+                "settings-app-privacy".to_owned(),
+                "Privacy & permissions",
+                "Manage storage of diagnostic data.",
+                "Privacy & permissions",
+                compact,
+                palette,
+                Rc::new(move || {
+                    let _ = sender.try_send(Action::SettingsPage(61));
+                }),
+            )
+        });
         if let Some(notice) = &self.app_preferences_notice {
             updates_body = updates_body.child(caption(view::safe_text(notice), palette));
         }
@@ -689,9 +732,14 @@ impl Desktop {
                             palette,
                         )
                     })
-                    .child(settings_pages::pref_heading("Providers", false, palette))
+                    .child(self.quota_interval_rows(&state, interval_read, compact, palette))
+                    .child(settings_pages::pref_heading(
+                        "Related pages",
+                        false,
+                        palette,
+                    ))
                     .child(settings_pages::pref_row(
-                        "Providers & accounts",
+                        "Provider registry",
                         "Manage configured providers, accounts, and models.",
                         compact,
                         palette,
@@ -707,7 +755,20 @@ impl Desktop {
                         )
                         .track_focus(&self.settings_service_focus),
                     ))
-                    .child(self.quota_interval_rows(&state, interval_read, compact, palette)),
+                    .child({
+                        let accounts = self.sender.clone();
+                        settings_pages::pref_link_row(
+                            "settings-provider-accounts".to_owned(),
+                            "Provider accounts",
+                            "",
+                            "Provider accounts",
+                            compact,
+                            palette,
+                            Rc::new(move || {
+                                let _ = accounts.try_send(Action::OpenScreen(103));
+                            }),
+                        )
+                    }),
             );
         }
 
@@ -975,10 +1036,14 @@ impl Desktop {
                     palette,
                     self.office_handler(),
                 ))
-                .child(settings_pages::pref_heading("Floor", false, palette))
+                .child(settings_pages::pref_heading(
+                    "Related pages",
+                    false,
+                    palette,
+                ))
                 .child(settings_pages::pref_link_row(
                     "settings-office".to_owned(),
-                    "Open Office floor",
+                    "Office floor",
                     "Inspect agents and live activity on the Office floor.",
                     "Open Office floor",
                     compact,
@@ -1024,11 +1089,24 @@ impl Desktop {
             57 => page.child(self.meeting_defaults(compact, palette)),
             58 => self
                 .live_settings_page(page, compact, palette)
-                .child(self.button(
-                    "settings-control-browser",
-                    "Browser targets",
-                    None,
-                    Action::System(management::Tab::Browser),
+                .child(related_rows(
+                    &self.sender,
+                    &LIVE_RELATED_PAGES,
+                    compact,
+                    palette,
+                ))
+                .child(settings_pages::PrefMore::new(
+                    "settings-live-more",
+                    vec![
+                        self.button(
+                            "settings-control-browser",
+                            "Browser targets",
+                            None,
+                            Action::System(management::Tab::Browser),
+                        )
+                        .into_any_element(),
+                    ],
+                    palette,
                 )),
             59 => {
                 let revision = state.connection.revision();
@@ -1068,7 +1146,7 @@ impl Desktop {
                     }
                     None => settings_pages::pref_value_badge(
                         "settings-remote-access",
-                        "No value from backend",
+                        "Runtime sent no value",
                         palette.secondary_ink,
                         palette,
                     )
@@ -1162,7 +1240,7 @@ impl Desktop {
                         Read::Ready(items) => Some(items.len().to_string()),
                         _ => None,
                     })
-                    .unwrap_or_else(|| "No value from backend".to_owned());
+                    .unwrap_or_else(|| "Runtime sent no value".to_owned());
                 let writable = consent.is_some()
                     && !state.backend_settings_busy
                     && !state.backend_settings_review;
@@ -1171,21 +1249,24 @@ impl Desktop {
                 let open_diagnostics = self.sender.clone();
                 let mut page =
                     page.child(settings_pages::pref_heading("On this Mac", true, palette));
-                for (id, title, detail) in [
+                for (id, title, detail, capability) in [
                     (
                         "privacy-accessibility",
                         "Accessibility",
                         "Keyboard and pointer control.",
+                        crate::live_control::Capability::Accessibility,
                     ),
                     (
                         "privacy-screen",
                         "Screen & system audio",
                         "Visual context and system audio capture.",
+                        crate::live_control::Capability::ScreenRecording,
                     ),
                     (
                         "privacy-microphone",
                         "Microphone",
                         "Voice chat and optional meeting audio.",
+                        crate::live_control::Capability::Microphone,
                     ),
                 ] {
                     page = page.child(settings_pages::pref_row(
@@ -1195,7 +1276,7 @@ impl Desktop {
                         palette,
                         settings_pages::pref_value_badge(
                             id,
-                            "No value from backend",
+                            self.mac_grant_label(capability),
                             palette.secondary_ink,
                             palette,
                         ),
@@ -1240,58 +1321,53 @@ impl Desktop {
                             let _ = open_diagnostics.try_send(Action::SettingsPage(62));
                         }),
                     ));
-                page.child(settings_pages::pref_heading(
-                    "Browser & local measurements",
-                    false,
-                    palette,
-                ))
-                .child(settings_pages::pref_row(
-                    "Browser access",
-                    "Manage paired browser tabs and permissions.",
+                page.child(related_rows(
+                    &self.sender,
+                    &PRIVACY_RELATED_PAGES,
                     compact,
                     palette,
-                    settings_pages::pref_option_button(
-                        self.button(
-                            "settings-privacy",
-                            "Manage browser access",
-                            None,
-                            Action::System(management::Tab::Browser),
-                        ),
-                        palette,
-                    ),
                 ))
-                .child(settings_pages::pref_row(
-                    "Local measurements",
-                    telemetry_detail,
-                    compact,
+                .child(settings_pages::PrefMore::new(
+                    "settings-privacy-more",
+                    vec![
+                        settings_pages::pref_row(
+                            "Browser access",
+                            "Manage paired browser tabs and permissions.",
+                            compact,
+                            palette,
+                            settings_pages::pref_option_button(
+                                self.button(
+                                    "settings-privacy",
+                                    "Manage browser access",
+                                    None,
+                                    Action::System(management::Tab::Browser),
+                                ),
+                                palette,
+                            ),
+                        )
+                        .into_any_element(),
+                        settings_pages::pref_row(
+                            "Local measurements",
+                            telemetry_detail,
+                            compact,
+                            palette,
+                            settings_pages::pref_plain_link(
+                                "settings-privacy-diagnostics".to_owned(),
+                                "App & diagnostics".to_owned(),
+                                "Open App & diagnostics".to_owned(),
+                                palette,
+                                Rc::new(move || {
+                                    let _ = diag_sender.try_send(Action::SettingsPage(62));
+                                }),
+                            ),
+                        )
+                        .into_any_element(),
+                    ],
                     palette,
-                    settings_pages::pref_plain_link(
-                        "settings-privacy-diagnostics".to_owned(),
-                        "App & diagnostics".to_owned(),
-                        "Open App & diagnostics".to_owned(),
-                        palette,
-                        Rc::new(move || {
-                            let _ = diag_sender.try_send(Action::SettingsPage(62));
-                        }),
-                    ),
                 ))
             }
             62 => APP_RELATED_PAGES.iter().fold(
-                page.child({
-                    let sender = self.sender.clone();
-                    settings_pages::pref_link_row(
-                        "settings-machine-status".to_owned(),
-                        "Machine status",
-                        "Your connection and background runtime.",
-                        "Machine status",
-                        compact,
-                        palette,
-                        Rc::new(move || {
-                            let _ = sender.try_send(Action::SettingsPage(59));
-                        }),
-                    )
-                })
-                .child(settings_pages::pref_heading(
+                page.child(settings_pages::pref_heading(
                     "Related pages",
                     false,
                     palette,
@@ -1545,7 +1621,7 @@ impl Desktop {
                                             Some(
                                                 settings_pages::pref_header_action(
                                                     "Reset all shortcuts".to_owned(),
-                                                    "Reset all shortcuts",
+                                                    "Reset",
                                                     Some(icons::Icon::Undo),
                                                     palette,
                                                     Rc::new(move || {
@@ -1559,7 +1635,7 @@ impl Desktop {
                                             Some(
                                                 unavailable_control(
                                                     "disabled-Reset all shortcuts".to_owned(),
-                                                    "Reset all shortcuts",
+                                                    "Reset",
                                                     "Reset all shortcuts",
                                                     palette,
                                                 )
@@ -1727,17 +1803,6 @@ impl Desktop {
                 compact,
                 palette,
                 presets,
-            ))
-            .child(settings_pages::pref_row(
-                "Quota-tracked providers",
-                "Providers currently reporting quota telemetry.",
-                compact,
-                palette,
-                div()
-                    .font_family(MONO)
-                    .text_size(px(14.))
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(quota_interval::provider_count_label(&provider_count)),
             ));
         if let Some(message) = error_message {
             group = group.child(
@@ -1766,6 +1831,18 @@ impl Desktop {
             .child(settings_pages::PrefMore::new(
                 "settings-models-more",
                 vec![
+                    settings_pages::pref_row(
+                "Quota-tracked providers",
+                "Providers currently reporting quota telemetry.",
+                compact,
+                palette,
+                div()
+                    .font_family(MONO)
+                    .text_size(px(14.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(quota_interval::provider_count_label(&provider_count)),
+            )
+                    .into_any_element(),
                     div()
                         .pt(px(10.))
                         .text_size(px(13.))
@@ -1811,15 +1888,21 @@ impl Desktop {
                     .child("Applying change…"),
             );
         }
+        let sender = self.sender.clone();
         let refresh = div().flex().child(
-            self.icon_button(
-                "refresh-backend-settings",
-                "Refresh backend settings",
-                super::icons::Icon::Refresh,
+            shell::text_action(
+                gpui_view::action_button(
+                    "refresh-backend-settings".into(),
+                    "Refresh".into(),
+                    "Refresh backend settings".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = sender.try_send(Action::BackendSettingsRefresh);
+                    }),
+                ),
                 palette,
-                Action::BackendSettingsRefresh,
             )
-            .ml(px(-12.)),
+            .ml(px(-8.)),
         );
 
         let Some(current) = view::visible(&state.backend_settings, state.connection.revision())
@@ -1869,9 +1952,6 @@ impl Desktop {
                 ));
                 region = region.child(caption(summary, palette));
                 if let Some(message) = value.message.as_deref() {
-                    region = region.child(caption(view::safe_text(message), palette));
-                }
-                if let Some(message) = &value.message {
                     region = region.child(caption(view::safe_text(message), palette));
                 }
                 if value.defer_hold == Some(true) {
@@ -2138,12 +2218,12 @@ impl Desktop {
         BackendSections {
             machine,
             integrations: Some(self.integration_switches(&current.switches, enabled, palette)),
-            diagnostics: Some(flat_settings_section(
-                "settings-diagnostics",
-                "Diagnostics",
-                false,
-                palette,
-                diagnostics,
+            diagnostics: Some(div().id("settings-diagnostics").w_full().child(
+                settings_pages::PrefMore::new(
+                    "settings-app-diagnostics-more",
+                    vec![diagnostics.into_any_element()],
+                    palette,
+                ),
             )),
             permissions: (state.chat.session.is_none()
                 || !matches!(&current.saved_permissions, Read::Ready(items) if items.is_empty()))
@@ -2345,6 +2425,36 @@ impl Desktop {
         panel
     }
 
+    pub(super) fn apply_custom_model(&mut self) -> bool {
+        self.apply_named_model(ui::ModelIdentity {
+            id: self.field_text("custom-model-id").trim().to_owned(),
+            provider_id: self.field_text("custom-model-provider").trim().to_owned(),
+        })
+    }
+
+    pub(super) fn apply_named_model(&mut self, identity: ui::ModelIdentity) -> bool {
+        let Some(revision) = self.state.connection.revision() else {
+            return false;
+        };
+        let ui::ModelSource::Session(session_id) = self.model_source() else {
+            self.notice = Some("Open a Session to use a custom model.".into());
+            return false;
+        };
+        if identity.provider_id.is_empty() || identity.id.is_empty() {
+            self.notice = Some("Enter the provider ID and the model ID.".into());
+            return false;
+        }
+        self.write(Intent::SwitchModel {
+            revision,
+            session_id,
+            choice: ui::ModelChoice {
+                identity,
+                profile: None,
+                variant: None,
+            },
+        })
+    }
+
     pub(super) fn apply_model(&mut self) -> bool {
         if self.model_profile_pending {
             return false;
@@ -2397,7 +2507,9 @@ impl Desktop {
     }
 
     pub(super) fn staged_model_choice(&self) -> Option<&ui::ModelChoice> {
-        let (revision, directory, choice) = self.draft.model.as_ref()?;
+        let Some((revision, directory, choice)) = self.draft.model.as_ref() else {
+            return self.draft.kept_model();
+        };
         (Some(*revision) == self.state.connection.revision() && directory == &self.draft.directory)
             .then_some(choice)
     }
@@ -2544,6 +2656,55 @@ impl Desktop {
                 .text_color(rgb(palette.tertiary_ink))
                 .child(text)
         };
+        if self.custom_model {
+            let provider_field = self.field(
+                "custom-model-provider",
+                "Provider ID",
+                "",
+                Some(Action::CustomModel(true)),
+                window,
+                cx,
+            );
+            let model_field = self.field(
+                "custom-model-id",
+                "Model ID",
+                "",
+                Some(Action::CustomModel(true)),
+                window,
+                cx,
+            );
+            return column()
+                .px(px(18.))
+                .py_4()
+                .gap_3()
+                .child(heading("Custom model"))
+                .child(provider_field)
+                .child(model_field)
+                .child(secondary(
+                    self.button(
+                        "custom-model-apply",
+                        "Use model",
+                        None,
+                        Action::CustomModel(true),
+                    ),
+                    palette,
+                ))
+                .when(!catalog.configured.is_empty(), |form| {
+                    form.child(heading("Configured in providers")).children(
+                        catalog.configured.iter().enumerate().map(|(index, model)| {
+                            secondary(
+                                self.button(
+                                    format!("custom-model-configured-{index}"),
+                                    format!("{}/{}", model.provider_id, model.id),
+                                    None,
+                                    Action::ConfiguredModel(model.clone()),
+                                ),
+                                palette,
+                            )
+                        }),
+                    )
+                });
+        }
         let field = self
             .model
             .is_none()
@@ -4939,10 +5100,10 @@ fn agents_settings_section(
         _ => None,
     };
     let writable = input.writable && current.is_some();
-    let not_reported = |id: &'static str| {
+    let no_value = |id: &'static str| {
         settings_pages::pref_value_badge(
             id,
-            "No value from backend",
+            "Runtime sent no value",
             palette.secondary_ink,
             palette,
         )
@@ -4987,7 +5148,7 @@ fn agents_settings_section(
             )
             .into_any_element()
         }
-        None => not_reported("settings-default-agent-unreported"),
+        None => no_value("settings-default-agent-unreported"),
     };
     let switch = |id: &'static str,
                   label: &'static str,
@@ -4998,7 +5159,7 @@ fn agents_settings_section(
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(not_reported(id))
+                .child(no_value(id))
                 .child(settings_pages::pref_toggle_button(
                     id.to_owned(),
                     label.to_owned(),
@@ -5298,7 +5459,9 @@ fn agents_settings_section(
         palette,
     ));
     let team_sender = sender.clone();
-    let workspace_sender = sender;
+    let workspace_sender = sender.clone();
+    let skills_sender = sender.clone();
+    let conflict_sender = sender;
     section
         .child(settings_pages::pref_heading("Team", false, palette))
         .child(settings_pages::pref_link_row(
@@ -5321,6 +5484,33 @@ fn agents_settings_section(
             palette,
             Rc::new(move || {
                 let _ = workspace_sender.try_send(Action::SettingsPage(50));
+            }),
+        ))
+        .child(settings_pages::pref_heading(
+            "Related pages",
+            false,
+            palette,
+        ))
+        .child(settings_pages::pref_link_row(
+            "settings-agents-skills".to_owned(),
+            "Skills",
+            "",
+            "Skills",
+            compact,
+            palette,
+            Rc::new(move || {
+                let _ = skills_sender.try_send(Action::OpenScreen(105));
+            }),
+        ))
+        .child(settings_pages::pref_link_row(
+            "settings-agents-skill-conflicts-page".to_owned(),
+            "Skill conflict",
+            "",
+            "Skill conflict",
+            compact,
+            palette,
+            Rc::new(move || {
+                let _ = conflict_sender.try_send(Action::OpenScreen(95));
             }),
         ))
 }
@@ -5815,6 +6005,41 @@ pub(super) fn skill_comparison(source: &str, content: &str, palette: ShellPalett
         )
 }
 
+const LIVE_RELATED_PAGES: [(&str, &str, usize); 1] =
+    [("settings-live-mac-setup", "Mac setup", 115)];
+
+const PRIVACY_RELATED_PAGES: [(&str, &str, usize); 1] =
+    [("settings-privacy-history", "Decision history", 94)];
+
+fn related_rows(
+    sender: &Sender<Action>,
+    pages: &[(&'static str, &'static str, usize)],
+    compact: bool,
+    palette: ShellPalette,
+) -> Div {
+    pages.iter().fold(
+        column().w_full().child(settings_pages::pref_heading(
+            "Related pages",
+            false,
+            palette,
+        )),
+        |rows, &(id, label, screen)| {
+            let sender = sender.clone();
+            rows.child(settings_pages::pref_link_row(
+                id.to_owned(),
+                label,
+                "",
+                label,
+                compact,
+                palette,
+                Rc::new(move || {
+                    let _ = sender.try_send(Action::OpenScreen(screen));
+                }),
+            ))
+        },
+    )
+}
+
 const APP_RELATED_PAGES: [(&str, &str, management_console::Page); 2] = [
     (
         "settings-app-system-overview",
@@ -5900,6 +6125,19 @@ fn shortcut_controls(
     controls_group
 }
 
+const WORKSPACE_SHORTCUTS: [&str; 4] = ["palette", "new", "settings", "focus-sheet"];
+
+fn ordered_shortcuts(shortcuts: &ShortcutEditor) -> Vec<crate::shortcuts::Row> {
+    let mut rows = shortcuts.rows(true);
+    rows.sort_by_key(|row| {
+        WORKSPACE_SHORTCUTS
+            .iter()
+            .position(|id| *id == row.id)
+            .unwrap_or(WORKSPACE_SHORTCUTS.len())
+    });
+    rows
+}
+
 fn shortcut_section(
     shortcuts: &ShortcutEditor,
     sender: &Sender<Action>,
@@ -5911,8 +6149,8 @@ fn shortcut_section(
             .w_full()
             .child(settings_pages::pref_heading("Workspace", true, palette));
     let mut rest = column().w_full();
-    for row in shortcuts.rows(true) {
-        let listed = matches!(row.id, "palette" | "new" | "settings" | "focus-sheet");
+    for row in ordered_shortcuts(shortcuts) {
+        let listed = WORKSPACE_SHORTCUTS.contains(&row.id);
         let name = if row.id == "new" {
             "New session"
         } else {
@@ -6078,10 +6316,10 @@ fn integration_related_rows(
             }),
         )
     };
-    let not_reported = |id: &'static str| {
+    let no_value = |id: &'static str| {
         settings_pages::pref_value_badge(
             id,
-            "No value from backend",
+            "Runtime sent no value",
             palette.secondary_ink,
             palette,
         )
@@ -6101,7 +6339,7 @@ fn integration_related_rows(
             )
             .into_any_element()
         }
-        None => not_reported("settings-dots-unreported").into_any_element(),
+        None => no_value("settings-dots-unreported").into_any_element(),
     };
     column()
         .w_full()
@@ -6115,10 +6353,15 @@ fn integration_related_rows(
         .child(settings_pages::pref_heading("Browser", false, palette))
         .child(settings_pages::pref_row(
             "Browser profile",
-            "Use a separate browser profile.",
+            "Chosen on the machine when browser control starts.",
             compact,
             palette,
-            not_reported("settings-browser-profile"),
+            settings_pages::pref_value_badge(
+                "settings-browser-profile",
+                "Set on the machine",
+                palette.secondary_ink,
+                palette,
+            ),
         ))
         .child(link(
             "settings-saved-permissions",
@@ -6527,48 +6770,26 @@ pub(super) fn field_frame(field: AnyElement, palette: ShellPalette) -> Div {
         .child(div().flex_1().min_w_0().child(field))
 }
 
+pub(super) fn search_frame(field: AnyElement, palette: ShellPalette) -> Div {
+    field_frame(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(icons::icon(icons::Icon::Search, 16., palette.secondary_ink))
+            .child(div().flex_1().min_w_0().child(field))
+            .into_any_element(),
+        palette,
+    )
+    .max_w_full()
+    .debug_selector(|| "management-search".into())
+}
+
 fn session_status_tone(status: &str) -> shell::Tone {
     match status {
         "Waiting" => shell::Tone::Waiting,
         "Running" => shell::Tone::Running,
         _ => shell::Tone::Idle,
-    }
-}
-
-fn session_signal(status: &str, palette: ShellPalette) -> Div {
-    let slot = div()
-        .size(px(16.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center();
-    match status {
-        "Waiting" => slot.child(
-            div()
-                .size(px(10.))
-                .rounded_full()
-                .bg(rgb(palette.warning_graphic)),
-        ),
-        "Running" => slot.child(
-            div()
-                .size(px(12.))
-                .rounded_full()
-                .border_2()
-                .border_color(rgb(palette.accent_graphic)),
-        ),
-        "Idle" => slot.child(
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(rgb(palette.secondary_ink)),
-        ),
-        _ => slot.child(
-            div()
-                .size(px(8.))
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(palette.secondary_ink)),
-        ),
     }
 }
 
@@ -8777,7 +8998,13 @@ mod appearance_tests {
                 .debug_bounds("session-library-view-removed")
                 .is_some()
         );
+        assert!(view_cx.debug_bounds("session-library-scope").is_none());
+        assert!(view_cx.debug_bounds("pin-mode").is_none());
+        let more = view_cx.debug_bounds("session-library-more").unwrap();
+        view_cx.simulate_click(more.center(), gpui::Modifiers::none());
+        view_cx.run_until_parked();
         assert!(view_cx.debug_bounds("session-library-scope").is_some());
+        assert!(view_cx.debug_bounds("pin-mode").is_some());
         assert!(
             view_cx
                 .debug_bounds("session-library-group-running")
@@ -9281,7 +9508,7 @@ pub(super) fn conversation_section(
         palette,
         choose(
             "conversation-model".into(),
-            format!("{value} ⌄"),
+            format!("{value} \u{25be}"),
             menu,
             Action::ConversationMenu,
         ),
@@ -9429,6 +9656,18 @@ pub(super) fn conversation_section(
 mod shortcut_section_tests {
     use super::*;
 
+    #[test]
+    fn workspace_shortcuts_list_settings_before_focus_view() {
+        let shortcuts =
+            ShortcutEditor::load(std::path::PathBuf::from("/nonexistent/shortcuts.json"));
+        let ids: Vec<&str> = ordered_shortcuts(&shortcuts)
+            .iter()
+            .take(4)
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, ["palette", "new", "settings", "focus-sheet"]);
+    }
+
     struct Shortcuts {
         editor: ShortcutEditor,
         sender: Sender<Action>,
@@ -9510,7 +9749,7 @@ mod shortcut_section_tests {
         };
 
         choose(cx, "shortcut-new");
-        below(cx, "shortcut-new", "shortcut-focus-sheet", "Unbind");
+        below(cx, "shortcut-new", "shortcut-settings", "Unbind");
 
         let record = cx.debug_bounds("Record shortcut").unwrap();
         cx.simulate_click(record.center(), gpui::Modifiers::none());
@@ -9523,7 +9762,7 @@ mod shortcut_section_tests {
         assert!(cx.debug_bounds("Record shortcut").is_none());
         let stop = cx.debug_bounds("Stop recording").unwrap();
         assert!(stop.top() >= cx.debug_bounds("shortcut-new").unwrap().bottom());
-        assert!(stop.bottom() <= cx.debug_bounds("shortcut-focus-sheet").unwrap().top());
+        assert!(stop.bottom() <= cx.debug_bounds("shortcut-settings").unwrap().top());
         view.update(cx, |page, cx| {
             page.editor.stop_recording();
             cx.notify();
@@ -9549,10 +9788,10 @@ mod shortcut_section_tests {
         let after = follows("variants");
         below(cx, "shortcut-variants", after, "Unbind");
         let new = cx.debug_bounds("shortcut-new").unwrap();
-        let sheet = cx.debug_bounds("shortcut-focus-sheet").unwrap();
+        let settings = cx.debug_bounds("shortcut-settings").unwrap();
         let palette = cx.debug_bounds("shortcut-palette").unwrap();
         assert_eq!(
-            sheet.top() - new.bottom(),
+            settings.top() - new.bottom(),
             new.top() - palette.bottom(),
             "controls stayed under New session"
         );
@@ -9696,6 +9935,7 @@ mod conversation_section_tests {
                 provider_id: "fixture".into(),
             };
             let catalog = ui::ModelCatalog {
+                configured: Vec::new(),
                 source: ui::ModelSource::Directory(None),
                 items: vec![ui::ModelItem {
                     identity: identity.clone(),
@@ -9767,6 +10007,78 @@ mod row_summary_tests {
                 skill("Skill B")
             ])),
             "Skill A, Skill B"
+        );
+    }
+}
+
+#[cfg(test)]
+mod related_rows_tests {
+    use super::*;
+
+    struct Rows(Sender<Action>);
+
+    impl gpui::Render for Rows {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let palette = presentation::shell_palette("dark", true);
+            gpui_view::begin_frame(palette, false);
+            column()
+                .child(related_rows(&self.0, &LIVE_RELATED_PAGES, false, palette))
+                .child(related_rows(
+                    &self.0,
+                    &PRIVACY_RELATED_PAGES,
+                    false,
+                    palette,
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn live_control_and_privacy_settings_link_their_related_pages(cx: &mut gpui::TestAppContext) {
+        let (sender, actions) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Rows(sender));
+        cx.run_until_parked();
+        for (id, screen) in [
+            ("settings-live-mac-setup", 115),
+            ("settings-privacy-history", 94),
+        ] {
+            let row = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(row.center(), gpui::Modifiers::none());
+            assert!(matches!(actions.try_recv(), Ok(Action::OpenScreen(open)) if open == screen));
+        }
+    }
+}
+
+#[cfg(test)]
+mod search_frame_tests {
+    use super::*;
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window};
+
+    struct Column;
+
+    impl Render for Column {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .w(px(760.))
+                .debug_selector(|| "search-column".into())
+                .child(search_frame(
+                    div().into_any_element(),
+                    crate::presentation::shell_palette("dark", true),
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn a_management_search_field_is_as_wide_as_the_list_under_it(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Column);
+        assert_eq!(
+            cx.debug_bounds("management-search").unwrap().size.width,
+            cx.debug_bounds("search-column").unwrap().size.width
         );
     }
 }

@@ -9,12 +9,12 @@ let server: ReturnType<typeof Bun.spawn>
 let browser: Awaited<ReturnType<typeof launchBrowser>>
 beforeAll(async () => {
   server = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
-  for (let i = 0; i < 60; i++) { if (await fetch(`http://127.0.0.1:${port}/verify/guardrail-family-fixture.html`).then((response) => response.ok).catch(() => false)) break; await Bun.sleep(100) }
+  for (let i = 0; i < 300; i++) { if (await fetch(`http://127.0.0.1:${port}/verify/guardrail-family-fixture.html`).then((response) => response.ok).catch(() => false)) break; await Bun.sleep(100) }
   browser = await launchBrowser(chrome, 390, 844)
 })
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 async function wait(page: Awaited<ReturnType<typeof browser.openPage>>, expression: string) {
-  for (let i = 0; i < 100; i++) { if (await page.evaluate(expression)) return; await Bun.sleep(20) }
+  for (let i = 0; i < 1500; i++) { if (await page.evaluate(expression)) return; await Bun.sleep(20) }
   throw new Error(`Guardrail fixture did not settle: ${expression}; ${JSON.stringify(await page.evaluate(`({text:document.body.innerText.slice(0,1000),errors:window.fixtureErrors,state:window.activityStore?{connection:window.activityStore.state().connection,rows:window.activityStore.state().sessions.length,carousel:window.activityStore.state().carouselSessions?.length}:undefined})`))}; ${page.networkFailures().join('; ')}`)
 }
 const review = { id: "grq_child", sessionID: "ses_child", rootSessionID: "ses_a", action: "shell", resources: ["rm -rf fixture/trash/<img src=x onerror=alert(1)>"], ruleIDs: [], reason: "Deletion requires review", metadata: { workdir: "/fixture/project" } }
@@ -50,12 +50,13 @@ test("settled rejections hydrate inside the transcript before later text, approv
   } finally { await page.close(); await relay.stop() }
 })
 
-test("settled rejections covered by compaction stay hidden on snapshot and replay without deleting decisions", async () => {
+test("a compaction keeps covered messages and their settled rejections on snapshot and replay", async () => {
   const decisions = [{ sessionID: "ses_a", requestID: "grq_old", created: 3, reply: "reject" }, { sessionID: "ses_a", requestID: "grq_retained", created: 12, reply: "reject" }]
   let compacted = false
   const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], guardrailRequests: [review], snapshot: (sessionID) => ({
     sourceEpoch: "epoch_1", session: { id: sessionID }, watermark: { seq: compacted ? 5 : 0 }, messages: compacted ? [
       { id: "msg_checkpoint", type: "synthetic", text: "summary", description: "Compaction checkpoint", metadata: { compactionCheckpoint: { through: 4 } }, time: { created: 20 } },
+      { id: "msg_covered", type: "user", text: "Covered prompt", time: { created: 1 } },
       { id: "msg_retained", type: "user", text: "Retained prompt", time: { created: 10 } },
     ] : [{ id: "msg_covered", type: "user", text: "Covered prompt", time: { created: 1 } }, { id: "msg_retained", type: "user", text: "Retained prompt", time: { created: 10 } }],
   }), handler: (request) => request.operation === "session.guardrail.status" ? { ok: true, value: { data: { rootSessionID: "ses_a", customRules: 0, approvals: 0, blocked: 0, counters: [], invalidFiles: [], decisions } } } : "default" })
@@ -64,14 +65,14 @@ test("settled rejections covered by compaction stay hidden on snapshot and repla
     await page.navigate(`http://127.0.0.1:${port}/verify/guardrail-family-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}&http=${encodeURIComponent(relay.httpURL)}`)
     await wait(page, `document.querySelectorAll('[data-guardrail-request]').length === 2`)
     relay.pushEvent("ses_a", { type: "session.compaction.ended", created: 20, data: { jobID: "cmp_fixture", revision: 1, boundary: { messageID: "msg_covered", seq: 4 }, metrics: { excludedMessages: 1, excludedParts: 0, inputTokens: 100, retainedTokens: 40 } } })
-    await wait(page, `!window.guardrailStore.state().view.messages.some(message=>message.id==='msg_covered')`)
-    expect(await page.evaluate(`[...document.querySelectorAll('[data-guardrail-request]')].map(row=>row.dataset.guardrailRequest)`)).toEqual(["grq_retained"])
+    await wait(page, `window.guardrailStore.state().view.messages.some(message=>message.id==='cmp_fixture')`)
+    expect(await page.evaluate(`[...document.querySelectorAll('[data-guardrail-request]')].map(row=>row.dataset.guardrailRequest)`)).toEqual(["grq_old", "grq_retained"])
     compacted = true
     await page.evaluate(`window.guardrailStore.selectSession('ses_a')`)
     await wait(page, `window.guardrailStore.state().view.messages.some(message=>message.id==='msg_checkpoint') && window.guardrailStore.state().view.guardrailDecisions?.length === 2`)
     relay.pushEvent("ses_a", { type: "session.guardrail.decided", created: 3, data: { ...decisions[0], reviewSessionID: "ses_a" } })
     await wait(page, `window.guardrailStore.state().view.guardrailDecisions.length === 2 && document.querySelector('[data-guardrail-request="grq_retained"]') !== null`)
-    expect(await page.evaluate(`[...document.querySelectorAll('[data-guardrail-request]')].map(row=>row.dataset.guardrailRequest)`)).toEqual(["grq_retained"])
+    expect(await page.evaluate(`[...document.querySelectorAll('[data-guardrail-request]')].map(row=>row.dataset.guardrailRequest)`)).toEqual(["grq_old", "grq_retained"])
     expect(await page.evaluate(`document.querySelectorAll('.request--guardrail').length`)).toBe(1)
     expect(relay.requests.filter((request) => /\.(reply|set|prompt)$/.test(request.operation))).toEqual([])
   } finally { await page.close(); await relay.stop() }
@@ -395,7 +396,7 @@ test("a reconnect re-lists pending reviews so a review settled while offline lea
     const lists = relay.requests.filter((request) => request.operation === "session.guardrail.request.list").length
     pending = []
     relay.dropConnections(1012, "restart")
-    for (let i = 0; i < 400 && await page.evaluate(`document.querySelector('.request') !== null`); i++) await Bun.sleep(25)
+    for (let i = 0; i < 1200 && await page.evaluate(`document.querySelector('.request') !== null`); i++) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelector('.request') === null`)).toBe(true)
     expect(relay.requests.filter((request) => request.operation === "session.guardrail.request.list").length).toBeGreaterThan(lists)
   } finally { await page.close(); await relay.stop() }

@@ -3316,6 +3316,7 @@ async fn damaged_prepared_histogram_serves_session_inventory_and_recovers_dashbo
                     continuation: "full".into(),
                     usage_reported: Some(1),
                     cache_read_reported: None,
+                    cache_write_reported: None,
                     timing: Some(Document::new(
                         parse_json(r#"{"generatedTokens":7,"generationDurationNs":1000000000}"#)
                             .unwrap(),
@@ -3476,4 +3477,86 @@ fn only_the_ready_installed_runtime_retires_its_deferred_installer_backup() {
         assert_eq!(backup.exists(), !installed);
         assert_eq!(manifest.exists(), !installed);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_service_stopped_or_killed_while_a_purge_is_owed_leaves_nothing_and_the_folder_finishes_it() {
+    use std::time::{Duration, Instant};
+    use ycoding_core::ycoding_store::{Options, Store, analytics, native};
+
+    let directory = std::mem::ManuallyDrop::new(Directory::new());
+    eprintln!("kept case folder: {}", directory.0.display());
+    let open = || {
+        let file = ["core.redb", "ycoding-local.redb"]
+            .into_iter()
+            .map(|name| directory.0.join("data/ycoding").join(name))
+            .find(|file| file.is_file())
+            .expect("the service store");
+        Store::open(
+            &file,
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+        )
+    };
+    let owe = || {
+        let store = open().unwrap();
+        store
+            .submit(|tx| analytics::privacy_changed(tx, Vec::new(), true))
+            .unwrap()
+            .wait()
+            .unwrap();
+        store.shutdown().unwrap();
+    };
+    let owed = || {
+        let store = open().expect("the stopped service still holds its store");
+        let owed = store
+            .snapshot()
+            .unwrap()
+            .get::<analytics::DeliveryTable>(&[])
+            .unwrap()
+            .is_some_and(|state| state.purge_all || state.purges.contains(&Vec::new()));
+        store.shutdown().unwrap();
+        owed
+    };
+    let stop = |label: &str, up: Duration| {
+        let (mut runtime, url, _, _) = service(&directory, "local");
+        std::thread::sleep(up);
+        let began = Instant::now();
+        runtime.signal("-TERM");
+        let status = runtime.wait();
+        let elapsed = began.elapsed();
+        let port = TcpStream::connect(url.strip_prefix("http://").unwrap()).is_ok();
+        let registered = directory.registration("local").exists();
+        eprintln!("{label} elapsed: {elapsed:?}");
+        eprintln!("{label} status: {status}");
+        eprintln!("{label} residual: port open {port}, registration left {registered}");
+        assert!(elapsed < Duration::from_secs(60), "{label}: {elapsed:?}");
+        assert!(status.success(), "{label}: {status}");
+        assert!(!port, "{label}: the port still answers");
+        assert!(!registered, "{label}: the registration stayed");
+    };
+    let finish = |label: &str| {
+        let began = Instant::now();
+        while owed() {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "{label}: the owed purge never finished"
+            );
+            stop(label, Duration::from_secs(2));
+        }
+        eprintln!("{label} integrity: purge finished");
+    };
+
+    stop("first start", Duration::from_secs(2));
+    owe();
+    stop("stopped with a purge owed", Duration::from_millis(100));
+    finish("after the stop");
+
+    owe();
+    let (mut runtime, url, _, _) = service(&directory, "local");
+    runtime.signal("-KILL");
+    assert!(!runtime.wait().success());
+    assert!(TcpStream::connect(url.strip_prefix("http://").unwrap()).is_err());
+    finish("after a killed service");
 }

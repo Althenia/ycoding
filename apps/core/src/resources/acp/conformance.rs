@@ -5007,7 +5007,7 @@ fn downstream_sample_survives_a_turn_without_usage_and_dies_with_the_conversatio
 #[test]
 fn acp_turns_without_usage_keep_the_last_reported_pressure_and_its_cap() {
     use crate::session::context_pressure::{
-        Capabilities, Downstream, Level, downstream_budget, hard_input_cap_tokens, level,
+        Capabilities, Downstream, downstream_budget, hard_input_cap_tokens,
     };
     let user = |text: &str| json!({"role":"user","content":[{"type":"text","text":text}]});
     let assistant =
@@ -5050,7 +5050,6 @@ fn acp_turns_without_usage_keep_the_last_reported_pressure_and_its_cap() {
         max_output_tokens: 8_000,
         context_safety_margin_tokens: 10_000,
     };
-    let policy = crate::session::compaction_policy::Resolved::default();
     let second = vec![
         user("one"),
         assistant("two"),
@@ -5058,7 +5057,7 @@ fn acp_turns_without_usage_keep_the_last_reported_pressure_and_its_cap() {
         assistant("four"),
     ];
 
-    for (used, expected) in [(120_000, Level::Normal), (345_000, Level::Mandatory)] {
+    for (used, expected) in [(120_000, false), (345_000, true)] {
         let mut sampling = Sampling::default();
         sampling.settle(Some((used, 350_000)), 2);
         sampling.begin_turn();
@@ -5072,7 +5071,7 @@ fn acp_turns_without_usage_keep_the_last_reported_pressure_and_its_cap() {
         assert_eq!(capabilities.context_window_tokens, 350_000);
         assert_eq!(hard_input_cap_tokens(&capabilities), 340_000);
         assert!(pressure >= used as i64 && pressure < used as i64 + 100);
-        assert_eq!(level(&capabilities, &policy, pressure), expected);
+        assert_eq!(pressure >= hard_input_cap_tokens(&capabilities), expected);
     }
 
     let mut sampling = Sampling::default();
@@ -5101,14 +5100,7 @@ fn acp_turns_without_usage_keep_the_last_reported_pressure_and_its_cap() {
         after_read(&"A".repeat(1_800_000), "Image read successfully"),
         small
     );
-    assert_eq!(
-        level(
-            &configured,
-            &policy,
-            after_read("AAAA", &"x".repeat(1_800_000))
-        ),
-        Level::Mandatory
-    );
+    assert!(after_read("AAAA", &"x".repeat(1_800_000)) >= hard_input_cap_tokens(&configured));
 
     let mut measured_zero = Sampling::default();
     measured_zero.settle(Some((0, 350_000)), second.len());

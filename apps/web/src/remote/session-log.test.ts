@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { storeTracksFixture } from "../../test/tracks-store"
+import { recallReading } from "./presentation/cue-recall"
 import { applyLogEvents, applyRecallEvent, createSessionView } from "./projection"
 
 const limit = 20_000
@@ -36,7 +37,7 @@ const abstained = (index: number, cue: number) => ({
 
 const stamped = (row: { readonly type: string; readonly data: object }, created: number) => ({ ...row, id: `evt_${created}`, created })
 
-async function open(rows: readonly { readonly type: string; readonly data: object }[], failAfter?: number, failBefore = Number.POSITIVE_INFINITY, failing = { on: true }) {
+async function open(rows: readonly { readonly type: string; readonly data: object }[], failAfter?: number, failBefore = Number.POSITIVE_INFINITY, failing: { on: boolean; silent?: boolean } = { on: true }) {
   const events = rows.map((row, seq) => ({ ...row, id: `evt_${seq}`, created: seq + 1, sourceEpoch: "fixture-source", durable: { aggregateID: "ses_a", seq, version: 1 } }))
   const reads: unknown[] = []
   const f = storeTracksFixture({ respond(request, dispatch, peer) {
@@ -44,7 +45,7 @@ async function open(rows: readonly { readonly type: string; readonly data: objec
     const after = request.input.after
     reads.push(after)
     if (failing.on && failAfter !== undefined && typeof after === "number" && after >= failAfter && after < failBefore) {
-      peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "unavailable", ref: "fixture", message: "Log temporarily unavailable" })
+      if (!failing.silent) peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "unavailable", ref: "fixture", message: "Log temporarily unavailable" })
       return true
     }
     const from = typeof after === "number" ? after + 1 : 0
@@ -225,3 +226,66 @@ test("a failed older window is noted until a later read succeeds", async () => {
     expect(f.store.state().view?.recall?.olderMissing).toBeUndefined()
   } finally { f.cleanup() }
 }, 60_000)
+
+const receiptRows = (count: number) => Array.from({ length: count }, (_, index) => recorded(index))
+const newestRun = (entries: readonly { readonly key: string }[], count: number) =>
+  Array.from({ length: entries.length }, (_, index) => `row_${count - entries.length + index}`)
+
+test("a Session still reading older receipts lists an unbroken newest run and says it is loading", async () => {
+  const count = 3_000
+  const f = await open(receiptRows(count), 1_000, 2_000, { on: true, silent: true })
+  try {
+    await f.store.selectSession("ses_a")
+    await f.settled(() => f.store.state().view?.recall?.entries.some((entry) => entry.key === `row_${count - 1}`) === true)
+    await f.advance(1_000)
+    const entries = f.store.state().view!.recall!.entries
+    expect(entries.map((entry) => entry.key)).toEqual(newestRun(entries, count))
+    expect(recallReading(f.store.state().view!.recall!)).toBe(`Still loading recalls · ${entries.length} so far`)
+  } finally { f.cleanup() }
+}, 60_000)
+
+test("after a reconnect the listed receipts stay and the page says it is reading again until it has", async () => {
+  const count = 3_000
+  const failing = { on: false, silent: true }
+  const f = await open(receiptRows(count), 1_000, 2_000, failing)
+  try {
+    await f.store.selectSession("ses_a")
+    await f.settled(() => f.store.state().view?.recall?.whole === true)
+    const before = f.reads.length
+    failing.on = true
+    f.sockets.at(-1)!.drop(1012, "EPOCH")
+    for (let waited = 0; f.sockets.length === 1 && waited < 30_000; waited += 50) await f.advance(50)
+    f.sockets.at(-1)!.open()
+    await f.advance(10)
+    for (let signal = 0; signal < 5; signal++) f.sockets.at(-1)!.control({ case: "status", value: { running: [], attention: [] } })
+    await f.settled(() => f.reads.length > before + 1)
+    await f.advance(1_000)
+    expect(f.reads.length).toBeGreaterThan(before + 1)
+    expect(f.store.state().view?.recall?.entries).toHaveLength(count)
+    expect(recallReading(f.store.state().view!.recall!)).toBe(`Still loading recalls · ${count} so far`)
+  } finally { f.cleanup() }
+}, 60_000)
+
+test("the loading note counts each recall once and leaves out the abstentions no client counts", async () => {
+  const f = await open([])
+  try {
+    await f.store.selectSession("ses_a")
+    await f.settled(() => f.store.state().view !== undefined)
+    const rows = Array.from({ length: 3 }, (_, index) => [stamped(recorded(index), index * 2 + 1), stamped(abstained(index + 10, index), index * 2 + 2), stamped({ ...recorded(index + 20), data: { ...recorded(index + 20).data, outcome: "abstained", items: [], injectedTokens: 0 } }, index * 2 + 100)]).flat()
+    const view = applyLogEvents({ ...f.store.state().view!, recall: undefined, messages: [] }, [...rows, ...rows])
+    expect(view.recall?.entries).toHaveLength(9)
+    expect(recallReading(view.recall!)).toBe("Still loading recalls · 3 so far")
+  } finally { f.cleanup() }
+})
+
+test("the loading note counts a restored recall, whose sources the page lists", async () => {
+  const f = await open([])
+  try {
+    await f.store.selectSession("ses_a")
+    await f.settled(() => f.store.state().view !== undefined)
+    const restored = { ...recorded(3), data: { ...recorded(3).data, outcome: "restored" } }
+    const rows = [recorded(0), recorded(1), recorded(2), restored].map((row, index) => stamped(row, index + 1))
+    const view = applyLogEvents({ ...f.store.state().view!, recall: undefined, messages: [] }, rows)
+    expect(recallReading(view.recall!)).toBe("Still loading recalls · 4 so far")
+  } finally { f.cleanup() }
+})

@@ -321,6 +321,7 @@ fn spawn<S: TransportSession>(
         reap,
         close: Some(close),
         task: Some(task),
+        pace: None,
     }
 }
 

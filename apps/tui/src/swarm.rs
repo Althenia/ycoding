@@ -1,4 +1,5 @@
 mod floor;
+mod lanes;
 
 use crate::style::Color;
 use crate::{
@@ -14,12 +15,15 @@ use unicode_width::UnicodeWidthStr;
 
 /// The first width at which the selected Session's detail pane sits beside the list.
 const SPLIT: usize = 110;
+const FOUR_LANES: usize = 140;
 const OPEN: &str = "Open Session";
 
 #[derive(Default)]
 pub(crate) struct Page {
     selected: Option<String>,
     office: bool,
+    lanes: bool,
+    card: Option<String>,
     collapsed_buckets: Vec<&'static str>,
     collapsed_rows: std::collections::BTreeSet<String>,
     machines: crate::machine_menu::Menu,
@@ -67,9 +71,18 @@ impl Page {
         Self {
             selected,
             office,
+            lanes: false,
+            card: None,
             collapsed_buckets: Vec::new(),
             collapsed_rows: Default::default(),
             machines: Default::default(),
+        }
+    }
+
+    pub(crate) fn board(selected: Option<String>) -> Self {
+        Self {
+            lanes: true,
+            ..Self::open(false, selected)
         }
     }
 
@@ -146,11 +159,19 @@ impl Page {
                 _ => Outcome::None,
             };
         };
+        if self.lanes && !self.office {
+            return self.board_key(app, &nodes, key, size);
+        }
         if self.machines.key(key) {
             return Outcome::None;
         }
         if *key == Key::Char('p') {
             return Outcome::Processes;
+        }
+        if *key == Key::Char('b') {
+            self.lanes = true;
+            self.office = false;
+            return Outcome::None;
         }
         let nodes = self.shown(nodes);
         let visible = self.visible_indices(&nodes);
@@ -306,6 +327,9 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
         }
         Source::Chart(nodes) => nodes,
     };
+    if page.lanes && !page.office {
+        return lanes::render(app, page, &nodes, size);
+    }
     let suspended = page.office && app.terminal_hidden();
     let battery = page.office && app.settings.office_quality() == "battery";
     if panes.top == 4 && !page.office {
@@ -385,8 +409,10 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
     let node = &nodes[selected];
     let openable = node.row.bucket != "blocked";
     let mode_hint = if page.office { "o tree" } else { "o office" };
-    let wide_hint =
-        format!("↑↓ move · {mode_hint} · space collapse · enter open · p processes · esc back");
+    let board_hint = if page.office { "" } else { " · b board" };
+    let wide_hint = format!(
+        "↑↓ move · {mode_hint}{board_hint} · space collapse · enter open · p processes · esc back"
+    );
     let mid_hint = format!("↑↓ move · {mode_hint} · enter open · esc back");
     let hint = [
         wide_hint.as_str(),
@@ -669,9 +695,13 @@ fn office_floor(
         return;
     }
     if width >= SPLIT {
-        let cols = 2usize;
+        let cols = if width >= FOUR_LANES {
+            rooms.len().clamp(2, 4)
+        } else {
+            2
+        };
         let gap = 2usize;
-        let card_w = (width.saturating_sub(4 + gap)) / cols;
+        let card_w = (width.saturating_sub(4 + gap * (cols - 1))) / cols;
         let rows_needed = rooms.len().div_ceil(cols).max(1);
         let card_h = ((bottom - top) / rows_needed).max(4);
         for (idx, (bucket, members)) in rooms.iter().enumerate() {
@@ -985,6 +1015,17 @@ fn list(
             let mut meta = node.row.role.to_owned();
             if current {
                 meta.push_str(" · current Session");
+            }
+            for shell in app
+                .shells
+                .iter()
+                .filter(|shell| shell.owner == node.row.id && shell.status() == "running")
+            {
+                let elapsed = crate::shell::elapsed(&shell.info, app.presentation_time());
+                meta.push_str(&format!(
+                    " · $ {} {elapsed}",
+                    crate::terminal::safe(shell.command())
+                ));
             }
             canvas.text(
                 text,
@@ -1358,9 +1399,10 @@ fn activity(canvas: &mut Canvas, nodes: &[Node<'_>], width: usize) {
         .count();
     let buckets = std::iter::once("sessions").chain(SWARM_BUCKETS);
     let columns = SWARM_BUCKETS.len() + 1;
+    let room = width - 13;
     for (i, bucket) in buckets.enumerate() {
-        let x = 2 + (width - 3) * i / columns;
-        let right = 1 + (width - 3) * (i + 1) / columns;
+        let x = 2 + room * i / columns;
+        let right = 1 + room * (i + 1) / columns;
         let count = if i == 0 {
             sessions
         } else {
@@ -1459,6 +1501,18 @@ mod tests {
     use crate::board::RailSwarm;
     use serde_json::json;
 
+    #[test]
+    fn the_count_tiles_leave_room_for_the_back_link() {
+        let frame = render(&app_with_board(), &Page::open(false, None), (140, 36), 0);
+        for line in &frame.lines[..3] {
+            assert!(
+                line.text.chars().skip(129).all(char::is_whitespace),
+                "{}",
+                line.text
+            );
+        }
+    }
+
     fn app_with_board() -> App {
         let mut app = App::new(
             ycoding_client::Location {
@@ -1499,6 +1553,27 @@ mod tests {
         })));
         app.rail_swarm = Some(swarm);
         app
+    }
+
+    #[test]
+    fn a_team_row_names_the_shells_its_session_is_running() {
+        let mut app = app_with_board();
+        app.shells = vec![crate::shell::Shell {
+            id: "sh_one".into(),
+            owner: "ses-worker".into(),
+            session: "Release plan".into(),
+            label: "Builder".into(),
+            location: None,
+            info: json!({"command":"cargo test","status":"running"}),
+        }];
+        let frame = render(&app, &Page::open(false, None), (120, 30), 0);
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("worker · $ cargo test"), "{text}");
     }
 
     #[test]

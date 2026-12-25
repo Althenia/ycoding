@@ -60,9 +60,9 @@ export function subagentMetrics(modelLabel: string | undefined, economics: Subag
   const count = (value: number) => value.toLocaleString("en-US")
   const cache = economics?.cacheHitRatio === undefined && economics?.cacheRead === undefined && economics?.cacheWrite === undefined ? undefined
     : [
-      economics?.cacheHitRatio === undefined ? undefined : formatCacheHit(economics.cacheHitRatio),
-      economics?.cacheRead === undefined ? "no read count" : `${count(economics.cacheRead)} read`,
-      economics?.cacheWrite === undefined ? "no write count" : `${count(economics.cacheWrite)} write`,
+      economics?.cacheHitRatio === undefined ? "hit not reported" : formatCacheHit(economics.cacheHitRatio),
+      economics?.cacheRead === undefined ? "read not reported" : `${count(economics.cacheRead)} read`,
+      economics?.cacheWrite === undefined ? "write not reported" : `${count(economics.cacheWrite)} write`,
     ].filter((part) => part !== undefined).join(" · ")
   return [
     { key: "model", label: "Model", value: modelLabel },

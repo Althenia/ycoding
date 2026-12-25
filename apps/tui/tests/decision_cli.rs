@@ -31,14 +31,14 @@ use prost::Message;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     process::Stdio,
     time::Duration,
 };
 use ycoding_moq::{Incoming, Listener};
 use ycoding_protocol::{
     OPERATIONS,
-    connection::{Budgets, Config, Connection, Decision, Direction, EventMetadata},
+    connection::{Budgets, Config, Connection, Decision, Direction, EventMetadata, ProtocolError},
     domain_json, limits, v5,
 };
 
@@ -50,6 +50,26 @@ const FORM_WORKSPACE: &str = "wrk_terminal";
 const CHECKPOINT: &str = "eyJ2ZXJzaW9uIjoxLCJyb290U2Vzc2lvbklEIjoic2VzX3Jvb3QiLCJzb3VyY2VFcG9jaCI6InN5bnRoZXRpYy1zb3VyY2UiLCJjdXJzb3JzIjpbeyJzZXNzaW9uSUQiOiJzZXNfcm9vdCIsImFmdGVyIjowfSx7InNlc3Npb25JRCI6InNlc19jaGlsZCIsImFmdGVyIjowfV19";
 
 static ISOLATED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn isolated_binary(base: &std::path::Path) -> std::path::PathBuf {
+    static BINARY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BINARY
+        .get_or_init(|| {
+            let directory = base.join("decision-cli-bin");
+            std::fs::create_dir_all(&directory).unwrap();
+            let binary = directory.join("ycoding-tui");
+            let staged = directory.join(format!("staged-{}", std::process::id()));
+            let source = std::path::Path::new(env!("CARGO_BIN_EXE_ycoding-tui"));
+            let _ = std::fs::remove_file(&staged);
+            if std::fs::hard_link(source, &staged).is_err() {
+                std::fs::copy(source, &staged).unwrap();
+            }
+            std::fs::rename(&staged, &binary).unwrap();
+            let _ = std::fs::remove_file(&staged);
+            binary
+        })
+        .clone()
+}
 
 struct IsolatedEnv {
     root: std::path::PathBuf,
@@ -87,8 +107,7 @@ impl IsolatedEnv {
                 }
             })
             .expect("exhausted isolated root candidates");
-        let bin_dir = root.join("bin");
-        let bin = bin_dir.join("ycoding-tui");
+        let bin = isolated_binary(&base);
         let home = root.join("home");
         let config = root.join("config");
         let data = root.join("data");
@@ -105,20 +124,9 @@ impl IsolatedEnv {
         };
         let private = std::fs::Permissions::from_mode(0o700);
         std::fs::set_permissions(&env.root, private.clone()).unwrap();
-        for dir in [
-            &bin_dir,
-            &env.home,
-            &env.config,
-            &env.data,
-            &env.state,
-            &env.cache,
-        ] {
+        for dir in [&env.home, &env.config, &env.data, &env.state, &env.cache] {
             std::fs::create_dir(dir).unwrap();
             std::fs::set_permissions(dir, private.clone()).unwrap();
-        }
-        let source = std::path::Path::new(env!("CARGO_BIN_EXE_ycoding-tui"));
-        if std::fs::hard_link(source, &env.bin).is_err() {
-            std::fs::copy(source, &env.bin).unwrap();
         }
         env
     }
@@ -146,12 +154,31 @@ impl Drop for IsolatedEnv {
 }
 
 fn payload(name: &str, data: &Value) -> v5::TypedPayload {
-    let value = ycoding_client::from_json(ycoding_schema::parse_json(&data.to_string()).unwrap());
     v5::TypedPayload {
         type_name: name.into(),
-        payload: domain_json::encode(name, &value, limits::INLINE_BODY_BYTES as usize)
-            .unwrap_or_else(|error| panic!("{name}: {error:?} for {data}")),
+        payload: encoded(name, data, limits::INLINE_BODY_BYTES as usize),
     }
+}
+
+fn encoded(name: &str, data: &Value, limit: usize) -> Vec<u8> {
+    let value = ycoding_client::from_json(ycoding_schema::parse_json(&data.to_string()).unwrap());
+    domain_json::encode(name, &value, limit).unwrap_or_else(|error| {
+        let start = data.to_string().chars().take(200).collect::<String>();
+        panic!("{name}: {error:?} for {start}")
+    })
+}
+
+struct LogScript {
+    streams: RefCell<VecDeque<Vec<Value>>>,
+    pages: RefCell<VecDeque<Result<Value, Value>>>,
+    stop_at: Option<u64>,
+}
+
+struct Transfer {
+    start: v5::BulkStart,
+    body: Vec<u8>,
+    started: bool,
+    index: u32,
 }
 
 fn item(session: &str) -> Value {
@@ -197,6 +224,7 @@ struct Fixture {
     saved_session_directory: Option<&'static str>,
     in_place_switch: bool,
     api: bool,
+    script: Option<LogScript>,
 }
 
 impl Fixture {
@@ -508,7 +536,7 @@ impl Fixture {
 }
 
 fn snapshot_request(id: &str) -> Value {
-    json!({"params":{"sessionID":id},"query":{"knownHead":"","limit":100,
+    json!({"params":{"sessionID":id},"query":{"knownHead":"","limit":100,"maxBytes":4194304,
         "transcript":{"sourceEpoch":SOURCE,"rows":[],"segments":[]}}})
 }
 
@@ -520,10 +548,20 @@ struct Peer {
     tracks: HashMap<String, ycoding_moq::TrackPublisher>,
     track_ordinals: HashMap<String, u64>,
     pending_track_events: HashMap<String, Vec<Value>>,
+    cut: Option<String>,
+    transfer: Option<Transfer>,
 }
 
 impl Peer {
     fn queue(&mut self, class: v5::LedgerClass, body: v5::frame::Body) {
+        self.enqueue(class, body).unwrap();
+    }
+
+    fn enqueue(
+        &mut self,
+        class: v5::LedgerClass,
+        body: v5::frame::Body,
+    ) -> Result<(), ProtocolError> {
         let size = v5::Frame {
             revision: limits::REVISION as u32,
             connection_epoch: Some(EPOCH.into()),
@@ -533,7 +571,80 @@ impl Peer {
             body: Some(body.clone()),
         }
         .encoded_len() as u64;
-        self.connection.enqueue(body, size, 0).unwrap();
+        self.connection.enqueue(body, size, 0)
+    }
+
+    fn page(&mut self, request: &v5::Request, operation: &v5::OperationDescriptor, page: Value) {
+        let body = encoded(
+            &operation.result_type,
+            &page,
+            limits::BULK_MESSAGE_BYTES as usize,
+        );
+        if body.len() <= limits::INLINE_BODY_BYTES as usize {
+            return self.reply(request, operation, Ok(page));
+        }
+        self.transfer = Some(Transfer {
+            start: v5::BulkStart {
+                request_id: request.request_id.clone(),
+                transfer_id: format!("page-{}", request.request_id),
+                operation_id: request.operation_id,
+                type_name: operation.result_type.clone(),
+                content_kind: v5::ContentKind::TypedMessage as i32,
+                byte_count: body.len() as u64,
+                chunk_count: body.len().div_ceil(limits::BULK_PIECE_BYTES as usize) as u32,
+            },
+            body,
+            started: false,
+            index: 0,
+        });
+    }
+
+    fn feed(&mut self) {
+        while let Some(transfer) = &self.transfer {
+            let piece = limits::BULK_PIECE_BYTES as usize;
+            let offset = transfer.index as usize * piece;
+            let (class, body) = if !transfer.started {
+                (
+                    v5::LedgerClass::Normal,
+                    v5::frame::Body::BulkStart(transfer.start.clone()),
+                )
+            } else if offset < transfer.body.len() {
+                (
+                    v5::LedgerClass::Bulk,
+                    v5::frame::Body::BulkPiece(v5::BulkPiece {
+                        transfer_id: transfer.start.transfer_id.clone(),
+                        index: transfer.index,
+                        offset: offset as u64,
+                        data: transfer.body[offset..(offset + piece).min(transfer.body.len())]
+                            .to_vec(),
+                    }),
+                )
+            } else {
+                (
+                    v5::LedgerClass::Normal,
+                    v5::frame::Body::BulkEnd(v5::BulkEnd {
+                        transfer_id: transfer.start.transfer_id.clone(),
+                        byte_count: transfer.body.len() as u64,
+                        outcome: Some(v5::bulk_end::Outcome::Success(v5::Empty {})),
+                    }),
+                )
+            };
+            let ending = matches!(body, v5::frame::Body::BulkEnd(_));
+            match self.enqueue(class, body) {
+                Ok(()) => {}
+                Err(ProtocolError::Limit) => break,
+                Err(error) => panic!("bulk page refused: {error:?}"),
+            }
+            if ending {
+                self.transfer = None;
+            } else if let Some(transfer) = &mut self.transfer {
+                if transfer.started {
+                    transfer.index += 1;
+                }
+                transfer.started = true;
+            }
+            self.flush();
+        }
     }
 
     fn flush(&mut self) {
@@ -619,15 +730,26 @@ impl Peer {
             .last()
             .and_then(|event| event["durable"]["seq"].as_u64());
         let sync = synced(session, seq);
-        for entry in log
+        let scripted = fixture.script.as_ref().map(|script| {
+            script
+                .streams
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected log subscription")
+        });
+        let retained = log
             .iter()
             .filter(|entry| {
                 let seq = entry["durable"]["seq"].as_u64().unwrap();
                 after.is_none_or(|after| seq > after)
                     && !(fixture.prune_proof && after == Some(1) && seq == 2)
             })
-            .chain([&sync])
-        {
+            .chain([&sync]);
+        let entries: Vec<&Value> = match &scripted {
+            Some(entries) => entries.iter().collect(),
+            None => retained.collect(),
+        };
+        for entry in entries {
             let seq = entry["durable"]["seq"]
                 .as_u64()
                 .or_else(|| entry["seq"].as_u64())
@@ -701,7 +823,15 @@ impl Peer {
             }
             self.flush();
         }
-        if !follow {
+        if let Some(entries) = &scripted {
+            let stays_open = fixture
+                .script
+                .as_ref()
+                .is_some_and(|script| script.stop_at.is_some());
+            if !stays_open && entries.iter().all(|entry| entry["sourceEpoch"] == SOURCE) {
+                self.cut = Some(id);
+            }
+        } else if !follow {
             self.end(id);
         } else {
             self.open.insert(id);
@@ -843,7 +973,12 @@ async fn run(
     let requests = RefCell::new(Vec::new());
     let peer = async {
         let incoming = listener.accept().await.unwrap();
-        let mut socket = incoming.accept(limits::CLIENT_FRAME_BYTES).await.unwrap();
+        let options = if fixture.script.is_some() {
+            ycoding_moq::Options::legacy(limits::CLIENT_FRAME_BYTES)
+        } else {
+            ycoding_moq::Options::new(limits::CLIENT_FRAME_BYTES)
+        };
+        let mut socket = incoming.accept_with_options(options).await.unwrap();
         let track_requests = socket.take_track_requests();
         let tracks = socket.mapping() == ycoding_moq::Mapping::Tracks;
         let connection = Connection::new(
@@ -878,6 +1013,8 @@ async fn run(
             tracks: HashMap::new(),
             track_ordinals: HashMap::new(),
             pending_track_events: HashMap::new(),
+            cut: None,
+            transfer: None,
         };
         let mut sends = Vec::new();
         let (mut snapshots, mut activity) = (0, 0);
@@ -1015,6 +1152,14 @@ async fn run(
                         if peer.open.remove(id) {
                             peer.end(id.into());
                         }
+                    } else if let Some(script) = &fixture.script
+                        && name == "session.log.read"
+                    {
+                        let page = script.pages.borrow_mut().pop_front();
+                        match page.expect("unexpected log page read") {
+                            Ok(page) => peer.page(&request, operation, page),
+                            Err(refusal) => peer.reply(&request, operation, Err(refusal)),
+                        }
                     } else if fixture.api {
                         assert_eq!(
                             request.scope.target,
@@ -1069,7 +1214,12 @@ async fn run(
                     return;
                 }
             }
+            peer.feed();
             peer.flush();
+            if let Some(id) = peer.cut.take() {
+                compio::time::sleep(Duration::from_millis(250)).await;
+                peer.end(id);
+            }
         }
     };
     let command = async {
@@ -1125,7 +1275,8 @@ async fn run(
             }
         }
         let mut guard = KillOnDrop(Some(child.id()));
-        if !cancel_on_delivery && !fixture.follow_live {
+        let stop_at = fixture.script.as_ref().and_then(|script| script.stop_at);
+        if !cancel_on_delivery && !fixture.follow_live && stop_at.is_none() {
             let result = child.wait_with_output().await.unwrap();
             guard.0 = None;
             return result;
@@ -1153,6 +1304,17 @@ async fn run(
                 break;
             }
             bytes.extend(&line);
+            let followed = line
+                .strip_prefix(b"data: ".as_slice())
+                .and_then(|line| serde_json::from_slice::<Value>(line).ok())
+                .is_some_and(|value| stop_at.is_some_and(|seq| value["durable"]["seq"] == seq));
+            if followed {
+                #[cfg(unix)]
+                assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGKILL) }, 0);
+                #[cfg(not(unix))]
+                let _ = child.kill();
+                break;
+            }
             if serde_json::from_slice::<Value>(&line).is_ok_and(|value| {
                 value["kind"] == "delivery" && value["outcome"] == "delivered"
                     || fixture.follow_live && value["kind"] == "heartbeat"
@@ -1222,7 +1384,7 @@ fn api_result(operation: &str) -> Value {
 async fn api_selects_the_session_for_operations_whose_parameters_do_not_name_one() {
     for (operation, request) in [
         ("session.capturedChanges.list", json!({"payload":{}})),
-        ("session.team.shell.list", json!({})),
+        ("session.team.shell.list", json!({"additions":true})),
     ] {
         let (result, calls) = run(
             &[operation, "--param", "sessionID=ses_root"],
@@ -1391,7 +1553,7 @@ async fn decision_watch_family_replays_checkpoint_and_scopes_decisions() {
         "--checkpoint",
         CHECKPOINT,
         "--timeout",
-        "1",
+        "5",
         "--json",
     ];
     let (child, calls) = run(
@@ -1842,3 +2004,327 @@ async fn decision_follow_observes_typed_live_log_and_reply_before_cancellation()
 #[cfg(unix)]
 #[path = "decision_cli/review_terminal.rs"]
 mod review_terminal;
+
+fn message(seq: u64, text: &str) -> Value {
+    event(
+        ROOT,
+        seq,
+        "session.text.ended",
+        json!({"assistantMessageID":"msg_fixture","ordinal":seq,"text":text}),
+    )
+}
+
+fn large_message(seq: u64) -> Value {
+    let text = (0..3 * 1024)
+        .map(|block| format!("{block:08}{}", "x".repeat(1016)))
+        .collect::<String>();
+    assert_eq!(text.len(), 3 * 1024 * 1024);
+    message(seq, &text)
+}
+
+fn log_page(items: &[&Value], next: Option<u64>, watermark: u64) -> Result<Value, Value> {
+    let mut data = json!({"items":items,"watermark":watermark});
+    if let Some(next) = next {
+        data["next"] = json!(next);
+    }
+    Ok(json!({ "data": data }))
+}
+
+async fn export(
+    query: &[&str],
+    streams: Vec<Vec<Value>>,
+    pages: Vec<Result<Value, Value>>,
+) -> (std::process::Output, Vec<(String, Value)>) {
+    let mut args = vec!["session.log", "--param", "sessionID=ses_root"];
+    for parameter in query {
+        args.extend(["--param", *parameter]);
+    }
+    run(
+        &args,
+        Fixture {
+            api: true,
+            script: Some(LogScript {
+                streams: RefCell::new(streams.into()),
+                pages: RefCell::new(pages.into()),
+                stop_at: None,
+            }),
+            ..Default::default()
+        },
+        false,
+    )
+    .await
+}
+
+fn printed(result: &std::process::Output) -> Vec<Value> {
+    String::from_utf8(result.stdout.clone())
+        .unwrap()
+        .split_terminator("\n\n")
+        .map(|line| serde_json::from_str(line.strip_prefix("data: ").unwrap()).unwrap())
+        .collect()
+}
+
+fn queries(calls: &[(String, Value)], operation: &str) -> Vec<Value> {
+    calls
+        .iter()
+        .filter(|(name, _)| name == operation)
+        .map(|(_, request)| request["query"].clone())
+        .collect()
+}
+
+fn succeeded(result: &std::process::Output) {
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(0), "{error}");
+    assert!(error.is_empty(), "{error}");
+}
+
+fn failed(result: &std::process::Output, message: &str) {
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{error}");
+    assert!(error.contains(message), "{error}");
+}
+
+#[compio::test]
+async fn api_log_export_reads_the_rest_after_a_cut_before_or_after_a_large_event() {
+    let (first, large, third, fourth) = (
+        message(1, "first"),
+        large_message(2),
+        message(3, "third"),
+        message(4, "fourth"),
+    );
+    let (result, calls) = export(
+        &[],
+        vec![vec![first.clone()]],
+        vec![
+            log_page(&[&large], Some(2), 4),
+            log_page(&[&third, &fourth], None, 4),
+        ],
+    )
+    .await;
+    succeeded(&result);
+    let lines = printed(&result);
+    assert_eq!(
+        lines,
+        [
+            first,
+            large,
+            third.clone(),
+            fourth.clone(),
+            synced(ROOT, Some(4))
+        ]
+    );
+    assert_eq!(
+        queries(&calls, "session.log.read"),
+        [json!({"after":1,"limit":16}), json!({"after":2,"limit":16})]
+    );
+
+    let (result, calls) = export(
+        &["after=2"],
+        vec![vec![]],
+        vec![log_page(&[&third, &fourth], None, 4)],
+    )
+    .await;
+    succeeded(&result);
+    assert_eq!(printed(&result), [third, fourth, synced(ROOT, Some(4))]);
+    assert_eq!(
+        queries(&calls, "session.log.read"),
+        [json!({"after":2,"limit":16})]
+    );
+}
+
+#[compio::test]
+async fn api_log_follow_repeats_nothing_across_cuts_and_ends_when_a_round_brings_nothing() {
+    let (first, large, third, live) = (
+        message(1, "first"),
+        large_message(2),
+        message(3, "third"),
+        message(4, "live"),
+    );
+    let (result, calls) = export(
+        &["follow=true"],
+        vec![
+            vec![first.clone()],
+            vec![],
+            vec![synced(ROOT, Some(3)), live.clone()],
+            vec![synced(ROOT, Some(4))],
+        ],
+        vec![
+            log_page(&[&large], None, 2),
+            log_page(&[&third], None, 3),
+            log_page(&[], None, 4),
+            log_page(&[], None, 4),
+        ],
+    )
+    .await;
+    failed(&result, "stream ended without a complete replay");
+    assert_eq!(
+        printed(&result),
+        [first, large, third, synced(ROOT, Some(3)), live]
+    );
+    assert_eq!(
+        queries(&calls, "session.log"),
+        [
+            json!({"follow":true}),
+            json!({"follow":true,"after":2}),
+            json!({"follow":true,"after":3}),
+            json!({"follow":true,"after":4}),
+        ]
+    );
+}
+
+#[compio::test]
+async fn api_log_export_stops_when_the_source_epoch_changes() {
+    for follow in ["follow=false", "follow=true"] {
+        let first = message(1, "first");
+        let mut replaced = message(2, "another runtime");
+        replaced["sourceEpoch"] = json!("replaced-source");
+        let (result, calls) = export(
+            &[follow],
+            vec![vec![first.clone(), replaced]],
+            vec![log_page(&[], None, 2)],
+        )
+        .await;
+        failed(&result, "event source changed");
+        let lines = printed(&result);
+        assert!(lines.is_empty() || lines == [first], "{follow}: {lines:?}");
+        assert!(queries(&calls, "session.log.read").is_empty(), "{follow}");
+    }
+
+    let (first, mut replaced) = (message(1, "first"), message(2, "another runtime"));
+    replaced["sourceEpoch"] = json!("replaced-source");
+    let (result, _) = export(
+        &[],
+        vec![vec![first.clone()]],
+        vec![log_page(&[&replaced], None, 2)],
+    )
+    .await;
+    failed(
+        &result,
+        "The runtime restarted while the log was being read",
+    );
+    assert_eq!(printed(&result), [first]);
+}
+
+#[compio::test]
+async fn api_log_export_passes_excluded_events_and_refuses_a_page_that_does_not_advance() {
+    let sixth = message(6, "sixth");
+    let (result, calls) = export(
+        &["after=1"],
+        vec![vec![]],
+        vec![log_page(&[], Some(5), 9), log_page(&[&sixth], None, 9)],
+    )
+    .await;
+    succeeded(&result);
+    assert_eq!(printed(&result), [sixth.clone(), synced(ROOT, Some(9))]);
+    assert_eq!(
+        queries(&calls, "session.log.read"),
+        [json!({"after":1,"limit":16}), json!({"after":5,"limit":16})]
+    );
+
+    for (items, next) in [(vec![], 4), (vec![], 2), (vec![&sixth], 5)] {
+        let (result, calls) = export(
+            &["after=4"],
+            vec![vec![]],
+            vec![log_page(&items, Some(next), 9)],
+        )
+        .await;
+        failed(&result, "did not advance");
+        assert!(printed(&result).is_empty(), "next {next}");
+        assert_eq!(queries(&calls, "session.log.read").len(), 1, "next {next}");
+    }
+}
+
+#[compio::test]
+async fn api_log_export_fails_when_the_rest_cannot_be_read() {
+    for follow in ["follow=false", "follow=true"] {
+        let first = message(1, "first");
+        let (result, _) = export(
+            &[follow],
+            vec![vec![first.clone()]],
+            vec![Err(
+                json!({"_tag":"SessionNotFoundError","sessionID":ROOT,"message":"Session not found"}),
+            )],
+        )
+        .await;
+        failed(&result, "SessionNotFoundError");
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let printed: Value = stdout
+            .split("\n\n")
+            .next()
+            .and_then(|line| line.strip_prefix("data: "))
+            .and_then(|line| serde_json::from_str(line).ok())
+            .unwrap_or_else(|| panic!("{follow}: {stdout}"));
+        assert_eq!(printed, first, "{follow}");
+        assert!(!stdout.contains("log.synced"), "{follow}: {stdout}");
+    }
+}
+
+#[compio::test]
+async fn api_log_export_prints_nothing_from_a_page_with_a_foreign_or_unordered_event() {
+    let (first, second, third) = (
+        message(1, "first"),
+        message(2, "second"),
+        message(3, "third"),
+    );
+    let foreign = event(
+        CHILD,
+        3,
+        "session.text.ended",
+        json!({"assistantMessageID":"msg_fixture","ordinal":3,"text":"foreign"}),
+    );
+    for (items, refusal) in [
+        ([&second, &foreign], "another Session"),
+        ([&second, &second], "out of order"),
+        ([&third, &second], "out of order"),
+        ([&first, &second], "out of order"),
+    ] {
+        let (result, _) = export(
+            &[],
+            vec![vec![first.clone()]],
+            vec![log_page(&items, None, 3)],
+        )
+        .await;
+        failed(&result, refusal);
+        assert_eq!(printed(&result), std::slice::from_ref(&first), "{refusal}");
+    }
+}
+
+#[compio::test]
+async fn api_log_follow_prints_live_events_after_one_marker_until_it_is_stopped() {
+    let (first, second, third) = (
+        message(1, "first"),
+        message(2, "second"),
+        message(3, "third"),
+    );
+    let stream = vec![
+        first.clone(),
+        synced(ROOT, Some(1)),
+        second.clone(),
+        third.clone(),
+    ];
+    let (result, calls) = run(
+        &[
+            "session.log",
+            "--param",
+            "sessionID=ses_root",
+            "--param",
+            "follow=true",
+        ],
+        Fixture {
+            api: true,
+            script: Some(LogScript {
+                streams: RefCell::new(vec![stream].into()),
+                pages: RefCell::new(VecDeque::new()),
+                stop_at: Some(3),
+            }),
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    assert_eq!(result.status.code(), None, "the follower ended by itself");
+    assert_eq!(
+        printed(&result),
+        [first, synced(ROOT, Some(1)), second, third]
+    );
+    assert!(queries(&calls, "session.log.read").is_empty());
+}

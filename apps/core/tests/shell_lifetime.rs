@@ -332,6 +332,14 @@ async fn removal_settles_existing_waiters_as_killed_after_cleanup_and_publishes_
     shell.shutdown().await.unwrap();
 }
 
+fn host_process_ids() -> ycoding_core::session::autonomy::ExecutionMode {
+    if cfg!(target_os = "linux") {
+        ycoding_core::session::autonomy::ExecutionMode::FullAccess
+    } else {
+        ycoding_core::session::autonomy::ExecutionMode::Sandboxed
+    }
+}
+
 struct Escaped {
     marker: PathBuf,
     owned: std::sync::Mutex<Option<(i32, i32)>>,
@@ -553,7 +561,11 @@ async fn timeout_and_memory_enforcement_bound_the_drain_of_an_escaped_writer() {
         let created = shell
             .create(
                 &mut shell
-                    .prepare(input(&command, 0, memory.then_some(20)), &config)
+                    .prepare_with_execution(
+                        input(&command, 0, memory.then_some(20)),
+                        &config,
+                        host_process_ids(),
+                    )
                     .unwrap(),
             )
             .await
@@ -598,7 +610,11 @@ async fn a_normal_exit_cleans_up_group_members_before_settling_with_its_exit_cod
         marker.display()
     );
     let created = shell
-        .create(&mut shell.prepare(input(&command, 0, None), &config).unwrap())
+        .create(
+            &mut shell
+                .prepare_with_execution(input(&command, 0, None), &config, host_process_ids())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let group = created.pid.unwrap().get() as i32;
@@ -651,7 +667,11 @@ async fn a_normal_exit_retains_late_output_from_an_escaped_writer() {
         escaped.launch("sleep 0.3; printf late")
     );
     let created = shell
-        .create(&mut shell.prepare(input(&command, 0, None), &config).unwrap())
+        .create(
+            &mut shell
+                .prepare_with_execution(input(&command, 0, None), &config, host_process_ids())
+                .unwrap(),
+        )
         .await
         .unwrap();
     escaped.adopt(&created).await;
@@ -688,11 +708,16 @@ async fn timeout_during_a_normal_exit_drain_bounds_it_and_keeps_the_exit_status(
         escaped.launch("while :; do printf x; sleep 0.02; done")
     );
     let created = shell
-        .create(&mut shell.prepare(input(&command, 0, None), &config).unwrap())
+        .create(
+            &mut shell
+                .prepare_with_execution(input(&command, 0, None), &config, host_process_ids())
+                .unwrap(),
+        )
         .await
         .unwrap();
     escaped.adopt(&created).await;
     leader_exited(&created).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         shell.get(&created.id).await.unwrap().status,
         Status::Running
@@ -728,7 +753,11 @@ async fn removal_and_teardown_interrupt_a_pending_normal_exit_drain() {
             escaped.launch("while :; do printf x; sleep 0.02; done")
         );
         let created = shell
-            .create(&mut shell.prepare(input(&command, 0, None), &config).unwrap())
+            .create(
+                &mut shell
+                    .prepare_with_execution(input(&command, 0, None), &config, host_process_ids())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         escaped.adopt(&created).await;
@@ -901,7 +930,11 @@ async fn failed_ledger_record_joins_the_process_and_removes_its_capture() {
     );
     let result = ycoding_core::exec::timeout(
         Duration::from_secs(5),
-        shell.create(&mut shell.prepare(input(&command, 0, None), &config).unwrap()),
+        shell.create(
+            &mut shell
+                .prepare_with_execution(input(&command, 0, None), &config, host_process_ids())
+                .unwrap(),
+        ),
     )
     .await
     .unwrap();

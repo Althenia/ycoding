@@ -10,10 +10,15 @@ use crate::{
         },
     },
 };
+use futures_channel::mpsc;
+use futures_util::StreamExt;
 use maitake_sync::Mutex as AsyncMutex;
 use see::sync as watch;
 use serde_json::{Map, Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{
     JsonObject, JsonValue, LosslessString,
@@ -29,10 +34,43 @@ pub enum WatchError {
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const LAST_RETRY: Duration = Duration::from_secs(300);
 const PLUGIN_PAGE: u32 = 20;
+const FIRST_LIST_WAIT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+pub struct FirstWait(OnceLock<Instant>);
+
+impl FirstWait {
+    pub const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+#[derive(Clone)]
+pub struct Listing {
+    known: watch::Receiver<Option<bool>>,
+    complete: watch::Receiver<bool>,
+}
+
+impl Listing {
+    pub async fn wait(&self, first: &FirstWait) {
+        let deadline = *first.0.get_or_init(|| Instant::now() + FIRST_LIST_WAIT);
+        let mut known = self.known.clone();
+        let listed_before =
+            crate::exec::timeout(FIRST_LIST_WAIT, known.wait_for(|known| known.is_some()))
+                .await
+                .is_ok_and(|known| known.is_ok_and(|known| *known == Some(true)));
+        if listed_before {
+            return;
+        }
+        let mut complete = self.complete.clone();
+        let _ = crate::exec::timeout_at(deadline, complete.wait_for(|complete| *complete)).await;
+    }
+}
 
 pub struct ChatGptTools {
     task: TaskHandle<Result<(), WatchError>>,
     readiness: watch::Receiver<bool>,
+    known: watch::Receiver<Option<bool>>,
     service: Arc<Service>,
     reconciler: Arc<Reconciler>,
 }
@@ -46,18 +84,36 @@ struct Reconciler {
 
 impl ChatGptTools {
     pub fn start(service: Arc<Service>, registry: Arc<Registry>, policy: Arc<LeafPolicy>) -> Self {
-        let (ready, readiness) = watch::channel(false);
+        let enabled = service.enabled();
+        let (ready, readiness) = watch::channel(!enabled);
+        let (found, known) = watch::channel((!enabled).then_some(true));
         let reconciler = Arc::new(Reconciler {
             service: service.clone(),
             registry,
             policy,
             registration: AsyncMutex::new(None),
         });
+        reconciler.registry.set_connectors_pending(enabled);
         let runner = reconciler.clone();
         let task = crate::exec::spawn(async move {
+            if enabled {
+                let listed = match runner.service.known().await {
+                    Some((snapshot, listed)) => {
+                        runner
+                            .install(&snapshot)
+                            .await
+                            .map_err(WatchError::Registration)?;
+                        runner.registry.set_connectors_pending(!listed);
+                        listed
+                    }
+                    None => false,
+                };
+                let _ = found.send_replace(Some(listed));
+            }
             let mut delay = FIRST_RETRY;
             loop {
                 let outcome = runner.reconcile().await;
+                runner.registry.set_connectors_pending(false);
                 let _ = ready.send_replace(true);
                 if !outcome? {
                     return Ok(());
@@ -69,6 +125,7 @@ impl ChatGptTools {
         Self {
             task,
             readiness,
+            known,
             service,
             reconciler,
         }
@@ -76,6 +133,13 @@ impl ChatGptTools {
 
     pub fn readiness(&self) -> watch::Receiver<bool> {
         self.readiness.clone()
+    }
+
+    pub fn listing(&self) -> Listing {
+        Listing {
+            known: self.known.clone(),
+            complete: self.readiness.clone(),
+        }
     }
 
     pub async fn refresh(&self) -> Result<CatalogSnapshot, Error> {
@@ -107,7 +171,18 @@ impl Drop for ChatGptTools {
 
 impl Reconciler {
     async fn reconcile(self: &Arc<Self>) -> Result<bool, WatchError> {
-        let snapshot = match self.service.refresh().await {
+        let (progress, mut partial) = mpsc::unbounded();
+        let service = self.service.clone();
+        let loading = async move { service.reload(Some(&progress)).await };
+        let installing = async {
+            while let Some(snapshot) = partial.next().await {
+                self.install(&snapshot).await?;
+            }
+            Ok::<_, RegistrationError>(())
+        };
+        let (loaded, installed) = futures_util::future::join(loading, installing).await;
+        installed.map_err(WatchError::Registration)?;
+        let snapshot = match loaded {
             Ok(snapshot) => snapshot,
             Err(Error::Disabled) => CatalogSnapshot::default(),
             Err(error) => {

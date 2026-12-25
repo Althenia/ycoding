@@ -513,6 +513,7 @@ pub struct Invocation {
     pub mcp: Option<crate::connector::mcp::Access>,
     pub external: Option<ExternalAdmission>,
     pub cancelled: Arc<AtomicBool>,
+    pub older_peer: bool,
 }
 
 #[derive(Clone)]
@@ -547,6 +548,14 @@ impl ExternalAdmission {
 }
 
 impl Invocation {
+    pub fn additions(&self, asked: Option<bool>) -> bool {
+        if self.remote {
+            asked == Some(true)
+        } else {
+            !self.older_peer
+        }
+    }
+
     pub fn core(&self) -> Result<&crate::services::Core, Failure> {
         self.environment
             .services
@@ -979,6 +988,7 @@ struct Entry {
 pub struct Dispatcher {
     entries: BTreeMap<u32, Entry>,
     local_invocations: Option<InvocationObserver>,
+    older_peers: std::sync::Mutex<std::collections::HashSet<String>>,
     #[cfg(test)]
     local_admissions: Option<InvocationObserver>,
 }
@@ -1000,9 +1010,39 @@ impl Dispatcher {
                 })
                 .collect(),
             local_invocations: None,
+            older_peers: Default::default(),
             #[cfg(test)]
             local_admissions: None,
         }
+    }
+
+    pub fn greeted(&self, connection_id: &str, contract_digest: &[u8]) -> bool {
+        let digest = contract_digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let older = digest != ycoding_protocol::CONTRACT_DIGEST;
+        let mut peers = self.older_peers.lock().unwrap_or_else(|e| e.into_inner());
+        if older {
+            peers.insert(connection_id.to_owned());
+        } else {
+            peers.remove(connection_id);
+        }
+        older
+    }
+
+    pub fn forget_peer(&self, connection_id: &str) {
+        self.older_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(connection_id);
+    }
+
+    fn older_peer(&self, connection_id: &str) -> bool {
+        self.older_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(connection_id)
     }
 
     pub fn observe_local_invocations(
@@ -1228,6 +1268,7 @@ impl Dispatcher {
         if let Some(observer) = &self.local_admissions {
             observer(&request);
         }
+        let older_peer = self.older_peer(&connection_id);
         let outcome = run(
             entry,
             environment,
@@ -1237,6 +1278,7 @@ impl Dispatcher {
             None,
             None,
             Arc::new(AtomicBool::new(false)),
+            older_peer,
         )
         .await;
         if let Some(log) = admission_log {
@@ -1268,6 +1310,7 @@ impl Dispatcher {
             None,
             Some(external),
             Arc::new(AtomicBool::new(false)),
+            false,
         )
         .await;
         Some(settle(&entry.descriptor, request_id, outcome))
@@ -1363,6 +1406,7 @@ impl Dispatcher {
                     || Arc::new(AtomicBool::new(false)),
                     |access| access.cancellation(),
                 );
+                let older_peer = self.older_peer(&connection_id);
                 run(
                     entry,
                     environment,
@@ -1372,6 +1416,7 @@ impl Dispatcher {
                     mcp,
                     None,
                     cancelled,
+                    older_peer,
                 )
                 .await
             }
@@ -1472,6 +1517,7 @@ async fn run(
     mcp: Option<crate::connector::mcp::Access>,
     external: Option<ExternalAdmission>,
     cancelled: Arc<AtomicBool>,
+    older_peer: bool,
 ) -> Result<Body, Failure> {
     match &entry.authorize {
         Authorizer::Default => {
@@ -1500,6 +1546,7 @@ async fn run(
             mcp,
             external,
             cancelled,
+            older_peer,
         },
         request.payload,
     )

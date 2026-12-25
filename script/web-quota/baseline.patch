@@ -1,0 +1,882 @@
+--- a/apps/moq/src/compio_qmux.rs
++++ b/apps/moq/src/compio_qmux.rs
+@@ -30,10 +30,10 @@
+     pin::Pin,
+     sync::{
+         Arc, Mutex,
+-        atomic::{AtomicU64, AtomicUsize, Ordering},
++        atomic::{AtomicUsize, Ordering},
+     },
+     task::{Context, Poll, Waker},
+-    time::{Duration, Instant},
++    time::Duration,
+ };
+
+ pub const SUBPROTOCOL: &str = "qmux-01.moqt-16";
+@@ -75,8 +75,6 @@
+ const STREAM_FLAG_FIN: u8 = 0x01;
+ const STREAM_FLAG_LEN: u8 = 0x02;
+ const STREAM_FLAG_OFF: u8 = 0x04;
+-
+-type Timer = (Instant, Pin<Box<dyn Future<Output = ()>>>);
+
+ const PARAM_INITIAL_MAX_DATA: u64 = 0x04;
+ const PARAM_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL: u64 = 0x05;
+@@ -232,10 +230,6 @@
+         Self { inner }
+     }
+
+-    pub(crate) fn pace(&self) -> Arc<LinkPace> {
+-        Arc::clone(&self.inner.pace)
+-    }
+-
+     pub fn side(&self) -> Side {
+         self.inner.side
+     }
+@@ -801,46 +795,10 @@
+     }
+ }
+
+-#[derive(Default)]
+-pub(crate) struct LinkPace {
+-    record_interval_ms: AtomicU64,
+-    keepalive_interval_ms: AtomicU64,
+-    keepalive_timeout_ms: AtomicU64,
+-}
+-
+-impl LinkPace {
+-    pub(crate) fn set_record_interval(&self, interval: Duration) {
+-        self.record_interval_ms
+-            .store(interval.as_millis() as u64, Ordering::Release);
+-    }
+-
+-    pub(crate) fn set_keepalive(&self, interval: Duration, timeout: Duration) {
+-        self.keepalive_timeout_ms
+-            .store(timeout.as_millis() as u64, Ordering::Release);
+-        self.keepalive_interval_ms
+-            .store(interval.as_millis() as u64, Ordering::Release);
+-    }
+-
+-    fn record_interval(&self) -> Duration {
+-        Duration::from_millis(self.record_interval_ms.load(Ordering::Acquire))
+-    }
+-
+-    fn keepalive(&self) -> Option<(Duration, Duration)> {
+-        let interval = self.keepalive_interval_ms.load(Ordering::Acquire);
+-        (interval > 0).then(|| {
+-            (
+-                Duration::from_millis(interval),
+-                Duration::from_millis(self.keepalive_timeout_ms.load(Ordering::Acquire)),
+-            )
+-        })
+-    }
+-}
+-
+ struct QmuxInner {
+     side: Side,
+     active_handles: AtomicUsize,
+     state: Mutex<State>,
+-    pace: Arc<LinkPace>,
+ }
+
+ impl QmuxInner {
+@@ -851,7 +809,6 @@
+             side,
+             active_handles: AtomicUsize::new(1),
+             state: Mutex::new(state),
+-            pace: Arc::default(),
+         }
+     }
+
+@@ -1873,21 +1830,6 @@
+         best.map(|(.., std::cmp::Reverse(id))| id)
+     }
+
+-    fn holds_full_record(&self) -> bool {
+-        let control: usize = self.control_out.iter().map(Bytes::len).sum();
+-        let room = self.peer_max_data.saturating_sub(self.conn_sent_data) as usize;
+-        let streams: usize = self
+-            .send_streams
+-            .values()
+-            .filter(|stream| stream.send_reset.is_none())
+-            .map(|stream| {
+-                let window = stream.send_max_data.saturating_sub(stream.send_offset) as usize;
+-                stream.queued_bytes.min(window)
+-            })
+-            .sum();
+-        control + streams.min(room) >= MAX_RECORD_BYTES / 2
+-    }
+-
+     fn has_outgoing_work(&self) -> bool {
+         if !self.control_out.is_empty() {
+             return true;
+@@ -1913,10 +1855,6 @@
+ {
+     let mut pending_send: Option<Bytes> = None;
+     let mut needs_flush = false;
+-    let mut last_record: Option<Instant> = None;
+-    let mut last_ping = Instant::now();
+-    let mut unanswered_ping: Option<Instant> = None;
+-    let mut timer: Option<Timer> = None;
+
+     let exit = poll_fn(|cx: &mut Context<'_>| {
+         let mut incoming_count = 0usize;
+@@ -1924,7 +1862,6 @@
+             match ws.as_mut().poll_next(cx) {
+                 Poll::Ready(Some(Ok(message))) => {
+                     incoming_count += 1;
+-                    unanswered_ping = None;
+                     match message {
+                         Message::Binary(bytes) => {
+                             let mut state = inner.state.lock().unwrap();
+@@ -1988,55 +1925,10 @@
+             }
+         }
+
+-        let now = Instant::now();
+-        let spacing = inner.pace.record_interval();
+-        let mut due: Option<Instant> = None;
+-        if let Some((interval, timeout)) = inner.pace.keepalive() {
+-            if unanswered_ping.is_some_and(|sent| now >= sent + timeout) {
+-                inner.state.lock().unwrap().fail(QmuxError::Closed);
+-                return Poll::Ready(DriverExit::TransportError);
+-            }
+-            if unanswered_ping.is_none() && now >= last_ping + interval {
+-                match ws.as_mut().poll_ready(cx) {
+-                    Poll::Ready(Ok(())) => {
+-                        if let Err(error) = ws.as_mut().start_send(Message::Ping(Bytes::new())) {
+-                            let mut state = inner.state.lock().unwrap();
+-                            state.fail(QmuxError::WebSocket(error.to_string()));
+-                            return Poll::Ready(DriverExit::TransportError);
+-                        }
+-                        last_ping = now;
+-                        unanswered_ping = Some(now);
+-                        needs_flush = true;
+-                    }
+-                    Poll::Ready(Err(error)) => {
+-                        let mut state = inner.state.lock().unwrap();
+-                        state.fail(QmuxError::WebSocket(error.to_string()));
+-                        return Poll::Ready(DriverExit::TransportError);
+-                    }
+-                    Poll::Pending => {}
+-                }
+-            }
+-            due = Some(unanswered_ping.map_or(last_ping + interval, |sent| sent + timeout))
+-                .filter(|at| *at > now);
+-        }
+-
+         let mut sent_count = 0usize;
+         while sent_count < POLL_BATCH_LIMIT {
+             if pending_send.is_none() {
+                 let mut state = inner.state.lock().unwrap();
+-                let held_until = last_record
+-                    .filter(|_| !spacing.is_zero())
+-                    .map(|sent| sent + spacing)
+-                    .filter(|at| *at > Instant::now());
+-                if let Some(at) = held_until
+-                    && !state.holds_full_record()
+-                {
+-                    state.driver_waker = Some(cx.waker().clone());
+-                    if state.has_outgoing_work() {
+-                        due = Some(due.map_or(at, |other| other.min(at)));
+-                    }
+-                    break;
+-                }
+                 pending_send = state.build_next_record();
+                 if pending_send.is_none() {
+                     state.driver_waker = Some(cx.waker().clone());
+@@ -2051,7 +1943,6 @@
+                         state.fail(QmuxError::WebSocket(error.to_string()));
+                         return Poll::Ready(DriverExit::TransportError);
+                     }
+-                    last_record = Some(Instant::now());
+                     needs_flush = true;
+                     sent_count += 1;
+                 }
+@@ -2097,23 +1988,6 @@
+                 || (sent_count == POLL_BATCH_LIMIT && state.has_outgoing_work())
+         };
+
+-        match due {
+-            None => timer = None,
+-            Some(at) => {
+-                if timer.as_ref().is_none_or(|(armed, _)| *armed != at) {
+-                    let wait = at.saturating_duration_since(Instant::now());
+-                    timer = Some((at, Box::pin(compio::time::sleep(wait))));
+-                }
+-                if timer
+-                    .as_mut()
+-                    .is_some_and(|(_, sleep)| sleep.as_mut().poll(cx).is_ready())
+-                {
+-                    timer = None;
+-                    cx.waker().wake_by_ref();
+-                }
+-            }
+-        }
+-
+         if more_work {
+             cx.waker().wake_by_ref();
+         }
+@@ -2125,13 +1999,6 @@
+         DriverExit::LocalClose { code, reason } => {
+             if let Some(record) = pending_send.take() {
+                 let _ = ws.send(Message::Binary(record)).await;
+-            }
+-            for _ in 0..POLL_BATCH_LIMIT {
+-                let next = inner.state.lock().unwrap().build_next_record();
+-                let Some(record) = next else { break };
+-                if ws.send(Message::Binary(record)).await.is_err() {
+-                    break;
+-                }
+             }
+             let close_frame = encode_connection_close_app(u64::from(code), &reason);
+             let _ = ws.send(Message::Binary(close_frame)).await;
+--- a/apps/moq/src/lib.rs
++++ b/apps/moq/src/lib.rs
+@@ -202,25 +202,11 @@
+     reap: async_channel::Sender<()>,
+     close: Option<oneshot::Sender<(u16, String, oneshot::Sender<()>)>>,
+     task: Option<JoinHandle<()>>,
+-    pace: Option<std::sync::Arc<compio_qmux::LinkPace>>,
+ }
+
+ impl Carrier {
+     pub fn mapping(&self) -> Mapping {
+         self.mapping
+-    }
+-
+-    /// At most one partly filled WebSocket message per interval; zero writes at once.
+-    pub fn set_record_interval(&self, interval: std::time::Duration) {
+-        if let Some(pace) = &self.pace {
+-            pace.set_record_interval(interval);
+-        }
+-    }
+-
+-    pub fn set_keepalive(&self, interval: std::time::Duration, timeout: std::time::Duration) {
+-        if let Some(pace) = &self.pace {
+-            pace.set_keepalive(interval, timeout);
+-        }
+     }
+
+     pub fn send(&self, frame: impl Into<Bytes>) -> bool {
+--- a/apps/moq/src/session.rs
++++ b/apps/moq/src/session.rs
+@@ -321,7 +321,6 @@
+         reap,
+         close: Some(close),
+         task: Some(task),
+-        pace: None,
+     }
+ }
+
+--- a/apps/moq/src/websocket.rs
++++ b/apps/moq/src/websocket.rs
+@@ -45,11 +45,8 @@
+     options: Options,
+ ) -> Result<Carrier, Error> {
+     let session = dial_qmux_request(request).await.map_err(map_qmux_error)?;
+-    let pace = session.pace();
+     let control = session::client_setup(&session, None).await?;
+-    let mut carrier = session::initiate(session, control, options).await?;
+-    carrier.pace = Some(pace);
+-    Ok(carrier)
++    session::initiate(session, control, options).await
+ }
+
+ fn map_qmux_error(error: QmuxError) -> Error {
+--- a/apps/protocol/src/connection/mod.rs
++++ b/apps/protocol/src/connection/mod.rs
+@@ -13,7 +13,7 @@
+     fn release(&self, bytes: u64);
+ }
+ pub const PONG_TIMEOUT_MS: u64 = 5_000;
+-pub const RELAY_PONG_TIMEOUT_MS: u64 = 15_000;
++pub const RELAY_PONG_TIMEOUT_MS: u64 = 1_500;
+
+ pub use state::{
+     Close, Config, Connection, Decision, Direction, EventMetadata, Incoming, Outcome,
+--- a/apps/protocol/src/connection/state.rs
++++ b/apps/protocol/src/connection/state.rs
+@@ -3811,15 +3811,6 @@
+             })
+     }
+
+-    pub fn set_pacing(&mut self, ping_interval_ms: u64, interactive_coalesce_ms: u64) {
+-        self.config.budgets.ping_interval_ms = ping_interval_ms;
+-        self.config.budgets.interactive_coalesce_ms = interactive_coalesce_ms;
+-    }
+-
+-    pub fn has_relay_interest(&self) -> bool {
+-        !self.relay_clients.is_empty()
+-    }
+-
+     pub fn set_pong_timeout_ms(&mut self, timeout: u64) {
+         self.pong_timeout_ms = timeout.max(1).min(self.config.budgets.delivery_timeout_ms);
+     }
+--- a/apps/runtime/src/connector/events.rs
++++ b/apps/runtime/src/connector/events.rs
+@@ -278,14 +278,10 @@
+         operation_id: u32,
+     ) -> Result<Vec<Start>, Error> {
+         let named = snapshot.session_ids.clone();
+-        let observed = self.observed();
+         let delta = self
+             .machine
+             .update_relay_interests(snapshot, self.now())
+             .map_err(super::protocol_error)?;
+-        if !observed && self.observed() {
+-            self.notification_watched();
+-        }
+         for session in delta.removed {
+             self.events.discard_pending(&session);
+             self.events.observed_reads.remove(&session);
+@@ -1335,10 +1331,6 @@
+             track_stop,
+             dynamic_tracks: crate::tracks::DynamicTracks::default(),
+             bound_tracks: BTreeMap::new(),
+-            presence_reported: false,
+-            hidden: false,
+-            index_watchers: Default::default(),
+-            watched_budgets: Default::default(),
+         };
+         driver.events.observer = Some(
+             feed.subscribe_with_watermark(Scope::Global, None, || {})
+--- a/apps/runtime/src/connector/notifications.rs
++++ b/apps/runtime/src/connector/notifications.rs
+@@ -74,13 +74,9 @@
+
+ pub(super) const COORDINATION_TYPES: &[&str] = &["coordination.updated"];
+
+-const ACTIVITY_SPACING: Duration = Duration::from_secs(1);
+-const UNOBSERVED_STATUS_SPACING: Duration = Duration::from_secs(30);
+-
+ pub(super) struct Notifications {
+     pub(super) older_peer: bool,
+     last_status: Option<v5::Status>,
+-    status_sent: Option<Instant>,
+     activity_changed: bool,
+     due: Option<Instant>,
+     status_read: Option<TaskHandle<Result<v5::Status, Error>>>,
+@@ -115,7 +111,6 @@
+         Self {
+             older_peer: false,
+             last_status: None,
+-            status_sent: None,
+             activity_changed: false,
+             due: Some(Instant::now()),
+             status_read: None,
+@@ -282,17 +277,11 @@
+     })
+ }
+
+-fn needs_someone(last: &v5::Status, next: &v5::Status) -> bool {
+-    last.attention != next.attention
+-        || last.details != next.details
+-        || last.failed != next.failed
+-        || last.lost != next.lost
+-}
+-
+ impl Driver {
+     pub(super) fn notification_event(&mut self, item: &Item) {
+-        let soon = Instant::now() + Duration::from_millis(250);
+-        self.notifications.due = Some(self.notifications.due.map_or(soon, |due| due.min(soon)));
++        self.notifications
++            .due
++            .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+         if let Payload::Durable(event) = &item.payload
+             && let Some(name) = event.type_.as_str()
+             && [
+@@ -324,10 +313,6 @@
+         }
+     }
+
+-    pub(super) fn notification_watched(&mut self) {
+-        self.notifications.due = Some(Instant::now());
+-    }
+-
+     pub(super) fn notification_gap(&mut self) {
+         self.notifications.activity_changed = true;
+         self.notifications.due = Some(Instant::now());
+@@ -338,34 +323,10 @@
+         match finished {
+             Finished::Status(result) => match result {
+                 Ok(status) => {
+-                    let observed = self.observed();
+-                    let repeated = self.notifications.last_status.as_ref() == Some(&status);
+-                    if repeated
+-                        && (!observed
+-                            || !self.notifications.activity_changed
+-                            || status.running.is_empty())
++                    if self.notifications.last_status.as_ref() == Some(&status)
++                        && (!self.notifications.activity_changed || status.running.is_empty())
+                     {
+                         self.notifications.activity_changed = false;
+-                        return;
+-                    }
+-                    let spacing = if repeated {
+-                        Some(ACTIVITY_SPACING)
+-                    } else if !observed
+-                        && self
+-                            .notifications
+-                            .last_status
+-                            .as_ref()
+-                            .is_some_and(|last| !needs_someone(last, &status))
+-                    {
+-                        Some(UNOBSERVED_STATUS_SPACING)
+-                    } else {
+-                        None
+-                    };
+-                    let next = spacing
+-                        .zip(self.notifications.status_sent)
+-                        .map(|(spacing, sent)| sent + spacing);
+-                    if let Some(next) = next.filter(|next| *next > Instant::now()) {
+-                        self.notifications.due = Some(next);
+                         return;
+                     }
+                     if let Err(error) = self.notification(v5::control::Kind::Status(status.clone()))
+@@ -376,7 +337,6 @@
+                             .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+                     } else {
+                         self.notifications.activity_changed = false;
+-                        self.notifications.status_sent = Some(Instant::now());
+                         self.notifications.last_status = Some(status);
+                     }
+                 }
+--- a/apps/runtime/src/connector/transport.rs
++++ b/apps/runtime/src/connector/transport.rs
+@@ -44,7 +44,6 @@
+     pub reconnect_max: Duration,
+     pub reconnect_reset_after: Duration,
+     pub conflict_delay: Duration,
+-    pub link_silence: Duration,
+     pub read_bound: Duration,
+     renewal_backoff_initial: Duration,
+     renewal_backoff_max: Duration,
+@@ -59,9 +58,6 @@
+             reconnect_max: Duration::from_secs(2),
+             reconnect_reset_after: Duration::from_secs(60),
+             conflict_delay: Duration::from_secs(60),
+-            link_silence: Duration::from_millis(
+-                ycoding_protocol::connection::RELAY_PONG_TIMEOUT_MS,
+-            ),
+             read_bound: crate::liveness::STALL_BOUND,
+             renewal_backoff_initial: Duration::from_secs(2),
+             renewal_backoff_max: Duration::from_secs(30),
+@@ -160,7 +156,6 @@
+     let mut attempt = 0u32;
+     let mut starts = 0u64;
+     let mut lost = None;
+-    let mut own_leg_ended: Option<Instant> = None;
+     let mut lease = None;
+     let mut monitor = None;
+     let mut tasks = DispatchTasks {
+@@ -373,11 +368,6 @@
+             continue;
+         }
+         let is_conflict = result == Err(Error::Conflict);
+-        if established_ms.is_some() && !is_conflict {
+-            own_leg_ended = Some(Instant::now());
+-        }
+-        let held_by_own_leg =
+-            is_conflict && own_leg_ended.is_some_and(|ended| ended.elapsed() < OWN_LEG_HELD);
+         let cooldown = settings.credentials.cooldown();
+         let is_rate_limited = cooldown.is_some_and(|c| c.rate_limited)
+             || matches!(
+@@ -416,12 +406,7 @@
+         if sleep_jumped {
+             attempt = 0;
+         }
+-        let (base_delay, message) = if held_by_own_leg {
+-            (
+-                OWN_LEG_RETRY.min(settings.conflict_delay),
+-                "Waiting for the relay to release the previous connection; retrying.",
+-            )
+-        } else if is_conflict {
++        let (base_delay, message) = if is_conflict {
+             (
+                 settings.conflict_delay,
+                 "Another connector is online for this device. Close that connection or wait for it to expire; retrying.",
+@@ -586,13 +571,7 @@
+     Ok(())
+ }
+
+-const INVALIDATION_WINDOW: Duration = Duration::from_secs(1);
+-const UNOBSERVED_INVALIDATION_WINDOW: Duration = Duration::from_secs(30);
+-const APP_PING_INTERVAL_MS: u64 = 10_000;
+-const LINK_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+-const OWN_LEG_HELD: Duration = Duration::from_secs(45);
+-const OWN_LEG_RETRY: Duration = Duration::from_secs(3);
+-const RELAY_COALESCE_MS: u64 = 100;
++const INVALIDATION_WINDOW: Duration = Duration::from_millis(250);
+
+ const QUOTA_REFRESH: Duration = Duration::from_secs(60);
+
+@@ -681,10 +660,6 @@
+     track_stop: watch::Sender<bool>,
+     dynamic_tracks: crate::tracks::DynamicTracks,
+     bound_tracks: BTreeMap<String, TrackPublisher>,
+-    presence_reported: bool,
+-    hidden: bool,
+-    index_watchers: std::sync::Arc<()>,
+-    watched_budgets: ycoding_protocol::connection::Budgets,
+ }
+
+ type ConnectionEnd = (&'static str, Option<u16>, String);
+@@ -978,7 +953,6 @@
+             }
+         })
+         .inspect_err(|error| startup_failure(*error, StartupStage::Socket))?;
+-    carrier.set_keepalive(LINK_KEEPALIVE_INTERVAL, settings.link_silence);
+     if !control.current(intent.generation) {
+         return Err(local_fault("intent_changed"));
+     }
+@@ -987,19 +961,6 @@
+         carrier.take_track_requests()
+     } else {
+         None
+-    };
+-    let watched_budgets = ycoding_protocol::connection::Budgets {
+-        ping_interval_ms: environment
+-            .services
+-            .budgets
+-            .ping_interval_ms
+-            .min(APP_PING_INTERVAL_MS),
+-        interactive_coalesce_ms: environment
+-            .services
+-            .budgets
+-            .interactive_coalesce_ms
+-            .max(RELAY_COALESCE_MS),
+-        ..environment.services.budgets.clone()
+     };
+     let mut machine = Connection::new(
+         Config {
+@@ -1007,7 +968,10 @@
+             peer_role: v5::PeerRole::Relay,
+             source_epoch: environment.services.identity.source_epoch.clone(),
+             connection_epoch: String::new(),
+-            budgets: watched_budgets.clone(),
++            budgets: ycoding_protocol::connection::Budgets {
++                ping_interval_ms: environment.services.budgets.ping_interval_ms.min(1_000),
++                ..environment.services.budgets.clone()
++            },
+             authorized_sessions: BTreeSet::new(),
+             authorized_workspaces: BTreeSet::new(),
+             reservation: None,
+@@ -1022,7 +986,7 @@
+         0,
+     )
+     .map_err(|_| Error::Setup)?;
+-    machine.set_pong_timeout_ms(settings.link_silence.as_millis() as u64);
++    machine.set_pong_timeout_ms(ycoding_protocol::connection::RELAY_PONG_TIMEOUT_MS);
+     let (track_stop, _) = watch::channel(false);
+     let dynamic_tracks = crate::tracks::DynamicTracks::new(tasks.pacing.wake.clone());
+     dynamic_tracks.bind(&mut machine);
+@@ -1042,10 +1006,6 @@
+         notifications: notifications::Notifications::new(),
+         track_stop,
+         dynamic_tracks,
+-        presence_reported: tracks,
+-        hidden: false,
+-        index_watchers: Default::default(),
+-        watched_budgets,
+         bound_tracks: BTreeMap::new(),
+     };
+     let wake = tasks.pacing.wake.clone();
+@@ -1110,12 +1070,6 @@
+             .pong_overdue(driver.now())
+             .then(|| carrier.try_recv())
+             .flatten();
+-        let spacing = driver.pace();
+-        carrier.set_record_interval(if driver.established && !core.voice_media.active() {
+-            spacing
+-        } else {
+-            Duration::ZERO
+-        });
+         let event = 'event: {
+             if let Some(incoming) = queued {
+                 break 'event Event::Incoming(incoming);
+@@ -1177,7 +1131,7 @@
+                     invalidation_pending = false;
+                     due_invalidation.get_or_insert_with(Instant::now);
+                 }
+-                let spaced = invalidated_at.map(|at| at + driver.invalidation_window());
++                let spaced = invalidated_at.map(|at| at + INVALIDATION_WINDOW);
+                 if due_invalidation
+                     .is_some_and(|due| spaced.map_or(due, |next| due.max(next)) <= Instant::now())
+                 {
+@@ -1259,8 +1213,7 @@
+                 Some(ready_by)
+             };
+             if let Some(due) = due_invalidation {
+-                let due =
+-                    invalidated_at.map_or(due, |at| due.max(at + driver.invalidation_window()));
++                let due = invalidated_at.map_or(due, |at| due.max(at + INVALIDATION_WINDOW));
+                 deadline = Some(deadline.map_or(due, |value| value.min(due)));
+             }
+             for due in [
+@@ -1820,9 +1773,7 @@
+                             }
+                             Decision::Control(received) => {
+                                 match received.kind {
+-                                    Some(v5::control::Kind::Priority(priority)) => {
+-                                        driver.relay_priority(priority.mode)
+-                                    }
++                                    Some(v5::control::Kind::Priority(_)) => {}
+                                     Some(v5::control::Kind::SubscriptionSnapshot(snapshot)) => {
+                                         let operation_id = dispatcher
+                                             .operation_id("event.subscribe")
+@@ -2449,39 +2400,6 @@
+         Ok(())
+     }
+
+-    pub(super) fn observed(&self) -> bool {
+-        !self.hidden
+-            && (!self.presence_reported
+-                || std::sync::Arc::strong_count(&self.index_watchers) > 1
+-                || self.machine.has_relay_interest())
+-    }
+-
+-    fn relay_priority(&mut self, mode: i32) {
+-        self.hidden = mode == v5::PriorityMode::Background as i32;
+-        if !self.hidden {
+-            self.notification_watched();
+-        }
+-    }
+-
+-    fn pace(&mut self) -> Duration {
+-        let coalesce = if self.observed() {
+-            self.watched_budgets.interactive_coalesce_ms
+-        } else {
+-            self.watched_budgets.background_coalesce_ms
+-        };
+-        self.machine
+-            .set_pacing(self.watched_budgets.ping_interval_ms, coalesce);
+-        Duration::from_millis(coalesce)
+-    }
+-
+-    fn invalidation_window(&self) -> Duration {
+-        if self.observed() {
+-            INVALIDATION_WINDOW
+-        } else {
+-            UNOBSERVED_INVALIDATION_WINDOW
+-        }
+-    }
+-
+     fn handle_track_request(&mut self, request: TrackRequest, core: &crate::Core) {
+         if !self.established {
+             request.reject(REQUEST_ERROR_UNAUTHORIZED, "connection not established");
+@@ -2505,20 +2423,14 @@
+         match track {
+             crate::tracks::TrackName::Index => {
+                 let publisher = request.accept(1);
+-                self.notification_watched();
+-                let watcher = self.index_watchers.clone();
+-                spawn_read_stream(async move {
+-                    crate::tracks::run_index_track(
+-                        publisher,
+-                        core,
+-                        epoch,
+-                        source_epoch,
+-                        true,
+-                        stop,
+-                    )
+-                    .await;
+-                    drop(watcher);
+-                })
++                spawn_read_stream(crate::tracks::run_index_track(
++                    publisher,
++                    core,
++                    epoch,
++                    source_epoch,
++                    true,
++                    stop,
++                ))
+                 .detach();
+             }
+             crate::tracks::TrackName::SessionLive(session_id) => {
+@@ -2959,10 +2871,6 @@
+                 track_stop: watch::channel(false).0,
+                 dynamic_tracks: crate::tracks::DynamicTracks::default(),
+                 bound_tracks: BTreeMap::new(),
+-                presence_reported: false,
+-                hidden: false,
+-                index_watchers: Default::default(),
+-                watched_budgets: Default::default(),
+             };
+             let mut carrier = crate::wire_trace::departed_peer::carrier().await;
+             progress.send(()).unwrap();
+--- a/apps/runtime/src/voice_media.rs
++++ b/apps/runtime/src/voice_media.rs
+@@ -34,17 +34,6 @@
+ pub(crate) struct Registry {
+     handler: OnceLock<Arc<dyn VoiceHandler>>,
+     epochs: Mutex<Epochs>,
+-}
+-
+-impl Registry {
+-    pub(crate) fn active(&self) -> bool {
+-        !self
+-            .epochs
+-            .lock()
+-            .unwrap_or_else(PoisonError::into_inner)
+-            .active
+-            .is_empty()
+-    }
+ }
+
+ impl Core {
+--- a/apps/shared/src/remote/transport.ts
++++ b/apps/shared/src/remote/transport.ts
+@@ -500,7 +500,7 @@
+   const connection = browser && typeof browser === "object" && "connection" in browser ? browser.connection : undefined
+   const networkChanges = connection instanceof EventTarget ? connection : undefined
+   const offline = () => browser && typeof browser === "object" && "onLine" in browser && browser.onLine === false
+-  const pingInterval = () => options.pingIntervalMs ?? (visibility?.hidden ? 20_000 : 5_000)
++  const pingInterval = () => options.pingIntervalMs ?? (visibility?.hidden ? 20_000 : 1_000)
+   const pongTimeout = options.pongTimeoutMs ?? 1_000
+   let current: RemoteTransportStatus = { kind: "idle" }
+   let owner: Owner | undefined
+@@ -1340,16 +1340,6 @@
+     }, Math.max(0, Math.min(pongTimeout, deadline - now())))
+     value.cancelProbe = cancel
+   }
+-  const probeQuietLink = (value: Owner) => {
+-    if (!currentOwner(value) || visibility?.hidden || value.ping) return false
+-    const threshold = Math.min(1_000, Math.floor(pingInterval() / 4))
+-    const at = now()
+-    if (at - value.lastInboundAt < threshold) return false
+-    if (value.lastWakeProbeAt !== undefined && at - value.lastWakeProbeAt < threshold) return false
+-    value.lastWakeProbeAt = at
+-    process(value, value.connection.probeNow(at))
+-    return true
+-  }
+   const followVisibility = () => {
+     const value = owner
+     if (value && currentOwner(value)) value.connection.setIdlePingInterval(pingInterval())
+@@ -1381,11 +1371,19 @@
+       advance(value)
+       if (!currentOwner(value)) return
+       if (!value.ping) {
+-        if (!probeQuietLink(value)) return
+-        pump(value)
+-        if (!currentOwner(value)) return
+-        const refreshed: Owner = value
+-        if (refreshed.ping && event) refreshed.ping.restored = true
++        const wakeThresholdMs = Math.min(1_000, Math.floor(pingInterval() / 4))
++        const at = now()
++        if (
++          at - value.lastInboundAt >= wakeThresholdMs &&
++          (value.lastWakeProbeAt === undefined || at - value.lastWakeProbeAt >= wakeThresholdMs)
++        ) {
++          value.lastWakeProbeAt = at
++          process(value, value.connection.probeNow(at))
++          pump(value)
++          if (!currentOwner(value)) return
++          const refreshed: Owner = value
++          if (refreshed.ping && event) refreshed.ping.restored = true
++        }
+         return
+       }
+       if (value.cancelProbe && (!event || value.ping.restored)) return
+@@ -2295,7 +2293,6 @@
+           }
+         }
+       }
+-      probeQuietLink(value)
+       if (!deferPump) pump(value)
+     })
+   }
+--- a/infra/cloudflare/src/relay/binary-core.ts
++++ b/infra/cloudflare/src/relay/binary-core.ts
+@@ -31,8 +31,6 @@
+   Streaming,
+   WireLimit,
+   SubscriptionSnapshotSchema,
+-  PrioritySchema,
+-  PriorityMode,
+   StreamEndSchema,
+   event_subscribe_RequestSchema,
+   event_subscribe_ResultSchema,
+@@ -157,8 +155,6 @@
+   readonly mode?: MoqActiveMode
+   readonly seenAt: number
+   readonly notices: boolean
+-  readonly hidden?: boolean
+-  readonly toldHidden?: boolean
+   readonly subscriptions: [string, Peer["subscriptions"] extends Map<string, infer V> ? V : never][]
+   readonly connection: ConnectionSnapshot
+ }
+@@ -307,8 +303,6 @@
+   seenAt: number
+   attachedAt: number
+   notices: boolean
+-  hidden?: boolean
+-  toldHidden?: boolean
+   requests: Map<string, Admission>
+   subscriptions: Map<string, PeerSubscription>
+   outgoingBulk: Set<string>
+@@ -1067,25 +1061,6 @@
+       budget.release(RelayLimits.forwardingMetadataBytes)
+     }
+   }
+-  function tellAgentVisibility() {
+-    const current = agent
+-    if (!current || !alive(current) || current.connection.state !== "established") return
+-    const clients = [...peers.values()].filter(
+-      (peer) => peer.identity.role === "client" && peer.connection.state === "established",
+-    )
+-    const hidden = clients.length > 0 && clients.every((peer) => peer.hidden)
+-    if ((current.toldHidden ?? false) === hidden) return
+-    current.toldHidden = hidden
+-    queued(current, {
+-      case: "control",
+-      value: create(ControlSchema, {
+-        kind: {
+-          case: "priority",
+-          value: create(PrioritySchema, { mode: hidden ? PriorityMode.BACKGROUND : PriorityMode.INTERACTIVE }),
+-        },
+-      }),
+-    })
+-  }
+   function drop(peer: Peer, code: number, reason: string, stage: string, observed?: { readonly code: number }) {
+     if (peers.get(peer.identity.connectionID) !== peer) return
+     diagnose({
+@@ -1111,7 +1086,6 @@
+     budget.release(peer.subscriptions.size * RelayLimits.forwardingMetadataBytes)
+     peer.subscriptions.clear()
+     peers.delete(peer.identity.connectionID)
+-    if (peer.identity.role === "client") tellAgentVisibility()
+     voice.drop(peer)
+     peer.connection.close(FailureCategory.EPOCH, code)
+     budget.release(RelayLimits.peerMetadataBytes)
+@@ -2464,12 +2438,6 @@
+         ? creditDelivery(peer, ledger, credit.consumedThrough)
+         : released.length || received.decisions.some((entry) => entry.type === "eventBatchReleased" && entry.consumed)))
+         tasks.push(resumeDeliveries(peer))
+-    }
+-    if (alive(peer)) {
+-      const body = received.frame?.body
+-      if (peer.identity.role === "client" && body?.case === "control" && body.value.kind.case === "priority")
+-        peer.hidden = body.value.kind.value.mode === PriorityMode.BACKGROUND
+-      tellAgentVisibility()
+     }
+     if (
+       !established &&
+@@ -3257,8 +3225,6 @@
+           ...(peer.mode !== undefined ? { mode: peer.mode } : {}),
+           seenAt: peer.seenAt,
+           notices: peer.notices,
+-          ...(peer.hidden !== undefined ? { hidden: peer.hidden } : {}),
+-          ...(peer.toldHidden !== undefined ? { toldHidden: peer.toldHidden } : {}),
+           subscriptions: [...peer.subscriptions].map(([id, item]) => [
+             id,
+             { scope: item.scope, epoch: item.epoch, operation: item.operation, requestID: item.requestID,
+@@ -3326,8 +3292,6 @@
+           seenAt: saved.seenAt,
+           attachedAt: deps.monotonic(),
+           notices: saved.notices,
+-          ...(saved.hidden !== undefined ? { hidden: saved.hidden } : {}),
+-          ...(saved.toldHidden !== undefined ? { toldHidden: saved.toldHidden } : {}),
+           requests: new Map(),
+           subscriptions: new Map(saved.subscriptions.map(([id, item]) => [id, { ...item, accepted: true }])),
+           outgoingBulk: new Set(),

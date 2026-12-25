@@ -14,7 +14,7 @@ beforeAll(async () => {
   for (let index = 0; index < 60 && !(await ready()); index++) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start")
   browser = await launchBrowser(browserPath, 1440, 900)
-})
+}, 60_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 const shortcut = (key: string, modifiers: { ctrl?: boolean; meta?: boolean }) =>

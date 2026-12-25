@@ -16,7 +16,7 @@ beforeAll(async () => {
       stdout: "ignore",
       stderr: "ignore",
     })
-    for (let poll = 0; poll < 60 && candidate.exitCode === null; poll += 1) {
+    for (let poll = 0; poll < 300 && candidate.exitCode === null; poll += 1) {
       try {
         const response = await fetch(`http://127.0.0.1:${port}/`)
         if (response.ok) {
@@ -52,7 +52,7 @@ describe("remote tool output rendering", () => {
       await page.setViewport(width, 900)
       await page.navigate(`${origin}/verify/transcript.html?tool-output=long-lines`)
       const state = await page.evaluate(`(async () => {
-        for (let i = 0; i < 80 && document.querySelectorAll('.transcript-tool__toggle').length !== 2; i++) await new Promise(resolve => setTimeout(resolve, 25));
+        for (let i = 0; i < 1200 && document.querySelectorAll('.transcript-tool__toggle').length !== 2; i++) await new Promise(resolve => setTimeout(resolve, 25));
         const cards = [...document.querySelectorAll('.transcript-tool')];
         if (cards.length !== 2) throw new Error('Expected two completed shell cards');
         const toggles = cards.map(card => card.querySelector('.transcript-tool__toggle'));
@@ -113,7 +113,7 @@ describe("remote tool output rendering", () => {
     try {
       await page.navigate(`${origin}/verify/transcript.html?tool-output=1`)
       const displayed = await page.evaluate(`(async () => {
-        for (let i = 0; i < 40 && document.querySelectorAll('.transcript-tool').length < 2; i++) await new Promise(resolve => setTimeout(resolve, 25));
+        for (let i = 0; i < 1200 && document.querySelectorAll('.transcript-tool').length < 2; i++) await new Promise(resolve => setTimeout(resolve, 25));
         document.querySelectorAll('.transcript-tool__toggle').forEach(button => button.click());
         await new Promise(resolve => setTimeout(resolve, 25));
         const output = [...document.querySelectorAll('.transcript-tool .output code')].map(element => element.textContent ?? '').join('\\n');

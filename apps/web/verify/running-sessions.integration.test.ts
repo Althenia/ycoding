@@ -30,7 +30,7 @@ describe("running Sessions across workspaces", () => {
         await page.setViewport(width, width === 390 ? 844 : 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=session-list-waiting-${width}&theme=${theme}&view=sessions`)
         const ready = `document.querySelectorAll('.sessions-table__name').length === 3 && window.providerAuthState?.().carouselSessions?.length === 3`
-        for (let attempt = 0; attempt < 80 && !await page.evaluate(ready); attempt++) await Bun.sleep(50)
+        for (let attempt = 0; attempt < 400 && !await page.evaluate(ready); attempt++) await Bun.sleep(50)
         expect(await page.evaluate(ready)).toBe(true)
         expect(await page.evaluate(`[...document.querySelectorAll('.session-filters button')].slice(0, 4).map(item => item.textContent.trim())`)).toEqual(["All (3)", "Waiting (1)", "Running (1)", "Idle (1)"])
         const titles = `[...document.querySelectorAll('.sessions-table__name')].map(item => item.textContent.trim())`

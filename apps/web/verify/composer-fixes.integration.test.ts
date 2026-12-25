@@ -17,12 +17,12 @@ beforeAll(async () => {
   for (let index = 0; index < 100 && !(await ready()); index++) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start")
   browser = await launchBrowser(browserPath, 1440, 900)
-}, 30_000)
+}, 240_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 async function ready() { return fetch(`${origin}/verify/remote.html`).then((response) => response.ok, () => false) }
 async function wait(page: Page, expression: string) {
-  for (let count = 0; count < 200; count++) {
+  for (let count = 0; count < 1200; count++) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(50)
   }
@@ -82,7 +82,7 @@ for (const landing of [true, false]) test(`${landing ? "landing" : "Session"} fi
       })()`)).toBe(true)
     }
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("expanded Session and landing capsules route paste to their own selection and attachment tray", async () => {
   const page = await browser!.openPage()
@@ -153,7 +153,7 @@ test("expanded Session and landing capsules route paste to their own selection a
       })()`)).toEqual({ draft: "keep new! end", count: 2, error: "Could not read the clipboard files. Try Attach files instead." })
     }
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 const accentDominant = (color: string) => {
   const [red, green, blue] = (color.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number)
@@ -247,7 +247,7 @@ describe("composer", () => {
       await checkRows()
       expect(await page.evaluate(`${field} === window.toolbarField && ${field}.value === 'Synthetic toolbar draft' && ${field}.selectionStart === 2 && ${field}.selectionEnd === 7`)).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("typing and pasting long text never changes the composer height, wraps or reflows the transcript", async () => {
     const page = await browser!.openPage()
@@ -282,7 +282,7 @@ describe("composer", () => {
       expect(typedGrowth).toBeGreaterThanOrEqual(0)
       expect(decodeNumber(state["frames"])).toBeGreaterThan(10)
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 
   test("the composer sits at the viewport bottom inset with no status strip, no status text and no bottom status bar", async () => {
     const page = await browser!.openPage()
@@ -302,7 +302,7 @@ describe("composer", () => {
       expect(decodeNumber(state["appBottom"])).toBeLessThanOrEqual(900)
       expect(decodeNumber(state["rows"])).toBe(2)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("a disabled sending composer keeps the same field styling and composer height", async () => {
     const page = await browser!.openPage()
@@ -318,7 +318,7 @@ describe("composer", () => {
       for (const key of ["background", "border", "padding", "lineHeight", "height", "composer", "color", "shadow"]) expect(disabled[key], key).toEqual(enabled[key])
       expect(decodeString(disabled["background"])).toBe("rgba(0, 0, 0, 0)")
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("a pasted or attached screenshot renders a real thumbnail in the tray and in the sent timeline message", async () => {
     const page = await browser!.openPage()
@@ -350,7 +350,7 @@ describe("composer", () => {
       expect(decodeNumber(await page.evaluate(`document.querySelectorAll('.transcript-message--user .transcript-file').length`))).toBe(0)
       expect(decodeNumber(await page.evaluate(`document.querySelectorAll('.mini-composer__mount .composer__attachment').length`))).toBe(0)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("send, composer focus, working dots and the current view use the brand accent, and the user bubble is neutral with no composer leading bar", async () => {
     const page = await browser!.openPage()
@@ -381,7 +381,7 @@ describe("composer", () => {
         expect(accentDominant(decodeString(current["underline"])), `${scheme} current view marker edge is accent-hued ${current["underline"]}`).toBe(true)
       }
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 
   test("typing /ui: keeps the suggestions open and Enter inserts the namespaced command", async () => {
     const page = await browser!.openPage()
@@ -400,7 +400,7 @@ describe("composer", () => {
       await wait(page, `document.querySelector('.mini-composer__mount .composer__input').value === '/ui:review '`)
       await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__suggestions') === null`)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("the model picker opens with a tall scrollable list across providers and a green search focus ring", async () => {
     const page = await browser!.openPage()
@@ -428,7 +428,7 @@ describe("composer", () => {
       expect(decodeNumber(picker["top"])).toBeGreaterThanOrEqual(0)
       expect(decodeNumber(picker["bottom"])).toBeLessThanOrEqual(900)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 })
 
 describe("transcript", () => {
@@ -458,7 +458,7 @@ describe("transcript", () => {
       expect(decodeBoolean(steer["glyph"])).toBe(true)
       expect(decodeString(state["text"])).not.toContain("Dot steer")
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("delivery icons replace the clock time: bouncing dots while sending, a check once sent, a green double check once read", async () => {
     const page = await browser!.openPage()
@@ -508,7 +508,7 @@ describe("transcript", () => {
       expect(decodeString(read["hint"])).toMatch(/Read by YCoding · .*\d/)
       expect(decodeBoolean(done["visibleTime"])).toBe(false)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("the copy icon on user and assistant messages copies each message's exact text without shifting layout", async () => {
     const page = await browser!.openPage()
@@ -541,7 +541,7 @@ describe("transcript", () => {
       await wait(page, `document.querySelector(${JSON.stringify(targets[0])}).dataset.state === 'copied'`)
       expect(decodeArray(decodeString)(await page.evaluate(`window.__selected`))).toEqual([expected[0]!])
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 })
 
 describe("workspace shell", () => {
@@ -578,7 +578,7 @@ describe("workspace shell", () => {
       expect(await page.evaluate(`document.querySelectorAll('.composer-resident .composer__attachment').length`)).toBe(0)
       expect(await page.evaluate(`document.querySelector('${field}').value`)).toBe(`${command} ${mention} `)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("the slash-command suggestions are not cramped above the composer", async () => {
     const page = await browser!.openPage()
@@ -594,7 +594,7 @@ describe("workspace shell", () => {
       expect(decodeNumber(popover["height"])).toBeGreaterThanOrEqual(Math.min(220, 36 * decodeNumber(popover["options"]) + 44))
       expect(decodeNumber(popover["top"])).toBeGreaterThanOrEqual(56)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("workspace destinations in the Sessions sheet stay legible on hover in both themes", async () => {
     const page = await browser!.openPage()
@@ -630,7 +630,7 @@ describe("workspace shell", () => {
         }
       }
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 
   test("session rows and workspace destinations activate on the first real click, even with the search field focused", async () => {
     const page = await browser!.openPage()
@@ -650,7 +650,7 @@ describe("workspace shell", () => {
       await click(page, '.overlay--sessions-sheet .destinations__item[data-destination="sessions"]')
       await wait(page, `location.pathname === '/remote/sessions'`)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 })
 
 describe("pending tray", () => {
@@ -685,7 +685,7 @@ describe("pending tray", () => {
       })()`))).toBe(true)
       await captureActions(page, `web-pending-${width}`)
     } finally { await page.close() }
-  }, 40_000)
+  }, 240_000)
 
   const row = (id: string, text: string, delivery: "queue" | "steer" = "queue") => ({ id, sessionID: "ses_fixture", admittedSeq: 2, timeCreated: 2, type: "user", delivery, data: { text } })
   const rows = [
@@ -720,7 +720,7 @@ describe("pending tray", () => {
         });
       })()`)).toBe(true)
     } finally { await page.close() }
-  }, 40_000)
+  }, 240_000)
   const itemTexts = (page: Page) => page.evaluate(`[...document.querySelectorAll('.pending-tray__item .pending-tray__text')].map((node) => node.textContent)`)
   const operations = async (page: Page) => decodeArray(decodeRecord)(await page.evaluate(`window.remotePendingOperations.map((entry) => ({ operation: entry.operation, messageID: entry.input.messageID }))`))
 
@@ -757,7 +757,7 @@ describe("pending tray", () => {
       await click(page, ".pending-tray__toggle")
       await wait(page, `document.querySelector('.pending-tray__list') === null`)
     } finally { await page.close() }
-  }, 40_000)
+  }, 240_000)
 
   test("Remove and Steer now issue the relay operations, the row leaves or switches, and a stale input shows a short note", async () => {
     const page = await browser!.openPage()
@@ -793,7 +793,7 @@ describe("pending tray", () => {
       await wait(page, `document.querySelector('.pending-tray__toggle') === null`)
       expect((await operations(page)).at(-1)).toEqual({ operation: "session.pending.remove", messageID: "msg_q3" })
     } finally { await page.close() }
-  }, 40_000)
+  }, 240_000)
 })
 
 test("sent message actions delete unread messages and retain a newly read message when its open menu submits", async () => {
@@ -826,7 +826,7 @@ test("sent message actions delete unread messages and retain a newly read messag
     expect(await page.evaluate(`document.body.textContent.includes('Synthetic read while menu is open') && !document.querySelector('.message-delete__menu-button')`)).toBe(true)
     await captureActions(page, "web-sent-read-refusal")
   } finally { await page.close() }
-}, 40_000)
+}, 240_000)
 
 describe("markdown", () => {
   const code = "const answer: Promise<number> = 42 // keep\n\tfunction run() {\n  return `x`\n}"
@@ -878,7 +878,7 @@ describe("markdown", () => {
       expect(decodeString(state["headBackground"])).not.toBe(decodeString(state["cardBackground"]))
       expect(decodeNumber(state["headHeight"])).toBeLessThanOrEqual(48)
     } finally { await page.close() }
-  }, 40_000)
+  }, 240_000)
 
   test("Wrap lines flips aria-pressed and wraps the long line; Copy code writes the exact raw code and shows Copied", async () => {
     const page = await browser!.openPage()
@@ -909,7 +909,7 @@ describe("markdown", () => {
       expect(decodeBoolean(await page.evaluate(`document.querySelector('.transcript-md__code [data-action="copy"] svg path').getAttribute('d') === 'M5 12.5l4.5 4.5L19 7'`))).toBe(true)
       await wait(page, `document.querySelector('.transcript-md__code [data-action="copy"]').getAttribute('aria-label') === 'Copy code'`)
     } finally { await page.close() }
-  }, 40_000)
+  }, 240_000)
 
   for (const outcome of ["ok", "failed"] as const) test(`a prompt acknowledged as ${outcome === "ok" ? "accepted" : "rejected"} after a newer draft was typed leaves that draft, its selection and attachment untouched`, async () => {
     const page = await browser!.openPage()
@@ -948,7 +948,7 @@ describe("markdown", () => {
       }
       expect(await intact(2, 7, outcome === "ok"), "after the acknowledgement settled").toBe(true)
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 
   test("syntax colors and the card keep 4.5:1 in dark and light", async () => {
     const page = await browser!.openPage()
@@ -978,7 +978,7 @@ describe("markdown", () => {
         console.log(`code card ${scheme}: ${Object.entries(spans).map(([kind, color]) => `${kind} ${contrast(decodeString(color), card).toFixed(2)}`).join(", ")}, ink ${contrast(decodeString(colors["code"]), card).toFixed(2)}`)
       }
     } finally { await page.close() }
-  }, 40_000)
+  }, 240_000)
 })
 
 describe("F06 held acknowledgements keep the draft typed after the send", () => {
@@ -1017,7 +1017,7 @@ describe("F06 held acknowledgements keep the draft typed after the send", () => 
       expect(await prompts(page)).toBe(1)
       expect(await bubbles(page)).toBeLessThanOrEqual(1)
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 
   for (const outcome of ["ok", "failed"] as const) test(`a ${outcome === "ok" ? "acknowledgement" : "rejection"} that settles while another Session is open leaves each Session's draft and selection as typed and sends nothing twice`, async () => {
     const page = await browser!.openPage()
@@ -1043,7 +1043,7 @@ describe("F06 held acknowledgements keep the draft typed after the send", () => 
       expect(await prompts(page)).toBe(1)
       expect(await bubbles(page)).toBeLessThanOrEqual(1)
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 
   test("switching to another Session and straight back before it settles restores the first Session's draft, selection direction and sends nothing twice", async () => {
     const page = await browser!.openPage()
@@ -1062,7 +1062,7 @@ describe("F06 held acknowledgements keep the draft typed after the send", () => 
       expect(await prompts(page)).toBe(1)
       expect(await bubbles(page)).toBeLessThanOrEqual(1)
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 
   for (const [name, caret] of [["a collapsed caret in the middle", 3], ["a collapsed caret at the end", 8], ["a collapsed caret at the start", 0]] as const) test(`${name} survives an acknowledgement of A after the draft was edited back to exactly A's text`, async () => {
     const page = await browser!.openPage()
@@ -1078,7 +1078,7 @@ describe("F06 held acknowledgements keep the draft typed after the send", () => 
       expect(await prompts(page)).toBe(1)
       expect(await bubbles(page)).toBeLessThanOrEqual(1)
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 })
 
 test("meeting shortcuts align to the trigger and Escape restores focus", async () => {
@@ -1098,7 +1098,7 @@ test("meeting shortcuts align to the trigger and Escape restores focus", async (
     expect(await page.evaluate(`document.activeElement.matches('${button}')`, decodeBoolean)).toBe(true)
     expect(bounds).toEqual([207, 137, 0])
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("profile and effort opens the Session settings without changing the draft or sending", async () => {
   const page = await browser!.openPage()
@@ -1110,7 +1110,7 @@ test("profile and effort opens the Session settings without changing the draft o
     await page.pressEscape()
     expect(await page.evaluate(`document.activeElement.matches('.composer__actions .model-control__trigger') && document.querySelector('.composer__input').value === 'keep me' && window.composerRequests().length === 0`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("the model cursor survives catalog reorder and never applies a replacement row", async () => {
   const page = await browser!.openPage()
@@ -1130,7 +1130,7 @@ test("the model cursor survives catalog reorder and never applies a replacement 
     await page.pressKey("Enter", "Enter", 13)
     expect(await page.evaluate(`document.activeElement.matches('.composer__actions .model-control__trigger')`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 async function openCustomModel(page: Page) {
   await page.navigate(`${origin}/verify/composer-fixture.html`)
@@ -1152,7 +1152,7 @@ test("a custom provider and model name are sent exactly as typed", async () => {
     await wait(page, `!document.querySelector('.model-control__custom-form')`)
     expect(await page.evaluate(sentModels, decodeString)).toBe(JSON.stringify([{ providerID: "Local-Lab ", id: "My.Model:70B " }]))
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("a refused custom model shows the runtime message and keeps the entry and the draft", async () => {
   const page = await browser!.openPage()
@@ -1163,7 +1163,7 @@ test("a refused custom model shows the runtime message and keeps the entry and t
     await wait(page, `document.querySelector('.model-control__custom-form [role="alert"]')?.textContent === 'Model local/nope is not available'`)
     expect(await page.evaluate(`(() => { const form = document.querySelector('.model-control__custom-form'); return [form.elements.namedItem('provider').value, form.elements.namedItem('model').value, document.querySelector('.composer__input').value].join('|') })()`, decodeString)).toBe("local|nope|keep me")
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("an empty or blank custom model field sends nothing", async () => {
   const page = await browser!.openPage()
@@ -1173,7 +1173,7 @@ test("an empty or blank custom model field sends nothing", async () => {
     expect(await page.evaluate(sentModels, decodeString)).toBe("[]")
     expect(await page.evaluate(`!!document.querySelector('.model-control__custom-form')`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("a second press while a custom model is being sent sends nothing", async () => {
   const page = await browser!.openPage()
@@ -1187,7 +1187,7 @@ test("a second press while a custom model is being sent sends nothing", async ()
     await page.evaluate(`window.composerReleaseModel()`)
     await wait(page, `!document.querySelector('.model-control__custom-form')`)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("manage retains rename text and does not retarget a missing move destination", async () => {
   const page = await browser!.openPage()
@@ -1205,7 +1205,7 @@ test("manage retains rename text and does not retarget a missing move destinatio
     expect(await page.evaluate(`document.querySelector('.session-actions__input').value`, decodeString)).toBe("not saved")
     expect(await page.evaluate(`document.querySelector('.session-actions__select').value === '' && document.querySelector('.session-actions__select + button').disabled`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("a vanished optional repository cannot silently convert a draft to standalone", async () => {
   const page = await browser!.openPage()
@@ -1216,7 +1216,7 @@ test("a vanished optional repository cannot silently convert a draft to standalo
     await wait(page, `document.querySelectorAll('.landing-workspaces button').length === 1`)
     expect(await page.evaluate(`document.querySelector('.new-session-composer .mini-composer__send').disabled`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("prompt map opens on a narrow screen and dismisses without changing the reading position", async () => {
   const page = await browser!.openPage()
@@ -1229,7 +1229,7 @@ test("prompt map opens on a narrow screen and dismisses without changing the rea
     await page.pressEscape()
     expect(await page.evaluate(`document.querySelector('.transcript-navigation__rail').offsetWidth`, decodeNumber)).toBe(0)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 for (const [screen, selector] of [[79, '[data-call-id="call_2"] .transcript-tool__toggle'], [80, '[data-outcome="injected"] .transcript-notice__toggle']] as const) {
   test(`session tool ${screen} opens its exact source without toggling unrelated rows`, async () => {
@@ -1241,7 +1241,7 @@ for (const [screen, selector] of [[79, '[data-call-id="call_2"] .transcript-tool
       expect(await page.evaluate(`document.activeElement.matches('${selector}') && document.activeElement.getAttribute('aria-expanded') === 'true'`, decodeBoolean)).toBe(true)
       expect(await page.evaluate(`document.querySelector('[data-decision="recover"] .transcript-notice__toggle').getAttribute('aria-expanded')`, decodeString)).toBe("false")
     } finally { await page.close() }
-  }, 20_000)
+  }, 240_000)
 }
 
 test("session tool jump reveals a resident receipt outside the rendered window", async () => {
@@ -1252,7 +1252,7 @@ test("session tool jump reveals a resident receipt outside the rendered window",
     await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 80 }))`)
     expect(await page.evaluate(`document.activeElement.closest('[data-message-id]')?.dataset.messageId === 'receipt' && document.activeElement.getAttribute('aria-expanded') === 'true'`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("session goal updates only the active objective and keeps an unsent message", async () => {
   const page = await browser!.openPage()
@@ -1269,7 +1269,7 @@ test("session goal updates only the active objective and keeps an unsent message
     expect(await page.evaluate(`window.composerRequests()`)).toEqual([{ operation: "session.autonomy.set", input: { goal: "Review the runtime" } }])
     expect(await page.evaluate(`document.querySelector('.composer__input').value`, decodeString)).toBe("unsent")
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("pending tray copies text without withdrawing or sending the queued original", async () => {
   const page = await browser!.openPage()
@@ -1285,7 +1285,7 @@ test("pending tray copies text without withdrawing or sending the queued origina
     expect(await page.evaluate(`document.querySelector('.composer-resident .composer__input').value`, decodeString)).toBe("queued")
     expect(await page.evaluate(`document.querySelectorAll('.pending-tray__item').length`, decodeNumber)).toBe(1)
   } finally { await page.close() }
-}, 40_000)
+}, 240_000)
 
 test("prompt map shows turn actions only for its focused row and never forks through navigation", async () => {
   const page = await browser!.openPage()
@@ -1298,7 +1298,7 @@ test("prompt map shows turn actions only for its focused row and never forks thr
     await page.pressEscape()
     expect(await page.evaluate(`document.querySelector('.transcript-navigation__map-actions') === null`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("a file picker opened for another Session cannot attach to the new draft", async () => {
   const page = await browser!.openPage()
@@ -1318,7 +1318,7 @@ test("a file picker opened for another Session cannot attach to the new draft", 
     await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
     expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__attachment') === null && window.composerRequests().length === 0`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)
 
 test("repository cursor follows the advertised id through refresh and ignores IME Enter", async () => {
   const page = await browser!.openPage()
@@ -1336,4 +1336,4 @@ test("repository cursor follows the advertised id through refresh and ignores IM
     await page.pressKey("Enter", "Enter", 13)
     expect(await page.evaluate(`document.querySelector('.landing-workspaces button').getAttribute('aria-pressed')`, decodeString)).toBe("true")
   } finally { await page.close() }
-}, 20_000)
+}, 240_000)

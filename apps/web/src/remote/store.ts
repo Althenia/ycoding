@@ -1,5 +1,5 @@
 import { replaceEqualDeep } from "@tanstack/solid-query"
-import { WireLimit, RemoteLimits, isRemoteLatencySample, isRemoteReviewItemID, isRemoteSessionActionAuthorized, noticeSequence, remoteSessionActionEligibilityReason, remoteSessionActionUnavailableReason, validSessionForkMessageID, validSessionRelocateWorkspaceID, validSessionRenameTitle, type CreateEnrollmentResponse, type PendingEnrollment, type RemoteDeviceInfo, type RemoteFamilyActivity, type RemoteTelemetryConsent, type RemoteTelemetryConsentState, parseNoticePage, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticePage, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
+import { WireLimit, RemoteLimits, isRemoteLatencySample, isRemoteReviewItemID, isRemoteSessionActionAuthorized, noticeSequence, remoteSessionActionEligibilityReason, remoteSessionActionUnavailableReason, validSessionForkMessageID, validSessionRelocateWorkspaceID, validSessionRenameTitle, type CreateEnrollmentResponse, type PendingEnrollment, type RemoteCompactionHistory, type RemoteDeviceInfo, type RemoteFamilyActivity, type RemoteTelemetryConsent, type RemoteTelemetryConsentState, parseNoticePage, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticePage, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
 import type { OperationName as RemoteOperation } from "./wire-views"
 import durableVersions from "../../../shared/src/protocol/public-durable-versions.json"
 import {
@@ -14,6 +14,7 @@ import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type 
 import { remotePayloadCodecs, type DeviceAliasResponse } from "@ycoding-ai/remote"
 import { startVoice, VoiceStartError, type VoiceOptions, type VoiceStream } from "@ycoding-ai/remote"
 import { inventory, materializePage, type TranscriptPage } from "./transcript-segments"
+import { boundHistory, HistoryChanges, inParts, lastEdge, measure, messagePart, readableText, readMessagePart, reanchorHistory, shortenPage, shortenRows, storedEdges, textPart, type HistoryEdges, type HistoryWindow } from "./history-window"
 import { displayDeviceName } from "./device-alias"
 import { boardUpdateGroup, recordSwarmEvents, swarmLedgerKey, projectDelivery, readFilter, readProjectFilters, writeFilter, writeProjectFilter, normalizeFilter, type ExternalKind, type NotificationFilter, type ProjectFilters } from "./coordination"
 import { readSessionUsageResult, readTaskCosts, type SessionUsageFailure, type SessionUsageReadResult, type SessionUsageTotal } from "./usage-read"
@@ -28,7 +29,7 @@ import {
   type NotificationDelivery,
   type RemoteNotificationView,
 } from "./notifications"
-import { readRememberedMachine, writeRememberedMachine, type NotificationCategory } from "./preferences"
+import { chosenMachineGone, readRememberedMachine, writeRememberedMachine, type NotificationCategory } from "./preferences"
 import { browserStorage, type StorageLike } from "../lib/storage"
 import { purgeAnswers } from "./answer-purge"
 import {
@@ -39,7 +40,6 @@ import {
   createSessionView,
   ephemeralAssistantID,
   ephemeralPartKey,
-  hasCompactionCheckpoint,
   isSessionStateNotice,
   readReviewItems,
   readSessionSkills,
@@ -58,6 +58,7 @@ import {
   pendingEditRevision,
   readShellOutputPage,
   carryStreamedText,
+  isCompactionRecord,
   sealedPartKeys,
   streamedPartText,
   readGuardrailRequests,
@@ -66,6 +67,7 @@ import {
   readFormRequests,
   readSessionInfoList,
   readSnapshot,
+  type SessionSnapshot,
   readTeamCue,
   replaceRequests,
   reconcilePendingInputs,
@@ -73,7 +75,8 @@ import {
   shellOutputFor,
   withShellOutputFetch,
   withShellOutputPage,
-  visibleTranscript,
+  boundContextHistory,
+  withCurrentCompactions,
   type FormAnswerView,
   type PendingRequestView,
   type RemoteMessageView,
@@ -83,7 +86,7 @@ import {
   type ShellOutputFetch,
 } from "./projection"
 import { autonomyCategories, type AutonomyModes, type ExecutionMode } from "./autonomy"
-import type { ModelRefView, ReplyRating } from "./projection"
+import type { CompactionBrowseView, ModelRefView, ReplyRating } from "./projection"
 import { applyScenarioEntry, encodeScenarioContent, newScenarioID, readScenarioAck, readScenarioList, replaceScenarios, scenarioKey, scenarioOutcome, type ScenarioAction, type ScenarioContent, type ScenarioKey, type ScenarioOutcome } from "./scenario-sync"
 import { AttachmentRefused, assertRemoteRequestSize, uploadAttachments } from "./attachment-upload"
 import type {
@@ -173,6 +176,7 @@ type TeamView = {
   readonly refreshing?: boolean
   readonly shells: readonly TeamShellView[]
   readonly shellTruncated?: boolean
+  readonly shellRunningTruncated?: boolean
   readonly shellStatus: "loading" | "ready" | "unsupported" | "error"
   readonly sideChats: readonly { readonly id: string; readonly title: string; readonly updatedAt: number }[]
   readonly sideChatStatus: "loading" | "ready" | "unsupported" | "error"
@@ -242,7 +246,7 @@ export type RemoteStoreState = {
   readonly sessions: readonly SessionInfoView[]
   readonly carouselSessions?: readonly (SessionInfoView & { readonly workspaceName: string })[]
   readonly carouselStatus?: "idle" | "loading" | "ready" | "error"
-  readonly sessionStatus?: { readonly running: ReadonlySet<string>; readonly attention: ReadonlySet<string>; readonly outstanding: ReadonlySet<string>; readonly failed: ReadonlySet<string>; readonly lost: ReadonlySet<string> }
+  readonly sessionStatus?: { readonly running: ReadonlySet<string>; readonly attention: ReadonlySet<string>; readonly outstanding: ReadonlySet<string>; readonly failed: ReadonlySet<string>; readonly lost: ReadonlySet<string>; readonly since?: ReadonlyMap<string, number> }
   readonly catalogs: Readonly<Record<string, CatalogView>>
   readonly sessionGroups: readonly RemoteWorkspaceInfo[]
   readonly selectedWorkspaceID?: string
@@ -274,7 +278,13 @@ export type RemoteStoreState = {
   readonly view?: SessionView
   readonly live?: SessionLive
   readonly interaction?: InteractionView
-  readonly history?: { readonly status: "idle" | "loading" | "error" | "stale"; readonly before?: string; readonly error?: string }
+  readonly history?: {
+    readonly status: "idle" | "loading" | "error" | "stale"
+    readonly before?: string
+    readonly error?: string
+    /** The messages after `after` are not loaded; the newest ones follow. */
+    readonly gap?: { readonly after: string; readonly failed?: true }
+  }
   readonly todos?: readonly TodoView[]
   readonly team?: TeamView
   readonly familyActivity?: { readonly rootID: string; readonly status: "loading" | "ready" | "unsupported" | "error"; readonly members: readonly RemoteFamilyActivity[] }
@@ -411,7 +421,22 @@ export type RemoteStore = {
   readonly dismissSessionCreation: () => void
   readonly reloadMessages: () => Promise<void>
   readonly loadOlderMessages: () => Promise<void>
-  readonly loadOversizedMessage: (messageID: string) => Promise<void>
+  /** Loads the messages that follow the reader's rows until these meet the newest ones. */
+  readonly loadNewerMessages: () => Promise<void>
+  /** Loads the rows around one message, or the first rows of the Session, beside the newest ones. False when they can't be shown. */
+  readonly openHistoryAt: (messageID?: string) => Promise<boolean>
+  /** The next message above `before` that contains `query`, loaded and ready to show. */
+  readonly findInHistory: (query: string, before?: string) => Promise<HistoryFind | undefined>
+  readonly cancelHistoryJump: () => void
+  /** Says which message the reader is at, or nothing while they follow the newest one. */
+  readonly readAt: (messageID?: string) => void
+  /** Goes back to the newest messages and gives up a jump that is still loading. */
+  readonly followLatest: () => void
+  /** Reads the recorded compactions once per selection. Only diagnostics ask for them. */
+  readonly loadCompactions: () => Promise<void>
+  readonly stepCompactions: (step: "older" | "newer") => Promise<void>
+  /** Reads a message that is not loaded. A very large one arrives as the part that starts at `offset`. */
+  readonly loadOversizedMessage: (messageID: string, offset?: number) => Promise<void>
   readonly loadImageSource: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string }) => Promise<string>
   readonly resolveArtifact: (input: { readonly deviceID: string; readonly sessionID: string; readonly path?: string; readonly artifactID?: string; readonly subpath?: string }, signal: AbortSignal) => Promise<{
     readonly artifactID: string
@@ -517,6 +542,15 @@ const catalogRetryLimit = 12
 const transientModelSwitchFailures: ReadonlySet<string> = new Set(["internal_error", "service_unavailable", "agent_unavailable", "rate_limited", "timeout", "not_subscribed"])
 const permanentFormReadFailures: ReadonlySet<string> = new Set(["unknown_operation", "invalid_message", "session_not_allowed", "not_found", "unauthorized", "forbidden"])
 const historyPageSize = 100
+/** Encoded bytes one row and one page may bring, and the pages kept to read less again. */
+const historyRowBytes = 2 * 1024 * 1024
+const historyPageBytes = 4 * 1024 * 1024
+const historyCacheBytes = 8 * 1024 * 1024
+/** Live events waiting to be shown, and those held back while a snapshot is read. */
+const queuedEventBytes = 1024 * 1024
+const heldEventBytes = 8 * 1024 * 1024
+/** Pages an older device may be asked for to find the rows after the reader's. */
+const historySearchPages = 50
 const conditionalHeadSupported = remotePayloadCodecs.get("session.snapshot")?.request.schema.fields.some((field) =>
   field.name === "query" && field.fieldKind === "message" && field.message.fields.some((parameter) => parameter.name === "knownHead")) === true
 const selectedLogRowLimit = 20_000
@@ -553,11 +587,15 @@ type HydrationWindow = {
   readonly completion: ReturnType<typeof Promise.withResolvers<void>>
   readonly owns: () => boolean
   readonly events: unknown[]
+  bytes: number
   readonly streamed: ReadonlyMap<string, string>
   overflow?: boolean
   repair?: boolean
 }
 
+/** Where a history page starts. Without a place it is the newest one. */
+type HistoryPlace = { readonly before?: string; readonly after?: string; readonly around?: string; readonly oldest?: true; readonly search?: string }
+export type HistoryFind = { readonly status: "found"; readonly id: string } | { readonly status: "none" } | { readonly status: "unsupported" } | { readonly status: "stopped"; readonly error: string }
 type LiveStream = {
   readonly owner: RemoteTransport
   readonly subscriptions: Map<string, string>
@@ -623,8 +661,10 @@ function textDelta(event: unknown) {
   if (!("assistantMessageID" in data) || typeof data.assistantMessageID !== "string" ||
     !("ordinal" in data) || !Number.isSafeInteger(data.ordinal) ||
     !("delta" in data) || typeof data.delta !== "string") return
+  const metadata: unknown = Reflect.get(event, "metadata")
+  const offset: unknown = typeof metadata === "object" && metadata !== null ? Reflect.get(metadata, "ycoding.offset") : undefined
   return { type: event.type, epoch: Reflect.get(event, "sourceEpoch"), id: data.assistantMessageID,
-    ordinal: data.ordinal, delta: data.delta, event, data }
+    ordinal: data.ordinal, delta: data.delta, offset: typeof offset === "number" ? offset : undefined, event, data }
 }
 
 const offlineProbeMs = 2_000
@@ -677,8 +717,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const noticeTitleRetryBaseMs = 5_000
   const noticeTitleRetryMaxMs = 30_000
   const confirmedModelSwitchLimit = 64
-  const sealedCoveredLimit = 512
   const sealedPartsLimit = 1024
+  const unloadedLimit = 512
   const deletedSessionLimit = 512
   const deletedSessionIDs = new WeakMap<RemoteTransport, Set<string>>()
   const notificationTitles = new Map<string, string>()
@@ -760,12 +800,36 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let latencyUnsupported = false
   let pagedHistory = false
   let historyRows = new Set<string>()
+  let reader: string | undefined
+  let snapshotsApplied = 0
+  let newerRead: AbortController | undefined
+  let jump: AbortController | undefined
+  let refreshingHead = false
+  /** Pages of a device that only reads on from its own cursors, by their first row, and which page follows a last row. */
+  const olderPages = new Map<string, { readonly before?: string; readonly request?: string }>()
+  const followingPages = new Map<string, string>()
+  const olderEdges: HistoryEdges = { before: (message) => olderPages.get(message.id)?.before, after: (message) => followingPages.has(message.id) }
+  const edges = () => transport?.hasMatchingContract() === false ? olderEdges : storedEdges
+  const historyChanges = new HistoryChanges()
+  /** Replies that left the loaded part. Late text for them must not start a second row. */
+  let unloaded = new Set<string>()
   let headValidator: HeadValidator | undefined
   const segmentPages = new Map<string, TranscriptPage>()
   const assembled = new WeakMap<object, ReadonlyMap<string, TranscriptPage>>()
   const verifiedRows = new WeakMap<object, RemoteMessageView>()
-  const projectedSnapshot = (payload: unknown) => readSnapshot(payload,
-    typeof payload === "object" && payload !== null && assembled.has(payload) ? verifiedRows : undefined)
+  const projectedSnapshot = (payload: unknown): SessionSnapshot | undefined => {
+    const snapshot = readSnapshot(payload, typeof payload === "object" && payload !== null && assembled.has(payload) ? verifiedRows : undefined)
+    if (snapshot === undefined) return undefined
+    const named: unknown = Reflect.get(payload as object, "oversized")
+    const large = new Set(Array.isArray(named) ? named : [])
+    const messages = shortenPage(large.size === 0 ? snapshot.messages : snapshot.messages.map((message) => large.has(message.id) ? inParts(message) : message))
+    return messages === snapshot.messages ? snapshot : { ...snapshot, messages }
+  }
+  /** Keeps the parts already on screen when their rows are read again. */
+  const keepParts = (messages: readonly RemoteMessageView[], shown: readonly RemoteMessageView[] = []) => {
+    const parts = new Map(shown.flatMap((message) => message.kind === "oversized" && (message.part !== undefined || message.state === "loading") ? [[message.id, message] as const] : []))
+    return parts.size === 0 ? messages : messages.map((message) => message.kind === "oversized" && message.state === "parts" ? parts.get(message.id) ?? message : message)
+  }
   let segmentDepth = 0
   const rememberPages = (value: unknown, older: boolean) => {
     const pages = typeof value === "object" && value !== null ? assembled.get(value) : undefined
@@ -775,7 +839,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     for (const [cursor, page] of pages) { segmentPages.delete(cursor); segmentPages.set(cursor, page) }
     let resident = Array.from(segmentPages.values()).reduce((sum, page) => sum + page.size, 0)
     for (const [cursor, page] of segmentPages) {
-      if (resident <= WireLimit.BULK_MESSAGE_BYTES) break
+      if (resident <= historyCacheBytes) break
       segmentPages.delete(cursor)
       resident -= page.size
     }
@@ -928,7 +992,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * only valid from the connection that registered it.
    */
   let subscribedSessionID: string | undefined
-  let sealed: { readonly sessionID: string; readonly parts: Set<string>; readonly covered: Set<string> } | undefined
+  let sealed: { readonly sessionID: string; readonly parts: Set<string> } | undefined
   let hydration: HydrationWindow | undefined
   let pendingRead: { readonly sessionID: string; readonly token: number; readonly promoted: Set<string>; readonly retained: Set<string>; readonly refreshIDs: Set<string> } | undefined
   let resyncRead: { readonly stream: LiveStream; run: Promise<void>; again: boolean } | undefined
@@ -953,6 +1017,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const requestReads = new Set<{ readonly sessionID: string; readonly live: { readonly event: unknown; readonly at: number }[] }>()
   let cancelBatch: (() => void) | undefined
   let queued: { readonly sessionID: string; event: unknown }[] = []
+  let queuedBytes = 0
   let lastStatusKind: RemoteTransportStatus["kind"] = "idle"
   let connectionOpened = false
   let offlineDeviceID: string | undefined
@@ -1058,6 +1123,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         if (result.status === "failed" && result.error.code === "unknown_operation") return "unsupported"
         return result.status === "ok" && typeof result.value === "object" && result.value !== null
           ? readInteractionStatus(Reflect.get(result.value, "data")) ?? "error" : "error"
+      },
+      detail: async (signal) => {
+        const result = await owner.request("session.interaction.detail", { sessionID, signal })
+        if (result.status === "failed" && result.error.code === "unknown_operation") return {}
+        return result.status === "ok" && typeof result.value === "object" && result.value !== null ? Reflect.get(result.value, "data") : undefined
       },
       preview: async (generation, signal) => {
         const result = await owner.request("session.interaction.preview", { sessionID, input: { generation }, signal })
@@ -1648,6 +1718,31 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     watermarkRead = undefined
     historyRead?.abort()
     historyRead = undefined
+    newerRead?.abort()
+    newerRead = undefined
+    jump = undefined
+  }
+  const historyWindow = (messages: readonly RemoteMessageView[], history: RemoteStoreState["history"]): HistoryWindow => ({
+    messages, ...(history?.before === undefined ? {} : { before: history.before }), ...(history?.gap === undefined ? {} : { gap: history.gap.after }) })
+  /** Applies the row and window limits. */
+  const withinLimits = (view: SessionView, history: RemoteStoreState["history"], held = historyWindow(view.messages, history)): {
+    readonly view: SessionView; readonly history: RemoteStoreState["history"]
+  } => {
+    const window = boundHistory({ ...held, messages: shortenRows(held.messages) }, reader, edges())
+    if (window.lost) refreshLostHead()
+    if (window.messages === view.messages && window.before === history?.before && window.gap === history?.gap?.after) return { view, history }
+    if (window.messages.length < view.messages.length) {
+      const rows = window.gap === undefined ? window.messages.length : window.messages.length - 1 - window.messages.findIndex((message) => message.id === window.gap)
+      segmentDepth = Math.min(segmentDepth, Math.ceil(rows / historyPageSize))
+      const kept = new Set(window.messages.map((message) => message.id))
+      historyRows = new Set([...historyRows].filter((id) => kept.has(id)))
+      unloaded = capSet(new Set([...unloaded, ...view.messages.flatMap((message) => message.kind === "assistant" && !kept.has(message.id) ? [message.id] : [])].filter((id) => !kept.has(id))), unloadedLimit)
+    }
+    return {
+      view: window.messages === view.messages ? view : { ...view, messages: window.messages },
+      history: { status: history?.status ?? "idle", ...(window.before === undefined ? {} : { before: window.before }), ...(history?.error === undefined ? {} : { error: history.error }),
+        ...(window.gap === undefined ? {} : { gap: history?.gap?.after === window.gap ? history.gap : { after: window.gap } }) },
+    }
   }
   const ownsHeadValidator = (validator?: HeadValidator) => validator !== undefined && validator === headValidator &&
     container.state.activeDeviceID === validator.deviceID && container.state.activeSessionID === validator.sessionID &&
@@ -1657,14 +1752,15 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const validator = headValidator?.sessionID === sessionID && ownsHeadValidator(headValidator) ? headValidator : undefined
     const archiveEpoch = sessionArchiveEpoch
     const window: HydrationWindow = { sessionID, startedAt: monotonicNow(), archiveEpoch, validator, owns, controller: new AbortController(), completion: Promise.withResolvers<void>(),
-      events: [], streamed: streamedPartText(container.state.view?.id === sessionID ? container.state.view.messages : []) }
+      events: [], bytes: 0, streamed: streamedPartText(container.state.view?.id === sessionID ? container.state.view.messages : []) }
     hydration = window
     activeListArchiveEpochs.set(window, archiveEpoch)
     return window
   }
   const publishHead = (window: HydrationWindow, patch: Partial<RemoteStoreState> & { readonly view: SessionView }, validator: HeadValidator | undefined) => {
-    headValidator = validator
-    setState(patch, validator)
+    const held = withinLimits(patch.view, patch.history)
+    setState({ ...patch, view: held.view, ...(held.history === undefined ? {} : { history: held.history }) },
+      held.view === patch.view && held.history?.before === patch.history?.before ? validator : undefined)
     if (hydration === window && window.owns()) latency.recordClient("transcript.load", monotonicNow() - window.startedAt)
   }
   const endHydration = (window: HydrationWindow) => {
@@ -1672,6 +1768,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     pruneSessionArchiveEdits()
     if (hydration !== window) return
     hydration = undefined
+    readIncomplete()
     if (!window.repair || !window.owns()) {
       window.completion.resolve()
       return
@@ -1682,6 +1779,21 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     window.completion.resolve(resyncSelected())
+  }
+  let incompleteReadAt = -Infinity
+  let incompleteReadScheduled = false
+  const readIncomplete = () => {
+    const view = container.state.view
+    if (!view?.incomplete) return
+    setState({ view: { ...view, incomplete: undefined } })
+    headValidator = undefined
+    if (incompleteReadScheduled) return
+    incompleteReadScheduled = true
+    schedule(() => {
+      incompleteReadScheduled = false
+      incompleteReadAt = monotonicNow()
+      void resyncSelected()
+    }, Math.max(0, incompleteReadAt + 2_000 - monotonicNow()))
   }
   const pageDocument = () => options.document ?? (typeof document === "undefined" ? undefined : document)
   const subscriptionLossRetries = new WeakMap<RemoteTransport, Map<string, number>>()
@@ -1740,24 +1852,22 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         : `Live updates paused: ${liveCauseText(live.cause)}. They resume when the machine is back; the last confirmed history stays visible.`,
     }
 
-  const recordCovered = (before: SessionView, after: SessionView) => {
-    const retained = new Set(after.messages.map((message) => message.id))
-    const removed = before.messages.filter((message) => message.kind === "assistant" && !retained.has(message.id))
-    if (removed.length === 0) return
-    const current = sealed?.sessionID === before.id ? sealed : { sessionID: before.id, parts: new Set<string>(), covered: new Set<string>() }
-    for (const message of removed) {
-      current.covered.delete(message.id)
-      current.covered.add(message.id)
-      for (const key of sealedPartKeys([message])) current.parts.delete(key)
-    }
-    capSet(current.covered, sealedCoveredLimit)
-    capSet(current.parts, sealedPartsLimit)
-    sealed = current
+  /** Live text reaches only the newest reply; an earlier one is settled even where no part of it was closed. */
+  const isRunningToolProgress = (view: SessionView, event: unknown) => {
+    if (typeof event !== "object" || event === null || Reflect.get(event, "type") !== "session.tool.progress") return false
+    const data: unknown = Reflect.get(event, "data")
+    const callID: unknown = typeof data === "object" && data !== null ? Reflect.get(data, "callID") : undefined
+    const id = ephemeralAssistantID(event)
+    return view.messages.some((message) => message.kind === "assistant" && message.id === id &&
+      message.parts.some((part) => part.kind === "tool" && part.callID === callID && part.status === "running"))
   }
-
-  const acceptsPartEvent = (sessionID: string, event: unknown, key: string | undefined) => {
+  const acceptsPartEvent = (view: SessionView, event: unknown, key: string | undefined) => {
+    const sessionID = view.id
+    const streaming = isEphemeralEvent(event) ? ephemeralAssistantID(event) : undefined
+    if (streaming !== undefined && (unloaded.has(streaming) ||
+      view.messages.findLast((message) => message.kind === "assistant")?.id !== streaming && view.messages.some((message) => message.id === streaming))) return false
     if (key === undefined || sealed?.sessionID !== sessionID) return true
-    if (isEphemeralEvent(event)) return !sealed.parts.has(key) && !sealed.covered.has(ephemeralAssistantID(event) ?? "")
+    if (isEphemeralEvent(event)) return !sealed.parts.has(key) || isRunningToolProgress(view, event)
     const type = typeof event === "object" && event !== null ? Reflect.get(event, "type") : undefined
     if (type === "session.text.ended") capSet(sealed.parts.add(key), sealedPartsLimit)
     if (type === "session.text.started" || type === "session.reasoning.started" || type === "session.tool.input.started") sealed.parts.delete(key)
@@ -1766,7 +1876,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const holdHydrationEvent = (sessionID: string, event: unknown) => {
     if (hydration?.sessionID !== sessionID || hydration.overflow) return
-    if (hydration.events.length < RemoteLimits.maxEventBatch) hydration.events.push(event)
+    hydration.bytes += measure(event)
+    if (hydration.events.length < RemoteLimits.maxEventBatch && hydration.bytes <= heldEventBytes) hydration.events.push(event)
     else {
       headValidator = undefined
       hydration.events.length = 0
@@ -1779,6 +1890,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     cancelBatch?.()
     cancelBatch = undefined
     queued = []
+    queuedBytes = 0
   }
 
   const flush = () => {
@@ -1786,6 +1898,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     cancelBatch = undefined
     const items = queued
     queued = []
+    queuedBytes = 0
     if (items.length === 0) return
     let view = container.state.view
     let unhandled = container.state.unhandledEvents
@@ -1796,6 +1909,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     let refreshShells = false
     let refreshActivity = false
     let readEffective = false
+    let history = container.state.history
+    let reverted = false
+    let unread = false
     const activity = new Map<string, { readonly at: number; readonly ended: boolean }>()
     const renamedTitles = new Map<string, string>()
     const archiveChanges = new Map<string, { readonly archived: boolean; readonly removed?: boolean }>()
@@ -1823,11 +1939,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (ownAggregate && sequence.seq !== undefined && view.watermark !== undefined && sequence.seq <= view.watermark) continue
       if (ownAggregate && view.sourceEpoch === undefined && sequence.sourceEpoch !== undefined) view = { ...view, sourceEpoch: sequence.sourceEpoch }
       const key = ephemeralPartKey(item.event)
-      if (!acceptsPartEvent(view.id, item.event, key)) continue
+      if (!acceptsPartEvent(view, item.event, key)) continue
       if (activityWatching && ["session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted",
         "session.step.started", "session.step.ended", "session.step.failed", "session.text.started", "session.reasoning.started", "session.reasoning.ended",
         "session.tool.input.started", "session.tool.called", "session.tool.success", "session.tool.failed"].includes(type)) refreshActivity = true
       if (type === "session.input.promoted") {
+        if (!view.messages.some((message) => message.id === Reflect.get(Object(eventData), "inputID"))) unread = true
         const data = typeof item.event === "object" && item.event !== null ? Reflect.get(item.event, "data") : undefined
         const inputID = data && typeof data === "object" ? Reflect.get(data, "inputID") : undefined
         if (typeof inputID === "string" && pendingRead?.sessionID === item.sessionID) pendingRead.promoted.add(inputID)
@@ -1848,6 +1965,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (category !== undefined) notifySession(category, item.sessionID)
       const at = now()
       const next = applySessionEvent(view, item.event, at)
+      if (ownAggregate && sequence.seq !== undefined) historyChanges.note(type, eventData, sequence.seq)
+      if (type === "session.input.deleted" && next.messages !== view.messages) {
+        const held = reanchorHistory(historyWindow(view.messages, history), next.messages, edges())
+        if (held.before !== history?.before || held.gap !== history?.gap?.after)
+          history = { status: history?.status ?? "idle", ...(held.before === undefined ? {} : { before: held.before }), ...(held.gap === undefined ? {} : { gap: { after: held.gap } }) }
+      }
+      if (type === "session.revert.committed" && ownAggregate) reverted = true
       if (next.messages !== view.messages || typeof type === "string" && type.startsWith("session.compaction.")) headValidator = undefined
       if (type === "session.autonomy.updated" && next.autonomy !== view.autonomy &&
         (typeof item.event === "object" && item.event !== null && Reflect.get(item.event, "data")?.effectiveChanged === true || autonomyCategories.some((category) => next.autonomy?.[category] !== view?.autonomy?.[category]) ||
@@ -1884,14 +2008,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (type === "session.deleted") {
         deletedSessions.add(item.sessionID)
         recordDeletedSession(transport, item.sessionID)
-      }
-      if (type === "session.compaction.ended") {
-        recordCovered(view, next)
-        const retained = new Set(next.messages.map((row) => row.id))
-        for (const [key, page] of segmentPages) {
-          if (Array.from(page.rows.keys()).some((id) => !retained.has(id))) segmentPages.delete(key)
-        }
-        segmentDepth = segmentPages.size
       }
       if (type === "session.compaction.ended" || type === "session.compaction.failed") {
         const jobID = eventData && typeof eventData === "object" ? Reflect.get(eventData, "jobID") : undefined
@@ -1966,7 +2082,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (renamedTitles.size > 0 || deletedSessions.size > 0) drainNoticeTitles()
     const publishedView = view && container.state.sessionStatus?.running.has(view.id) ? reconcileSessionStatus(view, container.state.sessionStatus,
       container.state.selectedSessionInfo?.id === view.id ? container.state.selectedSessionInfo.parentID : undefined) : view
-    if (publishedView?.messages !== container.state.view?.messages) headValidator = undefined
+    if (reverted) reader = undefined
+    const held = publishedView === undefined || publishedView.messages === container.state.view?.messages ? { view: publishedView, history }
+      : withinLimits(publishedView, history)
+    if (held.view?.messages !== container.state.view?.messages) headValidator = undefined
     const selectedChange = view === undefined ? undefined : archiveChanges.get(view.id)
     const nextSelected = container.state.selectedSessionInfo && deletedSessions.has(container.state.selectedSessionInfo.id)
       ? undefined
@@ -1986,7 +2105,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       ...previous,
       ...listed,
       todos,
-      view: publishedView,
+      view: held.view,
+      history: held.history,
       selectedSessionInfo: nextSelected,
       unhandledEvents: unhandled,
       notifications: delivery.entries(),
@@ -1994,6 +2114,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }))
     })
     releaseStops()
+    readIncomplete()
+    if (reverted || unread) void resyncSelected()
     if (archiveChanges.size > 0 || deletedSessions.size > 0) invalidateSessionInventoryQueries()
     if (view) {
       if (refreshPending && transport && view.id === container.state.activeSessionID) void loadPendingInputs(transport, view.id, selectionToken)
@@ -2013,8 +2135,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       readSessionUsageTotal(transport, container.state.activeSessionID, selectionToken)
     if (accountingChanged && !refreshTeam && teamWatching && transport && container.state.team?.status === "ready")
       void loadTeamEconomics(transport, selectionToken, container.state.team.rootID, container.state.team.tasks.map((task) => task.sessionID), "accounting")
-    if (items.some((item) => typeof item.event === "object" && item.event !== null && Reflect.get(item.event, "type") === "session.compaction.started") &&
-      container.state.activeSessionID !== undefined) void loadCompactionHistory(container.state.activeSessionID, selectionToken)
     if (transport !== undefined && container.state.activeSessionID !== undefined && (readEffective || items.some((item) => item.sessionID === container.state.activeSessionID && isSessionStateNotice(item.event))))
       void refreshAutonomy(transport, container.state.activeSessionID, selectionToken)
     if (transport !== undefined && container.state.activeSessionID !== undefined && items.some((item) => item.sessionID === container.state.activeSessionID && changesReviewItems(item.event)))
@@ -2039,20 +2159,23 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       return
     }
+    queuedBytes += measure(event)
     const previous = queued.at(-1)
     if (previous?.sessionID === sessionID) {
       const next = textDelta(event)
       const prior = next && textDelta(previous.event)
       if (next && prior && prior.type === next.type && prior.id === next.id &&
         prior.ordinal === next.ordinal && prior.epoch === next.epoch &&
+        next.offset === (prior.offset === undefined ? undefined : prior.offset + prior.delta.length) &&
         prior.delta.length + next.delta.length <= 65_536) {
         previous.event = { ...prior.event, data: { ...prior.data, delta: prior.delta + next.delta } }
+        if (queuedBytes >= queuedEventBytes) flush()
         return
       }
     }
     queued.push({ sessionID, event })
     // Background tabs can suspend the timer. Drain in wire order at the frame limit.
-    if (queued.length >= RemoteLimits.maxEventBatch) return flush()
+    if (queued.length >= RemoteLimits.maxEventBatch || queuedBytes >= queuedEventBytes) return flush()
     if (cancelBatch === undefined) {
       const drain = () => { if (cancelBatch === cancel) flush() }
       const frame = options.batchMs === undefined && !pageDocument()?.hidden && browser?.cancelAnimationFrame
@@ -2384,7 +2507,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         const machineID = container.state.activeDeviceID
         return shell ? [{ ...shell, ...(machineID ? { machineID, machineName: deviceName(machineID) } : {}) }] : []
       })
-      setState({ team: { ...team, shells, shellTruncated: shells.length < data.length || result !== undefined && Reflect.get(result, "truncated") === true, shellStatus: "ready" } })
+      setState({ team: { ...team, shells, shellTruncated: shells.length < data.length || result !== undefined && Reflect.get(result, "truncated") === true, shellRunningTruncated: shells.length < data.length || result !== undefined && (Reflect.get(result, "running_truncated") ?? Reflect.get(result, "truncated")) === true, shellStatus: "ready" } })
     }).finally(() => {
       if (teamShellRead !== read) return
       teamShellRead = undefined
@@ -2513,6 +2636,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       carouselRevision += 1
       lastStatusReload = -Infinity
       lastCarouselReload = -Infinity
+      carouselRetries = 0
       statusReadOwner = undefined
       statusReadPending = false
       statusReadAttempts = 0
@@ -2642,7 +2766,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (options.sessionID === container.state.activeSessionID && (operation === "session.compact" || operation === "session.switchModel")) headValidator = undefined
     const priorModel = container.state.view?.id === options.sessionID ? container.state.view?.model : undefined
     if (progress !== undefined) progress.mutation = mutation
-    setState({ mutations: [...container.state.mutations.filter((entry) => entry.id !== mutation.id), mutation] })
+    setState({ mutations: container.state.mutations.some((entry) => entry.id === mutation.id)
+      ? container.state.mutations.map((entry) => entry.id === mutation.id ? mutation : entry)
+      : [...container.state.mutations, mutation] })
     const jobID = mutation.kind === "compact" && typeof mutation.input.id === "string" ? mutation.input.id : undefined
     const jobSettled = jobID === undefined ? undefined : new Promise<RemoteRequestOutcome>((resolve) => compactionWaiters.set(jobID, resolve))
     const answered = active.request(operation, { sessionID: options.sessionID, input,
@@ -2651,7 +2777,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const settled = await (jobSettled === undefined ? answered : Promise.race([answered, jobSettled]))
     if (jobID !== undefined && settled.status === "ok" && settled.value !== undefined) {
       const result: unknown = typeof settled.value === "object" && settled.value !== null ? Reflect.get(settled.value, "data") : undefined
-      if (typeof result !== "object" || result === null || Reflect.get(result, "id") !== jobID || Reflect.get(result, "sessionID") !== options.sessionID)
+      if (typeof result !== "object" || result === null || (Reflect.get(result, "requestID") ?? Reflect.get(result, "id")) !== jobID || Reflect.get(result, "sessionID") !== options.sessionID)
         return settleCompaction(jobID, "unknown", "The machine did not report the requested compaction job")
       if (Reflect.get(result, "status") === "failed") {
         const failure = Reflect.get(result, "failure")
@@ -2787,13 +2913,25 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return { ...clearAssistantRetry(view), status: "idle", executionStarted: undefined }
   }
 
+  /** The reader's rows above a new snapshot that does not reach them. They are read again right after it. */
+  const readerRows = (base: SessionView, history: RemoteStoreState["history"], fresh: ReadonlySet<string>): HistoryWindow | undefined => {
+    const hole = base.messages.findIndex((message) => message.id === history?.gap?.after)
+    const meeting = base.messages.findIndex((message) => fresh.has(message.id))
+    const joined = meeting >= 0 && hole < 0
+    const kept = base.messages.slice(0, joined ? meeting : hole < 0 ? base.messages.length : hole + 1).filter((message) => !pendingTranscriptMessage(message) && !fresh.has(message.id))
+    const gap = joined ? undefined : lastEdge(kept, edges())
+    const above = joined ? kept : kept.slice(0, kept.findIndex((message) => message.id === gap) + 1)
+    if (!above.some((message) => message.id === reader) || !joined && gap === undefined) return undefined
+    return { messages: above, ...(history?.before === undefined ? {} : { before: history.before }), ...(gap === undefined ? {} : { gap }) }
+  }
+
   /**
    * Applies a canonical snapshot. A body that is not a session projection, or a
    * snapshot below the same source's durable watermark, is refused so the visible
    * transcript is never erased or rewound.
    */
   const applySnapshot = (owned: HydrationWindow, payload: unknown, validator: HeadValidator | undefined): {
-    readonly view: SessionView; readonly before?: string; readonly parentID?: string; readonly validator?: HeadValidator; readonly selectedSessionInfo?: SessionInfoView
+    readonly view: SessionView; readonly history: NonNullable<RemoteStoreState["history"]>; readonly heldReader: boolean; readonly parentID?: string; readonly validator?: HeadValidator; readonly selectedSessionInfo?: SessionInfoView
   } | "invalid" | "stale" => {
     if (owned.overflow || hydration !== owned) return "stale"
     const sessionID = owned.sessionID
@@ -2807,18 +2945,20 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (unchanged && (!ownsHeadValidator(validator) || base === undefined)) return "stale"
     if (base?.watermark !== undefined && snapshot.watermark < base.watermark) return "stale"
     const freshIDs = new Set(snapshot.messages.map((message) => message.id))
-    const head = snapshot.messages[0]
-    const checkpoint = hasCompactionCheckpoint(snapshot.messages)
+    const head = snapshot.messages.find((message) => !isCompactionRecord(message))
     const modern = typeof payload === "object" && payload !== null && assembled.has(payload)
-    const overlap = !modern && base !== undefined && pagedHistory && snapshot.before !== undefined && head !== undefined && historyRows.has(head.id) && !checkpoint
+    const overlap = !modern && base !== undefined && pagedHistory && snapshot.before !== undefined && head !== undefined && historyRows.has(head.id)
       ? base.messages.findIndex((message) => message.id === head.id && !pendingTranscriptMessage(message)) : -1
-    const before = unchanged || overlap > 0 ? container.state.history?.before : snapshot.before
-    const prefix = overlap > 0 ? base!.messages.slice(0, overlap).filter((message) => historyRows.has(message.id) && !freshIDs.has(message.id)) : []
+    const reading = !unchanged && overlap <= 0 && base !== undefined && reader !== undefined && !freshIDs.has(reader)
+      ? readerRows(base, container.state.history, freshIDs) : undefined
+    const before = unchanged || overlap > 0 ? container.state.history?.before : reading === undefined ? snapshot.before : reading.before
+    const gap = unchanged || overlap > 0 ? container.state.history?.gap?.after : reading?.gap
+    const prefix = reading?.messages ?? (overlap > 0 ? base!.messages.slice(0, overlap).filter((message) => historyRows.has(message.id) && !freshIDs.has(message.id)) : [])
     const combined = unchanged ? base!.messages : [
       ...prefix,
       ...(base?.messages.filter((message, index) => !freshIDs.has(message.id) &&
         (index >= overlap || !historyRows.has(message.id)) && pendingTranscriptMessage(message)) ?? []),
-      ...snapshot.messages,
+      ...keepParts(snapshot.messages, base?.messages),
     ]
     const samePosition = base?.watermark === snapshot.watermark
     const compactionIndex = snapshot.messages.findLastIndex((message) => message.kind === "compaction" && message.status === "completed")
@@ -2831,7 +2971,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       ...(base ?? createSessionView(sessionID)),
       ...reads,
       id: sessionID,
-      messages: unchanged ? combined : visibleTranscript(combined),
+      messages: unchanged ? combined : withCurrentCompactions(combined),
       generationSpeed: snapshot.generationSpeed ?? base?.generationSpeed,
       prediction: snapshot.prediction,
       contextWindow: unchanged || samePosition ? base?.contextWindow : snapshot.contextWindow ?? (compacted ? undefined : base?.contextWindow),
@@ -2849,18 +2989,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const view = container.state.sessionStatus === undefined ? resident : reconcileSessionStatus(resident, container.state.sessionStatus,
       snapshot.parentID ?? (container.state.selectedSessionInfo?.id === sessionID ? container.state.selectedSessionInfo.parentID : undefined))
     if (!unchanged) {
-      const retainedIDs = new Set(view.messages.map((message) => message.id))
-      const snapshotCovered = new Set(snapshot.coveredAssistantIDs)
-      sealed = {
-        sessionID,
-        parts: capSet(new Set(sealedPartKeys(view.messages)), sealedPartsLimit),
-        covered: capSet(new Set([
-          ...(base && sealed?.sessionID === sessionID ? [...sealed.covered].filter(id => !retainedIDs.has(id) && !snapshotCovered.has(id)) : []),
-          ...snapshot.coveredAssistantIDs,
-          ...combined.flatMap((message) => message.kind === "assistant" && !retainedIDs.has(message.id) ? [message.id] : []),
-          ...(checkpoint ? (base?.messages ?? []).flatMap((message) => message.kind === "assistant" && !retainedIDs.has(message.id) ? [message.id] : []) : []),
-        ]), sealedCoveredLimit),
-      }
+      sealed = { sessionID, parts: capSet(new Set(sealedPartKeys(view.messages)), sealedPartsLimit) }
     }
     const events = owned.events.filter((event) => {
       const { sourceEpoch } = readEventSequence(event)
@@ -2879,6 +3008,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     let hydrated: SessionView = unchanged ? view : { ...view, messages: carryStreamedText(view.messages, streamed) }
     let watermark = snapshot.watermark
+    let bounds: HistoryWindow = { messages: hydrated.messages, ...(before === undefined ? {} : { before }), ...(gap === undefined ? {} : { gap }) }
     let compactedDuringRead = false
     let archiveEventApplied = false
     for (const [index, event] of events.entries()) {
@@ -2886,23 +3016,28 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const seq = aggregate === undefined || aggregate === sessionID ? readEventSequence(event).seq : undefined
       const assistantID = ephemeralAssistantID(event)
       if (assistantID !== undefined && index < (coveredRetries.get(assistantID) ?? -1)) continue
-      if (seq !== undefined && seq <= watermark || !acceptsPartEvent(sessionID, event, ephemeralPartKey(event))) continue
+      if (seq !== undefined && seq <= watermark || !acceptsPartEvent(hydrated, event, ephemeralPartKey(event))) continue
       const type = event && typeof event === "object" ? Reflect.get(event, "type") : undefined
       if (typeof type === "string" && type.startsWith("session.compaction.")) compactedDuringRead = true
       if (type === "session.archived" || type === "session.unarchived") archiveEventApplied = true
-      hydrated = applySessionEvent(hydrated, event, now())
-      if (seq !== undefined) watermark = seq
+      const changed = applySessionEvent(hydrated, event, now())
+      if (type === "session.input.deleted") bounds = reanchorHistory({ ...bounds, messages: hydrated.messages }, changed.messages, edges())
+      hydrated = changed
+      if (seq !== undefined) {
+        historyChanges.note(type, Reflect.get(event as object, "data"), seq)
+        watermark = seq
+      }
     }
-    const hasCheckpoint = hasCompactionCheckpoint(hydrated.messages)
-    const retainedBefore = hasCheckpoint ? undefined : before
-    pagedHistory = (unchanged ? pagedHistory : overlap > 0) && !hasCheckpoint
+    snapshotsApplied += 1
+    if (!unchanged) pagedHistory = overlap > 0
+    if (!unchanged && transport?.hasMatchingContract() === false) rememberOlderPage(snapshot.messages, snapshot.before)
     if (!unchanged) historyRows = new Set([...freshIDs, ...prefix.map((message) => message.id)])
     const deviceID = container.state.activeDeviceID
     const token = unchanged ? validator?.token : snapshot.headToken
     const confirmed = token !== undefined && snapshot.sourceEpoch !== undefined && deviceID !== undefined && !compactedDuringRead &&
       snapshot.sessionID === sessionID && snapshot.watermarkSessionID === sessionID && snapshot.scope !== undefined &&
-      hydrated.messages === projected.messages && projected.messages.every((message) => historyRows.has(message.id) && message.kind !== "oversized")
-      ? { token, deviceID, sessionID, sourceEpoch: snapshot.sourceEpoch, limit: historyPageSize, before: retainedBefore } : undefined
+      hydrated.messages === projected.messages && projected.messages.every((message) => historyRows.has(message.id) && (message.kind !== "oversized" || message.state === "parts"))
+      ? { token, deviceID, sessionID, sourceEpoch: snapshot.sourceEpoch, limit: historyPageSize, before } : undefined
     const selected = container.state.selectedSessionInfo
     const rawHeadInfo = typeof payload === "object" && payload !== null ? readSessionInfo(Reflect.get(payload, "session")) : undefined
     const archiveEdit = sessionArchiveEdits.get(sessionID)
@@ -2927,7 +3062,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const selectedSessionInfo = info?.id === sessionID && selected?.id === sessionID
       ? { ...info, running: selected.running, attention: selected.attention, failed: selected.failed, lost: selected.lost } : info
     if (!unchanged) rememberPages(payload, false)
-    return { view: { ...hydrated, watermark }, before: retainedBefore, parentID: snapshot.parentID, validator: confirmed, selectedSessionInfo }
+    const held = withinLimits({ ...hydrated, watermark }, { status: "idle", ...(bounds.before === undefined ? {} : { before: bounds.before }), ...(bounds.gap === undefined ? {} : { gap: { after: bounds.gap } }) })
+    return { view: held.view, history: held.history ?? { status: "idle" }, heldReader: reading !== undefined, parentID: snapshot.parentID, validator: confirmed, selectedSessionInfo }
   }
 
   const loadTodos = async (owner: RemoteTransport, sessionID: string, token: number, admitted?: Promise<boolean>) => {
@@ -3250,10 +3386,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * failure or applies the snapshot after verifying that the selection that opened
    * this read still owns the view.
    */
-  const readSnapshotPayload = async (owner: RemoteTransport, sessionID: string, signal: AbortSignal, input: { readonly before?: string; readonly knownHead?: string }): Promise<RemoteRequestOutcome> => {
+  const readSnapshotPayload = async (owner: RemoteTransport, sessionID: string, signal: AbortSignal, input: HistoryPlace & { readonly knownHead?: string }): Promise<RemoteRequestOutcome> => {
     const token = selectionToken
     const owns = () => !signal.aborted && token === selectionToken && isCurrentConnection(owner) && sessionID === container.state.activeSessionID
-    const priorDepth = input.before === undefined ? segmentDepth : 1
+    const beside = input.after !== undefined || input.around !== undefined || input.oldest === true || input.search !== undefined
+    const current = owner.hasMatchingContract()
+    const priorDepth = input.before === undefined && !beside && current ? segmentDepth : 1
+    const limits = current ? { maxBytes: historyPageBytes, maxRowBytes: historyRowBytes } : {}
+    const oversized: unknown[] = []
     const pages = new Map<string, TranscriptPage>()
     const ordered: Record<string, unknown>[][] = []
     let head: Awaited<ReturnType<typeof materializePage>>
@@ -3263,9 +3403,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const key = before ?? ""
       if (!owns()) return { status: "unavailable", reason: "cancelled" }
       if (pages.has(key)) return { status: "ok", value: undefined }
-      const previous = segmentPages.get(key) ?? (head ? Array.from(segmentPages.values())[pages.size] : undefined)
-      const outcome = await owner.request("session.snapshot", { sessionID, signal, input: { limit: historyPageSize,
-        ...(before === undefined ? input : { before }), ...(globalThis.crypto?.subtle ? { transcript: inventory(previous) } : {}) } })
+      const previous = beside ? undefined : segmentPages.get(key) ?? (head ? Array.from(segmentPages.values())[pages.size] : undefined)
+      const outcome = await owner.request("session.snapshot", { sessionID, signal, input: { limit: historyPageSize, ...limits,
+        ...(before === undefined || input.search !== undefined ? input : { before }), ...(globalThis.crypto?.subtle ? { transcript: inventory(previous) } : {}) } })
       if (outcome.status !== "ok") return outcome
       const value = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
       if (typeof value !== "object" || value === null || !("transcript" in value)) return { status: "ok", value: head === undefined ? value : undefined }
@@ -3273,10 +3413,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (!owns()) return { status: "unavailable", reason: "cancelled" }
       if (!result) return { status: "ok", value: undefined }
       if (head && (result.page.sourceEpoch !== head.page.sourceEpoch || result.sequence !== head.sequence)) break
-      if (head && received + result.page.size > WireLimit.BULK_MESSAGE_BYTES) break
+      if (head && received + result.page.size > historyCacheBytes) break
       head ??= result
       received += result.page.size
       ordered.push(result.value.messages)
+      const named: unknown = Reflect.get(value, "oversized")
+      if (Array.isArray(named)) oversized.push(...named)
       pages.set(key, result.page)
       before = Reflect.get(value, "before")
       if (!before || pages.size >= priorDepth) break
@@ -3284,7 +3426,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (!head) return { status: "ok", value: undefined }
     const messages = ordered.reverse().flat()
     if (new Set(messages.map((message) => message.id)).size !== messages.length) return { status: "ok", value: undefined }
-    const value = { ...head.value, before, messages }
+    const value = { ...head.value, before, messages, ...(oversized.length === 0 ? {} : { oversized }) }
     assembled.set(value, pages)
     return { status: "ok", value }
   }
@@ -3369,23 +3511,71 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const scenarioHead = (key: ScenarioKey) => container.state.view?.scenarios?.[scenarioKey(key)]?.head ?? 0
 
-  const loadCompactionHistory = async (sessionID: string, token: number) => {
+  const readNewestCompactions = async (): Promise<boolean> => {
     const owner = transport
-    if (!owner || token !== selectionToken || container.state.activeSessionID !== sessionID || compactionAttemptedToken === token ||
-      !container.state.view?.messages.some((message) => message.kind === "compaction" && message.jobID && message.status !== "pending")) return
-    compactionAttemptedToken = token
+    const token = selectionToken
+    const sessionID = container.state.activeSessionID
+    if (!owner || sessionID === undefined) return false
     const read = { token, live: [] as { readonly event: unknown; readonly at: number }[] }
     compactionRead = read
     try {
-      const outcome = await owner.request("session.compaction.list", { sessionID, signal: selectionReads.signal, timeoutMs: 5_000 }).catch(() => undefined)
-      if (token !== selectionToken || compactionRead !== read || container.state.activeSessionID !== sessionID || outcome?.status !== "ok" || container.state.view === undefined) return
+      const outcome = await owner.request("session.compaction.list", { sessionID, signal: selectionReads.signal, timeoutMs: 5_000,
+        ...(owner.hasMatchingContract() ? { input: { limit: RemoteLimits.maxCompactionHistory, original: true } } : {}) }).catch(() => undefined)
+      if (token !== selectionToken || compactionRead !== read || container.state.activeSessionID !== sessionID || outcome?.status !== "ok" || container.state.view === undefined) return false
       const value = outcome.value
       const loaded = readCompactionHistory(typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined)
-      if (loaded === undefined) return
+      if (loaded === undefined) return false
       const current = read.live.reduce<SessionView>((view, item) => applySessionEvent(view, item.event, item.at),
         { ...createSessionView(sessionID), compactionHistory: loaded })
       setState({ view: { ...container.state.view, compactionHistory: current.compactionHistory } })
+      return true
     } finally { if (compactionRead === read) compactionRead = undefined }
+  }
+
+  const loadCompactions = async () => {
+    if (!transport || container.state.activeSessionID === undefined || compactionAttemptedToken === selectionToken || container.state.view?.watermark === undefined) return
+    compactionAttemptedToken = selectionToken
+    await readNewestCompactions()
+  }
+
+  /** Shows the page before or after the shown one. The newest page stays loaded and keeps receiving live entries. */
+  const stepCompactions = async (step: "older" | "newer") => {
+    const owner = transport
+    const token = selectionToken
+    const sessionID = container.state.activeSessionID
+    const started = container.state.view
+    const browse: CompactionBrowseView = started?.compactionBrowse ?? { places: [] }
+    if (!owner || sessionID === undefined || started?.compactionHistory === undefined || browse.read === "loading") return
+    const current = () => token === selectionToken && container.state.activeSessionID === sessionID
+    const show = (next: CompactionBrowseView | undefined) => {
+      const view = container.state.view
+      if (!current() || view === undefined) return
+      const { compactionBrowse: _browse, ...rest } = view
+      setState({ view: next === undefined ? rest : { ...rest, compactionBrowse: next } })
+    }
+    if (step === "newer" && browse.places.length < 2) return show(undefined)
+    const { read: _read, retry: _retry, ...shown } = browse
+    if (shown.page === undefined && started.compactionHistory.moved) {
+      show({ ...shown, read: "loading" })
+      if (!await readNewestCompactions()) return show({ ...shown, read: "failed", retry: step })
+      if (!current()) return
+    }
+    const before = step === "newer" ? shown.places.at(-2) : (shown.page ?? container.state.view?.compactionHistory)?.older
+    if (before === undefined) return show(shown.page === undefined ? undefined : shown)
+    show({ ...shown, read: "loading" })
+    const outcome = await owner.request("session.compaction.list", { sessionID, signal: selectionReads.signal, timeoutMs: 5_000,
+      input: { before, limit: RemoteLimits.maxCompactionHistory } }).catch(() => undefined)
+    if (!current()) return
+    if (outcome?.status === "failed" && outcome.error.code === "invalid_message") {
+      const view = container.state.view
+      if (view?.compactionHistory === undefined) return
+      setState({ view: { ...view, compactionHistory: { ...view.compactionHistory, moved: true }, compactionBrowse: { places: [], read: "loading" } } })
+      return show(await readNewestCompactions() ? undefined : { places: [], read: "failed", retry: "older" })
+    }
+    const value = outcome?.status === "ok" ? outcome.value : undefined
+    const page = readCompactionHistory(typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined, before)
+    show(page === undefined ? { ...shown, read: "failed", retry: step }
+      : { places: step === "newer" ? shown.places.slice(0, -1) : [...shown.places, before], page })
   }
 
   const historyFailure = (outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>) =>
@@ -3393,60 +3583,304 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       ? "Update the connected device to read windowed Session history."
       : describeOutcome(outcome, "Session history")
 
+  /** Reads one page next to the reader's rows and reads it again while newer changes have overtaken it. */
+  const readHistoryPage = async (stream: LiveStream, controller: AbortController, input: HistoryPlace): Promise<
+    { readonly page: SessionSnapshot; readonly messages: readonly RemoteMessageView[]; readonly value: unknown } | { readonly error: string; readonly gone?: true } | undefined> => {
+    const sourceEpoch = container.state.view?.sourceEpoch
+    const owns = () => !controller.signal.aborted && ownsStream(stream) && container.state.view?.sourceEpoch === sourceEpoch
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const applied = snapshotsApplied
+      const outcome = await readSnapshotPayload(stream.owner, stream.sessionID, controller.signal, input)
+      if (!owns()) return undefined
+      if (outcome.status !== "ok") return { error: historyFailure(outcome), ...(outcome.status === "failed" && (outcome.error.code === "not_found" || outcome.error.code === "invalid_message") ? { gone: true as const } : {}) }
+      const page = projectedSnapshot(outcome.value)
+      if (page === undefined || page.headUnchanged || page.watermark === undefined || input.before !== undefined && page.before === input.before || input.after !== undefined && page.after === input.after ||
+        page.sessionID !== undefined && page.sessionID !== stream.sessionID || page.watermarkSessionID !== undefined && page.watermarkSessionID !== stream.sessionID ||
+        sourceEpoch === undefined || page.sourceEpoch !== sourceEpoch) return { error: "The older history page was not readable." }
+      if (applied !== snapshotsApplied) continue
+      const messages = historyChanges.settle(page.messages, page.watermark, new Set(container.state.view?.messages.map((message) => message.id)))
+      if (messages !== undefined) return { page, messages, value: outcome.value }
+    }
+    return { error: "The history kept changing while it was read." }
+  }
+
+  const historyEdges = () => {
+    const history = container.state.history
+    return { ...(history?.before === undefined ? {} : { before: history.before }), ...(history?.gap === undefined ? {} : { gap: history.gap }) }
+  }
+
   const loadOlderMessages = async () => {
     const sessionID = container.state.activeSessionID
     const before = container.state.history?.before
     const owner = transport
+    if (sessionID && owner && !before && container.state.history?.status === "error") return resyncSelected()
     if (!sessionID || !before || !owner || container.state.history?.status === "loading") return
-    if (hasCompactionCheckpoint(container.state.view?.messages ?? [])) {
-      setState({ history: { status: "idle" } })
-      return
-    }
-    const token = selectionToken
-    const stream = liveStream(owner, sessionID, token)
+    const stream = liveStream(owner, sessionID, selectionToken)
     if (stream === undefined || !ownsStream(stream)) return
     const controller = new AbortController()
     historyRead?.abort()
     historyRead = controller
-    setState({ history: { status: "loading", before } })
-    const sourceEpoch = container.state.view?.sourceEpoch
-    const outcome = await readSnapshotPayload(owner, sessionID, controller.signal, { before })
+    reader ??= container.state.view?.messages[0]?.id
+    setState({ history: { status: "loading", ...historyEdges() } })
+    const read = await readHistoryPage(stream, controller, { before })
     if (historyRead === controller) historyRead = undefined
-    if (controller.signal.aborted || !ownsStream(stream) || container.state.history?.before !== before || container.state.view?.sourceEpoch !== sourceEpoch) return
-    if (outcome.status !== "ok") {
-      setState({ history: { status: "error", before, error: historyFailure(outcome) } })
+    const { view, history } = container.state
+    if (read === undefined || view === undefined || history?.status !== "loading") return settleHistory()
+    if (history.before !== before) {
+      setState({ history: { status: "idle", ...historyEdges() } })
       return
     }
-    const page = projectedSnapshot(outcome.value)
-    if (page === undefined || page.headUnchanged || page.watermark === undefined || page.before === before ||
-      page.sessionID !== undefined && page.sessionID !== sessionID || page.watermarkSessionID !== undefined && page.watermarkSessionID !== sessionID ||
-      sourceEpoch === undefined || page.sourceEpoch !== sourceEpoch) {
-      setState({ history: { status: "error", before, error: "The older history page was not readable." } })
+    if ("error" in read) {
+      setState({ history: { status: "error", ...historyEdges(), error: read.error } })
+      return
+    }
+    const resident = new Set(view.messages.map((message) => message.id))
+    const added = keepParts(read.messages.filter((message) => !resident.has(message.id)))
+    if (!stream.owner.hasMatchingContract()) {
+      const below = view.messages.find((message) => olderPages.get(message.id)?.before === before)?.id
+      rememberOlderPage(added, read.page.before, before, below)
+    }
+    const messages = withCurrentCompactions([...added, ...view.messages])
+    pagedHistory = true
+    const nextBefore = read.page.before
+    const validator = headValidator !== undefined && read.page.watermark === view.watermark && messages.length === read.page.messages.length + view.messages.length &&
+      !read.page.messages.some((message) => message.kind === "oversized" && message.state !== "parts")
+      ? { ...headValidator, before: nextBefore } : undefined
+    rememberPages(read.value, true)
+    for (const message of added) historyRows.add(message.id)
+    const gap = history.gap
+    const grown = { ...view, messages, contextHistory: boundContextHistory([...read.page.contextHistory ?? [], ...view.contextHistory ?? []]) }
+    const held = withinLimits(grown, { status: "idle", ...(nextBefore === undefined ? {} : { before: nextBefore }), ...(gap === undefined ? {} : { gap }) })
+    setState({ view: held.view, ...(held.history === undefined ? {} : { history: held.history }) }, held.view === grown ? validator : undefined)
+  }
+
+  const loadNewerMessages = async () => {
+    const sessionID = container.state.activeSessionID
+    const after = container.state.history?.gap?.after
+    const owner = transport
+    if (!sessionID || !after || !owner || newerRead !== undefined || container.state.history?.status === "loading") return
+    const stream = liveStream(owner, sessionID, selectionToken)
+    if (stream === undefined || !ownsStream(stream)) return
+    const controller = new AbortController()
+    newerRead = controller
+    const read = owner.hasMatchingContract() ? await readHistoryPage(stream, controller, { after }) : await readFollowingPage(stream, controller, after)
+    if (newerRead === controller) newerRead = undefined
+    const view = container.state.view
+    const history = container.state.history
+    if (read === undefined || view === undefined || history?.gap?.after !== after) return
+    if ("error" in read) {
+      if (read.gone) reader = undefined
+      const held = withinLimits(view, { ...history, gap: { after, failed: true } })
+      setState({ view: held.view, ...(held.history === undefined ? {} : { history: held.history }) })
+      return
+    }
+    joinReader(view, history, view.messages.slice(0, view.messages.findIndex((message) => message.id === after) + 1), read)
+  }
+
+  const openHistoryAt = async (messageID?: string): Promise<boolean> => {
+    const shown = container.state.view
+    const sessionID = container.state.activeSessionID
+    const owner = transport
+    if (shown === undefined || !sessionID || shown.id !== sessionID) return false
+    cancelJump()
+    if (messageID === undefined ? container.state.history?.before === undefined && container.state.history?.status !== "error" : shown.messages.some((message) => message.id === messageID)) return true
+    if (owner?.hasMatchingContract() !== true) return false
+    const stream = liveStream(owner, sessionID, selectionToken)
+    if (stream === undefined || !ownsStream(stream)) return false
+    const controller = beginJump()
+    const read = await readHistoryPage(stream, controller, messageID === undefined ? { oldest: true } : { around: messageID })
+    if (!endJump(controller) || read === undefined || "error" in read || messageID === undefined && read.page.before !== undefined) return false
+    return land(read, messageID ?? read.messages[0]?.id)
+  }
+
+  const beginJump = () => {
+    const controller = new AbortController()
+    historyRead?.abort()
+    newerRead?.abort()
+    newerRead = undefined
+    historyRead = controller
+    jump = controller
+    setState({ history: { status: "loading", ...historyEdges() } })
+    return controller
+  }
+
+  /** Whether the jump still belongs to the person's last choice. */
+  const endJump = (controller: AbortController) => {
+    const owned = jump === controller
+    if (owned) jump = undefined
+    if (historyRead === controller) historyRead = undefined
+    settleHistory()
+    return owned
+  }
+
+  /** Moves the reader to `target` on a page that was read for it. */
+  const land = (read: { readonly page: SessionSnapshot; readonly messages: readonly RemoteMessageView[] }, target: string | undefined) => {
+    const { view, history } = container.state
+    if (view === undefined || target === undefined || !read.messages.some((message) => message.id === target)) return false
+    reader = target
+    if (!view.messages.some((message) => message.id === target)) joinReader(view, { ...history, status: "idle" }, [], read)
+    return container.state.view?.messages.some((message) => message.id === target) === true
+  }
+
+  const findInHistory = async (query: string, before?: string): Promise<HistoryFind | undefined> => {
+    const search = query.trim()
+    const sessionID = container.state.activeSessionID
+    const owner = transport
+    if (search === "" || !sessionID || container.state.view?.id !== sessionID) return undefined
+    cancelJump()
+    if (owner === undefined) return { status: "stopped", error: "The device is not connected." }
+    const stream = liveStream(owner, sessionID, selectionToken)
+    if (stream === undefined || !ownsStream(stream)) return { status: "stopped", error: "The device is not connected." }
+    if (!owner.hasMatchingContract()) return { status: "unsupported" }
+    const controller = beginJump()
+    for (let cursor = before; ;) {
+      const read = await readHistoryPage(stream, controller, { search, ...(cursor === undefined ? {} : { before: cursor }) })
+      const found: unknown = read === undefined || "error" in read ? undefined : Reflect.get(Object(read.value), "found")
+      if (jump === controller && read !== undefined && !("error" in read) && found === undefined && read.page.before !== undefined) {
+        cursor = read.page.before
+        continue
+      }
+      if (!endJump(controller) || read === undefined) return undefined
+      if ("error" in read) return { status: "stopped", error: read.error }
+      if (typeof found !== "string") return { status: "none" }
+      return land(read, found) ? { status: "found", id: found } : { status: "stopped", error: "The match could not be loaded." }
+    }
+  }
+
+  /** Puts a page between the reader's rows and the newest ones and closes the gap when they meet. */
+  const joinReader = (view: SessionView, history: NonNullable<RemoteStoreState["history"]>, above: readonly RemoteMessageView[],
+    read: { readonly page: SessionSnapshot; readonly messages: readonly RemoteMessageView[] }) => {
+    const hole = view.messages.findIndex((message) => message.id === history.gap?.after)
+    const live = view.messages.slice(hole + 1)
+    const newest = new Set(live.map((message) => message.id))
+    const known = new Set(above.map((message) => message.id))
+    const met = read.page.after === undefined || read.page.messages.some((message) => newest.has(message.id))
+    const upper = [...above, ...keepParts(read.messages.filter((message) => !newest.has(message.id) && !known.has(message.id)), view.messages)]
+    const gap = met ? undefined : lastEdge(upper, edges())
+    for (const message of upper) historyRows.add(message.id)
+    const before = above.length === 0 ? read.page.before : history.before
+    const held = withinLimits({ ...view, messages: withCurrentCompactions([...upper, ...live]) },
+      { status: history.status === "loading" ? "loading" : "idle", ...(before === undefined ? {} : { before }), ...(gap === undefined ? {} : { gap: { after: gap } }) })
+    setState({ view: held.view, ...(held.history === undefined ? {} : { history: held.history }) })
+  }
+
+  /** Reads the reader's rows again after a snapshot that did not reach them; events may have been missed. */
+  const refreshReader = async (stream: LiveStream) => {
+    const at = reader
+    const kept = container.state.view?.messages.find((message) => message.id === at)
+    if (at === undefined || kept === undefined || newerRead !== undefined || !ownsStream(stream)) return
+    const controller = new AbortController()
+    newerRead = controller
+    const read = stream.owner.hasMatchingContract() ? await readHistoryPage(stream, controller, { around: at }) : await readOwnPage(stream, controller, at)
+    if (newerRead === controller) newerRead = undefined
+    if (reader !== at) {
+      if (reader !== undefined && !controller.signal.aborted) void refreshReader(stream)
       return
     }
     const view = container.state.view
-    if (view === undefined) return
-    const existing = new Set(page.messages.map((message) => message.id))
-    const messages = visibleTranscript([...page.messages, ...view.messages.filter((message) => !existing.has(message.id))])
-    pagedHistory = !hasCompactionCheckpoint(messages)
-    const nextBefore = pagedHistory ? page.before : undefined
-    const validator = headValidator !== undefined && pagedHistory && page.watermark === view.watermark && messages.length === page.messages.length + view.messages.length &&
-      !view.messages.some((message) => existing.has(message.id)) && !page.messages.some((message) => message.kind === "oversized")
-      ? { ...headValidator, before: nextBefore } : undefined
-    rememberPages(outcome.value, true)
-    for (const message of page.messages) historyRows.add(message.id)
-    setState({ view: { ...view, messages }, history: { status: "idle", ...(nextBefore === undefined ? {} : { before: nextBefore }) } }, validator)
-    void loadCompactionHistory(sessionID, token)
+    const history = container.state.history
+    if (read === undefined || view === undefined || history === undefined || history.status === "loading" || !view.messages.some((message) => message.id === at)) return
+    if ("error" in read || !read.messages.some((message) => message.id === at)) {
+      reader = undefined
+      const held = withinLimits(view, history)
+      setState({ view: held.view, ...(held.history === undefined ? {} : { history: held.history }) })
+      return
+    }
+    if (history.gap !== undefined) return joinReader(view, history, [], read)
+    const fresh = new Set(read.page.messages.map((message) => message.id))
+    const meeting = view.messages.findLastIndex((message) => fresh.has(message.id))
+    const rest = view.messages.slice(meeting + 1)
+    const held = withinLimits({ ...view, messages: withCurrentCompactions([...keepParts(read.messages, view.messages), ...rest]) },
+      { status: "idle", ...(read.page.before === undefined ? {} : { before: read.page.before }) })
+    setState({ view: held.view, ...(held.history === undefined ? {} : { history: held.history }) })
   }
 
-  const loadOversizedMessage = async (messageID: string) => {
+  /** Ends a "loading" that no read owns any more. */
+  const settleHistory = () => {
+    if (historyRead === undefined && container.state.history?.status === "loading") setState({ history: { status: "idle", ...historyEdges() } })
+  }
+
+  const cancelJump = () => {
+    if (jump === undefined) return
+    jump.abort()
+    if (historyRead === jump) historyRead = undefined
+    jump = undefined
+    settleHistory()
+  }
+
+  const rememberOlderPage = (rows: readonly RemoteMessageView[], before?: string, request?: string, below?: string) => {
+    const [first, last] = [rows[0], rows.at(-1)]
+    if (first === undefined || last === undefined) return
+    olderPages.set(first.id, { ...(before === undefined ? {} : { before }), ...(request === undefined ? {} : { request }) })
+    if (below !== undefined) followingPages.set(last.id, below)
+  }
+
+  /** The page after `after` from a device that only reads upwards. From the newest page it may have to search. */
+  const readFollowingPage = async (stream: LiveStream, controller: AbortController, after: string): ReturnType<typeof readHistoryPage> => {
+    const first = followingPages.get(after)
+    let request = first === undefined ? undefined : olderPages.get(first)?.request
+    let below: string | undefined
+    for (let page = 0; first !== undefined && page < historySearchPages; page += 1) {
+      const read = await readHistoryPage(stream, controller, request === undefined ? {} : { before: request })
+      if (read === undefined || "error" in read) return read
+      const start = read.messages.findIndex((message) => message.id === first)
+      if (start >= 0) {
+        const messages = read.messages.slice(start)
+        const last = messages.at(-1)
+        rememberOlderPage(messages, olderPages.get(first)?.before, request, below ?? (last === undefined ? undefined : followingPages.get(last.id)))
+        return { page: { ...read.page, ...(request === undefined || last === undefined ? {} : { after: last.id }) }, messages, value: read.value }
+      }
+      rememberOlderPage(read.messages, read.page.before, request, below)
+      below = read.messages[0]?.id
+      if (read.page.before === undefined) break
+      request = read.page.before
+    }
+    return { error: "The next messages could not be found.", gone: true }
+  }
+
+  /** The reader's own page from a device that only reads upwards. */
+  const readOwnPage = async (stream: LiveStream, controller: AbortController, at: string): ReturnType<typeof readHistoryPage> => {
+    const messages = container.state.view?.messages ?? []
+    const first = messages.slice(0, messages.findIndex((message) => message.id === at) + 1).findLast((message) => olderPages.has(message.id))
+    const request = first === undefined ? undefined : olderPages.get(first.id)?.request
+    if (request === undefined) return undefined
+    const read = await readHistoryPage(stream, controller, { before: request })
+    const last = read === undefined || "error" in read ? undefined : read.messages.at(-1)
+    return read === undefined || "error" in read || last === undefined ? read : { ...read, page: { ...read.page, after: last.id } }
+  }
+
+  /** Reads the newest page again when an older device left no cursor to the rows that had to go. */
+  const refreshLostHead = () => {
+    if (refreshingHead) return
+    refreshingHead = true
+    queueMicrotask(() => { void resyncSelected().finally(() => { refreshingHead = false }) })
+  }
+
+  const followLatest = () => {
+    cancelJump()
+    readAt(undefined)
+  }
+
+  const readAt = (messageID?: string) => {
+    if (reader === messageID) return
+    reader = messageID
+    const view = container.state.view
+    if (view === undefined || view.id !== container.state.activeSessionID) return
+    const held = withinLimits(view, container.state.history)
+    if (held.view !== view || held.history !== container.state.history) setState({ view: held.view, ...(held.history === undefined ? {} : { history: held.history }) })
+  }
+
+  const loadOversizedMessage = async (messageID: string, offset?: number) => {
     const sessionID = container.state.activeSessionID
     const deviceID = container.state.activeDeviceID
     const owner = transport
     const token = selectionToken
     const sourceEpoch = container.state.view?.sourceEpoch
-    if (!sessionID || !deviceID || !owner || oversizedReads.has(messageID) ||
-      !container.state.view?.messages.some((message) => message.kind === "oversized" && message.id === messageID)) return
+    const shown = container.state.view?.messages.find((message) => message.id === messageID)
+    if (!sessionID || !deviceID || !owner || oversizedReads.has(messageID) || shown?.kind !== "oversized") return
+    const wanted = Math.max(0, offset ?? shown.wanted ?? shown.part?.offset ?? 0)
+    const parted = shown.state === "parts" || shown.part !== undefined || offset !== undefined
+    const current = owner.hasMatchingContract()
     const controller = new AbortController()
     oversizedReads.set(messageID, controller)
     const owns = () => !controller.signal.aborted && token === selectionToken && isCurrentConnection(owner) &&
@@ -3456,9 +3890,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (view === undefined || !owns()) return
       setState({ view: { ...view, messages: view.messages.map((entry) => entry.kind === "oversized" && entry.id === messageID ? replace(entry) : entry) } })
     }
-    update((entry) => ({ ...entry, state: "loading" }))
+    update((entry) => ({ ...entry, state: "loading", ...(parted ? { wanted } : {}) }))
     try {
-      const outcome = await owner.request("session.message", { sessionID, input: { messageID },
+      const outcome = await owner.request("session.message", { sessionID,
+        input: { messageID, ...(current ? { maxBytes: historyRowBytes, limit: messagePart, ...(parted ? { offset: wanted } : {}) } : {}) },
         httpBulk: { deviceID, fetch: options.fetch }, signal: controller.signal })
       if (!owns()) return
       if (outcome.status === "failed" && outcome.error.code === "not_found") {
@@ -3467,15 +3902,25 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       if (outcome.status === "failed" && (outcome.error.code === "unknown_operation" || outcome.error.code === "invalid_message"))
         setState({ notice: "Update the connected device to read full Session content." })
-      const message = outcome.status === "ok" && outcome.value && typeof outcome.value === "object"
-        ? readProjectedMessage(Reflect.get(outcome.value, "data")) : undefined
-      update((entry) => message?.id === messageID ? message : { ...entry, state: "error" })
+      const value = outcome.status === "ok" && outcome.value && typeof outcome.value === "object" ? outcome.value : undefined
+      const message = value === undefined ? undefined : readProjectedMessage(Reflect.get(value, "data"))
+      const part = value === undefined ? undefined : readMessagePart(Reflect.get(value, "slice"))
+        ?? (message !== undefined && (parted || shortenRows([message])[0] !== message) ? textPart(readableText(message), wanted, messagePart) : undefined)
+      update((entry) => {
+        if (message?.id !== messageID) return { ...entry, state: "error" }
+        if (part === undefined) return message
+        return { kind: "oversized", id: messageID, projected: true, state: "parts", part }
+      })
     } catch {
       update((entry) => ({ ...entry, state: "error" }))
     } finally {
       if (oversizedReads.get(messageID) === controller) oversizedReads.delete(messageID)
     }
   }
+
+  const refreshParts = (messages: readonly RemoteMessageView[]) => messages.forEach((message) => {
+    if (message.kind === "oversized" && (message.state === "pending" || message.part !== undefined)) void loadOversizedMessage(message.id)
+  })
 
   const reloadSnapshot = async (stream: LiveStream): Promise<"applied" | "refused" | "unavailable"> => {
     if (!ownsStream(stream)) return "unavailable"
@@ -3506,17 +3951,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         oversizedReads.clear()
       }
       publishHead(owned, { view, ...(container.state.live?.sessionID === sessionID ? { live: { sessionID, status: container.state.live.status, verified: true } } : {}),
-        history: { status: "idle", ...(applied.before === undefined ? {} : { before: applied.before }) }, selectedSessionInfo: applied.selectedSessionInfo ?? container.state.selectedSessionInfo }, applied.validator)
+        history: applied.history, selectedSessionInfo: applied.selectedSessionInfo ?? container.state.selectedSessionInfo }, applied.validator)
       if (applied.selectedSessionInfo?.id === sessionID && openRootInfo?.id === sessionID &&
         (applied.selectedSessionInfo.archived !== openRootInfo.archived || applied.selectedSessionInfo.removed !== openRootInfo.removed)) {
         applySessionArchiveState(sessionID, applied.selectedSessionInfo.archived, applied.selectedSessionInfo.removed, applied.selectedSessionInfo.removedAt)
       }
       if (view.title !== undefined) syncSessionTitle(sessionID, view.title)
       settleConfirmedSends(sessionID, view.messages)
-      void loadCompactionHistory(sessionID, token)
+      if (applied.heldReader) void refreshReader(stream)
       void loadScenarios()
       void loadRecall(stream)
-      view.messages.filter((message) => message.kind === "oversized" && message.state === "pending").forEach((message) => { void loadOversizedMessage(message.id) })
+      refreshParts(view.messages)
       if (teamWatching && container.state.team !== undefined) void loadTeam(owner, token, container.state.team.rootID, undefined, "all")
       return "applied"
     } finally {
@@ -3624,7 +4069,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     ...(failures ? { failed: status.failed.has(id) } : {}),
   })
 
-  const publishSessionStatus = (status: NonNullable<RemoteStoreState["sessionStatus"]>) => {
+  const publishSessionStatus = (reported: NonNullable<RemoteStoreState["sessionStatus"]>) => {
+    const status = { ...reported, since: new Map([...reported.attention].map((id) => [id, container.state.sessionStatus?.since?.get(id) ?? now()])) }
     const rows = sessionPages.map((page) => ({ ...page, rows: page.rows.map((row) => ({ ...row, ...rowStatus(status, row.id) })) }))
     sessionPages = rows
     setState({ sessionStatus: status, sessions: withOpenRoot(sortSessions(rows.flatMap((page) => page.rows)), status),
@@ -3686,7 +4132,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       [...status.running].some((id) => !previous.running.has(id)) || [...status.attention].some((id) => !previous.attention.has(id))
     statusBaseline = true
     publishSessionStatus(status)
-    if (changed) {
+    if (changed || container.state.carouselStatus === "error") {
       carouselRevision += 1
       carouselRefreshPending = true
     }
@@ -3740,6 +4186,19 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   let carouselNotice: string | undefined
+  let carouselRetries = 0
+  let cancelCarouselRetry: (() => void) | undefined
+  const retryCarouselSessions = (owner: RemoteTransport) => {
+    cancelCarouselRetry?.()
+    cancelCarouselRetry = schedule(() => {
+      cancelCarouselRetry = undefined
+      if (!isCurrentConnection(owner) || container.state.carouselStatus !== "error") return
+      carouselRevision += 1
+      carouselRefreshPending = true
+      void reloadStatusFirstPage(owner)
+    }, Math.min(inventoryCooldownMs * 2 ** carouselRetries, offlineProbeCapMs))
+    carouselRetries += 1
+  }
   const loadCarouselSessions = async (owner: RemoteTransport, revision: number) => {
     if (container.state.carouselSessions?.length === 0 && container.state.carouselStatus !== "loading" && container.state.carouselStatus !== "ready") setState({ carouselStatus: "loading" })
     const rows = (value: unknown, group: "waiting" | "running" | "idle") => {
@@ -3778,6 +4237,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       carouselNotice = describeOutcome(current, "Running Sessions")
       setState({ notice: carouselNotice, carouselStatus: "error" })
+      retryCarouselSessions(owner)
       return
     }
     const running = sortSessions([...waitingRows, ...(current === undefined ? [] : rows(current.value, "running"))]).slice(0, carouselLimit)
@@ -3791,6 +4251,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       carouselNotice = describeOutcome(recent, "Recent Sessions")
       setState({ notice: carouselNotice, carouselSessions: withWorkspaceNames(running), carouselStatus: "error", notifications: delivery.entries() })
+      retryCarouselSessions(owner)
       return
     }
     const combined = sortSessions([...running, ...(recent === undefined ? [] : rows(recent.value, "idle"))]).slice(0, carouselLimit)
@@ -3799,6 +4260,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (!waitingUnavailable) carouselNotice = undefined
     setState({ carouselSessions: withWorkspaceNames(combined), carouselStatus: waitingUnavailable ? "error" : "ready", notifications: delivery.entries(),
       ...(recovered ? { notice: undefined } : {}) })
+    if (waitingUnavailable) retryCarouselSessions(owner)
+    else carouselRetries = 0
   }
 
   const loadSessions = async (token: number, cursor?: string, direction: "next" | "previous" = "next", rebase = cursor === undefined && sessionPages.length > 0 && !container.state.sessionRowsStale) => {
@@ -4120,7 +4583,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const reopening = container.state.view?.id === sessionID && container.state.live?.sessionID === sessionID && container.state.live.verified
     if (!reopening) {
       pagedHistory = false
+      olderPages.clear()
+      followingPages.clear()
       historyRows.clear()
+      historyChanges.clear()
+      unloaded.clear()
+      reader = undefined
     }
     setState({ activeSessionID: sessionID, selectedSessionInfo: info,
       view: reopening && container.state.view
@@ -4266,7 +4734,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const teamRootID = applied.parentID ?? container.state.selectedSessionInfo?.parentID ?? sessionID
       const retained = sameFamily && teamRootID === container.state.team?.rootID
       publishHead(owned, { view, live: { sessionID, status: "live", verified: true },
-        history: { status: "idle", ...(applied.before === undefined ? {} : { before: applied.before }) }, team: teamWatching ? retained ? container.state.team : emptyTeam(teamRootID, "loading") : undefined,
+        history: applied.history, team: teamWatching ? retained ? container.state.team : emptyTeam(teamRootID, "loading") : undefined,
         familyActivity: activityWatching ? retained ? container.state.familyActivity : { rootID: teamRootID, status: "loading", members: [] } : undefined,
         teamCues: retained ? container.state.teamCues : [],
         selectedSessionInfo: applied.selectedSessionInfo ?? (container.state.selectedSessionInfo?.id === sessionID
@@ -4283,7 +4751,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (view.title !== undefined) syncSessionTitle(sessionID, view.title)
       resumeTeam(teamRootID, retained)
       settleConfirmedSends(sessionID, view.messages)
-      void loadCompactionHistory(sessionID, token)
+      const stream = applied.heldReader ? liveStream(active, sessionID, token) : undefined
+      if (stream !== undefined) void refreshReader(stream)
       void loadScenarios()
       void loadCapturedChanges(active, sessionID, token)
       void loadReview(active, sessionID, token)
@@ -4408,10 +4877,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const views = { recall: true, lifecycle: true }
     let recall = 0
     let other = 0
-    const show = (items: readonly unknown[]) => {
+    const counted = (items: readonly unknown[]) => {
       const receipts = items.filter(isLoggedRecall).length
       recall += receipts
       other += items.length - receipts
+      return items
+    }
+    const show = (items: readonly unknown[]) => {
       if (!ownsStream(stream)) return
       const view = container.state.view
       if (view?.id !== sessionID) return
@@ -4423,11 +4895,16 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (outcome.status === "unavailable" && outcome.reason === "cancelled") return
       show([{ type: "session.recall.older_missing" }])
     }
+    if (container.state.view?.id === sessionID && container.state.view.recall?.whole) show([{ type: "session.recall.older_reading" }])
     const first = await readLogPage(stream, views, undefined, selectionReads.signal)
     if (first.status !== "ok") return missing(first)
-    show(first.items)
-    if (first.next === undefined) return complete()
+    counted(first.items)
+    if (first.next === undefined) {
+      show(first.items)
+      return complete()
+    }
     if (first.watermark === undefined) {
+      show(first.items)
       const rest = await readLog(stream, views, first.next)
       show(rest.items)
       return rest.status === "ok" ? complete() : missing(rest)
@@ -4438,11 +4915,15 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (recall >= selectedLogRowLimit && other >= selectedLogRowLimit) return show([{ type: "session.recall.older_left_out" }, { type: "session.recall.older_read" }])
       const low = Math.max(first.next, high - span)
       const window = await readLog(stream, views, low, selectionReads.signal, high === first.watermark ? Number.POSITIVE_INFINITY : high)
-      show(window.items)
-      if (window.status !== "ok") return missing(window)
+      show(counted(window.items))
+      if (window.status !== "ok") {
+        show(first.items)
+        return missing(window)
+      }
       high = low
       span = Math.min(span * 2, selectedLogRowLimit)
     }
+    show(first.items)
     complete()
   }
 
@@ -4557,6 +5038,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   type SendProgress = {
+    refused?: boolean
     mutation: PendingMutation
     readonly evidenceCurrent?: () => boolean
     readonly admittedFrom: number
@@ -4571,6 +5053,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     retryAttempt: number
     cancelRetry?: () => void
     needsResume?: boolean
+    delivered?: boolean
   }
   const sends = new Map<string, SendProgress>()
   const placementReady = (sessionID: string | undefined) => sessionID !== undefined && container.state.activeSessionID === sessionID &&
@@ -4580,6 +5063,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     standalonePlacement(container.state.selectedSessionInfo?.id === sessionID ? container.state.selectedSessionInfo.scope : undefined,
       container.state.view?.id === sessionID ? container.state.view.scope : undefined)
   const sendPreparation = new Map<string, Promise<void>>()
+  const holdsSends = (progress: SendProgress) => sends.get(progress.mutation.id) === progress && !progress.delivered && !progress.refused && progress.mutation.state === "sending"
+  const sameSendTarget = (left: SendProgress, right: SendProgress) => left.deviceID === right.deviceID && left.mutation.sessionID === right.mutation.sessionID
+  const waitsForEarlierSend = (progress: SendProgress) => {
+    const ordered = [...sends.values()]
+    return ordered.slice(0, ordered.indexOf(progress)).some((other) => sameSendTarget(other, progress) && holdsSends(other))
+  }
+  const releaseLaterSends = (released: SendProgress) => {
+    for (const progress of sends.values()) {
+      if (sameSendTarget(progress, released) && holdsSends(progress) && !progress.running && !progress.cancelRetry) void progressSend(progress)
+    }
+  }
 
   const sendMutationsForDevice = (deviceID: string | undefined) =>
     deviceID === undefined ? [] : [...sends.values()].filter((progress) => progress.deviceID === deviceID).map((progress) => progress.mutation)
@@ -4592,7 +5086,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return [{ kind: "user", id: mutation.id, text,
         delivery: mutation.input.delivery === "queue" ? "queue" : "steer", state: "pending", created: mutation.created ?? now() }]
     })
-    return unsynced.length === 0 ? view : { ...view, messages: visibleTranscript([...view.messages, ...unsynced]) }
+    return unsynced.length === 0 ? view : { ...view, messages: [...view.messages, ...unsynced] }
   }
 
   const settleConfirmedSends = (sessionID: string, messages: readonly RemoteMessageView[]) => {
@@ -4630,6 +5124,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (progress) forgetJustSent(progress.mutation.sessionID, id)
     progress?.cancelRetry?.()
     sends.delete(id)
+    if (progress) releaseLaterSends(progress)
     setState({
       mutations: container.state.mutations.filter((entry) => entry.id !== id),
       mutationToasts: (container.state.mutationToasts ?? []).filter((entry) => entry.id !== id),
@@ -4649,6 +5144,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     progress.cancelRetry?.()
     progress.cancelRetry = undefined
     sends.delete(id)
+    releaseLaterSends(progress)
     return true
   }
 
@@ -4705,7 +5201,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const run = (async () => {
       try {
         await previous
-        if (!checked()) return
+        if (!checked() || waitsForEarlierSend(progress)) return
         progress.cancelRetry?.()
         progress.cancelRetry = undefined
         progress.mutation = { ...progress.mutation, state: "sending", phase: progress.mutation.phase === "evidence" ? "preparing" : progress.mutation.phase, detail: undefined }
@@ -4796,10 +5292,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         if (!checked(true)) return
         const input = { ...progress.mutation.input, ...(progress.files === undefined ? {} : { files: progress.stagedText ? progress.uploaded?.slice(0, -1) : progress.uploaded }),
           ...(progress.stagedText ? { text: "", textUpload: progress.uploaded?.at(-1)?.uri } : {}) }
-        if (progress.prerequisites.length === 0 && progress.mutation.kind !== "skill") prepared.resolve()
         progress.mutation = { ...progress.mutation, state: "sending", phase: "admitting" }
         const admission = await request(progress.mutation, { sessionID, input })
         if (admission.status === "ok") {
+          progress.delivered = true
           if (progress.mutation.kind === "prompt") latency.recordClient("prompt.admit", monotonicNow() - progress.admittedFrom)
           const sent = container.state.justSent?.[sessionID]
           if (sent?.id === progress.mutation.id) setState({ justSent: { ...container.state.justSent, [sessionID]: { ...sent, woken: true } } })
@@ -4813,6 +5309,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, admission.status === "failed" ? "failed" : "unknown", describeOutcome(admission, "Prompt"), "evidence")
           return
         }
+        progress.refused = progress.mutation.kind === "skill" && admission.status === "failed" && !transientModelSwitchFailures.has(admission.error.code)
         const refreshUploads = reusedUploads && admission.status === "failed" && admission.error.code === "invalid_message" && progress.files?.some((file) => file.uri.startsWith("data:")) === true
         if (refreshUploads) {
           progress.uploadsReady = false
@@ -4842,6 +5339,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     progress.running = run
     void run.then(() => {
       progress.running = undefined
+      if (!holdsSends(progress)) releaseLaterSends(progress)
       if (progress.needsResume && sends.get(progress.mutation.id) === progress) {
         progress.needsResume = false
         void progressSend(progress)
@@ -5499,7 +5997,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return
       }
       const devices = me.value.devices
-      const selected = devices.find((device) => device.id === container.state.activeDeviceID)
+      const chosen = container.state.activeDeviceID ?? readRememberedMachine(storage)
+      const selected = devices.find((device) => device.id === chosen)
       if (selected?.status === "active" && !selected.online) {
         setState({ owner: { id: me.value.user.id, expiresAt: me.value.session.expiresAt }, devices })
         const answering = transport !== undefined && answeredBy === transport && transport.status().kind === "open" &&
@@ -5516,8 +6015,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const activeDevices = devices.filter((device) => device.status === "active" && device.online)
       const first = activeDevices[0]
       const stillPresent = activeDevices.some((device) => device.id === container.state.activeDeviceID)
-      const remembered = activeDevices.find((device) => device.id === readRememberedMachine(storage))
-      const adopted = stillPresent ? undefined : remembered ?? (activeDevices.length === 1 ? first : undefined)
+      const remembered = activeDevices.find((device) => device.id === chosen)
+      const lost = chosen !== undefined && remembered === undefined
+      const adopted = stillPresent ? undefined : chosen === undefined ? (activeDevices.length === 1 ? first : undefined) : remembered
       const generation = container.state.generation
       setState({
         owner: { id: me.value.user.id, expiresAt: me.value.session.expiresAt },
@@ -5534,6 +6034,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (adopted !== undefined) api.connect(adopted.id)
       else if (stillPresent && offlineEpisode?.deviceID === selected?.id) wakeOfflineMachine()
       else if (!stillPresent && container.state.activeDeviceID !== undefined) api.disconnect()
+      if (lost) {
+        writeRememberedMachine(storage, chosen)
+        setState({ notice: chosenMachineGone })
+      }
       awaitMachine()
     },
     logout: async () => {
@@ -6419,6 +6923,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     },
     reloadMessages,
     loadOlderMessages,
+    loadNewerMessages,
+    openHistoryAt,
+    findInHistory,
+    cancelHistoryJump: cancelJump,
+    readAt,
+    followLatest,
+    loadCompactions,
+    stepCompactions,
     loadOversizedMessage,
     loadMcpApp: async (sessionID, messageID, callID) => {
       const owner = transport
@@ -6775,7 +7287,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (container.state.mutations.some((entry) => entry.operation === "session.compact" && entry.sessionID === sessionID && entry.state === "sending")) return false
       const id = `cmp_${crypto.randomUUID().replaceAll("-", "")}`
       const outcome = await request({ id, kind: "compact", label: "Compact context", state: "sending", sessionID,
-        operation: "session.compact", input: { id } }, { sessionID })
+        operation: "session.compact", input: { id, returnOnAdmission: true } }, { sessionID })
       return outcome.status === "ok"
     },
     retryMutation: async (id) => {

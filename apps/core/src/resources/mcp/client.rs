@@ -21,13 +21,13 @@ use futures_util::FutureExt;
 use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt,
     future::Future,
     path::Path,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -48,7 +48,10 @@ pub const SUPPORTED_VERSIONS: [&str; 5] = [
 pub const MODERN_VERSION: &str = "2026-07-28";
 const PROBE_ID: &str = "ycoding-server-discover";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const EXIT_DRAIN: Duration = Duration::from_millis(500);
 const INPUT_ROUNDS: usize = 10;
+const ASKING_METHODS: [&str; 3] = ["tools/call", "prompts/get", "resources/read"];
+const RELATED_TASK: &str = "io.modelcontextprotocol/related-task";
 const MAX_SSE_EVENT_SIZE: usize = 16 * 1024 * 1024;
 const MAX_LEGACY_ENTRIES: usize = 1024;
 
@@ -100,6 +103,7 @@ pub enum Error {
     Timeout,
     Cancelled,
     Closed,
+    Disconnected,
     Rpc { code: i64, message: String },
     InvalidResult(&'static str),
     UnsupportedSchema(String),
@@ -116,6 +120,9 @@ impl fmt::Display for Error {
             Self::Timeout => f.write_str("MCP request timed out"),
             Self::Cancelled => f.write_str("MCP request cancelled"),
             Self::Closed => f.write_str("Connection closed"),
+            Self::Disconnected => {
+                f.write_str("The server disconnected while it was waiting for an answer")
+            }
             Self::Rpc { code, message } => write!(f, "MCP error {code}: {message}"),
             Self::InvalidResult(field) => write!(f, "Invalid MCP result: {field}"),
             Self::UnsupportedSchema(keyword) => {
@@ -139,6 +146,7 @@ pub type ElicitationHandler =
 #[derive(Clone, Default)]
 pub struct Hooks {
     pub initialize: bool,
+    pub single_use_tool_grants: bool,
     pub event_source: crate::event_feed::EventSource,
     pub elicitation: Option<ElicitationHandler>,
     pub credentials: Option<crate::resources::credential::Service>,
@@ -154,8 +162,95 @@ pub struct Notification {
 pub(super) type ResourceGeneration =
     async_lock::Mutex<Option<ycoding_schema::mcp::ResourceCatalog>>;
 
+struct Active {
+    asker: Option<ElicitationHandler>,
+    ended: CancellationToken,
+}
+
+#[derive(Clone, Default)]
+struct Calls(Arc<Mutex<HashMap<RequestId, Active>>>);
+
+impl Calls {
+    fn begin(&self, id: RequestId, asker: Option<ElicitationHandler>) -> Call {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                id.clone(),
+                Active {
+                    asker,
+                    ended: CancellationToken::new(),
+                },
+            );
+        Call {
+            calls: self.clone(),
+            id,
+        }
+    }
+
+    fn end(&self, id: &RequestId) {
+        let call = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        if let Some(call) = call {
+            call.ended.cancel();
+        }
+    }
+
+    fn bind(
+        &self,
+        request: &JsonRpcRequest,
+    ) -> Result<(Option<ElicitationHandler>, CancellationToken), &'static str> {
+        let meta = request.meta();
+        if meta.is_some_and(|meta| meta.contains_key(RELATED_TASK)) {
+            return Err("unknown_related_task");
+        }
+        let declared = meta
+            .and_then(|meta| meta.get("relatedRequestId"))
+            .map(|id| serde_json::from_value::<RequestId>(id.clone()))
+            .transpose()
+            .map_err(|_| "unknown_request")?;
+        if request
+            .related
+            .as_ref()
+            .zip(declared.as_ref())
+            .is_some_and(|(stream, named)| stream != named)
+        {
+            return Err("contradictory_related_request");
+        }
+        let named = request.related.clone().or(declared);
+        let calls = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let call = match named {
+            Some(id) => calls.get(&id).ok_or("unknown_request")?,
+            None => {
+                let mut active = calls.values();
+                match (active.next(), active.next()) {
+                    (Some(call), None) => call,
+                    (None, _) => return Err("no_active_call"),
+                    _ => return Err("several_active_calls"),
+                }
+            }
+        };
+        Ok((call.asker.clone(), call.ended.clone()))
+    }
+}
+
+struct Call {
+    calls: Calls,
+    id: RequestId,
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.calls.end(&self.id);
+    }
+}
+
 #[derive(Clone)]
 struct Handler {
+    calls: Calls,
     server: String,
     root: String,
     info: ClientConfig,
@@ -168,21 +263,39 @@ impl Handler {
     async fn answer(
         &self,
         value: &Value,
+        asker: Option<&ElicitationHandler>,
         cancelled: impl Future<Output = ()>,
     ) -> Result<Value, ErrorData> {
         match value["method"].as_str() {
             Some("ping") => Ok(json!({})),
             Some("roots/list") => Ok(json!({"roots":[{"uri":self.root}]})),
             Some("elicitation/create") => {
-                let Some(handler) = &self.hooks.elicitation else {
+                let Some(fallback) = &self.hooks.elicitation else {
                     return Err(ErrorData::new(
                         ErrorCode::METHOD_NOT_FOUND,
                         "Elicitation is unavailable",
                         None,
                     ));
                 };
-                if value["params"]["mode"] != "url"
-                    && value["params"]["requestedSchema"]["properties"]
+                let handler = asker.unwrap_or(fallback);
+                let mut params = value["params"].clone();
+                if let Some(properties) = params
+                    .get_mut("requestedSchema")
+                    .and_then(|schema| schema.get_mut("properties"))
+                    .and_then(Value::as_object_mut)
+                {
+                    for schema in properties.values_mut() {
+                        if schema.get("default").is_some_and(|default| {
+                            !output_schema::compile(schema)
+                                .is_ok_and(|validator| validator.is_valid(default))
+                        }) && let Some(schema) = schema.as_object_mut()
+                        {
+                            schema.remove("default");
+                        }
+                    }
+                }
+                if params["mode"] != "url"
+                    && params["requestedSchema"]["properties"]
                         .as_object()
                         .is_some_and(serde_json::Map::is_empty)
                 {
@@ -190,9 +303,8 @@ impl Handler {
                 }
                 let (cancel, signal) = watch::channel(false);
                 let mut result = {
-                    let mut handle_fut = std::pin::pin!(
-                        handler(self.server.clone(), value["params"].clone(), signal).fuse()
-                    );
+                    let mut handle_fut =
+                        std::pin::pin!(handler(self.server.clone(), params.clone(), signal).fuse());
                     let mut cancelled_fut = std::pin::pin!(cancelled.fuse());
                     futures_util::select! {
                         result = handle_fut => result.map_err(|_| ErrorData::new(ErrorCode(-32603), "Elicitation failed", None))?,
@@ -202,13 +314,13 @@ impl Handler {
                         }
                     }
                 };
-                if value["params"]["mode"] == "url" {
+                if params["mode"] == "url" {
                     result = json!({"action":result["action"]});
                 }
                 if result["action"] == "accept"
-                    && value["params"]["mode"] != "url"
+                    && params["mode"] != "url"
                     && let (Some(properties), Some(content)) = (
-                        value["params"]["requestedSchema"]["properties"].as_object(),
+                        params["requestedSchema"]["properties"].as_object(),
                         result["content"].as_object_mut(),
                     )
                 {
@@ -232,16 +344,44 @@ impl Handler {
 }
 
 impl ClientHandler for Handler {
-    async fn handle_request(
+    fn handle_request(
         &self,
         request: JsonRpcRequest,
         cancelled: CancellationToken,
-    ) -> Result<Value, ErrorData> {
-        let value = json!({
-            "method": request.method,
-            "params": request.params.unwrap_or(Value::Null),
-        });
-        self.answer(&value, cancelled.cancelled()).await
+    ) -> impl Future<Output = Result<Value, ErrorData>> + Send + 'static {
+        let handler = self.clone();
+        let bound = (request.method == "elicitation/create" && self.hooks.elicitation.is_some())
+            .then(|| self.calls.bind(&request))
+            .transpose();
+        async move {
+            let bound = match bound {
+                Ok(bound) => bound,
+                Err(cause) => {
+                    tracing::warn!(server = %handler.server, cause, "MCP elicitation declined");
+                    return Ok(json!({"action":"decline"}));
+                }
+            };
+            let value = json!({
+                "method": request.method,
+                "params": request.params.unwrap_or(Value::Null),
+            });
+            let Some((asker, ended)) = bound else {
+                return handler.answer(&value, None, cancelled.cancelled()).await;
+            };
+            handler
+                .answer(&value, asker.as_ref(), async {
+                    let mut cancelled = std::pin::pin!(cancelled.cancelled().fuse());
+                    let mut ended = std::pin::pin!(ended.cancelled().fuse());
+                    futures_util::select! {
+                        () = cancelled => {},
+                        () = ended => {},
+                    }
+                })
+                .await
+        }
+    }
+    fn handle_response(&self, id: &RequestId) {
+        self.calls.end(id);
     }
     async fn handle_notification(&self, notification: JsonRpcNotification) {
         if notification.method == "notifications/resources/list_changed" {
@@ -361,6 +501,7 @@ impl Connection {
         }
         let info:ClientConfig=serde_json::from_value(json!({"protocolVersion":SUPPORTED_VERSIONS[0],"capabilities":capabilities,"clientInfo":{"name":"ycoding","version":version}})).map_err(|_|Error::Connect("Invalid MCP client capabilities".into()))?;
         let handler = Handler {
+            calls: Calls::default(),
             server: server.into(),
             root: url::Url::from_file_path(directory)
                 .map_err(|_| Error::Connect("Invalid Location directory".into()))?
@@ -458,7 +599,19 @@ impl Connection {
                 let replay = if legacy {
                     None
                 } else {
-                    match probe(&mut transport, startup.min(PROBE_TIMEOUT), &handler.info).await {
+                    let probed = {
+                        let process = transport.control();
+                        let mut probing = std::pin::pin!(
+                            probe(&mut transport, startup.min(PROBE_TIMEOUT), &handler.info).fuse()
+                        );
+                        let mut gone = std::pin::pin!(failed_and_drained(&process).fuse());
+                        let probed = futures_util::select_biased! {
+                            probed = probing => probed,
+                            () = gone => Probe::Gone,
+                        };
+                        probed
+                    };
+                    match probed {
                         Probe::Modern(result) => Some(result),
                         Probe::Legacy => None,
                         Probe::Unsupported(message) => {
@@ -475,23 +628,56 @@ impl Connection {
                     }
                 };
                 process_id = Some(transport.pid());
-                let modern_era = replay.is_some();
-                let transport = Pinned::new(transport, notifications.clone(), replay);
-                if modern_era {
-                    crate::exec::timeout(
-                        startup,
-                        serve_client(handler.clone(), transport, modern()),
-                    )
-                    .await
+                let process = transport.control();
+                let lifecycle = if replay.is_some() {
+                    modern()
                 } else {
-                    crate::exec::timeout(
-                        startup,
-                        serve_client(handler.clone(), transport, ClientLifecycleMode::Initialize),
-                    )
-                    .await
+                    ClientLifecycleMode::Initialize
+                };
+                let transport = Pinned::new(transport, notifications.clone(), replay);
+                let served = {
+                    let mut serving = std::pin::pin!(
+                        crate::exec::timeout(
+                            startup,
+                            serve_client(handler.clone(), transport, lifecycle),
+                        )
+                        .fuse()
+                    );
+                    let mut gone = std::pin::pin!(failed_and_drained(&process).fuse());
+                    let served = futures_util::select_biased! {
+                        served = serving => Some(served),
+                        () = gone => None,
+                    };
+                    served
+                };
+                match served {
+                    Some(served) => match served.map_err(|_| Error::Timeout)? {
+                        Ok(running) => running,
+                        Err(error) => {
+                            let ended = matches!(
+                                error,
+                                ClientInitializeError::ConnectionClosed(_)
+                                    | ClientInitializeError::Transport { .. }
+                            );
+                            let reason = if ended {
+                                exit_reason(&process).await
+                            } else {
+                                None
+                            };
+                            return Err(Error::Connect(
+                                reason.unwrap_or_else(|| error.to_string()),
+                            ));
+                        }
+                    },
+                    None => {
+                        let _ = process.reap_group(EXIT_DRAIN).await;
+                        return Err(Error::Connect(
+                            exit_reason(&process)
+                                .await
+                                .unwrap_or_else(|| "Connection closed".into()),
+                        ));
+                    }
                 }
-                .map_err(|_| Error::Timeout)?
-                .map_err(|error| Error::Connect(error.to_string()))?
             }
             ServerConfig::Remote(config) => {
                 let uri = config
@@ -504,6 +690,9 @@ impl Connection {
                     return Err(Error::Connect("Unsupported MCP URL scheme".into()));
                 }
                 let mut transport_config = StreamableHttpTransportConfig::with_uri(uri);
+                if handler.hooks.single_use_tool_grants {
+                    transport_config.reinit_on_expired_session = false;
+                }
                 transport_config.retry_config = Arc::new(super::transport::SdkRetry);
                 transport_config.max_sse_event_size = MAX_SSE_EVENT_SIZE;
                 if let Some(headers) = &config.headers {
@@ -725,11 +914,23 @@ impl Connection {
         params: Value,
         timeout: Duration,
         signal: Option<watch::Receiver<bool>>,
+        asker: Option<&ElicitationHandler>,
     ) -> Result<Value, Error> {
         let mut params = params;
+        let ended = self.peer.ended();
         for round in 0..=INPUT_ROUNDS {
-            let result = match self
-                .send(method, params.clone(), timeout, signal.clone())
+            if round > 0 && ended.is_cancelled() {
+                return Err(Error::Disconnected);
+            }
+            let (id, result) = match self
+                .send_request(
+                    method,
+                    params.clone(),
+                    false,
+                    timeout,
+                    signal.clone(),
+                    asker,
+                )
                 .await
             {
                 Err(_) if self.renewal.load(Ordering::SeqCst) => {
@@ -741,19 +942,41 @@ impl Connection {
             if result["resultType"] != "input_required" {
                 return Ok(result);
             }
+            if method == "tools/call" && self.handler.hooks.single_use_tool_grants {
+                return Err(Error::InvalidResult(
+                    "tool continuation requires fresh authorization",
+                ));
+            }
             if round == INPUT_ROUNDS {
                 return Err(Error::InvalidResult("input_required"));
             }
             let mut responses = serde_json::Map::new();
             for (key, input) in result["inputRequests"].as_object().into_iter().flatten() {
+                if ended.is_cancelled() {
+                    return Err(Error::Disconnected);
+                }
+                if input["method"] == "elicitation/create"
+                    && names_another(&input["params"]["_meta"], &id)
+                {
+                    tracing::warn!(
+                        server = %self.server,
+                        cause = "contradictory_related_request",
+                        "MCP elicitation declined"
+                    );
+                    responses.insert(key.clone(), json!({"action":"decline"}));
+                    continue;
+                }
                 let answer = self
                     .handler
-                    .answer(input, cancelled(signal.clone()))
-                    .await
-                    .map_err(|error| Error::Rpc {
-                        code: error.code.0 as i64,
-                        message: error.message.into_owned(),
-                    })?;
+                    .answer(input, asker, cancelled_or_ended(signal.clone(), &ended))
+                    .await;
+                if ended.is_cancelled() {
+                    return Err(Error::Disconnected);
+                }
+                let answer = answer.map_err(|error| Error::Rpc {
+                    code: error.code.0 as i64,
+                    message: error.message.into_owned(),
+                })?;
                 responses.insert(key.clone(), answer);
             }
             let state = result
@@ -770,10 +993,14 @@ impl Connection {
             }
             if responses.is_empty() {
                 let mut sleep_fut = std::pin::pin!(sleep(Duration::from_millis(250)).fuse());
-                let mut cancel_fut = std::pin::pin!(cancelled(signal.clone()).fuse());
+                let mut stop_fut =
+                    std::pin::pin!(cancelled_or_ended(signal.clone(), &ended).fuse());
                 futures_util::select! {
                     _ = sleep_fut => {},
-                    _ = cancel_fut => return Err(Error::Cancelled),
+                    _ = stop_fut => return Err(match ended.is_cancelled() {
+                        true => Error::Disconnected,
+                        false => Error::Cancelled,
+                    }),
                 }
             }
             let Some(fields) = params.as_object_mut() else {
@@ -791,17 +1018,6 @@ impl Connection {
         Err(Error::InvalidResult("input_required"))
     }
 
-    async fn send(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-        signal: Option<watch::Receiver<bool>>,
-    ) -> Result<Value, Error> {
-        self.send_request(method, params, false, timeout, signal)
-            .await
-    }
-
     async fn send_request(
         &self,
         method: &str,
@@ -809,13 +1025,17 @@ impl Connection {
         app_read: bool,
         timeout: Duration,
         signal: Option<watch::Receiver<bool>>,
-    ) -> Result<Value, Error> {
+        asker: Option<&ElicitationHandler>,
+    ) -> Result<(RequestId, Value), Error> {
         if signal.as_ref().is_some_and(|signal| *signal.borrow()) {
             return Err(Error::Cancelled);
         }
+        let id = self.peer.alloc_id();
+        let _call = (!app_read && ASKING_METHODS.contains(&method))
+            .then(|| self.handler.calls.begin(id.clone(), asker.cloned()));
         let handle = self
             .peer
-            .send_cancellable_request(method, Some(params), app_read, Some(timeout))
+            .send_cancellable_request(id.clone(), method, Some(params), app_read, Some(timeout))
             .await
             .map_err(service_error)?;
         let mut guard = CancelOnDrop {
@@ -834,7 +1054,7 @@ impl Connection {
         if !matches!(response, Err(Error::Cancelled)) {
             guard.id = None;
         }
-        response
+        response.map(|result| (id, result))
     }
 
     async fn list(
@@ -849,7 +1069,9 @@ impl Connection {
         let mut cursors = BTreeSet::new();
         let mut params = params;
         loop {
-            let result = self.request(method, params.clone(), timeout, None).await?;
+            let result = self
+                .request(method, params.clone(), timeout, None, None)
+                .await?;
             if cache_fields
                 && (result["resultType"] != "complete"
                     || !result["ttlMs"].is_number()
@@ -1064,6 +1286,7 @@ impl Connection {
                 json!({"uri":uri}),
                 self.execution_timeout,
                 signal,
+                None,
             )
             .await?;
         let contents = result["contents"]
@@ -1087,12 +1310,13 @@ impl Connection {
         Ok(Some(result))
     }
     pub(super) async fn read_app_resource(&self, uri: &str) -> Option<super::app::AppResource> {
-        let result = self
+        let (_, result) = self
             .send_request(
                 "resources/read",
                 json!({"uri":uri}),
                 true,
                 self.catalog_timeout.min(Duration::from_secs(10)),
+                None,
                 None,
             )
             .await
@@ -1119,6 +1343,7 @@ impl Connection {
                 json!({"name":name,"arguments":args}),
                 self.execution_timeout,
                 signal,
+                None,
             )
             .await?;
         let messages = result["messages"]
@@ -1132,19 +1357,29 @@ impl Connection {
         }
         Ok(result)
     }
+    pub(super) async fn call_tool_asking(
+        &self,
+        name: &str,
+        args: Value,
+        signal: Option<watch::Receiver<bool>>,
+        asker: Option<&ElicitationHandler>,
+    ) -> Result<ToolResult, Error> {
+        tool_result(&self.call_tool_response(name, args, signal, asker).await?)
+    }
     pub async fn call_tool(
         &self,
         name: &str,
         args: Value,
         signal: Option<watch::Receiver<bool>>,
     ) -> Result<ToolResult, Error> {
-        tool_result(&self.call_tool_response(name, args, signal).await?)
+        tool_result(&self.call_tool_response(name, args, signal, None).await?)
     }
     pub(super) async fn call_tool_response(
         &self,
         name: &str,
         args: Value,
         signal: Option<watch::Receiver<bool>>,
+        asker: Option<&ElicitationHandler>,
     ) -> Result<Value, Error> {
         let schema = self
             .output_schemas
@@ -1158,6 +1393,7 @@ impl Connection {
                 json!({"name":name,"arguments":args}),
                 self.execution_timeout,
                 signal,
+                asker,
             )
             .await?;
         if let Some(schema) = schema
@@ -1209,6 +1445,7 @@ impl Connection {
                 mcp_skill::GET_METHOD,
                 json!({"uri":uri}),
                 self.execution_timeout,
+                None,
                 None,
             )
             .await?;
@@ -1326,6 +1563,37 @@ enum Probe {
     Gone,
 }
 
+async fn failed_and_drained(process: &process::Control) {
+    if process
+        .exited()
+        .await
+        .is_some_and(|status| status.success())
+    {
+        std::future::pending::<()>().await;
+    }
+    sleep(EXIT_DRAIN).await;
+}
+
+async fn exit_reason(process: &process::Control) -> Option<String> {
+    let status = crate::exec::timeout(EXIT_DRAIN, process.exited())
+        .await
+        .ok()??;
+    let ended = match status.code() {
+        Some(code) => format!("exited with code {code}"),
+        None => {
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status)
+                .filter(|signal| ![9, 15].contains(signal))?;
+            #[cfg(not(unix))]
+            let signal = 0;
+            format!("was ended by signal {signal}")
+        }
+    };
+    Some(format!(
+        "The server {ended} before it was ready. Run its command in a terminal to see why."
+    ))
+}
+
 async fn probe(transport: &mut Stdio, timeout: Duration, info: &ClientConfig) -> Probe {
     let info = serde_json::to_value(info).unwrap_or_default();
     let Ok(request) = serde_json::from_value::<ClientJsonRpcMessage>(
@@ -1439,6 +1707,25 @@ impl Drop for CancelOnDrop {
                     .await;
             });
         }
+    }
+}
+
+fn names_another(meta: &Value, id: &RequestId) -> bool {
+    meta.get(RELATED_TASK).is_some()
+        || meta.get("relatedRequestId").is_some_and(|named| {
+            serde_json::from_value::<RequestId>(named.clone())
+                .ok()
+                .as_ref()
+                != Some(id)
+        })
+}
+
+async fn cancelled_or_ended(signal: Option<watch::Receiver<bool>>, ended: &CancellationToken) {
+    let mut signal = std::pin::pin!(cancelled(signal).fuse());
+    let mut ended = std::pin::pin!(ended.cancelled().fuse());
+    futures_util::select! {
+        () = signal => {},
+        () = ended => {},
     }
 }
 

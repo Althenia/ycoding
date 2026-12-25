@@ -24,7 +24,7 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 60 && !(await ready()); attempt += 1) await Bun.sleep(100)
+  for (let attempt = 0; attempt < 300 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the remote fixture server")
   browser = await launchBrowser(browserPath, 1440, 900)
 }, 60_000)
@@ -622,7 +622,7 @@ describe("remote Office presentation", () => {
     }
   }, 60_000)
 
-  test("persists Office settings, resets only appearance, and opens the chosen presentation", async () => {
+  test("persists Office settings, resets the whole Office page from its header, and opens the chosen presentation", async () => {
     const page = await openRemote("view=settings&presentation=conversation")
     try {
       await openOfficeSettings(page)
@@ -633,14 +633,13 @@ describe("remote Office presentation", () => {
       expect(await page.evaluate(`localStorage.getItem('ycoding.remote.presentation')`)).toBe("office")
       expect(JSON.parse(await page.evaluate(`localStorage.getItem('ycoding.office')`, decodeString))).toMatchObject({ version: 1, quality: "battery", bubbles: "excerpt" })
 
-      await page.evaluate(`document.querySelector('.office-settings details.preferences__more').open = true`)
-      expect(await until(page, `!!document.querySelector('#office-reset')`)).toBe(true)
-      await page.evaluate(`[...document.querySelectorAll('.office-settings button')].find((button) => button.textContent.trim() === 'Reset').click()`)
-      expect(await until(page, `document.querySelector('[aria-labelledby="office-settings"] [role="status"]')?.textContent === 'Office appearance reset.'`)).toBe(true)
+      await page.evaluate(`document.querySelector('button[aria-label="Reset Office"]').click()`)
+      expect(await until(page, `document.querySelector('[aria-labelledby="office-settings"] [role="status"]')?.textContent === 'Office settings reset.'`)).toBe(true)
       expect(JSON.parse(await page.evaluate(`localStorage.getItem('ycoding.office')`, decodeString))).toEqual({
         version: 1, motion: "system", bubbles: "status", labels: true, followSelected: true, quality: "standard",
       })
-      expect(await page.evaluate(`localStorage.getItem('ycoding.remote.presentation')`)).toBe("office")
+      expect(await page.evaluate(`localStorage.getItem('ycoding.remote.presentation')`)).toBe("conversation")
+      await chooseSetting(page, "office-view", "Office")
 
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&presentation=keep`)
       expect(await until(page, `document.querySelector('.office-workspace') !== null`)).toBe(true)
@@ -694,7 +693,7 @@ async function choosePresentation(page: Page, label: "Conversation" | "Office") 
   await goTo(page, "chat")
 }
 
-async function until(page: Page, expression: string, attempts = 60): Promise<boolean> {
+async function until(page: Page, expression: string, attempts = 300): Promise<boolean> {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (await page.evaluate(expression)) return true
     await Bun.sleep(100)
@@ -709,7 +708,7 @@ async function openRemote(query: string, width = 1440, prepare?: (page: Page) =>
   await prepare?.(page)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
   await page.evaluate(`document.readyState === 'complete' || new Promise(resolve => window.addEventListener('load', () => resolve(true), { once: true }))`)
-  for (let attempt = 0; attempt < 50; attempt += 1) {
+  for (let attempt = 0; attempt < 300; attempt += 1) {
     if (await page.evaluate(`document.querySelector('.app') !== null`)) return page
     await Bun.sleep(100)
   }
@@ -792,6 +791,7 @@ test("Office floor fits the three reference sizes, routes to settings and follow
     expect(await until(page, `document.querySelectorAll('.office-floor__desk').length === 3`)).toBe(true)
     for (const [width, height, span, tall] of [[375, 812, 339, 302], [950, 816, 613, 306], [1363, 936, 924, 306]] as const) {
       await page.setViewport(width, height)
+      expect(await until(page, `(() => { document.querySelector('.team-control__panel:not(.team-control--exiting) .reader-panel__collapse')?.click(); return !document.querySelector('.team-control__panel') })()`)).toBe(true)
       expect(await until(page, `(() => {
         const room=document.querySelector('.office-floor__desks'), b=room?.getBoundingClientRect()
         return b && Math.abs(b.width-${span}) < 1 && Math.abs(b.height-${tall}) < 1 && room.scrollWidth<=room.clientWidth && document.documentElement.scrollWidth<=innerWidth

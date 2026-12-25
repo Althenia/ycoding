@@ -10,6 +10,14 @@ use std::hash::BuildHasher;
 use std::ops::Bound;
 use ycoding_schema::{JsonObject, JsonValue, LosslessString, stringify_json};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appended {
+    Added,
+    Duplicate,
+    Conflict,
+    Inactive,
+}
+
 pub fn create_meeting(
     tx: &mut Write<'_>,
     input: &JsonValue,
@@ -166,7 +174,7 @@ pub fn clear_optional_fields(
 ) -> Result<JsonValue, Error> {
     if fields
         .iter()
-        .any(|name| !["captureID", "error"].contains(name))
+        .any(|name| !["captureID", "error", "meet"].contains(name))
     {
         return Err(tx.reject(Error::Rejected("invalid meeting patch")));
     }
@@ -269,6 +277,60 @@ pub fn put_segment(tx: &mut Write<'_>, input: &JsonValue) -> Result<(), Error> {
             data: stringify_json(&value).into(),
         },
     )
+}
+
+pub fn append_segment(tx: &mut Write<'_>, input: &JsonValue) -> Result<Appended, Error> {
+    let id = text(input, "id").map_err(|error| tx.reject(error))?.clone();
+    let meeting_id = text(input, "meetingID")
+        .map_err(|error| tx.reject(error))?
+        .clone();
+    if let Some(existing) = tx.get::<SegmentTable>(&key(&id))? {
+        let existing = parse(Kind::Segment, &existing.data)?;
+        let same = ["speakerID", "rawText"]
+            .iter()
+            .all(|name| field(&existing, name).ok() == field(input, name).ok());
+        return Ok(if same {
+            Appended::Duplicate
+        } else {
+            Appended::Conflict
+        });
+    }
+    let meeting = tx
+        .get::<MeetingTable>(&key(&meeting_id))?
+        .ok_or_else(|| tx.reject(Error::Rejected("unknown meeting")))?;
+    let meeting = parse(Kind::Meeting, &meeting.data)?;
+    if !matches!(
+        text(&meeting, "status")?.as_str(),
+        Some("ready" | "recording")
+    ) {
+        return Ok(Appended::Inactive);
+    }
+    let prefix = key(&meeting_id);
+    let last = tx.index_range::<SegmentTable>(
+        "segment_order",
+        IndexQuery {
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+            prefix: Some(&prefix),
+            order: IndexOrder::Descending,
+            after: None,
+            limit: 1,
+        },
+    )?;
+    if let Some(provisional) = last
+        .first()
+        .filter(|value| value.record.state.as_str() == Some("temporary"))
+    {
+        let mut promoted = parse(Kind::Segment, &provisional.record.data)?;
+        set(&mut promoted, "state", JsonValue::String("final".into()))?;
+        put_segment(tx, &promoted)?;
+    }
+    let mut segment = input.clone();
+    let sequence = next_sequence_tx(tx, &meeting_id)?;
+    set(&mut segment, "sequence", JsonValue::Number(sequence as f64))?;
+    set(&mut segment, "state", JsonValue::String("final".into()))?;
+    put_segment(tx, &segment)?;
+    Ok(Appended::Added)
 }
 
 pub fn next_sequence(snapshot: &Snapshot, meeting_id: &LosslessString) -> Result<i64, Error> {

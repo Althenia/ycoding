@@ -74,6 +74,8 @@ pub(super) fn run(
         progress: None,
         exhausted: None,
         staged: None,
+        copied: None,
+        compacted: None,
         storage_bytes: options.storage_bytes,
         #[cfg(test)]
         before_release: None,
@@ -427,6 +429,8 @@ impl StagedReport {
     }
 }
 
+const COMPACTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 struct Worker {
     store: crate::Client,
     root: PathBuf,
@@ -437,6 +441,8 @@ struct Worker {
     progress: Option<Progress>,
     exhausted: Option<Delivery>,
     staged: Option<StagedReport>,
+    copied: Option<(u64, u64)>,
+    compacted: Option<Instant>,
     storage_bytes: u64,
     #[cfg(test)]
     before_release: Option<Box<dyn FnOnce() + Send>>,
@@ -772,6 +778,9 @@ impl Worker {
         deadline: Instant,
     ) -> Result<Maintenance, Error> {
         cancellation.enter(Phase::UsageBackfill, None, deadline)?;
+        if crate::resources::telemetry_erasure_owed(&self.store.snapshot()?)? {
+            return Ok(Maintenance::Complete);
+        }
         if self
             .sources
             .iter()
@@ -790,8 +799,17 @@ impl Worker {
                 }
             }
         };
-        if active.pending_purge() {
+        let copied = self.copied == Some((active.generation, active.privacy));
+        if active.pending_purge() || (active.owes_compaction() && copied) {
             self.finish_purge(cancellation, deadline)?;
+        } else if active.owes_compaction()
+            && self
+                .compacted
+                .is_none_or(|at| at.elapsed() >= COMPACTION_INTERVAL)
+        {
+            self.compacted = Some(Instant::now());
+            self.start_rebuild(cancellation, deadline)?;
+            return Ok(Maintenance::Pending);
         } else {
             cancellation.enter(Phase::RebuildCleanup, None, deadline)?;
             cleanup(&self.root, Some(&filename(&active)))?;
@@ -1082,6 +1100,7 @@ impl Worker {
         cancellation.enter(Phase::ActivationAcknowledge, None, deadline)?;
         acknowledge(&self.store, &current, intents, true, deadline)?;
         let progress = self.progress.take().ok_or(Error::Unavailable)?;
+        self.copied = Some((generation, progress.captured.privacy));
         self.connection = Some(progress.connection);
         self.generation = Some(generation);
         cancellation.enter(Phase::RebuildCleanup, None, deadline)?;
@@ -1106,6 +1125,7 @@ impl Worker {
         cancellation.enter(Phase::PurgeAcknowledge, None, deadline)?;
         let generation = active.generation;
         let privacy = active.privacy;
+        let copied = self.copied == Some((generation, privacy));
         let cleared = settle(
             self.store.submit_background(move |tx| {
                 let mut current = tx
@@ -1118,8 +1138,7 @@ impl Worker {
                 {
                     return Ok(false);
                 }
-                current.purges.clear();
-                current.purge_all = false;
+                current.finish_purge(copied);
                 tx.put::<DeliveryTable>(&current)?;
                 Ok(true)
             })?,
@@ -2141,6 +2160,8 @@ mod watchdog_tests {
             progress: None,
             exhausted: None,
             staged: None,
+            copied: None,
+            compacted: None,
             storage_bytes: crate::analytics::STORAGE_BYTES,
             before_release: None,
             lease: None,

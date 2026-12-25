@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { startRelayDouble } from "../test/relay-double"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeOptional, decodeRecord, decodeString } from "./cdp"
-import { chooseWorkspace } from "./workspace-controls"
+import { chooseWorkspace, OPEN_SESSIONS_MORE } from "./workspace-controls"
 
 const port = 4197
 const browserPath = process.env.YCODING_WEB_CHROME
@@ -570,6 +570,7 @@ describe("remote shell layout", () => {
         await page.setViewport(width, height)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`Boolean(document.querySelector('.sessions-page__title') && document.querySelector('.sessions-page__content input[type="search"]'))`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(OPEN_SESSIONS_MORE)
         const layout = await page.evaluate(`(() => { const title = document.querySelector('.sessions-page__title').getBoundingClientRect(), chip = document.querySelector('.sessions-page__toolbar .sessions-page__count'), count = chip?.getBoundingClientRect(); return { count: chip?.textContent?.trim() ?? '', beside: count !== undefined && count.left >= title.right && count.top < title.bottom && count.bottom > title.top, search: document.querySelector('.sessions-page__content input[type="search"]').getBoundingClientRect().width, select: document.querySelector('.sessions-page__workspace-select').getBoundingClientRect().width, content: document.querySelector('.sessions-page__content').getBoundingClientRect().width, overflow: document.documentElement.scrollWidth > innerWidth } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, count: (decodeString)(record["count"]), beside: (decodeBoolean)(record["beside"]), search: (decodeNumber)(record["search"]), select: (decodeNumber)(record["select"]), content: (decodeNumber)(record["content"]), overflow: (decodeBoolean)(record["overflow"]) } })
         expect(layout.count).toMatch(/^\d+ sessions? loaded$/)
         expect(layout.beside).toBe(true)
@@ -1506,11 +1507,15 @@ describe("remote shell layout", () => {
       expect(await page.evaluate(`document.querySelector('.composer__input').value === '' && !document.querySelector('.composer__input').disabled`)).toBe(true)
       expect(await page.evaluate(`document.activeElement === document.querySelector('.composer__input')`)).toBe(true)
       await page.evaluate(submitPrompt("Second delayed prompt"))
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.composer__input').value === '' && document.body.innerText.includes('Second delayed prompt')`); attempt++) await Bun.sleep(25)
+      expect(await page.evaluate(`document.querySelector('.composer__input').value === '' && !document.querySelector('.composer__input').disabled && document.activeElement === document.querySelector('.composer__input')`)).toBe(true)
+      expect(await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').map(request => request.input.text)`)).toEqual(["First delayed prompt"])
+      await page.evaluate(`(() => { const input=document.querySelector('.composer__input'); input.focus(); input.value='Keep this newer draft'; input.dispatchEvent(new InputEvent('input',{bubbles:true})); window.remoteReleasePrompt('failed') })()`)
       for (let attempt = 0; attempt < 40 && await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`, decodeNumber) < 2; attempt++) await Bun.sleep(25)
       const sent = await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').map(request => request.input)`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, id: (decodeString)(record["id"]), text: (decodeString)(record["text"]) } }))
       expect(sent.map((item) => item.text)).toEqual(["First delayed prompt", "Second delayed prompt"])
       expect(new Set(sent.map((item) => item.id)).size).toBe(2)
-      await page.evaluate(`(() => { const input=document.querySelector('.composer__input'); input.focus(); input.value='Keep this newer draft'; input.dispatchEvent(new InputEvent('input',{bubbles:true})); window.remoteReleasePrompt('failed'); window.remoteReleasePrompt('ok'); })()`)
+      await page.evaluate(`window.remoteReleasePrompt('ok')`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.composer__held-switch') !== null && document.querySelectorAll('.transcript-message__receipt[aria-label="Sending"]').length === 0`); attempt++) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('.composer__input').value`)).toBe("Keep this newer draft")
       expect(await page.evaluate(`document.activeElement === document.querySelector('.composer__input')`)).toBe(true)

@@ -276,6 +276,7 @@ impl CompioHandle {
                 finished,
             };
         };
+        let future = Box::pin(future);
         let job: CompioJob = Box::new(move || {
             let task = compio::runtime::spawn(future);
             compio::runtime::spawn(async move {
@@ -310,6 +311,7 @@ impl CompioHandle {
     {
         let permit = self.admission.acquire().ok_or(TaskError::Cancelled)?;
         let (tx, rx) = async_channel::bounded(1);
+        let future = Box::pin(future);
         let job: CompioJob = Box::new(move || {
             let task = compio::runtime::spawn(future);
             compio::runtime::spawn(async move {
@@ -354,6 +356,7 @@ where
     let signal = abort.clone();
     let finished = Arc::new(AtomicBool::new(false));
     let done = finished.clone();
+    let future = Box::pin(future);
     let handle = compio::runtime::spawn(async move {
         let _guard = FinishGuard(done);
         match select(pin!(signal.wait()), pin!(future)).await {
@@ -526,6 +529,26 @@ impl Drop for KillOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_with_a_large_state_starts_on_a_thread_with_a_small_stack() {
+        let sum = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                compio::runtime::Runtime::new().unwrap().block_on(async {
+                    let held = [1u8; 96 * 1024];
+                    spawn(async move {
+                        sleep(Duration::from_millis(1)).await;
+                        held.iter().map(|&byte| usize::from(byte)).sum::<usize>()
+                    })
+                    .await
+                })
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(sum, Ok(96 * 1024));
+    }
 
     #[test]
     fn desktop_admission_is_bounded() {

@@ -828,6 +828,31 @@ async fn cleanup_verified_rollback_with(
     target_arch = "aarch64",
     not(feature = "local-bundle")
 ))]
+pub(crate) async fn finish_abandoned_install(
+    installed: &Path,
+    current: &str,
+) -> Result<bool, String> {
+    if !super::cli::abandoned_install_present(current) {
+        return Ok(false);
+    }
+    let Ok(runtime) = crate::resources::Bundle::new(installed, current)
+        .verify()
+        .await
+    else {
+        return Err(super::cli::unfinished_message(current));
+    };
+    if super::cli::finish_install(current, runtime.sha256()).await {
+        Ok(true)
+    } else {
+        Err(super::cli::unfinished_message(current))
+    }
+}
+
+#[cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(feature = "local-bundle")
+))]
 pub(crate) async fn cleanup_verified_rollback(installed: &Path, current: &str) -> bool {
     let desktop_manifest_present = installed.parent().is_some_and(|parent| {
         std::fs::symlink_metadata(parent.join(ROLLBACK_MANIFEST_FILE)).is_ok()

@@ -118,22 +118,75 @@ pub(crate) async fn session_files(
     recorded: Vec<FileChange>,
 ) -> Result<Vec<FileChange>, WorkspaceError> {
     let (groups, _) = groups(workspace, lease, session, directory, None).await?;
-    let mut files = recorded;
-    let mut positions = files
-        .iter()
-        .enumerate()
-        .map(|(position, file)| (file.path.clone(), position))
-        .collect::<BTreeMap<_, _>>();
+    Ok(whole_session(recorded, &groups))
+}
+
+fn whole_session(recorded: Vec<FileChange>, groups: &[Group]) -> Vec<FileChange> {
+    let mut captured = Vec::<Option<FileChange>>::new();
+    let mut positions = BTreeMap::<String, usize>::new();
     for change in groups.iter().flat_map(changes) {
         match positions.get(&change.path) {
-            Some(&position) => files[position] = change,
+            Some(&position) => {
+                if let Some(file) = &mut captured[position] {
+                    append(&mut file.patch, &change.patch);
+                    file.additions += change.additions;
+                    file.deletions += change.deletions;
+                    file.latest_only |= change.latest_only;
+                }
+            }
             None => {
-                positions.insert(change.path.clone(), files.len());
-                files.push(change);
+                positions.insert(change.path.clone(), captured.len());
+                captured.push(Some(change));
             }
         }
     }
-    Ok(files)
+    for row in &recorded {
+        let Some(file) = positions
+            .get(&row.path)
+            .and_then(|&position| captured[position].as_mut())
+        else {
+            continue;
+        };
+        let shown_already = {
+            let shown = changed_lines(&file.patch).collect::<BTreeSet<_>>();
+            changed_lines(&row.patch).all(|line| shown.contains(line))
+        };
+        if shown_already {
+            continue;
+        }
+        append(&mut file.patch, &row.patch);
+        if !file.latest_only {
+            file.additions += row.additions;
+            file.deletions += row.deletions;
+            file.latest_only = true;
+        }
+    }
+    let mut files = Vec::new();
+    for mut file in recorded {
+        match positions.get(&file.path) {
+            Some(&position) => files.extend(captured[position].take()),
+            None => {
+                file.latest_only = true;
+                files.push(file);
+            }
+        }
+    }
+    files.extend(captured.into_iter().flatten());
+    files
+}
+
+fn append(patch: &mut String, part: &str) {
+    if !patch.is_empty() && !patch.ends_with('\n') {
+        patch.push('\n');
+    }
+    patch.push_str(part);
+}
+
+fn changed_lines(patch: &str) -> impl Iterator<Item = &str> {
+    patch.lines().filter(|line| {
+        line.starts_with('+') && !line.starts_with("+++ ")
+            || line.starts_with('-') && !line.starts_with("--- ")
+    })
 }
 
 fn changes(group: &Group) -> Vec<FileChange> {
@@ -151,16 +204,12 @@ fn changes(group: &Group) -> Vec<FileChange> {
         .into_iter()
         .map(|path| {
             let mut patch = String::new();
-            for part in group
-                .files
-                .iter()
-                .filter(|file| file.path == path)
-                .filter_map(|file| file.patch.as_deref())
-            {
-                if !patch.is_empty() && !patch.ends_with('\n') {
-                    patch.push('\n');
+            let mut latest_only = false;
+            for file in group.files.iter().filter(|file| file.path == path) {
+                match &file.patch {
+                    Some(part) => append(&mut patch, part),
+                    None => latest_only = true,
                 }
-                patch.push_str(part);
             }
             let lines = |sign: char, header: &str| {
                 patch
@@ -178,6 +227,7 @@ fn changes(group: &Group) -> Vec<FileChange> {
                 patch,
                 additions,
                 deletions,
+                latest_only,
             }
         })
         .collect()
@@ -310,6 +360,103 @@ mod tests {
         assert_eq!((group.additions, group.deletions), (7, 3));
         assert_eq!(group.files[0].patch.as_deref(), Some("+a"));
         assert_eq!(group.files[1].patch, None);
+    }
+
+    #[test]
+    fn a_file_the_prompts_do_not_wholly_cover_is_marked_and_keeps_every_line_read() {
+        let turn = |path: &str, file: serde_json::Value| {
+            json!({"placementMessageID":"msg_first", "path":path, "status":"modified",
+                "additions":1, "deletions":0, "files":[file]})
+        };
+        let groups = page(
+            &json!({"data": [
+                turn("shared.md", json!({"path":"shared.md", "diff":"@@ -0,0 +1 @@\n+mine"})),
+                turn("lost.md", json!({"path":"lost.md", "unavailable":true})),
+                turn("own.md", json!({"path":"own.md", "diff":"@@ -0,0 +1 @@\n+own"})),
+            ]}),
+            None,
+        )
+        .unwrap();
+        let row = |path: &str, patch: &str| FileChange {
+            path: path.into(),
+            patch: patch.into(),
+            additions: 1,
+            deletions: 0,
+            latest_only: false,
+        };
+        let recorded = vec![
+            row("shared.md", "@@ -0,0 +1 @@\n+mine"),
+            row("shared.md", "@@ -1 +1,2 @@\n+a subagent's"),
+            row("lost.md", "+latest"),
+            row("own.md", "@@ -0,0 +1 @@\n+own"),
+            row("../outside.md", "+latest outside"),
+        ];
+        let shown = whole_session(recorded, &groups)
+            .into_iter()
+            .map(|file| (file.path, file.patch, file.additions, file.latest_only))
+            .collect::<Vec<_>>();
+        let expected = [
+            (
+                "shared.md",
+                "@@ -0,0 +1 @@\n+mine\n@@ -1 +1,2 @@\n+a subagent's",
+                2,
+                true,
+            ),
+            ("lost.md", "+latest", 1, true),
+            ("own.md", "@@ -0,0 +1 @@\n+own", 1, false),
+            ("../outside.md", "+latest outside", 1, true),
+        ]
+        .map(|(path, patch, additions, latest)| {
+            (path.to_owned(), patch.to_owned(), additions, latest)
+        });
+        assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn a_file_changed_in_several_turns_shows_every_turn_with_summed_counts() {
+        let turn = |message: &str, path: &str, diff: &str, additions: u64, deletions: u64| {
+            json!({"placementMessageID":message, "path":path, "status":"modified",
+                "additions":additions, "deletions":deletions,
+                "files":[{"path":path, "diff":diff}]})
+        };
+        let groups = page(
+            &json!({"data": [
+                turn("msg_first", "CHANGELOG.md", "@@ -0,0 +1 @@\n+first entry", 1, 0),
+                turn("msg_first", "README.md", "@@ -1 +1 @@\n-old\n+new", 1, 1),
+                turn("msg_second", "CHANGELOG.md", "@@ -1 +1,2 @@\n first entry\n+second entry", 1, 0),
+            ]}),
+            None,
+        )
+        .unwrap();
+        let file = |path: &str, patch: &str, additions: u64, deletions: u64| FileChange {
+            path: path.into(),
+            patch: patch.into(),
+            additions,
+            deletions,
+            latest_only: false,
+        };
+        let recorded = vec![
+            file("CHANGELOG.md", "latest only", 2, 0),
+            file("CHANGELOG.md", "another Session's row", 1, 0),
+            file("notes.md", "+kept", 1, 0),
+        ];
+
+        assert_eq!(
+            whole_session(recorded, &groups),
+            vec![
+                file(
+                    "CHANGELOG.md",
+                    "@@ -0,0 +1 @@\n+first entry\n@@ -1 +1,2 @@\n first entry\n+second entry",
+                    2,
+                    0,
+                ),
+                FileChange {
+                    latest_only: true,
+                    ..file("notes.md", "+kept", 1, 0)
+                },
+                file("README.md", "@@ -1 +1 @@\n-old\n+new", 1, 1),
+            ]
+        );
     }
 
     #[test]

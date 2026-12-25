@@ -7,6 +7,7 @@ use std::{
 
 pub(crate) const COMPRESSED_FLAG: u8 = 0x80;
 const MIN_COMPRESS_BYTES: usize = 256;
+const MAX_COMPRESS_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const SAVED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -15,7 +16,7 @@ pub fn encode_framed(version: u8, body: &[u8]) -> Result<Vec<u8>, Error> {
     if body.len() > SAVED_BYTES {
         return Err(Error::Rejected("record exceeds the 128 MiB saving limit"));
     }
-    if body.len() >= MIN_COMPRESS_BYTES {
+    if (MIN_COMPRESS_BYTES..=MAX_COMPRESS_BYTES).contains(&body.len()) {
         let mut out = Vec::with_capacity(1 + body.len() / 2);
         out.push(version | COMPRESSED_FLAG);
         let mut encoder = DeflateEncoder::new(out, Compression::fast());
@@ -70,6 +71,18 @@ pub(crate) fn decode_framed_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_very_large_payload_is_saved_without_spending_time_on_compression() {
+        for (length, compressed) in [(MAX_COMPRESS_BYTES, true), (MAX_COMPRESS_BYTES + 1, false)] {
+            let body = vec![b'a'; length];
+            let encoded = encode_framed(3, &body).unwrap();
+            assert_eq!(encoded[0] & COMPRESSED_FLAG != 0, compressed);
+            assert_eq!(encoded.len() == length + 1, !compressed);
+            let (version, read) = decode_framed(&encoded).unwrap();
+            assert_eq!((version, read.as_ref()), (3, body.as_slice()));
+        }
+    }
 
     #[test]
     fn small_or_incompressible_payloads_stay_uncompressed_and_compressible_shrink() {

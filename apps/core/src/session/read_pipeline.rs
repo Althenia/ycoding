@@ -806,7 +806,6 @@ mod tests {
         state.pending.slot(&id);
         state.current_diagnostics.slot(&id);
         state.step_diagnostics.slot(&id);
-        state.accounts.slot(&id);
         state.skills.slot(&id);
         store
             .submit(|tx| rows::delete(tx, &"ses_one".into()))
@@ -818,7 +817,6 @@ mod tests {
         assert!(!state.pending.entries.load().contains_key(&id));
         assert!(!state.current_diagnostics.entries.load().contains_key(&id));
         assert!(!state.step_diagnostics.entries.load().contains_key(&id));
-        assert!(!state.accounts.entries.load().contains_key(&id));
         assert!(!state.skills.entries.load().contains_key(&id));
         assert!(Arc::ptr_eq(&state.todos.slot(&other), &survivor));
     }
@@ -1295,6 +1293,7 @@ mod tests {
             .unwrap()
             .await
             .unwrap();
+        while store.submit(rows::reclaim_next).unwrap().await.unwrap() {}
         assert!(
             service
                 .pending_list_staged_async(&id)
@@ -1514,7 +1513,7 @@ mod tests {
             assert_eq!(client.active_snapshots(), 1);
             if stall {
                 drop(service);
-                let result = store.shutdown();
+                let result = store.shutdown_within(Duration::from_secs(5));
                 release.send(()).unwrap();
                 assert!(
                     matches!(
@@ -1783,7 +1782,7 @@ mod tests {
 use super::{
     diagnostics::{self, StepDiagnostics},
     index::SessionIndex,
-    provider_request::{self, Accounts},
+    provider_request,
     store::Service,
     todo::Todo,
     workspace_view::{Readiness, StagedViews, readiness_in},
@@ -1793,7 +1792,7 @@ use async_lock::OnceCell;
 use futures_util::FutureExt;
 use maitake_sync::WaitQueue;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fmt,
     pin::pin,
     sync::{
@@ -1809,7 +1808,7 @@ use ycoding_store::{
     resources::{DiagnosticRequestTable, RequestTable, UsageTable},
     session::{
         DiagnosticMessageTable, MessageTable, Pending, PendingTable, SessionTable, TodoTable,
-        TranscriptRebuildTable, TranscriptRetirementTable, collection::Collection,
+        TranscriptCheckpointTable, TranscriptRebuildTable, collection::Collection,
     },
     workspace_view::ViewTable,
 };
@@ -1852,7 +1851,6 @@ struct State {
     current_diagnostics: Arc<Cache<diagnostics::Current>>,
     step_diagnostics: Arc<Cache<Option<StepDiagnostics>>>,
     skills: Arc<Cache<super::skill_status::Prepared>>,
-    accounts: Arc<Cache<Accounts>>,
     observed: AtomicU64,
     transcript_cache: super::transcript::Cache,
 }
@@ -2514,7 +2512,6 @@ impl ReadPipeline {
                 diagnostics::weight,
             ),
             skills: Cache::new(skills, super::skill_status::Prepared::weight),
-            accounts: Cache::new(Accounts::load, Accounts::weight),
             observed: AtomicU64::new(client.projection_position()),
             transcript_cache: super::transcript::Cache::default(),
         });
@@ -2546,9 +2543,10 @@ impl ReadPipeline {
                 if tables.iter().any(|name| {
                     matches!(
                         *name,
-                        TranscriptRebuildTable::NAME | TranscriptRetirementTable::NAME
+                        TranscriptRebuildTable::NAME | TranscriptCheckpointTable::NAME
                     )
-                }) {
+                }) || super::transcript::has_waiting_work(keys)
+                {
                     state.schedule_transcript_maintenance();
                 }
                 let readiness = tables.contains(&ViewTable::NAME)
@@ -2730,26 +2728,6 @@ impl ReadPipeline {
         Ok(result)
     }
 
-    pub(super) fn accounts(
-        &self,
-        client: &Client,
-        id: &session::Id,
-        digest: &str,
-    ) -> Result<BTreeSet<LosslessString>, Error> {
-        let cache = &self.state.accounts;
-        let weak = client.downgrade();
-        weak.ensure_open()?;
-        let position = client.projection_position();
-        let slot = cache.query_slot(id);
-        if self.state.observed.load(Ordering::Acquire) >= position
-            && let Some(matches) = cache.fill(client, id, &slot)?.matching(digest)
-        {
-            weak.ensure_open()?;
-            return Ok(matches);
-        }
-        Accounts::range(&client.projection_snapshot()?, id, digest)
-    }
-
     pub(super) async fn read_transcript<T: Send + 'static>(
         &self,
         read: impl FnOnce(Snapshot) -> Result<T, Error> + Send + 'static,
@@ -2820,14 +2798,12 @@ impl State {
                 self.current_diagnostics.retire(&retired);
                 self.step_diagnostics.retire(&retired);
                 self.skills.retire(&retired);
-                self.accounts.retire(&retired);
             }
         }
         self.invalidate_skills(tables, keys);
         let mut owners = Owners::default();
         if tables.contains(&RequestTable::NAME) {
             owners.observe(provider_request::REQUEST_ORDER, keys);
-            self.accounts.invalidate(&owners.ids, owners.all);
         } else if tables.contains(&DiagnosticRequestTable::NAME) {
             owners.observe("session_diagnostic_request_step_idx", keys);
         }

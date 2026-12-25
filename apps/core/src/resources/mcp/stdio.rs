@@ -28,6 +28,9 @@ impl Stdio {
     pub(crate) fn pid(&self) -> u32 {
         self.process.pid()
     }
+    pub(crate) fn control(&self) -> process::Control {
+        self.process.control()
+    }
 }
 
 trait ChunkSource {
@@ -134,10 +137,11 @@ impl Transport for Stdio {
         }
     }
     async fn close(&mut self) -> io::Result<()> {
-        self.process
-            .shutdown(Duration::from_secs(2))
-            .await
-            .map(|_| ())
+        let grace = Duration::from_secs(2);
+        if !self.process.is_running() {
+            self.process.reap_group(grace).await?;
+        }
+        self.process.shutdown(grace).await.map(|_| ())
     }
 }
 

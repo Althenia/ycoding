@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, OnceLock},
 };
+use validation::with_defaults;
 pub(crate) use validation::{active, active as field_active, field_key, progression_value};
 pub use validation::{automatic_answer, validate_answer, validate_field, validate_fields};
 use ycoding_schema::{
@@ -108,7 +109,8 @@ impl Forms {
             })
             .ok_or(Error::NotFound)?;
         if let Some(answer) = &answer {
-            validate_answer(&entry.form, answer).map_err(Error::InvalidAnswer)?;
+            validate_answer(&entry.form, &with_defaults(&entry.form, answer.clone()))
+                .map_err(Error::InvalidAnswer)?;
         }
         let owner = SessionId::new(entry.form.session_id.clone()).map_err(|_| Error::NotFound)?;
         gate.receipt(
@@ -1099,6 +1101,7 @@ impl Forms {
         if entry.state != form::State::Pending {
             return Err(Error::AlreadySettled);
         }
+        let answer = with_defaults(&entry.form, answer);
         validate_answer(&entry.form, &answer).map_err(Error::InvalidAnswer)?;
         state::emit::<form::Replied>(
             &self.0.publish,

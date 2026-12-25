@@ -121,4 +121,5 @@
   background: currentColor;
 }
 
+:is(.status-footer, .composer-toolbar__items):not([data-fit~="compact"]) .status-footer__item[data-key="readiness"] { min-inline-size: calc(11ch + 6px + var(--yc-space-2)); }
 :is(.status-footer, .composer-toolbar__items)[data-fit~="compact"] .status-footer__item[data-key="readiness"] { font-size: 0; gap: 0; }

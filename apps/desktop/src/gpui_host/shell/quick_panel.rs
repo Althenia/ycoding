@@ -147,7 +147,12 @@ pub(super) fn autonomy_is_on(policy: &SessionPolicy) -> bool {
 
 fn autonomy_label(policy: &SessionPolicy) -> String {
     let label = match policy.modes() {
-        Some(AutonomyModes([a, b, c])) if a == b && b == c => a.label(),
+        Some(AutonomyModes([a, b, c])) if a == b && b == c => {
+            if a != Autonomy::ApproveForMe {
+                return "Autonomy".to_owned();
+            }
+            a.label()
+        }
         Some(_) => "Mixed",
         None => "Unknown",
     };
@@ -443,7 +448,12 @@ impl Desktop {
 
         match view::displayable_at(&state.sessions, &state.connection) {
             Some((page, actionable)) => {
-                if page.items.is_empty() {
+                if page.next.is_none()
+                    && !page
+                        .items
+                        .iter()
+                        .any(|row| row.parent_id.is_none() && view::session_listed(row))
+                {
                     stack = stack.child(
                         div()
                             .text_size(px(14.))
@@ -727,7 +737,11 @@ impl Desktop {
                 );
                 self.quick_switch_row(
                     "quick-switch-sandbox",
-                    format!("Sandbox · {}", policy.execution.label()),
+                    if on {
+                        "Sandbox".to_owned()
+                    } else {
+                        format!("Sandbox · {}", policy.execution.label())
+                    },
                     on,
                     palette,
                     action.map(Action::Intent),
@@ -814,17 +828,15 @@ impl Desktop {
         stack = stack.child(section_heading("On this Mac", palette));
         let report = self.live_view().and_then(|view| view.report.as_ref());
         let rows = mac_permission_rows(report);
-        stack = stack.child(
-            div()
-                .text_size(px(14.))
-                .line_height(px(20.))
-                .text_color(rgb(palette.tertiary_ink))
-                .child(if report.is_some() {
-                    "Current permissions reported by this Mac."
-                } else {
-                    "Permission state is unavailable until Live Control reports it."
-                }),
-        );
+        if report.is_none() {
+            stack = stack.child(
+                div()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(rgb(palette.tertiary_ink))
+                    .child("Permission state is unavailable until Live Control reports it."),
+            );
+        }
         for row in rows {
             let status_ink = match row.access {
                 Access::Granted => palette.success_ink,
@@ -1100,7 +1112,7 @@ mod tests {
         assert_eq!(autonomy_label(&policy), "Autonomy · Mixed");
         let mut uniform = policy.clone();
         uniform.permissions = "manual".into();
-        assert_eq!(autonomy_label(&uniform), "Autonomy · Always Ask");
+        assert_eq!(autonomy_label(&uniform), "Autonomy");
         uniform.answers = "unknown".into();
         assert_eq!(autonomy_label(&uniform), "Autonomy · Unknown");
         assert_eq!(next_autonomy_modes(&uniform), None);

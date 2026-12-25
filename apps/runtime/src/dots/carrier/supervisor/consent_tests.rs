@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use super::*;
 use crate::{
     ProductionOwner,
@@ -25,11 +32,13 @@ fn allow_enrolls_attaches_with_native_host_access_and_retires_on_revoke() {
             "::allow_enrolls_attaches_with_native_host_access_and_retires_on_revoke"
         )
         .trim_start_matches("ycoding_runtime::");
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(PROCESS, "1")
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(PROCESS, "1"),
+            None,
+        )
+        .unwrap();
         assert!(
             status.success(),
             "isolated consent test exited with {status}"

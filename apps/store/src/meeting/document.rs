@@ -1,4 +1,5 @@
 use crate::Error;
+use ycoding_schema::meeting::meet_code;
 use ycoding_schema::{JsonObject, JsonValue, LosslessString};
 
 pub(super) fn invalid() -> Error {
@@ -70,6 +71,7 @@ enum Rule {
     Ids,
     References,
     Enum(&'static [&'static str]),
+    Meet,
 }
 type Definition = (&'static str, Rule, bool);
 const STATUSES: &[&str] = &[
@@ -95,6 +97,7 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
             ("updatedAt", Rule::Time, false),
             ("captureID", Rule::Id, true),
             ("error", Rule::Text, true),
+            ("meet", Rule::Meet, true),
         ],
         Kind::Create => &[
             ("id", Rule::Id, false),
@@ -108,12 +111,17 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
             ("participantAttempt", Rule::Id, true),
             ("captureID", Rule::Id, true),
             ("error", Rule::Text, true),
+            ("meet", Rule::Meet, true),
         ],
         Kind::Segment => &[
             ("id", Rule::Id, false),
             ("meetingID", Rule::Id, false),
             ("sequence", Rule::Sequence, false),
-            ("source", Rule::Enum(&["remote", "microphone"]), false),
+            (
+                "source",
+                Rule::Enum(&["remote", "microphone", "chat"]),
+                false,
+            ),
             ("speakerID", Rule::Id, false),
             ("startMs", Rule::Nonnegative, false),
             ("endMs", Rule::Nonnegative, false),
@@ -287,6 +295,7 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
                 value.is_finite() && (0.0..=1.0).contains(value)
             }
             (Rule::Boolean, JsonValue::Bool(_)) => true,
+            (Rule::Meet, value) => meet(value),
             (Rule::Ids, JsonValue::Array(values)) => values
                 .iter()
                 .all(|value| matches!(value, JsonValue::String(value) if !value.is_empty())),
@@ -335,6 +344,19 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
         return Err(invalid());
     }
     Ok(output)
+}
+
+fn meet(value: &JsonValue) -> bool {
+    let (Ok(code), Ok(url), JsonValue::Object(object)) =
+        (text(value, "code"), text(value, "url"), value)
+    else {
+        return false;
+    };
+    object.iter().count() == 2
+        && code.as_str().is_some_and(|code| {
+            meet_code(code) == Some(code)
+                && url.as_str() == Some(format!("https://meet.google.com/{code}").as_str())
+        })
 }
 
 fn js_space(unit: u16) -> bool {

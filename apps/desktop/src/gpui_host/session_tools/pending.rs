@@ -54,22 +54,6 @@ pub(super) fn render(state: &State, draft_locked: bool, buttons: &ToolControls) 
     let busy = state.chat.pending_input_busy;
     let mut body = column().gap_3();
 
-    let header_note = match queue_state(state) {
-        QueueState::Ready { items, .. } => format!(
-            "{} admitted item{} in delivery order. Promoting steers at the next Step boundary.",
-            items.len(),
-            if items.len() == 1 { "" } else { "s" }
-        ),
-        _ => "Admitted user input appears here in delivery order without duplicating delivery."
-            .to_owned(),
-    };
-    body = body.child(
-        div()
-            .text_size(px(12.))
-            .text_color(rgb(palette.secondary_ink))
-            .child(header_note),
-    );
-
     if busy {
         body = body.child(
             div()
@@ -86,23 +70,13 @@ pub(super) fn render(state: &State, draft_locked: bool, buttons: &ToolControls) 
             body = body.child(card(palette).child("Reading pending message queue…"));
         }
         QueueState::Failed(error) => {
-            body = body.child(
-                card(palette)
-                    .child(status_badge("Read failed", palette.danger_ink, palette))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(rgb(palette.danger_ink))
-                            .child(view::safe_text(error)),
-                    ),
-            );
+            body = body.child(read_failed(error, palette));
         }
         QueueState::Offline => {
-            body = body.child(
-                card(palette)
-                    .child(status_badge("Offline", palette.warning_ink, palette))
-                    .child("Reconnect to inspect or modify the pending message queue."),
-            );
+            body = body.child(offline_card(
+                "Reconnect to inspect or modify the pending message queue.",
+                palette,
+            ));
         }
         QueueState::Empty => {
             body = body.child(
@@ -176,6 +150,7 @@ pub(super) fn render(state: &State, draft_locked: bool, buttons: &ToolControls) 
                             let id = format!("pending-item-{}", item.id);
                             move || id
                         })
+                        .gap_3()
                         .child(
                             div()
                                 .flex()
@@ -184,35 +159,31 @@ pub(super) fn render(state: &State, draft_locked: bool, buttons: &ToolControls) 
                                 .justify_between()
                                 .gap_2()
                                 .child(
-                                    shell::mono()
-                                        .text_size(px(11.5))
+                                    div()
+                                        .text_size(px(12.))
                                         .text_color(rgb(palette.tertiary_ink))
                                         .child(format!("Pending · {}", index + 1)),
                                 )
                                 .child(status_badge(delivery_label, delivery_tone, palette)),
                         )
+                        .child(panels::caps("Message", palette))
                         .child(
-                            div()
-                                .text_size(px(13.))
-                                .line_height(px(20.))
-                                .text_color(rgb(palette.ink))
-                                .child(safe_text),
-                        )
-                        .child(
-                            shell::mono()
-                                .text_size(px(11.))
-                                .text_color(rgb(palette.tertiary_ink))
-                                .child(view::safe_text(&item.id)),
+                            panels::field_frame(
+                                div()
+                                    .text_size(px(14.))
+                                    .line_height(px(20.))
+                                    .text_color(rgb(palette.ink))
+                                    .child(heard_line(safe_text))
+                                    .into_any_element(),
+                                palette,
+                            )
+                            .h_auto()
+                            .min_h(px(36.))
+                            .py_2(),
                         )
                         .child(actions),
                 );
             }
-            body = body.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.tertiary_ink))
-                    .child("Copy to composer leaves the original queued. Withdraw removes it."),
-            );
         }
     }
 
@@ -357,5 +328,40 @@ mod tests {
         assert!(cx.debug_bounds("pending-steer-msg_b").is_none());
         assert!(cx.debug_bounds("pending-withdraw-msg_a").is_some());
         assert!(cx.debug_bounds("pending-withdraw-msg_b").is_some());
+    }
+
+    #[gpui::test]
+    fn a_queued_message_is_heard_with_its_own_words_once(cx: &mut gpui::TestAppContext) {
+        struct View;
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let state = state_with(vec![PendingInput {
+                    edit_revision: None,
+                    id: "msg_a".into(),
+                    text: "Check macOS fonts".into(),
+                    delivery: PendingDelivery::Queue,
+                }]);
+                crate::gpui_view::spoken_log::take();
+                render(
+                    &state,
+                    false,
+                    &ToolControls {
+                        palette: presentation::shell_palette("dark", true),
+                        emit: Rc::new(|_| {}),
+                    },
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(move |_, _| View);
+        cx.run_until_parked();
+        let names = crate::gpui_view::spoken_log::names();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| *name == "Check macOS fonts")
+                .count(),
+            1,
+            "{names:?}"
+        );
     }
 }

@@ -100,7 +100,7 @@ fn active_writers_survive_and_abandoned_entries_drain_across_bounded_passes() {
 #[cfg(unix)]
 pub use unix::Sweep;
 #[cfg(unix)]
-mod unix {
+pub(crate) mod unix {
     use super::*;
     use std::{
         ffi::{CStr, CString},
@@ -111,8 +111,8 @@ mod unix {
         ptr::NonNull,
         time::{Duration, SystemTime},
     };
-    const FLAGS: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    const DIR: i32 = FLAGS | libc::O_DIRECTORY;
+    pub(crate) const FLAGS: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    pub(crate) const DIR: i32 = FLAGS | libc::O_DIRECTORY;
     const LIMIT: usize = 64;
     const AGE: Duration = Duration::from_secs(7 * 86400);
     pub(super) fn private(meta: &fs::Metadata) -> bool {
@@ -121,7 +121,7 @@ mod unix {
     fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         (a.dev(), a.ino()) == (b.dev(), b.ino())
     }
-    fn open_at(dir: RawFd, name: &CStr, flags: i32) -> io::Result<fs::File> {
+    pub(crate) fn open_at(dir: RawFd, name: &CStr, flags: i32) -> io::Result<fs::File> {
         let fd = unsafe { libc::openat(dir, name.as_ptr(), flags) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -152,7 +152,7 @@ mod unix {
         }
         Ok(dir)
     }
-    struct Entries(NonNull<libc::DIR>);
+    pub(crate) struct Entries(NonNull<libc::DIR>);
     unsafe impl Send for Entries {}
     impl Drop for Entries {
         fn drop(&mut self) {
@@ -162,7 +162,7 @@ mod unix {
         }
     }
     impl Entries {
-        fn new(dir: fs::File) -> io::Result<Self> {
+        pub(crate) fn new(dir: fs::File) -> io::Result<Self> {
             let fd = dir.into_raw_fd();
             match NonNull::new(unsafe { libc::fdopendir(fd) }) {
                 Some(dir) => Ok(Self(dir)),
@@ -173,7 +173,7 @@ mod unix {
                 }
             }
         }
-        fn next(&mut self) -> Option<&CStr> {
+        pub(crate) fn next(&mut self) -> Option<&CStr> {
             let ptr = unsafe { libc::readdir(self.0.as_ptr()) };
             if ptr.is_null() {
                 return None;

@@ -115,6 +115,7 @@ pub fn request(id: &str, suffix: &str, number: i64, time: i64) -> resources::Req
         continuation: "full".into(),
         usage_reported: Some(1),
         cache_read_reported: None,
+        cache_write_reported: None,
         timing: None,
         cost: Some(1.0),
         tokens: tables::Document::new(
@@ -149,6 +150,7 @@ pub fn fact(id: &str, session: &str, time: i64) -> resources::UsageAnalyticsRequ
         prompt_cache_key: "abcdefgh".into(),
         usage_reported: Some(1),
         cache_read_reported: None,
+        cache_write_reported: None,
         tokens: tables::Document::new(
             parse_json(r#"{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}"#)
                 .unwrap(),

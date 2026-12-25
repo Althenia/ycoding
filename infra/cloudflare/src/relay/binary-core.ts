@@ -31,6 +31,8 @@ import {
   Streaming,
   WireLimit,
   SubscriptionSnapshotSchema,
+  PrioritySchema,
+  PriorityMode,
   StreamEndSchema,
   event_subscribe_RequestSchema,
   event_subscribe_ResultSchema,
@@ -155,6 +157,8 @@ export type PeerSnapshot = {
   readonly mode?: MoqActiveMode
   readonly seenAt: number
   readonly notices: boolean
+  readonly hidden?: boolean
+  readonly toldHidden?: boolean
   readonly subscriptions: [string, Peer["subscriptions"] extends Map<string, infer V> ? V : never][]
   readonly connection: ConnectionSnapshot
 }
@@ -173,6 +177,7 @@ export type LiveTrackSnapshot = {
 }
 export type DeviceSnapshot = {
   readonly sourceEpoch: string
+  readonly computerContract?: string
   readonly identity?: { ownerID: string; deviceID: string }
   readonly statusBytes?: Uint8Array
   readonly backendEpochs: [string, { epoch: string; bytes: number }][]
@@ -302,6 +307,8 @@ export type Peer = {
   seenAt: number
   attachedAt: number
   notices: boolean
+  hidden?: boolean
+  toldHidden?: boolean
   requests: Map<string, Admission>
   subscriptions: Map<string, PeerSubscription>
   outgoingBulk: Set<string>
@@ -356,6 +363,7 @@ type HttpRead = {
 export function createRelay(deps: RelayDeps) {
   const budget = new ReservationBudget(RelayLimits.applicationBytes)
   let sourceEpoch = deps.newID()
+  let computerContract: string | undefined
   const peers = new Map<string, Peer>()
   const agentRequests = new Map<string, Admission>()
   const trackAgentRequests = new Map<string, string>()
@@ -1059,6 +1067,25 @@ export function createRelay(deps: RelayDeps) {
       budget.release(RelayLimits.forwardingMetadataBytes)
     }
   }
+  function tellAgentVisibility() {
+    const current = agent
+    if (!current || !alive(current) || current.connection.state !== "established") return
+    const clients = [...peers.values()].filter(
+      (peer) => peer.identity.role === "client" && peer.connection.state === "established",
+    )
+    const hidden = clients.length > 0 && clients.every((peer) => peer.hidden)
+    if ((current.toldHidden ?? false) === hidden) return
+    current.toldHidden = hidden
+    queued(current, {
+      case: "control",
+      value: create(ControlSchema, {
+        kind: {
+          case: "priority",
+          value: create(PrioritySchema, { mode: hidden ? PriorityMode.BACKGROUND : PriorityMode.INTERACTIVE }),
+        },
+      }),
+    })
+  }
   function drop(peer: Peer, code: number, reason: string, stage: string, observed?: { readonly code: number }) {
     if (peers.get(peer.identity.connectionID) !== peer) return
     diagnose({
@@ -1084,6 +1111,7 @@ export function createRelay(deps: RelayDeps) {
     budget.release(peer.subscriptions.size * RelayLimits.forwardingMetadataBytes)
     peer.subscriptions.clear()
     peers.delete(peer.identity.connectionID)
+    if (peer.identity.role === "client") tellAgentVisibility()
     voice.drop(peer)
     peer.connection.close(FailureCategory.EPOCH, code)
     budget.release(RelayLimits.peerMetadataBytes)
@@ -2380,6 +2408,17 @@ export function createRelay(deps: RelayDeps) {
       .catch(() => undefined)
     return "pending"
   }
+  /** A page told otherwise connects again, so it never treats the computer as speaking a contract it does not. */
+  function adoptComputerContract(computer: Peer) {
+    computerContract = computer.connection.peerContractDigest
+    for (const client of peers.values())
+      if (
+        client.identity.role === "client" &&
+        client.connection.reportedContractDigest !== undefined &&
+        client.connection.reportedContractDigest !== computerContract
+      )
+        drop(client, 1012, "EPOCH", "computer-contract")
+  }
   async function message(role: RelayConnection["role"], connectionID: string, data: string | ArrayBuffer) {
     const tasks = await inLane(ingressLane(connectionID), () => ingest(role, connectionID, data))
     await Promise.all(tasks)
@@ -2426,6 +2465,12 @@ export function createRelay(deps: RelayDeps) {
         : released.length || received.decisions.some((entry) => entry.type === "eventBatchReleased" && entry.consumed)))
         tasks.push(resumeDeliveries(peer))
     }
+    if (alive(peer)) {
+      const body = received.frame?.body
+      if (peer.identity.role === "client" && body?.case === "control" && body.value.kind.case === "priority")
+        peer.hidden = body.value.kind.value.mode === PriorityMode.BACKGROUND
+      tellAgentVisibility()
+    }
     if (
       !established &&
       peer.identity.role === "client" &&
@@ -2439,7 +2484,10 @@ export function createRelay(deps: RelayDeps) {
         })(),
       )
     }
-    if (!established && agent === peer && peer.connection.state === "established") tasks.push(resumeHeld())
+    if (!established && agent === peer && peer.connection.state === "established") {
+      adoptComputerContract(peer)
+      tasks.push(resumeHeld())
+    }
     receipts()
     for (const entry of received.decisions) {
       if (!alive(peer)) break
@@ -3209,6 +3257,8 @@ export function createRelay(deps: RelayDeps) {
           ...(peer.mode !== undefined ? { mode: peer.mode } : {}),
           seenAt: peer.seenAt,
           notices: peer.notices,
+          ...(peer.hidden !== undefined ? { hidden: peer.hidden } : {}),
+          ...(peer.toldHidden !== undefined ? { toldHidden: peer.toldHidden } : {}),
           subscriptions: [...peer.subscriptions].map(([id, item]) => [
             id,
             { scope: item.scope, epoch: item.epoch, operation: item.operation, requestID: item.requestID,
@@ -3220,6 +3270,7 @@ export function createRelay(deps: RelayDeps) {
       return {
         device: {
           sourceEpoch,
+          computerContract,
           identity,
           statusBytes,
           backendEpochs: [...backendEpochs],
@@ -3239,6 +3290,7 @@ export function createRelay(deps: RelayDeps) {
         if (!budget.reserve(bytes)) throw new Error("relay snapshot reservation")
       }
       sourceEpoch = device.sourceEpoch
+      computerContract = device.computerContract
       identity = device.identity
       if (device.statusBytes) reserve(device.statusBytes.length)
       statusBytes = device.statusBytes
@@ -3274,6 +3326,8 @@ export function createRelay(deps: RelayDeps) {
           seenAt: saved.seenAt,
           attachedAt: deps.monotonic(),
           notices: saved.notices,
+          ...(saved.hidden !== undefined ? { hidden: saved.hidden } : {}),
+          ...(saved.toldHidden !== undefined ? { toldHidden: saved.toldHidden } : {}),
           requests: new Map(),
           subscriptions: new Map(saved.subscriptions.map(([id, item]) => [id, { ...item, accepted: true }])),
           outgoingBulk: new Set(),
@@ -3409,6 +3463,7 @@ export function createRelay(deps: RelayDeps) {
           sourceEpoch,
           deps.monotonic(),
           budget,
+          connection.role === "client" ? () => computerContract ?? CONTRACT_DIGEST : undefined,
         ),
         seenAt: deps.monotonic(),
         attachedAt: deps.monotonic(),
@@ -3467,6 +3522,7 @@ export function createRelay(deps: RelayDeps) {
       for (const peer of peers.values()) drop(peer, 4403, "DIRECTION", "device-closed")
       if (statusBytes) budget.release(statusBytes.length)
       statusBytes = undefined
+      computerContract = undefined
     },
     sweep() {
       voice.sweep(deps.monotonic())

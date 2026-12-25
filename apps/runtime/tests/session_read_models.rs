@@ -97,6 +97,7 @@ fn request(spec: &Usage) -> Request {
         continuation: "full".into(),
         usage_reported: Some(1),
         cache_read_reported: Some(1),
+        cache_write_reported: None,
         timing: spec
             .timing
             .map(|timing| Document::new(parse_json(timing).unwrap()).unwrap()),
@@ -213,6 +214,7 @@ fn report_query(group: v5::SessionUsageReportQueryGroup) -> v5::SessionUsageRepo
 
 fn report_request(session: &str, query: v5::SessionUsageReportQuery) -> Vec<u8> {
     v5::SessionUsageReportRequest {
+        additions: None,
         params: v5::SessionUsageReportRequestParams {
             session_id: text(session),
         },
@@ -636,7 +638,7 @@ async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
                 &mut client,
                 "usage.report",
                 machine(),
-                v5::UsageReportRequest {
+                v5::UsageReportRequest { additions: None,
                     query: v5::SessionUsageReportQuery {
                         scope: Some(v5::SessionUsageScope::SessionusagescopeSession as i32),
                         ..report_query(v5::SessionUsageReportQueryGroup::SessionusagereportqueryGroupModel)
@@ -891,6 +893,7 @@ async fn compaction_list_reports_job_keyed_history_with_cumulative_totals() {
                 params: v5::SessionCompactionListRequestParams {
                     session_id: text(session),
                 },
+                query: None,
             }
             .encode_to_vec()
         };
@@ -906,6 +909,28 @@ async fn compaction_list_reports_job_keyed_history_with_cumulative_totals() {
             (history.completed_before, history.completed_count, history.total_saved_tokens),
             (0, 1, 800)
         );
+        assert!(history.original.is_none());
+        let asked: v5::SessionCompactionListResult = success(
+            client
+                .call(
+                    "session.compaction.list",
+                    session_scope("ses_wire_compaction"),
+                    v5::SessionCompactionListRequest {
+                        params: v5::SessionCompactionListRequestParams {
+                            session_id: text("ses_wire_compaction"),
+                        },
+                        query: Some(v5::SessionCompactionListRequestQuery {
+                            original: Some(true),
+                            ..Default::default()
+                        }),
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        let original = asked.data.original.unwrap();
+        assert_eq!((original.messages, original.complete), (0, false));
+        assert!(original.earliest_message_id.is_none());
         let items = &history.data.items;
         assert_eq!(
             items.iter().map(|job| units(&job.job_id)).collect::<Vec<_>>(),

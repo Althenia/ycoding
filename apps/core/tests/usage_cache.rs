@@ -66,6 +66,7 @@ fn row(index: i64) -> UsageAnalyticsRequest {
         prompt_cache_key: "cachekey".into(),
         usage_reported: Some(1),
         cache_read_reported: Some(1),
+        cache_write_reported: None,
         tokens: Document::new(
             parse_json(&format!(
                 r#"{{"input":{},"output":{index},"reasoning":0,"cache":{{"read":0,"write":0}}}}"#,
@@ -327,6 +328,26 @@ fn summary_reuses_results_until_its_rows_or_prices_change() {
             }
             .unwrap()
         )
+    );
+}
+
+#[test]
+fn a_prepared_report_is_withheld_once_a_counted_request_is_deleted() {
+    let _analytics = ANALYTICS.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new("deleted-request");
+    let all = input(r#"{"group":"model","limit":200,"sort":"cost","order":"desc"}"#);
+    demand_support::prepare(&fixture.store.client(), None, std::slice::from_ref(&all)).unwrap();
+    fixture.service.usage_report_all(&all).unwrap();
+    let key = UsageAnalyticsRequestTable::primary_key(&row(3));
+    fixture
+        .store
+        .submit(move |tx| UsageAnalyticsRequestTable::delete(tx, &key).map(|_| ()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(
+        fixture.service.usage_report_all(&all).is_err(),
+        "a deleted request must not be counted again"
     );
 }
 

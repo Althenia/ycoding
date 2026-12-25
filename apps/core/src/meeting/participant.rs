@@ -372,6 +372,14 @@ impl Coordinator {
         Ok(state.clone())
     }
 
+    pub fn runtime(&self) -> &Arc<MeetingRuntime> {
+        &self.runtime
+    }
+
+    pub fn ended(snapshot: &Snapshot) -> bool {
+        snapshot.terminal()
+    }
+
     pub fn snapshot(&self, id: Option<&str>) -> Result<Option<Snapshot>, Error> {
         let current = lock(&self.current);
         let result = current.as_ref().map(|c| lock(&c.state).snapshot.clone());
@@ -739,13 +747,11 @@ pub async fn list_from_database(
         ));
     }
     let database = database.clone();
-    let limit = limit.clamp(1, 100);
+    let limit = limit.clamp(1, 100) as u64;
     exec::spawn_blocking(move || {
-        let rows = database.list_meetings(&search, 100).map_err(|_| STORE)?;
+        let rows = database.list_meetings(&search, limit).map_err(|_| STORE)?;
         Ok(rows
             .into_iter()
-            .filter(|row| row["engineeringSessionID"].is_string())
-            .take(limit)
             .map(|row| summary_from_row(&database, &row))
             .collect())
     })
@@ -768,16 +774,11 @@ pub async fn rename_in_database(
     }
     let check_db = database.clone();
     let check_id = id.to_owned();
-    let exists = exec::spawn_blocking(move || {
-        Ok::<bool, Error>(
-            check_db
-                .get_meeting(&check_id)
-                .map_err(|_| STORE)?
-                .is_some_and(|row| row["engineeringSessionID"].is_string()),
-        )
-    })
-    .await
-    .map_err(|_| STORE)??;
+    let exists = exec::spawn_blocking(move || check_db.get_meeting(&check_id))
+        .await
+        .map_err(|_| STORE)?
+        .map_err(|_| STORE)?
+        .is_some();
     if !exists {
         return Err(STALE);
     }
@@ -795,6 +796,21 @@ pub async fn evidence_from_database(
     database: &MeetingDatabase,
     id: &str,
 ) -> Result<Evidence, Error> {
+    read_evidence(database, id, true).await
+}
+
+pub async fn capture_evidence_from_database(
+    database: &MeetingDatabase,
+    id: &str,
+) -> Result<Evidence, Error> {
+    read_evidence(database, id, false).await
+}
+
+async fn read_evidence(
+    database: &MeetingDatabase,
+    id: &str,
+    participant: bool,
+) -> Result<Evidence, Error> {
     let id = id.trim();
     if id.is_empty() || id.encode_utf16().count() > 128 {
         return Err(Error::Invalid("Meeting ID must be 1 to 128 characters"));
@@ -805,7 +821,7 @@ pub async fn evidence_from_database(
         if !database
             .get_meeting(&id)
             .map_err(|_| STORE)?
-            .is_some_and(|row| row["engineeringSessionID"].is_string())
+            .is_some_and(|row| row["engineeringSessionID"].is_string() == participant)
         {
             return Err(STALE);
         }

@@ -12,7 +12,7 @@ struct MenuItem {
 }
 
 impl Desktop {
-    fn lab_button(
+    pub(super) fn lab_button(
         &self,
         id: &str,
         body: impl IntoElement,
@@ -337,13 +337,22 @@ impl Desktop {
                 );
             } else {
                 sources = sources.child(
-                    gpui_view::disabled_button(
-                        id,
-                        source.label(),
-                        format!("{}: {issue}", source.label()),
+                    settings_pages::pref_segment_button(
+                        gpui_view::disabled_button(
+                            id,
+                            source.label(),
+                            format!("{}: {issue}", source.label()),
+                        )
+                        .aria_toggled(if selected {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        }),
+                        selected,
+                        palette,
                     )
-                    .flex_1()
                     .h(px(38.))
+                    .text_color(rgb(palette.tertiary_ink))
                     .tooltip(super::super::icons::hint(&issue, palette)),
                 );
             }
@@ -383,7 +392,7 @@ impl Desktop {
                                 palette.secondary_ink,
                             ))
                             .child(current)
-                            .child(div().text_color(soft).child("⌄")),
+                            .child(div().text_color(soft).child("\u{25be}")),
                     ),
                     Menu::Account,
                     items,
@@ -424,7 +433,7 @@ impl Desktop {
                     .gap(px(8.))
                     .child(icons::icon(icons::Icon::Globe, 16., palette.secondary_ink))
                     .child(lab.draft.locale.label())
-                    .child(div().text_color(soft).child("⌄")),
+                    .child(div().text_color(soft).child("\u{25be}")),
             ),
             Menu::Locale,
             Locale::ALL
@@ -954,6 +963,10 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .child(hero)
+            .children(
+                (host.screen == Some(VoiceScreen::VoiceBusy))
+                    .then(|| self.recovery_panel(lab, &bars, route.is_some(), palette)),
+            )
             .children(error)
             .children(consent)
             .child(choice_row("Persona").pt(px(24.)).child(personas))
@@ -968,29 +981,41 @@ impl Desktop {
                     .text_color(soft)
                     .child(lab.draft.persona.summary()),
             )
-            .child(choice_row("Sounds").pt(px(24.)).child(cues))
-            .child(
+            .child(choice_row("Sounds").pt(px(24.)).child(cues));
+        let blocking_note = (empty || blocked.is_some()).then(|| note.clone());
+        let source_note = div()
+            .id("voice-lab-source-note")
+            .scene_probe("voice-lab-source-note")
+            .role(Role::Status)
+            .aria_label(
+                key_note
+                    .as_ref()
+                    .map_or_else(|| note.clone(), |key| format!("{note}\n{key}")),
+            )
+            .pt(px(8.))
+            .text_size(px(14.))
+            .text_color(soft)
+            .when(blocking_note.is_none(), |source| source.child(note))
+            .children(key_note.map(|key| {
                 div()
-                    .id("voice-lab-source-note")
-                    .scene_probe("voice-lab-source-note")
-                    .role(Role::Status)
-                    .aria_label(
-                        key_note
-                            .as_ref()
-                            .map_or_else(|| note.clone(), |key| format!("{note}\n{key}")),
-                    )
+                    .id("voice-lab-key")
+                    .scene_probe("voice-lab-key")
+                    .pt(px(8.))
+                    .child(key)
+            }));
+        let right = right
+            .children(blocking_note.map(|note| {
+                div()
                     .pt(px(24.))
                     .text_size(px(14.))
                     .text_color(soft)
                     .child(note)
-                    .children(key_note.map(|key| {
-                        div()
-                            .id("voice-lab-key")
-                            .scene_probe("voice-lab-key")
-                            .pt(px(8.))
-                            .child(key)
-                    })),
-            );
+            }))
+            .child(settings_pages::PrefMore::new(
+                "voice-lab-source-more",
+                vec![source_note.into_any_element()],
+                palette,
+            ));
 
         div()
             .id("voice-lab")

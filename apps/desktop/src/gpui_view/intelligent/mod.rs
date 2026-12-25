@@ -603,7 +603,6 @@ impl Store {
         let mut prompt: Option<&str> = None;
         blocks.lineage = messages
             .iter()
-            .filter(|message| message.compaction().is_none())
             .filter_map(|message| {
                 if message.from_user {
                     prompt = Some(message.id.as_str());

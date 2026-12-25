@@ -222,7 +222,10 @@ fn page(
         before,
         &generation_activity::Service::new(0, 0),
     )?;
-    Ok((page.messages.iter().map(text).collect(), page.before))
+    Ok((
+        page.messages.iter().map(|message| text(message)).collect(),
+        page.before,
+    ))
 }
 
 #[test]
@@ -279,6 +282,166 @@ fn a_rebuild_after_an_upgrade_finishes_and_keeps_the_line_in_place() {
         }
     };
     assert_eq!(messages, shown());
+}
+
+const NOTICES: i64 = 1_500;
+
+fn long_session_before_an_upgrade(name: &str) -> (Home, PathBuf) {
+    let (home, path) = seed(name);
+    let store = open(&path);
+    store
+        .submit(|tx| tables::reserve_sequence(tx, &"ses_one".into(), 10))
+        .unwrap()
+        .wait()
+        .unwrap();
+    for start in (10..10 + NOTICES).step_by(250) {
+        store
+            .submit(move |tx| {
+                for seq in start..start + 250 {
+                    let mut message = tx
+                        .get::<tables::MessageTable>(&key("msg_a"))?
+                        .expect("seeded message");
+                    message.id = format!("msg_long_{seq:06}").into();
+                    message.seq = seq * 2;
+                    tables::MessageTable::insert(tx, &message)?;
+                    tables::EventTable::insert(
+                        tx,
+                        &tables::Event {
+                            id: format!("evt_long_{seq:06}").into(),
+                            aggregate_id: "ses_one".into(),
+                            seq: seq * 2 + 1,
+                            created: seq,
+                            type_: "session.instructions.updated.2".into(),
+                            data: parse_json(&format!(
+                                r#"{{"sessionID":"ses_one","delta":{{"core/key":"{seq:064x}"}}}}"#
+                            ))
+                            .unwrap(),
+                        },
+                    )?;
+                }
+                tables::reserve_sequence(tx, &"ses_one".into(), (start + 250) * 2)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    drop(store);
+    for message in [DAMAGED, "msg_long_000900"] {
+        cut(&path, tables::MessageTable::NAME, &key(message));
+    }
+    cut(&path, tables::EventTable::NAME, &key("evt_long_000901"));
+    let database = Database::open(&path).unwrap();
+    let write = database.begin_write().unwrap();
+    for table in [
+        tables::TranscriptRowTable::NAME,
+        tables::TranscriptBodyTable::NAME,
+    ] {
+        write
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(table))
+            .unwrap()
+            .retain(|_, _| false)
+            .unwrap();
+    }
+    write.commit().unwrap();
+    drop(database);
+    (home, path)
+}
+
+fn everything(service: &Service) -> Result<Vec<String>, Error> {
+    let mut found = Vec::new();
+    let mut before = None;
+    loop {
+        let (messages, older) = page(service, 200, before.as_deref())?;
+        found.splice(0..0, messages);
+        let Some(older) = older else {
+            return Ok(found);
+        };
+        before = Some(older);
+    }
+}
+
+#[test]
+fn an_upgrade_of_a_long_session_with_damage_continues_after_a_stop_and_pages_stay_small() {
+    let (_home, path) = long_session_before_an_upgrade("long");
+    let store = open(&path);
+    store
+        .submit(|tx| {
+            tx.put::<tables::TranscriptRebuildTable>(&tables::TranscriptRebuild {
+                message_after: None,
+                session_after: None,
+                messages_done: 0,
+            })
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let largest = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let measured = largest.clone();
+    let observed = store.observe_projections(move |_, keys, _, _| {
+        let rows = keys
+            .iter()
+            .filter(|(table, _)| *table == tables::TranscriptRowTable::NAME)
+            .count();
+        measured.fetch_max(rows, std::sync::atomic::Ordering::SeqCst);
+        true
+    });
+    let service = Service::new(store.client());
+    std::thread::sleep(Duration::from_millis(50));
+    drop(observed);
+    drop(service);
+    store.shutdown().unwrap();
+
+    let store = open(&path);
+    let service = Service::new(store.client());
+    let started = Instant::now();
+    let expected = 3 + NOTICES as usize * 2 - 2;
+    let found = loop {
+        let sent = Instant::now();
+        store.submit(|_| Ok(())).unwrap().wait().unwrap();
+        assert!(
+            sent.elapsed() < Duration::from_secs(1),
+            "a foreground write waited for the upgrade"
+        );
+        match everything(&service) {
+            Ok(found) if found.len() == expected => break found,
+            other => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "{:?}",
+                    other.map(|found| found.len())
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    assert_eq!(found[..3], shown());
+    assert_eq!(
+        found
+            .iter()
+            .filter(|line| line.contains("can't be read"))
+            .count(),
+        2
+    );
+    assert!(largest.load(std::sync::atomic::Ordering::SeqCst) <= 128);
+    drop(service);
+    store.shutdown().unwrap();
+
+    let last = (9 + NOTICES) * 2 + 1;
+    cut(
+        &path,
+        tables::TranscriptRowTable::NAME,
+        &tables::transcript_row_key(&"ses_one".into(), tables::transcript::NOTICE, last - 4),
+    );
+    let store = open(&path);
+    let read = store.read_statement(5_000);
+    let service = Service::new(read.client().clone());
+    let (newest, older) = page(&service, 20, None).unwrap();
+    let mut expected = found[found.len() - 25..].to_vec();
+    expected.remove(20);
+    assert_eq!(newest, expected[expected.len() - 20..]);
+    assert!(older.is_some());
+    let rows = read.usage().tables[tables::TranscriptRowTable::NAME];
+    assert!(rows <= 400, "one page read {rows} transcript rows");
 }
 
 #[test]

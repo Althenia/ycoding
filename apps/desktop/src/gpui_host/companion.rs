@@ -78,6 +78,33 @@ fn review_waiting(created: Option<u64>, now: u64) -> String {
         )
 }
 
+fn waiting_title(item: &ui::PendingRequest) -> (String, bool) {
+    use ui::{RequestKind, ReviewKind};
+    let asked = match &item.kind {
+        RequestKind::Form(fields) | RequestKind::Review(ReviewKind::Form(fields))
+            if item.is_question_form() =>
+        {
+            fields
+                .first()
+                .and_then(|field| field.description.as_deref())
+        }
+        RequestKind::Question(questions) | RequestKind::Review(ReviewKind::Question(questions)) => {
+            questions.first().map(|question| question.title.as_str())
+        }
+        _ => None,
+    };
+    let line = asked
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.is_empty() {
+        (view::safe_text(&item.title), false)
+    } else {
+        (view::safe_text(&line), true)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PendingOpen {
     awaiting_chat: bool,
@@ -1167,7 +1194,11 @@ impl Desktop {
                             self.companion.autonomy_draft = None;
                         }
                     } else {
-                        let resets_goal = matches!(&change, ui::SessionManage::StopGoal { .. });
+                        let resets_goal = matches!(
+                            &change,
+                            ui::SessionManage::StopGoal { .. }
+                                | ui::SessionManage::CompleteGoal { .. }
+                        );
                         self.prompt(
                             "Confirm Session action",
                             &change.prompt(),
@@ -1569,6 +1600,9 @@ impl Desktop {
                 };
                 column()
                     .scene_probe(empty_probe)
+                    .when(matches!(tab, Tab::Activity | Tab::Running), |body| {
+                        body.p_3()
+                    })
                     .child(empty_state(tab.new_chat_text()))
             }
         } else if self.companion.owner.is_none() && data.is_none() {
@@ -1748,14 +1782,14 @@ impl Desktop {
                         .flat_map(|rail| &rail.items),
                 )
                 .find(|row| row.id == item.owner_session_id)
-                .map_or(item.owner_session_id.as_str(), |row| row.title.as_str());
+                .map_or("Unnamed Session", |row| row.title.as_str());
             let label = format!(
                 "{} · {}",
                 view::request_kind_label(&item.kind),
                 view::safe_text(owner)
             );
             let id = format!("review-{}-{}", item.owner_session_id, item.id);
-            let title = view::safe_text(&item.title);
+            let (title, asked) = waiting_title(item);
             let mut row = column()
                 .gap_1()
                 .py_2()
@@ -1784,7 +1818,18 @@ impl Desktop {
             } else {
                 row = row.child(label);
             }
-            row = row.child(div().min_w_0().whitespace_normal().child(title));
+            row = row.child(
+                div()
+                    .min_w_0()
+                    .map(|line| {
+                        if asked {
+                            line.truncate()
+                        } else {
+                            line.whitespace_normal()
+                        }
+                    })
+                    .child(title),
+            );
             if !selected
                 || !self
                     .request
@@ -2384,9 +2429,14 @@ impl Desktop {
         cost: &str,
         palette: presentation::ShellPalette,
     ) -> gpui::Stateful<Div> {
-        let hit = cache.and_then(|cache| cache.hit_tenths).map_or_else(
+        let hit = cache.map_or_else(
             || "No cache data yet".to_owned(),
-            |tenths| format!("{}.{}%", tenths / 10, tenths % 10),
+            |cache| {
+                cache.hit_tenths.map_or_else(
+                    || "not reported".to_owned(),
+                    |tenths| format!("{}.{}%", tenths / 10, tenths % 10),
+                )
+            },
         );
         column()
             .id("companion-context-footer")
@@ -2450,6 +2500,70 @@ impl Desktop {
             }
         }
         body
+    }
+
+    fn compaction_pages(
+        &self,
+        newest: &Result<crate::companion::Compactions, String>,
+        palette: presentation::ShellPalette,
+    ) -> gpui::Stateful<Div> {
+        let (Ok(newest), Some(data)) = (newest, self.companion_data()) else {
+            return compaction_lines(newest.as_ref().map(|page| page.jobs.as_slice()), palette);
+        };
+        let pages = &data.compactions;
+        let shown = pages.page.as_ref().unwrap_or(newest);
+        let mut body = compaction_lines(Ok(&shown.jobs), palette).children(
+            newest
+                .original
+                .as_ref()
+                .map(|original| status(original, false)),
+        );
+        if pages.page.is_some() {
+            body = body.child(status(
+                &format!(
+                    "Page {} · {} of {} completed are on other pages",
+                    pages.places.len() + 1,
+                    shown.completed_elsewhere,
+                    shown.completed
+                ),
+                false,
+            ));
+        }
+        if let Some(error) = &pages.error {
+            body = body.child(
+                status(
+                    &format!("These compactions could not be read: {error}"),
+                    true,
+                )
+                .text_color(rgb(palette.danger_ink)),
+            );
+            return body.children(pages.asked.clone().map(|places| {
+                self.companion_button(
+                    "retry-companion-compactions",
+                    "Try again",
+                    None,
+                    Action::Read(Query::Compactions(places)),
+                )
+            }));
+        }
+        if pages.asked.is_some() {
+            return body.child(status("Reading compactions…", false));
+        }
+        let step = |id, label, places: Option<Vec<String>>| {
+            places.map(|places| {
+                self.companion_button(id, label, None, Action::Read(Query::Compactions(places)))
+            })
+        };
+        body.children(step(
+            "older-companion-compactions",
+            "Show older compactions",
+            pages.older(newest),
+        ))
+        .children(step(
+            "newer-companion-compactions",
+            "Show newer compactions",
+            pages.newer(),
+        ))
     }
 
     fn inspector_disclosure(
@@ -2672,6 +2786,9 @@ impl Desktop {
                 body = body.child(status("Turn filters unavailable · Entire Session", false));
             }
         }
+        if !selected_turn && self.captured_files().is_some_and(|files| !files.is_empty()) {
+            body = body.child(status(ENTIRE_SESSION_LISTS, false));
+        }
         if !full {
             body = body.child(self.inspector_disclosure("Scope", &scope, palette));
             if show_turns {
@@ -2799,7 +2916,7 @@ impl Desktop {
             }
             if !node.children.is_empty() {
                 if node.path.is_none() {
-                    rows = rows.child(format!("{}/", view::safe_text(&node.name)));
+                    rows = rows.child(crate::view::folder_label(&node.name));
                 }
                 rows = rows.child(self.change_tree(&node.children, files, selected).pl_3());
             }
@@ -2815,11 +2932,16 @@ impl Desktop {
         selected: Option<&str>,
     ) -> Div {
         let path = &file.path;
+        let gap = if file.latest_only {
+            " · latest change only"
+        } else {
+            ""
+        };
         body.child(
             self.companion_button(
                 format!("companion-file-{path}"),
                 format!(
-                    "{} · +{} −{}",
+                    "{} · +{} −{}{gap}",
                     view::safe_text(label),
                     file.additions,
                     file.deletions
@@ -2828,7 +2950,7 @@ impl Desktop {
                 Action::File(Some(path.clone())),
             )
             .aria_label(format!(
-                "{} · +{} −{}",
+                "{} · +{} −{}{gap}",
                 view::safe_text(path),
                 file.additions,
                 file.deletions
@@ -2868,6 +2990,12 @@ impl Desktop {
                     &file.patch,
                     Some((file.additions, file.deletions)),
                 ));
+                if file.latest_only {
+                    body = body.child(status(
+                        "Latest change only for some edits of this file.",
+                        false,
+                    ));
+                }
             }
             return body;
         }
@@ -3095,6 +3223,7 @@ impl Desktop {
                     let body = match &context.report {
                         Some(report) => body.child(context_overview(
                             report,
+                            &ContextSources::default(),
                             self.companion.expanded_category,
                             self.companion.selected_turn,
                             on_toggle_category,
@@ -3134,6 +3263,11 @@ impl Desktop {
             Some(Some(report)) => {
                 body = body.child(context_overview(
                     report,
+                    &ContextSources::read(
+                        chat,
+                        self.current_companion_policy()
+                            .and_then(|policy| policy.goal.clone()),
+                    ),
                     self.companion.expanded_category,
                     self.companion.selected_turn,
                     on_toggle_category,
@@ -3375,7 +3509,7 @@ impl Desktop {
         if let Some(context) = context {
             body = body.child(self.inspector_disclosure(COMPACTIONS, COMPACTIONS, palette));
             if self.companion.expanded.contains(&COMPACTIONS) {
-                body = body.child(compaction_lines(&context.compactions, palette));
+                body = body.child(self.compaction_pages(&context.compactions, palette));
             }
             body = body.child(self.inspector_disclosure(GUARDRAILS, GUARDRAILS, palette));
             if self.companion.expanded.contains(&GUARDRAILS) {
@@ -3414,6 +3548,13 @@ impl Desktop {
                 shown.child(body)
             })
             .children(notices)
+    }
+
+    pub(super) fn current_companion_completes_goal(&self) -> bool {
+        matches!(
+            self.companion_data().map(|data| &data.context),
+            Some(Read::Ready(context)) if context.completes_goal
+        )
     }
 
     pub(super) fn current_companion_policy(&self) -> Option<&SessionPolicy> {
@@ -4107,7 +4248,7 @@ fn usage_rows(
 }
 
 fn compaction_lines(
-    jobs: &Result<Vec<crate::companion::Compaction>, String>,
+    jobs: Result<&[crate::companion::Compaction], &String>,
     palette: presentation::ShellPalette,
 ) -> gpui::Stateful<Div> {
     let body = column()
@@ -4121,7 +4262,7 @@ fn compaction_lines(
             status(&format!("Could not read compaction history: {error}"), true)
                 .text_color(rgb(palette.danger_ink)),
         ),
-        Ok(jobs) if jobs.is_empty() => body.child(status("No compactions.", false)),
+        Ok([]) => body.child(status("No compactions.", false)),
         Ok(jobs) => body.children(jobs.iter().enumerate().map(|(index, job)| {
             div()
                 .id(("companion-compaction", index))
@@ -4135,6 +4276,159 @@ fn compaction_lines(
 struct V2Child {
     label: &'static str,
     tokens: Option<u64>,
+    note: Option<String>,
+}
+
+impl V2Child {
+    fn measured(label: &'static str, tokens: u64) -> Self {
+        Self {
+            label,
+            tokens: Some(tokens),
+            note: None,
+        }
+    }
+
+    fn unmeasured(label: &'static str, note: impl Into<String>) -> Self {
+        Self {
+            label,
+            tokens: None,
+            note: Some(note.into()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ContextSources {
+    shell: u64,
+    search: u64,
+    other_tools: u64,
+    recall: Option<u64>,
+    goal: Option<(String, String)>,
+}
+
+impl ContextSources {
+    fn read(chat: &crate::ui::Chat, goal: Option<(String, String)>) -> Self {
+        let mut sources = Self {
+            goal,
+            ..Self::default()
+        };
+        if let Read::Ready(messages) = &chat.transcript {
+            let summarized = match &chat.context_transcript {
+                Read::Ready(context) => context.value.summarized.as_deref(),
+                _ => None,
+            };
+            let boundary = messages
+                .value
+                .iter()
+                .rposition(|message| Some(message.id.as_str()) == summarized)
+                .map_or(0, |index| index + 1);
+            for part in messages.value[boundary..]
+                .iter()
+                .flat_map(|message| &message.parts)
+            {
+                if let crate::ui::MessagePart::Tool {
+                    name,
+                    status,
+                    content,
+                    ..
+                } = part
+                {
+                    sources.tool(name, status, content);
+                }
+            }
+        }
+        if let Some(history) = &chat.transcript_history
+            && let Read::Ready(notices) = &history.notices
+        {
+            sources.recall = notices.iter().rev().find_map(|notice| match notice {
+                crate::ui::TranscriptNotice::Recall(record)
+                    if record["data"]["outcome"] == "injected" =>
+                {
+                    record["data"]["injectedTokens"]
+                        .as_u64()
+                        .filter(|tokens| *tokens > 0)
+                }
+                _ => None,
+            });
+        }
+        sources
+    }
+
+    fn tool(&mut self, name: &str, status: &str, content: &[String]) {
+        if !matches!(status, "completed" | "failed") {
+            return;
+        }
+        let length = content
+            .iter()
+            .map(|text| text.encode_utf16().count() as u64)
+            .sum::<u64>();
+        if length == 0 {
+            return;
+        }
+        let tokens = length.div_ceil(4);
+        match name.to_lowercase().as_str() {
+            "shell" | "bash" | "pty" | "terminal" | "exec" | "command" => self.shell += tokens,
+            "grep" | "glob" | "websearch" | "webfetch" | "search" | "find" | "lsp" => {
+                self.search += tokens
+            }
+            _ => self.other_tools += tokens,
+        }
+    }
+}
+
+fn apportion(total: u64, weights: [u64; 3]) -> [u64; 3] {
+    let sum = weights
+        .iter()
+        .map(|weight| u128::from(*weight))
+        .sum::<u128>();
+    if sum == 0 {
+        return [0; 3];
+    }
+    let exact = weights.map(|weight| u128::from(total) * u128::from(weight));
+    let mut shares = exact.map(|value| (value / sum) as u64);
+    let mut order = [0, 1, 2];
+    order.sort_by_key(|index| (std::cmp::Reverse(exact[*index] % sum), *index));
+    let remainder = total - shares.iter().sum::<u64>();
+    for index in order.into_iter().take(remainder as usize) {
+        shares[index] += 1;
+    }
+    shares
+}
+
+fn tool_children(tokens: u64, sources: &ContextSources) -> (Vec<V2Child>, Option<&'static str>) {
+    if tokens == 0 {
+        return (
+            vec![
+                V2Child::measured("Shell output", 0),
+                V2Child::measured("Search results", 0),
+            ],
+            None,
+        );
+    }
+    let weights = [sources.shell, sources.search, sources.other_tools];
+    if weights == [0; 3] {
+        const GAP: &str =
+            "No loaded tool outputs in this window to apportion Shell output vs. Search results.";
+        return (
+            vec![
+                V2Child::unmeasured("Shell output", "Not measured"),
+                V2Child::unmeasured("Search results", "Not measured"),
+            ],
+            Some(GAP),
+        );
+    }
+    let [shell, search, other] = apportion(tokens, weights);
+    let mut children = vec![
+        V2Child::measured("Shell output", shell),
+        V2Child::measured("Search results", search),
+    ];
+    if sources.other_tools > 0 {
+        children.push(V2Child::measured("File reads & other tools", other));
+    }
+    (
+        children,
+        Some("Apportioned from loaded tool outputs in this window."),
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4154,7 +4448,10 @@ struct CompactionDetail {
     delta: Option<i128>,
 }
 
-fn v2_context_categories(breakdown: &[(&'static str, u64)]) -> (u64, Vec<V2Category>) {
+fn v2_context_categories(
+    breakdown: &[(&'static str, u64)],
+    sources: &ContextSources,
+) -> (u64, Vec<V2Category>) {
     let pick = |name: &str| {
         breakdown
             .iter()
@@ -4172,6 +4469,16 @@ fn v2_context_categories(breakdown: &[(&'static str, u64)]) -> (u64, Vec<V2Categ
     let conversation = user + assistant + reasoning;
     let instructions = system + tools;
     let total = conversation + tool_calls + other + instructions;
+    let (tool_parts, tool_note) = tool_children(tool_calls, sources);
+    let goal = sources.goal.as_ref().map(|(text, status)| {
+        V2Child::unmeasured(
+            "Session goal",
+            format!(
+                "{} \u{b7} {status}. Included in Workspace rules; not measured separately.",
+                view::safe_text(text)
+            ),
+        )
+    });
     let categories = vec![
         V2Category {
             id: "conversation",
@@ -4179,33 +4486,16 @@ fn v2_context_categories(breakdown: &[(&'static str, u64)]) -> (u64, Vec<V2Categ
             tokens: Some(conversation),
             gap_note: None,
             children: vec![
-                V2Child {
-                    label: "Your messages",
-                    tokens: Some(user),
-                },
-                V2Child {
-                    label: "Assistant replies",
-                    tokens: Some(assistant + reasoning),
-                },
+                V2Child::measured("Your messages", user),
+                V2Child::measured("Assistant replies", assistant + reasoning),
             ],
         },
         V2Category {
             id: "tools",
             label: "Tool results",
             tokens: Some(tool_calls),
-            gap_note: (tool_calls > 0).then_some(
-                "Backend diagnostics do not split Shell output vs. Search results separately.",
-            ),
-            children: vec![
-                V2Child {
-                    label: "Shell output",
-                    tokens: None,
-                },
-                V2Child {
-                    label: "Search results",
-                    tokens: None,
-                },
-            ],
+            gap_note: tool_note,
+            children: tool_parts,
         },
         V2Category {
             id: "files",
@@ -4215,14 +4505,8 @@ fn v2_context_categories(breakdown: &[(&'static str, u64)]) -> (u64, Vec<V2Categ
                 "Read tool output is counted in Tool results; this reflects non-text residual parts only.",
             ),
             children: vec![
-                V2Child {
-                    label: "Workspace files",
-                    tokens: None,
-                },
-                V2Child {
-                    label: "Attached files",
-                    tokens: (other > 0).then_some(other),
-                },
+                V2Child::unmeasured("Workspace files", "Not measured apart from Tool results"),
+                V2Child::measured("Attached files", other),
             ],
         },
         V2Category {
@@ -4233,13 +4517,17 @@ fn v2_context_categories(breakdown: &[(&'static str, u64)]) -> (u64, Vec<V2Categ
                 "Backend diagnostics do not isolate Memory/Recall tokens from system and conversation.",
             ),
             children: vec![
-                V2Child {
-                    label: "Project notes",
-                    tokens: None,
-                },
-                V2Child {
-                    label: "Retrieved references",
-                    tokens: None,
+                V2Child::unmeasured("Project notes", "Not measured"),
+                match sources.recall {
+                    Some(tokens) => V2Child {
+                        label: "Retrieved references",
+                        tokens: Some(tokens),
+                        note: Some(
+                            "Latest recall receipt; already counted elsewhere and not added again."
+                                .into(),
+                        ),
+                    },
+                    None => V2Child::unmeasured("Retrieved references", "Not measured"),
                 },
             ],
         },
@@ -4248,23 +4536,21 @@ fn v2_context_categories(breakdown: &[(&'static str, u64)]) -> (u64, Vec<V2Categ
             label: "Instructions",
             tokens: Some(instructions),
             gap_note: None,
-            children: vec![
-                V2Child {
-                    label: "Workspace rules",
-                    tokens: Some(system),
-                },
-                V2Child {
-                    label: "Tool definitions",
-                    tokens: Some(tools),
-                },
-            ],
+            children: [
+                Some(V2Child::measured("Workspace rules", system)),
+                Some(V2Child::measured("Tool definitions", tools)),
+                goal,
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         },
     ];
     (total, categories)
 }
 
 fn v2_empty_context_categories(gap_note: &'static str) -> Vec<V2Category> {
-    let (_, categories) = v2_context_categories(&[]);
+    let (_, categories) = v2_context_categories(&[], &ContextSources::default());
     categories
         .into_iter()
         .map(|category| V2Category {
@@ -4273,10 +4559,7 @@ fn v2_empty_context_categories(gap_note: &'static str) -> Vec<V2Category> {
             children: category
                 .children
                 .into_iter()
-                .map(|child| V2Child {
-                    label: child.label,
-                    tokens: None,
-                })
+                .map(|child| V2Child::unmeasured(child.label, "Not measured"))
                 .collect(),
             ..category
         })
@@ -4389,19 +4672,26 @@ fn v2_breakdown_list(
                         );
                     }
                     for child in cat.children {
-                        parts =
-                            parts.child(
+                        parts = parts.child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(child.label)
+                                .child(shell::mono().child(child.tokens.map_or_else(
+                                    || "not measured".to_owned(),
+                                    crate::usage::compact_tokens,
+                                ))),
+                        );
+                        if let Some(note) = child.note.filter(|note| note != "Not measured") {
+                            parts = parts.child(
                                 div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(palette.secondary_ink))
-                                    .child(child.label)
-                                    .child(shell::mono().child(child.tokens.map_or_else(
-                                        || "—".to_owned(),
-                                        crate::usage::compact_tokens,
-                                    ))),
+                                    .text_size(px(11.))
+                                    .text_color(rgb(palette.tertiary_ink))
+                                    .child(note),
                             );
+                        }
                     }
                     item.child(parts)
                 }),
@@ -4608,6 +4898,7 @@ fn v2_category_color(id: &str, palette: presentation::ShellPalette) -> u32 {
 
 fn context_overview(
     report: &crate::companion::ContextReport,
+    sources: &ContextSources,
     expanded_category: Option<&'static str>,
     selected_turn: Option<usize>,
     on_toggle_category: Rc<dyn Fn(&'static str)>,
@@ -4635,7 +4926,7 @@ fn context_overview(
     body = body.child(context_heading("Breakdown", palette).pt_2());
     body = match (report.estimated_line(), report.stale) {
         (Some(line), _) => {
-            let (_, v2_cats) = v2_context_categories(&report.breakdown);
+            let (_, v2_cats) = v2_context_categories(&report.breakdown, sources);
             body.child(shell::mono().text_size(px(12.)).child(line))
                 .child(v2_breakdown_list(
                     v2_cats,
@@ -5158,17 +5449,31 @@ fn step_cache_rows(
         return body.child(status(NO_CACHE_COUNTS, false));
     };
     let tokens = |value| format!("{} tokens", crate::team::count(value));
-    let mut rows = Vec::new();
-    if cache.read_reported {
-        rows.push(("Cache read", tokens(cache.cache_read)));
-    }
-    if cache.write_reported {
-        rows.push(("Cache write", tokens(cache.cache_write)));
-    }
-    if let Some(tenths) = cache.hit_tenths {
-        rows.push(("Hit ratio", format!("{}.{:01}%", tenths / 10, tenths % 10)));
-    }
-    rows.push(("Uncached input", tokens(cache.uncached_input)));
+    let reported = |flag: bool, value: u64| {
+        if flag {
+            tokens(value)
+        } else {
+            "not reported".to_owned()
+        }
+    };
+    let rows = [
+        (
+            "Cache read",
+            reported(cache.read_reported, cache.cache_read),
+        ),
+        (
+            "Cache write",
+            reported(cache.write_reported, cache.cache_write),
+        ),
+        (
+            "Hit ratio",
+            cache.hit_tenths.map_or_else(
+                || "not reported".to_owned(),
+                |tenths| format!("{}.{:01}%", tenths / 10, tenths % 10),
+            ),
+        ),
+        ("Uncached input", tokens(cache.uncached_input)),
+    ];
     body.children(
         rows.into_iter()
             .map(|(label, value)| context_metric(label, &value, palette)),
@@ -5741,6 +6046,8 @@ fn captured_change_rows(
     )
 }
 
+const ENTIRE_SESSION_LISTS: &str = "Lists edits by this Session and finished subagents. Some may be missing, such as from stopped or failed ones.";
+
 fn compact_change_row(
     sender: &Sender<super::Action>,
     open_path: Option<&str>,
@@ -6035,6 +6342,7 @@ fn formatted_patch(
     for row in rows {
         body = body.child(diff_row(row, split, true, display.palette));
     }
+    let body = crate::gpui_view::named(body, Role::Label, input.to_owned());
     div()
         .id(format!("captured-patch-{path}"))
         .role(Role::Region)
@@ -6345,6 +6653,45 @@ mod tests {
         let [context, spend] = ["Context failed · offline", "Spend failed · offline"]
             .map(|failure| gpui::Element::id(&status(failure, true)));
         assert_ne!(context, spend);
+    }
+
+    #[test]
+    fn a_waiting_question_shows_its_own_text_on_one_line_and_other_items_keep_their_title() {
+        use ui::{DisplayValue, FieldKind, FormField, RequestKind};
+        let form = |description: Option<&str>, purpose: DisplayValue| ui::PendingRequest {
+            id: "frm_1".into(),
+            owner_session_id: "ses_a".into(),
+            title: "Questions".into(),
+            details: purpose,
+            kind: RequestKind::Form(vec![FormField {
+                key: "q0".into(),
+                title: "Release".into(),
+                description: description.map(str::to_owned),
+                required: false,
+                when: Vec::new(),
+                kind: FieldKind::Text,
+            }]),
+            created: None,
+        };
+        let question = || {
+            DisplayValue::Fields(
+                [("kind".into(), DisplayValue::Text("question".into()))]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            waiting_title(&form(Some("Ship the release\n  today?"), question())),
+            ("Ship the release today?".into(), true)
+        );
+        assert_eq!(
+            waiting_title(&form(None, question())),
+            ("Questions".into(), false)
+        );
+        assert_eq!(
+            waiting_title(&form(Some("Ship today?"), DisplayValue::Empty)),
+            ("Questions".into(), false)
+        );
     }
 
     #[test]
@@ -6822,7 +7169,7 @@ mod tests {
             ("Tool calls", 74_000),
             ("Other", 18_500),
         ];
-        let (total, categories) = v2_context_categories(&breakdown);
+        let (total, categories) = v2_context_categories(&breakdown, &ContextSources::default());
         assert_eq!(total, 222_500);
         assert_eq!(
             categories.iter().map(|cat| cat.label).collect::<Vec<_>>(),
@@ -6841,6 +7188,31 @@ mod tests {
         assert_eq!(categories[3].tokens, None);
         assert!(categories[3].gap_note.is_some());
         assert!(categories[1].children.iter().all(|c| c.tokens.is_none()));
+    }
+
+    #[test]
+    fn tool_and_memory_parts_add_up_name_their_gaps_and_keep_empty_categories_at_zero() {
+        let sources = ContextSources {
+            shell: 3,
+            search: 3,
+            other_tools: 3,
+            recall: Some(18),
+            goal: Some(("Ship it".into(), "active".into())),
+        };
+        let (_, categories) = v2_context_categories(&[("Tool calls", 100)], &sources);
+        let parts = &categories[1].children;
+        assert_eq!(
+            parts.iter().filter_map(|part| part.tokens).sum::<u64>(),
+            100
+        );
+        assert_eq!(parts[2].label, "File reads & other tools");
+        assert_eq!(categories[3].children[0].tokens, None);
+        assert_eq!(categories[3].children[1].tokens, Some(18));
+        assert_eq!(categories[3].tokens, None);
+        assert_eq!(categories[4].children[2].label, "Session goal");
+        assert_eq!(categories[4].children[2].tokens, None);
+        let (_, empty) = v2_context_categories(&[], &ContextSources::default());
+        assert!(empty[1].children.iter().all(|part| part.tokens == Some(0)));
     }
 
     #[test]
@@ -7053,6 +7425,7 @@ mod tests {
                 };
                 div().w(px(334.)).p_3().child(context_overview(
                     &report,
+                    &ContextSources::default(),
                     Some("tools"),
                     None,
                     Rc::new(|_| {}),
@@ -7295,5 +7668,40 @@ mod tests {
         pending.clear();
         assert!(!pending.is_awaiting_chat());
         assert!(pending.take_on_chat().is_none());
+    }
+}
+
+#[cfg(test)]
+mod entire_session_line_tests {
+    #[test]
+    fn the_line_says_whose_edits_are_listed_and_claims_no_complete_list() {
+        assert_eq!(
+            super::ENTIRE_SESSION_LISTS,
+            "Lists edits by this Session and finished subagents. Some may be missing, such as from stopped or failed ones."
+        );
+        assert!(!super::ENTIRE_SESSION_LISTS.contains("every"));
+        let note = include_str!("../../../../docs/releases/v0.4.3-alpha.2.md");
+        assert!(note.contains("edits by stopped or failed subagents are not listed there"));
+        assert!(!note.contains("lists every change the Session made"));
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+    use crate::gpui_view::spoken_log;
+
+    #[test]
+    fn a_captured_diff_is_heard_as_shown() {
+        let input = "@@ -1 +1 @@\n-old line\n+new line";
+        let display = PatchDisplay {
+            view: presentation::DiffView::Unified,
+            wrap: true,
+            available: 800.,
+            palette: presentation::shell_palette("dark", true),
+        };
+        spoken_log::take();
+        let _patch = formatted_patch("src/app.py", input, display, patch::parse(input).unwrap());
+        assert_eq!(spoken_log::names(), [input]);
     }
 }

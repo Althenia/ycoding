@@ -242,7 +242,7 @@ export function ArtifactDock(props: { readonly page?: { readonly title: string; 
         <Show when={current()?.local} keyed>{(item) => <LocalFilePreview inline item={item} opener={null} close={() => {}} />}</Show>
       </Show>
       <input ref={fileInput} type="file" multiple hidden aria-label="Choose local files to preview" onChange={handleSelectedFiles} />
-      <button type="button" class="button button--secondary artifact-viewer__action" onClick={() => fileInput?.click()}><Icon name="folder" size={15} />Open file</button>
+      <details class="preferences__more"><summary>More</summary><button type="button" class="button button--secondary artifact-viewer__action" onClick={() => fileInput?.click()}><Icon name="folder" size={15} />Open file</button></details>
       <Show when={sessionID()}><button type="button" class="button button--secondary artifact-viewer__action" onClick={page.onOpenShelf}>Open artifact shelf</button></Show>
     </div>
   )

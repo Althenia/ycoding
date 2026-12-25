@@ -3,7 +3,7 @@ import { Icon, type IconName } from "../../ui/icon"
 import { useRemote } from "../context"
 import { createPushHttp } from "../http"
 import { browserPushPlatform, enablePush, syncPushState, type PushStatus } from "../push"
-import { NOTICE_WINDOW, type RemoteNotificationView } from "../notifications"
+import { NOTICE_WINDOW, NOTIFICATION_TEXT, type RemoteNotificationView } from "../notifications"
 import type { MutationToast, NoticeSyncState } from "../store"
 import { pushCategoriesFor, readNotificationPreferences, type NotificationCategory } from "../preferences"
 import type { PendingRequestView, ReviewItemView, SessionView } from "../projection"
@@ -27,7 +27,7 @@ export type NotificationItemState = RemoteNotificationView & {
   readonly turnID?: string
   readonly requestID?: string
   readonly reviewItemID?: string
-  readonly source?: "notice" | "request" | "review"
+  readonly source?: "notice" | "request" | "review" | "waiting"
   readonly absorbedNoticeIDs?: readonly string[]
   readonly absorbedSyncedCount?: number
 }
@@ -95,12 +95,15 @@ function requestSignature(kind: string, sessionID: string, action: string, resou
   return JSON.stringify([kind, sessionID, action, resources])
 }
 
+const waitingID = (sessionID: string) => `waiting:${sessionID}`
+
 export function joinActionableNotifications(input: {
   readonly notices: readonly NotificationItemState[]
   readonly view: SessionView | undefined
   readonly activeDeviceID: string | undefined
   readonly sessions?: readonly { readonly id: string; readonly title?: string }[]
-  readonly status?: { readonly attention: ReadonlySet<string>; readonly failed: ReadonlySet<string>; readonly lost: ReadonlySet<string> }
+  readonly viewParentID?: string
+  readonly status?: { readonly attention: ReadonlySet<string>; readonly failed: ReadonlySet<string>; readonly lost: ReadonlySet<string>; readonly since?: ReadonlyMap<string, number> }
   readonly readKeys?: ReadonlySet<string>
   readonly now?: number
 }): readonly NotificationItemState[] {
@@ -186,6 +189,29 @@ export function joinActionableNotifications(input: {
         ...(turnID === undefined ? {} : { turnID }),
       })
     }
+  }
+
+  const covered = new Set([...derived, ...input.notices].flatMap((entry) => entry.category === "approval-requested" && entry.sessionID ? [entry.sessionID] : []))
+  if (view !== undefined && derived.length > 0) {
+    covered.add(view.id)
+    if (input.viewParentID !== undefined) covered.add(input.viewParentID)
+  }
+  for (const sessionID of input.status?.attention ?? []) {
+    if (covered.has(sessionID) || input.status!.failed.has(sessionID) || input.status!.lost.has(sessionID)) continue
+    const title = titleBySession.get(sessionID)
+    derived.push({
+      id: waitingID(sessionID),
+      category: "approval-requested",
+      ...NOTIFICATION_TEXT["approval-requested"],
+      at: input.status!.since?.get(sessionID) ?? input.now ?? 0,
+      sessionID,
+      ...(title === undefined ? {} : { sessionTitle: title }),
+      ...(deviceID === undefined ? {} : { deviceID }),
+      synced: false,
+      live: false,
+      resolved: false,
+      source: "waiting",
+    })
   }
 
   const firstDerivedByKey = new Map<string, number>()
@@ -457,19 +483,31 @@ function NotificationFeed(props: {
 }
 
 const awaitsResolution = (entry: NotificationItemState) => entry.synced && entry.category === "approval-requested"
-const derivedFromSession = (entry: NotificationItemState) => entry.source === "request" || entry.source === "review"
+const derivedFromSession = (entry: NotificationItemState) => entry.source === "request" || entry.source === "review" || entry.source === "waiting"
 
 function useReadAlerts() {
   const remote = useRemote()
   const [readKeys, setReadKeys] = createSignal<ReadonlySet<string>>(loadReadAlertKeys())
   const recordRead = (entries: readonly NotificationItemState[]) => {
     setReadKeys((current) => {
-      const next = new Set([...current, ...entries.flatMap((entry) => [notificationReadKey(entry), ...(entry.absorbedNoticeIDs ?? []).map((id) => notificationReadKey({ id }))])])
+      const next = new Set([...current, ...entries.flatMap((entry) => [notificationReadKey(entry), ...(entry.absorbedNoticeIDs ?? []).map((id) => notificationReadKey({ id })),
+        ...(entry.category === "approval-requested" && entry.sessionID ? [notificationReadKey({ id: waitingID(entry.sessionID) })] : [])])])
       if (next.size === current.size) return current
       saveReadAlertKeys(next)
       return next
     })
   }
+  createEffect(() => {
+    const attention = remote.state().sessionStatus?.attention
+    if (attention === undefined) return
+    const prefix = notificationReadKey({ id: waitingID("") })
+    setReadKeys((current) => {
+      const next = new Set([...current].filter((key) => !key.startsWith(prefix) || attention.has(key.slice(prefix.length))))
+      if (next.size === current.size) return current
+      saveReadAlertKeys(next)
+      return next
+    })
+  })
   const markRead = (entry: NotificationItemState) => {
     recordRead([entry])
     if (!derivedFromSession(entry) && !awaitsResolution(entry)) void remote.store.readNotification(entry.id)
@@ -523,6 +561,7 @@ export function NotificationsInboxPage(props: {
     view: remote.state().view,
     activeDeviceID: remote.state().activeDeviceID,
     sessions: remote.state().sessions,
+    viewParentID: remote.state().selectedSessionInfo?.parentID,
     status: remote.state().sessionStatus,
     readKeys: readKeys(),
     now: clock(),
@@ -596,6 +635,7 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
     view: remote.state().view,
     activeDeviceID: remote.state().activeDeviceID,
     sessions: remote.state().sessions,
+    viewParentID: remote.state().selectedSessionInfo?.parentID,
     status: remote.state().sessionStatus,
     readKeys: readKeys(),
     now: clock(),

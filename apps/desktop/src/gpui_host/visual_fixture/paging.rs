@@ -26,12 +26,12 @@ impl Application for PagingFixture {
         if let Intent::MoreTranscript {
             revision,
             session_id,
-            cursor,
+            place,
         } = intent
         {
             if revision != 1
                 || session_id != SESSION_ID
-                || cursor != "older"
+                || place != ycoding_client::transcript::Place::Before("older".into())
                 || self.calls.get() != 0
             {
                 return Err("unexpected paging request");
@@ -95,6 +95,7 @@ pub fn paging_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
         loading: false,
         error: None,
         prepend: 0,
+        reading: Default::default(),
     });
     let fixture = Rc::new(PagingFixture {
         state: RefCell::new(Arc::new(state)),

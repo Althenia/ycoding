@@ -94,7 +94,7 @@ fn assert_head(page: &SessionSnapshot, revision: u64) {
         );
     }
     assert!(
-        matches!(&page.messages[WINDOW - 1], session_message::Info::Synthetic(row)
+        matches!(&*page.messages[WINDOW - 1], session_message::Info::Synthetic(row)
         if row.text.as_str().unwrap().starts_with(&format!("revision-{revision}:")))
     );
 }
@@ -205,6 +205,7 @@ async fn transcript_pressure_reuses_storage_evicts_heads_and_restores_checkpoint
         Some(SnapshotHeadRequest {
             known,
             source_epoch: "pressure",
+            bounds: (u64::MAX, u64::MAX),
         })
     };
     let (_, original) = service
@@ -262,7 +263,7 @@ async fn transcript_pressure_reuses_storage_evicts_heads_and_restores_checkpoint
             .unwrap();
         assert!(page.before.is_none());
         assert!(
-            matches!(&page.messages[0], session_message::Info::Synthetic(row)
+            matches!(&*page.messages[0], session_message::Info::Synthetic(row)
             if row.description.as_ref().and_then(LosslessString::as_str) == Some("Compaction checkpoint"))
         );
         assert!(

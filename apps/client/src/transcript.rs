@@ -15,6 +15,146 @@ const INVALID: Error = Error::ResyncRequired("invalid conditional Session transc
 
 type Segment = (String, Arc<[u8]>);
 
+/// One place in a Session's history to read a page from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Place {
+    Newest,
+    Oldest,
+    Before(String),
+    After(String),
+    Around(String),
+    Search { text: String, from: Box<Place> },
+}
+
+impl Place {
+    /// Adds this place to a `session.snapshot` query.
+    pub fn apply(&self, query: &mut serde_json::Value) {
+        match self {
+            Self::Newest => {}
+            Self::Oldest => query["oldest"] = true.into(),
+            Self::Before(cursor) => query["before"] = cursor.as_str().into(),
+            Self::After(cursor) => query["after"] = cursor.as_str().into(),
+            Self::Around(message) => query["around"] = message.as_str().into(),
+            Self::Search { text, from } => {
+                from.apply(query);
+                query["search"] = text.as_str().into();
+            }
+        }
+    }
+
+    pub fn forward(&self) -> bool {
+        match self {
+            Self::Oldest | Self::After(_) => true,
+            Self::Search { from, .. } => from.forward(),
+            Self::Newest | Self::Before(_) | Self::Around(_) => false,
+        }
+    }
+}
+
+impl From<Option<&str>> for Place {
+    fn from(before: Option<&str>) -> Self {
+        before.map_or(Self::Newest, |cursor| Self::Before(cursor.into()))
+    }
+}
+
+/// How many decoded messages a client keeps in one contiguous run.
+#[derive(Clone, Copy, Debug)]
+pub struct Limit {
+    pub rows: usize,
+    pub bytes: usize,
+}
+
+/// Rows near the reader.
+pub const READING: Limit = Limit {
+    rows: 200,
+    bytes: 16 * 1024 * 1024,
+};
+
+/// The newest rows, kept live also while the reader is far above them.
+pub const FOLLOWING: Limit = Limit {
+    rows: 100,
+    bytes: 8 * 1024 * 1024,
+};
+
+/// Encoded bytes one page and one of its rows may bring.
+pub const PAGE_BYTES: u64 = 4 * 1024 * 1024;
+pub const ROW_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Whether the service reads on from this message by its ID.
+pub fn stored(message: &serde_json::Value) -> bool {
+    matches!(
+        message["type"].as_str(),
+        Some("user" | "assistant" | "synthetic" | "shell" | "system")
+    ) && message["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("msg_"))
+}
+
+/// The rows next to `reader` to keep: all of them within `limit`, else what three quarters of it
+/// hold, with both ends moved inwards to rows the service can read on from.
+pub fn near(messages: &[serde_json::Value], reader: usize, limit: Limit) -> std::ops::Range<usize> {
+    let weights: Vec<_> = messages.iter().map(weight).collect();
+    let len = messages.len();
+    if len <= limit.rows && weights.iter().sum::<usize>() <= limit.bytes {
+        return 0..len;
+    }
+    let (rows, most) = (limit.rows / 4 * 3, limit.bytes / 4 * 3);
+    let mut keep = reader..reader + 1;
+    let mut bytes = weights[reader];
+    let (mut older, mut newer) = (reader > 0, keep.end < len);
+    while older || newer {
+        let up = older && (!newer || reader - keep.start < keep.end - reader);
+        let index = if up { keep.start - 1 } else { keep.end };
+        if keep.len() >= rows || bytes + weights[index] > most {
+            if up {
+                older = false;
+            } else {
+                newer = false;
+            }
+            continue;
+        }
+        bytes += weights[index];
+        if up {
+            keep.start = index;
+            older = index > 0;
+        } else {
+            keep.end = index + 1;
+            newer = keep.end < len;
+        }
+    }
+    let start = if keep.start == 0 {
+        0
+    } else {
+        (keep.start..=reader)
+            .find(|&index| stored(&messages[index]))
+            .unwrap_or(reader)
+    };
+    let end = if keep.end == len {
+        len
+    } else {
+        (reader..keep.end)
+            .rev()
+            .find(|&index| stored(&messages[index]))
+            .unwrap_or(reader)
+            + 1
+    };
+    start..end
+}
+
+/// Estimated bytes one decoded message holds in memory.
+pub fn weight(value: &serde_json::Value) -> usize {
+    size_of::<serde_json::Value>()
+        + match value {
+            serde_json::Value::String(text) => text.len(),
+            serde_json::Value::Array(items) => items.iter().map(weight).sum(),
+            serde_json::Value::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| size_of::<String>() + name.len() + weight(value))
+                .sum(),
+            _ => 0,
+        }
+}
+
 #[derive(Clone, Default)]
 pub struct Cache(Arc<Mutex<VecDeque<Page>>>);
 
@@ -23,7 +163,7 @@ struct Scope {
     origin: String,
     session: String,
     epoch: String,
-    before: Option<String>,
+    place: Place,
 }
 
 struct Page {
@@ -39,7 +179,6 @@ impl Page {
             + scope.origin.capacity()
             + scope.session.capacity()
             + scope.epoch.capacity()
-            + scope.before.as_ref().map_or(0, String::capacity)
             + rows.capacity() * size_of::<Arc<Row>>();
         Self { scope, rows, bytes }
     }
@@ -74,7 +213,8 @@ pub struct Read {
 }
 
 impl Cache {
-    pub fn read(&self, origin: &str, session: &str, epoch: &str, before: Option<&str>) -> Read {
+    pub fn read(&self, origin: &str, session: &str, epoch: &str, place: impl Into<Place>) -> Read {
+        let place = place.into();
         let mut rows = HashMap::new();
         let mut segments = HashMap::new();
         let mut row_claim_bytes = ROW_CLAIM_BYTES;
@@ -87,12 +227,12 @@ impl Cache {
         'pages: for page in pages
             .iter()
             .filter(matching)
-            .filter(|page| page.scope.before.as_deref() == before)
+            .filter(|page| page.scope.place == place)
             .chain(
                 pages
                     .iter()
                     .filter(matching)
-                    .filter(|page| page.scope.before.as_deref() != before),
+                    .filter(|page| page.scope.place != place),
             )
         {
             for row in page.rows.iter().rev() {
@@ -120,7 +260,7 @@ impl Cache {
                 origin: origin.into(),
                 session: session.into(),
                 epoch: epoch.into(),
-                before: before.map(str::to_owned),
+                place,
             },
             rows,
             segments,
@@ -401,14 +541,6 @@ pub struct Coverage {
     pub older_rows: usize,
 }
 
-fn retained_floor(row: &serde_json::Value) -> bool {
-    (row["type"] == "synthetic" && row["metadata"]["compactionCheckpoint"].is_object())
-        || (row["type"] == "compaction"
-            && row["status"] == "completed"
-            && row["reason"].is_string()
-            && row["summary"].is_string())
-}
-
 impl Coverage {
     pub async fn refresh<E, Fut>(
         &self,
@@ -468,16 +600,15 @@ impl Coverage {
                     return Err(invalid());
                 }
             }
-            if chunk.iter().any(retained_floor) {
-                return Ok((None, true));
-            }
             let done = seen.contains(&self.oldest) || before == self.before;
             Ok((before, done))
         };
         let (mut before, mut done) = validate(head)?;
         let mut chunks = Vec::new();
+        let mut large = Vec::new();
         let mut older_rows = 0;
         let mut extra_pages = 0;
+        let mut room = (READING.bytes + FOLLOWING.bytes).saturating_sub(weight(&head["messages"]));
         while !done && let Some(cursor) = before.as_ref() {
             if older_rows >= self.older_rows.saturating_add(100) {
                 if extra_pages == PAGES {
@@ -486,7 +617,19 @@ impl Coverage {
                 extra_pages += 1;
             }
             let mut page = fetch(cursor.clone()).await?;
-            (before, done) = validate(&page)?;
+            let read = validate(&page)?;
+            let bytes = weight(&page["messages"]);
+            if bytes > room {
+                break;
+            }
+            room -= bytes;
+            (before, done) = read;
+            large.extend(
+                page["oversized"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flat_map(std::mem::take),
+            );
             let chunk = std::mem::take(page["messages"].as_array_mut().ok_or_else(&invalid)?);
             older_rows += chunk.len();
             chunks.push(chunk);
@@ -497,6 +640,15 @@ impl Coverage {
             combined.extend(chunks.into_iter().rev().flatten());
             combined.append(messages);
             *messages = combined;
+        }
+        if !large.is_empty() {
+            large.extend(
+                head["oversized"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flat_map(std::mem::take),
+            );
+            head["oversized"] = large.into();
         }
         if let Some(before) = before {
             head["before"] = serde_json::Value::String(before);
@@ -657,31 +809,49 @@ mod tests {
     }
 
     #[compio::test]
-    async fn job_lifecycle_does_not_hide_post_boundary_rows_or_resurrect_pruned_history() {
+    async fn compactions_do_not_stop_a_reload_of_the_loaded_history() {
         use serde_json::json;
         let coverage = Coverage {
-            oldest: "removed".into(),
-            before: Some("obsolete".into()),
+            oldest: "oldest".into(),
+            before: Some("beyond".into()),
             older_rows: 3,
         };
         for status in ["pending", "running", "failed", "completed"] {
             let mut head = json!({
                 "sourceEpoch":"epoch", "session":{"id":"ses_one"}, "watermark":{"aggregateID":"ses_one","seq":9},
-                "messages":[{"id":"job", "type":"compaction", "jobID":"cmp_1", "status":status,"boundary":{"messageID":"removed","seq":1}}, {"id":"new"}],
+                "messages":[{"id":"job", "type":"compaction", "jobID":"cmp_1", "status":status,"boundary":{"messageID":"after","seq":1}}, {"id":"new"}],
                 "before":"current"
             });
-            let older = coverage.refresh(&mut head, async |cursor| {
-                assert_eq!(cursor, "current");
-                Ok(json!({
-                    "sourceEpoch":"epoch", "session":{"id":"ses_one"}, "watermark":{"aggregateID":"ses_one","seq":9},
-                    "messages":[{"id":"checkpoint", "type":"synthetic", "metadata":{"compactionCheckpoint":{"manifestDigest":"digest","through":1}}}, {"id":"after", "type":"user"}],
-                    "before":"never-follow"
-                }))
-            }, || "invalid").await.unwrap();
-            assert_eq!(older, 2);
-            assert_eq!(head["messages"][1]["id"], "after");
-            assert_eq!(head["messages"][2]["id"], "job");
-            assert!(head.get("before").is_none());
+            let older = coverage
+                .refresh(
+                    &mut head,
+                    async |cursor| {
+                        let (messages, before) = match cursor.as_str() {
+                            "current" => (
+                                json!([{"id":"checkpoint", "type":"synthetic", "metadata":{"compactionCheckpoint":{"manifestDigest":"digest","through":1}}}, {"id":"after", "type":"user"}]),
+                                "middle",
+                            ),
+                            "middle" => (json!([{"id":"oldest", "type":"user"}]), "beyond"),
+                            _ => panic!("read beyond the loaded history"),
+                        };
+                        Ok(json!({
+                            "sourceEpoch":"epoch", "session":{"id":"ses_one"}, "watermark":{"aggregateID":"ses_one","seq":9},
+                            "messages":messages, "before":before
+                        }))
+                    },
+                    || "invalid",
+                )
+                .await
+                .unwrap();
+            assert_eq!(older, 3);
+            let ids = head["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, ["oldest", "checkpoint", "after", "job", "new"]);
+            assert_eq!(head["before"], "beyond");
         }
     }
 
@@ -738,6 +908,36 @@ mod tests {
         assert_eq!(count, 100 + PAGES);
         assert_eq!(head["messages"][0]["id"], count.to_string());
         assert_eq!(head["before"], (count + 1).to_string());
+    }
+
+    #[compio::test]
+    async fn a_reload_stops_at_the_byte_limit_and_keeps_which_rows_were_shortened() {
+        use serde_json::json;
+        let text = "x".repeat(4 << 20);
+        let mut head = json!({"sourceEpoch":"e", "session":{"id":"s"}, "watermark":{"aggregateID":"s","seq":3},
+            "messages":[{"id":"tail"}], "before":"1", "oversized":["tail"]});
+        let coverage = Coverage {
+            oldest: "99".into(),
+            before: None,
+            older_rows: 100,
+        };
+        let count = coverage
+            .refresh(
+                &mut head,
+                async |cursor| {
+                    let next = cursor.parse::<usize>().unwrap() + 1;
+                    Ok(json!({"sourceEpoch":"e", "session":{"id":"s"}, "watermark":{"aggregateID":"s","seq":3},
+                        "messages":[{"id":cursor,"text":text}], "before":next.to_string(), "oversized":[cursor]}))
+                },
+                || "invalid",
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 5);
+        assert!(weight(&head["messages"]) <= READING.bytes + FOLLOWING.bytes);
+        assert_eq!(head["messages"][0]["id"], "5");
+        assert_eq!(head["before"], "6");
+        assert_eq!(head["oversized"], json!(["1", "2", "3", "4", "5", "tail"]));
     }
 
     #[compio::test]

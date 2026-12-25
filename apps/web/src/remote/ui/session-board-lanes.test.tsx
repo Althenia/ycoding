@@ -280,3 +280,52 @@ describe("populated SessionBoard v3 lanes (02.png)", () => {
     expect(declarationsWhere(sheet, (rule) => rule.header.includes(".session-board__saved-btn") && rule.conditions.some((c) => c.includes("coarse")))["min-block-size"]).toBe("var(--yc-hit-min)")
   })
 })
+
+const boardWith = (tasks: readonly unknown[], units: readonly PromptUnit[]) => {
+  let html = ""
+  withWindow(() => {
+    const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Must not connect") } })
+    try {
+      store.container.setState((current) => ({ ...current, team: { ...current.team, tasks, shells: [] } as unknown as typeof current.team }))
+      html = renderToString(() => (
+        <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>
+          <SessionBoardLanes title="Release planning" units={units} changes={[]} pendingCount={0} olderHistory={false} olderLoading={false} zoom={1}
+            onOpenUnit={() => {}} onOpenSession={() => {}} onLoadOlder={() => {}} onJumpPending={() => {}} onJumpWorkflow={() => {}} />
+        </RemoteProvider>
+      ))
+    } finally {
+      store.dispose()
+    }
+  })
+  return html
+}
+const runningTask = { sessionID: "ses_atlas", parentID: "ses_root", description: "Verify the release build", agent: "Atlas", state: "running", revision: 1, updatedAt: 1_000, startedAt: Date.now() - 861_500 }
+
+describe("Board live summary", () => {
+  test("running work shows the summary with its owner, elapsed time and link in the Working result lane", () => {
+    const html = boardWith([runningTask], sampleUnits)
+    const lane = html.slice(html.indexOf('data-board-lane="result"'), html.indexOf('data-board-lane="saved"'))
+    for (const text of ["focus-scenery", "Verify the release build", "Atlas", "14m 21s", 'data-session-id="ses_atlas"']) expect(lane).toContain(text)
+  })
+
+  test("a finished Board keeps its result without a summary", () => {
+    const html = boardWith([{ ...runningTask, state: "completed" }], sampleUnits)
+    expect(html).not.toContain("focus-scenery")
+    expect(html).toContain("Capped retry delay at MAX_DELAY.")
+  })
+
+  test("a Board with no prompts and no work draws empty lanes and no summary", () => {
+    const html = boardWith([], [])
+    expect(html).not.toContain("focus-scenery")
+    expect(html).toContain("No saved scenarios or diffs yet.")
+  })
+
+  test("the minimap and zoom controls sit under More as ordinary keyboard controls", async () => {
+    const source = await Bun.file(new URL("./board.tsx", import.meta.url)).text()
+    const at = source.indexOf('<details class="preferences__more canvas__more"><summary>More</summary>')
+    const more = source.slice(at, source.indexOf("</details>", at))
+    for (const part of ['aria-label="Board minimap"', 'aria-label="Zoom out"', "Reset to 100%", 'aria-label="Zoom in"']) expect(more).toContain(part)
+    const css = await Bun.file(new URL("./board.css", import.meta.url)).text()
+    expect(css).toContain(".canvas__dock { display:flex; flex-wrap:wrap;")
+  })
+})

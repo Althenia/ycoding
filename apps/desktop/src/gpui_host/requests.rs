@@ -6,6 +6,7 @@ pub(super) struct RequestEditor {
     pub key: RequestKey,
     pub item: ui::PendingRequest,
     values: HashMap<usize, AnswerValue>,
+    pub(super) typed: HashMap<String, String>,
     opener: Option<FocusHandle>,
     prior_pane: Pane,
     child_failure: Option<String>,
@@ -57,6 +58,72 @@ pub(super) fn review_scope(state: &State) -> Option<ReviewScope> {
         session: session.clone(),
         location: row.directory.clone(),
     })
+}
+
+type AnswerParts = (HashMap<usize, AnswerValue>, HashMap<String, String>);
+
+#[derive(Default)]
+pub(super) struct KeptAnswers(Vec<KeptAnswer>);
+
+struct KeptAnswer {
+    session: Option<String>,
+    item: ui::PendingRequest,
+    values: HashMap<usize, AnswerValue>,
+    typed: HashMap<String, String>,
+    sent: bool,
+}
+
+impl KeptAnswers {
+    fn keep(
+        &mut self,
+        state: &State,
+        item: &ui::PendingRequest,
+        values: &HashMap<usize, AnswerValue>,
+        typed: &HashMap<String, String>,
+    ) {
+        self.0.retain(|kept| {
+            kept.item.owner_session_id != item.owner_session_id || kept.item.id != item.id
+        });
+        if values.is_empty() && typed.is_empty() {
+            return;
+        }
+        self.0.push(KeptAnswer {
+            session: state.chat.selected_session.clone(),
+            item: item.clone(),
+            values: values.clone(),
+            typed: typed.clone(),
+            sent: false,
+        });
+    }
+
+    fn restore(&self, item: &ui::PendingRequest) -> AnswerParts {
+        self.0
+            .iter()
+            .find(|kept| !kept.sent && kept.item == *item)
+            .map(|kept| (kept.values.clone(), kept.typed.clone()))
+            .unwrap_or_default()
+    }
+
+    fn mark_sent(&mut self, owner: &str, id: &str, sent: bool) {
+        for kept in &mut self.0 {
+            if kept.item.owner_session_id == owner && kept.item.id == id {
+                kept.sent = sent;
+            }
+        }
+    }
+
+    pub(super) fn settle(&mut self, state: &State) {
+        let Some(items) = view::visible(&state.chat.requests, state.connection.revision()) else {
+            return;
+        };
+        self.0.retain(|kept| {
+            let listed = matches!(kept.item.kind, RequestKind::Form(_))
+                || items.iter().any(|item| {
+                    std::mem::discriminant(&item.kind) == std::mem::discriminant(&kept.item.kind)
+                });
+            kept.session != state.chat.selected_session || !listed || items.contains(&kept.item)
+        });
+    }
 }
 
 pub(super) struct ReviewDraft {
@@ -261,10 +328,12 @@ impl Desktop {
                 && scope.as_ref() == Some(&submission.scope)
                 && submission.key == key
         });
+        let (values, typed) = self.kept_answers.restore(&item);
         self.request = Some(RequestEditor {
             key: key.clone(),
             item,
-            values: HashMap::new(),
+            values,
+            typed,
             opener,
             prior_pane,
             child_failure: None,
@@ -453,6 +522,8 @@ impl Desktop {
             return;
         };
         if self.write(intent) {
+            self.kept_answers
+                .mark_sent(&key.owner_session_id, &key.id, true);
             if review {
                 if let Some(editor) = &mut self.request {
                     editor.review_sent = true;
@@ -499,6 +570,8 @@ impl Desktop {
             Err(error) => error.to_string(),
         };
         if not_sent {
+            self.kept_answers
+                .mark_sent(&result.owner_session_id, &result.request_id, false);
             self.review_submissions.remove(index);
         } else {
             self.review_submissions[index].in_flight = false;
@@ -631,14 +704,18 @@ impl Desktop {
             owner_session_id: result.owner_session_id,
             id: result.request_id,
         };
+        let not_sent = result
+            .outcome
+            .as_ref()
+            .is_err_and(crate::workspace::WorkspaceError::never_applied);
+        if not_sent {
+            self.kept_answers
+                .mark_sent(&key.owner_session_id, &key.id, false);
+        }
         if !self.sent_child_answers.contains(&key) {
             return;
         }
-        if result
-            .outcome
-            .as_ref()
-            .is_err_and(crate::workspace::WorkspaceError::never_applied)
-        {
+        if not_sent {
             self.sent_child_answers
                 .retain(|candidate| candidate != &key);
         }
@@ -757,6 +834,7 @@ impl Desktop {
                 editor.values.insert(index, AnswerValue::Text(choice));
             }
         }
+        self.keep_answer();
     }
 
     pub(super) fn request_value(&mut self, index: usize, value: AnswerValue) {
@@ -767,6 +845,24 @@ impl Desktop {
                 editor.values.insert(index, value);
             }
         }
+        self.keep_answer();
+    }
+
+    pub(super) fn keep_answer(&mut self) {
+        let Some(editor) = &mut self.request else {
+            return;
+        };
+        if editor.review_sent || self.sent_child_answers.contains(&editor.key) {
+            return;
+        }
+        for (id, input) in &self.inputs {
+            if id.starts_with("request-field-") {
+                editor.typed.insert(id.clone(), input.text());
+            }
+        }
+        editor.typed.retain(|_, text| !text.is_empty());
+        self.kept_answers
+            .keep(&self.state, &editor.item, &editor.values, &editor.typed);
     }
 
     fn read_choices(
@@ -923,6 +1019,11 @@ impl Desktop {
         let palette = self.appearance.palette(dark);
         let mut panel = column().border_b_1().border_color(rgb(palette.divider));
         let (multiple, custom) = modes;
+        let inline = self.screen_index.decision == Some(89);
+        if inline {
+            panel = column().gap_3();
+        }
+        let mut chips = div().flex().flex_wrap().gap_2();
         let selected = self
             .request
             .as_ref()
@@ -938,6 +1039,31 @@ impl Desktop {
             let accessible = format!("{label}: {choice_label}");
             let action = Action::RequestChoice(index, choice.value.clone(), multiple);
             let sender = self.sender.clone();
+            if inline {
+                chips = chips.child(
+                    gpui_view::action_button(
+                        id,
+                        choice_label,
+                        accessible,
+                        Some(pressed),
+                        Rc::new(move || {
+                            let _ = sender.try_send(action.clone());
+                        }),
+                    )
+                    .px(px(14.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .bg(rgb(if pressed {
+                        palette.accent_graphic
+                    } else {
+                        palette.sheet
+                    }))
+                    .when(pressed, |chip| chip.text_color(rgb(palette.canvas))),
+                );
+                continue;
+            }
             panel = panel.child(choice_row(
                 id,
                 choice_label,
@@ -948,6 +1074,9 @@ impl Desktop {
                     let _ = sender.try_send(action.clone());
                 }),
             ));
+        }
+        if inline && !custom {
+            return panel.child(chips);
         }
         if custom {
             let enter = self
@@ -973,6 +1102,17 @@ impl Desktop {
             );
             if options.is_empty() && self.inspector_review_open() {
                 return panel.child(answer_box(field, palette));
+            }
+            if inline {
+                return panel
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(palette.secondary_ink))
+                            .child("Your answer"),
+                    )
+                    .child(answer_box(field, palette))
+                    .child(chips);
             }
             panel = panel.child(
                 column()
@@ -1175,7 +1315,17 @@ impl Desktop {
                 if !item.title.is_empty() {
                     body = body.child(headline(&view::safe_text(&item.title), palette));
                 }
+                let refused = editor
+                    .review_status
+                    .as_deref()
+                    .and_then(|status| refused_field(status, fields))
+                    .map(|(index, reason)| (index, view::safe_text(reason)));
                 for (index, field) in fields.iter().enumerate() {
+                    let reason = refused
+                        .as_ref()
+                        .filter(|(refused, _)| *refused == index)
+                        .map(|(_, reason)| reason.clone());
+                    let marked = reason.is_some();
                     let label = view::safe_text(&field.title);
                     let accessible = form_field_label(field);
                     body = body.child(
@@ -1194,7 +1344,18 @@ impl Desktop {
                         );
                     }
                     if !field.when.is_empty() {
-                        body = body.child("This field applies only when the preceding answers match its conditions.");
+                        body = body.child(conditional_note());
+                    }
+                    if let Some(reason) = reason {
+                        body = body.child(
+                            div()
+                                .id(("request-field-refusal", index))
+                                .role(Role::Status)
+                                .aria_label(format!("{label}: {reason}"))
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.danger_ink))
+                                .child(reason),
+                        );
                     }
                     match &field.kind {
                         FieldKind::Text | FieldKind::Number { .. } => {
@@ -1206,7 +1367,9 @@ impl Desktop {
                                 window,
                                 cx,
                             );
-                            body = body.child(answer_box(field, palette))
+                            body = body.child(answer_box(field, palette).when(marked, |answer| {
+                                answer.border_color(rgb(palette.danger_ink))
+                            }))
                         }
                         FieldKind::Choice {
                             options,
@@ -1253,11 +1416,16 @@ impl Desktop {
                 }
                 panel = panel.child(body);
                 has_extra_actions = true;
-                extra_actions = extra_actions.child(self.text_action(
-                    "submit-form",
+                let sender = self.sender.clone();
+                let action = Action::Form(key.clone());
+                extra_actions = extra_actions.child(gpui_view::gate_decision(
+                    "submit-form".into(),
                     "Submit form",
-                    Action::Form(key.clone()),
+                    None,
                     palette,
+                    Rc::new(move || {
+                        let _ = sender.try_send(action.clone());
+                    }),
                 ));
                 decisions.push(if review {
                     (
@@ -1479,11 +1647,14 @@ fn request_text(item: &ui::PendingRequest) -> String {
         K::Permission { .. }
         | K::Guardrail
         | K::ChildQuestion { .. }
-        | K::Review(R::Permission { .. } | R::Guardrail | R::SubagentQuestion) => {
+        | K::Review(R::Permission { .. } | R::Guardrail | R::SubagentQuestion | R::Recovery) => {
             lines.insert(0, view::request_header(item, None, None));
+            let owner = view::safe_text(&item.owner_session_id);
+            let recovery = matches!(item.kind, K::Review(R::Recovery));
             lines.extend(
                 view::request_fact_rows(item)
                     .into_iter()
+                    .filter(|(label, value)| !(recovery && label == "Session" && value == &owner))
                     .map(|(label, value)| {
                         if label.is_empty() {
                             value
@@ -1493,11 +1664,18 @@ fn request_text(item: &ui::PendingRequest) -> String {
                     }),
             );
         }
-        K::Review(R::Recovery) => lines.clear(),
     }
     lines.retain(|line| !line.is_empty());
     lines.dedup();
     lines.join("\n")
+}
+
+fn conditional_note() -> gpui::Stateful<Div> {
+    gpui_view::says(
+        div(),
+        Role::Label,
+        "This field applies only when the preceding answers match its conditions.",
+    )
 }
 
 fn request_group(panel: Div, item: &ui::PendingRequest) -> gpui::Stateful<Div> {
@@ -1576,6 +1754,18 @@ fn choice_row(
     .when(!pressed, |row| {
         row.hover(move |style| crate::gpui_host::shell::raise(style, palette))
     })
+}
+
+fn refused_field<'a>(status: &'a str, fields: &[ui::FormField]) -> Option<(usize, &'a str)> {
+    let reason = status.strip_prefix("Not sent: ")?;
+    fields
+        .iter()
+        .enumerate()
+        .filter_map(|(index, field)| {
+            let rest = reason.strip_suffix(field.key.as_str())?;
+            Some((index, rest.strip_suffix(": ")?))
+        })
+        .min_by_key(|(_, rest)| rest.len())
 }
 
 fn form_field_label(field: &ui::FormField) -> String {
@@ -2504,6 +2694,7 @@ mod tests {
             key: RequestKey::new(7, &item),
             item,
             values: HashMap::from([(0, AnswerValue::Text("1.2".into()))]),
+            typed: HashMap::new(),
             opener: None,
             prior_pane: Pane::Transcript,
             child_failure: None,
@@ -2535,12 +2726,175 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_that_names_a_field_marks_that_field_with_the_reason() {
+        let field = |key: &str| ui::FormField {
+            key: key.into(),
+            title: key.into(),
+            description: None,
+            required: true,
+            when: Vec::new(),
+            kind: FieldKind::Text,
+        };
+        let fields = [field("version"), field("app: version"), field("notes")];
+        assert_eq!(
+            refused_field("Not sent: Form field is too short: version", &fields),
+            Some((0, "Form field is too short"))
+        );
+        assert_eq!(
+            refused_field(
+                "Not sent: Missing required form field: app: version",
+                &fields
+            ),
+            Some((1, "Missing required form field"))
+        );
+        assert_eq!(refused_field("Submitting decision\u{2026}", &fields), None);
+        assert_eq!(refused_field("Not sent: Form is closed", &fields), None);
+    }
+
+    #[test]
     fn a_lost_reply_stays_locked() {
         let mut editor = submitted_form();
         editor.answer_failed(&crate::workspace::WorkspaceError::NotConfirmed(
             "Reply lost.",
         ));
         assert!(editor.review_sent);
+    }
+
+    fn asked(id: &str, question: &str) -> ui::PendingRequest {
+        ui::PendingRequest {
+            id: id.into(),
+            owner_session_id: "ses_a".into(),
+            title: question.into(),
+            details: ui::DisplayValue::Empty,
+            kind: RequestKind::Form(vec![ui::FormField {
+                key: "channel".into(),
+                title: question.into(),
+                description: None,
+                required: true,
+                when: Vec::new(),
+                kind: FieldKind::Text,
+            }]),
+            created: None,
+        }
+    }
+
+    fn child_asked(id: &str) -> ui::PendingRequest {
+        ui::PendingRequest {
+            kind: RequestKind::ChildQuestion {
+                parent_id: "ses_a".into(),
+            },
+            ..asked(id, "Which region goes first?")
+        }
+    }
+
+    fn showing(session: &str, revision: u64, items: Vec<ui::PendingRequest>) -> State {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some(session.into());
+        state.chat.requests = Read::Ready(ui::AtRevision {
+            revision,
+            value: items,
+        });
+        state
+    }
+
+    fn answered(item: &ui::PendingRequest) -> (KeptAnswers, AnswerParts) {
+        let answer = (
+            HashMap::from([(0, AnswerValue::Text("beta".into()))]),
+            HashMap::from([("request-field-1".to_owned(), "after lunch".to_owned())]),
+        );
+        let mut kept = KeptAnswers::default();
+        kept.keep(
+            &showing("ses_a", 7, vec![item.clone()]),
+            item,
+            &answer.0,
+            &answer.1,
+        );
+        (kept, answer)
+    }
+
+    #[test]
+    fn a_ticked_and_typed_answer_comes_back_after_a_reconnect() {
+        let question = asked("frm_1", "Channel");
+        let (mut kept, answer) = answered(&question);
+        let mut reconnecting = showing("ses_a", 7, Vec::new());
+        reconnecting.connection.phase = ui::ConnectionPhase::Reconnecting;
+        reconnecting.chat.requests = Read::Loading;
+        kept.settle(&reconnecting);
+        kept.settle(&showing("ses_a", 8, vec![question.clone()]));
+        assert_eq!(kept.restore(&question), answer);
+    }
+
+    #[test]
+    fn an_answer_comes_back_after_another_session_was_open() {
+        let question = asked("frm_1", "Channel");
+        let (mut kept, answer) = answered(&question);
+        kept.settle(&showing("ses_b", 7, vec![asked("frm_2", "Rollout")]));
+        kept.settle(&showing("ses_a", 7, vec![question.clone()]));
+        assert_eq!(kept.restore(&question), answer);
+    }
+
+    #[test]
+    fn an_answer_never_reaches_another_question() {
+        let (kept, _) = answered(&asked("frm_1", "Channel"));
+        let same_words = asked("frm_2", "Channel");
+        let new_words = asked("frm_1", "Region");
+        let other_owner = ui::PendingRequest {
+            owner_session_id: "ses_c".into(),
+            ..asked("frm_1", "Channel")
+        };
+        for other in [same_words, new_words, other_owner] {
+            assert_eq!(kept.restore(&other), Default::default());
+        }
+    }
+
+    #[test]
+    fn an_answer_goes_once_the_question_is_answered_or_withdrawn_elsewhere() {
+        let question = asked("frm_1", "Channel");
+        let (mut kept, _) = answered(&question);
+        kept.settle(&showing("ses_a", 8, Vec::new()));
+        assert_eq!(kept.restore(&question), Default::default());
+
+        let child = child_asked("child_1");
+        let (mut kept, _) = answered(&child);
+        kept.settle(&showing("ses_a", 8, vec![child_asked("child_2")]));
+        assert_eq!(kept.restore(&child), Default::default());
+    }
+
+    #[test]
+    fn an_answer_survives_a_list_whose_question_read_failed() {
+        let child = child_asked("child_1");
+        let (mut kept, answer) = answered(&child);
+        kept.settle(&showing("ses_a", 8, vec![asked("frm_1", "Channel")]));
+        assert_eq!(kept.restore(&child), answer);
+    }
+
+    #[test]
+    fn a_sent_answer_is_offered_again_only_when_it_never_left() {
+        let question = asked("frm_1", "Channel");
+        let (mut kept, answer) = answered(&question);
+        kept.mark_sent("ses_a", "frm_1", true);
+        kept.settle(&showing("ses_a", 8, vec![question.clone()]));
+        assert_eq!(kept.restore(&question), Default::default());
+        kept.mark_sent("ses_a", "frm_1", false);
+        assert_eq!(kept.restore(&question), answer);
+    }
+
+    #[test]
+    fn a_cleared_answer_stays_cleared() {
+        let question = asked("frm_1", "Channel");
+        let (mut kept, _) = answered(&question);
+        kept.keep(
+            &showing("ses_a", 7, vec![question.clone()]),
+            &question,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(kept.restore(&question), Default::default());
     }
 
     #[test]
@@ -2564,6 +2918,49 @@ mod tests {
                 FieldKind::Number { integer: true },
             )),
             "Retries, optional"
+        );
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+    use crate::gpui_view::spoken_log;
+
+    #[test]
+    fn a_recovery_decision_is_named_by_what_was_interrupted() {
+        use gpui::{Element as _, IntoElement as _};
+        let recovery = ui::PendingRequest {
+            id: "rvw_rec".into(),
+            owner_session_id: "ses_child".into(),
+            title: "Interrupted work".into(),
+            details: ui::DisplayValue::Fields(
+                [
+                    ("reason".into(), ui::DisplayValue::Text("restart".into())),
+                    ("tools".into(), ui::DisplayValue::Text("shell".into())),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            kind: RequestKind::Review(ReviewKind::Recovery),
+            created: None,
+        };
+        let group = request_group(div(), &recovery).into_element();
+        let mut node = gpui::accesskit::Node::new(Role::Group);
+        group.write_a11y_info(&mut node);
+        let label = node.label().unwrap_or_default();
+        assert!(label.contains("Reason: restart"), "{label}");
+        assert!(label.contains("Tools: shell"), "{label}");
+        assert!(!label.contains("Session: ses_child"), "{label}");
+    }
+
+    #[test]
+    fn a_conditional_form_field_note_is_heard() {
+        spoken_log::take();
+        let _note = conditional_note();
+        assert_eq!(
+            spoken_log::names(),
+            ["This field applies only when the preceding answers match its conditions."]
         );
     }
 }

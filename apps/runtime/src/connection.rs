@@ -79,6 +79,7 @@ struct LiveSub {
     accepted: bool,
     result_handed: bool,
     dirty: bool,
+    synced: bool,
     last_created_ms: i64,
     page: LogPage,
 }
@@ -658,6 +659,10 @@ impl Driver {
         };
         if let Some(v5::frame::Body::Hello(hello)) = &frame.body {
             self.peer_contract = Some(crate::wire_trace::contract(&hello.contract_digest));
+            self.dynamic_tracks.older_peer = self
+                .shared
+                .dispatcher
+                .greeted(&self.epoch, &hello.contract_digest);
         }
         let ordinal = frame.delivery_ordinal;
         let credit = crate::tracks::dynamic_credit(&frame);
@@ -1438,6 +1443,7 @@ impl Driver {
             accepted: false,
             result_handed: false,
             dirty: true,
+            synced: false,
             last_created_ms: 0,
             page: LogPage::Idle,
         });
@@ -1682,19 +1688,21 @@ impl Driver {
             self.wake.wake();
             return Progress::Live;
         }
-        let watermark = page.watermark;
-        let created_ms = self.subs[position].last_created_ms;
-        match self.emit_synced(&scope, &sub_id, &session, watermark, created_ms) {
-            Ok(()) => {}
-            Err(ProtocolError::Limit) if !self.connection.is_closed() => {
-                self.subs[position].page = LogPage::Ready(Ok(page), offset);
-                return Progress::Blocked;
+        if !self.subs[position].synced {
+            let watermark = page.watermark;
+            let created_ms = self.subs[position].last_created_ms;
+            match self.emit_synced(&scope, &sub_id, &session, watermark, created_ms) {
+                Ok(()) => self.subs[position].synced = true,
+                Err(ProtocolError::Limit) if !self.connection.is_closed() => {
+                    self.subs[position].page = LogPage::Ready(Ok(page), offset);
+                    return Progress::Blocked;
+                }
+                Err(_) if !self.connection.is_closed() => {
+                    tracing::warn!(connection = %self.epoch, cause = "sync_encoding", "event stream ended");
+                    return self.end_sub(position);
+                }
+                Err(error) => return Progress::Failed(error),
             }
-            Err(_) if !self.connection.is_closed() => {
-                tracing::warn!(connection = %self.epoch, cause = "sync_encoding", "event stream ended");
-                return self.end_sub(position);
-            }
-            Err(error) => return Progress::Failed(error),
         }
         if follow {
             if self.subs[position].dirty {
@@ -1843,6 +1851,7 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
+        self.shared.dispatcher.forget_peer(&self.epoch);
         self.finish();
     }
 }

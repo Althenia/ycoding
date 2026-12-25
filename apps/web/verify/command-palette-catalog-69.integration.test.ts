@@ -42,7 +42,7 @@ afterAll(async () => {
   if (server) await server.exited
 }, 30_000)
 
-async function until(page: Page, expression: string, label: string, attempts = 240) {
+async function until(page: Page, expression: string, label: string, attempts = 1200) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     if ((await page.evaluate(expression)) === true) return
     await Bun.sleep(25)

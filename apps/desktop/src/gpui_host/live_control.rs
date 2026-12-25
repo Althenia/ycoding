@@ -166,6 +166,9 @@ fn pill_overflow(sender: &Sender<HostAction>, view: &View) -> Vec<gpui::Stateful
                     )));
                 }),
             )
+            .flex()
+            .items_center()
+            .justify_center()
             .px(px(6.))
             .h(px(26.))
             .rounded(px(13.)),
@@ -193,6 +196,9 @@ fn pill_overflow(sender: &Sender<HostAction>, view: &View) -> Vec<gpui::Stateful
                     )));
                 }),
             )
+            .flex()
+            .items_center()
+            .justify_center()
             .px(px(5.))
             .h(px(24.))
             .rounded(px(12.)),
@@ -341,6 +347,9 @@ fn pill_more_button(sender: Sender<HostAction>, open: bool) -> gpui::Stateful<Di
             let _ = sender.try_send(HostAction::Live(Action::ToggleMore));
         }),
     )
+    .flex()
+    .items_center()
+    .justify_center()
     .px(px(6.))
     .h(px(26.))
     .rounded(px(13.))
@@ -639,6 +648,44 @@ pub(super) fn missing_capability_notice(view: &View) -> Option<(String, Option<&
     ))
 }
 
+fn mac_access_copy(
+    reported: Option<String>,
+    grants: Option<super::access::MacGrants>,
+) -> (&'static str, String) {
+    if let Some(text) = reported {
+        return ("Mac access off", text);
+    }
+    let needed = [Capability::Accessibility, Capability::ScreenRecording];
+    let off = needed
+        .into_iter()
+        .filter(|capability| grants.is_some_and(|grants| grants.of(*capability) == Access::Missing))
+        .map(Capability::label)
+        .collect::<Vec<_>>();
+    if !off.is_empty() {
+        return (
+            "Mac access off",
+            format!(
+                "Mac access is off: {}. Last uncertain action is not replayed.",
+                off.join(", ")
+            ),
+        );
+    }
+    if grants.is_some_and(|grants| {
+        needed
+            .into_iter()
+            .all(|capability| grants.of(capability) == Access::Granted)
+    }) {
+        return (
+            "Mac access on",
+            "No missing Mac permissions reported. Last uncertain action is not replayed.".into(),
+        );
+    }
+    (
+        "Mac access",
+        "Mac access is not reported yet. Last uncertain action is not replayed.".into(),
+    )
+}
+
 fn system_access_summary(report: &Report) -> String {
     [Capability::Accessibility, Capability::ScreenRecording]
         .into_iter()
@@ -875,7 +922,9 @@ impl Desktop {
     }
 
     pub(super) fn on_window_focus_recheck(&mut self) {
-        if self.access_card == Some(super::access::Card::MacSetup) {
+        if self.access_card == Some(super::access::Card::MacSetup)
+            || self.state.page == Page::Settings && self.settings_page == 61
+        {
             self.read_mac_access();
         }
         if let Some(view) = self.live_view().cloned()
@@ -1003,6 +1052,7 @@ impl Desktop {
         {
             self.live.pill_seen = Some((view.owner.clone(), *sequence));
             let action = match action.as_str() {
+                _ if !crate::interaction::takes_pill_actions(&view.owner.session.id) => None,
                 "listen" => Some(HostAction::Live(Action::Listen(view.owner.clone()))),
                 "end_voice" => Some(HostAction::Live(Action::EndVoice)),
                 "settings" => Some(HostAction::Voice(super::voice::Action::Lab(
@@ -1842,6 +1892,9 @@ impl Desktop {
                                     .try_send(HostAction::Live(Action::OpenSettings(url)));
                             }),
                         )
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .px(px(6.))
                         .h(px(26.))
                         .rounded(px(13.)),
@@ -1873,6 +1926,9 @@ impl Desktop {
                                 )));
                             }),
                         )
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .px(px(6.))
                         .h(px(26.))
                         .rounded(px(13.)),
@@ -2707,9 +2763,8 @@ impl Desktop {
         if let Some(stop) = card_stop("mac-access-stop", &sender, view) {
             actions = actions.child(super::shell::text_action(stop, palette));
         }
-        let message = notice.map(|(text, _)| text).unwrap_or_else(|| {
-            "No missing Mac permissions reported. Last uncertain action is not replayed.".into()
-        });
+        let (title, message) =
+            mac_access_copy(notice.map(|(text, _)| text), self.mac_access.grants());
         div()
             .absolute()
             .inset_0()
@@ -2719,7 +2774,7 @@ impl Desktop {
                     .id("mac-access-off-card")
                     .debug_selector(|| "mac-access-off-card".into())
                     .role(Role::AlertDialog)
-                    .aria_label("Mac access off")
+                    .aria_label(title)
                     .w_full()
                     .max_w(px(520.))
                     .mx_auto()
@@ -2728,7 +2783,7 @@ impl Desktop {
                     .gap_4()
                     .child(super::panels::page_head(
                         "Recovery · Permissions",
-                        "Mac access off",
+                        title,
                         palette,
                     ))
                     .child(div().text_color(rgb(palette.warning_ink)).child(message))

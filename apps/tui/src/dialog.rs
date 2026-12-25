@@ -491,6 +491,14 @@ pub(crate) fn compact_geometry(size: (usize, usize)) -> (usize, usize, usize, us
     (x, y, width, height)
 }
 
+pub(crate) fn compact_notice(text: &str, size: (usize, usize)) -> Vec<String> {
+    let width = compact_geometry(size)
+        .2
+        .saturating_sub(INSET_RIGHT + 7)
+        .max(1);
+    terminal::wrap_words(text, width)
+}
+
 pub(crate) fn compact_panel(
     title: &str,
     options: &[CompactOption],
@@ -520,7 +528,7 @@ pub(crate) fn grouped_panel(
     lines.resize_with(header_pad, blank);
     if lines.len() < height {
         let esc = right.saturating_sub(3);
-        let title = clip(&terminal::safe(title), esc.saturating_sub(4));
+        let title = terminal::trim_cells(&terminal::safe(title), esc.saturating_sub(4));
         lines.push(row(
             width,
             vec![
@@ -561,7 +569,7 @@ pub(crate) fn grouped_panel(
             width,
             vec![(
                 6,
-                clip(&terminal::safe(empty), right.saturating_sub(6)),
+                terminal::trim_cells(&terminal::safe(empty), right.saturating_sub(6)),
                 style(SUBDUED, PANEL, false),
             )],
         ));
@@ -589,7 +597,7 @@ pub(crate) fn grouped_panel(
                     width,
                     vec![(
                         3,
-                        clip(&terminal::safe(heading), right.saturating_sub(3)),
+                        terminal::trim_cells(&terminal::safe(heading), right.saturating_sub(3)),
                         style(SUBDUED, PANEL, true),
                     )],
                 ));
@@ -605,7 +613,7 @@ pub(crate) fn grouped_panel(
                         width,
                         vec![(
                             6,
-                            clip(detail, detail_width),
+                            terminal::trim_cells(detail, detail_width),
                             style(crate::chrome::WARNING, PANEL, false),
                         )],
                     ));
@@ -622,7 +630,7 @@ pub(crate) fn grouped_panel(
             width,
             vec![(
                 6,
-                clip(text, right.saturating_sub(6)),
+                terminal::trim_cells(text, right.saturating_sub(6)),
                 style(SUBDUED, PANEL, false),
             )],
         ));
@@ -656,7 +664,7 @@ fn compact_option(width: usize, right: usize, option: &CompactOption, active: bo
         right.saturating_sub(terminal::cell_width(text))
     });
     let text_end = end.saturating_sub(usize::from(value.is_some()));
-    let title = clip(&terminal::safe(&option.title), text_end.saturating_sub(6));
+    let title = terminal::trim_cells(&terminal::safe(&option.title), text_end.saturating_sub(6));
     let next = 6 + terminal::cell_width(&title);
     let mut cells = Vec::new();
     if active {
@@ -664,7 +672,7 @@ fn compact_option(width: usize, right: usize, option: &CompactOption, active: bo
     }
     cells.push((6, title, style(TEXT, bg, active)));
     if let Some(description) = &option.description {
-        let desc = clip(
+        let desc = terminal::trim_cells(
             &format!(" {}", terminal::safe(description)),
             text_end.saturating_sub(next),
         );
@@ -850,7 +858,7 @@ pub(crate) fn select_panel(
             width,
             vec![(
                 6,
-                clip(message, width.saturating_sub(6 + INSET_RIGHT)),
+                terminal::trim_cells(message, width.saturating_sub(6 + INSET_RIGHT)),
                 style(SUBDUED, PANEL, false),
             )],
         ));
@@ -1004,7 +1012,7 @@ fn option_row(
     if let Some(description) = &option.description {
         let start = (at + 2).max(content * 2 / 5);
         let room = footer_at.saturating_sub(start + 1);
-        let text = clip(&terminal::safe(description), room);
+        let text = terminal::trim_cells(&terminal::safe(description), room);
         if !text.is_empty() {
             cells.push((start, text, style(SUBDUED, bg, false)));
         }
@@ -1033,21 +1041,6 @@ pub(crate) fn truncate(text: &str, limit: usize) -> String {
     kept
 }
 
-fn clip(text: &str, room: usize) -> String {
-    use unicode_segmentation::UnicodeSegmentation as _;
-    let mut used = 0;
-    let mut kept = String::new();
-    for part in text.graphemes(true) {
-        let cells = terminal::cell_width(part);
-        if used + cells > room {
-            break;
-        }
-        used += cells;
-        kept.push_str(part);
-    }
-    kept
-}
-
 pub(crate) fn row(width: usize, cells: Vec<(usize, String, ContentStyle)>) -> Line {
     let fill = style(TEXT, PANEL, false);
     let mut spans = Vec::new();
@@ -1060,7 +1053,7 @@ pub(crate) fn row(width: usize, cells: Vec<(usize, String, ContentStyle)>) -> Li
             spans.push((fill, " ".repeat(column - at)));
             at = column;
         }
-        let text = clip(&text, width - at);
+        let text = terminal::trim_cells(&text, width - at);
         at += terminal::cell_width(&text);
         spans.push((style, text));
     }
@@ -1262,7 +1255,7 @@ pub(crate) fn dim_by(mut style: ContentStyle, alpha: u16) -> ContentStyle {
 pub(crate) mod keys {
     use super::{
         INFO, INSET_RIGHT, PANEL, PANEL_WIDTH, Panel, SELECTED, SUBDUED, TEXT, bounded_height,
-        bounded_width, centered_origin, clip, row, style,
+        bounded_width, centered_origin, row, style,
     };
     use crate::chrome::{ACTIVE, LABEL, small_caps};
     use crate::keymap::{Keymap, KeysAction};
@@ -1460,7 +1453,9 @@ pub(crate) mod keys {
                     let right_text = entry
                         .accelerator
                         .as_deref()
-                        .map(|accel| clip(accel, width.saturating_sub(label_col + 16)))
+                        .map(|accel| {
+                            terminal::trim_cells(accel, width.saturating_sub(label_col + 16))
+                        })
                         .unwrap_or_default();
                     let right_col = content
                         .saturating_sub(INSET_RIGHT + terminal::cell_width(&right_text))
@@ -1468,7 +1463,7 @@ pub(crate) mod keys {
                     cells.push((3, quick, style(INFO, bg, true)));
                     cells.push((
                         label_col,
-                        clip(entry.label, right_col.saturating_sub(label_col + 1)),
+                        terminal::trim_cells(entry.label, right_col.saturating_sub(label_col + 1)),
                         style(TEXT, bg, active),
                     ));
                     if !right_text.is_empty() && right_col > label_col + 2 {
@@ -1498,7 +1493,7 @@ pub(crate) mod keys {
             width,
             vec![(
                 3,
-                clip(
+                terminal::trim_cells(
                     "↑↓ move · ↵ select · key invoke · esc close",
                     width.saturating_sub(6),
                 ),
@@ -1522,7 +1517,7 @@ pub(crate) mod keys {
 pub(crate) mod scrap {
     use super::{
         INSET_RIGHT, PANEL, PANEL_WIDTH, Panel, SUBDUED, TEXT, bounded_height, bounded_width,
-        centered_origin, clip, row, style,
+        centered_origin, row, style,
     };
     use crate::chrome::{LABEL, PLACEHOLDER, SUCCESS};
     use crate::terminal::{self, Key};
@@ -1757,7 +1752,7 @@ pub(crate) mod scrap {
                         edge.clone(),
                         (
                             4,
-                            clip("Scratch notes…", inner),
+                            terminal::trim_cells("Scratch notes…", inner),
                             style(PLACEHOLDER, PANEL, false),
                         ),
                         far.clone(),
@@ -1769,7 +1764,11 @@ pub(crate) mod scrap {
                         width,
                         vec![
                             edge.clone(),
-                            (4, clip(line, inner), style(TEXT, PANEL, false)),
+                            (
+                                4,
+                                terminal::trim_cells(line, inner),
+                                style(TEXT, PANEL, false),
+                            ),
                             far.clone(),
                         ],
                     ));
@@ -1785,7 +1784,7 @@ pub(crate) mod scrap {
                 width,
                 vec![(
                     3,
-                    clip(&self.workspace, width.saturating_sub(6)),
+                    terminal::trim_cells(&self.workspace, width.saturating_sub(6)),
                     style(LABEL, PANEL, false),
                 )],
             ));
@@ -1793,7 +1792,7 @@ pub(crate) mod scrap {
                 width,
                 vec![(
                     3,
-                    clip("↑↓←→ edit · esc close (draft saved)", inner),
+                    terminal::trim_cells("↑↓←→ edit · esc close (draft saved)", inner),
                     style(SUBDUED, PANEL, false),
                 )],
             ));

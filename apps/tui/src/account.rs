@@ -11,6 +11,9 @@ use crate::{
 use compio::time::timeout;
 use serde_json::{Value, json};
 use std::{io, time::Duration};
+use ycoding_client::invitation::{
+    ACCOUNT, Answered, DECLINED, DESTINATION, EXPIRY, Invitation, Outcome,
+};
 use ycoding_client::{Client, Scope};
 
 pub(crate) const DEFAULT_RELAY: &str = "https://ycoding.althenia.app";
@@ -109,21 +112,6 @@ fn web(relay: &str, screen: u8) -> String {
     )
 }
 
-fn invitation(link: &str) -> Option<String> {
-    let url = url::Url::parse(link.trim()).ok()?;
-    let secure = url.scheme() == "https"
-        || url.scheme() == "http"
-            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    let token = url.fragment()?;
-    let valid = secure
-        && url.path() == "/remote/invite"
-        && token.len() == 43
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    valid.then(|| url.origin().ascii_serialization())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Start {
     Devices,
@@ -143,7 +131,7 @@ enum Page {
     Devices,
     Pairing,
     SignIn(Box<SignIn>),
-    Invitation(Invitation),
+    Invitation(Stage),
 }
 
 struct SignIn {
@@ -164,10 +152,11 @@ enum Step {
     Enrolled(String),
 }
 
-enum Invitation {
+enum Stage {
     Link { input: Box<Editor>, invalid: bool },
-    Review { issuer: String },
-    Accepted { issuer: String },
+    Review(Invitation),
+    Accepting { serial: u64, invitation: Invitation },
+    Answered(Answered),
     Declined,
 }
 
@@ -201,7 +190,7 @@ fn page(app: &App, start: Start) -> Page {
     match start {
         Start::Devices => Page::Devices,
         Start::Pairing => Page::Pairing,
-        Start::Invitation => Page::Invitation(Invitation::Link {
+        Start::Invitation => Page::Invitation(Stage::Link {
             input: Box::default(),
             invalid: false,
         }),
@@ -315,10 +304,7 @@ pub(crate) fn key(
                 _ => (true, sign_in_key(app, sign_in, key)),
             }
         }
-        Page::Invitation(ref mut stage) => {
-            invitation_key(stage, key);
-            (true, Next::None)
-        }
+        Page::Invitation(ref mut stage) => (true, invitation_key(app, stage, key)),
     }
 }
 
@@ -419,12 +405,20 @@ fn sign_in_key(app: &mut App, sign_in: &mut SignIn, key: Key) -> Next {
     Next::None
 }
 
-fn invitation_key(stage: &mut Invitation, key: Key) {
+fn invitation_key(app: &mut App, stage: &mut Stage, key: Key) -> Next {
+    let accept = |app: &mut App, stage: &mut Stage, invitation: Invitation| {
+        let serial = app.services.next_account_serial();
+        *stage = Stage::Accepting {
+            serial,
+            invitation: invitation.clone(),
+        };
+        Next::Requests(vec![Request::Invitation(serial, invitation)])
+    };
     match stage {
-        Invitation::Link { input, invalid } => match key {
+        Stage::Link { input, invalid } => match key {
             Key::Paste(text) => input.insert(text.trim()),
-            Key::Enter => match invitation(&input.text()) {
-                Some(issuer) => *stage = Invitation::Review { issuer },
+            Key::Enter => match Invitation::parse(&input.text()) {
+                Some(invitation) => *stage = Stage::Review(invitation),
                 None => {
                     **input = Default::default();
                     *invalid = true;
@@ -432,16 +426,41 @@ fn invitation_key(stage: &mut Invitation, key: Key) {
             },
             key => input.edit(key),
         },
-        Invitation::Review { issuer } => match key {
+        Stage::Review(invitation) => match key {
             Key::Char('a') => {
-                *stage = Invitation::Accepted {
-                    issuer: std::mem::take(issuer),
-                };
+                let invitation = invitation.clone();
+                return accept(app, stage, invitation);
             }
-            Key::Char('d') => *stage = Invitation::Declined,
+            Key::Char('d') => *stage = Stage::Declined,
             _ => {}
         },
-        Invitation::Accepted { .. } | Invitation::Declined => {}
+        Stage::Answered(answered) => match (key, &answered.outcome) {
+            (Key::Char('r'), _) => {
+                if let Some(invitation) = answered.retry.clone() {
+                    return accept(app, stage, invitation);
+                }
+            }
+            (Key::Char('c'), Outcome::Accepted(access)) => {
+                return Next::Copy(access.reveal().to_owned());
+            }
+            _ => {}
+        },
+        Stage::Accepting { .. } | Stage::Declined => {}
+    }
+    Next::None
+}
+
+pub(crate) fn settle_invitation(app: &mut App, serial: u64, answer: Outcome) {
+    if let Modal::Service(dialog) = &mut app.modal
+        && let Dialog::Account(account) = dialog.as_mut()
+        && let Page::Invitation(stage) = &mut account.page
+        && let Stage::Accepting {
+            serial: waiting,
+            invitation,
+        } = stage
+        && *waiting == serial
+    {
+        *stage = Stage::Answered(invitation.clone().answered(answer));
     }
 }
 
@@ -689,7 +708,7 @@ fn content<'a>(app: &App, account: &'a Account) -> (&'static str, Vec<Body<'a>>,
         }
         Page::Invitation(stage) => {
             let hint = match stage {
-                Invitation::Link { input, invalid } => {
+                Stage::Link { input, invalid } => {
                     body.push(note("Paste the invitation link. It stays hidden."));
                     body.push(Body::Gap);
                     body.push(Body::Input("Invitation link", input, true));
@@ -702,48 +721,39 @@ fn content<'a>(app: &App, account: &'a Account) -> (&'static str, Vec<Body<'a>>,
                     }
                     "enter review · esc close"
                 }
-                Invitation::Review { issuer, .. } => {
+                Stage::Review(invitation) => {
                     body.push(say("Join the workspace", style(TEXT, PANEL, true)));
-                    body.push(note(format!(
-                        "{issuer} invited you to collaborate as a member."
-                    )));
                     body.push(Body::Gap);
-                    body.push(Body::Field("Issuer", issuer.clone()));
-                    body.push(Body::Field(
-                        "Destination",
-                        "YCoding Remote (/remote/invite)".into(),
-                    ));
-                    body.push(Body::Field(
-                        "Account",
-                        "New remote account · one-time access key".into(),
-                    ));
-                    body.push(Body::Field(
-                        "Expiry",
-                        "Shown after accept; the relay refuses an expired link".into(),
-                    ));
-                    body.push(Body::Gap);
-                    body.push(note(
-                        "Accepting creates a one-time access key, so it finishes in your browser.",
-                    ));
+                    body.push(Body::Field("Issuer", invitation.issuer()));
+                    body.push(Body::Field("Destination", DESTINATION.into()));
+                    body.push(Body::Field("Account", ACCOUNT.into()));
+                    body.push(Body::Field("Expiry", EXPIRY.into()));
                     "a accept invitation · d decline · esc close"
                 }
-                Invitation::Accepted { issuer } => {
-                    body.push(say(
-                        format!(
-                            "To accept, open the same link in your browser and choose Accept on {issuer}."
-                        ),
-                        style(TEXT, PANEL, false),
-                    ));
-                    body.push(note(
-                        "The link was not kept or sent from this terminal. The access key appears only in the browser; an expired link is refused there.",
-                    ));
+                Stage::Accepting { .. } => {
+                    body.push(note("Accepting the invitation…"));
                     "esc close"
                 }
-                Invitation::Declined => {
-                    body.push(say(
-                        "Invitation declined. No account or access key was created.",
-                        style(TEXT, PANEL, false),
-                    ));
+                Stage::Answered(Answered {
+                    sign_in_address,
+                    retry,
+                    outcome,
+                }) => {
+                    body.push(say(outcome.message(), style(TEXT, PANEL, true)));
+                    match outcome {
+                        Outcome::Accepted(access) => {
+                            body.push(Body::Gap);
+                            body.push(Body::Field("Access key", access.reveal().to_owned()));
+                            body.push(note("It is shown only once. Store it somewhere safe."));
+                            body.push(Body::Field("Sign in at", sign_in_address.clone()));
+                            "c copy key · esc close"
+                        }
+                        _ if retry.is_some() => "r try again · esc close",
+                        _ => "esc close",
+                    }
+                }
+                Stage::Declined => {
+                    body.push(say(DECLINED, style(TEXT, PANEL, false)));
                     "esc close"
                 }
             };
@@ -1134,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn an_invitation_shows_who_and_where_without_the_token_then_accepts_or_declines() {
+    fn an_invitation_is_reviewed_before_one_request_and_only_success_shows_a_key() {
         let link = format!("https://relay.example/remote/invite#{TOKEN}");
         for size in SIZES {
             let mut app = app(json!({"state": "off"}));
@@ -1146,31 +1156,29 @@ mod tests {
             press(&mut app, Key::Enter);
             assert!(screen(&app, size).contains("not a YCoding invitation link"));
             press(&mut app, Key::Paste(link.clone()));
-            assert!(!screen(&app, size).contains(TOKEN));
             press(&mut app, Key::Enter);
             let shown = screen(&app, size);
             for text in [
-                "Issuer",
                 "https://relay.example",
-                "Destination",
                 "YCoding Remote",
-                "Account",
-                "Expiry",
-                "a accept",
-                "d decline",
+                "New remote account, one-time access key",
+                "Checked when you accept",
             ] {
                 assert!(shown.contains(text), "{size:?} {text}:\n{shown}");
             }
             assert!(!shown.contains(TOKEN), "{shown}");
+            let Next::Requests(requests) = press(&mut app, Key::Char('a')) else {
+                panic!("accept sends one request");
+            };
+            let [Request::Invitation(serial, _)] = requests[..] else {
+                panic!("accept sends one request");
+            };
             assert!(matches!(press(&mut app, Key::Char('a')), Next::None));
+            settle_invitation(&mut app, serial, Outcome::Unconfirmed);
             let shown = screen(&app, size);
-            assert!(
-                shown.contains("open the same link in your browser"),
-                "{shown}"
-            );
-            assert!(!shown.contains(TOKEN), "{shown}");
-            press(&mut app, Key::Char('d'));
-            assert!(!screen(&app, size).contains("Invitation declined"));
+            assert!(shown.contains("Not confirmed"), "{shown}");
+            assert!(shown.contains("r try again"), "{shown}");
+            assert!(!shown.contains("Access key"), "{shown}");
         }
         let mut app = app(json!({"state": "off"}));
         open(&mut app, Start::Invitation);
@@ -1179,13 +1187,40 @@ mod tests {
         assert!(matches!(press(&mut app, Key::Char('d')), Next::None));
         assert!(screen(&app, SIZES[0]).contains("Invitation declined"));
         assert!(matches!(press(&mut app, Key::Char('a')), Next::None));
-        for refused in [
-            format!("http://relay.example/remote/invite#{TOKEN}"),
-            format!("https://relay.example/remote/other#{TOKEN}"),
-            "https://relay.example/remote/invite".into(),
-        ] {
-            assert!(invitation(&refused).is_none(), "{refused}");
-        }
+    }
+
+    #[test]
+    fn closing_the_invitation_drops_the_key_and_a_late_answer_fills_nothing() {
+        let link = format!("https://relay.example/remote/invite#{TOKEN}");
+        let mut app = app(json!({"state": "off"}));
+        let accept = |app: &mut App| {
+            open(app, Start::Invitation);
+            press(app, Key::Paste(link.clone()));
+            press(app, Key::Enter);
+            let Next::Requests(requests) = press(app, Key::Char('a')) else {
+                panic!("accept sends one request");
+            };
+            let [Request::Invitation(serial, _)] = requests[..] else {
+                panic!("accept sends one request");
+            };
+            serial
+        };
+        let closed = accept(&mut app);
+        press(&mut app, Key::Escape);
+        assert!(matches!(app.modal, Modal::None));
+        settle_invitation(&mut app, closed, Outcome::Unconfirmed);
+        assert!(matches!(app.modal, Modal::None));
+        let current = accept(&mut app);
+        assert_ne!(current, closed);
+        settle_invitation(&mut app, closed, Outcome::Invalid);
+        assert!(screen(&app, SIZES[0]).contains("Accepting the invitation"));
+        settle_invitation(&mut app, current, Outcome::PossiblyUsed);
+        let shown = screen(&app, SIZES[0]);
+        assert!(shown.contains("The first try may have used"), "{shown}");
+        assert!(shown.contains("r try again"), "{shown}");
+        press(&mut app, Key::Escape);
+        press(&mut app, Key::Up);
+        assert_eq!(app.draft.text(), "");
     }
 
     #[test]

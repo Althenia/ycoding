@@ -103,6 +103,7 @@ fn request(id: &str, session: &str, order: i64, input: f64, cost: f64) -> resour
         continuation: "full".into(),
         usage_reported: Some(1),
         cache_read_reported: Some(1),
+        cache_write_reported: None,
         timing: None,
         cost: Some(cost),
         tokens: session::Document::new(
@@ -290,7 +291,9 @@ fn revoke(store: &Store, model: &mut Model) {
     store
         .submit(|tx| {
             resources::ConsentTable::put(tx, &consent(false))?;
-            resources::purge_telemetry(tx)
+            resources::begin_telemetry_erasure(tx, 0)?;
+            while resources::erase_telemetry_batch(tx)? {}
+            Ok(())
         })
         .unwrap()
         .wait()
@@ -431,14 +434,7 @@ fn test_066_domain_bootstrap_overflow_crash_rebuild_delete_restore_match_canonic
 
     let removed = model.requests.keys().next().unwrap().clone();
     delete_request(&store, &mut model, &removed);
-    assert!(matches!(
-        engine.report(vec![Query {
-            sql: "SELECT count(*) FROM session_provider_request",
-            parameters: Vec::new(),
-            max_rows: 1
-        }]),
-        Err(analytics::Error::Privacy)
-    ));
+    assert_reports(&engine.handle(), &model);
     engine.purge().unwrap();
     assert_reports(&engine.handle(), &model);
     engine.shutdown().unwrap();
@@ -1018,7 +1014,9 @@ fn provider_summary_separates_outcome_and_timing_evidence_under_consent() {
     store
         .submit(|tx| {
             resources::ConsentTable::put(tx, &consent(false))?;
-            resources::purge_telemetry(tx)
+            resources::begin_telemetry_erasure(tx, 0)?;
+            while resources::erase_telemetry_batch(tx)? {}
+            Ok(())
         })
         .unwrap()
         .wait()

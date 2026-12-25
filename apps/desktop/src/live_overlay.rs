@@ -1,7 +1,9 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
-use serde_json::Value;
-use ycoding_client::live_deltas::{DeltaKey, DeltaPart, LiveOverlay};
+use serde_json::{Value, json};
+use ycoding_client::live_deltas::{
+    DeltaKey, DeltaPart, LIVE_METADATA, LiveOverlay, Offer, REREAD_EVERY, delta_offset,
+};
 
 use crate::ui;
 
@@ -82,6 +84,8 @@ pub(crate) struct TranscriptOverlay {
     tool_names: BTreeMap<(String, String, String), String>,
     tool_executed: BTreeMap<(String, String, String), bool>,
     waiting: BTreeMap<String, String>,
+    gap: bool,
+    reread: Option<Instant>,
 }
 
 const WAITING_FOR_SPACE: &str = "waiting_for_space";
@@ -102,6 +106,12 @@ impl TranscriptOverlay {
         if selected != Some(session_id) {
             return false;
         }
+        let offset = delta_offset(
+            value
+                .get("event")
+                .filter(|event| event.is_object())
+                .unwrap_or(value),
+        );
         match kind {
             "session.status" => match payload["status"]["message"]
                 .as_str()
@@ -128,7 +138,7 @@ impl TranscriptOverlay {
                 } else {
                     DeltaPart::Reasoning(ordinal as usize)
                 };
-                self.apply_fragment(session_id, message_id, part, delta)
+                self.apply_fragment(session_id, message_id, part, offset, delta)
             }
             "session.tool.input.started" => {
                 if let (Some(message_id), Some(call_id), Some(name)) = (
@@ -163,6 +173,7 @@ impl TranscriptOverlay {
                     session_id,
                     message_id,
                     DeltaPart::ToolInput(call_id.to_owned()),
+                    offset,
                     delta,
                 )
             }
@@ -189,6 +200,7 @@ impl TranscriptOverlay {
                     session_id,
                     message_id,
                     DeltaPart::ToolProgress(call_id.to_owned()),
+                    None,
                     &progress,
                 )
             }
@@ -284,6 +296,8 @@ impl TranscriptOverlay {
                 self.settle_message(session_id, message_id);
                 continue;
             }
+            self.resume_live(session_id, message_id, message);
+            let live = &message["metadata"][LIVE_METADATA];
             let mut settled_parts = Vec::new();
             if let Some(content) = message.get("content").and_then(Value::as_array) {
                 let mut text_ordinal = 0usize;
@@ -292,8 +306,16 @@ impl TranscriptOverlay {
                 for (index, item) in content.iter().enumerate() {
                     match item.get("type").and_then(Value::as_str) {
                         Some("text") => {
-                            if index < last_index {
+                            let running = live["text"].get(text_ordinal.to_string()).is_some();
+                            if !running && index < last_index {
                                 settled_parts.push(DeltaPart::Text(text_ordinal));
+                            } else if let Some(written) = item["text"].as_str() {
+                                self.inner.resume(
+                                    session_id,
+                                    message_id,
+                                    DeltaPart::Text(text_ordinal),
+                                    written,
+                                );
                             }
                             text_ordinal += 1;
                         }
@@ -302,8 +324,18 @@ impl TranscriptOverlay {
                                 .get("time")
                                 .and_then(|time| time.get("completed"))
                                 .is_some_and(|value| !value.is_null());
-                            if done || index < last_index {
+                            let running = live["reasoning"]
+                                .get(reasoning_ordinal.to_string())
+                                .is_some();
+                            if !running && (done || index < last_index) {
                                 settled_parts.push(DeltaPart::Reasoning(reasoning_ordinal));
+                            } else if let Some(written) = item["text"].as_str() {
+                                self.inner.resume(
+                                    session_id,
+                                    message_id,
+                                    DeltaPart::Reasoning(reasoning_ordinal),
+                                    written,
+                                );
                             }
                             reasoning_ordinal += 1;
                         }
@@ -337,6 +369,57 @@ impl TranscriptOverlay {
             self.inner
                 .reconcile_snapshot_message(session_id, message_id, false, settled_parts);
         }
+    }
+
+    /// Takes what a snapshot reports for a reply still being written.
+    fn resume_live(&mut self, session_id: &str, message_id: &str, message: &Value) {
+        let live = &message["metadata"][LIVE_METADATA];
+        if !live.is_object() {
+            return;
+        }
+        self.inner.resume_message(session_id, message_id, message);
+        for (kind, part) in [
+            ("text", DeltaPart::Text as fn(usize) -> DeltaPart),
+            ("reasoning", DeltaPart::Reasoning as fn(usize) -> DeltaPart),
+        ] {
+            let mut ordinals: Vec<usize> = live[kind]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(ordinal, _)| ordinal.parse().ok())
+                .collect();
+            ordinals.sort_unstable();
+            for ordinal in ordinals {
+                self.register(session_id, message_id, part(ordinal));
+            }
+        }
+        for (call, tool) in live["tool"].as_object().into_iter().flatten() {
+            if tool.get("input").is_some() {
+                self.register(session_id, message_id, DeltaPart::ToolInput(call.clone()));
+            }
+            let progress = DeltaPart::ToolProgress(call.clone());
+            let key = DeltaKey::new(session_id, message_id, progress.clone());
+            if (tool.get("content").is_some() || tool.get("structured").is_some())
+                && !self.inner.holds(&key)
+            {
+                let text = tool_progress_text(
+                    &json!({"content": tool["content"], "structured": tool["structured"]}),
+                );
+                self.apply_fragment(session_id, message_id, progress, None, &text);
+            }
+        }
+    }
+
+    /// Whether words are missing before a delta and the Session is due to be read again.
+    pub(crate) fn take_reread(&mut self) -> bool {
+        let due = std::mem::take(&mut self.gap)
+            && self
+                .reread
+                .is_none_or(|read| read.elapsed() >= REREAD_EVERY);
+        if due {
+            self.reread = Some(Instant::now());
+        }
+        due
     }
 
     pub(crate) fn changes_wait(&self, value: &Value) -> bool {
@@ -451,23 +534,42 @@ impl TranscriptOverlay {
         session_id: &str,
         message_id: &str,
         part: DeltaPart,
+        offset: Option<usize>,
         delta: &str,
     ) -> bool {
-        let replace = matches!(part, DeltaPart::ToolProgress(_));
-        if self
-            .inner
-            .apply_delta(session_id, message_id, part.clone(), delta, replace)
-            .is_none()
-        {
-            return false;
-        }
+        let shown = if matches!(part, DeltaPart::ToolProgress(_)) {
+            let Some(_) = self
+                .inner
+                .apply_delta(session_id, message_id, part.clone(), delta, true)
+            else {
+                return false;
+            };
+            true
+        } else {
+            match self
+                .inner
+                .offer(session_id, message_id, part.clone(), offset, delta)
+            {
+                Offer::Grown => true,
+                Offer::Gap => {
+                    self.gap = true;
+                    false
+                }
+                Offer::Known | Offer::Settled => return false,
+            }
+        };
+        self.register(session_id, message_id, part);
+        shown
+    }
+
+    fn register(&mut self, session_id: &str, message_id: &str, part: DeltaPart) {
         if self
             .active_messages
             .get(session_id)
             .and_then(|messages| messages.get(message_id))
             .is_some_and(|order| order.iter().rev().any(|key| key.part == part))
         {
-            return true;
+            return;
         }
         let order = self
             .active_messages
@@ -475,9 +577,8 @@ impl TranscriptOverlay {
             .or_default()
             .entry(message_id.to_owned())
             .or_default();
-        order.retain(|key| self.inner.buffer(key).is_some());
+        order.retain(|key| self.inner.holds(key));
         order.push(DeltaKey::new(session_id, message_id, part));
-        true
     }
 
     fn settle_message(&mut self, session_id: &str, message_id: &str) {
@@ -886,6 +987,161 @@ mod tests {
         let mut messages = Vec::new();
         overlay.apply_to_messages("ses_1", &mut messages);
         assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn a_corrected_answer_and_its_draft_each_appear_once_after_a_reconnect() {
+        let answers = [("msg_draft", "Ports are eighty"), ("msg_fixed", "[80]")];
+        let delta = |id: &str, text: &str| {
+            json!({
+                "type": "session.text.delta",
+                "data": {"sessionID": "ses_1", "assistantMessageID": id, "ordinal": 0, "delta": text}
+            })
+        };
+        let shown = |overlay: &TranscriptOverlay, mut messages: Vec<ui::Message>| {
+            overlay.apply_to_messages("ses_1", &mut messages);
+            messages
+                .into_iter()
+                .map(|message| (message.id.to_string(), message.text.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let expected = answers
+            .map(|(id, text)| (id.to_owned(), text.to_owned()))
+            .to_vec();
+        let mut overlay = TranscriptOverlay::default();
+        for (id, text) in answers {
+            assert!(overlay.observe_event(&delta(id, text), Some("ses_1")));
+        }
+        assert_eq!(shown(&overlay, Vec::new()), expected);
+
+        overlay.reconcile_snapshot(
+            "ses_1",
+            &answers.map(|(id, text)| {
+                json!({
+                    "id": id,
+                    "type": "assistant",
+                    "time": {"created": 1, "completed": 2},
+                    "content": [{"type": "text", "text": text}]
+                })
+            }),
+        );
+        for (id, text) in answers {
+            assert!(!overlay.observe_event(&delta(id, text), Some("ses_1")));
+        }
+        let stored = answers
+            .map(|(id, text)| ui::Message {
+                id: id.into(),
+                created: 1,
+                streaming: false,
+                author: "Agent".into(),
+                text: text.into(),
+                from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: vec![ui::MessagePart::Text(text.into())],
+                rating: None,
+            })
+            .to_vec();
+        assert_eq!(shown(&overlay, stored), expected);
+    }
+
+    fn live_fragment(kind: &str, offset: u64, delta: &str) -> Value {
+        json!({
+            "type": kind,
+            "metadata": {"ycoding.offset": offset},
+            "data": {"sessionID": "ses_1", "assistantMessageID": "msg_live", "ordinal": 0, "callID": "call_1", "delta": delta}
+        })
+    }
+
+    fn live_snapshot(live: Value) -> [Value; 1] {
+        [json!({
+            "id": "msg_live",
+            "type": "assistant",
+            "time": {"created": 1},
+            "metadata": {"ycoding.live": live},
+            "content": [{"type": "reasoning", "text": ""}, {"type": "text", "text": ""}]
+        })]
+    }
+
+    fn words(overlay: &TranscriptOverlay) -> (String, String) {
+        let mut messages = Vec::new();
+        overlay.apply_to_messages("ses_1", &mut messages);
+        let mut thinking = String::new();
+        let mut text = String::new();
+        for part in messages.iter().flat_map(|message| &message.parts) {
+            match part {
+                ui::MessagePart::Reasoning(part) => thinking.push_str(&part.text),
+                ui::MessagePart::Text(part) => text.push_str(part),
+                _ => {}
+            }
+        }
+        (thinking, text)
+    }
+
+    #[test]
+    fn a_reply_opened_mid_way_shows_everything_so_far_and_each_later_word_once() {
+        let mut overlay = TranscriptOverlay::default();
+        overlay.observe_event(
+            &live_fragment("session.text.delta", 11, "gamma "),
+            Some("ses_1"),
+        );
+        assert_eq!(words(&overlay), (String::new(), String::new()));
+        assert!(overlay.take_reread());
+        overlay.observe_event(
+            &live_fragment("session.text.delta", 17, "delta"),
+            Some("ses_1"),
+        );
+        assert!(!overlay.take_reread());
+
+        overlay.reconcile_snapshot(
+            "ses_1",
+            &live_snapshot(json!({"reasoning": {"0": "Weighing"}, "text": {"0": "Alpha beta "}})),
+        );
+        assert_eq!(
+            words(&overlay),
+            ("Weighing".into(), "Alpha beta gamma delta".into())
+        );
+        assert!(!overlay.observe_event(
+            &live_fragment("session.text.delta", 11, "gamma "),
+            Some("ses_1")
+        ));
+        assert!(overlay.observe_event(
+            &live_fragment("session.reasoning.delta", 8, " options"),
+            Some("ses_1")
+        ));
+        assert_eq!(words(&overlay).0, "Weighing options");
+    }
+
+    #[test]
+    fn running_tool_output_returns_and_an_older_snapshot_never_replaces_newer_output() {
+        let progress =
+            |text: &str| json!({"content": [{"type": "text", "text": text}], "structured": {}});
+        let shown = |overlay: &TranscriptOverlay| {
+            let mut messages = Vec::new();
+            overlay.apply_to_messages("ses_1", &mut messages);
+            messages
+                .iter()
+                .flat_map(|message| &message.parts)
+                .find_map(|part| match part {
+                    ui::MessagePart::Tool { content, .. } => Some(content.join("\n")),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        let snapshot = live_snapshot(json!({"tool": {"call_1": progress("one")}}));
+        let mut overlay = TranscriptOverlay::default();
+        overlay.reconcile_snapshot("ses_1", &snapshot);
+        assert_eq!(shown(&overlay), "one");
+
+        let mut newer = progress("one two");
+        newer["sessionID"] = json!("ses_1");
+        newer["assistantMessageID"] = json!("msg_live");
+        newer["callID"] = json!("call_1");
+        overlay.observe_event(
+            &json!({"type": "session.tool.progress", "data": newer}),
+            Some("ses_1"),
+        );
+        overlay.reconcile_snapshot("ses_1", &snapshot);
+        assert_eq!(shown(&overlay), "one two");
     }
 
     #[test]

@@ -42,6 +42,13 @@ impl Screen {
         }
     }
 
+    pub const fn panel_title(self) -> &'static str {
+        match self {
+            Self::ArtifactViewer => "Artifacts",
+            _ => self.label(),
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::WorkspaceFiles => "Workspace files",
@@ -111,6 +118,7 @@ pub struct FilePreview {
     pub text: Option<String>,
     pub truncated: bool,
     pub binary: bool,
+    pub picture: Option<(&'static str, Vec<u8>)>,
     pub origin: DataOrigin,
 }
 
@@ -716,6 +724,20 @@ pub fn can_open_html_path(path: &str) -> bool {
     lower.ends_with(".html") || lower.ends_with(".htm")
 }
 
+fn picture_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 pub fn decode_file_preview(path: &str, bytes: &[u8]) -> FilePreview {
     let total = bytes.len();
     let slice = if total > MAX_PREVIEW_BYTES {
@@ -724,6 +746,17 @@ pub fn decode_file_preview(path: &str, bytes: &[u8]) -> FilePreview {
         bytes
     };
     let truncated = total > MAX_PREVIEW_BYTES;
+    if !truncated && let Some(mime) = picture_mime(bytes) {
+        return FilePreview {
+            path: path.to_owned(),
+            byte_count: total,
+            text: None,
+            truncated,
+            binary: true,
+            picture: Some((mime, bytes.to_vec())),
+            origin: DataOrigin::LiveFile,
+        };
+    }
     if slice.contains(&0) {
         return FilePreview {
             path: path.to_owned(),
@@ -731,6 +764,7 @@ pub fn decode_file_preview(path: &str, bytes: &[u8]) -> FilePreview {
             text: None,
             truncated,
             binary: true,
+            picture: None,
             origin: DataOrigin::LiveFile,
         };
     }
@@ -741,6 +775,7 @@ pub fn decode_file_preview(path: &str, bytes: &[u8]) -> FilePreview {
             text: Some(content.to_owned()),
             truncated,
             binary: false,
+            picture: None,
             origin: DataOrigin::LiveFile,
         },
         Err(err) if truncated && err.error_len().is_none() && err.valid_up_to() > 0 => {
@@ -751,6 +786,7 @@ pub fn decode_file_preview(path: &str, bytes: &[u8]) -> FilePreview {
                 text: Some(valid.to_owned()),
                 truncated: true,
                 binary: false,
+                picture: None,
                 origin: DataOrigin::LiveFile,
             }
         }
@@ -760,6 +796,7 @@ pub fn decode_file_preview(path: &str, bytes: &[u8]) -> FilePreview {
             text: None,
             truncated,
             binary: true,
+            picture: None,
             origin: DataOrigin::LiveFile,
         },
     }
@@ -1251,6 +1288,27 @@ async fn scoped_location(
     Ok((directory, workspace_id))
 }
 
+pub async fn session_branch(
+    workspace: &Workspace,
+    revision: u64,
+    session_id: &str,
+) -> Option<String> {
+    let lease = workspace.lease(Some(revision), false).ok()?;
+    let (directory, ws) = scoped_location(workspace, &lease, session_id).await.ok()?;
+    let (scope, query) = location_request(&directory, ws.as_deref());
+    let response = workspace
+        .read(&lease, "vcs.branch", scope, json!({"query": query}))
+        .await
+        .ok()?;
+    check_location(&response, &directory, ws.as_deref()).ok()?;
+    response
+        .get("data")?
+        .get("current")?
+        .as_str()
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_owned)
+}
+
 pub async fn execute(workspace: &Workspace, command: Command) -> Outcome {
     match command {
         Command::ListDir {
@@ -1683,7 +1741,29 @@ mod tests {
         assert!(!text.truncated);
         assert_eq!(text.text.as_deref(), Some("pub fn hi() {}\n"));
 
+        for (bytes, mime) in [
+            (&b"\x89PNG\r\n\x1a\n\0\0"[..], "image/png"),
+            (&b"\xff\xd8\xff\xe0\0"[..], "image/jpeg"),
+            (&b"GIF87a\x01\0"[..], "image/gif"),
+            (&b"GIF89a\x01\0"[..], "image/gif"),
+            (&b"RIFF\x04\0\0\0WEBPVP8 "[..], "image/webp"),
+        ] {
+            let picture = decode_file_preview("art/spin.gif", bytes);
+            assert_eq!(picture.picture, Some((mime, bytes.to_vec())));
+            assert_eq!((picture.text, picture.truncated), (None, false));
+        }
+        let mut large = b"GIF89a".to_vec();
+        large.resize(MAX_PREVIEW_BYTES, 0);
+        assert!(decode_file_preview("art/big.gif", &large).picture.is_some());
+        large.push(0);
+        let over = decode_file_preview("art/big.gif", &large);
+        assert_eq!(
+            (over.picture, over.binary, over.truncated),
+            (None, true, true)
+        );
+        assert_eq!(text.picture, None);
         let bin = decode_file_preview("bin/app", &[0, 1, 2, 3]);
+        assert_eq!(bin.picture, None);
         assert!(bin.binary);
         assert!(bin.text.is_none());
 
@@ -1767,6 +1847,34 @@ mod tests {
         assert!(combined.contains("--- a/VoicePreview.tsx\n+++ b/VoicePreview.tsx\n@@ -1 +1 @@"));
         assert!(combined.contains("--- a/meeting.css\n+++ b/meeting.css\n@@ -1 +1 @@"));
         assert_eq!(combined.matches("--- a/meeting.css").count(), 1);
+    }
+
+    #[test]
+    fn copy_diff_gives_exactly_the_patches_of_the_shown_revision() {
+        let file = |path: &str, patch: &str| DiffFile {
+            path: path.into(),
+            status: Some("modified".into()),
+            additions: Some(1),
+            deletions: Some(1),
+            patch: Some(patch.into()),
+            origin: DataOrigin::VcsWorking,
+        };
+        assert_eq!(
+            combined_diff_patch(&[
+                file(
+                    "README.md",
+                    "@@ -1 +1 @@\n-# acceptance workspace\n+# board edit\n",
+                ),
+                file(
+                    "CHANGELOG.md",
+                    "@@ -1 +1,2 @@\n first entry\n+second entry\n",
+                ),
+            ])
+            .as_deref(),
+            Some(
+                "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-# acceptance workspace\n+# board edit\n\n--- a/CHANGELOG.md\n+++ b/CHANGELOG.md\n@@ -1 +1,2 @@\n first entry\n+second entry"
+            )
+        );
     }
 
     #[test]
@@ -2244,5 +2352,16 @@ mod tests {
             }
             .is_mutation()
         );
+    }
+}
+
+#[cfg(test)]
+mod panel_title_tests {
+    use super::*;
+
+    #[test]
+    fn the_side_panel_is_titled_by_what_it_shows() {
+        assert_eq!(Screen::ArtifactViewer.panel_title(), "Artifacts");
+        assert_eq!(Screen::CompareRevisions.panel_title(), "Compare revisions");
     }
 }

@@ -50,8 +50,11 @@ fn message_id(message: &session_message::Info) -> String {
     id.as_str().unwrap().into()
 }
 
-fn ids(messages: &[session_message::Info]) -> Vec<String> {
-    messages.iter().map(message_id).collect()
+fn ids<T: std::borrow::Borrow<session_message::Info>>(messages: &[T]) -> Vec<String> {
+    messages
+        .iter()
+        .map(|message| message_id(message.borrow()))
+        .collect()
 }
 
 #[test]
@@ -124,6 +127,7 @@ async fn full_size_active_snapshot_is_conditional_without_a_head_cache() {
             Some(SnapshotHeadRequest {
                 known: &known,
                 source_epoch: "full-page",
+                bounds: (u64::MAX, u64::MAX),
             }),
         )
         .await
@@ -144,12 +148,384 @@ async fn full_size_active_snapshot_is_conditional_without_a_head_cache() {
             Some(SnapshotHeadRequest {
                 known: &known,
                 source_epoch: "full-page",
+                bounds: (u64::MAX, u64::MAX),
             }),
         )
         .await
         .unwrap();
     assert!(head.unwrap().unchanged);
     assert!(unchanged.messages.is_empty());
+    let (refreshed, head) = service
+        .snapshot_conditional_async(
+            &id(),
+            150,
+            None,
+            &activity,
+            Some(SnapshotHeadRequest {
+                known: &known,
+                source_epoch: "full-page",
+                bounds: (u64::MAX, 65_536),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!head.unwrap().unchanged);
+    assert_eq!(refreshed.messages.len(), 150);
+}
+
+const PAGE_BYTES: usize = 8 * 1024 * 1024;
+
+fn large(seq: i64, bytes: usize, text: &str) -> Message {
+    large_as("synthetic", seq, bytes, text)
+}
+
+/// The message bodies read since `read` was made. The service keeps the first client it is given, so
+/// a reset would count nothing.
+fn bodies(read: &ycoding_store::ReadStatement) -> usize {
+    use ycoding_store::{TableSpec, session::TranscriptBodyTable};
+    read.usage()
+        .tables
+        .get(TranscriptBodyTable::NAME)
+        .copied()
+        .unwrap_or_default()
+}
+
+fn large_as(kind: &str, seq: i64, bytes: usize, text: &str) -> Message {
+    let filling = (0..bytes / 16)
+        .map(|part| {
+            format!(
+                "{:016x}",
+                (part as u64 + seq as u64).wrapping_mul(0x9e3779b97f4a7c15)
+            )
+        })
+        .collect::<String>();
+    row(
+        &format!("msg_large_{seq:02}"),
+        kind,
+        seq,
+        &format!(r#"{{"text":"{text}{filling}","time":{{"created":{seq}}}}}"#),
+    )
+}
+
+#[compio::test]
+async fn pages_of_huge_messages_stay_within_the_byte_limit_and_still_reach_every_message() {
+    use ycoding_core::{generation_activity, session::history::Position};
+
+    let huge = 7;
+    let store = support::store();
+    for seq in 1..=12 {
+        let bytes = if seq == huge {
+            12 * 1024 * 1024
+        } else {
+            3 * 1024 * 1024
+        };
+        insert(&store, vec![large(seq, bytes, "")]);
+    }
+    let read = store.read_statement(1_000_000);
+    let service = Service::new(read.client().clone());
+    let activity = generation_activity::Service::new(0, 0);
+    let expected: Vec<_> = (1..=12).map(|seq| format!("msg_large_{seq:02}")).collect();
+
+    for newest_first in [true, false] {
+        let mut position = if newest_first {
+            Position::Newest
+        } else {
+            Position::Oldest
+        };
+        let mut seen = Vec::new();
+        loop {
+            let before = bodies(&read);
+            let page = service
+                .snapshot_conditional_async(&id(), 100, position.clone(), &activity, None)
+                .await
+                .unwrap()
+                .0;
+            let decoded = bodies(&read) - before;
+            assert!((1..=2).contains(&decoded), "{position:?}: {decoded}");
+            let text: usize = page
+                .messages
+                .iter()
+                .map(|message| match message.as_ref() {
+                    session_message::Info::Synthetic(message) => message.text.len(),
+                    _ => panic!("a synthetic message"),
+                })
+                .sum();
+            let page_ids = ids(&page.messages);
+            assert!(!page_ids.is_empty());
+            assert!(text <= PAGE_BYTES || page_ids == ["msg_large_07"]);
+            let edge = if newest_first {
+                seen.splice(0..0, page_ids.iter().cloned());
+                page.before.is_some().then(|| page_ids[0].clone())
+            } else {
+                seen.extend(page_ids.iter().cloned());
+                page.after
+                    .is_some()
+                    .then(|| page_ids.last().unwrap().clone())
+            };
+            let Some(edge) = edge else { break };
+            position = if newest_first {
+                Position::Before(edge)
+            } else {
+                Position::After(edge)
+            };
+        }
+        assert_eq!(seen, expected);
+    }
+
+    for seq in 1..=12 {
+        let target = session_message::Id::new(format!("msg_large_{seq:02}")).unwrap();
+        let page = service
+            .snapshot_conditional_async(&id(), 100, Position::Around(target), &activity, None)
+            .await
+            .unwrap()
+            .0;
+        let found = ids(&page.messages);
+        assert!(found.contains(&format!("msg_large_{seq:02}")));
+        assert_eq!(page.before.is_some(), found[0] != "msg_large_01");
+        assert_eq!(
+            page.after.is_some(),
+            found.last().unwrap() != "msg_large_12"
+        );
+    }
+    let foreign = service
+        .snapshot_conditional_async(
+            &id(),
+            100,
+            Position::Before("msg_of_another_session".into()),
+            &activity,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        foreign,
+        Err(ycoding_store::Error::Domain {
+            kind: "invalid_cursor",
+            ..
+        })
+    ));
+}
+
+#[compio::test]
+async fn a_search_reads_one_bounded_slice_at_a_time_and_goes_on_to_the_match() {
+    use ycoding_core::session::history::Position;
+
+    let store = support::store();
+    insert(&store, vec![large_as("user", 1, 1024, "Needle ")]);
+    insert(
+        &store,
+        vec![row(
+            "msg_hidden",
+            "synthetic",
+            3_010,
+            r#"{"text":"<system-update>Needle","time":{"created":1},"metadata":{"contextSource":"session-state"}}"#,
+        )],
+    );
+    for seq in 2..=9 {
+        insert(&store, vec![large(seq, 3 * 1024 * 1024, "")]);
+    }
+    insert(
+        &store,
+        (10..=3_009)
+            .map(|seq| {
+                row(
+                    &format!("msg_small_{seq}"),
+                    "synthetic",
+                    seq,
+                    r#"{"text":"Small","time":{"created":1}}"#,
+                )
+            })
+            .collect(),
+    );
+    let read = store.read_statement(1_000_000);
+    let service = Service::new(read.client().clone());
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    let mut position = Position::Newest;
+    let mut slices = 0;
+    let (page, found) = loop {
+        let before = bodies(&read);
+        let (page, found) = service
+            .search_snapshot_async(&id(), 100, "needle", position, &activity)
+            .await
+            .unwrap();
+        let decoded = bodies(&read) - before;
+        slices += 1;
+        assert!(slices <= 8);
+        if found.is_some() {
+            break (page, found);
+        }
+        assert!((1..=2_048).contains(&decoded), "{decoded}");
+        assert!(page.messages.is_empty() && page.revisions.is_empty());
+        position = Position::Before(page.before.unwrap());
+    };
+    let hit = session_message::Id::new("msg_large_01").unwrap();
+    assert_eq!(found, Some(hit));
+    assert_eq!(ids(&page.messages)[0], "msg_large_01");
+    assert!(slices >= 4, "{slices}");
+    let before = bodies(&read);
+    let (page, found) = service
+        .search_snapshot_async(
+            &id(),
+            100,
+            "absent",
+            Position::Before("msg_large_02".into()),
+            &activity,
+        )
+        .await
+        .unwrap();
+    assert!(found.is_none() && page.messages.is_empty());
+    assert_eq!((page.before, page.after), (None, None));
+    assert_eq!(
+        bodies(&read) - before,
+        1,
+        "only the searched message is read"
+    );
+}
+
+#[compio::test]
+async fn a_page_with_a_match_still_holds_the_match_while_the_message_is_edited() {
+    use ycoding_core::session::{history::Position, readable::Needle};
+
+    let store = support::store();
+    let text = |hit: bool| {
+        row(
+            "msg_edited",
+            "user",
+            2,
+            if hit {
+                r#"{"text":"A needle","time":{"created":1}}"#
+            } else {
+                r#"{"text":"Nothing","time":{"created":1}}"#
+            },
+        )
+    };
+    let other = |seq| {
+        row(
+            &format!("msg_other_{seq}"),
+            "user",
+            seq,
+            r#"{"text":"Other","time":{"created":1}}"#,
+        )
+    };
+    insert(&store, vec![other(1), text(true), other(3)]);
+    let service = Service::new(store.client());
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    let needle = Needle::new("needle").unwrap();
+    let done = std::cell::Cell::new(false);
+    let edits = async {
+        for round in 0..400 {
+            let next = text(round % 2 == 1);
+            store
+                .submit(move |tx| MessageTable::put(tx, &next))
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        done.set(true);
+    };
+    let reads = async {
+        let (mut hits, mut misses) = (0, 0);
+        while !done.get() || hits == 0 {
+            let (page, found) = service
+                .search_snapshot_async(&id(), 10, "needle", Position::Newest, &activity)
+                .await
+                .unwrap();
+            match found {
+                Some(found) => {
+                    let message = page
+                        .messages
+                        .iter()
+                        .find(|message| message.id() == &found)
+                        .unwrap();
+                    assert!(needle.find(message, 0).is_some());
+                    hits += 1;
+                }
+                None => {
+                    assert!(page.messages.is_empty());
+                    misses += 1;
+                }
+            }
+        }
+        (hits, misses)
+    };
+    let ((), (hits, _)) = futures_util::join!(edits, reads);
+    assert!(hits > 0);
+}
+
+#[compio::test]
+async fn a_page_of_wide_values_stays_within_the_decoded_limit_and_reaches_every_message() {
+    use ycoding_core::{generation_activity, session::history::Position};
+
+    let store = support::store();
+    let zeros = |count: usize| vec!["0"; count].join(",");
+    for seq in 1..=8 {
+        let count = if seq == 4 { 3_000_000 } else { 400_000 };
+        insert(
+            &store,
+            vec![row(
+                &format!("msg_wide_{seq}"),
+                "synthetic",
+                seq,
+                &format!(
+                    r#"{{"text":"Wide","time":{{"created":1}},"metadata":{{"zeros":[{}]}}}}"#,
+                    zeros(count)
+                ),
+            )],
+        );
+    }
+    let service = Service::new(store.client());
+    let activity = generation_activity::Service::new(0, 0);
+    let expected: Vec<_> = (1..=8).map(|seq| format!("msg_wide_{seq}")).collect();
+    for newest_first in [true, false] {
+        let mut position = if newest_first {
+            Position::Newest
+        } else {
+            Position::Oldest
+        };
+        let mut seen = Vec::new();
+        loop {
+            let page = service
+                .snapshot_conditional_async(&id(), 100, position, &activity, None)
+                .await
+                .unwrap()
+                .0;
+            let held: usize = page
+                .messages
+                .iter()
+                .map(|message| match message.as_ref() {
+                    session_message::Info::Synthetic(message) => {
+                        message.metadata.as_ref().unwrap().heap_bytes()
+                    }
+                    _ => panic!("a synthetic message"),
+                })
+                .sum();
+            assert!(held <= 32 * 1024 * 1024 || page.messages.len() == 1);
+            assert_eq!(page.messages.len(), page.revisions.len());
+            let found = ids(&page.messages);
+            let edge = if newest_first {
+                seen.splice(0..0, found.iter().cloned());
+                page.before.map(|_| Position::Before(found[0].clone()))
+            } else {
+                seen.extend(found.iter().cloned());
+                page.after
+                    .map(|_| Position::After(found.last().unwrap().clone()))
+            };
+            let Some(next) = edge else { break };
+            position = next;
+        }
+        assert_eq!(seen, expected);
+    }
+    for seq in 1..=8 {
+        let id_ = session_message::Id::new(format!("msg_wide_{seq}")).unwrap();
+        let page = service
+            .snapshot_conditional_async(&id(), 100, Position::Around(id_), &activity, None)
+            .await
+            .unwrap()
+            .0;
+        let found = ids(&page.messages);
+        assert!(found.contains(&format!("msg_wide_{seq}")));
+        assert_eq!(page.before.is_some(), found[0] != "msg_wide_1");
+        assert_eq!(page.after.is_some(), found.last().unwrap() != "msg_wide_8");
+    }
 }
 
 #[compio::test]
@@ -261,7 +637,7 @@ async fn warm_window_skips_descriptors_and_bodies_but_reads_current_commit() {
     assert_eq!(pending.watermark, first.watermark);
     assert_ne!(pending.revisions.last(), first.revisions.last());
     assert!(
-        matches!(pending.messages.last(), Some(session_message::Info::Synthetic(row)) if row.text.as_str() == Some("Changed"))
+        matches!(pending.messages.last().map(AsRef::as_ref), Some(session_message::Info::Synthetic(row)) if row.text.as_str() == Some("Changed"))
     );
     assert_eq!(
         read.usage().tables.get(TranscriptBodyTable::NAME),
@@ -368,6 +744,7 @@ async fn prepared_pages_reopen_without_reading_canonical_bodies() {
             Some(SnapshotHeadRequest {
                 known: &LosslessString::from(""),
                 source_epoch: "reopen",
+                bounds: (u64::MAX, u64::MAX),
             }),
         )
         .await
@@ -388,6 +765,7 @@ async fn prepared_pages_reopen_without_reading_canonical_bodies() {
             Some(SnapshotHeadRequest {
                 known: &known,
                 source_epoch: "reopen",
+                bounds: (u64::MAX, u64::MAX),
             }),
         )
         .await
@@ -501,7 +879,7 @@ async fn staged_snapshot_updates_the_newest_window_and_backfills_a_deleted_row()
         .unwrap();
     assert_eq!(edited.messages[..99], initial.messages[..99]);
     assert!(
-        matches!(&edited.messages[99], session_message::Info::Synthetic(message)
+        matches!(&*edited.messages[99], session_message::Info::Synthetic(message)
         if message.text.as_str() == Some("Changed in place"))
     );
     assert_eq!(edited.before, initial.before);
@@ -633,7 +1011,9 @@ fn snapshot_notices_bound_local_and_inherited_payloads_before_decoding() {
             ycoding_core::session::history::cursor(&target, page.before.as_ref().unwrap()).unwrap(),
             10
         );
-        assert!(ycoding_core::session::history::window(&snapshot, &target, 1, Some(8)).is_err());
+        let damaged =
+            ycoding_core::session::history::window(&snapshot, &target, 1, Some(8)).unwrap();
+        assert_eq!(ids(&damaged.messages), ["msg_notice_4"]);
         drop(snapshot);
         store
             .submit(|tx| {
@@ -854,7 +1234,10 @@ fn snapshot_notices_skip_out_of_window_payloads_within_a_small_read_budget() {
                 .contains_key("session_message_session_type_seq_idx")
         );
         let snapshot = store.snapshot().unwrap();
-        assert!(window(&snapshot, &id(), 2, Some(3)).is_err());
+        assert_eq!(
+            window(&snapshot, &id(), 2, Some(3)).unwrap().messages,
+            vec![]
+        );
     }
 }
 
@@ -896,7 +1279,7 @@ fn assistant(content: &[String]) -> String {
 }
 
 #[test]
-fn latest_recent_and_unsettled_tool_messages_read_only_rows_after_the_completed_v1_floor() {
+fn latest_and_recent_read_every_row_and_unsettled_tools_only_those_after_the_v1_floor() {
     let store = support::store();
     let service = Service::new(store.client());
     let rows = [
@@ -952,7 +1335,7 @@ fn latest_recent_and_unsettled_tool_messages_read_only_rows_after_the_completed_
     };
     assert_eq!(latest("assistant"), Some("msg_bounded_9".into()));
     assert_eq!(latest("user"), Some("msg_bounded_4".into()));
-    assert_eq!(latest("skill"), None);
+    assert_eq!(latest("skill"), Some("msg_bounded_1".into()));
     assert_eq!(
         ids(&service.recent(&id(), 4).unwrap()),
         named(&[8, 9, 10, 11])
@@ -961,7 +1344,10 @@ fn latest_recent_and_unsettled_tool_messages_read_only_rows_after_the_completed_
         ids(&service.unsettled_tool_messages(&id()).unwrap()),
         named(&[6, 9])
     );
-    assert!(service.context(&id()).is_err());
+    assert_eq!(
+        ids(&service.context(&id()).unwrap()),
+        named(&[3, 4, 6, 8, 9, 10, 11])
+    );
 
     store
         .submit(|tx| {
@@ -974,8 +1360,11 @@ fn latest_recent_and_unsettled_tool_messages_read_only_rows_after_the_completed_
         .wait()
         .unwrap();
     let recent = ids(&service.recent(&id(), 100).unwrap());
-    assert_eq!(recent, ids(&service.context(&id()).unwrap()));
-    assert_eq!(recent, named(&[3, 4, 6, 8, 9, 10, 11]));
+    assert_eq!(recent, named(&[0, 1, 2, 3, 4, 6, 8, 9, 10, 11]));
+    assert_eq!(
+        ids(&service.context(&id()).unwrap()),
+        named(&[3, 4, 6, 8, 9, 10, 11])
+    );
 }
 
 #[compio::test]
@@ -997,7 +1386,7 @@ async fn observation_state_skips_unrelated_corrupt_payloads_and_ignores_untruste
     let observed = service.observation_state(&id()).unwrap();
     assert_eq!(observed.present, vec![Source::SessionState]);
     assert!(observed.latest.is_empty());
-    assert!(service.model_history(&id()).is_err());
+    assert!(!format!("{:?}", service.model_history(&id()).unwrap()).contains("msg_corrupt"));
 }
 
 #[compio::test]
@@ -1209,39 +1598,6 @@ fn retained_rows(store: &Store, session: &str, through: i64) -> Vec<String> {
     .collect()
 }
 
-fn checkpoint_head(
-    message: &session_message::Info,
-    checkpoint: &history_pruning::Checkpoint,
-) -> bool {
-    let session_message::Info::Synthetic(synthetic) = message else {
-        return false;
-    };
-    let digest = checkpoint.manifest_digest.to_utf8().unwrap();
-    let marker = synthetic
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get(&"compactionCheckpoint".into()));
-    synthetic.id.as_lossless().as_str() == Some(format!("msg_compaction_{digest}").as_str())
-        && synthetic
-            .description
-            .as_ref()
-            .and_then(|value| value.as_str())
-            == Some("Compaction checkpoint")
-        && synthetic
-            .text
-            .to_utf8()
-            .unwrap()
-            .contains(checkpoint::SUMMARY)
-        && marker
-            == Some(
-                &parse_json(&format!(
-                    r#"{{"manifestDigest":"{digest}","through":{}}}"#,
-                    checkpoint.through
-                ))
-                .unwrap(),
-            )
-}
-
 fn paged(service: &Service, session: &session::Id, limit: usize) -> Vec<session_message::Info> {
     let mut pages = Vec::new();
     let mut before = None;
@@ -1257,13 +1613,19 @@ fn paged(service: &Service, session: &session::Id, limit: usize) -> Vec<session_
         pages.insert(0, page.messages);
         match page.before {
             Some(cursor) => before = Some(cursor),
-            None => return pages.into_iter().flatten().collect(),
+            None => {
+                return pages
+                    .into_iter()
+                    .flatten()
+                    .map(|message| (*message).clone())
+                    .collect();
+            }
         }
     }
 }
 
 #[compio::test]
-async fn ended_local_checkpoint_defines_canonical_retained_floor() {
+async fn a_completed_summary_starts_the_model_context_and_hides_no_message() {
     let store = support::store();
     let client = store.client();
     let service = Service::new(client.clone());
@@ -1273,9 +1635,8 @@ async fn ended_local_checkpoint_defines_canonical_retained_floor() {
         .unwrap()
         .unwrap();
     assert_eq!(found.through, scenario.through);
-    assert_eq!(found.job.to_utf8().unwrap(), scenario.job);
     assert_eq!(found.text.as_str(), Some(checkpoint::SUMMARY));
-    assert_eq!(found.ended, 1_000);
+    assert_eq!(found.activated, 1_000);
 
     let latest = |type_: &str| {
         service
@@ -1286,7 +1647,8 @@ async fn ended_local_checkpoint_defines_canonical_retained_floor() {
     assert_eq!(latest("user"), Some(scenario.ids.tail_user.clone()));
     assert_eq!(latest("assistant"), Some(scenario.ids.failed_tail.clone()));
     let retained = retained_rows(&store, "ses_main", scenario.through);
-    assert_eq!(ids(&service.recent(session, 100).unwrap()), retained);
+    let all = retained_rows(&store, "ses_main", -1);
+    assert_eq!(ids(&service.recent(session, 1_000).unwrap()), all);
     for covered in [
         &scenario.ids.first_user,
         &scenario.ids.fork_target,
@@ -1294,6 +1656,7 @@ async fn ended_local_checkpoint_defines_canonical_retained_floor() {
         &scenario.ids.boundary,
     ] {
         assert!(!retained.contains(covered));
+        assert!(all.contains(covered));
     }
     assert!(service.unsettled_tool_messages(session).unwrap().is_empty());
     let context = service.context(session).unwrap();
@@ -1306,102 +1669,7 @@ async fn ended_local_checkpoint_defines_canonical_retained_floor() {
 }
 
 #[compio::test]
-async fn completed_checkpoint_retires_prepared_bodies_but_preserves_canonical_rows() {
-    use ycoding_store::{
-        TableSpec,
-        session::{TranscriptBodyTable, TranscriptRetirementTable, transcript, transcript_row_key},
-    };
-
-    let store = support::store();
-    let client = store.client();
-    let service = Service::new(client.clone());
-    let (changed, changes) = async_channel::bounded(1);
-    let _observation = client.observe_commits(move |tables| {
-        if tables.contains(&TranscriptRetirementTable::NAME) {
-            let _ = changed.try_send(());
-        }
-        true
-    });
-    let scenario = checkpoint::scenario(&client, &service, "ses_retired_display", 1_000).await;
-    let owner = scenario.session.as_lossless();
-    let primary = tuple_key(&[KeyPart::String(owner)]);
-    for _ in 0..8 {
-        if store
-            .snapshot()
-            .unwrap()
-            .get::<TranscriptRetirementTable>(&primary)
-            .unwrap()
-            .is_none()
-        {
-            break;
-        }
-        compio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-    }
-    let snapshot = store.snapshot().unwrap();
-    assert!(
-        snapshot
-            .get::<TranscriptRetirementTable>(&primary)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        snapshot
-            .get::<TranscriptBodyTable>(&transcript_row_key(
-                owner,
-                transcript::MESSAGE,
-                scenario.through
-            ))
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        snapshot
-            .get::<MessageTable>(&checkpoint::key(&scenario.ids.boundary))
-            .unwrap()
-            .is_some()
-    );
-    drop(snapshot);
-    let transcript = service.transcript(&scenario.session).unwrap();
-    assert!(message_id(&transcript[0]).starts_with("msg_compaction_"));
-    assert!(ids(&transcript).contains(&scenario.ids.tail_user));
-    assert!(!ids(&transcript).contains(&scenario.ids.boundary));
-
-    let boundary = scenario.ids.boundary.clone();
-    client
-        .submit(move |tx| {
-            let mut row = tx
-                .get::<MessageTable>(&checkpoint::key(&boundary))?
-                .unwrap();
-            let JsonValue::Object(data) = &mut row.data else {
-                panic!()
-            };
-            data.insert("finish".into(), JsonValue::String("length".into()));
-            MessageTable::put(tx, &row)
-        })
-        .unwrap()
-        .await
-        .unwrap();
-    let read = client.read_statement(1000);
-    let restored = ycoding_core::session::history::transcript(
-        &read.client().snapshot().unwrap(),
-        &scenario.session,
-    )
-    .unwrap();
-    assert_eq!(message_id(&restored[0]), scenario.ids.first_user);
-    assert!(ids(&restored).contains(&scenario.ids.boundary));
-    assert!(
-        !ids(&restored)
-            .iter()
-            .any(|id| id.starts_with("msg_compaction_"))
-    );
-    assert_eq!(read.usage().tables.get(MessageTable::NAME), None);
-}
-
-#[compio::test]
-async fn failed_remote_unended_and_changed_checkpoints_keep_the_full_canonical_history() {
+async fn failed_remote_and_changed_checkpoints_keep_the_full_canonical_history() {
     let store = support::store();
     let client = store.client();
     let service = Service::new(client.clone());
@@ -1447,24 +1715,6 @@ async fn failed_remote_unended_and_changed_checkpoints_keep_the_full_canonical_h
         full(name, &first);
     }
 
-    let unended = checkpoint::scenario(&client, &service, "ses_unended", 1).await;
-    let job = unended.job.clone();
-    client
-        .submit(move |tx| {
-            let mut row = tx
-                .get::<ycoding_store::session::JobTable>(&checkpoint::key(&job))?
-                .unwrap();
-            row.status = "failed".into();
-            row.manifest_digest = None;
-            row.error_code = Some("provider_failed".into());
-            row.error_message = Some("Provider failed".into());
-            ycoding_store::session::JobTable::put(tx, &row)
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
-    full("ses_unended", &unended.ids.first_user);
-
     let changed = checkpoint::scenario(&client, &service, "ses_changed", 1).await;
     let boundary = changed.ids.boundary.clone();
     client
@@ -1485,7 +1735,7 @@ async fn failed_remote_unended_and_changed_checkpoints_keep_the_full_canonical_h
 }
 
 #[compio::test]
-async fn projected_ended_event_advances_notices_without_creating_a_checkpoint() {
+async fn a_compaction_removes_no_earlier_instruction_notice() {
     let store = support::store();
     let client = store.client();
     let service = Service::new(client.clone());
@@ -1514,49 +1764,39 @@ async fn projected_ended_event_advances_notices_without_creating_a_checkpoint() 
     .await;
     let transcript = service.transcript(&checkpoint::id(name)).unwrap();
     assert_eq!(message_id(&transcript[0]), first);
-    assert_eq!(transcript.len(), 2);
-    assert!(
-        matches!(&transcript[1], session_message::Info::System(system) if system.text.as_str() == Some("Instructions updated: core/after"))
+    let notices = transcript[1..]
+        .iter()
+        .map(|message| match message {
+            session_message::Info::System(system) => system.text.to_utf8().unwrap(),
+            other => panic!("unexpected message {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        notices,
+        [
+            "Instructions updated: core/before",
+            "Instructions updated: core/after"
+        ]
     );
 }
 
 #[compio::test]
-async fn oldest_snapshot_and_transcript_start_with_checkpoint() {
+async fn the_transcript_of_a_compacted_session_starts_with_its_first_message() {
     let store = support::store();
     let client = store.client();
     let service = Service::new(client.clone());
     let scenario = checkpoint::scenario(&client, &service, "ses_main", 1_000).await;
     let session = &scenario.session;
-    let found = history_pruning::checkpoint(&store.snapshot().unwrap(), session)
-        .unwrap()
-        .unwrap();
-    let retained = retained_rows(&store, "ses_main", scenario.through);
-
     let transcript = service.transcript(session).unwrap();
-    assert!(checkpoint_head(&transcript[0], &found));
-    assert_eq!(ids(&transcript[1..]), retained);
+    assert_eq!(message_id(&transcript[0]), scenario.ids.first_user);
+    assert_eq!(ids(&transcript), retained_rows(&store, "ses_main", -1));
     for limit in [1, 2, 3, 200] {
         assert_eq!(paged(&service, session, limit), transcript, "limit {limit}");
     }
-    let newest = service
-        .snapshot(
-            session,
-            2,
-            None,
-            &ycoding_core::generation_activity::Service::new(0, 0),
-        )
-        .unwrap();
-    assert!(newest.before.is_some());
-    assert!(
-        newest
-            .messages
-            .iter()
-            .all(|message| !checkpoint_head(message, &found))
-    );
 }
 
 #[compio::test]
-async fn checkpoint_cursors_limits_and_instruction_notices_do_not_leak_covered_rows() {
+async fn cursors_and_instruction_notices_cross_a_summary_without_a_gap() {
     let store = support::store();
     let client = store.client();
     let service = Service::new(client.clone());
@@ -1583,54 +1823,24 @@ async fn checkpoint_cursors_limits_and_instruction_notices_do_not_leak_covered_r
         .await;
     }
     let session = &scenario.session;
-    let found = history_pruning::checkpoint(&store.snapshot().unwrap(), session)
-        .unwrap()
-        .unwrap();
     let text = |message: &session_message::Info| match message {
         session_message::Info::System(system) => system.text.to_utf8().unwrap(),
         _ => String::new(),
     };
-    let through = scenario.through;
-    let owner = session.as_lossless().clone();
-    client
-        .submit(move |tx| {
-            let prefix = tuple_key(&[
-                KeyPart::String(&owner),
-                KeyPart::String(&"session.instructions.updated.2".into()),
-            ]);
-            let upper = tuple_key(&[
-                KeyPart::String(&owner),
-                KeyPart::String(&"session.instructions.updated.2".into()),
-                KeyPart::I64(through),
-            ]);
-            let rows = tx.index_range::<EventTable>(
-                "event_aggregate_type_seq_idx",
-                ycoding_store::IndexQuery {
-                    lower: std::ops::Bound::Unbounded,
-                    upper: std::ops::Bound::Included(&upper),
-                    prefix: Some(&prefix),
-                    order: ycoding_store::IndexOrder::Ascending,
-                    after: None,
-                    limit: 10,
-                },
-            )?;
-            for row in rows {
-                let mut event = row.record;
-                event.data = JsonValue::String("covered instruction payload".into());
-                EventTable::put(tx, &event)?;
-            }
-            Ok(())
-        })
-        .unwrap()
-        .await
-        .unwrap();
     let transcript = service.transcript(session).unwrap();
     let notices = transcript
         .iter()
         .map(text)
         .filter(|text| text.starts_with("Instructions updated"))
         .collect::<Vec<_>>();
-    assert_eq!(notices, vec!["Instructions updated: core/after"; 2]);
+    assert_eq!(
+        notices,
+        [
+            "Instructions updated: core/before",
+            "Instructions updated: core/after",
+            "Instructions updated: core/after",
+        ]
+    );
     assert_eq!(
         text(transcript.last().unwrap()),
         "Instructions updated: core/after"
@@ -1641,7 +1851,7 @@ async fn checkpoint_cursors_limits_and_instruction_notices_do_not_leak_covered_r
         .snapshot_staged_async(session, 100, None, &activity)
         .await
         .unwrap();
-    assert_eq!(staged.messages, transcript);
+    assert!(staged.messages.iter().map(AsRef::as_ref).eq(&transcript));
     assert_eq!(
         staged,
         service.snapshot(session, 100, None, &activity).unwrap()
@@ -1658,9 +1868,12 @@ async fn checkpoint_cursors_limits_and_instruction_notices_do_not_leak_covered_r
             &ycoding_core::generation_activity::Service::new(0, 0),
         )
         .unwrap();
-    assert_eq!(at_floor.messages.len(), 1);
-    assert!(checkpoint_head(&at_floor.messages[0], &found));
-    assert!(at_floor.before.is_none());
+    assert_eq!(at_floor.messages.len(), 2);
+    assert_eq!(
+        message_id(at_floor.messages.last().unwrap()),
+        scenario.ids.boundary
+    );
+    assert!(at_floor.before.is_some());
     let covered = service
         .snapshot(
             session,

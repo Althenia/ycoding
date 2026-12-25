@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use ycoding_core::session::{
     index::Live,
     pending::Promotion,
@@ -346,15 +353,17 @@ async fn failed_dispatch_with_installed_execution_replays_without_waking_again()
     };
     const CHILD: &str = "YCODING_VOICE_WAKE_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .env(CHILD, "1")
-            .args([
-                "--exact",
-                "failed_dispatch_with_installed_execution_replays_without_waking_again",
-                "--nocapture",
-            ])
-            .status()
-            .unwrap();
+        let result = child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "failed_dispatch_with_installed_execution_replays_without_waking_again",
+                    "--nocapture",
+                ]),
+            None,
+        )
+        .unwrap();
         assert!(result.success());
         return;
     }

@@ -168,9 +168,9 @@ describe("palette availability", () => {
     expect(running).not.toContain("session.approval.yolo")
   })
 
-  test("a managed subagent view offers only interrupt among Session actions", () => {
+  test("a managed subagent view offers only interrupt and find among Session actions", () => {
     const child = paletteActions({ ...base, session: { ...base.session!, running: true, managedChild: true } })
-    expect(child.filter((action) => ["Session", "Commands", "Skills"].includes(action.group)).map((action) => action.id)).toEqual(["session.interrupt"])
+    expect(child.filter((action) => ["Session", "Commands", "Skills"].includes(action.group)).map((action) => action.id)).toEqual(["session.interrupt", "session.find"])
   })
 
   test("without a connection no Session action is offered, yet navigation and settings remain", () => {

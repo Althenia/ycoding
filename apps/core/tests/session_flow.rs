@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use std::sync::Arc;
 use ycoding_core::session::{
     run_coordinator::{Coordinator, InterruptReason},
@@ -704,15 +711,17 @@ async fn worker(mode: &str, root: &Root, endpoint: &str, marker: &std::path::Pat
         marker.to_path_buf(),
     );
     ycoding_core::exec::spawn_blocking(move || {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "flow_worker", "--ignored"])
-            .env("YCODING_FLOW_MODE", mode)
-            .env("YCODING_FLOW_ROOT", directory)
-            .env("YCODING_FLOW_ENDPOINT", endpoint)
-            .env("YCODING_FLOW_MARKER", marker)
-            .status()
-            .unwrap()
-            .code()
+        child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "flow_worker", "--ignored"])
+                .env("YCODING_FLOW_MODE", mode)
+                .env("YCODING_FLOW_ROOT", directory)
+                .env("YCODING_FLOW_ENDPOINT", endpoint)
+                .env("YCODING_FLOW_MARKER", marker),
+            None,
+        )
+        .unwrap()
+        .code()
     })
     .await
     .unwrap()

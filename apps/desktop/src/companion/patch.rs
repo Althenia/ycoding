@@ -91,7 +91,11 @@ pub(crate) fn parse(input: &str) -> Option<Patch<'_>> {
         }
         if line.starts_with("diff --git ")
             || line.starts_with("index ")
-            || complete && (line.starts_with("--- ") || line.starts_with("+++ "))
+            || complete
+                && (line.starts_with("--- ")
+                    || line.starts_with("+++ ")
+                    || line.starts_with("Index: ")
+                    || line.starts_with("==="))
         {
             if !complete {
                 return None;
@@ -147,6 +151,26 @@ pub(crate) fn parse(input: &str) -> Option<Patch<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patches_of_one_file_joined_in_order_keep_every_changed_line() {
+        let rule = "===================================================================";
+        let joined = format!(
+            "Index: CHANGELOG.md\n{rule}\n--- CHANGELOG.md\n+++ CHANGELOG.md\n@@ -0,0 +1,1 @@\n+first entry\nIndex: CHANGELOG.md\n{rule}\n--- CHANGELOG.md\n+++ CHANGELOG.md\n@@ -1,1 +1,2 @@\n first entry\n+second entry\n"
+        );
+        let patch = parse(&joined).expect("joined patches keep their numbered view");
+        let added = patch
+            .unified
+            .iter()
+            .filter_map(|row| match row {
+                Row::Line {
+                    new: Some(cell), ..
+                } if cell.kind == Kind::Added => Some((cell.number, cell.text)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(added, [(1, "first entry"), (2, "second entry")]);
+    }
 
     #[test]
     fn captured_patch_projects_numbered_split_and_unified_rows_and_keeps_fallbacks() {

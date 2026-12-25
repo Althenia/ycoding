@@ -132,7 +132,7 @@ export function FocusActivity(props: { readonly onOpenSession: (sessionID: strin
           <Show when={!props.running}><Collapsible id={body} open={open()}><Show when={open()}><ShellOutput shell={shell()} close={close} /></Show></Collapsible></Show>
         </section>
       }}</For>
-      <Show when={team()?.shellTruncated}><p class="focus-row">More shells may be available.</p></Show>
+      <Show when={props.running ? team()?.shellRunningTruncated ?? team()?.shellTruncated : team()?.shellTruncated}><p class="focus-row">More shells may be available.</p></Show>
     </Show>
     <Show when={!props.running}>
       <h3 class="focus-meta">Child sessions</h3>

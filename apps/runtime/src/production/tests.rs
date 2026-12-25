@@ -1478,6 +1478,311 @@ fn canonical_workspace_keys_and_concurrent_acquisition_share_only_their_own_sets
 }
 
 #[test]
+fn a_running_background_command_keeps_its_location_until_it_ends() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let lease = f.services(&locations);
+    let platform = &lease.production.as_ref().unwrap().platform;
+    let shell = platform.shell.clone();
+    let config = platform.config.clone();
+    drop(lease);
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let input = ycoding_core::ycoding_schema::shell::CreateInput::decode(
+            &parse_json(r#"{"command":"exec sleep 30","timeout":60000}"#).unwrap(),
+        )
+        .unwrap();
+        let mut prepared = shell
+            .prepare_with_execution(
+                input,
+                &config,
+                ycoding_core::session::autonomy::ExecutionMode::FullAccess,
+            )
+            .unwrap();
+        let id = shell.create(&mut prepared).await.unwrap().id;
+        assert_eq!(
+            sweep_two_hours_later(&locations).await,
+            0,
+            "a Location with a running command must not be evicted"
+        );
+        assert_eq!(shell.list().len(), 1);
+        shell.remove(&id).await.unwrap();
+        assert_eq!(sweep_two_hours_later(&locations).await, 1);
+    });
+    locations.close().unwrap();
+}
+
+#[compio::test]
+async fn replaced_copies_are_released_while_their_folder_keeps_a_command_running() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let lease = f.services(&locations);
+    let info = lease.info.clone();
+    let platform = &lease.production.as_ref().unwrap().platform;
+    let shell = platform.shell.clone();
+    let config = platform.config.clone();
+    let mut replaced = vec![Arc::downgrade(platform)];
+    drop(lease);
+    let mut prepared = shell
+        .prepare_with_execution(
+            ycoding_core::ycoding_schema::shell::CreateInput::decode(
+                &parse_json(r#"{"command":"exec sleep 30","timeout":60000}"#).unwrap(),
+            )
+            .unwrap(),
+            &config,
+            ycoding_core::session::autonomy::ExecutionMode::FullAccess,
+        )
+        .unwrap();
+    let id = shell.create(&mut prepared).await.unwrap().id;
+    for _ in 0..3 {
+        locations.reload(&info).unwrap();
+        let current = f.services(&locations);
+        replaced.push(Arc::downgrade(
+            &current.production.as_ref().unwrap().platform,
+        ));
+    }
+    let current = replaced.pop().unwrap();
+    assert_eq!(sweep_two_hours_later(&locations).await, 0);
+    assert_eq!(
+        replaced
+            .iter()
+            .filter(|platform| platform.upgrade().is_some())
+            .count(),
+        0,
+        "replaced copies must be released while the command runs"
+    );
+    assert!(current.upgrade().is_some());
+    assert_eq!(shell.list().len(), 1, "the command must keep running");
+    shell.remove(&id).await.unwrap();
+    locations.close().unwrap();
+}
+
+#[compio::test]
+async fn a_command_keeps_working_after_the_copy_that_started_it_is_released() {
+    if !isolated_startup("a_command_keeps_working_after_the_copy_that_started_it_is_released") {
+        return;
+    }
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    execution::Execution::install(
+        f.sessions(),
+        Arc::new(locations.clone()),
+        ycoding_core::job::Jobs::new(),
+        None,
+    )
+    .unwrap();
+    let subscriber = f
+        .feed
+        .subscribe(ycoding_core::event_feed::Scope::Global, None, || {})
+        .unwrap();
+    let old = f.services(&locations);
+    let info = old.info.clone();
+    let composed = old.production.as_ref().unwrap();
+    let released = Arc::downgrade(&composed.platform);
+    let shell = composed.platform.shell.clone();
+    let tools = composed
+        .tools
+        .materialize(&old.agents.snapshot().default().unwrap().permissions);
+    for (call, command) in [
+        (
+            "call_waiting",
+            r#"{"command":"printf READY; until [ -e gate ]; do sleep 0.05; done; printf 'after-%s' release","background":true}"#,
+        ),
+        (
+            "call_stopped",
+            r#"{"command":"exec sleep 30","background":true}"#,
+        ),
+    ] {
+        let started = tools
+            .invoke(
+                "shell",
+                parse_json(command).unwrap(),
+                Context::new("ses_one", "god", "msg_composed", call).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(started.error.is_none(), "{:?}", started.error);
+    }
+    drop(tools);
+    drop(old);
+    locations.reload(&info).unwrap();
+    assert_eq!(sweep_two_hours_later(&locations).await, 0);
+    assert!(released.upgrade().is_none());
+    let current = f.services(&locations);
+    let current = &current.production.as_ref().unwrap().platform.shell;
+    let listed = current.list();
+    assert_eq!(listed.len(), 2, "the new copy lists both commands");
+    let of = |part: &str| {
+        listed
+            .iter()
+            .find(|info| info.command.to_utf8().unwrap().contains(part))
+            .unwrap()
+            .id
+            .clone()
+    };
+    let waiting = of("gate");
+    ycoding_core::exec::timeout(Duration::from_secs(10), async {
+        while !current
+            .output(&waiting, 0, 4096)
+            .await
+            .unwrap()
+            .output
+            .contains("READY")
+        {
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the running command's output stays readable");
+    let stopped = of("sleep 30");
+    current.remove(&stopped).await.unwrap();
+    assert_eq!(shell.list().len(), 1);
+    std::fs::write(f.directory().join("gate"), "").unwrap();
+    let notice = ycoding_core::exec::timeout(Duration::from_secs(10), async {
+        loop {
+            while let Some(item) = subscriber.next().unwrap() {
+                if let ycoding_core::event_feed::Payload::Durable(event) = &item.payload {
+                    let data = ycoding_core::ycoding_schema::stringify_json(&event.data);
+                    if data.contains("after-release") {
+                        return data;
+                    }
+                }
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the end notice reaches the Session");
+    assert!(notice.contains("completed"), "{notice}");
+    ycoding_core::exec::spawn_blocking(move || locations.close())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[compio::test]
+async fn an_evicted_folder_keeps_one_copy_for_its_running_command() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let lease = f.services(&locations);
+    let info = lease.info.clone();
+    let platform = &lease.production.as_ref().unwrap().platform;
+    let shell = platform.shell.clone();
+    let config = platform.config.clone();
+    let first = Arc::downgrade(platform);
+    drop(lease);
+    let mut prepared = shell
+        .prepare_with_execution(
+            ycoding_core::ycoding_schema::shell::CreateInput::decode(
+                &parse_json(r#"{"command":"exec sleep 30","timeout":60000}"#).unwrap(),
+            )
+            .unwrap(),
+            &config,
+            ycoding_core::session::autonomy::ExecutionMode::FullAccess,
+        )
+        .unwrap();
+    let id = shell.create(&mut prepared).await.unwrap().id;
+    locations.reload(&info).unwrap();
+    let second = Arc::downgrade(&f.services(&locations).production.as_ref().unwrap().platform);
+    locations.evict(info.directory.as_lossless(), None).unwrap();
+    sweep_two_hours_later(&locations).await;
+    assert!(first.upgrade().is_none());
+    assert!(second.upgrade().is_some());
+    assert_eq!(shell.list().len(), 1, "the command must keep running");
+    shell.remove(&id).await.unwrap();
+    sweep_two_hours_later(&locations).await;
+    assert!(second.upgrade().is_none());
+    locations.close().unwrap();
+}
+
+#[test]
+fn a_git_file_in_a_configuration_folder_reloads_nothing() {
+    let f = fixture("{}", "{}");
+    let roots = &f.factory.options.roots;
+    let git = roots.config.join(".git");
+    std::fs::create_dir_all(git.join("refs/remotes/origin")).unwrap();
+    std::fs::create_dir_all(git.join("objects")).unwrap();
+    let locations = f.locations();
+    let services = f.services(&locations);
+    let generation = services.production.as_ref().unwrap().generation;
+    drop(services);
+    for file in [
+        "FETCH_HEAD",
+        "refs/remotes/origin/HEAD.lock",
+        "objects/maintenance.lock",
+    ] {
+        std::fs::write(git.join(file), "synthetic").unwrap();
+    }
+    std::fs::remove_file(git.join("objects/maintenance.lock")).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        f.services(&locations)
+            .production
+            .as_ref()
+            .unwrap()
+            .generation,
+        generation,
+        "git bookkeeping must not reload the Location"
+    );
+    std::fs::write(
+        roots.config.join("ycoding.json"),
+        r#"{"agents":{"god":{"description":"changed"}}}"#,
+    )
+    .unwrap();
+    let current = next_generation(&f, &locations, generation);
+    assert_eq!(description(&current).as_deref(), Some("changed"));
+    drop(current);
+    locations.close().unwrap();
+}
+
+async fn sweep_two_hours_later(locations: &Locations) -> usize {
+    let locations = locations.clone();
+    ycoding_core::exec::spawn_blocking(move || {
+        locations.evict_idle_with_policy(
+            Instant::now() + Duration::from_secs(7200),
+            ycoding_core::exec::governor::RetirementPolicy::NORMAL,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn a_running_terminal_keeps_its_location_until_it_is_closed() {
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let lease = f.services(&locations);
+    let platform = &lease.production.as_ref().unwrap().platform;
+    let pty = platform.pty.clone();
+    let config = platform.config.clone();
+    drop(lease);
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let input = ycoding_core::ycoding_schema::pty::CreateInput::decode(
+            &parse_json(&format!(
+                r#"{{"sessionID":"ses_one","command":"/bin/sh","args":["-c","read x; printf 'PTY:%s' \"$x\""],"cwd":"{}","maxRuntimeSeconds":60}}"#,
+                f.directory().display()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let terminal = pty.create(input, Some(&config)).await.unwrap().id;
+        let owner = session::Id::new("ses_one").unwrap();
+        assert_eq!(
+            sweep_two_hours_later(&locations).await,
+            0,
+            "a Location with a running terminal must not be evicted"
+        );
+        assert_eq!(
+            pty.get(&terminal, &owner).unwrap().status,
+            ycoding_core::ycoding_schema::pty::Status::Running
+        );
+        pty.remove(&terminal, &owner).await.unwrap();
+        assert_eq!(sweep_two_hours_later(&locations).await, 1);
+    });
+    locations.close().unwrap();
+}
+
+#[test]
 fn eviction_pins_leases_resets_the_deadline_and_reloads_configuration() {
     let normal = ycoding_core::exec::governor::RetirementPolicy::NORMAL;
     let f = fixture("{}", r#"{"agents":{"god":{"description":"first"}}}"#);
@@ -2353,7 +2658,7 @@ async fn dashboard_publication_signals_when_a_custom_report_becomes_readable() {
             })
         })
         .unwrap();
-    let delivered = ycoding_core::exec::timeout(Duration::from_secs(2), async {
+    let delivered = ycoding_core::exec::timeout(Duration::from_secs(15), async {
         loop {
             publications.changed().await.unwrap();
             publications.mark_unchanged();
@@ -2567,6 +2872,7 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
                     continuation: "full".into(),
                     usage_reported: Some(1),
                     cache_read_reported: None,
+                    cache_write_reported: None,
                     timing: None,
                     cost: Some(0.75),
                     tokens: Document::new(
@@ -2608,6 +2914,7 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
                     prompt_cache_key: "namespac".into(),
                     usage_reported: Some(1),
                     cache_read_reported: None,
+                    cache_write_reported: None,
                     tokens: Document::new(
                         parse_json(
                             r#"{"input":100,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}"#,

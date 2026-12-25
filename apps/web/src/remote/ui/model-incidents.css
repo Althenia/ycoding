@@ -66,6 +66,7 @@
   .incidents__table, .incidents__table tbody, .incidents__table caption { display: block; }
   .incidents__table tbody tr[data-incident-row] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--yc-space-1) var(--yc-space-3); padding: var(--yc-space-2) var(--yc-space-3); border-radius: var(--yc-radius-card); text-align: start; }
   .incidents__table tbody tr[data-incident-row] > * { display: block; min-inline-size: 0; padding: 0; border: 0; text-align: start; white-space: normal; overflow-wrap: anywhere; font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); color: var(--yc-ink-secondary); }
+  .incidents .incidents__table tbody tr[data-incident-row] > * { background: transparent; }
   .incidents__table tbody tr[data-incident-row] > th[data-label="Model"] { order: 1; flex: 1 1 calc(100% - var(--yc-hit-min) - var(--yc-space-3) - 1px); color: var(--yc-ink); font-weight: var(--yc-weight-semibold); }
   .incidents__table tbody tr[data-incident-row] > td:last-child { order: 2; flex: none; }
   .incidents__table tbody tr[data-incident-row] > td[data-label="Agent"] { order: 3; flex-basis: 100%; }

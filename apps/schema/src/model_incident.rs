@@ -109,6 +109,7 @@ pub struct Item {
     pub profile: Option<model::ProfileName>,
     pub target: Option<model::Ref>,
     pub decided_by: Option<DecidedBy>,
+    pub retry: Option<Retry>,
 }
 impl DomainDecode for Item {
     fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
@@ -124,6 +125,7 @@ impl DomainDecode for Item {
             profile: object.optional("profile")?,
             target: object.optional("target")?,
             decided_by: object.optional("decidedBy")?,
+            retry: object.optional("retry")?,
         })
     }
 }
@@ -140,9 +142,15 @@ impl DomainEncode for Item {
             .optional("profile", &self.profile)
             .optional("target", &self.target)
             .optional("decidedBy", &self.decided_by)
+            .optional("retry", &self.retry)
             .finish()
     }
 }
+
+crate::schema::record_type!(Retry {
+    session_id: crate::session_id::SessionId => "sessionID",
+    request_id: crate::guardrail::RequestId => "requestID",
+} {});
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recent {

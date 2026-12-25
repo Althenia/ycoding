@@ -238,6 +238,8 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
     if (request.operation === "session.status") return { ok: true, value: { running: [], attention: [] } }
     if (request.operation === "session.scenario.list") return { ok: true, value: { data: { blocks: [], truncated: false } } }
     if (request.operation === "meeting.capabilities") return { ok: true, value: { enabled: false, configured: false, providers: [], default_provider: "google", default_model: "fixture-voice-model", default_voice: "fixture-voice", voice_enabled: false, voice_configured: false } }
+    if (request.operation === "session.interaction.detail") return { ok: true, value: { data: {} } }
+    if (request.operation === "agent.settings.get") return { ok: true, value: { data: { defaultAgent: "god", skills: true, memory: true, runtime: "shared" } } }
     if (request.operation === "monitoring.get") return { ok: false, code: "unknown_operation", message: "Monitoring is not reported by this fixture" }
     if (request.operation === "keepAwake.get") return { ok: true, value: { data: { state: "unsupported" } } }
     if (request.operation === "coordination.settings") return { ok: true, value: { data: { enabled: false, categories: [] } } }

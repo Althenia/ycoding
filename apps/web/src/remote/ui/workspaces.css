@@ -230,6 +230,9 @@
 .workspaces-page .workspace-nav__list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  max-block-size: clamp(8rem, 27dvh, 24rem);
+  overflow-y: auto;
   gap: 0;
   margin: 0;
   padding: 0;
@@ -561,3 +564,8 @@
     transition: none;
   }
 }
+.workspaces-rail > .preferences__more { margin-block-start: 0; }
+@media (max-width: 767px) {
+  .workspaces-page .workspace-nav__list { max-block-size: clamp(6rem, 18dvh, 12rem); }
+}
+.workspaces-rail > .preferences__more > summary { border-block-start: 0; padding-inline: var(--yc-space-4); }

@@ -74,3 +74,11 @@ test("Screen 86 SwarmBoard keeps owner and task session identities distinct when
   expect(html).toContain('aria-label="Open owner Architect"')
   expect(html).toContain('aria-label="Open session Iris"')
 })
+
+test("Screen 86 leads with lanes of title and owner and an Owners list; the rest is under More", () => {
+  const html = renderToString(() => <SwarmBoard view={() => view} onOpenSession={() => {}} />)
+  const lead = html.slice(0, html.indexOf("swarm-board__more"))
+  for (const text of ["Planned · 1", "Verify release", "Owners", 'aria-label="Open owner Nova"', "Build tests"]) expect(lead).toContain(text)
+  for (const text of ["Session ses_", "Dependencies:", "Hierarchy", "Handoffs"]) expect(lead).not.toContain(text)
+  for (const text of ["Dependencies:", "Hierarchy", "Handoffs", "Reviews"]) expect(html).toContain(text)
+})

@@ -89,6 +89,8 @@ export const participation = [
 
 export const textOf = (field?: LosslessString) => field && decodeLossless(field)
 export const phaseOf = (snapshot: MeetingSnapshot) => textOf(snapshot.phase) ?? "unknown"
+export const isCaptureMeeting = (snapshot: MeetingSnapshot) => !!textOf(snapshot.meetingId) && textOf(snapshot.mode) === "listen" && !textOf(snapshot.liveProvider)
+const activeMeeting = (snapshot: MeetingSnapshot) => inCall(phaseOf(snapshot)) || phaseOf(snapshot) === "leaving" || phaseOf(snapshot) === "ready" && isCaptureMeeting(snapshot)
 export const inCall = (phase: string) => ["joining", "waiting", "listening", "reconnecting"].includes(phase)
 export const canSpeak = (snapshot: MeetingSnapshot) => phaseOf(snapshot) === "listening" && snapshot.speakingEnabled && !snapshot.muted && !snapshot.speaking && !isPausedSnapshot(snapshot) && !isDisconnectedSnapshot(snapshot) &&
   ["active", "when-addressed"].includes(textOf(snapshot.mode) ?? "")
@@ -313,7 +315,7 @@ export function isDisconnectedSnapshot(snapshot: MeetingSnapshot): boolean {
 
 export function meetingPhaseKind(snapshot: MeetingSnapshot): "home" | "live" | "paused" | "lost" | "recap" {
   const phase = phaseOf(snapshot)
-  if (phase === "idle" || phase === "ready") return "home"
+  if (phase === "idle" || phase === "ready" && !isCaptureMeeting(snapshot)) return "home"
   if (phase === "left" || phase === "denied" || phase === "failed") return "recap"
   if (isDisconnectedSnapshot(snapshot)) return "lost"
   if (isPausedSnapshot(snapshot)) return "paused"
@@ -326,6 +328,11 @@ export function formatElapsedClock(ms?: bigint | number): string {
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
+}
+
+export const formatMeetingWhen = (value: string, timeZone?: string) => {
+  const time = new Date(value)
+  return Number.isNaN(time.getTime()) ? value : new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short", hourCycle: "h23", timeZone }).format(time)
 }
 
 export const formatSegmentStamp = (ms?: bigint | number) => formatElapsedClock(ms)
@@ -518,15 +525,17 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     reading = undefined
     previous?.abort.abort()
   }
-  const bind = (target: Room) => {
+  const bind = (target: Room, keepReopened = false) => {
     if (heldAgent(target.scope, target.workspaceID)) throw new Error("Retry the selected agent before opening this meeting.")
     if (room()?.scope.deviceID !== target.scope.deviceID || room()?.meetingID !== target.meetingID || room()?.sessionID !== target.sessionID || room()?.workspaceID !== target.workspaceID) {
       uncertain.clear()
       setHeldWork(undefined)
     }
     const owner = history()
-    if (owner) owner.recap++
-    setReopened(undefined)
+    if (!keepReopened) {
+      if (owner) owner.recap++
+      setReopened(undefined)
+    }
     renameEpoch++
     revision++
     cancelRead()
@@ -536,7 +545,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
   }
   const busy = async (run: () => Promise<void>) => {
     if (pending()) return false
-    const owner = revision
+    const owner = ++revision
     cancelRead()
     batch(() => { setPending(true); setError("") })
     return run().then(() => true, cause => {
@@ -564,7 +573,11 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     if (!owner || !same(owner.scope, connection())) throw new Error("Refresh the meeting before continuing.")
     const phase = phaseOf(owner.snapshot)
     if (readError() && action.operation !== "meeting.leave") throw new Error("Refresh the meeting before continuing.")
-    if (action.operation === "meeting.control" && (!inCall(phase) || action.input.action === "mode" && !validMode(action.input.mode))) throw new Error("Check the participant and mode before changing audio.")
+    if (isCaptureMeeting(owner.snapshot) && action.operation !== "meeting.leave") {
+      const allowed = phase === "reconnecting" ? ["retry"] : phase === "ready" || phase === "listening" ? ["pause", "resume"] : []
+      if (action.operation !== "meeting.control" || !allowed.includes(action.input.action)) throw new Error("This control is not available for the current capture.")
+    }
+    if (action.operation === "meeting.control" && (!activeMeeting(owner.snapshot) || phase === "leaving" || action.input.action === "mode" && !validMode(action.input.mode))) throw new Error("Check the participant and mode before changing audio.")
     if (action.operation === "meeting.control") {
       const paused = isPausedSnapshot(owner.snapshot)
       if (action.input.action === "pause" && paused || action.input.action === "resume" && !paused || action.input.action === "unmute" && paused)
@@ -614,7 +627,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
   })
   const start = (scope: QueryScope, workspaceID: string, setup: MeetingSetup, agent: string, join: Join | undefined, open: (id: string) => void) => busy(async () => {
     const bound = room()
-    if (bound?.scope.deviceID === scope.deviceID && bound.workspaceID === workspaceID && (inCall(phaseOf(bound.snapshot)) || phaseOf(bound.snapshot) === "leaving")) throw new Error("Return to the current meeting before starting another recording.")
+    if (bound?.scope.deviceID === scope.deviceID && bound.workspaceID === workspaceID && activeMeeting(bound.snapshot)) throw new Error("Return to the current meeting before starting another recording.")
     if (heldAgent(scope, workspaceID)) throw new Error("Retry the selected agent on the existing private Session.")
     if (![setup.live_provider, setup.live_model, setup.live_profile, setup.voice].every(value => value === undefined || validLabel(value))) throw new Error(labelIssue)
     if (join && !validJoin(join)) throw new Error("Check the Google Meet link or code and participation mode.")
@@ -628,7 +641,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     open(bind(target))
     if (join) await perform({ operation: "meeting.join", input: join })
   })
-  const refresh = (notes = false) => {
+  const readRoom = (notes: boolean, known?: MeetingSnapshot) => {
     const owner = room()
     const scope = connection()
     if (!owner || !scope || scope.deviceID !== owner.scope.deviceID || pending()) return Promise.resolve()
@@ -642,9 +655,11 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     reading = read
     const ownsRead = () => reading === read && read.revision === revision && same(scope, connection())
     const input = { meeting_id: owner.meetingID, ...(matching(scope) ? { include_transcript_channels: true } : {}) }
-    read.result = request(scope, owner.workspaceID, "meeting.snapshot", input, abort.signal).then(async result => {
+    const ended = isCaptureMeeting(owner.snapshot) && phaseOf(owner.snapshot) === "left"
+    const next = known ?? (ended ? owner.snapshot : undefined)
+    const status = next ? Promise.resolve(next) : request(scope, owner.workspaceID, "meeting.snapshot", input, abort.signal).then(result => writeWireMessage(MeetingSnapshotSchema, result))
+    read.result = status.then(async snapshot => {
       if (!ownsRead()) return
-      const snapshot = writeWireMessage(MeetingSnapshotSchema, result)
       update(owner, scope, snapshot)
       const current = room()
       if (!read.notes || !ownsRead() || !current || snapshot.revision < current.snapshot.revision) return
@@ -757,8 +772,35 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
       return undefined
     }
   }
+  const refresh = (notes = false) => readRoom(notes)
+  const follow = async (scope: QueryScope, workspaceID: string, signal?: AbortSignal) => {
+    if (pending() || !same(scope, connection()) || signal?.aborted) return
+    const owner = revision
+    const latest = await request(scope, workspaceID, "meeting.snapshot", matching(scope) ? { include_transcript_channels: true } : undefined, signal)
+      .then(value => writeWireMessage(MeetingSnapshotSchema, value))
+      .catch(() => undefined)
+    if (!latest || owner !== revision || pending() || !same(scope, connection()) || signal?.aborted) return
+    const bound = room()
+    const here = bound?.scope.deviceID === scope.deviceID && bound.workspaceID === workspaceID ? bound : undefined
+    const meetingID = textOf(latest.meetingId)
+    const sessionID = textOf(latest.sessionId)
+    if (here && here.meetingID === meetingID) {
+      if (activeMeeting(here.snapshot) || latest.revision !== here.snapshot.revision || !same(scope, here.scope) || readError()) await readRoom(true, latest)
+      return
+    }
+    if (here && (phaseOf(latest) === "idle" || isCaptureMeeting(here.snapshot) && ["left", "failed", "denied"].includes(phaseOf(latest)))) {
+      if (activeMeeting(here.snapshot)) {
+        cancelRead()
+        await readRoom(true, { ...here.snapshot, phase: encodeLossless("left"), muted: false, reason: undefined, partialTranscript: undefined })
+      } else if (isCaptureMeeting(here.snapshot) && (readError() || !same(scope, here.scope))) await readRoom(true)
+      return
+    }
+    if (!meetingID || !sessionID || !isSessionID(sessionID) || bound && !here && activeMeeting(bound.snapshot) || heldWork() || heldAgent(scope, workspaceID)) return
+    bind(identify(scope, workspaceID, latest), true)
+    await readRoom(true, latest)
+  }
   return {
-    room, recent, recentError, reopened, listRecent, openRecent, rename,
+    room, recent, recentError, reopened, listRecent, openRecent, rename, follow,
     historyMatches: (scope: QueryScope, workspaceID: string) => {
       const owner = history()
       return owner?.workspaceID === workspaceID && same(scope, owner.scope)

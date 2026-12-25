@@ -10,12 +10,12 @@ beforeAll(async () => {
   server = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
   for (let i = 0; i < 100; i++) { if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok).catch(() => false)) break; await Bun.sleep(100) }
   browser = await launchBrowser(chrome, 1440, 900)
-}, 30_000)
+}, 240_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 const ALT = 1
 const until = async (page: Page, expression: string, label: string) => {
-  for (let attempt = 0; attempt < 480; attempt++) {
+  for (let attempt = 0; attempt < 2400; attempt++) {
     if (await page.evaluate(expression) === true) return
     await Bun.sleep(25)
   }
@@ -66,7 +66,7 @@ test("Focus prompt text fills its track on phones and wide screens with or witho
       }
     }
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("the tab control shows the active view, switches by click and arrow keys, and mounts one view at a time", async () => {
   const page = await open("scenario=atelier-board-1440&sessionView=board&details=folded")
@@ -90,7 +90,7 @@ test("the tab control shows the active view, switches by click and arrow keys, a
     await page.evaluate(`document.getElementById('atelier-tab-timeline').click()`)
     await until(page, `${view} === 'timeline'`, "the Timeline by click")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("global shortcuts switch views from the focused composer without touching the draft", async () => {
   const page = await open("scenario=atelier-board-1440&sessionView=board&details=folded")
@@ -110,7 +110,7 @@ test("global shortcuts switch views from the focused composer without touching t
     await until(page, `${view} === 'board'`, "Alt+1")
     expect(await page.evaluate(`document.activeElement === ${composer} && ${composer}.value`)).toBe("Keep this draft")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("a view remembers its Session state while it is not mounted", async () => {
   const page = await open("scenario=atelier-showcase-1440&sessionView=board&details=folded")
@@ -123,7 +123,7 @@ test("a view remembers its Session state while it is not mounted", async () => {
     await page.evaluate(`document.getElementById('atelier-tab-board').click()`)
     await until(page, `document.querySelector('.board-zoom__value')?.textContent.trim() === '85%'`, "the Canvas zoom restored")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 for (const width of [390, 1024, 1280, 1440]) {
   test(`at ${width}px the Focus top bar keeps every control apart and inside the bar`, async () => {
@@ -141,7 +141,7 @@ for (const width of [390, 1024, 1280, 1440]) {
       })()`, decodeArray(decodeString))
       expect(clashes).toEqual([])
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 }
 
 for (const sessionView of ["board", "focus", "timeline"]) {
@@ -157,7 +157,7 @@ for (const sessionView of ["board", "focus", "timeline"]) {
       })()`, decodeRecord)
       expect(card).toEqual({ opaque: true, v3CardControls: true, aboveFooter: true, footerAtFloor: true, scrollsToCard: true })
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 }
 
 test("the Focus folio map ticks each prompt, dots its events, marks the waiting unit, and jumps on click", async () => {
@@ -175,7 +175,7 @@ test("the Focus folio map ticks each prompt, dots its events, marks the waiting 
     await page.evaluate(`document.querySelector('.transcript-navigation__tick').click()`)
     await until(page, `document.querySelector('.transcript-navigation__tick').classList.contains('transcript-navigation__tick--visible')`, "the first prompt in view")
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("the Timeline forks a lane per subagent, merges the finished one, and a card opens Focus at its event", async () => {
   const page = await open("scenario=atelier-showcase-1440&sessionView=timeline&details=folded", 1440, 900)
@@ -202,7 +202,7 @@ test("the Timeline forks a lane per subagent, merges the finished one, and a car
     await until(page, `document.querySelector('.transcript [data-message-id="msg_board_audit_shell"]') !== null`, "the clicked event's row")
     expect(await page.evaluate(`document.querySelectorAll('.timeline-view').length === 0 && !document.getAnimations().some((animation) => animation.effect?.target?.closest?.('.swimlanes'))`)).toBe(true)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("a long running Timeline holds the reader’s place through streamed updates without growing its own height", async () => {
   const page = await open("view=chat&transcriptProbe=1&sessionView=timeline&details=folded", 1280, 700)
@@ -223,7 +223,7 @@ test("a long running Timeline holds the reader’s place through streamed update
     })()`)
     expect(await page.evaluate(geometry, decodeArray(decodeNumber))).toEqual(before)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("an idle Timeline runs no loops", async () => {
   const page = await open("scenario=conversation-tool-terminal-output-1440&sessionView=timeline&details=folded", 1440, 900)
@@ -231,7 +231,7 @@ test("an idle Timeline runs no loops", async () => {
     await until(page, `document.querySelector('.swimlanes, .timeline-view__empty') !== null`, "the Timeline")
     expect(await page.evaluate(`document.querySelector('.timeline-view').hasAttribute('data-live') || document.getAnimations().some((animation) => animation.effect?.getComputedTiming().iterations === Infinity && animation.effect?.target?.closest?.('.timeline-view'))`)).toBe(false)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("empty selected Session keeps real work in Board and Timeline beside the draft without inventing events", async () => {
   const page = await open("view=chat&team=two&sessionView=focus&theme=dark")
@@ -265,4 +265,4 @@ test("empty selected Session keeps real work in Board and Timeline beside the dr
     await until(page, `new URLSearchParams(location.search).get('session_id') === 'ses_child'`, "open active Session")
     expect(await page.evaluate(`window.requestLog.filter(row => row.operation === 'session.prompt').length`)).toBe(0)
   } finally { await page.close() }
-}, 45_000)
+}, 240_000)

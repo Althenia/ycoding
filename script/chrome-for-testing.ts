@@ -30,8 +30,8 @@ export async function provision(input: { readonly destination: string; readonly 
   return binary
 }
 
-export function browserVersion(binary: string) {
-  const reported = Bun.spawnSync([binary, "--version"], { stdout: "pipe", stderr: "pipe" })
+export function browserVersion(binary: string, env?: Record<string, string>) {
+  const reported = Bun.spawnSync([binary, "--version"], { stdout: "pipe", stderr: "pipe", env })
   const version = /\b(\d+\.\d+\.\d+\.\d+)\b/.exec(reported.stdout.toString())?.[1]
   if (reported.exitCode !== 0 || !supportedVersion(version)) throw new Error(`Expected Chrome >= ${minimumMajor}, received ${version ?? "no version"}`)
   return version

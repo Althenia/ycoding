@@ -2427,6 +2427,8 @@ impl Desktop {
             .w_full()
             .h(px(81.))
             .px(px(4.))
+            .flex()
+            .items_center()
             .justify_start()
             .border_b_1()
             .border_color(rgb(palette.divider))
@@ -2485,7 +2487,7 @@ impl Desktop {
         }
 
         let more = self.management_console.more;
-        let search = panels::field_frame(
+        let search = panels::search_frame(
             self.field(
                 "service-provider-search",
                 "Search providers",
@@ -2837,7 +2839,7 @@ impl Desktop {
         cx: &mut App,
         palette: ShellPalette,
     ) -> Div {
-        let search = panels::field_frame(
+        let search = panels::search_frame(
             self.field(
                 MCP_SEARCH,
                 "Search MCP servers, resources, and templates",
@@ -3016,7 +3018,7 @@ impl Desktop {
         cx: &mut App,
         palette: ShellPalette,
     ) -> Div {
-        let search = panels::field_frame(
+        let search = panels::search_frame(
             self.field(SKILL_SEARCH, "Search skills", "", None, window, cx),
             palette,
         );
@@ -3198,7 +3200,7 @@ impl Desktop {
         cx: &mut App,
         palette: ShellPalette,
     ) -> Div {
-        let search = panels::field_frame(
+        let search = panels::search_frame(
             self.field(PLUGIN_SEARCH, "Search plugins", "", None, window, cx),
             palette,
         );
@@ -3334,7 +3336,8 @@ impl Desktop {
                         .top_0()
                         .bottom_0()
                         .right_0()
-                        .w(px(462.))
+                        .w(gpui::relative(0.7))
+                        .max_w(px(462.))
                         .child(
                             drawing(
                                 |_, _, _| (),
@@ -3343,18 +3346,24 @@ impl Desktop {
                                 },
                             )
                             .size_full(),
-                        ),
+                        )
+                        .child(div().absolute().inset_0().bg(gpui::linear_gradient(
+                            90.,
+                            gpui::linear_color_stop(rgb(palette.chrome), 0.),
+                            gpui::linear_color_stop(shell::alpha(palette.chrome, 0.), 0.5),
+                        ))),
                 )
                 .child(
                     column()
                         .absolute()
                         .top(px(42.))
                         .left(px(28.))
-                        .gap(px(4.))
+                        .gap(px(10.))
                         .child(panels::caps("Linked assistant", palette))
                         .child(
                             div()
                                 .text_size(px(34.))
+                                .line_height(px(40.))
                                 .text_color(rgb(palette.ink))
                                 .child("Dots"),
                         ),
@@ -3409,12 +3418,10 @@ impl Desktop {
                 })
                 .map(|(label, value)| format!("{label}: {}", view::safe_text(&value)))
                 .collect();
-            section = section.child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(status.join(" · ")),
-            );
+            let status = div()
+                .text_size(px(13.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(status.join(" · "));
             let mut actions = div().flex().flex_wrap().gap_2();
             for control in body.controls {
                 if matches!(
@@ -3454,7 +3461,11 @@ impl Desktop {
                     ));
                 }
             }
-            section = section.child(actions);
+            section = section.child(super::settings_pages::PrefMore::new(
+                "management-dots-more",
+                vec![status.into_any_element(), actions.into_any_element()],
+                palette,
+            ));
             if state.system_busy {
                 section = section.child(note_box("Applying Dots change…", palette));
             }
@@ -3463,7 +3474,7 @@ impl Desktop {
         }
 
         let linked = dots_origin_sessions(sessions);
-        let mut threads = card(palette).child(panels::caps("Dots-origin Sessions", palette));
+        let mut threads = column();
         if linked.is_empty() {
             threads = threads.child(note_box(
                 "No loaded Sessions originated from Dots.",
@@ -3477,26 +3488,21 @@ impl Desktop {
                     format!("management-dots-session-{}", row.id),
                     false,
                     palette,
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .text_color(rgb(palette.ink))
-                                .child(view::safe_text(&row.title)),
-                        )
-                        .child(
-                            div()
-                                .font_family(MONO)
-                                .text_size(px(12.))
-                                .text_color(rgb(palette.secondary_ink))
-                                .child(if row.running { "running" } else { "idle" }),
-                        ),
+                    v3_row(
+                        icons::Icon::MessagesSquare,
+                        view::safe_text(&row.title),
+                        if row.running {
+                            "From Dots · running".into()
+                        } else {
+                            "From Dots · idle".into()
+                        },
+                        palette,
+                    )
+                    .child(icons::icon(
+                        icons::Icon::ChevronRight,
+                        16.,
+                        palette.secondary_ink,
+                    )),
                     move || {
                         let _ =
                             tx.try_send(HostAction::Management(Action::OpenSession(id.clone())));
@@ -3530,7 +3536,7 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Div {
         const BROWSER_SEARCH: &str = "management-browser-search";
-        let search = panels::field_frame(
+        let search = panels::search_frame(
             self.field(BROWSER_SEARCH, "Search browser", "", None, window, cx),
             palette,
         );
@@ -3724,7 +3730,11 @@ impl Desktop {
                 }
             },
         ));
-        section.child(links)
+        section.child(super::settings_pages::PrefMore::new(
+            "management-browser-more",
+            vec![links.into_any_element()],
+            palette,
+        ))
     }
 
     fn render_machine_manager(
@@ -3750,7 +3760,8 @@ impl Desktop {
                     .text_color(rgb(palette.ink))
                     .child("Connected machine"),
             )
-            .child(state_mark(phase_label, phase_tone, palette))
+            .child(state_mark(phase_label, phase_tone, palette));
+        let mut facts = column()
             .child(fact_row("Backend mode", mode.into(), palette))
             .child(fact_row("Connection", phase_detail, palette));
         if let Some(settings) = backend_settings {
@@ -3760,7 +3771,7 @@ impl Desktop {
                 Read::Failed(error) => view::safe_text(error),
                 Read::Unavailable => "Not loaded".into(),
             };
-            overview = overview.child(fact_row("Keep awake", awake, palette));
+            facts = facts.child(fact_row("Keep awake", awake, palette));
         }
 
         let pair_tx = self.sender.clone();
@@ -3790,6 +3801,11 @@ impl Desktop {
                     },
                 )),
         );
+        overview = overview.child(super::settings_pages::PrefMore::new(
+            "management-machine-more",
+            vec![facts.into_any_element()],
+            palette,
+        ));
         let device = v3_row(
             icons::Icon::Cube,
             "Connected machine".into(),
@@ -3993,6 +4009,8 @@ impl Desktop {
 
         let mut section = column().gap(px(14.)).child(
             card(palette)
+                .flex_shrink_0()
+                .debug_selector(|| "diagnostics-latency".into())
                 .child(
                     div()
                         .text_size(px(34.))
@@ -4717,6 +4735,7 @@ mod tests {
     fn provider_registry_groups_filters_and_matches_claude_alias() {
         let system = sample_system();
         let catalog = ModelCatalog {
+            configured: Vec::new(),
             source: ModelSource::Session("ses-1".to_owned()),
             items: vec![ModelItem {
                 identity: ModelIdentity {

@@ -1,10 +1,9 @@
 use super::{
-    DiagnosticMessage, DiagnosticMessageTable, Document, Job, Message, MessageTable,
-    TranscriptBody, TranscriptBodyTable, TranscriptCheckpoint, TranscriptCheckpointTable,
-    TranscriptRetirementTable, TranscriptRow, TranscriptRowTable, transcript_row_key,
+    DiagnosticMessage, DiagnosticMessageTable, Document, Message, MessageTable, TranscriptBody,
+    TranscriptBodyTable, TranscriptRow, TranscriptRowTable, transcript_row_key,
 };
-use crate::{Error, IndexOrder, IndexQuery, KeyPart, TableSpec, Write, digest::Digest, tuple_key};
-use std::{any::Any, ops::Bound};
+use crate::{Error, TableSpec, Write, digest::Digest};
+use std::any::Any;
 use ycoding_schema::{DomainEncode, JsonValue, LosslessString, stringify_json};
 
 pub const MESSAGE: i64 = 0;
@@ -108,40 +107,23 @@ where
         let key = transcript_row_key(&old.session_id, MESSAGE, old.seq);
         tx.delete::<TranscriptRowTable>(&key)?;
         tx.delete::<TranscriptBodyTable>(&key)?;
-        if new.is_some()
-            && let Some(checkpoint) =
-                tx.get::<TranscriptCheckpointTable>(&super::codec::key(&old.session_id))?
-            && old.id == checkpoint.boundary_id
-        {
-            restore_checkpoint(tx, &checkpoint)?;
-        }
     }
     if let Some((row, stored)) = new {
-        let projection_key = super::codec::key(&row.session_id);
-        let checkpoint = tx.get::<TranscriptCheckpointTable>(&projection_key)?;
-        if let Some(checkpoint) = checkpoint.filter(|checkpoint| row.seq <= checkpoint.seq) {
-            if row.id != checkpoint.boundary_id {
-                return Ok(());
-            }
-            if checkpoint.boundary_source.as_ref() == Some(&source_revision(row)) {
-                return Ok(());
-            }
-            return restore_checkpoint(tx, &checkpoint);
-        }
         let (row, body) = message(row, stored);
         put(tx, &row, &body)?;
     }
     Ok(())
 }
 
-pub fn source_revision(row: &Message) -> LosslessString {
-    revision(stringify_json(&row.data).as_bytes())
+pub fn describe(row: &Message) -> Result<TranscriptRow, Error> {
+    Ok(message(row, &MessageTable::encode(row)?).0)
 }
 
-pub fn prepare_existing_message(tx: &mut Write<'_>, row: &Message) -> Result<(), Error> {
+pub fn prepare_existing_message(tx: &mut Write<'_>, row: &Message) -> Result<i64, Error> {
     let encoded = MessageTable::encode(row)?;
     let (row, body) = message(row, &encoded);
-    put(tx, &row, &body)
+    put(tx, &row, &body)?;
+    Ok(row.bytes)
 }
 
 pub fn put_display(
@@ -195,69 +177,5 @@ pub fn delete_display(
     let key = transcript_row_key(session, kind, seq);
     tx.delete::<TranscriptRowTable>(&key)?;
     tx.delete::<TranscriptBodyTable>(&key)?;
-    Ok(())
-}
-
-pub(crate) fn job_changed<T: TableSpec>(
-    tx: &mut Write<'_>,
-    record: &T::Record,
-    deleted: bool,
-) -> Result<(), Error>
-where
-    T::Record: 'static,
-{
-    if !tx.registered::<TranscriptCheckpointTable>() {
-        return Ok(());
-    }
-    let Some(job) = (record as &dyn Any).downcast_ref::<Job>() else {
-        return Ok(());
-    };
-    let Some(checkpoint) = tx
-        .get::<TranscriptCheckpointTable>(&super::codec::key(&job.session_id))?
-        .filter(|row| row.job_id == job.id)
-    else {
-        return Ok(());
-    };
-    if deleted
-        || job.status.as_str() != Some("ended")
-        || job.time_ended.is_none()
-        || job.manifest_digest.as_ref() != Some(&checkpoint.manifest_digest)
-    {
-        restore_checkpoint(tx, &checkpoint)?;
-    }
-    Ok(())
-}
-
-pub fn restore_checkpoint(
-    tx: &mut Write<'_>,
-    checkpoint: &TranscriptCheckpoint,
-) -> Result<(), Error> {
-    let session = &checkpoint.session_id;
-    let prefix = super::codec::key(session);
-    let upper = tuple_key(&[KeyPart::String(session), KeyPart::I64(checkpoint.seq)]);
-    let mut after = None;
-    loop {
-        let rows = tx.index_range::<MessageTable>(
-            "session_message_session_seq_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Included(&upper),
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: 32,
-            },
-        )?;
-        let Some(last) = rows.last() else {
-            break;
-        };
-        after = Some(last.cursor.clone());
-        for row in rows {
-            prepare_existing_message(tx, &row.record)?;
-        }
-    }
-    delete_display(tx, session, CHECKPOINT, checkpoint.seq)?;
-    tx.delete::<TranscriptCheckpointTable>(&prefix)?;
-    tx.delete::<TranscriptRetirementTable>(&prefix)?;
     Ok(())
 }

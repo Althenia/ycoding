@@ -427,6 +427,7 @@ mod tests {
             continuation: "none".into(),
             usage_reported: Some(1),
             cache_read_reported: None,
+            cache_write_reported: None,
             timing: None,
             cost: None,
             tokens: Document::from_domain(
@@ -594,6 +595,7 @@ mod tests {
             continuation: "none".into(),
             usage_reported: Some(1),
             cache_read_reported: None,
+            cache_write_reported: None,
             timing: None,
             cost: None,
             tokens: Document::from_domain(

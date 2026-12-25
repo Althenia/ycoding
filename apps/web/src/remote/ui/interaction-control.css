@@ -8,11 +8,11 @@
   font: var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans);
 }
 
-.app--conversation.app--selected .workspace__main:has(> .interaction-control--docked) {
+.app--conversation.app--selected .workspace__main:has(> :is(.interaction-control--docked, .interaction-idle)) {
   grid-template-rows: auto minmax(0, 1fr) auto auto auto;
 }
 
-.app--conversation.app--selected .workspace__main:has(> .interaction-control--docked) > :is(.reader-panel, .reader-workarea, .reader-drop) {
+.app--conversation.app--selected .workspace__main:has(> :is(.interaction-control--docked, .interaction-idle)) > :is(.reader-panel, .reader-workarea, .reader-drop) {
   grid-row: 2 / -1;
   grid-column: 1 / -1;
 }
@@ -432,17 +432,14 @@
 }
 
 .interaction-idle {
-  position: fixed;
-  z-index: var(--yc-z-overlay);
-  inset-block-start: var(--yc-space-4);
-  inset-inline-start: 50%;
-  inline-size: min(444px, calc(100vw - 32px));
+  justify-self: center;
+  inline-size: min(444px, 100% - 2 * var(--yc-space-4));
+  margin-block: var(--yc-space-2);
   padding: var(--yc-space-2);
   border: var(--yc-border-width) solid var(--yc-line-divider);
   border-radius: var(--yc-radius-card);
   background: var(--yc-plane-sheet);
   box-shadow: var(--yc-elevation-float);
-  transform: translateX(-50%);
 }
 
 .interaction-idle__access {
@@ -464,3 +461,4 @@
   display: none;
 }
 .mac-setup__band.focus-scenery { align-items: flex-start; }
+.mac-setup__actions .interaction-control__button { border: var(--yc-border-width) solid var(--yc-line-field); background: var(--yc-plane-sheet); padding-inline: var(--yc-space-3); }

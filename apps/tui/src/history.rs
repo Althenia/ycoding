@@ -5,6 +5,7 @@ use crate::{
         self, Layout, Outcome, PANEL, Panel, SELECTED, SUBDUED, Select, SelectOption, TEXT, View,
         style,
     },
+    export::{self, Format},
     palette::Command,
     session::App,
     terminal::{self, Frame, Key},
@@ -131,7 +132,7 @@ pub(crate) fn listed(app: &App, command: Command) -> bool {
 
 pub(crate) fn run(app: &mut App, command: Command) -> Next {
     match command {
-        Command::Copy if app.id.is_some() => Next::Op(Op::Transcript(Purpose::Copy)),
+        Command::Copy if app.id.is_some() => reading(app, Purpose::Copy),
         Command::Export if app.id.is_some() => {
             app.history.dialog = Some(Dialog::Export(Export {
                 json: false,
@@ -732,11 +733,14 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     Field::Option if export.json => export.debug = !export.debug,
                     Field::Option => export.thinking = !export.thinking,
                     Field::Copy | Field::Export => {
-                        return Next::Op(Op::Transcript(Purpose::Export {
-                            json: export.json,
-                            thinking: export.thinking,
-                            copy: export.active == Field::Copy,
-                        }));
+                        return reading(
+                            app,
+                            Purpose::Export {
+                                json: export.json,
+                                thinking: export.thinking,
+                                copy: export.active == Field::Copy,
+                            },
+                        );
                     }
                 },
                 _ => {}
@@ -915,14 +919,9 @@ pub(crate) async fn perform(
             )
             .await
         }
-        (Op::Transcript(_), Some(id)) => call(
-            client,
-            "session.messages",
-            Scope::Session(id.into()),
-            json!({"params": {"sessionID": id}}),
-        )
-        .await
-        .map(|mut result| result["data"].take()),
+        (Op::Transcript(purpose), Some(id)) => transcript(client, id, *purpose)
+            .await
+            .map_err(|error| error.to_string()),
         (Op::Daybreak(daybreak), Some(id)) => {
             call(
                 client,
@@ -971,81 +970,75 @@ pub(crate) fn settle(app: &mut App, done: Done) -> Option<Clip> {
             );
             None
         }
-        (Op::Transcript(Purpose::Copy), Ok(mut value)) if current => {
-            let messages = value["data"].as_array_mut().map(std::mem::take)?;
-            let offset = crate::fork::local_offset(crate::session::epoch_millis() as i64);
-            Some(Clip {
-                text: crate::export::markdown(&app.transcript.info, &messages, true, offset),
-                success: Some("Session transcript copied to clipboard!"),
-                failure: "Failed to copy session transcript",
-            })
-        }
-        (Op::Transcript(Purpose::Copy), _) => {
-            toast(
-                app,
-                Variant::Error,
-                None,
-                "Failed to copy session transcript",
-                5000,
-            );
+        (Op::Transcript(Purpose::Copy), Ok(value)) if current => Some(Clip {
+            text: owned(value)?,
+            success: Some("Session transcript copied to clipboard!"),
+            failure: "Failed to copy session transcript",
+        }),
+        (Op::Transcript(Purpose::Copy), result) => {
+            failed(app, "Failed to copy session transcript", result);
             None
         }
-        (
-            Op::Transcript(Purpose::Export {
-                json,
-                thinking,
-                copy,
-            }),
-            Ok(mut value),
-        ) if current => {
-            let messages = value["data"].as_array_mut().map(std::mem::take)?;
-            let offset = crate::fork::local_offset(crate::session::epoch_millis() as i64);
-            let content = if json {
-                crate::export::json(&app.transcript.info, &messages)
+        (Op::Transcript(Purpose::Export { copy: true, .. }), Ok(value)) if current => Some(Clip {
+            text: owned(value)?,
+            success: Some("Copied to clipboard"),
+            failure: "Failed to export session",
+        }),
+        (Op::Transcript(Purpose::Export { copy: false, .. }), Ok(value)) => {
+            let path = owned(value)?;
+            if current {
+                app.history.dialog = Some(Dialog::Result(Select::default(), path));
             } else {
-                crate::export::markdown(&app.transcript.info, &messages, thinking, offset)
-            };
-            if copy {
-                return Some(Clip {
-                    text: content,
-                    success: Some("Copied to clipboard"),
-                    failure: "Failed to export session",
-                });
-            }
-            match write(&content, if json { "json" } else { "md" }) {
-                Ok(path) => app.history.dialog = Some(Dialog::Result(Select::default(), path)),
-                Err(_) => toast(app, Variant::Error, None, "Failed to export session", 5000),
+                toast(app, Variant::Success, Some("Export complete"), path, 5000);
             }
             None
         }
-        (Op::Transcript(Purpose::Export { .. }), _) => {
-            toast(app, Variant::Error, None, "Failed to export session", 5000);
+        (Op::Transcript(Purpose::Export { .. }), result) => {
+            failed(app, "Failed to export session", result);
             None
         }
     }
 }
 
-fn write(content: &str, extension: &str) -> std::io::Result<String> {
-    use std::io::Write as _;
-    let random = crate::launch::random_hex()?;
-    let path = std::env::temp_dir().join(format!(
-        "session-{}-{}-{}-{}-{}.{extension}",
-        &random[..8],
-        &random[8..12],
-        &random[12..16],
-        &random[16..20],
-        &random[20..32]
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+fn owned(value: Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text),
+        _ => None,
     }
-    let mut file = options.open(&path)?;
-    file.write_all(content.as_bytes())?;
-    Ok(path.to_string_lossy().into_owned())
+}
+
+fn failed(app: &mut App, title: &'static str, result: Result<Value, String>) {
+    let reason = result
+        .err()
+        .unwrap_or_else(|| "Another Session was opened in the meantime".into());
+    toast(app, Variant::Error, Some(title), reason, 5000);
+}
+
+/// The text for the clipboard, or the path of the written file.
+async fn transcript(client: &Client, session: &str, purpose: Purpose) -> std::io::Result<Value> {
+    let markdown = |thinking| Format::Markdown {
+        thinking,
+        offset: crate::fork::local_offset(crate::session::epoch_millis() as i64),
+    };
+    let (format, copy) = match purpose {
+        Purpose::Copy => (markdown(true), true),
+        Purpose::Export {
+            json: true, copy, ..
+        } => (Format::Json, copy),
+        Purpose::Export { thinking, copy, .. } => (markdown(thinking), copy),
+    };
+    if copy {
+        export::copy(client, session, format).await
+    } else {
+        export::save(client, session, format).await
+    }
+    .map(Value::String)
+}
+
+/// Says that the whole Session is read, which takes a while for a long one.
+fn reading(app: &mut App, purpose: Purpose) -> Next {
+    toast(app, Variant::Info, None, "Reading the whole Session…", 5000);
+    Next::Op(Op::Transcript(purpose))
 }
 
 pub(crate) fn copied(app: &mut App, clip: &Clip, result: std::io::Result<()>) {
@@ -1638,13 +1631,12 @@ mod tests {
         failures.extend(check("daybreak-bad", &app, wide));
         let mut app = plain();
         slash(&mut app, "copy", wide);
-        let messages = app.transcript.messages.clone();
         let clip = settle(
             &mut app,
             Done {
                 op: Op::Transcript(Purpose::Copy),
                 session: Some("ses_palette_keyboard".into()),
-                result: Ok(json!({"data": messages})),
+                result: Ok(json!("# Palette keyboard\n")),
             },
         )
         .unwrap();
@@ -1836,51 +1828,289 @@ mod tests {
         );
     }
 
-    #[compio::test]
-    async fn copy_reads_the_full_transcript_from_the_registered_operation() {
-        let mut app = plain();
-        let (client, mut peer) = crate::testing::peer().await;
-        let (done, (name, request)) = futures_util::join!(
-            async {
-                let done = perform(&client, &app.location, app.id.clone(), Op::Transcript(Purpose::Copy)).await;
-                assert!(done.result.is_ok(), "{:?}", done.result);
-                done
+    fn page(rows: &[(&str, &str, bool)], messages: Value, after: Option<&str>) -> Value {
+        let mut data = json!({
+            "sourceEpoch": "epoch_fixture",
+            "session": {
+                "id": "ses_palette_keyboard", "projectID": "prj_test", "title": "Palette keyboard", "scope": "bound",
+                "location": {"directory": "/workspace/project"}, "time": {"created": 1, "updated": 2},
+                "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
             },
-            peer.answer(json!({"data":{"data":[{"id":"msg_older","type":"user","time":{"created":0},"text":"Outside resident window"}]}}))
-        );
-        assert_eq!(name, "session.messages");
-        assert_eq!(request, json!({"params":{"sessionID":app.id}}));
-        assert!(
-            settle(&mut app, done)
-                .unwrap()
-                .text
-                .ends_with("## User\n\nOutside resident window\n")
-        );
+            "messages": messages,
+            "watermark": {"type": "log.synced", "aggregateID": "ses_palette_keyboard", "seq": 9},
+            "outline": rows.iter().map(|(id, revision, shortened)| json!({
+                "messageID": id, "revision": revision, "shortened": shortened
+            })).collect::<Vec<_>>(),
+        });
+        if let Some(after) = after {
+            data["after"] = json!(after);
+        }
+        json!({"data": data})
+    }
+
+    fn user(id: &str, text: &str) -> Value {
+        json!({"id": id, "type": "user", "time": {"created": 1}, "text": text})
+    }
+
+    fn part(id: &str, revision: &str, text: &str, offset: u64, next: Option<u64>) -> Value {
+        let mut slice =
+            json!({"text": text, "offset": offset, "total": 1_000, "revision": revision});
+        if let Some(next) = next {
+            slice["next"] = json!(next);
+        }
+        json!({"data": user(id, ""), "slice": slice})
+    }
+
+    async fn exported(purpose: Purpose, replies: Vec<Value>) -> (Done, Vec<(String, Value)>) {
+        exported_by(crate::testing::peer().await, purpose, replies).await
+    }
+
+    async fn exported_by(
+        (client, mut peer): (Client, crate::testing::Peer),
+        purpose: Purpose,
+        replies: Vec<Value>,
+    ) -> (Done, Vec<(String, Value)>) {
+        let app = plain();
+        let mut asked = Vec::new();
+        let done = {
+            let answers = async {
+                for reply in replies {
+                    asked.push(peer.answer(reply).await);
+                }
+            };
+            let work = perform(
+                &client,
+                &app.location,
+                app.id.clone(),
+                Op::Transcript(purpose),
+            );
+            futures_util::join!(work, answers).0
+        };
         let _ = client.shutdown().await;
+        (done, asked)
+    }
+
+    #[compio::test]
+    async fn an_export_reads_every_page_and_puts_a_large_message_together() {
+        let large = user("msg_2", "The whole large text");
+        let whole = large.to_string();
+        let (start, end) = whole.split_at(30);
+        let last = |text| user("msg_3", text);
+        let first = [("msg_1", "a", false), ("msg_2", "b", true)];
+        let (done, asked) = exported(
+            Purpose::Export {
+                json: true,
+                thinking: true,
+                copy: false,
+            },
+            vec![
+                page(
+                    &[("msg_1", "a", false), ("msg_2", "b", false)],
+                    json!([]),
+                    Some("c2"),
+                ),
+                page(&[("msg_3", "c", false)], json!([]), None),
+                page(
+                    &first,
+                    json!([user("msg_1", "First"), user("msg_2", "The whole…")]),
+                    Some("c2"),
+                ),
+                part("msg_2", "b", start, 0, Some(30)),
+                part("msg_2", "b", end, 30, None),
+                page(
+                    &[("msg_3", "d", false), ("msg_4", "e", false)],
+                    json!([
+                        last("Still growing"),
+                        user("msg_4", "Sent after the export began")
+                    ]),
+                    None,
+                ),
+            ],
+        )
+        .await;
+        let path = done.result.unwrap();
+        let path = std::path::Path::new(path.as_str().unwrap());
+        let written = std::fs::read_to_string(path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_file(path).unwrap();
+        let written: Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(written["info"]["title"], "Palette keyboard");
+        assert_eq!(
+            written["messages"],
+            json!([user("msg_1", "First"), large, last("Still growing")])
+        );
+        let names = asked
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        let (snapshot, message) = ("session.snapshot", "session.message");
+        assert_eq!(
+            names,
+            [snapshot, snapshot, snapshot, message, message, snapshot]
+        );
+        assert_eq!(asked[0].1["query"]["bodies"], false);
+        assert_eq!(asked[1].1["query"]["after"], "c2");
+        assert_eq!(asked[2].1["query"]["maxBytes"], 4 * 1024 * 1024);
+        assert_eq!(asked[4].1["query"]["offset"], 30);
+    }
+
+    #[compio::test]
+    async fn a_copy_holds_one_version_when_an_earlier_message_changes_while_it_is_read() {
+        let outline = |first| {
+            page(
+                &[("msg_1", first, false), ("msg_2", "z", false)],
+                json!([]),
+                None,
+            )
+        };
+        let bodies = |first, text| {
+            page(
+                &[("msg_1", first, false), ("msg_2", "z", false)],
+                json!([user("msg_1", text), user("msg_2", "Last")]),
+                None,
+            )
+        };
+        let (done, _) = exported(
+            Purpose::Copy,
+            vec![
+                outline("a"),
+                bodies("b", "Edited"),
+                outline("b"),
+                bodies("b", "Edited"),
+            ],
+        )
+        .await;
+        let clip = settle(&mut plain(), done).unwrap();
+        assert!(
+            clip.text
+                .starts_with("# Palette keyboard\n\n**Session ID:** ses_palette_keyboard\n")
+        );
+        assert!(
+            clip.text
+                .ends_with("\n---\n\n## User\n\nEdited\n\n---\n\n## User\n\nLast\n")
+        );
+        assert_eq!(clip.text.matches("Edited").count(), 1);
+
+        let changing = (0..3)
+            .flat_map(|_| [outline("a"), bodies("b", "Edited")])
+            .collect();
+        let (done, _) = exported(Purpose::Copy, changing).await;
+        let mut app = plain();
+        assert!(settle(&mut app, done).is_none());
+        assert!(
+            app.actions
+                .toast
+                .unwrap()
+                .message
+                .starts_with("The Session kept changing")
+        );
+    }
+
+    fn older_page(first: usize, last: usize, before: Option<&str>) -> Value {
+        let messages = (first..=last)
+            .map(|index| user(&format!("msg_{index}"), &format!("Message {index}.")))
+            .collect::<Vec<_>>();
+        let mut reply = page(&[], json!(messages), None);
+        let data = reply["data"].as_object_mut().unwrap();
+        data.remove("outline");
+        if let Some(before) = before {
+            data.insert("before".into(), json!(before));
+        }
+        reply
+    }
+
+    #[compio::test]
+    async fn an_export_from_an_earlier_service_reads_a_long_session_back_to_the_first_message() {
+        let (done, asked) = exported_by(
+            crate::testing::older_peer().await,
+            Purpose::Export {
+                json: true,
+                thinking: true,
+                copy: false,
+            },
+            vec![
+                older_page(250, 449, Some("c250")),
+                older_page(50, 249, Some("c50")),
+                older_page(0, 49, None),
+                older_page(0, 49, None),
+                older_page(50, 249, Some("c50")),
+            ],
+        )
+        .await;
+        let path = done.result.unwrap();
+        let path = std::path::Path::new(path.as_str().unwrap());
+        let written = std::fs::read_to_string(path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let written: Value = serde_json::from_str(&written).unwrap();
+        let ids = written["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            (0..450)
+                .map(|index| format!("msg_{index}"))
+                .collect::<Vec<_>>()
+        );
+        assert!(asked.iter().all(|(name, request)| {
+            name == "session.snapshot" && request["query"]["limit"] == 200
+        }));
+        let befores = asked
+            .iter()
+            .map(|(_, request)| request["query"]["before"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            befores,
+            [None, Some("c250"), Some("c50"), Some("c50"), Some("c250")]
+        );
+    }
+
+    #[compio::test]
+    async fn a_copy_from_an_earlier_service_starts_again_when_a_message_was_removed_meanwhile() {
+        let (done, asked) = exported_by(
+            crate::testing::older_peer().await,
+            Purpose::Copy,
+            vec![
+                older_page(3, 3, Some("c3")),
+                older_page(1, 2, None),
+                older_page(2, 2, None),
+                older_page(3, 3, Some("c3")),
+                older_page(2, 2, None),
+                older_page(2, 2, None),
+            ],
+        )
+        .await;
+        let clip = settle(&mut plain(), done).unwrap();
+        assert_eq!(asked.len(), 6);
+        assert!(!clip.text.contains("Message 1."));
+        assert_eq!(clip.text.matches("Message 2.").count(), 1);
+        assert!(clip.text.ends_with("Message 3.\n"));
     }
 
     #[test]
-    fn copy_and_export_format_the_loaded_transcript() {
+    fn a_finished_copy_or_export_is_offered_and_a_failed_one_says_why() {
         let mut app = plain();
         assert!(matches!(
             run(&mut app, Command::Copy),
             Next::Op(Op::Transcript(Purpose::Copy))
         ));
-        let messages = json!({"data": [{"type": "user", "text": "Hi"}]});
         let clip = settle(
             &mut app,
             Done {
                 op: Op::Transcript(Purpose::Copy),
                 session: Some("ses_palette_keyboard".into()),
-                result: Ok(messages.clone()),
+                result: Ok(json!("## User\n\nHi\n")),
             },
         )
         .unwrap();
-        assert!(
-            clip.text
-                .starts_with("# Palette keyboard\n\n**Session ID:** ses_palette_keyboard\n")
-        );
-        assert!(clip.text.ends_with("## User\n\nHi\n"));
+        assert_eq!(clip.text, "## User\n\nHi\n");
         copied(&mut app, &clip, Ok(()));
         assert_eq!(
             app.actions.toast.as_ref().unwrap().message,
@@ -1902,6 +2132,12 @@ mod tests {
             )
             .is_none()
         );
+        let shown = app.actions.toast.as_ref().unwrap();
+        assert_eq!(
+            shown.title.as_deref(),
+            Some("Failed to copy session transcript")
+        );
+        assert_eq!(shown.message, "gone");
         let size = (110, 50);
         slash(&mut app, "export", size);
         keys(&mut app, &[Key::Tab, Key::Tab, Key::Tab], size);
@@ -1932,7 +2168,7 @@ mod tests {
                 Done {
                     op,
                     session: Some("ses_palette_keyboard".into()),
-                    result: Ok(messages),
+                    result: Ok(json!("/tmp/session-1.json")),
                 },
             )
             .is_none()
@@ -1941,9 +2177,7 @@ mod tests {
             panic!("export did not open the result dialog")
         };
         let path = path.clone();
-        assert!(path.ends_with(".json"));
-        let written = std::fs::read_to_string(&path).unwrap();
-        assert!(written.contains("\"messages\""));
+        assert_eq!(path, "/tmp/session-1.json");
         let text = render(&app, size);
         assert!(text.contains("Export complete"));
         assert!(
@@ -1957,7 +2191,6 @@ mod tests {
             key(&mut app, Key::Enter, size),
             Next::Clip(Clip { text, .. }) if text == path
         ));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -174,7 +174,7 @@ printf 'cleaned\n' > "$FIXTURE_DIR/cleaned"
 }
 
 #[test]
-fn deliberate_ctrl_c_exits_the_binary_only_after_second_kitty_press() {
+fn ctrl_c_exits_the_binary_only_on_a_second_press_and_ignores_autorepeat() {
     use std::io::Write as _;
     use std::net::TcpListener;
 
@@ -273,21 +273,20 @@ fn deliberate_ctrl_c_exits_the_binary_only_after_second_kitty_press() {
     let raw = termios();
     assert_eq!(raw.c_lflag & libc::ICANON, 0);
 
-    master.write_all(b"\x03\x03").unwrap();
-    until("legacy repeats did not leave an explicit-exit hint", || {
-        collect(&mut master, b"", Some("Use /exit to quit in this terminal")).or_else(|| {
-            // The reconnect overlay offers Ctrl+D once the connection wait ages.
-            collect(&mut master, b"", Some("Press Ctrl+D to exit this terminal"))
-        })
+    master.write_all(b"\x03").unwrap();
+    until("a legacy press did not leave the double-press hint", || {
+        collect(&mut master, b"", Some("Press Ctrl+C again to quit"))
     });
+    thread::sleep(Duration::from_millis(2_200));
     assert!(running.0.try_wait().unwrap().is_none());
 
     master
         .write_all(b"\x1b[?7u\x1b[99;5u\x1b[99;5:2u\x1b[99;5:2u")
         .unwrap();
+    thread::sleep(Duration::from_millis(300));
     until(
         "first deliberate press did not leave the double-press hint",
-        || collect(&mut master, b"", Some("Press Ctrl+C again to exit")),
+        || collect(&mut master, b"", Some("Press Ctrl+C again to quit")),
     );
     assert!(running.0.try_wait().unwrap().is_none());
 

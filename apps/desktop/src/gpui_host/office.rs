@@ -103,6 +103,7 @@ pub(super) struct OfficeStore {
     pub selected_project_id: Option<String>,
     pub selected_actor_id: Option<String>,
     map_open: bool,
+    more_open: bool,
     list_open: bool,
     scope: String,
     rail: gpui::ScrollHandle,
@@ -136,6 +137,7 @@ impl OfficeStore {
             selected_project_id: None,
             selected_actor_id: None,
             map_open: false,
+            more_open: false,
             list_open: false,
             scope: String::new(),
             rail: gpui::ScrollHandle::new(),
@@ -743,6 +745,7 @@ pub(super) enum OfficeAction {
     SelectProject(Option<String>),
     SelectActor(String),
     ToggleMap,
+    ToggleMore,
     Navigate(usize),
     Pages,
     Search,
@@ -773,8 +776,10 @@ pub(super) fn apply_action(store: &mut OfficeStore, action: OfficeAction) {
         OfficeAction::SelectActor(id) => store.select_actor(Some(id)),
         OfficeAction::ToggleMap => {
             store.map_open = !store.map_open;
+            store.more_open = false;
             store.selected_room = None;
         }
+        OfficeAction::ToggleMore => store.more_open = !store.more_open,
         OfficeAction::Pages => store.list_open = true,
         OfficeAction::Navigate(_)
         | OfficeAction::Open { .. }
@@ -1863,20 +1868,34 @@ pub(super) fn render(
                 link(OfficeAction::Navigate(49)),
             ))
         })
-        .child(
-            chip_button(
-                "office-map".into(),
-                if store.map_open {
-                    "Office floor".into()
-                } else {
-                    "Map & rooms".into()
-                },
-                store.map_open,
-                palette,
-                link(OfficeAction::ToggleMap),
+        .when(!store.map_open, |row| {
+            row.child(
+                chip_button(
+                    "office-more".into(),
+                    "More".into(),
+                    store.more_open,
+                    palette,
+                    link(OfficeAction::ToggleMore),
+                )
+                .ml_auto(),
             )
-            .ml_auto(),
-        );
+        })
+        .when(store.map_open || store.more_open, |row| {
+            row.child(
+                chip_button(
+                    "office-map".into(),
+                    if store.map_open {
+                        "Office floor".into()
+                    } else {
+                        "Map & rooms".into()
+                    },
+                    store.map_open,
+                    palette,
+                    link(OfficeAction::ToggleMap),
+                )
+                .when(store.map_open, |chip| chip.ml_auto()),
+            )
+        });
 
     let stage = div()
         .flex()
@@ -2283,6 +2302,7 @@ impl Desktop {
                     if self.office_store.list_open {
                         window.focus(&input.focus_handle(cx), cx);
                     }
+                    input.on_glass("Find a page");
                     self.inputs
                         .insert(SEARCH.into(), input.with_placeholder("Find a page"));
                 }
@@ -2468,7 +2488,13 @@ impl Desktop {
             .into_any_element()
     }
 
-    pub(super) fn office_bar(&self, width: f32, palette: ShellPalette) -> AnyElement {
+    pub(super) fn pages_bar(
+        &self,
+        width: f32,
+        palette: ShellPalette,
+        title: &'static str,
+        close: Action,
+    ) -> AnyElement {
         let button = |id: &'static str, label: &'static str, icon, action: Action| {
             let tx = self.sender.clone();
             action_button_with_body(
@@ -2501,7 +2527,7 @@ impl Desktop {
             .border_color(rgb(palette.divider))
             .child(
                 action_button_with_body(
-                    "office-menu".into(),
+                    "pages-menu".into(),
                     shell::wordmark(palette),
                     "YCoding menu".into(),
                     None,
@@ -2518,31 +2544,24 @@ impl Desktop {
                     .truncate()
                     .text_size(px(if width <= 700. { 12. } else { 16. }))
                     .text_color(rgb(palette.secondary_ink))
-                    .when(width > 500., |title| {
-                        title.child(" /    Project coordination")
-                    }),
+                    .when(width > 500., |place| place.child(format!(" /    {title}"))),
             )
             .child(button(
-                "office-open-index",
+                "pages-open-index",
                 "Open screen index",
                 icons::Icon::Grid,
                 Action::ScreenIndex(screen_index::Action::OpenIndex),
             ))
             .child(button(
-                "office-settings",
+                "pages-settings",
                 "Settings",
                 icons::Icon::Sliders,
                 Action::SettingsPage(49),
             ))
             .child(
-                button(
-                    "office-close",
-                    "Close Office floor",
-                    icons::Icon::Close,
-                    Action::Intent(Intent::Show(ui::Page::Chat)),
-                )
-                .border_1()
-                .border_color(rgb(palette.divider)),
+                button("pages-close", "Close page", icons::Icon::Close, close)
+                    .border_1()
+                    .border_color(rgb(palette.divider)),
             )
             .into_any_element()
     }
@@ -3045,7 +3064,7 @@ mod tests {
             assert!((desk.size.height - px(166.)).abs() <= px(1.));
             assert!((task.top() - grid.bottom() - px(14.)).abs() <= px(1.));
             assert_eq!(task.size.width, grid.size.width);
-            assert!(cx.debug_bounds("office-map").unwrap().bottom() <= px(height));
+            assert!(cx.debug_bounds("office-more").unwrap().bottom() <= px(height));
         }
     }
 
@@ -3161,6 +3180,7 @@ mod tests {
         cx.simulate_resize(gpui::size(px(1363.), px(936.)));
         cx.run_until_parked();
         for id in [
+            "office-more",
             "office-map",
             "office-room-hall",
             "office-desk-ses_two",

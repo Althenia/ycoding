@@ -579,7 +579,6 @@ impl Models {
 pub fn request(
     session: &ycoding_schema::session::Info,
     resolved: &Resolved,
-    permissions: &[ycoding_schema::permission::Rule],
     system: Vec<ycoding_ai::llm::TextPart>,
     messages: Vec<ycoding_ai::llm::Message>,
 ) -> ycoding_ai::llm::Request {
@@ -627,9 +626,6 @@ pub fn request(
             provider_id: resolved.selection.provider_id.0.clone(),
             model_id: resolved.selection.id.clone(),
             account_identity_digest: resolved.account_identity.as_deref(),
-            permissions,
-            system: &request.system,
-            tools: &request.tools,
         });
     let cache = crate::session::prompt_cache::provider_options(
         &crate::session::prompt_cache::OptionsInput {
@@ -699,7 +695,12 @@ async fn stream_inner(
     mut input: StreamInput<'_>,
     allow_tool_calls: bool,
 ) -> Result<Streamed, String> {
-    use crate::session::{prompt_cache, provider_request};
+    use crate::session::{compaction_gate, prompt_cache, provider_request};
+    let input_tokens = compaction_gate::estimated_provider_input_tokens(&input.request);
+    input
+        .request
+        .fit_output(input_tokens)
+        .map_err(|error| error.to_string())?;
     let request_id = provider_request::new_id().map_err(|error| error.to_string())?;
     input.request.id = Some(request_id.as_lossless().clone());
     let begin = provider_request::Begin {
@@ -720,9 +721,6 @@ async fn stream_inner(
             provider_id: input.resolved.selection.provider_id.0.clone(),
             model_id: input.resolved.selection.id.clone(),
             account_identity_digest: input.resolved.account_identity.as_deref(),
-            permissions: &input.agent.permissions,
-            system: &input.request.system,
-            tools: &input.request.tools,
         }),
         system_digest: prompt_cache::system_digest(&input.request.system),
         tool_digest: prompt_cache::tool_digest(&input.request.tools),
@@ -796,6 +794,7 @@ async fn consume_inner<S: Events>(
         meter,
         outcome: crate::session::generation_meter::Outcome::Cancelled,
         cache_read_reported: false,
+        cache_write_reported: false,
         usage_reported: None,
     };
     let mut result = Streamed {
@@ -916,7 +915,7 @@ async fn consume_inner<S: Events>(
                         {
                             settlement.cost = Some(settlement.cost.unwrap_or(0.0) + priced);
                         }
-                        settlement.cache_read_reported |= cache_diagnostics::reported(
+                        let explicit = cache_diagnostics::reported(
                             &input.request.model.route.id,
                             input
                                 .resolved
@@ -926,8 +925,9 @@ async fn consume_inner<S: Events>(
                                 .as_str()
                                 .unwrap_or_default(),
                             reported,
-                        )
-                        .read;
+                        );
+                        settlement.cache_read_reported |= explicit.read;
+                        settlement.cache_write_reported |= explicit.write;
                     }
                 }
                 Ok(Some(_)) => {}
@@ -967,6 +967,7 @@ struct Settlement<'a> {
     meter: crate::session::generation_meter::Meter,
     outcome: crate::session::generation_meter::Outcome,
     cache_read_reported: bool,
+    cache_write_reported: bool,
     usage_reported: Option<bool>,
 }
 
@@ -1015,6 +1016,8 @@ impl Settlement<'_> {
                     attempts: 1,
                     cache_read_reported: (self.input.source != "title")
                         .then_some(self.cache_read_reported),
+                    cache_write_reported: (self.input.source != "title")
+                        .then_some(self.cache_write_reported),
                     timing: self
                         .meter
                         .recorded_timing(self.store.telemetry_enabled()?),

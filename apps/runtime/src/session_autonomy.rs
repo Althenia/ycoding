@@ -28,6 +28,28 @@ pub async fn get(
     })
 }
 
+async fn apply_goal(
+    core: &crate::Core,
+    id: &ycoding_core::ycoding_schema::session::Id,
+    goal: GoalChange,
+    expected: Option<u64>,
+) -> Result<Result<autonomy::State, Error>, Failure> {
+    let Some(revision) = expected else {
+        return Ok(core.autonomy.change(id, goal).await);
+    };
+    let applied = core
+        .autonomy
+        .change_if_current(id, revision as i64, goal)
+        .await
+        .map_err(failure)?;
+    if !applied.applied && applied.revision != revision as i64 {
+        return Err(Failure::GoalStaleCalculation(convert::readable(
+            id.as_lossless(),
+        )));
+    }
+    Ok(Ok(applied.state))
+}
+
 pub async fn set(
     invocation: Invocation,
     request: v5::SessionAutonomySetRequest,
@@ -89,21 +111,7 @@ pub async fn set(
                     });
                 }
             };
-            if let Some(revision) = change.expected_revision {
-                let applied = core
-                    .autonomy
-                    .change_if_current(&id, revision as i64, goal)
-                    .await
-                    .map_err(failure)?;
-                if !applied.applied && applied.revision != revision as i64 {
-                    return Err(Failure::GoalStaleCalculation(convert::readable(
-                        id.as_lossless(),
-                    )));
-                }
-                Ok(applied.state)
-            } else {
-                core.autonomy.change(&id, goal).await
-            }
+            apply_goal(core, &id, goal, change.expected_revision).await?
         }
         Some(Kind::Value2(change)) => {
             let change = decisions(Some(change.permissions), change.guardrails, change.answers)?;
@@ -123,6 +131,38 @@ pub async fn set(
         Some(Kind::Value8(change)) => {
             let change = decisions(change.permissions, change.guardrails, Some(change.answers))?;
             core.autonomy.set_decisions(&id, change).await
+        }
+        Some(Kind::Value10(change)) => {
+            let marked = core
+                .autonomy
+                .complete_checked(
+                    &id,
+                    change.expected_revision.map(|revision| revision as i64),
+                    core.execution.jobs().clone(),
+                    core.execution.active(),
+                )
+                .await
+                .map_err(failure)?;
+            match marked {
+                autonomy::Marked::Refused(message) => {
+                    return Err(Failure::InvalidField {
+                        message,
+                        field: "completeGoal",
+                    });
+                }
+                autonomy::Marked::Applied(applied) => {
+                    if !applied.applied
+                        && change
+                            .expected_revision
+                            .is_some_and(|revision| revision as i64 != applied.revision)
+                    {
+                        return Err(Failure::GoalStaleCalculation(convert::readable(
+                            id.as_lossless(),
+                        )));
+                    }
+                    Ok(applied.state)
+                }
+            }
         }
         Some(Kind::Value9(change)) => {
             let mode = convert::execution_mode(change.execution)?;
@@ -364,6 +404,7 @@ pub(crate) fn goals(
                 location: runner.location().clone(),
                 agents: services.agents.clone(),
                 generate: Arc::new(runner.clone()),
+                decisions: runner.decisions().cloned(),
             },
             services,
         ))

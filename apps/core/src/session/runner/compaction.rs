@@ -1,21 +1,29 @@
 use super::{Local, error, helper::StreamInput};
+use crate::resources::decision::workflows;
 use crate::session::{
     cache_diagnostics,
     compaction::{self, Input, LiveState},
-    compaction_execution::{self, ManifestFuture},
-    compaction_gate, compaction_job,
-    compaction_policy::Resolved,
-    compaction_summary::{Generate, SUMMARY_TEMPLATE},
-    context_pressure::{self, Capabilities, Level},
-    live_state, model_history, projector, prompt_cache,
+    compaction_execution::{self, ManifestFuture, Publication},
+    compaction_gate::{self, Kind, Outline},
+    compaction_job,
+    compaction_policy::{self, Resolved},
+    compaction_summary::{Choice, Generate, Rank, SUMMARY_TEMPLATE},
+    context_pressure::{self, Capabilities},
+    history, live_state, model_history, projector, prompt_cache,
     run_coordinator::Error,
+    step_boundary::{self, Class, Guard},
     usage_attribution::Attribution,
 };
 use crate::tools::policy::helper::{CompactionScope, Role};
-use std::{future::Future, ops::Bound, pin::Pin};
+use std::{
+    future::Future,
+    ops::{Bound, ControlFlow},
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock},
+};
 use ycoding_ai::llm;
 use ycoding_schema::{
-    DomainEncode, JsonValue, ObjectEncoder, model, session, session_compaction, session_event,
+    JsonValue, LosslessString, ObjectEncoder, model, session, session_compaction, session_event,
     session_message,
 };
 use ycoding_store::{
@@ -33,8 +41,43 @@ pub(super) struct Helper {
     pub binding: Option<session_event::ProfileBinding>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Measured {
+    estimate: i64,
+    pressure: i64,
+    token_ratio: f64,
+    cap: i64,
+}
+
+impl Measured {
+    pub fn due_after(&self, used: Option<i64>) -> bool {
+        self.cap < i64::MAX && context_pressure::compaction_due(self.cap, self.after(used))
+    }
+
+    fn after(&self, used: Option<i64>) -> i64 {
+        self.pressure.max(used.unwrap_or(0))
+    }
+
+    /// The output limit `request` can be sent with now, everything added to it since the gate included.
+    pub fn output_limit(&self, request: &llm::Request) -> Result<Option<f64>, ycoding_ai::Error> {
+        let added = compaction_gate::estimated_provider_input_tokens(request) - self.estimate;
+        let pressure = self
+            .pressure
+            .saturating_add(context_pressure::scale_tokens(added, self.token_ratio));
+        if pressure < self.cap {
+            return request.fitted_output_tokens(pressure);
+        }
+        let mut failure = ycoding_ai::Error::new(
+            ycoding_ai::provider_error::Reason::InvalidRequest,
+            budget_message(pressure, self.cap),
+        );
+        failure.context_overflow = true;
+        Err(failure)
+    }
+}
+
 pub(super) enum Gate {
-    Proceed,
+    Proceed(Measured),
     Restart,
     Exceeded(Error),
 }
@@ -50,11 +93,11 @@ pub(super) struct GateInput<'a> {
     pub force: bool,
     pub fallback: bool,
     pub downstream: Option<context_pressure::Downstream>,
+    pub guard: Option<&'a Guard>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CompactionBudget {
-    pub context_window: i64,
     pub token_ratio: f64,
     pub overhead_tokens: i64,
 }
@@ -62,7 +105,6 @@ pub(super) struct CompactionBudget {
 impl Default for CompactionBudget {
     fn default() -> Self {
         Self {
-            context_window: 0,
             token_ratio: 1.0,
             overhead_tokens: 0,
         }
@@ -75,34 +117,55 @@ struct InputSample {
     overhead_tokens: i64,
 }
 
-struct MandatoryBudget {
-    force: bool,
-    context_window: i64,
-    cap: i64,
-    target: i64,
-    estimate: i64,
-    pressure: i64,
-    revision: i64,
+struct Boundary {
+    index: Option<usize>,
+    message: session_message::Id,
+    seq: i64,
 }
 
-impl Local {
-    fn compaction_advisor(&self) -> Option<&crate::tools::builtin::conversation_compact::Advisor> {
-        self.0
-            .services
-            .session_tools
-            .as_ref()
-            .map(|tools| tools.conversation_compact.as_ref())
-            .or(self.0.advisory.as_deref())
-    }
+struct Activation {
+    guard: Option<Guard>,
+    draft: Option<Arc<compaction::Draft>>,
+    publication: Option<Publication>,
+    route: String,
+    place: Option<step_boundary::Place>,
+    ready: Option<step_boundary::Place>,
+}
 
+struct Route {
+    digest: String,
+    cap: i64,
+}
+
+pub(super) struct Answered {
+    pub agent: ycoding_schema::agent::Id,
+    pub session: session::Info,
+    pub selection: model::Ref,
+    pub request: llm::Request,
+}
+
+/// What a step or its answer offers for compaction.
+struct Work<'a> {
+    session: &'a session::Info,
+    selection: &'a model::Ref,
+    request: &'a llm::Request,
+    outline: Vec<Outline>,
+    force: bool,
+}
+
+struct Limits {
+    estimate: i64,
+    pressure: i64,
+    cap: i64,
+    over: bool,
+}
+
+const MAX_BACKGROUND_FAILURES: usize = 3;
+const SUMMARY_CHARACTERS: usize = 1024 * 1024;
+
+impl Local {
     pub(super) async fn ensure_within_limit(&self, input: GateInput<'_>) -> Result<Gate, Error> {
-        let lock = self.ingress_lock(crate::instructions::join(
-            &["compact:".into(), input.session.id.as_lossless().clone()],
-            "",
-        ));
-        let _guard = lock.lock().await;
         let services = &self.0.services;
-        let policy = &services.compaction;
         let capabilities = Capabilities {
             context_window_tokens: input.context_window,
             max_output_tokens: input
@@ -110,7 +173,7 @@ impl Local {
                 .generation
                 .max_tokens
                 .map_or(input.output_limit, |tokens| tokens as i64),
-            context_safety_margin_tokens: policy.context_safety_margin_tokens,
+            context_safety_margin_tokens: services.compaction.context_safety_margin_tokens,
         };
         let estimate = compaction_gate::estimated_provider_input_tokens(input.request);
         let overhead_tokens = context_pressure::estimated_overhead_tokens(
@@ -141,137 +204,47 @@ impl Local {
                 ),
             };
         let pressure = sample.pressure;
-        let compaction_budget = CompactionBudget {
-            context_window: capabilities.context_window_tokens,
-            token_ratio: sample.token_ratio,
-            overhead_tokens: sample.overhead_tokens,
-        };
-        let cap = context_pressure::hard_input_cap_tokens(&capabilities);
+        let cap = input_cap(input.request, &capabilities);
         if cap <= 0 {
-            return Ok(Gate::Exceeded(budget_error(0, cap)));
+            return Ok(Gate::Exceeded(no_room_error(input.request, cap)));
         }
-        let blocked = || {
-            Ok(if pressure < cap {
-                Gate::Proceed
-            } else {
-                Gate::Exceeded(budget_error(pressure, cap))
-            })
+        let measured = Measured {
+            estimate,
+            pressure,
+            token_ratio: sample.token_ratio,
+            cap,
         };
-        if !input.force && pressure < cap {
-            if input.fallback {
-                return Ok(Gate::Proceed);
-            }
-            if let Some(advisor) = self.compaction_advisor() {
-                let level = context_pressure::level(&capabilities, policy, pressure);
-                if matches!(level, Level::Consider | Level::Advised) {
-                    let (revision, restored) = services
-                        .store
-                        .ensure_compaction_revision(&input.session.id, services.clock.now())
-                        .await?;
-                    if restored {
-                        return Ok(Gate::Restart);
-                    }
-                    let owner = input.session.id.clone();
-                    let history = input.history.to_vec();
-                    if let Some((boundary, seq)) = self
-                        .off_reactor(move |local| local.advisory_boundary(&owner, &history))
-                        .await?
-                    {
-                        let trigger = if level == Level::Consider {
-                            session_compaction::Trigger::Consider
-                        } else {
-                            session_compaction::Trigger::Advised
-                        };
-                        let target = compaction_gate::target_input_tokens(
-                            capabilities.context_window_tokens,
-                            policy,
-                        )
-                        .min(cap)
-                        .max(1);
-                        let make_admission =
-                            |trigger: session_compaction::Trigger, observed: i64| {
-                                compaction_job::AdmitInput {
-                                    id: None,
-                                    session: input.session.id.clone(),
-                                    trigger,
-                                    requested_through_message: boundary.clone(),
-                                    requested_through_seq: seq,
-                                    base_context_revision: revision,
-                                    target_max_input_tokens: target,
-                                    config_digest:
-                                        crate::session::compaction_policy::admission_digest(policy),
-                                    pressure: Some(session_compaction::Pressure {
-                                        estimated_input_tokens: non_negative(observed),
-                                        safe_input_tokens: non_negative(cap),
-                                    }),
-                                }
-                            };
-                        if !services
-                            .store
-                            .compaction_has_unchanged_deterministic_failure(make_admission(
-                                trigger, pressure,
-                            ))
-                            .await?
-                        {
-                            let admitted = advisor
-                                .observe(
-                                    crate::tools::builtin::conversation_compact::Context {
-                                        session: &input.session.id,
-                                        agent: input.agent,
-                                        capabilities: Some(capabilities),
-                                        request: input.request,
-                                        observed_input_tokens: Some(pressure),
-                                    },
-                                    |trigger, observed| Ok(make_admission(trigger, observed)),
-                                )
-                                .await;
-                            match admitted {
-                                Ok(Some(job)) => {
-                                    let settled =
-                                        self.settle(&input, &job, compaction_budget).await?;
-                                    if settled.status.as_str() == Some("ended") {
-                                        return Ok(Gate::Restart);
-                                    }
-                                    advisor.reset_failed(&input.session.id, trigger);
-                                }
-                                Ok(None) => {}
-                                Err(compaction_job::CompactionError::Store(failure)) => {
-                                    return Err(failure.into());
-                                }
-                                Err(_) => {
-                                    tracing::warn!("Advisory compaction admission is unavailable")
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let _ = advisor
-                        .observe(
-                            crate::tools::builtin::conversation_compact::Context {
-                                session: &input.session.id,
-                                agent: input.agent,
-                                capabilities: Some(capabilities),
-                                request: input.request,
-                                observed_input_tokens: Some(pressure),
-                            },
-                            |_, _| {
-                                Err(compaction_job::CompactionError::Conflict {
-                                    id: None,
-                                    message: "Normal pressure does not admit compaction".into(),
-                                })
-                            },
-                        )
-                        .await;
-                }
-            }
-            return Ok(Gate::Proceed);
-        }
+        let over = input.force || pressure >= cap;
         if input.fallback && !input.force {
-            return Ok(Gate::Exceeded(budget_error(pressure, cap)));
+            return Ok(if over {
+                Gate::Exceeded(budget_error(pressure, cap))
+            } else {
+                Gate::Proceed(measured)
+            });
         }
-        if let Some(advisor) = self.compaction_advisor() {
-            advisor.record_mandatory(&input.session.id);
+        if !over
+            && (!context_pressure::compaction_due(cap, pressure)
+                || input.agent.as_str() == Some("compaction"))
+        {
+            return Ok(Gate::Proceed(measured));
         }
+        let steps = step_boundary::for_client(&services.store.client);
+        let turn = match steps.compaction(&input.session.id) {
+            Ok(turn) => turn,
+            Err(running) if over => {
+                running.join(input.guard.cloned()).await;
+                return Ok(Gate::Restart);
+            }
+            Err(_) => return Ok(Gate::Proceed(measured)),
+        };
+        let place = if over {
+            steps.place(Class::Step).await
+        } else {
+            match steps.free_place(Class::Background) {
+                Some(place) => place,
+                None => return Ok(Gate::Proceed(measured)),
+            }
+        };
         let (revision, restored) = services
             .store
             .ensure_compaction_revision(&input.session.id, services.clock.now())
@@ -279,91 +252,353 @@ impl Local {
         if restored {
             return Ok(Gate::Restart);
         }
-        let pending = services.store.compaction_pending(&input.session.id).await?;
-        if let Some(existing) = pending.first() {
-            let _ = self.settle(&input, existing, compaction_budget).await?;
-            return Ok(Gate::Restart);
-        }
-        let target =
-            compaction_gate::target_input_tokens(capabilities.context_window_tokens, policy)
-                .min(cap)
-                .max(1);
-        let owner = input.session.id.clone();
-        let history = input.history.to_vec();
-        let request = input.request.clone();
-        let force = input.force;
-        let context_window = capabilities.context_window_tokens;
-        let boundaries = self
-            .off_reactor(move |local| {
-                local.mandatory_boundaries(
-                    &owner,
-                    &history,
-                    &request,
-                    MandatoryBudget {
-                        cap,
-                        target,
-                        estimate,
-                        pressure,
-                        revision,
-                        force,
-                        context_window,
-                    },
-                )
-            })
-            .await?;
-        if boundaries.is_empty() {
-            return blocked();
-        }
-        let admission = |(boundary, seq): &(session_message::Id, i64)| compaction_job::AdmitInput {
-            id: None,
-            session: input.session.id.clone(),
-            trigger: session_compaction::Trigger::Mandatory,
-            requested_through_message: boundary.clone(),
-            requested_through_seq: *seq,
-            base_context_revision: revision,
-            target_max_input_tokens: target,
-            config_digest: crate::session::compaction_policy::admission_digest(policy),
-            pressure: Some(session_compaction::Pressure {
-                estimated_input_tokens: non_negative(pressure),
-                safe_input_tokens: non_negative(cap),
-            }),
+        let limits = Limits {
+            estimate,
+            pressure,
+            cap,
+            over,
         };
-        let now = services.clock.now();
-        let mut boundary = None;
-        for candidate in boundaries {
-            if !services
-                .store
-                .compaction_has_unchanged_deterministic_failure(admission(&candidate))
-                .await?
-            {
-                boundary = Some(candidate);
-                break;
-            }
-        }
-        let Some(boundary) = boundary else {
-            return blocked();
+        let work = Work {
+            session: input.session,
+            selection: input.selection,
+            request: input.request,
+            outline: input.history.iter().map(Outline::from).collect(),
+            force: input.force,
         };
-        let admitted = match services
-            .store
-            .compaction_admit(admission(&boundary), now)
-            .await
-        {
-            Ok(job) => job,
+        let Some((job, joined)) = self.compaction_work(work, limits, revision).await? else {
+            return Ok(if pressure < cap {
+                Gate::Proceed(measured)
+            } else {
+                Gate::Exceeded(budget_error(pressure, cap))
+            });
+        };
+        let settling = self.spawn_compaction(
+            turn,
+            place,
+            input.session,
+            input.selection,
+            &job,
+            CompactionBudget {
+                token_ratio: sample.token_ratio,
+                overhead_tokens: sample.overhead_tokens,
+            },
+            input.guard.filter(|_| over).cloned(),
+        );
+        if !over {
+            return Ok(Gate::Proceed(measured));
+        }
+        let settled = match settled(settling).await {
+            Ok(settled) => settled,
             Err(compaction_job::CompactionError::Store(failure)) => return Err(failure.into()),
-            Err(failure) => return Err(error("compaction.admission", &failure.to_string())),
+            Err(failure) => return Err(error("compaction.execution", &failure.to_string())),
         };
-        let settled = self.settle(&input, &admitted, compaction_budget).await?;
-        let retryable = match settled.status.as_str() {
-            Some("failed") => matches!(
+        let final_failure = settled.status.as_str() == Some("failed")
+            && !matches!(
                 settled.error_code.as_ref().and_then(|code| code.as_str()),
                 Some("context_limit_unresolved" | "invalid_manifest")
-            ),
-            _ => true,
-        };
-        if !retryable {
-            return Ok(Gate::Exceeded(budget_error(pressure, cap)));
+            );
+        Ok(if final_failure && !joined {
+            Gate::Exceeded(budget_error(pressure, cap))
+        } else {
+            Gate::Restart
+        })
+    }
+
+    pub(super) fn compact_after_response(
+        &self,
+        answered: Answered,
+        measured: Measured,
+        used: Option<i64>,
+    ) {
+        if answered.agent.as_str() == Some("compaction") {
+            return;
         }
-        Ok(Gate::Restart)
+        let steps = step_boundary::for_client(&self.0.services.store.client);
+        let Ok(turn) = steps.compaction(&answered.session.id) else {
+            return;
+        };
+        let Some(place) = steps.free_place(Class::Background) else {
+            return;
+        };
+        let local = self.clone();
+        crate::exec::spawn(async move {
+            if let Err(failure) =
+                Box::pin(local.start_after_response(turn, place, answered, measured, used)).await
+            {
+                tracing::warn!(%failure, "Compaction after the response was not started");
+            }
+        })
+        .detach();
+    }
+
+    async fn start_after_response(
+        &self,
+        turn: step_boundary::Compaction,
+        place: step_boundary::Place,
+        answered: Answered,
+        measured: Measured,
+        used: Option<i64>,
+    ) -> Result<(), Error> {
+        let services = &self.0.services;
+        let (revision, restored) = services
+            .store
+            .ensure_compaction_revision(&answered.session.id, services.clock.now())
+            .await?;
+        if restored {
+            return Ok(());
+        }
+        let outline = self
+            .read_session(&answered.session.id, |store, id| Ok(outline(store, id)?))
+            .await?;
+        let Some(outline) = outline else {
+            return Ok(());
+        };
+        let limits = Limits {
+            estimate: measured.estimate,
+            pressure: measured.after(used),
+            cap: measured.cap,
+            over: false,
+        };
+        let work = Work {
+            session: &answered.session,
+            selection: &answered.selection,
+            request: &answered.request,
+            outline,
+            force: false,
+        };
+        if let Some((job, _)) = self.compaction_work(work, limits, revision).await? {
+            drop(self.spawn_compaction(
+                turn,
+                place,
+                &answered.session,
+                &answered.selection,
+                &job,
+                CompactionBudget {
+                    token_ratio: measured.token_ratio,
+                    overhead_tokens: context_pressure::estimated_overhead_tokens(
+                        &answered.request.system,
+                        &answered.request.tools,
+                    ),
+                },
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn compaction_work(
+        &self,
+        input: Work<'_>,
+        limits: Limits,
+        revision: i64,
+    ) -> Result<Option<(Job, bool)>, Error> {
+        let digest = self.compaction_digest(&input);
+        let target = compaction_gate::target_input_tokens(limits.cap);
+        let joined = self
+            .0
+            .services
+            .store
+            .compaction_pending(&input.session.id)
+            .await?
+            .into_iter()
+            .find(|job| {
+                job.status.as_str() == Some("running")
+                    || (job.base_context_revision == revision
+                        && job.target_max_input_tokens == Some(target)
+                        && job.config_digest.as_ref().and_then(|value| value.as_str())
+                            == Some(digest.as_str()))
+            });
+        if let Some(job) = joined {
+            return Ok(Some((job, true)));
+        }
+        Ok(self
+            .admit_automatic(input, limits, revision)
+            .await?
+            .map(|job| (job, false)))
+    }
+
+    fn compaction_digest(&self, input: &Work<'_>) -> String {
+        compaction_policy::job_digest(
+            &self.0.services.compaction,
+            input.selection,
+            &input.request.model.route.id,
+        )
+    }
+
+    async fn compaction_route(
+        &self,
+        session: &session::Info,
+        selection: &model::Ref,
+    ) -> Result<Route, Error> {
+        let (session, selection) = (session.clone(), selection.clone());
+        self.off_reactor(move |local| {
+            let services = &local.0.services;
+            let saved = services
+                .credentials
+                .all()
+                .map_err(|_| error("provider.auth", "Credentials could not be read"))?;
+            let catalog = services.models.catalog();
+            let agents = services.agents.snapshot();
+            let agent = agents.resolve(session.agent.as_ref());
+            let selected = session
+                .model
+                .clone()
+                .or_else(|| agent.and_then(|agent| agent.model.clone()))
+                .or_else(|| catalog.default_selection(&saved));
+            let binding = services.store.profile_binding(&session.id)?;
+            let downstream = local.uses_antigravity_cli(&selection);
+            let resolved = (!downstream)
+                .then(|| {
+                    local
+                        .select_attempt(&selection, &saved, binding.as_ref())
+                        .ok()
+                })
+                .flatten();
+            let info = resolved.as_ref().map(|model| &model.resolved.info);
+            let package = info.and_then(|info| info.package.clone());
+            let route = if downstream {
+                "antigravity-acp"
+            } else if package.as_ref().and_then(LosslessString::as_str)
+                == Some(crate::resources::auth::claude::sdk::PACKAGE)
+            {
+                "claude-agent"
+            } else {
+                ""
+            };
+            let cap = info.map_or(i64::MAX, |info| {
+                context_pressure::hard_input_cap_tokens(&context_pressure::capabilities(
+                    info,
+                    services.compaction.context_safety_margin_tokens,
+                    local.output_reserve(&session, route),
+                ))
+            });
+            Ok(Route {
+                digest: prompt_cache::sha256(&ycoding_schema::stringify_json(
+                    &ObjectEncoder::new()
+                        .field(
+                            "policy",
+                            compaction_policy::admission_digest(&services.compaction).as_str(),
+                        )
+                        .optional("selected", &selected)
+                        .field("selection", &selection)
+                        .optional("agent", &session.agent)
+                        .optional("binding", &binding)
+                        .field("route", route)
+                        .optional("apiModel", &info.map(|info| info.model_id.clone()))
+                        .optional("package", &package)
+                        .optional(
+                            "account",
+                            &resolved
+                                .as_ref()
+                                .and_then(|model| model.account_identity.clone())
+                                .map(|account| LosslessString::from(account.as_str())),
+                        )
+                        .field("cap", cap.to_string().as_str())
+                        .finish(),
+                )),
+                cap,
+            })
+        })
+        .await
+    }
+
+    async fn admit_automatic(
+        &self,
+        mut input: Work<'_>,
+        limits: Limits,
+        revision: i64,
+    ) -> Result<Option<Job>, Error> {
+        let services = &self.0.services;
+        if !limits.over
+            && services
+                .store
+                .compaction_failures(&input.session.id, revision)
+                .await?
+                .iter()
+                .filter(|job| {
+                    !matches!(
+                        job.error_code.as_ref().and_then(|code| code.as_str()),
+                        Some("superseded" | "cancelled")
+                    )
+                })
+                .count()
+                >= MAX_BACKGROUND_FAILURES
+        {
+            return Ok(None);
+        }
+        let owner = input.session.id.clone();
+        let history = std::mem::take(&mut input.outline);
+        let Some((boundary, history)) = self
+            .off_reactor(move |local| {
+                Ok(local
+                    .compaction_boundary(&owner, &history)?
+                    .map(|boundary| (boundary, history)))
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let reduced = boundary
+            .index
+            .and_then(|index| compaction_gate::reduced_request(input.request, &history, index + 1));
+        let remaining = match reduced {
+            Some(reduced) => {
+                let reduced = self
+                    .off_reactor(move |_| {
+                        Ok(compaction_gate::estimated_provider_input_tokens(&reduced))
+                    })
+                    .await?;
+                Some(compaction_gate::scaled_remaining_tokens(
+                    limits.estimate,
+                    reduced,
+                    limits.pressure,
+                ))
+            }
+            None => None,
+        };
+        let useful = match (limits.over, remaining) {
+            (true, Some(remaining)) => input.force || remaining < limits.cap,
+            (true, None) => true,
+            (false, Some(remaining)) => limits.pressure - remaining >= limits.cap / 10,
+            (false, None) => false,
+        };
+        if !useful {
+            return Ok(None);
+        }
+        let admission = || compaction_job::AdmitInput {
+            id: None,
+            session: input.session.id.clone(),
+            trigger: session_compaction::Trigger::Automatic,
+            requested_through_message: boundary.message.clone(),
+            requested_through_seq: boundary.seq,
+            base_context_revision: revision,
+            target_max_input_tokens: compaction_gate::target_input_tokens(limits.cap),
+            config_digest: self.compaction_digest(&input),
+            pressure: Some(session_compaction::Pressure {
+                estimated_input_tokens: non_negative(limits.pressure),
+                safe_input_tokens: non_negative(limits.cap),
+            }),
+        };
+        if services
+            .store
+            .compaction_has_unchanged_deterministic_failure(admission())
+            .await?
+        {
+            return Ok(None);
+        }
+        match services
+            .store
+            .compaction_admit(admission(), services.clock.now())
+            .await
+        {
+            Ok(job) => Ok(Some(job)),
+            Err(compaction_job::CompactionError::Store(failure)) => Err(failure.into()),
+            Err(failure) if limits.over => Err(error("compaction.admission", &failure.to_string())),
+            Err(failure) => {
+                tracing::warn!(%failure, "Background compaction was not admitted");
+                Ok(None)
+            }
+        }
     }
 
     async fn latest_provider_input_sample(
@@ -391,6 +626,8 @@ impl Local {
                 session_message::Info::Assistant(assistant)
                     if assistant.time.completed.is_some()
                         && assistant.error.is_none()
+                        && assistant.model == *input.selection
+                        && measured_on(assistant, &input.request.model.route.id)
                         && (assistant.tokens.is_some()
                             || assistant
                                 .diagnostics
@@ -475,11 +712,19 @@ impl Local {
             .iter()
             .position(|message| message.id.as_ref() == Some(assistant.id.as_lossless()))
             .map(|index| {
-                let prefix = llm::Request {
-                    messages: input.request.messages[..index].to_vec(),
-                    ..input.request.clone()
-                };
-                compaction_gate::estimated_provider_input_tokens(&prefix)
+                let prefix = input
+                    .request
+                    .with_messages(input.request.messages[..index].to_vec());
+                let measured_overhead = assistant
+                    .diagnostics
+                    .as_ref()
+                    .and_then(|diagnostics| diagnostics.context_breakdown.as_ref())
+                    .map_or(overhead_tokens, |breakdown| {
+                        breakdown.system.get() + breakdown.tools.get()
+                    });
+                (compaction_gate::estimated_provider_input_tokens(&prefix) - overhead_tokens
+                    + measured_overhead)
+                    .max(0)
             });
         let token_ratio = context_pressure::provider_token_ratio(
             context_pressure::Window::Request,
@@ -498,308 +743,97 @@ impl Local {
         })
     }
 
-    fn advisory_boundary(
+    fn compaction_boundary(
         &self,
         owner: &session::Id,
-        history: &[session_message::Info],
-    ) -> Result<Option<(session_message::Id, i64)>, Error> {
+        history: &[Outline],
+    ) -> Result<Option<Boundary>, Error> {
         let last_user = history
             .iter()
-            .rposition(|message| matches!(message, session_message::Info::User(_)));
-        let current_user = last_user.filter(|index| {
-            let later = &history[index + 1..];
-            !later.iter().any(|message| matches!(message, session_message::Info::Assistant(assistant) if assistant.time.completed.is_some()))
-                || later.iter().any(|message| matches!(message, session_message::Info::Assistant(assistant) if assistant.time.completed.is_none()))
-        });
-        let snapshot = self.0.services.store.client.snapshot()?;
-        let active_summary_seq = match snapshot
-            .get::<ContextStateTable>(&crate::session::key(owner.as_lossless()))?
-            .filter(|state| state.status.as_str() == Some("active"))
-        {
-            Some(state) => model_history::prepared_summary(&snapshot, owner, &state)?
-                .map(|summary| summary.sequence),
-            None => None,
+            .rposition(|message| matches!(message.kind, Kind::User { .. }));
+        let first_open = last_user.map_or(0, |index| index + 1);
+        let unfinished = |index: usize| match history[index].kind {
+            Kind::Assistant { completed, working } => !completed || working && index >= first_open,
+            _ => false,
         };
-        let mut latest = None;
-        for (index, message) in history.iter().enumerate() {
-            if Some(index) == current_user
-                || matches!(message, session_message::Info::Assistant(assistant) if assistant.time.completed.is_none())
-            {
-                break;
-            }
-            if let session_message::Info::User(user) = message
-                && user.time.consumed.is_none()
-                && self.0.services.store.pending(&user.id)?.is_some()
-            {
-                break;
-            }
-            if matches!(
-                message,
-                session_message::Info::Compaction(
-                    session_message::Compaction::Failed(_)
-                        | session_message::Compaction::FailedV1(_)
-                        | session_message::Compaction::Pending(_)
-                        | session_message::Compaction::Running(_)
-                        | session_message::Compaction::RunningV1(_)
-                )
-            ) || matches!(
-                message,
-                session_message::Info::Shell(shell) if shell.time.completed.is_none()
-            ) {
-                continue;
-            }
-            let JsonValue::Object(encoded) = message.encode() else {
-                continue;
-            };
-            let Some(JsonValue::String(id)) = encoded.get(&"id".into()) else {
-                continue;
-            };
-            let Some(row) = snapshot.get::<MessageTable>(&crate::session::key(id))? else {
-                continue;
-            };
-            if active_summary_seq.is_some_and(|summary_seq| row.seq <= summary_seq) {
-                continue;
-            }
-            let id = session_message::Id::new(row.id.to_utf8().unwrap_or_default())
-                .map_err(|_| error("unknown", "Stored message identity is invalid"))?;
-            latest = Some((id, row.seq));
-        }
-        Ok(latest)
-    }
-
-    fn mandatory_boundaries(
-        &self,
-        owner: &session::Id,
-        history: &[session_message::Info],
-        request: &llm::Request,
-        budget: MandatoryBudget,
-    ) -> Result<Vec<(session_message::Id, i64)>, Error> {
-        let last_user = history
-            .iter()
-            .rposition(|message| matches!(message, session_message::Info::User(_)));
-        let (has_completed_after_last_user, has_unfinished_after_last_user) =
-            last_user.map_or((false, false), |index| {
-                let later = &history[index + 1..];
-                (
-                    later.iter().any(|message| {
-                        matches!(
-                            message,
-                            session_message::Info::Assistant(assistant)
-                                if assistant.time.completed.is_some()
-                        )
-                    }),
-                    later.iter().any(|message| {
-                        matches!(
-                            message,
-                            session_message::Info::Assistant(assistant)
-                                if assistant.time.completed.is_none()
-                        )
-                    }),
-                )
-            });
-        let current_user =
-            last_user.filter(|_| !has_completed_after_last_user || has_unfinished_after_last_user);
+        let assistants = (first_open..history.len())
+            .filter(|index| matches!(history[*index].kind, Kind::Assistant { .. }))
+            .collect::<Vec<_>>();
+        let answering = assistants.iter().any(|index| unfinished(*index));
+        let answered = assistants.iter().any(|index| !unfinished(*index));
+        let current = last_user.filter(|_| !answered || answering);
         let snapshot = self.0.services.store.client.snapshot()?;
-        let active_state = snapshot
+        let active = snapshot
             .get::<ContextStateTable>(&crate::session::key(owner.as_lossless()))?
             .filter(|state| state.status.as_str() == Some("active"));
-        let active_summary_seq = match active_state.as_ref() {
+        let covered = match &active {
             Some(state) => model_history::prepared_summary(&snapshot, owner, state)?
                 .map(|summary| summary.sequence),
             None => None,
         };
-        struct CollectedBoundaries {
-            candidates: Vec<(usize, (session_message::Id, i64))>,
-            failed: Vec<(ycoding_schema::LosslessString, i64)>,
-        }
-        let collect_candidates = |stop_at: Option<usize>| -> Result<CollectedBoundaries, Error> {
-            let mut candidates = Vec::new();
-            let mut failed = Vec::new();
+        let latest = |stop: Option<usize>| -> Result<Option<Boundary>, Error> {
+            let mut end = history.len();
             for (index, message) in history.iter().enumerate() {
-                if Some(index) == stop_at
-                    || matches!(
-                        message,
-                        session_message::Info::Assistant(assistant)
-                            if assistant.time.completed.is_none()
-                    )
-                {
+                let waiting = message.kind == Kind::User { consumed: false }
+                    && self.0.services.store.pending(&message.id)?.is_some();
+                if Some(index) == stop || waiting || unfinished(index) {
+                    end = index;
                     break;
                 }
-                if let session_message::Info::User(user) = message
-                    && user.time.consumed.is_none()
-                    && self.0.services.store.pending(&user.id)?.is_some()
-                {
-                    break;
-                }
-                if let session_message::Info::Compaction(session_message::Compaction::Failed(
-                    marker,
-                )) = message
-                {
-                    if let Some(job) = self.0.services.store.compaction_job(&marker.job_id)?
-                        && job.base_context_revision == budget.revision
-                        && job.trigger.as_str()
-                            == Some(session_compaction::Trigger::Mandatory.as_str())
-                        && matches!(
-                            marker.code,
-                            session_compaction::FailureCode::ContextLimitUnresolved
-                                | session_compaction::FailureCode::InvalidManifest
-                        )
-                    {
-                        failed.push((job.requested_through_message_id, job.requested_through_seq));
-                    }
-                    continue;
-                }
+            }
+            for (index, message) in history[..end].iter().enumerate().rev() {
                 if matches!(
-                    message,
-                    session_message::Info::Compaction(
-                        session_message::Compaction::FailedV1(_)
-                            | session_message::Compaction::Pending(_)
-                            | session_message::Compaction::Running(_)
-                            | session_message::Compaction::RunningV1(_)
-                            | session_message::Compaction::Completed(_)
-                    )
-                ) || matches!(
-                    message,
-                    session_message::Info::Shell(shell) if shell.time.completed.is_none()
+                    message.kind,
+                    Kind::Compaction | Kind::Shell { completed: false }
                 ) {
                     continue;
                 }
-                let JsonValue::Object(encoded) = message.encode() else {
+                let Some(row) =
+                    snapshot.get::<MessageTable>(&crate::session::key(message.id.as_lossless()))?
+                else {
                     continue;
                 };
-                let Some(JsonValue::String(id)) = encoded.get(&"id".into()) else {
-                    continue;
-                };
-                let Some(row) = snapshot.get::<MessageTable>(&crate::session::key(id))? else {
-                    continue;
-                };
-                if active_summary_seq.is_some_and(|summary_seq| row.seq <= summary_seq) {
-                    continue;
+                if covered.is_some_and(|covered| row.seq <= covered) {
+                    return Ok(None);
                 }
-                let id = session_message::Id::new(row.id.to_utf8().unwrap_or_default())
-                    .map_err(|_| error("unknown", "Stored message identity is invalid"))?;
-                candidates.push((index, (id, row.seq)));
+                return Ok(Some(Boundary {
+                    index: Some(index),
+                    message: message.id.clone(),
+                    seq: row.seq,
+                }));
             }
-            Ok(CollectedBoundaries { candidates, failed })
+            Ok(None)
         };
-        let CollectedBoundaries {
-            mut candidates,
-            mut failed,
-        } = collect_candidates(current_user)?;
-        if candidates.is_empty()
-            && current_user.is_some()
-            && has_completed_after_last_user
-            && has_unfinished_after_last_user
+        if let Some(boundary) = latest(current)? {
+            return Ok(Some(boundary));
+        }
+        if current.is_some()
+            && answered
+            && answering
+            && let Some(boundary) = latest(None)?
         {
-            let collected = collect_candidates(None)?;
-            candidates = collected.candidates;
-            failed = collected.failed;
+            return Ok(Some(boundary));
         }
-        if candidates.is_empty() {
-            if let Some(anchor) = model_history::checkpoint_source(&snapshot, owner)? {
-                return Ok(vec![(
-                    anchor.covered_through.message_id,
-                    anchor.covered_through.seq.get(),
-                )]);
-            }
-            if let Some(state) = active_state
-                && let (Some(boundary_id), Some(boundary_seq)) = (
-                    state.covered_through_message_id.as_ref(),
-                    state.covered_through_seq,
-                )
-            {
-                let boundary = session_message::Id::new(boundary_id.to_utf8().unwrap_or_default())
-                    .map_err(|_| error("unknown", "Stored message identity is invalid"))?;
-                return Ok(vec![(boundary, boundary_seq)]);
-            }
-            return Ok(Vec::new());
+        if let Some(anchor) = model_history::checkpoint_source(&snapshot, owner)? {
+            return Ok(Some(Boundary {
+                index: None,
+                message: anchor.covered_through.message_id,
+                seq: anchor.covered_through.seq.get(),
+            }));
         }
-        let effective_pressure = if budget.force {
-            budget.pressure.max(budget.context_window)
-        } else {
-            budget.pressure
+        let Some((message, seq)) = active.and_then(|state| {
+            state
+                .covered_through_message_id
+                .zip(state.covered_through_seq)
+        }) else {
+            return Ok(None);
         };
-        if !budget.force
-            && candidates.last().is_some_and(|(index, _)| {
-                compaction_gate::reduced_provider_input_tokens(request, history, index + 1)
-                    .is_some_and(|retained| {
-                        compaction_gate::scaled_remaining_tokens(
-                            budget.estimate,
-                            retained,
-                            effective_pressure,
-                        ) >= budget.cap
-                    })
-            })
-        {
-            return Ok(Vec::new());
-        }
-        let goal = if effective_pressure > budget.estimate {
-            budget.target.min(budget.cap)
-        } else {
-            budget.cap
-        };
-        let mut lower = 0;
-        let mut upper = candidates.len();
-        while lower < upper {
-            let middle = (lower + upper) / 2;
-            let fits = compaction_gate::reduced_provider_input_tokens(
-                request,
-                history,
-                candidates[middle].0 + 1,
-            )
-            .is_some_and(|reduced| {
-                compaction_gate::scaled_remaining_tokens(
-                    budget.estimate,
-                    reduced,
-                    effective_pressure,
-                ) < goal
-            });
-            if fits {
-                upper = middle;
-            } else {
-                lower = middle + 1;
-            }
-        }
-        let mut start = lower.min(candidates.len() - 1);
-        while start + 1 < candidates.len()
-            && !matches!(
-                history[candidates[start + 1].0],
-                session_message::Info::User(_)
-            )
-        {
-            start += 1;
-        }
-        let mut boundaries = candidates[start..]
-            .iter()
-            .chain(
-                candidates[..if lower == candidates.len() { start } else { 0 }]
-                    .iter()
-                    .rev(),
-            )
-            .map(|(_, boundary)| boundary.clone())
-            .collect::<Vec<_>>();
-        boundaries.sort_by_key(|(id, seq)| {
-            failed
-                .iter()
-                .any(|(failed_id, failed_seq)| failed_id == id.as_lossless() && failed_seq == seq)
-        });
-        Ok(boundaries)
-    }
-
-    async fn settle(
-        &self,
-        input: &GateInput<'_>,
-        job: &Job,
-        budget: CompactionBudget,
-    ) -> Result<Job, Error> {
-        match self
-            .run_compaction(input.session, input.selection, job, Some(budget))
-            .await
-        {
-            Ok(settled) => Ok(settled),
-            Err(compaction_job::CompactionError::Store(failure)) => Err(failure.into()),
-            Err(failure) => Err(error("compaction.execution", &failure.to_string())),
-        }
+        Ok(Some(Boundary {
+            index: None,
+            message: session_message::Id::new(message.to_utf8().unwrap_or_default())
+                .map_err(|_| error("unknown", "Stored message identity is invalid"))?,
+            seq,
+        }))
     }
 
     pub(super) async fn run_compaction(
@@ -807,80 +841,204 @@ impl Local {
         owner: &session::Info,
         selection: &model::Ref,
         job: &Job,
-        budget: Option<CompactionBudget>,
+        guard: Option<Guard>,
     ) -> Result<Job, compaction_job::CompactionError> {
+        let id = compaction_execution::job_id(&job.id)?;
+        let store = &self.0.services.store;
+        let steps = step_boundary::for_client(&store.client);
+        let class = match guard {
+            Some(_) => Class::Step,
+            None => Class::Requested,
+        };
+        loop {
+            let place = steps.place(class).await;
+            match steps.compaction(&owner.id) {
+                Ok(turn) => {
+                    return settled(self.spawn_compaction(
+                        turn,
+                        place,
+                        owner,
+                        selection,
+                        job,
+                        CompactionBudget::default(),
+                        guard,
+                    ))
+                    .await;
+                }
+                Err(running) => {
+                    drop(place);
+                    running.join(guard.clone()).await;
+                }
+            }
+            if let Some(settled) = store.compaction_job(&id)?
+                && matches!(settled.status.as_str(), Some("ended" | "failed"))
+            {
+                return Ok(settled);
+            }
+        }
+    }
+
+    /// Makes room for a Session whose history is too long to be read for its next request. `false` when
+    /// nothing finished can be summarised or the summary failed; the history stays as it is.
+    pub(super) async fn compact_unread(
+        &self,
+        session: &session::Info,
+        selection: &model::Ref,
+        route: &str,
+        cap: i64,
+        guard: Option<&Guard>,
+    ) -> Result<bool, Error> {
+        let services = &self.0.services;
+        let store = &services.store;
+        let (revision, restored) = store
+            .ensure_compaction_revision(&session.id, services.clock.now())
+            .await?;
+        if restored {
+            return Ok(true);
+        }
+        let failed = |failure| match failure {
+            compaction_job::CompactionError::Store(failure) => Error::from(failure),
+            failure => error("compaction.execution", &failure.to_string()),
+        };
+        let active = store.compaction_pending(&session.id).await?;
+        let job = match active.into_iter().next() {
+            Some(job) => job,
+            None => {
+                let id = session.id.clone();
+                let Some((message, seq)) = self
+                    .off_reactor(move |local| {
+                        if let Some(finished) = local.requested_boundary(&id)? {
+                            return Ok(Some(finished));
+                        }
+                        let earlier = match outline(&local.0.services.store, &id)? {
+                            Some(history) => local.compaction_boundary(&id, &history)?,
+                            None => None,
+                        };
+                        Ok(earlier
+                            .filter(|boundary| boundary.index.is_some())
+                            .map(|boundary| (boundary.message, boundary.seq)))
+                    })
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                let input = || compaction_job::AdmitInput {
+                    id: None,
+                    session: session.id.clone(),
+                    trigger: session_compaction::Trigger::Automatic,
+                    requested_through_message: message.clone(),
+                    requested_through_seq: seq,
+                    base_context_revision: revision,
+                    target_max_input_tokens: compaction_gate::target_input_tokens(cap),
+                    config_digest: compaction_policy::job_digest(
+                        &services.compaction,
+                        selection,
+                        route,
+                    ),
+                    pressure: None,
+                };
+                if store
+                    .compaction_has_unchanged_deterministic_failure(input())
+                    .await?
+                {
+                    return Ok(false);
+                }
+                store
+                    .compaction_admit(input(), services.clock.now())
+                    .await
+                    .map_err(failed)?
+            }
+        };
+        let settled = self
+            .run_compaction(session, selection, &job, guard.cloned())
+            .await
+            .map_err(failed)?;
+        Ok(settled.status.as_str() == Some("ended"))
+    }
+
+    /// Settles a job that never started. A job that runs, ended or was replaced stays as it is.
+    pub(super) async fn abandon_compaction(&self, job: &Job) {
+        let services = &self.0.services;
+        let Ok(id) = compaction_execution::job_id(&job.id) else {
+            return;
+        };
+        if let Err(compaction_job::CompactionError::Store(failure)) = services
+            .store
+            .compaction_fail(compaction_job::FailInput {
+                id,
+                owner: None,
+                code: session_compaction::FailureCode::Cancelled,
+                now: services.clock.now(),
+            })
+            .await
+        {
+            tracing::warn!(%failure, "A compaction that could not start was not settled");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_compaction(
+        &self,
+        turn: step_boundary::Compaction,
+        place: step_boundary::Place,
+        owner: &session::Info,
+        selection: &model::Ref,
+        job: &Job,
+        budget: CompactionBudget,
+        guard: Option<Guard>,
+    ) -> Settling {
         let runner = self.clone();
         let owner = owner.clone();
         let selection = selection.clone();
         let job = job.clone();
-        let budget = budget.unwrap_or_default();
         let (tx, rx) = futures_channel::oneshot::channel();
         crate::exec::spawn(async move {
-            let outcome = async move {
-                let lock = runner.ingress_lock(crate::instructions::join(
-                    &["compact-worker:".into(), owner.id.as_lossless().clone()],
-                    "",
-                ));
-                let _guard = lock.lock().await;
-                let id = compaction_execution::job_id(&job.id)?;
-                let store = &runner.0.services.store;
-                if let Some(settled) = store.compaction_job(&id)?
-                    && matches!(settled.status.as_str(), Some("ended" | "failed"))
-                {
-                    return Ok(settled);
-                }
-                let started = std::time::Instant::now();
-                let result =
-                    Box::pin(runner.execute_compaction(&owner, &selection, &job, &id, budget))
-                        .await;
-                ycoding_store::analytics::operations::record(
-                    ycoding_store::analytics::operations::Metric::CompactionMicros,
-                    started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-                    if result
-                        .as_ref()
-                        .is_ok_and(|job| job.status.as_str() == Some("ended"))
-                    {
-                        ycoding_store::analytics::operations::Outcome::Ok
-                    } else {
-                        ycoding_store::analytics::operations::Outcome::Failed
-                    },
-                );
-                let settled = result?;
-                if settled.status.as_str() == Some("ended") {
-                    store
-                        .clear_continuation(&owner.id, runner.0.services.clock.now())
-                        .await?;
-                    if let Some(sdk) = runner
-                        .0
-                        .services
-                        .claude
-                        .as_ref()
-                        .and_then(|host| host.accounts.sdk())
-                    {
-                        sdk.cancel(owner.id.as_lossless()).await;
-                    }
-                }
-                Ok(settled)
-            }
+            let started = std::time::Instant::now();
+            let result = Box::pin(
+                runner.execute_compaction(&turn, place, &owner, &selection, &job, budget, guard),
+            )
             .await;
-            let _ = tx.send(outcome);
+            ycoding_store::analytics::operations::record(
+                ycoding_store::analytics::operations::Metric::CompactionMicros,
+                started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                if result
+                    .as_ref()
+                    .is_ok_and(|job| job.status.as_str() == Some("ended"))
+                {
+                    ycoding_store::analytics::operations::Outcome::Ok
+                } else {
+                    ycoding_store::analytics::operations::Outcome::Failed
+                },
+            );
+            if let Err(failure) = &result {
+                tracing::warn!(%failure, "Compaction ended without a settled job");
+                runner.abandon_compaction(&job).await;
+            }
+            drop(turn);
+            let _ = tx.send(result);
         })
         .detach();
-        rx.await.map_err(|_| ycoding_store::Error::Domain {
-            kind: "compaction.worker",
-            message: "Compaction worker stopped before settlement",
-        })?
+        rx
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_compaction(
         &self,
+        turn: &step_boundary::Compaction,
+        place: step_boundary::Place,
         owner: &session::Info,
         selection: &model::Ref,
         job: &Job,
-        id: &session_compaction::Id,
         budget: CompactionBudget,
+        guard: Option<Guard>,
     ) -> Result<Job, compaction_job::CompactionError> {
         let services = &self.0.services;
+        let id = &compaction_execution::job_id(&job.id)?;
+        if let Some(settled) = services.store.compaction_job(id)?
+            && matches!(settled.status.as_str(), Some("ended" | "failed"))
+        {
+            return Ok(settled);
+        }
         let attribution = Attribution::explicit(
             job.usage_anchor
                 .as_ref()
@@ -891,25 +1049,38 @@ impl Local {
             owner.id.clone(),
             attribution.anchor().cloned(),
         );
-        let helper = Box::pin(self.resolve_helper(owner, selection)).await;
-        let helper_session = match &helper {
-            Some(helper) => Some(Box::pin(self.helper_session(owner, helper, job)).await?),
-            None => None,
+        let helper = Box::pin(self.resolve_helper(owner, selection))
+            .await
+            .filter(|helper| self.bounded_helper(helper, "").is_some());
+        let helper = helper.as_ref();
+        let helper_session = &OnceLock::new();
+        let generate = |prompt: String,
+                        deadline|
+         -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+            let attribution = attribution.clone();
+            Box::pin(async move {
+                let (helper, session) = helper.zip(helper_session.get())?;
+                Box::pin(self.helper_request(helper, session, prompt, deadline, attribution)).await
+            })
         };
-        let resolved = helper.as_ref().zip(helper_session.as_ref());
-        let generate =
-            |prompt: String| -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
-                let attribution = attribution.clone();
+        let generate: Generate<'_> = &generate;
+        let rank =
+            |choice: Choice| -> Pin<Box<dyn Future<Output = Option<Vec<usize>>> + Send + '_>> {
                 Box::pin(async move {
-                    let (helper, session) = resolved?;
-                    Box::pin(self.helper_request(helper, session, prompt, attribution)).await
+                    workflows::rank_history(
+                        self.decisions()?,
+                        &owner.id,
+                        &choice.objective,
+                        &choice.groups,
+                    )
+                    .await
                 })
             };
-        let generate: Generate<'_> = &generate;
+        let rank: Rank<'_> = &rank;
         let policy: &Resolved = &services.compaction;
         let client = services.store.client.clone();
         let guardrails = services.guardrails.clone();
-        let live: compaction::LoadLiveState = std::sync::Arc::new(move |id: &session::Id| {
+        let live: compaction::LoadLiveState = Arc::new(move |id: &session::Id| {
             live_state::load(&client, id, || {
                 guardrails.snapshot(id).map(|snapshot| live_state::Source {
                     sequence: snapshot.sequence,
@@ -922,24 +1093,151 @@ impl Local {
             })
             .map_err(|_| session_compaction::FailureCode::MigrationFailed)
         });
-        let builder = |job: Job| -> ManifestFuture<'_> {
+        let manual = job.trigger.as_str() == Some("manual");
+        let routed = |session: &session::Info| match &session.model {
+            Some(model) if manual => model.clone(),
+            _ => selection.clone(),
+        };
+        let route = self
+            .compaction_route(owner, &routed(owner))
+            .await
+            .map_err(|failure| compaction_job::CompactionError::Conflict {
+                id: Some(job.id.clone()),
+                message: failure.to_string(),
+            })?;
+        let activation = Mutex::new(Activation {
+            guard,
+            draft: None,
+            publication: None,
+            route: route.digest,
+            place: Some(place),
+            ready: None,
+        });
+        let steps = step_boundary::for_client(&services.store.client);
+        let held = || activation.lock().unwrap_or_else(|error| error.into_inner());
+        let draft = async |job: &Job, live: compaction::LoadLiveState, helped: bool| {
+            let helper = helper.filter(|_| helped);
+            if let Some(helper) = helper
+                && helper_session.get().is_none()
+            {
+                let session = Box::pin(self.helper_session(owner, helper, job)).await?;
+                let _ = helper_session.set(session);
+            }
+            compaction::draft(Input {
+                store: &services.store,
+                job,
+                policy,
+                helper_input_tokens: helper.and_then(|helper| self.helper_input_tokens(helper)),
+                token_ratio: budget.token_ratio,
+                overhead_tokens: budget.overhead_tokens,
+                generate: helper.map(|_| generate),
+                rank: helper.map(|_| rank),
+                live_state: live,
+            })
+            .await
+            .map(Arc::new)
+        };
+        let builder = |mut job: Job| -> ManifestFuture<'_> {
             let live = live.clone();
+            let (held, draft, routed, steps) = (&held, &draft, &routed, &steps);
             Box::pin(async move {
-                compaction::manifest(Input {
-                    store: &services.store,
-                    job: &job,
-                    policy,
-                    helper_context_window: resolved.map(|(helper, _)| helper.context_window),
-                    context_window: budget.context_window,
-                    token_ratio: budget.token_ratio,
-                    overhead_tokens: budget.overhead_tokens,
-                    generate: resolved.map(|_| generate),
-                    live_state: live,
-                })
-                .await
+                let prepared = held().draft.clone();
+                let mut prepared = match prepared {
+                    Some(prepared) => prepared,
+                    None => draft(&job, live.clone(), true).await?,
+                };
+                let waiting = held().guard.is_none();
+                if waiting {
+                    let _ = prepared.finish().await;
+                    prepared.unload();
+                    {
+                        let mut held = held();
+                        held.draft = Some(prepared.clone());
+                        held.ready = steps.free_place(Class::Ready);
+                        if held.ready.is_some() {
+                            held.place = None;
+                        }
+                    }
+                    let guard = turn.activation().await;
+                    held().guard = Some(guard);
+                    let placed = held().place.is_some();
+                    if !placed {
+                        let place = steps.place(Class::Activation).await;
+                        let mut held = held();
+                        held.place = Some(place);
+                        held.ready = None;
+                    }
+                }
+                let guardrails = services.guardrails.clone();
+                let fence = self
+                    .read_session(&owner.id, move |store, id| {
+                        Ok(compaction::fence(
+                            store,
+                            id,
+                            Arc::new(move |root| guardrails.sequence(root)),
+                        )?)
+                    })
+                    .await
+                    .map_err(|_| session_compaction::FailureCode::MigrationFailed)?;
+                let current = self
+                    .read_session(&owner.id, |store, id| Ok(store.get(id)?))
+                    .await
+                    .map_err(|_| session_compaction::FailureCode::MigrationFailed)?
+                    .ok_or(session_compaction::FailureCode::Superseded)?;
+                let route = self
+                    .compaction_route(&current, &routed(&current))
+                    .await
+                    .map_err(|_| session_compaction::FailureCode::MigrationFailed)?;
+                let changed = held().route != route.digest;
+                if changed {
+                    if !manual || route.cap <= 0 {
+                        return Err(session_compaction::FailureCode::Superseded);
+                    }
+                    if route.cap < i64::MAX {
+                        let target = compaction_gate::target_input_tokens(route.cap);
+                        job.target_max_input_tokens =
+                            Some(job.target_max_input_tokens.unwrap_or(target).min(target));
+                    }
+                    prepared = draft(&job, live.clone(), false).await?;
+                    held().route = route.digest;
+                }
+                let basis = match prepared.current(&services.store).await? {
+                    Some(basis) => basis,
+                    None => {
+                        prepared = draft(&job, live, false).await?;
+                        prepared
+                            .current(&services.store)
+                            .await?
+                            .ok_or(session_compaction::FailureCode::ProtectedStateChanged)?
+                    }
+                };
+                {
+                    let mut held = held();
+                    held.draft = Some(prepared.clone());
+                    held.publication = Some(Publication { basis, fence });
+                }
+                prepared.finish().await
             })
         };
-        compaction_execution::run(&services.store, &*services.clock, id, &builder).await
+        let settled = compaction_execution::run_checked(
+            &services.store,
+            &*services.clock,
+            id,
+            &builder,
+            &|| held().publication.clone(),
+        )
+        .await?;
+        let between_steps = held().guard.is_some();
+        if between_steps
+            && settled.status.as_str() == Some("ended")
+            && let Some(sdk) = services
+                .claude
+                .as_ref()
+                .and_then(|host| host.accounts.sdk())
+        {
+            sdk.cancel(owner.id.as_lossless()).await;
+        }
+        Ok(settled)
     }
 
     async fn resolve_helper(
@@ -991,7 +1289,12 @@ impl Local {
             selection: selected.clone(),
             costs: resolution.resolved.info.cost.clone(),
             account_identity: resolution.account_identity,
-            context_window: context_pressure::effective_input_window(&resolution.resolved.info),
+            context_window: context_pressure::effective_input_window(
+                &resolution.resolved.info,
+                services
+                    .compaction
+                    .output_reserve_tokens(Some(services.compaction.max_output_tokens as f64)),
+            ),
             binding: resolution.binding,
         })
     }
@@ -1001,57 +1304,83 @@ impl Local {
         owner: &session::Info,
         helper: &Helper,
         job: &Job,
-    ) -> Result<session::Id, compaction_job::CompactionError> {
+    ) -> Result<session::Id, session_compaction::FailureCode> {
         let services = &self.0.services;
         let digest = prompt_cache::sha256(&job.id.to_utf8().unwrap_or_default());
-        let id = session::Id::new(format!("ses_compaction_{}", &digest[..24])).map_err(|_| {
-            compaction_job::CompactionError::Conflict {
-                id: Some(job.id.clone()),
-                message: "Compaction helper Session identity is invalid".into(),
-            }
-        })?;
+        let unavailable = session_compaction::FailureCode::MigrationFailed;
+        let id = session::Id::new(format!("ses_compaction_{}", &digest[..24]))
+            .map_err(|_| unavailable)?;
         let now = services.clock.now();
+        let created = NewEvent {
+            id: projector::random_event_id()
+                .map_err(|_| unavailable)?
+                .as_lossless()
+                .clone(),
+            aggregate_id: id.as_lossless().clone(),
+            created: now,
+            type_: "session.created.2".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", &id)
+                .field("projectID", &owner.project_id)
+                .field("scope", &owner.scope)
+                .field("location", &owner.location)
+                .optional("subpath", &owner.subpath)
+                .field(
+                    "title",
+                    format!("Compaction {}", job.id.to_utf8().unwrap_or_default()).as_str(),
+                )
+                .field("created", &(now as f64))
+                .field("parentID", &owner.id)
+                .field("agent", "compaction")
+                .field("model", &helper.selection)
+                .optional("permissionCeiling", &owner.permission_ceiling)
+                .finish(),
+        };
         services
             .store
-            .create(NewEvent {
-                id: projector::random_event_id()?.as_lossless().clone(),
-                aggregate_id: id.as_lossless().clone(),
-                created: now,
-                type_: "session.created.2".into(),
-                data: ObjectEncoder::new()
-                    .field("sessionID", &id)
-                    .field("projectID", &owner.project_id)
-                    .field("scope", &owner.scope)
-                    .field("location", &owner.location)
-                    .optional("subpath", &owner.subpath)
-                    .field(
-                        "title",
-                        format!("Compaction {}", job.id.to_utf8().unwrap_or_default()).as_str(),
-                    )
-                    .field("created", &(now as f64))
-                    .field("parentID", &owner.id)
-                    .field("agent", "compaction")
-                    .field("model", &helper.selection)
-                    .optional("permissionCeiling", &owner.permission_ceiling)
-                    .finish(),
-            })
-            .await?;
-        if let Some(binding) = &helper.binding {
-            services
-                .store
-                .publish(NewEvent {
-                    id: projector::random_event_id()?.as_lossless().clone(),
-                    aggregate_id: id.as_lossless().clone(),
-                    created: now,
-                    type_: "session.profile.bound.1".into(),
-                    data: ObjectEncoder::new()
-                        .field("sessionID", &id)
-                        .field("binding", binding)
-                        .finish(),
-                })
-                .await?;
+            .compaction_helper(job, created, helper.binding.clone())
+            .await
+            .map_err(|_| unavailable)?
+            .then_some(id)
+            .ok_or(session_compaction::FailureCode::Superseded)
+    }
+
+    /// The helper with the configured output limit, when that limit and its window hold `prompt`.
+    fn bounded_helper(&self, helper: &Helper, prompt: &str) -> Option<Helper> {
+        let policy = &self.0.services.compaction;
+        let mut bounded = helper.clone();
+        if policy.max_output_tokens > 0 {
+            bounded.model.cap_output(policy.max_output_tokens as f64);
         }
-        Ok(id)
+        let mut request = llm::Request::new(bounded.model.clone());
+        request.system = vec![SUMMARY_TEMPLATE.into()];
+        request.messages = vec![llm::Message::user(prompt)];
+        request.generation.max_tokens = request.model.unset_output_tokens();
+        let capabilities = Capabilities {
+            context_window_tokens: helper.context_window,
+            max_output_tokens: request.generation.max_tokens.unwrap_or(0.0) as i64,
+            context_safety_margin_tokens: policy.context_safety_margin_tokens,
+        };
+        let input = compaction_gate::estimated_provider_input_tokens(&request);
+        if input >= input_cap(&request, &capabilities) {
+            return None;
+        }
+        request.fit_output(input).ok()?;
+        Some(bounded)
+    }
+
+    /// What one helper request may hold next to room for its answer. `None` without a known window.
+    fn helper_input_tokens(&self, helper: &Helper) -> Option<i64> {
+        let bounded = self.bounded_helper(helper, "")?;
+        let request = llm::Request::new(bounded.model.clone());
+        let output = request.model.unset_output_tokens().unwrap_or(0.0) as i64;
+        let capabilities = Capabilities {
+            context_window_tokens: bounded.context_window,
+            max_output_tokens: output,
+            context_safety_margin_tokens: self.0.services.compaction.context_safety_margin_tokens,
+        };
+        let cap = input_cap(&request, &capabilities);
+        (cap != i64::MAX).then(|| cap - output.min(cap / 5))
     }
 
     async fn helper_request(
@@ -1059,42 +1388,24 @@ impl Local {
         helper: &Helper,
         session: &session::Id,
         prompt: String,
+        deadline: std::time::Instant,
         attribution: Attribution,
     ) -> Option<String> {
+        let bounded = self.bounded_helper(helper, &prompt)?;
         let policy = &self.0.services.compaction;
-        let mut request = llm::Request::new(helper.model.clone());
-        request.system = vec![SUMMARY_TEMPLATE.into()];
-        request.messages = vec![llm::Message::user(prompt.as_str())];
-        request.generation.max_tokens = match (
-            request.model.defaults.output_limit,
-            policy.max_output_tokens,
-        ) {
-            (Some(limit), max) if max > 0 => Some(limit.min(max as f64)),
-            (None, max) if max > 0 => Some(max as f64),
-            (limit, _) => limit,
-        };
-        let capabilities = Capabilities {
-            context_window_tokens: helper.context_window,
-            max_output_tokens: request.generation.max_tokens.unwrap_or(0.0) as i64,
-            context_safety_margin_tokens: policy.context_safety_margin_tokens,
-        };
-        let available = context_pressure::hard_input_cap_tokens(&capabilities)
-            - policy.reserved_output_tokens.max(0);
-        if compaction_gate::estimated_provider_input_tokens(&request) >= available {
-            return None;
-        }
-        let mut bounded = helper.clone();
-        bounded.model.defaults.output_limit = request.generation.max_tokens;
         let streamed = Box::pin(self.stream_helper(StreamInput {
             helper: &bounded,
             session,
             source: "compaction",
             agent: &"compaction".into(),
-            permissions: &[],
             system: SUMMARY_TEMPLATE,
             prompt,
             cancellation: None,
-            character_limit: None,
+            deadline: Some(deadline),
+            character_limit: Some(match policy.max_manifest_bytes {
+                limit if limit > 0 => limit as usize,
+                _ => SUMMARY_CHARACTERS,
+            }),
             require_stop: true,
             attribution,
         }))
@@ -1102,65 +1413,148 @@ impl Local {
         (!streamed.failed && !streamed.text.trim().is_empty()).then_some(streamed.text)
     }
 
-    pub(super) fn latest_complete_boundary(
+    /// The newest message a requested compaction may cover: the end of the last finished exchange, or
+    /// what is finished of the present one when nothing came before it.
+    pub(super) fn requested_boundary(
         &self,
         id: &session::Id,
-    ) -> Result<Option<(session_message::Id, i64)>, Error> {
-        self.complete_boundary(id, Bound::Unbounded)
-    }
-
-    fn complete_boundary(
-        &self,
-        id: &session::Id,
-        upper: Bound<i64>,
     ) -> Result<Option<(session_message::Id, i64)>, Error> {
         let snapshot = self.0.services.store.client.snapshot()?;
-        let mut after = None;
+        let covered = match snapshot
+            .get::<ContextStateTable>(&crate::session::key(id.as_lossless()))?
+            .filter(|state| state.status.as_str() == Some("active"))
+        {
+            Some(state) => model_history::prepared_summary(&snapshot, id, &state)?
+                .map(|summary| summary.sequence),
+            None => None,
+        };
+        let lower = covered.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut upper = Bound::Unbounded;
+        let mut inside = None;
         loop {
-            let page = ycoding_store::session::messages(
+            let mut walk = Walk {
+                skip_exchange: false,
+                candidate: None,
+                finished: false,
+                inside: inside.take(),
+            };
+            let mut last = None;
+            history::visit(
                 &snapshot,
                 id.as_lossless(),
-                Bound::Unbounded,
+                lower,
                 upper,
                 IndexOrder::Descending,
-                after.as_ref(),
-                128,
+                |row, message| {
+                    last = Some(row.seq);
+                    Ok(walk.step(&message, row.seq))
+                },
             )?;
-            let Some(last) = page.last() else {
-                return Ok(None);
-            };
-            after = Some(last.cursor.clone());
-            if let Some(row) = page.iter().find(|row| complete(&row.record)) {
-                let message = session_message::Id::new(row.record.id.to_utf8().unwrap_or_default())
-                    .map_err(|_| error("unknown", "Stored message identity is invalid"))?;
-                return Ok(Some((message, row.record.seq)));
+            if walk.finished {
+                return Ok(walk.candidate);
             }
+            inside = walk.inside;
+            let Some(last) = last.filter(|_| walk.skip_exchange) else {
+                return Ok(inside.or(walk.candidate));
+            };
+            let started = history::type_rows(
+                &snapshot,
+                id,
+                "user",
+                lower,
+                Bound::Excluded(last),
+                IndexOrder::Descending,
+                None,
+                1,
+            )?;
+            let Some(started) = started.first() else {
+                return Ok(inside);
+            };
+            upper = Bound::Excluded(started.record.seq);
         }
     }
 }
 
-fn complete(row: &ycoding_store::session::Message) -> bool {
-    let time = |key: &str| {
-        let JsonValue::Object(data) = &row.data else {
-            return false;
-        };
-        matches!(
-            data.get(&"time".into()),
-            Some(JsonValue::Object(time)) if matches!(time.get(&key.into()), Some(JsonValue::Number(_)))
-        )
-    };
-    match row.type_.as_str() {
-        Some("user") => time("consumed"),
-        Some("assistant" | "shell") => time("completed"),
-        Some("compaction") => matches!(
-            &row.data,
-            JsonValue::Object(data) if matches!(
-                data.get(&"status".into()),
-                Some(JsonValue::String(status)) if status.as_str() == Some("completed")
-            )
-        ),
-        _ => true,
+/// The messages a request would hold, without their text. `None` when there are too many.
+fn outline(
+    store: &crate::session::store::Service,
+    id: &session::Id,
+) -> Result<Option<Vec<Outline>>, ycoding_store::Error> {
+    let mut outline = Vec::new();
+    let mut whole = true;
+    model_history::each(&store.client.snapshot()?, id, Bound::Unbounded, |entry| {
+        whole = outline.len() < model_history::MOST_HISTORY_ENTRIES;
+        if !whole {
+            return Ok(ControlFlow::Break(()));
+        }
+        outline.push(Outline::from(&entry.message));
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(whole.then_some(outline))
+}
+
+type Place = (session_message::Id, i64);
+
+/// One walk from the newest message back.
+struct Walk {
+    /// The newest message that may be covered if everything older is finished.
+    candidate: Option<Place>,
+    finished: bool,
+    /// The newest finished message before the unfinished work of the present exchange.
+    inside: Option<Place>,
+    skip_exchange: bool,
+}
+
+impl Walk {
+    fn step(&mut self, message: &session_message::Info, seq: i64) -> ControlFlow<()> {
+        let place = || (message.id().clone(), seq);
+        match Outline::from(message).kind {
+            Kind::User { .. } => {
+                self.candidate = None;
+                self.skip_exchange = false;
+            }
+            Kind::Assistant {
+                completed: true,
+                working: false,
+            } => {
+                if self.skip_exchange {
+                    self.inside.get_or_insert_with(place);
+                } else {
+                    self.candidate.get_or_insert_with(place);
+                    self.finished = true;
+                }
+                return ControlFlow::Break(());
+            }
+            Kind::Assistant { .. } => {
+                self.candidate = None;
+                self.inside = None;
+                self.skip_exchange = true;
+            }
+            Kind::Shell { completed: false } => self.candidate = None,
+            Kind::Compaction
+                if !matches!(
+                    message,
+                    session_message::Info::Compaction(
+                        session_message::Compaction::Completed(_)
+                            | session_message::Compaction::CompletedV1(_)
+                    )
+                ) => {}
+            _ if self.skip_exchange => {}
+            _ => {
+                self.candidate.get_or_insert_with(place);
+            }
+        }
+        ControlFlow::Continue(())
     }
+}
+
+type Settling = futures_channel::oneshot::Receiver<Result<Job, compaction_job::CompactionError>>;
+
+async fn settled(settling: Settling) -> Result<Job, compaction_job::CompactionError> {
+    settling.await.map_err(|_| ycoding_store::Error::Domain {
+        kind: "compaction.worker",
+        message: "Compaction worker stopped before settlement",
+    })?
 }
 
 fn max_seq(current: Option<i64>, value: i64) -> Option<i64> {
@@ -1225,11 +1619,53 @@ fn compaction_floor(
     Ok(floor)
 }
 
-fn budget_error(pressure: i64, cap: i64) -> Error {
+fn budget_message(pressure: i64, cap: i64) -> String {
+    format!("The request exceeds the input budget of {pressure}/{cap} tokens")
+}
+
+fn measured_on(assistant: &session_message::Assistant, route: &str) -> bool {
+    let provider = assistant.model.provider_id.0.as_str().unwrap_or_default();
+    assistant
+        .diagnostics
+        .as_ref()
+        .and_then(|diagnostics| diagnostics.provider_cache.as_ref())
+        .and_then(|cache| cache.mechanism.0.as_str())
+        .is_none_or(|recorded| {
+            [true, false].iter().any(|reported| {
+                cache_diagnostics::mechanism(route, provider, *reported) == recorded
+            })
+        })
+}
+
+pub(super) fn budget_error(pressure: i64, cap: i64) -> Error {
+    error("context.limit", &budget_message(pressure, cap))
+}
+
+pub(super) fn history_size_error() -> Error {
     error(
         "context.limit",
-        &format!("The request exceeds the input budget of {pressure}/{cap} tokens"),
+        &format!(
+            "The messages since the last summary are too large to load: more than {} MiB or {} messages. Nothing was removed. Compact the Session, or continue in a new one",
+            model_history::MOST_HISTORY_BYTES / (1024 * 1024),
+            model_history::MOST_HISTORY_ENTRIES
+        ),
     )
+}
+
+/// The input a request may have: what the model leaves after the safety margin, and after the least
+/// output the request needs.
+fn input_cap(request: &llm::Request, capabilities: &Capabilities) -> i64 {
+    let cap = context_pressure::hard_input_cap_tokens(capabilities);
+    request
+        .most_input_tokens()
+        .map_or(cap, |most| cap.min(most))
+}
+
+fn no_room_error(request: &llm::Request, cap: i64) -> Error {
+    match request.fitted_output_tokens(0) {
+        Err(failure) => error("context.limit", &failure.message),
+        Ok(_) => budget_error(0, cap),
+    }
 }
 
 pub(super) fn non_negative(value: i64) -> ycoding_schema::schema::NonNegativeInt {

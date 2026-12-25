@@ -1,3 +1,4 @@
+use crate::schema::Finite;
 use crate::{
     DecodeError, DecodeErrorKind, DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString,
     ObjectDecoder, ObjectEncoder, domain,
@@ -115,6 +116,7 @@ pub struct Record {
     pub invalidation: Invalidation,
     pub continuation: Continuation,
     pub cache_read_reported: Option<bool>,
+    pub cache_write_reported: Option<bool>,
     pub timing: Option<Timing>,
     pub cost: Option<money::Usd>,
     pub tokens: token_usage::Info,
@@ -126,6 +128,8 @@ pub struct ModelSpend {
     pub requests: NonNegativeInt,
     pub tokens: token_usage::Info,
     pub cache_read_reported: Option<bool>,
+    pub cache_write_reported: Option<bool>,
+    pub cache_reported_input: Option<Finite>,
     pub cost: Option<money::Usd>,
     pub cost_provenance: Option<CostProvenance>,
 }
@@ -143,6 +147,8 @@ pub struct ReportMetrics {
     pub cost: Option<money::Usd>,
     pub cost_provenance: Option<CostProvenance>,
     pub cache_read_reported: Option<bool>,
+    pub cache_write_reported: Option<bool>,
+    pub cache_reported_input: Option<Finite>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Summary {
@@ -153,6 +159,8 @@ pub struct Summary {
     pub continued: NonNegativeInt,
     pub fallback: NonNegativeInt,
     pub cache_read_reported: Option<bool>,
+    pub cache_write_reported: Option<bool>,
+    pub cache_reported_input: Option<Finite>,
     pub cost: Option<money::Usd>,
     pub cost_coverage: Option<CostCoverage>,
     pub models: Option<Vec<ModelSpend>>,
@@ -172,6 +180,7 @@ pub struct ReportRow {
     pub label: LosslessString,
     pub metrics: ReportMetrics,
     pub speed: Option<Speed>,
+    pub inclusive: Option<ReportMetrics>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
@@ -441,6 +450,7 @@ impl DomainDecode for Record {
                 .tag("continuation", &["full", "continued", "fallback"])
                 .map(Continuation)?,
             cache_read_reported: o.optional("cacheReadReported")?,
+            cache_write_reported: o.optional("cacheWriteReported")?,
             timing: o.optional("timing")?,
             cost: o.optional("cost")?,
             tokens: o.field("tokens")?,
@@ -469,6 +479,7 @@ impl DomainEncode for Record {
             .field("invalidation", &self.invalidation)
             .field("continuation", &self.continuation)
             .optional("cacheReadReported", &self.cache_read_reported)
+            .optional("cacheWriteReported", &self.cache_write_reported)
             .optional("timing", &self.timing)
             .optional("outcome", &self.outcome)
             .optional("cost", &self.cost)
@@ -516,6 +527,8 @@ fn metrics(o: &ObjectDecoder<'_>, p: &JsonPath) -> Result<ReportMetrics, DecodeE
         cost,
         cost_provenance,
         cache_read_reported,
+        cache_write_reported: o.optional("cacheWriteReported")?,
+        cache_reported_input: o.optional("cacheReportedInput")?,
     })
 }
 impl DomainDecode for ReportMetrics {
@@ -537,6 +550,8 @@ impl DomainEncode for ReportMetrics {
             .optional("cost", &self.cost)
             .optional("costProvenance", &self.cost_provenance)
             .optional("cacheReadReported", &self.cache_read_reported)
+            .optional("cacheWriteReported", &self.cache_write_reported)
+            .optional("cacheReportedInput", &self.cache_reported_input)
             .optional("outcomes", &self.outcomes)
             .finish()
     }
@@ -550,6 +565,8 @@ impl DomainDecode for ModelSpend {
             requests: o.field("requests")?,
             tokens: o.field("tokens")?,
             cache_read_reported,
+            cache_write_reported: o.optional("cacheWriteReported")?,
+            cache_reported_input: o.optional("cacheReportedInput")?,
             cost,
             cost_provenance,
         })
@@ -562,6 +579,8 @@ impl DomainEncode for ModelSpend {
             .field("requests", &self.requests)
             .field("tokens", &self.tokens)
             .optional("cacheReadReported", &self.cache_read_reported)
+            .optional("cacheWriteReported", &self.cache_write_reported)
+            .optional("cacheReportedInput", &self.cache_reported_input)
             .optional("cost", &self.cost)
             .optional("costProvenance", &self.cost_provenance)
             .finish()
@@ -582,6 +601,8 @@ impl DomainDecode for Summary {
             continued: o.field("continued")?,
             fallback: o.field("fallback")?,
             cache_read_reported: o.optional("cacheReadReported")?,
+            cache_write_reported: o.optional("cacheWriteReported")?,
+            cache_reported_input: o.optional("cacheReportedInput")?,
             cost: o.optional("cost")?,
             cost_coverage: o.optional("costCoverage")?,
             models: o.optional("models")?,
@@ -675,6 +696,7 @@ impl DomainDecode for ReportRow {
             label: o.field("label")?,
             metrics: metrics(&o, p)?,
             speed: o.optional("speed")?,
+            inclusive: o.optional("inclusive")?,
         })
     }
 }
@@ -699,11 +721,14 @@ impl DomainEncode for ReportRow {
             .optional("cost", &self.metrics.cost)
             .optional("costProvenance", &self.metrics.cost_provenance)
             .optional("cacheReadReported", &self.metrics.cache_read_reported)
+            .optional("cacheWriteReported", &self.metrics.cache_write_reported)
+            .optional("cacheReportedInput", &self.metrics.cache_reported_input)
             .optional("outcomes", &self.metrics.outcomes)
             .optional("speed", &self.speed)
             .optional("concurrency", &self.concurrency)
             .optional("duration", &self.duration)
             .optional("owner", &self.owner)
+            .optional("inclusive", &self.inclusive)
             .finish()
     }
 }

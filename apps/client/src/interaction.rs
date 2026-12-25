@@ -113,3 +113,28 @@ fn data(type_name: &str, payload: &[u8]) -> Result<Domain, Error> {
         .map(|(_, value)| value)
         .ok_or(Error::Domain("Interaction track data missing"))
 }
+
+pub fn pill_claims() -> Option<std::path::PathBuf> {
+    Some(
+        std::env::home_dir()?
+            .join(".ycoding")
+            .join("data")
+            .join("pill"),
+    )
+}
+
+pub fn claim_pill(claims: &std::path::Path, session_id: &str, client: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(claims)?;
+    std::fs::write(claims.join(claim_name(session_id)), client)
+}
+
+pub fn pill_claim(claims: &std::path::Path, session_id: &str) -> Option<String> {
+    std::fs::read_to_string(claims.join(claim_name(session_id))).ok()
+}
+
+fn claim_name(session_id: &str) -> String {
+    session_id
+        .chars()
+        .filter(|char| char.is_ascii_alphanumeric() || matches!(char, '_' | '-'))
+        .collect()
+}

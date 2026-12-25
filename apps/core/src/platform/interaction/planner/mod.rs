@@ -272,13 +272,17 @@ pub async fn resolve(
     };
     let resolved = models.resolve_optional(session, &selection).await.ok()?;
     let capabilities = Capabilities::verified(&resolved.model, &resolved.info.capabilities);
-    Planner::new(
+    let planner = Planner::new(
         Executor::default_http(),
         resolved.model,
         capabilities,
         settings.clone(),
     )
-    .ok()
+    .ok()?;
+    Some(match session {
+        Some(session) => planner.for_session(&session.id),
+        None => planner,
+    })
 }
 
 pub async fn superseded(intent: watch::Receiver<u64>) {
@@ -296,6 +300,7 @@ pub struct Planner {
     model: llm::Model,
     capabilities: Capabilities,
     settings: Settings,
+    cache_key: Option<String>,
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -323,7 +328,16 @@ impl Planner {
             model,
             capabilities,
             settings,
+            cache_key: None,
         })
+    }
+
+    pub fn for_session(mut self, session: &ycoding_schema::session::Id) -> Self {
+        self.cache_key = Some(crate::session::prompt_cache::sha256(&format!(
+            "computer-use-planner/v1:{}",
+            session.as_lossless().to_utf8().unwrap_or_default()
+        )));
+        self
     }
 
     pub fn destination(&self) -> Destination {
@@ -486,6 +500,21 @@ impl Planner {
         .collect();
         request.messages = messages;
         request.generation.max_tokens = Some(MAX_TOKENS);
+        if let Some(key) = &self.cache_key {
+            let key = ycoding_schema::JsonValue::String(key.as_str().into());
+            for (namespace, field) in [
+                ("openai", "promptCacheKey"),
+                ("openrouter", "promptCacheKey"),
+                ("openrouter", "prompt_cache_key"),
+            ] {
+                crate::session::runner::with_provider_field(
+                    &mut request.provider_options,
+                    namespace,
+                    field,
+                    key.clone(),
+                );
+            }
+        }
         match channel {
             Channel::Tool => {
                 request.tools = vec![proposal::tool(read_only, points)];
@@ -499,6 +528,8 @@ impl Planner {
             Channel::Guidance => {}
         }
         let provider = |error: ycoding_ai::Error| Error::Provider(error.to_string());
+        let input = crate::session::compaction_gate::estimated_provider_input_tokens(&request);
+        request.fit_output(input).map_err(provider)?;
         let mut stream = self.executor.stream(&request).await.map_err(provider)?;
         let mut events = Vec::new();
         while let Some(event) = stream.next().await.map_err(provider)? {

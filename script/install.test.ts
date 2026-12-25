@@ -378,6 +378,163 @@ esac
   })
 })
 
+describe("interrupted and older installs", () => {
+  const prior = "#!/bin/sh\nexit 21\n"
+  const killAfterMoves = async (f: Awaited<ReturnType<typeof desktopFixture>>) =>
+    writeExecutable(path.join(f.path.split(":")[0]!, "mv"), `#!/bin/sh
+/bin/mv "$@" || exit
+[ -n "\${KILL_AFTER:-}" ] || exit 0
+count=$(/bin/cat "$FIXTURE/\${MOVES_FILE:-moves}" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$FIXTURE/\${MOVES_FILE:-moves}"
+[ "$count" != "$KILL_AFTER" ] || kill -9 "$PPID"
+exit 0
+`)
+  const installedAs = async (install: string, version: string, content = prior) => {
+    await mkdir(install, { recursive: true })
+    await writeExecutable(path.join(install, "ycoding"), content)
+    await writeExecutable(path.join(install, "ycoding-runtime"), content)
+    await writeFile(path.join(install, ".ycoding-native-release"), `${version} ${digest(content)} ${digest(content)}\n`)
+  }
+  const killedAfter = async (moves: number, older: boolean, args: string[] = []) => {
+    const f = await desktopFixture()
+    if (older) {
+      const first = await f.invoke(args)
+      expect(first.exitCode, first.stderr).toBe(0)
+      await installedAs(f.install, "0.1.1")
+    }
+    await killAfterMoves(f)
+    const cut = await f.invoke(args, { KILL_AFTER: String(moves) })
+    return { f, killed: cut.exitCode !== 0 }
+  }
+  const expectInstalled = async (f: Awaited<ReturnType<typeof desktopFixture>>, note: string) => {
+    expect(await readFile(path.join(f.install, "ycoding"), "utf8"), note).toBe(nativeExecutable)
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8"), note).toBe(runtimeScript("0.1.2"))
+    expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8"), note).toBe(`0.1.2 ${digest(nativeExecutable)} ${digest(runtimeScript("0.1.2"))}\n`)
+    expect((await readdir(f.install)).filter((name) => name.startsWith(".ycoding-native-receipt.")), note).toEqual([])
+    expect(await Bun.file(path.join(f.desktop, "Contents/Info.plist")).exists(), note).toBe(true)
+  }
+
+  for (const older of [false, true]) {
+    test(`${older ? "an update" : "a first install"} killed after any of its moves is finished by the same command`, async () => {
+      let points = 0
+      for (let moves = 1; moves < 30; moves++) {
+        const { f, killed } = await killedAfter(moves, older)
+        if (!killed) break
+        const complete = `0.1.2 ${digest(nativeExecutable)} ${digest(runtimeScript("0.1.2"))}\n`
+        const receipt = Bun.file(path.join(f.install, ".ycoding-native-release"))
+        if (older && !((await receipt.exists()) && (await receipt.text()) === complete)) {
+          const check = await f.invoke(["--check"])
+          expect(check.stdout, `killed after move ${moves}: ${check.stderr}`).toBe("0.1.1 0.1.2\n")
+          await f.invoke(["--cli-only"], { KILL_AFTER: String((moves % 5) + 1), MOVES_FILE: "second" })
+        }
+        const again = await f.invoke([])
+        expect(again.exitCode, `killed after move ${moves}: ${again.stderr}`).toBe(0)
+        await expectInstalled(f, `killed after move ${moves}`)
+        points++
+      }
+      expect(points).toBeGreaterThanOrEqual(older ? 9 : 5)
+    }, 600_000)
+  }
+
+  test("on Linux an update killed after any of its moves is finished by the same command", async () => {
+    let points = 0
+    for (let moves = 1; moves < 30; moves++) {
+      const f = await setup({ system: "Linux", machine: "x86_64", version: "0.4.7" })
+      const files = { "ycoding-native": nativeExecutable, "ycoding-runtime": runtimeScript("0.4.7"), "ycoding-chrome-host": "#!/bin/sh\nexit 1\n" }
+      for (const [name, content] of Object.entries(files)) await writeExecutable(path.join(f.fixture, name), content)
+      await writeInteractionLinuxArchive(f, Object.keys(files))
+      const install = path.join(f.home, ".ycoding/bin")
+      const first = await runInstaller(f)
+      expect(first.exitCode, first.stderr).toBe(0)
+      await installedAs(install, "0.4.6")
+      await killAfterMoves(f as Awaited<ReturnType<typeof desktopFixture>>)
+      const cut = await runInstaller(f, { KILL_AFTER: String(moves) })
+      if (cut.exitCode === 0) break
+      const again = await runInstaller(f)
+      expect(again.exitCode, `killed after move ${moves}: ${again.stderr}`).toBe(0)
+      expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(runtimeScript("0.4.7"))
+      points++
+    }
+    expect(points).toBeGreaterThanOrEqual(5)
+  }, 600_000)
+
+  test("after a kill, an executable or runtime that no release wrote is still refused and kept", async () => {
+    for (const name of ["ycoding", "ycoding-runtime"]) {
+      for (let moves = 1; moves < 30; moves++) {
+        const { f, killed } = await killedAfter(moves, true, ["--cli-only"])
+        if (!killed) break
+        const file = path.join(f.install, name)
+        if (!(await Bun.file(file).exists())) continue
+        await writeExecutable(file, "someone else\n")
+        const again = await f.invoke(["--cli-only"])
+        expect(again.exitCode, `${name} changed after move ${moves}`).not.toBe(0)
+        expect(await readFile(file, "utf8")).toBe("someone else\n")
+      }
+    }
+  }, 600_000)
+
+  test("a pinned install killed after any of its moves is finished with the runtime pin alone", async () => {
+    let points = 0
+    for (let moves = 1; moves < 30; moves++) {
+      const f = await desktopFixture()
+      const first = await f.invoke(["--cli-only"], f.pins)
+      expect(first.exitCode, first.stderr).toBe(0)
+      await installedAs(f.install, "0.1.1")
+      await killAfterMoves(f)
+      const cut = await f.invoke(["--cli-only"], { ...f.pins, KILL_AFTER: String(moves) })
+      if (cut.exitCode === 0) break
+      const again = await f.invoke(["--cli-only"], { YCODING_EXPECTED_RUNTIME_SHA256: f.pins.YCODING_EXPECTED_RUNTIME_SHA256 })
+      expect(again.exitCode, `killed after move ${moves}: ${again.stderr}`).toBe(0)
+      expect(await readFile(path.join(f.install, "ycoding"), "utf8")).toBe(nativeExecutable)
+      expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript("0.1.2"))
+      points++
+    }
+    expect(points).toBeGreaterThanOrEqual(5)
+  }, 600_000)
+
+  test("0.4.7 goes back to 0.4.6 when it is named, also after that command was killed", async () => {
+    for (let moves = 0; moves < 30; moves++) {
+      const f = await desktopFixture("0.4.6")
+      await installedAs(f.install, "0.4.7")
+      await killAfterMoves(f)
+      const first = await f.invoke(["--cli-only"], { KILL_AFTER: String(moves || "") })
+      const done = first.exitCode === 0 ? first : await f.invoke(["--cli-only"])
+      expect(done.exitCode, `killed after move ${moves}: ${done.stderr}`).toBe(0)
+      expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript("0.4.6"))
+      if (moves > 0 && first.exitCode === 0) break
+    }
+  }, 600_000)
+
+  test.each(["0.4.2", "0.4.3-alpha.1", "0.4.3", "0.4.4", "0.4.5", "0.4.6"])("an Ubuntu alpha store cannot be rolled back to %s", async (version) => {
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version })
+    const install = path.join(fixture.home, ".ycoding/bin")
+    await installedAs(install, "0.4.3-alpha.2")
+    const result = await runInstaller(fixture)
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain(`ycoding 0.4.3-alpha.2 cannot go back to ${version}`)
+    expect(await releaseRequests(fixture)).toEqual([])
+    expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(prior)
+    expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
+  })
+
+  test("an older release is refused when it is not named or the data cannot go back to it", async () => {
+    const cases = [
+      { installed: "0.4.7", selected: "0.4.6", named: false },
+      { installed: "0.4.7", selected: "0.4.5", named: true },
+      { installed: "0.4.6", selected: "0.4.2", named: false },
+    ]
+    for (const item of cases) {
+      const f = await desktopFixture(item.selected)
+      await installedAs(f.install, item.installed)
+      const result = await f.invoke(["--cli-only"], item.named ? {} : { YCODING_VERSION: "" })
+      expect(result.exitCode, JSON.stringify(item)).not.toBe(0)
+      expect(result.stderr, JSON.stringify(item)).toContain(item.installed)
+      expect(await readFile(path.join(f.install, "ycoding"), "utf8")).toBe(prior)
+    }
+  }, 60_000)
+})
+
 describe("native release installer", () => {
   test("selects and verifies 0.1.0 as the first native release", async () => {
     const f = await desktopFixture("0.1.0")
@@ -1768,7 +1925,7 @@ esac
   })
 })
 
-async function setup(platform: { system?: string; machine?: string; version?: string; libc?: string } = {}) {
+async function setup(platform: { system?: string; machine?: string; version?: string; libc?: string; cpu?: string } = {}) {
   const system = platform.system ?? "Darwin"
   const machine = platform.machine ?? "arm64"
   const version = platform.version ?? fixtureVersion
@@ -1795,6 +1952,11 @@ async function setup(platform: { system?: string; machine?: string; version?: st
   await writeExecutable(
     path.join(bin, "uname"),
     `#!/bin/sh\ncase "$1" in\n  -s) printf '%s\\n' '${system}' ;;\n  -m) printf '%s\\n' '${machine}' ;;\n  *) exit 1 ;;\nesac\n`,
+  )
+  const flags = platform.cpu ?? "fpu sse2 avx avx2"
+  await writeExecutable(
+    path.join(bin, "cat"),
+    `#!/bin/sh\n[ "$1" = /proc/cpuinfo ] && { printf '%s\\n' '${flags === "translated" ? "Features : fp asimd" : `processor : 0\nflags : ${flags}`}'; exit 0; }\nexec /bin/cat "$@"\n`,
   )
   const libc = platform.libc ?? "glibc 2.39"
   await writeExecutable(
@@ -2139,16 +2301,36 @@ async function expectInteractionInstall(fixture: Awaited<ReturnType<typeof setup
   expect(await readFile(path.join(install, "ycoding-chrome-extension/manifest.json"), "utf8")).toBe("fixture manifest.json\n")
 }
 
+describe.skipIf(process.platform !== "darwin")("a pinned macOS reinstall", () => {
+  test.each([
+    ["Chrome host", "ycoding-chrome-host", "Cannot replace an unverified Chrome host"],
+    ["Interaction app", "YCoding Interaction.app/foreign", "Cannot replace an unverified Interaction app"],
+  ])("refuses a foreign %s", async (_, planted, message) => {
+    const fixture = await splitInstallFixture()
+    const script = path.join(fixture.fixture, "install.sh")
+    const checker = path.join(fixture.path.split(":")[0]!, "fixture-codesign")
+    await writeFile(checker, (await readFile(checker, "utf8")).replace("'YCoding Interaction.app') id=app.ycoding.interaction ;;", `'YCoding Interaction.app') id=app.ycoding.interaction; [ ! -e "$5/foreign" ] ;;`))
+    const digest = new Bun.CryptoHasher("sha256").update(await Bun.file(path.join(fixture.fixture, fixture.asset)).arrayBuffer()).digest("hex")
+    const pinned = () => runInstaller(fixture, { YCODING_VERSION: "0.14.0", YCODING_EXPECTED_CLI_SHA256: digest }, [], script)
+    expect((await fixture.run()).exitCode).toBe(0)
+    await Bun.write(path.join(fixture.home, ".ycoding/bin", planted), "someone else's")
+    const result = await pinned()
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain(message)
+    expect(await readFile(path.join(fixture.home, ".ycoding/bin", planted), "utf8")).toBe("someone else's")
+  })
+})
+
 describe("Linux x64 releases", () => {
-  test.each(["0.1.0", "0.4.5"])("refuses Linux for v%s and names the first Linux version before any request", async (version) => {
+  test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.3", "0.4.3", "0.4.6"])("refuses Linux for v%s and names the first Linux version before any request", async (version) => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version })
     const result = await runInstaller(fixture, { YCODING_VERSION: version })
     expect(result.exitCode).not.toBe(0)
-    expect(result.stderr).toContain(`YCoding ${version} has no Linux build. Linux x64 releases start at 0.4.6.`)
+    expect(result.stderr).toContain(`YCoding ${version} has no Linux build. Linux x64 releases start at 0.4.3-alpha.2.`)
     expect(await releaseRequests(fixture)).toEqual([])
   })
 
-  test.each(["0.4.6", "0.4.10", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
+  test.each(["0.4.3-alpha.2", "0.4.7", "0.4.10", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version })
     const files = { "ycoding-native": nativeExecutable, "ycoding-runtime": "#!/bin/sh\nexit 0\n", "ycoding-chrome-host": "#!/bin/sh\nexit 1\n" }
     for (const [name, content] of Object.entries(files)) await writeExecutable(path.join(fixture.fixture, name), content)
@@ -2171,8 +2353,8 @@ describe("Linux x64 releases", () => {
     ["glibc 2.37", "this system has glibc 2.37."],
     ["musl", "this system has no glibc"],
   ])("on %s stops before any request or change and says what is needed and found", async (libc, found) => {
-    const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.4.6", libc })
-    const result = await runInstaller(fixture, { YCODING_VERSION: "0.4.6" })
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.4.7", libc })
+    const result = await runInstaller(fixture, { YCODING_VERSION: "0.4.7" })
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain("YCoding for Linux needs glibc 2.38 or newer")
     expect(result.stderr).toContain(found)
@@ -2181,11 +2363,50 @@ describe("Linux x64 releases", () => {
     expect(await readFile(path.join(fixture.home, ".zshrc"), "utf8")).toBe("# existing profile\n")
   })
 
+  test("on a processor without AVX stops before any request or change and says why", async () => {
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.4.7", cpu: "fpu sse2 sse4_2 avx_vnni_missing" })
+    const result = await runInstaller(fixture, { YCODING_VERSION: "0.4.7" })
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain("YCoding for Linux needs a processor with AVX; this one does not report it.")
+    expect(await releaseRequests(fixture)).toEqual([])
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
+  })
+
+  test.each(["fpu avx", "translated"])("proceeds to download on a processor reported as %s", async (cpu) => {
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.4.7", cpu })
+    const result = await runInstaller(fixture, { YCODING_VERSION: "0.4.7" })
+    expect(result.stderr).not.toContain("AVX")
+    expect((await releaseRequests(fixture))[0]).toBe("https://github.com/Althenia/ycoding/releases/download/v0.4.7/ycoding-0.4.7-checksums.txt")
+  })
+
   test.each(["glibc 2.38", "glibc 2.41", "glibc 3.0"])("proceeds to download on %s", async (libc) => {
-    const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.4.6", libc })
-    const result = await runInstaller(fixture, { YCODING_VERSION: "0.4.6" })
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.4.7", libc })
+    const result = await runInstaller(fixture, { YCODING_VERSION: "0.4.7" })
     expect(result.stderr).not.toContain("needs glibc")
-    expect((await releaseRequests(fixture))[0]).toBe("https://github.com/Althenia/ycoding/releases/download/v0.4.6/ycoding-0.4.6-checksums.txt")
+    expect((await releaseRequests(fixture))[0]).toBe("https://github.com/Althenia/ycoding/releases/download/v0.4.7/ycoding-0.4.7-checksums.txt")
+  })
+
+  test("a pinned install, its repeat and a wrong digest never run a macOS check", async () => {
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.4.7" })
+    const files = { "ycoding-native": nativeExecutable, "ycoding-runtime": runtimeScript("0.4.7"), "ycoding-chrome-host": "#!/bin/sh\nexit 1\n" }
+    for (const [name, content] of Object.entries(files)) await writeExecutable(path.join(fixture.fixture, name), content)
+    await writeInteractionLinuxArchive(fixture, Object.keys(files))
+    const script = path.join(fixture.fixture, "install.sh")
+    await writeFile(script, (await readFile(installer, "utf8")).replaceAll("/usr/bin/codesign", "fixture-codesign"))
+    await writeExecutable(path.join(fixture.path.split(":")[0]!, "fixture-codesign"), `#!/bin/sh\nprintf '%s\\n' "$*" >>"$FIXTURE/signatures"\nexit 1\n`)
+    const digest = new Bun.CryptoHasher("sha256").update(await Bun.file(path.join(fixture.fixture, fixture.asset)).arrayBuffer()).digest("hex")
+    const pinned = (sha: string) => runInstaller(fixture, { YCODING_VERSION: "0.4.7", YCODING_EXPECTED_CLI_SHA256: sha }, [], script)
+    const fresh = await pinned(digest)
+    expect(fresh.exitCode, fresh.stderr).toBe(0)
+    const again = await pinned(digest)
+    expect(again.exitCode, again.stderr).toBe(0)
+    const install = path.join(fixture.home, ".ycoding/bin")
+    const before = await Promise.all(Object.keys(files).map((name) => readFile(path.join(install, name === "ycoding-native" ? "ycoding" : name), "utf8")))
+    const wrong = await pinned("0".repeat(64))
+    expect(wrong.exitCode).not.toBe(0)
+    expect(wrong.stderr).toContain("YCODING_EXPECTED_CLI_SHA256")
+    expect(await Promise.all(Object.keys(files).map((name) => readFile(path.join(install, name === "ycoding-native" ? "ycoding" : name), "utf8")))).toEqual(before)
+    expect(await Bun.file(path.join(fixture.fixture, "signatures")).exists()).toBe(false)
   })
 
   test("still refuses an Intel Mac at 0.4.6", async () => {

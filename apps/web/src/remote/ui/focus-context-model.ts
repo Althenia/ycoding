@@ -480,3 +480,8 @@ export function parseScreenNumber(detail: unknown): number | undefined {
   if (raw === undefined || !Number.isInteger(raw) || raw < 1 || raw > 135) return undefined
   return raw
 }
+
+export function originalHistory(original: NonNullable<RemoteCompactionHistory["original"]>): string {
+  const start = original.earliestMessageID === undefined ? "No message is stored." : `The first one stored is ${original.earliestMessageID}.`
+  return `Whole history: ${original.messages.toLocaleString("en-US")} ${original.messages === 1 ? "message" : "messages"}, about ${original.estimatedTokens.toLocaleString("en-US")} tokens (estimate). ${start}${original.complete ? "" : " Earlier messages are no longer stored."}`
+}

@@ -12,7 +12,7 @@ use redb::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::marker::PhantomData;
-use std::ops::{Bound, Deref};
+use std::ops::{Bound, ControlFlow, Deref};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::pin::Pin;
@@ -65,6 +65,7 @@ impl Options {
     }
 }
 
+const WRITER_SHUTDOWN: Duration = Duration::from_secs(30);
 const GROUP_COMMIT_MAX: usize = 16;
 const HIGH_BURST: usize = 8;
 const PRIORITY_BURST: usize = 8;
@@ -432,6 +433,7 @@ const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::SequenceTable::NAME,
     crate::session::EventTable::NAME,
     crate::session::JobTable::NAME,
+    crate::resources::KvTable::NAME,
     crate::resources::ShellTable::NAME,
     crate::resources::RequestTable::NAME,
     crate::resources::DiagnosticRequestTable::NAME,
@@ -941,6 +943,7 @@ impl Store {
                 projection_position: AtomicU64::new(0),
                 analytics_privacy: AtomicU64::new(0),
                 usage_structure: AtomicU64::new(0),
+                analytics_revocation: AtomicU64::new(0),
                 tables: TableVersions::new(catalog),
             }),
             committed_writes: AtomicU64::new(0),
@@ -1046,14 +1049,18 @@ impl Store {
     }
 
     pub fn shutdown(mut self) -> Result<(), Error> {
-        self.join()
+        self.join(WRITER_SHUTDOWN)
+    }
+
+    pub fn shutdown_within(mut self, patience: Duration) -> Result<(), Error> {
+        self.join(patience)
     }
 
     pub(crate) fn close_with<R>(
         mut self,
         operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
     ) -> Result<(Database, R), Error> {
-        self.stop_writer()?;
+        self.stop_writer(WRITER_SHUTDOWN)?;
         let outcome = self.finish_exclusive(operation);
         self.client.close_database()?;
         outcome
@@ -1096,14 +1103,14 @@ impl Store {
         Ok((database, result))
     }
 
-    fn stop_writer(&mut self) -> Result<(), Error> {
+    fn stop_writer(&mut self, patience: Duration) -> Result<(), Error> {
         self.client.0.closed.store(true, Ordering::Release);
         self.client.0.queue.close();
         self.client.0.write.shutdown.fire();
         let Some(writer) = self.writer.take() else {
             return Ok(());
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + patience;
         let activity = &self.client.0.activity;
         let state = activity
             .retirement
@@ -1151,11 +1158,11 @@ impl Store {
         Ok(())
     }
 
-    fn join(&mut self) -> Result<(), Error> {
+    fn join(&mut self, patience: Duration) -> Result<(), Error> {
         if self.writer.is_none() {
             return Ok(());
         }
-        self.stop_writer()?;
+        self.stop_writer(patience)?;
         self.client.close_database()
     }
 }
@@ -1444,6 +1451,14 @@ impl Client {
                 .activity
                 .running_for()
                 .is_some_and(|running| running >= bound)
+    }
+
+    pub(crate) fn analytics_revocation(&self) -> u64 {
+        self.0
+            .write
+            .stamp
+            .analytics_revocation
+            .load(Ordering::SeqCst)
     }
 
     pub fn analytics_privacy_current(&self, fence: &AnalyticsPrivacyFence) -> bool {
@@ -2044,7 +2059,7 @@ fn measured<T>(result: &Result<T, Error>) -> Outcome {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        let _ = self.join();
+        let _ = self.join(WRITER_SHUTDOWN);
     }
 }
 
@@ -2180,6 +2195,7 @@ struct Stamp {
     projection_position: AtomicU64,
     analytics_privacy: AtomicU64,
     usage_structure: AtomicU64,
+    analytics_revocation: AtomicU64,
     tables: TableVersions,
 }
 
@@ -2233,6 +2249,7 @@ fn stamped(
     let before = stamp.epoch.load(Ordering::SeqCst);
     let versions = stamp.tables.capture();
     let analytics_privacy = stamp.analytics_privacy.load(Ordering::SeqCst);
+    let analytics_revocation = stamp.analytics_revocation.load(Ordering::SeqCst);
     let usage_structure = stamp.usage_structure.load(Ordering::SeqCst);
     let projection_position = stamp.projection_position.load(Ordering::SeqCst);
     let read = database.begin_read()?;
@@ -2242,6 +2259,7 @@ fn stamped(
         stamp: Arc::clone(stamp),
         versions,
         analytics_privacy,
+        analytics_revocation,
         usage_structure,
         projection_position,
     });
@@ -2268,6 +2286,7 @@ struct Changes {
     keys: Vec<(&'static str, Vec<u8>)>,
     events: Vec<Event>,
     analytics_privacy: bool,
+    analytics_revocation: bool,
     usage_structure: bool,
 }
 
@@ -2398,6 +2417,9 @@ impl WriteState {
         if changes.usage_structure {
             epoch_advance(&self.stamp.usage_structure);
         }
+        if changes.analytics_revocation {
+            epoch_advance(&self.stamp.analytics_revocation);
+        }
         if changes.analytics_privacy {
             epoch_advance(&self.stamp.analytics_privacy);
         }
@@ -2461,6 +2483,7 @@ impl WriteState {
             dirty: false,
             deleted: false,
             analytics_privacy_changed: false,
+            analytics_revoked: false,
             usage_structure_changed: false,
             changed: Vec::new(),
             changed_keys: Vec::new(),
@@ -2487,6 +2510,7 @@ impl WriteState {
             keys: std::mem::take(&mut write.changed_keys),
             events: std::mem::take(&mut write.events),
             analytics_privacy: write.analytics_privacy_changed,
+            analytics_revocation: write.analytics_revoked,
             usage_structure: write.usage_structure_changed,
         };
         let result = match result {
@@ -2552,6 +2576,7 @@ pub struct Write<'a> {
     dirty: bool,
     deleted: bool,
     analytics_privacy_changed: bool,
+    analytics_revoked: bool,
     usage_structure_changed: bool,
     changed: Vec<&'static str>,
     changed_keys: Vec<(&'static str, Vec<u8>)>,
@@ -2591,6 +2616,10 @@ pub struct IndexQuery<'a> {
 }
 
 impl Write<'_> {
+    pub(crate) fn mark_analytics_revoked(&mut self) {
+        self.analytics_revoked = true;
+    }
+
     pub(crate) fn mark_analytics_privacy_changed(&mut self) {
         self.analytics_privacy_changed = true;
     }
@@ -2650,6 +2679,10 @@ impl Write<'_> {
         operation(self).map(Some)
     }
 
+    pub(crate) fn has_room(&self) -> bool {
+        self.remaining_work >= TRANSACTION_WORK / 2
+    }
+
     fn work(&mut self, units: usize) -> Result<(), Error> {
         let Some(remaining) = self.remaining_work.checked_sub(units) else {
             return Err(self.reject(Error::Domain {
@@ -2682,7 +2715,7 @@ impl Write<'_> {
                 &self.transaction.open_table(definition(index.name))?,
                 index,
                 IndexQuery {
-                    limit: query.limit.min(self.remaining_work + 1),
+                    limit: query.limit.min(self.remaining_work.saturating_add(1)),
                     ..query
                 },
                 None,
@@ -2711,7 +2744,7 @@ impl Write<'_> {
         let result: Result<Vec<_>, Error> = (|| {
             self.catalog.require::<T>()?;
             let index = index_definition::<T>(self.catalog, name)?;
-            let limit = query.limit.min(self.remaining_work + 1);
+            let limit = query.limit.min(self.remaining_work.saturating_add(1));
             let mut found = Vec::new();
             if let Some((lower, upper)) = index_range_bounds(index, &query) {
                 let records = self.transaction.open_table(definition(T::NAME))?;
@@ -2792,7 +2825,7 @@ impl Write<'_> {
                 index,
                 key,
                 after_primary,
-                limit.min(self.remaining_work + 1),
+                limit.min(self.remaining_work.saturating_add(1)),
                 None,
             )?;
             self.work(rows.len())?;
@@ -2815,7 +2848,7 @@ impl Write<'_> {
                 .transaction
                 .open_table(definition(T::NAME))?
                 .range((lower, upper))?
-                .take(limit.min(self.remaining_work + 1))
+                .take(limit.min(self.remaining_work.saturating_add(1)))
                 .map(|entry| {
                     let (key, value) = entry?;
                     self.materialize::<T>(decode_record::<T>(key.value(), value.value())?)
@@ -2841,7 +2874,7 @@ impl Write<'_> {
                 .transaction
                 .open_table(definition(T::NAME))?
                 .range((lower, upper))?
-                .take(limit.min(self.remaining_work + 1))
+                .take(limit.min(self.remaining_work.saturating_add(1)))
                 .map(|entry| {
                     let (key, value) = entry?;
                     let record = decode_record::<T>(key.value(), value.value())
@@ -2870,7 +2903,7 @@ impl Write<'_> {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(crate) fn get_each<T: TableSpec>(
+    pub fn get_each<T: TableSpec>(
         &mut self,
         key: &[u8],
     ) -> Result<Option<Result<T::Record, Error>>, Error> {
@@ -2941,10 +2974,13 @@ impl Write<'_> {
         let key = T::primary_key(record);
         let old = {
             let table = self.transaction.open_table(definition(T::NAME))?;
-            table
+            match table
                 .get(key.as_slice())?
                 .map(|value| decode_record::<T>(&key, value.value()))
-                .transpose()?
+            {
+                Some(Err(_)) if T::NAME == crate::session::TranscriptBodyTable::NAME => None,
+                old => old.transpose()?,
+            }
         };
         if T::NAME == crate::session::SessionTable::NAME {
             self.usage_structure_changed |=
@@ -2978,13 +3014,12 @@ impl Write<'_> {
                 old.as_ref(),
                 Some((record, &encoded)),
             )?;
-        } else if T::NAME == crate::session::JobTable::NAME {
-            crate::session::transcript::job_changed::<T>(self, record, false)?;
         } else if T::NAME == crate::resources::RequestTable::NAME {
             crate::resources::request_changed::<T>(self, old.as_ref(), Some(record))?;
         } else if T::NAME == crate::model_incident::IncidentTable::NAME {
             crate::model_incident::changed::<T>(self, old.as_ref(), Some(record))?;
         }
+        crate::session::captured::changed::<T>(self, old.as_ref(), Some(record))?;
         if PROJECTION_KEY_TABLES.contains(&T::NAME) {
             self.changed_keys.push((T::NAME, key));
         }
@@ -3039,10 +3074,9 @@ impl Write<'_> {
             self.transaction
                 .open_table(definition(T::NAME))?
                 .remove(key)?;
+            crate::session::captured::changed::<T>(self, Some(&old), None)?;
             if T::NAME == crate::session::MessageTable::NAME {
                 crate::session::transcript::message_changed::<T>(self, Some(&old), None)?;
-            } else if T::NAME == crate::session::JobTable::NAME {
-                crate::session::transcript::job_changed::<T>(self, &old, true)?;
             } else if T::NAME == crate::resources::RequestTable::NAME {
                 crate::resources::request_changed::<T>(self, Some(&old), None)?;
             } else if T::NAME == crate::model_incident::IncidentTable::NAME {
@@ -3232,6 +3266,7 @@ pub(crate) struct SnapshotView {
     stamp: Arc<Stamp>,
     versions: Vec<u64>,
     analytics_privacy: u64,
+    analytics_revocation: u64,
     usage_structure: u64,
     projection_position: u64,
 }
@@ -3385,6 +3420,10 @@ impl Snapshot {
 
     pub fn projection_position(&self) -> Option<u64> {
         self.view.as_ref().map(|view| view.projection_position)
+    }
+
+    pub(crate) fn analytics_revocation(&self) -> Option<u64> {
+        self.view.as_ref().map(|view| view.analytics_revocation)
     }
 
     pub fn analytics_privacy_fence(&self) -> Option<AnalyticsPrivacyFence> {
@@ -3586,6 +3625,17 @@ impl Snapshot {
         upper: Bound<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Result<T::Record, Error>)>, Error> {
+        self.scan_each_ordered::<T>(lower, upper, IndexOrder::Ascending, limit)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn scan_each_ordered<T: TableSpec>(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        order: IndexOrder,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Result<T::Record, Error>)>, Error> {
         self.track::<T>();
         self.catalog.require::<T>()?;
         let budget = self.budget.as_deref();
@@ -3596,7 +3646,12 @@ impl Snapshot {
             if let Some(budget) = budget {
                 budget.reserve()?;
             }
-            let Some(entry) = range.next() else { break };
+            let Some(entry) = (match order {
+                IndexOrder::Ascending => range.next(),
+                IndexOrder::Descending => range.next_back(),
+            }) else {
+                break;
+            };
             let (key, value) = entry?;
             if let Some(budget) = budget {
                 budget.observe(T::NAME);
@@ -3614,6 +3669,21 @@ impl Snapshot {
         name: &str,
         query: IndexQuery<'_>,
     ) -> Result<Vec<(IndexCursor, Result<T::Record, Error>)>, Error> {
+        let mut rows = Vec::new();
+        self.index_range_visit::<T>(name, query, |cursor, record| {
+            rows.push((cursor, record));
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+
+    /// Reads one row at a time, so that a caller holds only what it keeps.
+    pub fn index_range_visit<T: TableSpec>(
+        &self,
+        name: &str,
+        query: IndexQuery<'_>,
+        mut visit: impl FnMut(IndexCursor, Result<T::Record, Error>) -> Result<ControlFlow<()>, Error>,
+    ) -> Result<(), Error> {
         self.track::<T>();
         self.catalog.require::<T>()?;
         let index = index_definition::<T>(self.catalog, name)?;
@@ -3621,14 +3691,13 @@ impl Snapshot {
         let records = self.read.open_table(definition(T::NAME))?;
         let table = self.read.open_table(definition(index.name))?;
         let Some((lower, upper)) = index_range_bounds(index, &query) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let mut range = table.range((
             lower.as_ref().map(Vec::as_slice),
             upper.as_ref().map(Vec::as_slice),
         ))?;
-        let mut rows = Vec::new();
-        while rows.len() < query.limit {
+        for _ in 0..query.limit {
             if let Some(budget) = budget {
                 budget.reserve()?;
             }
@@ -3652,9 +3721,12 @@ impl Snapshot {
             }
             let record = indexed_record::<T>(index, &cursor, value.as_ref().map(|v| v.value()))
                 .and_then(|record| self.materialize::<T>(record, budget));
-            rows.push((cursor, one_item(record)?));
+            drop(value);
+            if visit(cursor, one_item(record)?)?.is_break() {
+                break;
+            }
         }
-        Ok(rows)
+        Ok(())
     }
 
     pub fn index<T: TableSpec>(
@@ -3964,7 +4036,7 @@ fn index_record<T: TableSpec>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Options, Store};
+    use super::{Options, Store, WRITER_SHUTDOWN};
     use crate::catalog::definition;
     use crate::{Catalog, Error, IndexDefinition, Metadata, TableDeclaration, TableSpec};
     use redb::{Database, ReadableTable, StorageBackend};
@@ -4086,6 +4158,35 @@ mod tests {
     }
 
     #[test]
+    fn a_writer_busy_for_longer_than_five_seconds_still_stops_the_store_cleanly() {
+        let store = disposable_store();
+        let client = store.client();
+        let (reached, started) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let receipt = client
+            .submit(move |_| {
+                reached.send(()).unwrap();
+                Ok(held.recv_timeout(Duration::from_secs(7)).is_err())
+            })
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let began = std::time::Instant::now();
+        let result = store.shutdown();
+        let elapsed = began.elapsed();
+        drop(release);
+        eprintln!("store stop: {elapsed:?} {result:?}");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+        assert!(
+            receipt
+                .wait_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+        );
+        assert!(matches!(client.snapshot(), Err(Error::Closed)));
+    }
+
+    #[test]
     fn writer_shutdown_bounds_a_claimed_operation_and_preserves_its_receipt() {
         let store = disposable_store();
         let client = store.client();
@@ -4098,7 +4199,7 @@ mod tests {
             })
             .unwrap();
         started.recv_timeout(Duration::from_secs(10)).unwrap();
-        let result = store.shutdown();
+        let result = store.shutdown_within(Duration::from_secs(5));
         let released = release.send(());
         assert!(
             matches!(
@@ -4330,7 +4431,7 @@ mod tests {
             early.send(std::thread::current().id()).unwrap();
         });
         assert!(calls.try_recv().is_err());
-        store.join().unwrap();
+        store.join(WRITER_SHUTDOWN).unwrap();
         blocker.wait().unwrap();
         assert_eq!(calls.try_recv().unwrap(), join_thread);
         let _late_shutdown =

@@ -337,6 +337,7 @@ async fn production_flow(host: &production_owner::Host) {
                 continuation: "full".into(),
                 usage_reported: Some(1),
                 cache_read_reported: None,
+                cache_write_reported: None,
                 timing: None,
                 cost: None,
                 tokens: Document::new(
@@ -807,6 +808,7 @@ async fn production_flow(host: &production_owner::Host) {
             "session.usageReport",
             support::session_scope("ses_production"),
             v5::SessionUsageReportRequest {
+                additions: None,
                 params: v5::SessionUsageReportRequestParams {
                     session_id: support::text("ses_production"),
                 },
@@ -1726,37 +1728,14 @@ async fn production_flow(host: &production_owner::Host) {
         .resume(&session::Id::new("ses_other_location").unwrap())
         .await
         .unwrap();
-    let advisory = events(
-        &store,
-        "ses_other_location",
-        "session.compaction.admitted.2",
-    );
-    assert_eq!(
-        advisory.len(),
-        1,
-        "the production runner consumes its compaction Advisor once on rising pressure"
-    );
-    let job_id =
-        ycoding_core::ycoding_schema::ObjectDecoder::new(&advisory[0].data, &Default::default())
-            .unwrap()
-            .field("jobID")
-            .unwrap();
-    assert_eq!(
-        core.sessions
-            .compaction_job(&job_id)
-            .unwrap()
-            .unwrap()
-            .trigger
-            .as_str(),
-        Some("advised")
-    );
     assert!(
-        core.sessions
-            .compaction_pending(&session::Id::new("ses_other_location").unwrap())
-            .await
-            .unwrap()
-            .is_empty(),
-        "advisory work must settle, not remain queued forever"
+        events(
+            &store,
+            "ses_other_location",
+            "session.compaction.admitted.2",
+        )
+        .is_empty(),
+        "compaction.advisory has no effect: nothing is compacted far below 70% of the input budget"
     );
     let advisory_requests = std::iter::from_fn(|| received.try_recv().ok())
         .map(|request| stringify_json(&request))
@@ -2495,6 +2474,7 @@ async fn scoped_catalog_queries(wire: &mut support::Client, directory: &str) {
             "model.list",
             scope.clone(),
             v5::ModelListRequest {
+                additions: None,
                 query: query.clone(),
             }
             .encode_to_vec(),

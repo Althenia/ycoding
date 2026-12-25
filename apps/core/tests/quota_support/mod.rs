@@ -168,6 +168,32 @@ impl Endpoint {
         self.ledger.lock().unwrap().closed
     }
 
+    pub async fn settled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let mut work = std::pin::pin!(work.fuse());
+        ycoding_core::exec::timeout(Duration::from_secs(30), async {
+            loop {
+                futures_util::select! {
+                    done = work => return Some(done),
+                    _ = ycoding_core::exec::sleep(Duration::from_millis(10)).fuse() => {
+                        let holding = self
+                            .ledger
+                            .lock()
+                            .unwrap()
+                            .held
+                            .values()
+                            .flatten()
+                            .any(|waiter| !waiter.is_canceled());
+                        if holding {
+                            return None;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the quota check neither finished nor reached the held endpoint")
+    }
+
     pub fn release(&self, token: &str) {
         self.release_with(token, Reply::Used(20));
     }

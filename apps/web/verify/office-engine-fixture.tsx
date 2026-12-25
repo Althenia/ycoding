@@ -79,7 +79,7 @@ function Fixture() {
     <p>Synthetic visual states only. No connection, command, or approval is available.</p>
     <nav style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
       <label>State <select aria-label="Office state" value={state()} onChange={(event) => setState(event.currentTarget.value)}>
-        <For each={["idle", "tool", "attention", "offline", "thinking", "compacting"]}>{(value) => <option value={value}>{value}</option>}</For>
+        <For each={["idle", "tool", "attention", "offline", "thinking"]}>{(value) => <option value={value}>{value}</option>}</For>
       </select></label>
       <button type="button" onClick={() => setMounted(!mounted())}>{mounted() ? "Unmount office" : "Mount office"}</button>
       <Show when={query.has("snapshots")}><button type="button" onClick={() => setRevision((value) => value + 1)}>Refresh snapshot</button></Show>

@@ -4,6 +4,7 @@ import { createRemoteStore, readSessionInfo, type RemoteStore } from "../src/rem
 import { createRemoteTransport, type RemoteRequestTiming } from "../src/remote/transport"
 import { createSessionView, readMessageList, readSnapshot, visibleTranscriptMessages, type SessionView } from "../src/remote/projection"
 import { applySessionEvent } from "../src/remote/projection"
+import { recallReading } from "../src/remote/presentation/cue-recall"
 import { startRelayDouble, waitFor, type RelayDouble, type RelayHandlerOutcome, type RelayHandlerResult } from "./relay-double"
 
 /** `Model.Ref` from packages/schema: `{ id, providerID, variant? }`, never a plain string. */
@@ -32,6 +33,7 @@ type Harness = {
 
 async function harness(options: {
   mode?: "legacy" | "tracks"
+  sessions?: readonly string[]
   snapshot?: (sessionID: string) => unknown
   handler?: (request: { operation: string; input?: Readonly<Record<string, unknown>>; sessionID?: string }) => RelayHandlerResult
   messages?: Record<string, readonly unknown[]>
@@ -41,7 +43,7 @@ async function harness(options: {
 } = {}): Promise<Harness> {
   const relay = await startRelayDouble({
     mode: options.mode,
-    advertisedSessions: ["ses_a"],
+    advertisedSessions: options.sessions ?? ["ses_a"],
     activeSessions: options.activeSessions,
     snapshot: options.snapshot,
     handler: options.handler,
@@ -177,11 +179,11 @@ describe("windowed history", () => {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
-      expect(test.relay.requests.find((request) => request.operation === "session.snapshot")?.input).toEqual({ limit: 100, knownHead: "", transcript: { rows: [], segments: [] } })
+      expect(test.relay.requests.find((request) => request.operation === "session.snapshot")?.input).toEqual({ limit: 100, knownHead: "", maxBytes: 4_194_304, maxRowBytes: 2_097_152, transcript: { rows: [], segments: [] } })
       expect(test.store.state().view?.messages.map((entry) => entry.id)).toEqual(["msg_2", "msg_3"])
       expect(test.store.state().history).toEqual({ status: "idle", before: "older" })
       await test.store.loadOlderMessages()
-      expect(test.relay.requests.findLast((request) => request.operation === "session.snapshot")?.input).toEqual({ limit: 100, before: "older", transcript: { rows: [], segments: [] } })
+      expect(test.relay.requests.findLast((request) => request.operation === "session.snapshot")?.input).toEqual({ limit: 100, before: "older", maxBytes: 4_194_304, maxRowBytes: 2_097_152, transcript: { rows: [], segments: [] } })
       expect(test.store.state().view?.messages.map((entry) => entry.id)).toEqual(["msg_1", "msg_2", "msg_3"])
       expect(test.store.state().view?.watermark).toBe(8)
       expect(test.store.state().history).toEqual({ status: "idle" })
@@ -213,6 +215,59 @@ describe("windowed history", () => {
       expect(test.store.state().view?.messages.filter((entry) => entry.id === pending.id)).toHaveLength(1)
       expect(test.store.state().view?.messages[0]).toMatchObject({ kind: "user", state: "promoted" })
     } finally { await test.stop() }
+  })
+
+  test("a sent message whose admission never reached the page is read again and shown once it is promoted", async () => {
+    let promoted = false
+    const test = await harness({ handler: (request) => request.operation === "session.snapshot"
+      ? { ok: true, value: page("ses_a", promoted ? [message("msg_user_1"), message("msg_missed_2")] : [message("msg_user_1")], undefined, promoted ? 4 : 2) }
+      : "default" })
+    const reads = () => test.relay.requests.filter((request) => request.operation === "session.snapshot").length
+    const promote = (inputID: string, seq: number) => test.relay.pushEvent("ses_a", { type: "session.input.promoted", data: { sessionID: "ses_a", inputID }, durable: { aggregateID: "ses_a", seq, version: 1 } })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      const shown = reads()
+      promote("msg_user_1", 3)
+      await test.runUntil(() => test.store.state().view?.watermark === 3)
+      await test.flush()
+      expect(reads()).toBe(shown)
+      promoted = true
+      promote("msg_missed_2", 4)
+      await test.runUntil(() => test.store.state().view?.messages.some((entry) => entry.id === "msg_missed_2" && entry.kind === "user") === true)
+      expect(test.store.state().view?.messages.map((entry) => entry.id)).toEqual(["msg_user_1", "msg_missed_2"])
+    } finally { await test.stop() }
+  })
+
+  test("a message promoted while the transcript is being read is shown by one more read", async () => {
+    const gate = Promise.withResolvers<void>()
+    let held = false
+    let promoted = false
+    const test = await harness({ handler: async (request) => {
+      if (request.operation !== "session.snapshot") return "default" as const
+      const answer = { ok: true as const, value: page("ses_a", promoted ? [message("msg_user_1"), message("msg_missed_2")] : [message("msg_user_1")], undefined, promoted ? 3 : 2) }
+      if (held) await gate.promise
+      return answer
+    } })
+    const reads = () => test.relay.requests.filter((request) => request.operation === "session.snapshot").length
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      held = true
+      const before = reads()
+      const reading = test.store.reloadMessages()
+      await waitFor(() => reads() > before)
+      promoted = true
+      test.relay.pushEvent("ses_a", { type: "session.input.promoted", data: { sessionID: "ses_a", inputID: "msg_missed_2" }, durable: { aggregateID: "ses_a", seq: 3, version: 1 } })
+      await test.runUntil(() => test.store.state().view?.watermark === 3)
+      held = false
+      gate.resolve()
+      await reading
+      await test.runUntil(() => test.store.state().view?.messages.some((entry) => entry.id === "msg_missed_2") === true)
+      expect(test.store.state().view?.messages.map((entry) => entry.id)).toEqual(["msg_user_1", "msg_missed_2"])
+    } finally { gate.resolve(); await test.stop() }
   })
 
   test("a pending read started before promotion cannot resurrect its consumed row", async () => {
@@ -409,7 +464,7 @@ describe("windowed history", () => {
     } finally { await test.stop() }
   })
 
-  test("does not revive an older assistant pruned by a reconciled compaction", async () => {
+  test("a compaction seen on reload keeps an older loaded assistant and its text", async () => {
     let compacted = false
     const old = { id: "msg_old", type: "assistant", agent: "god", content: [{ type: "text", text: "Old answer" }], time: { created: 1 } }
     const fresh = { id: "msg_fresh", type: "assistant", agent: "god", content: [{ type: "text", text: "Current answer" }], time: { created: 3 } }
@@ -417,7 +472,7 @@ describe("windowed history", () => {
       ? { ok: true, value: page("ses_a", request.input?.before === "older" ? [old] : compacted
         ? [{ id: "cmp_1", type: "compaction", jobID: "job_1", trigger: "manual", status: "completed", revision: 1,
           boundary: { messageID: "msg_old", seq: 1 }, metrics: { excludedMessages: 1, excludedParts: 1, inputTokens: 10, retainedTokens: 4 }, time: { created: 2 } }, fresh]
-        : [fresh], request.input?.before === "older" || compacted ? undefined : "older", compacted ? 9 : 5) }
+        : [fresh], request.input?.before === "older" ? undefined : "older", compacted ? 9 : 5) }
       : "default" })
     try {
       await test.store.load()
@@ -427,10 +482,10 @@ describe("windowed history", () => {
       expect(test.store.state().view?.messages.some((message) => message.id === "msg_old")).toBe(true)
       compacted = true
       await test.store.reloadMessages()
-      expect(test.store.state().view?.messages.some((message) => message.id === "msg_old")).toBe(false)
+      expect(test.store.state().view?.messages.some((message) => message.id === "msg_old")).toBe(true)
       test.relay.pushEvent("ses_a", { type: "session.text.delta", data: { assistantMessageID: "msg_old", ordinal: 0, delta: "LATE" } })
       await test.flush()
-      expect(test.store.state().view?.messages.some((message) => message.id === "msg_old")).toBe(false)
+      expect(textOf(test.store.state().view)).toEqual(["Old answer", "Current answer"])
     } finally { await test.stop() }
   })
 
@@ -572,7 +627,7 @@ describe("oversized live invalidations", () => {
       expect(test.store.state().view?.watermark).toBe(1)
       expect(test.store.state().view?.unhandledEvents).toBe(0)
       expect(test.store.state().view?.messages[0]).toMatchObject({ kind: "oversized", id: "msg_1", state: "loading" })
-      expect(test.relay.requests).toContainEqual(expect.objectContaining({ operation: "session.message", sessionID: "ses_a", input: { messageID: "msg_1" } }))
+      expect(test.relay.requests).toContainEqual(expect.objectContaining({ operation: "session.message", sessionID: "ses_a", input: { messageID: "msg_1", maxBytes: 2_097_152, limit: 49_152 } }))
       expect(calls).toHaveLength(1)
       const url = new URL(calls[0]!.path, test.relay.httpURL)
       expect(url.pathname).toBe("/api/remote/devices/dev_1/sessions/ses_a/messages/msg_1")
@@ -715,7 +770,7 @@ describe("selection log confirmation", () => {
         ...((response.ok || snapshots > 1) ? [{ sessionID, input: { recall: true, lifecycle: true } }] : []),
       ])
       expect(snapshotRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual(
-        Array.from({ length: snapshots }, () => ({ sessionID, input: { limit: 100, knownHead: "", transcript: { rows: [], segments: [] } } })),
+        Array.from({ length: snapshots }, () => ({ sessionID, input: { limit: 100, knownHead: "", maxBytes: 4_194_304, maxRowBytes: 2_097_152, transcript: { rows: [], segments: [] } } })),
       )
       expect(new Set([...logRequests, ...snapshotRequests].map((request) => request.id)).size).toBe(logRequests.length + snapshots)
       const advanced = live || snapshots > 1
@@ -757,7 +812,7 @@ test("opening a saved Session loads paged Recall and lifecycle rows without repl
     await test.runUntil(() => test.store.state().sessions.length > 0)
     await test.store.selectSession(sessionID)
     await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.log.read" && request.input?.after === 2))
-    expect(test.store.state().view?.messages.map(({ id }) => id)).toEqual([receipt.id])
+    expect(test.store.state().view?.messages).toEqual([])
     second.resolve({ ok: true, value: { data: { items: [lifecycle], watermark: 10 } } })
     await test.runUntil(() => test.store.state().view?.messages.length === 2)
     expect(test.store.state().view?.messages.map(({ id }) => id)).toEqual([receipt.id, lifecycle.id])
@@ -768,6 +823,49 @@ test("opening a saved Session loads paged Recall and lifecycle rows without repl
     second.resolve("default")
     await test.stop()
   }
+})
+
+test("Recall history says when it could not be read, is read again after a reconnect and belongs to its Session", async () => {
+  const receipt = {
+    id: "evt_recall_1", type: "session.recall.recorded", created: 2, sourceEpoch: "epoch_1",
+    durable: { aggregateID: "ses_a", seq: 2, version: 1 },
+    data: { sessionID: "ses_a", key: "fixture", trigger: "prompt", methods: ["bm25"], outcome: "injected", elapsedMs: 3, injectedTokens: 40,
+      items: [{ kind: "memory", id: "workspace/sidebar", stage: "injected", method: "bm25", reason: "matched", source: { id: "memory:repository/workspace/sidebar", revision: "sha256:aa" } }] },
+  }
+  const reads = { refused: true }
+  const test = await harness({
+    sessions: ["ses_a", "ses_b"],
+    snapshot: (sessionID) => ({ sourceEpoch: "epoch_1", session: { id: sessionID }, messages: [{ id: `msg_${sessionID}`, type: "user", text: "kept", time: { created: 1 } }], watermark: { seq: 10 } }),
+    handler: ({ operation, input, sessionID }) => {
+      if (operation !== "session.log.read" || input?.recall !== true) return "default"
+      if (reads.refused) return { ok: false, code: "invalid_message", message: "result exceeds the typed message bound" }
+      return { ok: true, value: { data: { items: sessionID === "ses_a" ? [receipt] : [], watermark: 10 } } }
+    },
+  })
+  const recall = () => test.store.state().view?.recall
+  const reading = () => {
+    const state = recall()
+    return state === undefined ? "no view" : recallReading(state)
+  }
+  const ids = () => test.store.state().view?.messages.map(({ id }) => id)
+  try {
+    await test.store.load()
+    await test.runUntil(() => test.store.state().sessions.length > 0)
+    await test.store.selectSession("ses_a")
+    await test.runUntil(() => recall()?.olderMissing === true)
+    expect(reading()).toBe("Recalls could not be read")
+    expect(test.store.state().notice).toBeUndefined()
+    expect(ids()).toEqual(["msg_ses_a"])
+    reads.refused = false
+    test.relay.dropConnections(1012, "restart")
+    await test.runUntil(() => recall()?.entries.length === 1 && reading() === undefined, 500)
+    expect(ids()).toEqual(["msg_ses_a", receipt.id])
+    await test.store.selectSession("ses_b")
+    await test.runUntil(() => test.store.state().view?.id === "ses_b" && recall()?.whole === true)
+    expect(recall()?.entries).toEqual([])
+    expect(reading()).toBeUndefined()
+    expect(ids()).toEqual(["msg_ses_b"])
+  } finally { await test.stop() }
 })
 
 test("selected history beyond the client bound keeps the newest rows and the transcript", async () => {
@@ -833,7 +931,7 @@ describe("snapshot synchronization", () => {
     } finally { await test.stop() }
   })
 
-  test("live completed compaction prunes covered rows but a failed job preserves them", async () => {
+  test("a failed and a completed live compaction leave every loaded row and its text alone", async () => {
     const messages = [
       { id: "msg_old", type: "assistant", agent: "god", content: [{ type: "text", text: "old" }], time: { created: 1 } },
       { id: "msg_boundary", type: "assistant", content: [{ type: "text", text: "covered" }], time: { created: 2 } },
@@ -845,22 +943,24 @@ describe("snapshot synchronization", () => {
       messages: completed ? [...messages.slice(0, 2), { id: "msg_compaction", type: "compaction", jobID: "cmp_done", trigger: "manual", status: "completed", revision: 1, boundary: { messageID: "msg_boundary", seq: 2 }, metrics: { excludedMessages: 2, excludedParts: 1, inputTokens: 10, retainedTokens: 4 }, time: { created: 3 } }, messages[2]] : messages,
       watermark: { type: "log.synced", aggregateID: sessionID, seq: completed ? 4 : 1 },
     }) })
+    const chat = () => visibleTranscriptMessages(test.store.state().view?.messages ?? []).map((message) => message.id)
     try {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       test.relay.pushEvent("ses_a", { type: "session.compaction.failed", data: { sessionID: "ses_a", jobID: "cmp_fail", code: "provider_failed", error: { type: "compaction.failed", message: "failed" } } })
       await test.runUntil(() => test.store.state().view?.messages.some((message) => message.id === "cmp_fail") === true)
-      expect(test.store.state().view?.messages.map((message) => message.id)).toContain("msg_old")
+      expect(chat()).toEqual(["msg_old", "msg_boundary", "msg_new"])
       test.relay.pushEvent("ses_a", { type: "session.compaction.ended", data: { sessionID: "ses_a", jobID: "cmp_done", boundary: { messageID: "msg_boundary", seq: 2 }, revision: 1, metrics: { excludedMessages: 2, excludedParts: 1, inputTokens: 10, retainedTokens: 4 } } })
       await test.runUntil(() => test.store.state().view?.messages.some((message) => message.id === "cmp_done") === true)
-      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_new", "cmp_done"])
+      expect(chat()).toEqual(["msg_old", "msg_boundary", "msg_new"])
       test.relay.pushEvent("ses_a", { type: "session.text.delta", data: { assistantMessageID: "msg_old", ordinal: 0, delta: "late" }, sourceEpoch: "epoch_1" })
       await test.flush()
-      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_new", "cmp_done"])
+      expect(chat()).toEqual(["msg_old", "msg_boundary", "msg_new"])
       completed = true
       await test.store.reloadMessages()
-      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_compaction", "msg_new"])
+      expect(chat()).toEqual(["msg_old", "msg_boundary", "msg_new"])
+      expect(textOf(test.store.state().view)).toEqual(["old", "covered"])
     } finally {
       await test.stop()
     }
@@ -1039,7 +1139,7 @@ describe("snapshot synchronization", () => {
     let watermark = 0
     const h = await harness({ mode: "tracks", snapshot: sessionID => ({
       sourceEpoch: "epoch_1", session: { id: sessionID },
-      messages: watermark === 0 ? [] : watermark === 4 ? [ended] : [{ ...checkpoint, id: "msg_checkpoint", type: "compaction", trigger: "manual", status: "completed", time: { created: 5 } }],
+      messages: watermark === 0 ? [] : watermark === 4 ? [ended] : [ended, { ...checkpoint, id: "msg_checkpoint", type: "compaction", trigger: "manual", status: "completed", time: { created: 5 } }],
       watermark: { type: "log.synced", aggregateID: sessionID, seq: watermark },
     }) })
     const send = async (type: string, data: Record<string, unknown>, seq?: number) => {
@@ -1070,15 +1170,15 @@ describe("snapshot synchronization", () => {
       expect(text()).toEqual(["OK"])
       await send("session.compaction.ended", checkpoint, 5)
       await late()
-      expect(text()).toEqual([])
+      expect(text()).toEqual(["OK"])
       watermark = 5
       await h.store.reloadMessages()
       await late()
-      expect(text()).toEqual([])
+      expect(text()).toEqual(["OK"])
       const next = { assistantMessageID: "msg_b", ordinal: 0 }
       await send("session.text.started", next, 6)
       await send("session.text.delta", { ...next, delta: "K" })
-      expect(text()).toEqual(["K"])
+      expect(text()).toEqual(["OK", "K"])
       expect(h.relay.requests.filter(request => request.operation === "session.prompt")).toHaveLength(0)
     } finally { await h.stop() }
   })
@@ -1203,7 +1303,7 @@ describe("snapshot synchronization", () => {
     }
   }, 30_000)
 
-  test("does not resurrect compacted assistant parts from late ephemeral frames after snapshot or reconnect", async () => {
+  test("late ephemeral frames cannot change text from before a compaction after snapshot or reconnect", async () => {
     const test = await harness({
       snapshot: (sessionID) => ({
         sourceEpoch: "epoch_1",
@@ -1224,7 +1324,7 @@ describe("snapshot synchronization", () => {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
-      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_compact", "msg_new"])
+      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_old", "msg_boundary", "msg_compact", "msg_new"])
 
       const late = () => {
         test.relay.pushEvent("ses_a", { type: "session.reasoning.delta", data: { assistantMessageID: "msg_old", ordinal: 0, delta: "LATE THOUGHT" }, sourceEpoch: "epoch_1" })
@@ -1233,18 +1333,18 @@ describe("snapshot synchronization", () => {
       }
       late()
       await test.flush()
-      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_compact", "msg_new"])
+      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_old", "msg_boundary", "msg_compact", "msg_new"])
       await test.store.reloadMessages()
       late()
       await test.flush()
-      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_compact", "msg_new"])
-      expect(textOf(test.store.state().view)).toEqual(["Visible"])
+      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_old", "msg_boundary", "msg_compact", "msg_new"])
+      expect(textOf(test.store.state().view)).toEqual(["Old answer", "Visible"])
     } finally {
       await test.stop()
     }
   })
 
-  test("does not replay a compacted assistant delta received while its snapshot is in flight", async () => {
+  test("does not replay a covered delta received while a compacted snapshot is in flight", async () => {
     let release: (() => void) | undefined
     const gate = new Promise<void>((resolve) => { release = resolve })
     const test = await harness({
@@ -1272,7 +1372,8 @@ describe("snapshot synchronization", () => {
       await test.flush()
       release?.()
       await selection
-      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_compact"])
+      expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_old", "msg_boundary", "msg_compact"])
+      expect(textOf(test.store.state().view)).toEqual(["old"])
     } finally {
       release?.()
       await test.stop()

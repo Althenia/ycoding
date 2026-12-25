@@ -351,6 +351,7 @@ fn windows_selection_and_usage_filter_match_node() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn mac_scope_policy_default_and_self_issued_rules_match_node() {
     use macos::*;
@@ -397,6 +398,7 @@ fn mac_scope_policy_default_and_self_issued_rules_match_node() {
     assert_eq!(settings_trust(&[ssl, deny], true), Trust::Trusted);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn mac_user_admin_precedence_and_evaluation_are_ordered_not_aggregate() {
     use macos::*;

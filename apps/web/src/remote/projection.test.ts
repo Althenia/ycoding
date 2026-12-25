@@ -823,19 +823,14 @@ test("classifies a Project notification as a member event with its target, event
   expect(classifySyntheticNotice({ ...message, metadata: { ...metadata, memberSessionID: 5 } })).toBeUndefined()
 })
 
-test("hides internal observations, empty synthetic rows, and non-display compactions", () => {
+test("hides internal observations, empty synthetic rows, every compaction and its checkpoint", () => {
   expect(transcriptMessageVisible({ kind: "system", id: "s", text: "state", source: "session-state", created: 1 })).toBe(false)
   expect(transcriptMessageVisible({ kind: "synthetic", id: "t", text: "team", source: "team-view", description: "TeamView update", created: 2 })).toBe(false)
   expect(transcriptMessageVisible({ kind: "synthetic", id: "e", text: "raw", description: "  ", created: 3 })).toBe(false)
   expect(transcriptMessageVisible({ kind: "synthetic", id: "n", text: "notification", description: "Subagent notification", metadata: { source: "subagent_notification", type: "completed" }, created: 4 })).toBe(true)
-  expect(transcriptMessageVisible({ kind: "compaction", id: "c", status: "completed", jobID: "cmp_1" })).toBe(true)
-  expect(transcriptMessageVisible({ kind: "compaction", id: "r", status: "running", jobID: "cmp_1" })).toBe(true)
-  expect(transcriptMessageVisible({ kind: "compaction", id: "p", status: "pending", jobID: "cmp_1" })).toBe(false)
-  expect(transcriptMessageVisible({ kind: "compaction", id: "x", status: "failed", jobID: "cmp_1", failureCode: "cancelled" })).toBe(true)
-  expect(transcriptMessageVisible({ kind: "compaction", id: "x", status: "failed", jobID: "cmp_1", failureCode: "provider_failed" })).toBe(false)
-  expect(transcriptMessageVisible({ kind: "compaction", id: "f", status: "failed", failureCode: "provider_failed" })).toBe(false)
-  expect(transcriptMessageVisible({ kind: "compaction", id: "a", status: "failed", failureCode: "aborted" })).toBe(true)
-  expect(transcriptMessageVisible({ kind: "compaction", id: "l", status: "completed" })).toBe(true)
+  for (const status of ["pending", "running", "completed", "failed"] as const) for (const failureCode of [undefined, "cancelled", "superseded", "aborted", "provider_failed"])
+    expect(transcriptMessageVisible({ kind: "compaction", id: "c", status, jobID: "cmp_1", ...(failureCode ? { failureCode } : {}) })).toBe(false)
+  expect(transcriptMessageVisible({ kind: "synthetic", id: "k", text: "<conversation-checkpoint>summary</conversation-checkpoint>", description: "Compaction checkpoint", metadata: { compactionCheckpoint: { through: 4 } }, created: 5 })).toBe(false)
 })
 
 test("reads a bounded compaction history without exposing totals for malformed or unsupported responses", () => {
@@ -847,7 +842,26 @@ test("reads a bounded compaction history without exposing totals for malformed o
   expect(readCompactionHistory({ data: [{ jobID: "cmp_1", trigger: "manual", status: "completed", metrics: { ...metrics, retainedTokens: "400" }, created: 12 }], truncated: false, completedBefore: 0, completedCount: 1, totalSavedTokens: 600 })).toBeUndefined()
 })
 
-test("keeps one live compaction row and its metrics through start and completion", () => {
+test("an older compaction page counts what is outside it, and the newest page stays bounded while compactions finish", () => {
+  const entry = (index: number) => ({ jobID: `cmp_${index}`, trigger: "consider", status: "completed", created: 5,
+    metrics: { excludedMessages: 1, excludedParts: 0, inputTokens: 100, retainedTokens: 40 } })
+  const page = (from: number, to: number, older?: string) => ({ data: Array.from({ length: to - from }, (_, at) => entry(from + at)),
+    truncated: older !== undefined, completedBefore: 6 - (to - from), completedCount: 6, totalSavedTokens: 360, ...(older === undefined ? {} : { older }) })
+  expect(readCompactionHistory(page(2, 5, "at_2"), "at_4")).toMatchObject({ older: "at_2", completedBefore: 3, completedCount: 6 })
+  expect(readCompactionHistory(page(0, 2), "at_2")).toMatchObject({ truncated: false, completedBefore: 4 })
+  expect(readCompactionHistory(page(2, 5, "at_4"), "at_4")).toBeUndefined()
+  expect(readCompactionHistory({ ...page(2, 5, "x"), older: "x".repeat(257) }, "at_4")).toBeUndefined()
+  expect(readCompactionHistory({ ...page(2, 5, "at_2"), completedBefore: 2 }, "at_4")).toBeUndefined()
+
+  const loaded: SessionView = { ...createSessionView("ses_a"), compactionHistory: readCompactionHistory(page(0, 6))! }
+  const finished = Array.from({ length: 2_500 }, (_, index) => index).reduce<SessionView>((view, index) => applySessionEvent(view, { type: "session.compaction.ended",
+    data: { sessionID: "ses_a", jobID: `cmp_live_${index}`, metrics: entry(0).metrics, boundary: { messageID: "msg_before", seq: 1 } }, created: 20 + index }, 20 + index), loaded).compactionHistory
+  expect(finished?.data).toHaveLength(100)
+  expect(finished?.data.at(-1)?.jobID).toBe("cmp_live_2499")
+  expect(finished).toMatchObject({ truncated: true, moved: true, completedBefore: 2_406, completedCount: 2_506 })
+})
+
+test("keeps one live compaction record and its metrics for diagnostics through start and completion", () => {
   const started = applySessionEvent(createSessionView("ses_a"), { type: "session.compaction.started", data: { sessionID: "ses_a", jobID: "cmp_1" }, created: 12 }, 12)
   expect(started.messages).toMatchObject([{ kind: "compaction", id: "cmp_1", status: "running", created: 12 }])
   const completed = applySessionEvent(started, { type: "session.compaction.ended", data: { sessionID: "ses_a", jobID: "cmp_1", metrics: { excludedMessages: 11, excludedParts: 1, inputTokens: 1_000, retainedTokens: 400 }, boundary: { messageID: "msg_before", seq: 1 } }, created: 15 }, 15)
@@ -863,14 +877,14 @@ test("hides whitespace parts, goal tools, and completed duplicate skill loads", 
   expect(transcriptPartVisible({ kind: "text", ordinal: 0, text: "Visible" })).toBe(true)
 })
 
-test("orders visible pending compactions and user inputs last without inventing rows", () => {
+test("orders pending user inputs last without drawing a compaction", () => {
   const rows = visibleTranscriptMessages([
     { kind: "user", id: "pending", text: "Later", state: "pending", created: 1 },
     { kind: "assistant", id: "answer", parts: [{ kind: "text", ordinal: 0, text: "Answer" }], created: 2 },
     { kind: "compaction", id: "compact", status: "running" },
     { kind: "synthetic", id: "team", text: "raw", description: "TeamView update", source: "team-view", created: 3 },
   ])
-  expect(rows.map((row) => row.id)).toEqual(["answer", "compact", "pending"])
+  expect(rows.map((row) => row.id)).toEqual(["answer", "pending"])
 })
 
 test("uses tool-specific one-line input summaries", () => {
@@ -1249,7 +1263,7 @@ describe("snapshot readers", () => {
     expect(failed.messages).toMatchObject([{ id: "msg_before" }, { id: "cmp_pending", status: "failed", error: "Retry failed" }])
   })
 
-  test("keeps only post-boundary content and the latest completed compaction on reconnect", () => {
+  test("a reconnect keeps every message from before completed compactions and records only the latest one", () => {
     const messages = [
       { id: "msg_old", type: "assistant", content: [{ type: "text", text: "old" }], time: { created: 1 } },
       { id: "msg_boundary", type: "user", text: "covered", time: { created: 2 } },
@@ -1258,13 +1272,13 @@ describe("snapshot readers", () => {
       completedCompaction("msg_compaction_2", "cmp_2", "msg_new", 4, 5),
       { id: "msg_after", type: "user", text: "after", time: { created: 6, consumed: 7 } },
     ]
-    expect(readSnapshot({ session: {}, messages, watermark: { seq: 8 } })?.messages.map((message) => message.id)).toEqual([
-      "msg_compaction_2", "msg_after",
-    ])
-    expect(readSnapshot({ session: {}, messages, watermark: { seq: 8 } })?.messages.at(-1)).toMatchObject({ state: "consumed" })
+    const snapshot = readSnapshot({ session: {}, messages, watermark: { seq: 8 } })!
+    expect(visibleTranscriptMessages(snapshot.messages).map((message) => message.id)).toEqual(["msg_old", "msg_boundary", "msg_new", "msg_after"])
+    expect(snapshot.messages.filter((message) => message.kind === "compaction").map((message) => message.id)).toEqual(["msg_compaction_2"])
+    expect(snapshot.messages.at(-1)).toMatchObject({ state: "consumed" })
   })
 
-  test("keeps the completed checkpoint behind a newer running row but renders only that newer row", () => {
+  test("records the completed compaction beside a newer running one and draws neither", () => {
     const messages = [
       { id: "msg_before", type: "user", text: "covered", time: { created: 1 } },
       completedCompaction("msg_complete", "cmp_done", "msg_before", 1, 2),
@@ -1272,27 +1286,24 @@ describe("snapshot readers", () => {
       { id: "msg_running", type: "compaction", jobID: "cmp_new", trigger: "manual", status: "running", time: { created: 4 } },
       { id: "msg_after", type: "user", text: "after", time: { created: 5 } },
     ]
-    const snapshot = readSnapshot({ session: {}, messages: messages.slice(1), before: "older" })!
-    expect(snapshot.messages.map((message) => message.id)).toEqual(["msg_complete", "msg_retained", "msg_running", "msg_after"])
-    expect(visibleTranscriptMessages(snapshot.messages).map((message) => message.id)).toEqual(["msg_retained", "msg_running", "msg_after"])
-    expect(readSnapshot({ session: {}, messages })?.messages.map((message) => message.id)).toEqual(["msg_complete", "msg_retained", "msg_running", "msg_after"])
+    const snapshot = readSnapshot({ session: {}, messages })!
+    expect(snapshot.messages.filter((message) => message.kind === "compaction").map((message) => message.id)).toEqual(["msg_complete", "msg_running"])
+    expect(visibleTranscriptMessages(snapshot.messages).map((message) => message.id)).toEqual(["msg_before", "msg_retained", "msg_after"])
   })
 
-  test("replaces the older compaction row with the new job and retains that job key on completion", () => {
+  test("a second compaction leaves the chat unchanged while it runs and after it completes", () => {
     const initial = readSnapshot({ session: {}, messages: [
       { id: "msg_before", type: "user", text: "covered", time: { created: 1 } },
       completedCompaction("msg_complete", "cmp_done", "msg_before", 1, 2),
       { id: "msg_retained", type: "user", text: "retained", time: { created: 3 } },
     ] })!.messages
     const running = applySessionEvent({ ...createSessionView("ses_a"), messages: initial }, { type: "session.compaction.started", data: { sessionID: "ses_a", jobID: "cmp_new" }, created: 4 }, 4)
-    expect(visibleTranscriptMessages(running.messages).filter((message) => message.kind === "compaction").map((message) => message.jobID)).toEqual(["cmp_new"])
     const completed = applySessionEvent(running, { type: "session.compaction.ended", data: { sessionID: "ses_a", jobID: "cmp_new", boundary: { messageID: "msg_retained", seq: 3 }, metrics: { excludedMessages: 1, excludedParts: 0, inputTokens: 100, retainedTokens: 40 } }, created: 5 }, 5)
-    expect(completed.messages.map((message) => message.id)).toEqual(["cmp_new"])
-    expect(visibleTranscriptMessages(completed.messages).map((message) => message.id)).toEqual(["cmp_new"])
-    expect(completed.messages[0]).toMatchObject({ jobID: "cmp_new", status: "completed", created: 4 })
+    for (const view of [running, completed]) expect(visibleTranscriptMessages(view.messages)).toEqual(visibleTranscriptMessages(initial))
+    expect(completed.messages.filter((message) => message.kind === "compaction")).toMatchObject([{ jobID: "cmp_new", status: "completed", created: 4 }])
   })
 
-  test("retains history when completion has no resident boundary or compaction is pending or failed", () => {
+  test("retains history whatever a compaction reports about its boundary", () => {
     const base = [
       { id: "msg_before", type: "user", text: "keep", time: { created: 1 } },
       { id: "msg_running", type: "compaction", jobID: "cmp_1", trigger: "manual", status: "running", time: { created: 2 } },
@@ -1305,23 +1316,15 @@ describe("snapshot readers", () => {
     expect(apply(live, "session.compaction.ended", { jobID: "cmp_missing", boundary: { messageID: "msg_absent", seq: 4 } }).messages.map((message) => message.id)).toContain("msg_before")
   })
 
-  test("bounds only successfully covered old content at a large synthetic history", () => {
+  test("a completed compaction takes nothing out of a large loaded history", () => {
     const messages = Array.from({ length: 3_000 }, (_, index) => ({
       id: `msg_${index}`, type: "assistant", content: [{ type: "reasoning", text: "x".repeat(600) }, { type: "text", text: "y".repeat(600) }], time: { created: index },
     }))
     const compacted = [...messages.slice(0, 2_700), completedCompaction("msg_compaction", "cmp_1", "msg_2699", 2_700, 2_700), ...messages.slice(2_700)]
-    const snapshot = readSnapshot({ session: {}, messages: compacted })
-    const retained = snapshot?.messages ?? []
-    expect(retained).toHaveLength(301)
-    expect(retained.filter((message) => message.kind === "assistant").flatMap((message) => message.kind === "assistant" ? message.parts : [])).toHaveLength(600)
-    expect(snapshot?.coveredAssistantIDs).toHaveLength(2_700)
-    expect(snapshot?.coveredAssistantIDs.at(0)).toBe("msg_0")
-    expect(snapshot?.coveredAssistantIDs.at(-1)).toBe("msg_2699")
-    expect(sealedPartKeys(retained)).toHaveLength(600)
-    expect(retained.at(-1)?.id).toBe("msg_2999")
-    const uncompleted = readSnapshot({ session: {}, messages })
-    expect(uncompleted?.messages).toHaveLength(3_000)
-    expect(uncompleted?.coveredAssistantIDs).toHaveLength(0)
+    const plain = readSnapshot({ session: {}, messages })!.messages
+    const retained = readSnapshot({ session: {}, messages: compacted })!.messages
+    expect(visibleTranscriptMessages(retained)).toEqual(visibleTranscriptMessages(plain))
+    expect(sealedPartKeys(retained)).toEqual(sealedPartKeys(plain))
   })
 
   test("consumed is the only snapshot read receipt; promoted and pending are not read", () => {

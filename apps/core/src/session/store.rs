@@ -10,7 +10,7 @@ use ycoding_store::{
     Client, Error, TableSpec,
     analytics::facts,
     resources::{ExternalInvocation, ExternalInvocationTable},
-    session::{Event, EventTable, MessageTable, NewEvent, SessionTable},
+    session::{Event, EventTable, Message, MessageTable, NewEvent, SessionTable},
     workspace_view::{self, View},
 };
 
@@ -295,6 +295,37 @@ impl Service {
                 ))
             })
             .transpose()
+    }
+
+    /// Reads one stored message of a Session with the revision it was stored at. The rows of a deleted
+    /// Session stay stored until they are purged, so the Session has to exist in the same snapshot.
+    /// Messages of any size pass here, so only one of them is held in memory at a time.
+    pub fn read_message<T>(
+        &self,
+        owner: &session::Id,
+        id: &session_message::Id,
+        read: impl FnOnce(Message, String) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        let _turn = super::transcript::decoding_turn(i64::MAX);
+        let snapshot = self.client.snapshot()?;
+        if snapshot
+            .get::<SessionTable>(&key(owner.as_lossless()))?
+            .is_none()
+        {
+            return Err(Error::Domain {
+                kind: "not_found",
+                message: "Session not found",
+            });
+        }
+        let Some(row) = snapshot
+            .get::<MessageTable>(&key(id.as_lossless()))?
+            .filter(|row| row.session_id == *owner.as_lossless())
+        else {
+            return Ok(None);
+        };
+        let revision = super::transcript::row_revision(&snapshot, owner.as_lossless(), &row)?;
+        drop(snapshot);
+        read(row, revision).map(Some)
     }
 
     pub async fn delete_message(

@@ -17,11 +17,7 @@ export function judgeOff(before: Stats, after: Stats, children: string[], first:
 }
 
 function children(pid: number) {
-  const output = Bun.spawnSync(["/bin/ps", "-A", "-o", "ppid=,comm="]).stdout.toString()
-  return output.trim().split("\n").map((line) => line.trim().split(/\s+/, 2))
-    .filter((row) => Number(row[0]) === pid)
-    .map((row) => row[1].split("/").at(-1) ?? "")
-    .filter((name) => watched.some((prefix) => name.startsWith(prefix)))
+  return watched.filter((name) => Bun.spawnSync(["/usr/bin/pgrep", "-P", String(pid), "-x", `${name}.*`]).exitCode === 0)
 }
 
 async function stats(proxy: string): Promise<Stats> {

@@ -85,7 +85,7 @@ test("an escalated Project notification in the Master chat names the member, the
   try {
     await page.setViewport(1440, 900)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440&projectEscalation=1`)
-    await wait(page, `!!document.querySelector('.project-card')`)
+    await wait(page, `!!document.querySelector('.project-box')`)
     await page.evaluate(`[...document.querySelectorAll('button')].find(e => e.getAttribute('aria-label') === 'Open Master conversation for Release train').click()`)
     await wait(page, `!!document.querySelector('.project-event[data-event="escalated"]')`)
     const text = await page.evaluate(`document.querySelector('.project-event[data-event="escalated"]').textContent`)

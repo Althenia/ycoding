@@ -111,20 +111,11 @@ test("transient activity renders a polite Working live state and no markup at id
   expect(render(() => <TranscriptActivityRow />)).not.toContain("transcript-activity")
 })
 
-test("a settled compaction never renders running progress", () => {
-  const started = applySessionEvent(createSessionView("ses_a"), { type: "session.compaction.started", data: { sessionID: "ses_a", jobID: "cmp_live" } }, 1)
-  const running = render(() => <MessageRow message={() => started.messages[0]!} />)
-  expect(running).toContain('data-status="running"')
-  expect(running).toContain("transcript-compaction__indeterminate")
-
-  const failed = applySessionEvent(started, { type: "session.compaction.failed", data: { sessionID: "ses_a", jobID: "cmp_live", code: "superseded", error: { type: "compaction.failed", message: "Superseded" } } }, 2)
-  const superseded = render(() => <MessageRow message={() => failed.messages[0]!} />)
-  expect(superseded).toContain("compaction superseded")
-  expect(superseded).not.toContain("transcript-compaction__indeterminate")
-  const completed: RemoteMessageView = { kind: "compaction", id: "msg_compact", status: "completed", jobID: "cmp_live" }
-  const bare = render(() => <MessageRow message={() => completed} />)
-  expect(bare).toContain('data-status="completed"')
-  expect(bare).not.toContain("transcript-compaction__indeterminate")
+test("a compaction in any state leaves no trace in a message row", () => {
+  for (const status of ["pending", "running", "completed", "failed"] as const) {
+    const html = render(() => <MessageRow message={() => ({ kind: "compaction", id: "cmp_live", jobID: "cmp_live", status, summary: "Raw checkpoint", error: "Superseded" })} />)
+    expect(html).not.toMatch(/compact(ed|ing|ion) |tokens|Raw checkpoint|Superseded|role="status"/i)
+  }
 })
 
 test("an assistant turn opens with a mark and one metadata line and never a section ordinal", () => {
@@ -240,7 +231,7 @@ test("permission and guardrail requests share one lean decision surface: headers
   expect(decisionRow(render(() => <RequestCard request={() => unsaved} activeSessionID="ses_a" />))).toEqual(row.slice(0, 2))
 })
 
-test("question, form, and review-item cards use exact headers, aligned fields, and plain ghost actions", () => {
+test("question, form, and review-item cards use exact headers, aligned fields, plain ghost actions and real recovery buttons", () => {
   const chooseOne: PendingRequestView = { kind: "form", id: "frm_one", askedAt: 1, form: { id: "frm_one", sessionID: "ses_a", title: "Question", metadata: { kind: "question" }, fields: [{ key: "q0", type: "string", title: "Target", options: [{ value: "a", label: "Alpha" }] }] } }
   const chooseAny: PendingRequestView = { kind: "form", id: "frm_any", askedAt: 1, form: { id: "frm_any", sessionID: "ses_a", title: "Question", metadata: { kind: "question" }, fields: [{ key: "q0", type: "multiselect", title: "Scopes", options: [{ value: "a", label: "Alpha" }] }] } }
   const freeText: PendingRequestView = { kind: "form", id: "frm_free", askedAt: 1, form: { id: "frm_free", sessionID: "ses_a", title: "Question", metadata: { kind: "question" }, fields: [{ key: "q0", type: "string", title: "Notes" }] } }
@@ -257,7 +248,8 @@ test("question, form, and review-item cards use exact headers, aligned fields, a
   })} onOpenSession={() => {}} position={{ index: 1, total: 2 }} />)
   expect(recoveryHtml).toContain("Restart recovery · 1 of 2")
   expect(recoveryHtml).toContain('class="request__fields"')
-  expect(decisionRow(recoveryHtml)).toEqual([["Continue", "button button--ghost button--small"], ["Stop", "button button--ghost button--small"]])
+  expect(decisionRow(recoveryHtml)).toEqual([["Continue", "button button--primary button--small"], ["Stop", "button button--secondary button--small"]])
+  expect(recoveryHtml).not.toContain("msg_1")
 })
 
 test("msg_goal_ restart continuation renders cleanly as Goal · restart", () => {
@@ -353,12 +345,12 @@ test("adaptive Goal intervention renders its label without falling back to steer
 })
 
 test("a recall message renders as one collapsed disclosure from the recorded entry", () => {
-  const entry = foldRecallEvents([{ type: "session.recall.recorded", id: "recall_1", created: 3, data: { sessionID: "ses_a", key: "k", trigger: "compaction", methods: ["rrf"], outcome: "restored", elapsedMs: 9, injectedTokens: 80, items: [{ kind: "skill", id: "rust-build", stage: "restored", method: "rrf", reason: "", source: { id: "skill:project/rust-build", revision: "pav_1" } }] } }]).entries[0]!
+  const entry = foldRecallEvents([{ type: "session.recall.recorded", id: "recall_1", created: 3, data: { sessionID: "ses_a", key: "k", trigger: "prompt", methods: ["rrf"], outcome: "injected", elapsedMs: 9, injectedTokens: 80, items: [{ kind: "skill", id: "rust-build", stage: "injected", method: "rrf", reason: "", source: { id: "skill:project/rust-build", revision: "pav_1" } }] } }]).entries[0]!
   const html = render(() => <MessageRow message={() => ({ kind: "recall", id: "recall_1", entry, created: 3 })} />)
   expect(html).toContain("transcript-message--recall")
-  expect(html).toContain('aria-label="Restored 1 skill: rust-build · 9 ms · ~80 tokens"')
+  expect(html).toContain('aria-label="Recalled 1 skill: rust-build · 9 ms · ~80 tokens"')
   expect(html).toContain('aria-expanded="false"')
-  expect(html).toContain('data-outcome="restored"')
+  expect(html).toContain('data-outcome="injected"')
 })
 
 test("pending command, model effort, approval and answer render before acknowledgement without a success label", () => {

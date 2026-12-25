@@ -8,7 +8,7 @@ import { usageRead } from "../queries"
 import { LoadingPlaceholder } from "./loading"
 import {
   decidedByLabel, guidanceIndicator, incidentCount, incidentGuidanceInput, incidentKindLabel, incidentModelLabel, incidentPageSize, incidentPageSummary, incidentRecentInput,
-  incidentReportInput, incidentRowKey, incidentTime, incidentTotal, type IncidentGroup, type IncidentGuidance, type IncidentRange, type IncidentReport, type IncidentReportInput, type IncidentRow,
+  incidentReportInput, incidentRetrier, incidentRetryAbsent, incidentRowKey, incidentSummaryTotal, incidentTime, incidentTotal, type IncidentEntry, type IncidentGroup, type IncidentGuidance, type IncidentRange, type IncidentReport, type IncidentReportInput, type IncidentRetry, type IncidentRow,
 } from "./model-incident-model"
 import { customUsageRange } from "./usage-filter-model"
 import { UsageHeading } from "./usage-sections"
@@ -18,7 +18,7 @@ const ranges = [{ value: "last7", label: "7 days" }, { value: "last30", label: "
 const groups = [{ value: "model", label: "Model" }, { value: "agent", label: "Agent" }] as const
 const unsupportedMessage = "Update YCoding on this machine to see model incidents."
 
-export function ModelIncidents(props: { readonly phone?: boolean }) {
+export function ModelIncidents(props: { readonly phone?: boolean; readonly usageLost?: boolean }) {
   const remote = useRemote()
   const [group, setGroup] = createSignal<IncidentGroup>("model")
   const [range, setRange] = createSignal<IncidentRange>("all")
@@ -78,6 +78,23 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
     const row = detailRow()
     if (scope !== undefined && row !== undefined) void remote.queries.retryIncidentGuidance(scope, incidentGuidanceInput(row))
   }
+  const [retryResults, setRetryResults] = createSignal<Readonly<Record<string, string>>>({})
+  const [retrying, setRetrying] = createSignal<string>()
+  const sendRetry = incidentRetrier(async (target) => {
+    const scope = remote.scope()
+    if (scope === undefined) return { status: "unavailable", reason: "not-connected" }
+    return remote.queries.request(scope, "session.guardrail.request.retry", { sessionID: target.sessionID, input: { requestID: target.requestID } })
+  }, () => { retryRecent(); retryReport() })
+  const retryIncident = (target: IncidentRetry) => {
+    setRetrying(target.requestID)
+    void sendRetry(target).then((result) => {
+      if (result === undefined) return
+      batch(() => {
+        setRetryResults((results) => ({ ...results, [target.requestID]: result }))
+        setRetrying(undefined)
+      })
+    })
+  }
   const updating = () => shown() !== undefined && shown()!.input !== reportInput() && (report().status === "loading" || report().status === "idle")
 
   createEffect(() => {
@@ -86,7 +103,7 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
   })
   createEffect(() => {
     remote.scope()
-    batch(() => { setShown(undefined); setSelected(undefined); setOffset(0) })
+    batch(() => { setShown(undefined); setSelected(undefined); setOffset(0); setRetryResults({}); setRetrying(undefined) })
   })
 
   const reset = (next: () => void) => batch(() => { next(); setOffset(0); setSelected(undefined); setStatus(undefined) })
@@ -136,10 +153,14 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
           <Show when={recent().status === "unsupported"}><p class="usage-message" role="status">{unsupportedMessage}</p></Show>
           <Show when={recent().status === "error"}><p class="incidents__error" role="alert">{recent().message} <button class="button button--secondary" type="button" onClick={retryRecent}>Retry</button></p></Show>
           <Show when={recent().data}>{(data) => <Show when={data().items.length > 0} fallback={<p class="usage-message" role="status">No recent incidents.</p>}>
-            <ol class="incidents__recent" aria-label="Recent incidents"><For each={data().items}>{(item) => <li>
+            <ol class="incidents__recent" aria-label="Recent incidents"><For each={data().items}>{(item: IncidentEntry) => <li>
               <div class="incidents__item-head"><strong class="incidents__kind">{incidentKindLabel[item.kind]}</strong><time datetime={new Date(item.time).toISOString()}>{incidentTime(item.time)}</time><span class="incidents__item-meta">{item.category}</span></div>
               <Show when={item.ruleIDs.length > 0}><span class="incidents__rules incidents__item-meta"><For each={item.ruleIDs}>{(rule) => <code>{rule}</code>}</For></span></Show>
               <span class="incidents__item-meta">Agent {item.agent}{item.variant ? ` · variant ${item.variant}` : ""}{item.profile ? ` · profile ${item.profile}` : ""}{item.target ? ` · fallback target ${item.target.providerID}/${item.target.id}` : ""}{item.decidedBy ? ` · decided by ${decidedByLabel[item.decidedBy]}` : ""}</span>
+              <Show when={item.retry} fallback={<span class="incidents__item-meta">{incidentRetryAbsent(item)}</span>}>{(target) => <>
+                <button type="button" class="button button--secondary button--small" data-incident-retry aria-busy={retrying() === target().requestID ? "true" : "false"} onClick={() => retryIncident(target())}>Retry</button>
+                <Show when={retryResults()[target().requestID]}>{(result) => <span class="incidents__item-meta" role="status">{result()}</span>}</Show>
+              </>}</Show>
             </li>}</For></ol>
           </Show>}</Show>
         </div>
@@ -187,6 +208,11 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
       <Show when={!shown() && report().status === "unsupported"}><p class="usage-message" role="status">{unsupportedMessage}</p></Show>
       <Show when={!shown() && report().status === "error"}><p class="usage-message" role="alert">{report().message} <button class="button button--secondary" type="button" onClick={retryReport}>Retry</button></p></Show>
       <Show when={shown()}>{(page) => <>
+        <Show when={!props.usageLost}><div class="usage-summary">
+          <article class="usage-tile"><h3>Model incidents</h3><strong>{incidentSummaryTotal(page().report)}</strong></article>
+          <article class="usage-tile"><h3>Recovered</h3><strong>not reported</strong></article>
+        </div></Show>
+        <h3 class="usage-summary__heading">Incident details</h3>
         <p class="incidents__feedback" role="status">{!connected() ? "Stale · offline" : report().status === "error" ? "Stale · read failed" : report().status === "loading" ? "Updating incidents…" : "Report freshness unknown"}</p>
         <Show when={report().status === "error"}><p class="incidents__feedback" role="alert">{report().message} <button class="button button--secondary" type="button" onClick={retryReport}>Retry</button></p></Show>
         <Show when={page().report.rows.length > 0} fallback={<p class="usage-message" role="status">No model incidents in this period.</p>}>

@@ -36,6 +36,7 @@ fn request(id: &str) -> Vec<u8> {
             before: None,
             known_head: None,
             transcript: None,
+            ..Default::default()
         },
     }
     .encode_to_vec()
@@ -144,7 +145,7 @@ async fn fenced_store_is_unavailable_not_empty_and_reopening_preserves_history()
         );
         assert_eq!(payload.type_name, v5::InvalidRequestError::full_name());
         let error = v5::InvalidRequestError::decode(payload.payload.as_slice()).unwrap();
-        assert_eq!(units(&error.message), "Session store unavailable");
+        assert_eq!(units(&error.message), "Session store writer is fenced");
         assert_eq!(units(error.kind.as_ref().unwrap()), "unavailable");
     }
     server.shutdown().await.unwrap();

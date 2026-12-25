@@ -14,6 +14,7 @@ use compio_ws::{
 };
 use futures_channel::oneshot;
 use futures_util::{FutureExt, StreamExt};
+use http::header::HeaderMap;
 use maitake_sync::{OwnedMutexGuard, blocking::DefaultMutex};
 use std::{
     collections::BTreeMap,
@@ -230,6 +231,7 @@ struct Previous {
 }
 struct Session {
     socket: Option<Socket>,
+    opened: Option<(String, HeaderMap)>,
     fingerprint: String,
     previous: Option<Previous>,
 }
@@ -238,9 +240,13 @@ struct Slot {
     active: AtomicBool,
     idle: Mutex<Option<JoinHandle<()>>>,
 }
+#[derive(Default)]
 struct Pool {
     sessions: Mutex<BTreeMap<String, Arc<Slot>>>,
     order: Mutex<Vec<String>>,
+}
+thread_local! {
+    static SESSIONS: Arc<Pool> = Arc::default();
 }
 fn evict_inactive(
     sessions: &mut BTreeMap<String, Arc<Slot>>,
@@ -266,6 +272,7 @@ fn evict_inactive(
 pub struct JsonTransport {
     pub to_message: Lower,
     pub continuation: Option<Continuation>,
+    pub(crate) shared: bool,
     pool: Arc<Pool>,
 }
 impl JsonTransport {
@@ -275,10 +282,8 @@ impl JsonTransport {
         Self {
             to_message: Arc::new(to_message),
             continuation: None,
-            pool: Arc::new(Pool {
-                sessions: Mutex::new(BTreeMap::new()),
-                order: Mutex::new(Vec::new()),
-            }),
+            shared: false,
+            pool: Arc::default(),
         }
     }
     pub async fn open(
@@ -336,12 +341,17 @@ impl JsonTransport {
                 secrets: crate::route::secrets(prepared),
             });
         };
+        let pool = if self.shared {
+            SESSIONS.with(Arc::clone)
+        } else {
+            self.pool.clone()
+        };
         let slot =
             {
-                let mut sessions = self.pool.sessions.lock().map_err(|_| {
+                let mut sessions = pool.sessions.lock().map_err(|_| {
                     Error::transport("WebSocket session pool unavailable", "session")
                 })?;
-                let mut order = self.pool.order.lock().map_err(|_| {
+                let mut order = pool.order.lock().map_err(|_| {
                     Error::transport("WebSocket session pool unavailable", "session")
                 })?;
                 if !sessions.contains_key(&metadata.key) {
@@ -352,6 +362,7 @@ impl JsonTransport {
                         Arc::new(Slot {
                             state: Arc::new(maitake_sync::Mutex::new(Session {
                                 socket: None,
+                                opened: None,
                                 fingerprint: metadata.fingerprint.clone(),
                                 previous: None,
                             })),
@@ -375,12 +386,14 @@ impl JsonTransport {
             .clone()
             .ok_or_else(|| Error::invalid("WebSocket continuation is missing"))?;
         let replay = (continuation.replay_message)(&prepared.request, metadata.message_boundary)?;
-        if session.fingerprint != metadata.fingerprint {
+        let opened = Some((prepared.url.to_string(), prepared.headers.clone()));
+        if session.fingerprint != metadata.fingerprint || session.opened != opened {
             if let Some(mut socket) = session.socket.take() {
                 let _ = socket.close(None).await;
             }
             session.previous = None;
             session.fingerprint = metadata.fingerprint.clone();
+            session.opened = opened;
         }
         if metadata.full_replay {
             session.previous = None;
@@ -392,6 +405,9 @@ impl JsonTransport {
             && let Some(mut socket) = session.socket.take()
         {
             let _ = socket.close(None).await;
+        }
+        if session.socket.is_none() {
+            session.previous = None;
         }
         let continued = if metadata.full_replay {
             None
@@ -429,7 +445,7 @@ impl JsonTransport {
             session: Some(session),
             one_shot: None,
             slot: Some(slot),
-            pool: Arc::downgrade(&self.pool),
+            pool: Arc::downgrade(&pool),
             key: Some(metadata.key),
             continuation: Some(continuation),
             replay: Some(replay),

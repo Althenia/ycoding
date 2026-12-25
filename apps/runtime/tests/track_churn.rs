@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 #[path = "support/native_link.rs"]
 mod native_link;
 #[path = "support/process.rs"]
@@ -323,7 +330,7 @@ async fn recovery_native_silent_udp_loss_retires_one_generation_without_a_route_
     let baseline = feed.subscribers();
     let retired = Cell::new(false);
     timeout(
-        WAIT,
+        WAIT * 2,
         Link::run(&direct, async |link, client| {
             let mut live = client.subscribe_session(session).await.unwrap();
             publish(session, 0, "prior").await;
@@ -331,7 +338,8 @@ async fn recovery_native_silent_udp_loss_retires_one_generation_without_a_route_
             health(client).await;
             link.set(Condition::Interrupted);
             let failed = Instant::now();
-            let result = timeout(Duration::from_secs(1), async {
+            let silence = Duration::from_millis(ycoding_protocol::connection::PONG_TIMEOUT_MS);
+            let result = timeout(silence + Duration::from_secs(1), async {
                 let (reply, event) = futures_util::join!(
                     client.call(
                         "health.get",
@@ -405,7 +413,7 @@ async fn recovery_native_silent_udp_loss_retires_one_generation_without_a_route_
     server.shutdown().await.unwrap();
     assert!(
         retired.get(),
-        "silent local link retained the active request and live owner past one second"
+        "silent local link retained the active request and live owner past the pong timeout"
     );
 }
 
@@ -447,16 +455,18 @@ async fn abrupt_client_exit_releases_the_live_owner_and_preserves_the_server() {
     );
     let (server, direct) = serve(&feed).await;
     let baseline = feed.subscribers();
-    let status = timeout(
-        WAIT * 2,
-        compio::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "abrupt_client_exit_releases_the_live_owner_and_preserves_the_server",
-            ])
-            .env(PORT, server.address().port().to_string())
-            .status(),
-    )
+    let port = server.address().port().to_string();
+    let status = ycoding_core::exec::spawn_blocking(move || {
+        child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "abrupt_client_exit_releases_the_live_owner_and_preserves_the_server",
+                ])
+                .env(PORT, port),
+            Some(WAIT * 2),
+        )
+    })
     .await
     .unwrap()
     .unwrap();

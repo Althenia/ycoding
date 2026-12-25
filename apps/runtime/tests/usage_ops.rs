@@ -121,6 +121,7 @@ async fn seed() {
             continuation: "full".into(),
             usage_reported: Some(1),
             cache_read_reported: Some(1),
+            cache_write_reported: None,
             timing: None,
             cost: (index != 2).then_some(index as f64),
             tokens: Document::new(
@@ -235,7 +236,7 @@ async fn backend_reads_are_global_preserve_queries_prices_and_validate_zones_on_
                 .call(
                     "usage.report",
                     machine(),
-                    v5::UsageReportRequest {
+                    v5::UsageReportRequest { additions: None,
                         query: v5::SessionUsageReportQuery {
                             time_zone: Some(text("Asia/Kathmandu")),
                             from: Some(1_761_438_600_000),
@@ -271,7 +272,7 @@ async fn backend_reads_are_global_preserve_queries_prices_and_validate_zones_on_
                 .call(
                     "usage.report",
                     machine(),
-                    v5::UsageReportRequest {
+                    v5::UsageReportRequest { additions: None,
                         query: v5::SessionUsageReportQuery {
                             time_zone: Some(text("Europe/Berlin")),
                             ..report_query(2)
@@ -300,7 +301,7 @@ async fn backend_reads_are_global_preserve_queries_prices_and_validate_zones_on_
                 .call(
                     "usage.report",
                     machine(),
-                    v5::UsageReportRequest {
+                    v5::UsageReportRequest { additions: None,
                         query: v5::SessionUsageReportQuery {
                             time_zone: Some(text("Mars/Olympus_Mons")),
                             ..report_query(1)

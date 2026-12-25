@@ -503,6 +503,7 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_even_while_running() 
         provider_id: "provider-x".into(),
     };
     let mut catalog = ui::ModelCatalog {
+        configured: Vec::new(),
         source: ui::ModelSource::Session("ses_example".into()),
         items: vec![ui::ModelItem {
             speed: None,
@@ -836,6 +837,7 @@ fn prior_success_matches_the_confirmed_check_before_command_redaction() {
         loading: false,
         error: None,
         prepend: 0,
+        reading: Default::default(),
     });
     let messages: Vec<ui::Message> = data
         .messages
@@ -1001,6 +1003,7 @@ pub(crate) fn fork_source() -> State {
         loading: false,
         error: None,
         prepend: 0,
+        reading: Default::default(),
     });
     state
 }
@@ -1098,8 +1101,14 @@ fn redo_requires_a_current_staged_revert_and_idle_session() {
 #[test]
 fn session_changes_use_bun_confirmations_and_stay_blocked_while_busy_or_uncertain() {
     use ui::SessionManage;
-    assert_eq!(SessionManage::Archive.prompt(), "archive?");
-    assert_eq!(SessionManage::Unarchive.prompt(), "unarchive?");
+    assert_eq!(
+        SessionManage::Archive.prompt(),
+        "Archive this Session? You find it under Archived and can restore it any time."
+    );
+    assert_eq!(
+        SessionManage::Unarchive.prompt(),
+        "Restore this Session? It returns to your recent Sessions and you can archive it again."
+    );
     assert_eq!(
         SessionManage::Delete.prompt(),
         "Permanently delete this Session and its descendants?"
@@ -1512,9 +1521,10 @@ fn defer_reserves_ordinary_reviews_for_explicit_selection_across_policy_and_owne
     });
     let policy = |deferred: bool| {
         Read::Ready(Context {
+        completes_goal: true,
         policy: Ok(SessionPolicy::reported(&serde_json::json!({"effective": {
             "permissions":"manual", "guardrails":"manual", "answers":"manual", "deferred":deferred
-        }})).unwrap()), defaults: Err("not reported".into()), guardrails: Err("not reported".into()), tasks: Ok(vec![]), compactions: Ok(vec![]),
+        }})).unwrap()), defaults: Err("not reported".into()), guardrails: Err("not reported".into()), tasks: Ok(vec![]), compactions: Ok(Default::default()),
     })
     };
     let keys = |state: &State| {

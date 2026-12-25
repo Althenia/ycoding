@@ -1,22 +1,21 @@
-use super::{Error, EvalOptions, EvalResult, Invocation, Service, judgment};
+use super::{
+    Budget, Error, EvalOptions, EvalResult, Invocation, Service,
+    feedback::{Cohort, Contest, Decision, Feedback, Settlement},
+    judgment, workspace,
+};
 use crate::{
-    process::guardrails::redact_value, session::usage_attribution::Attribution,
+    process::guardrails::redact_value,
+    session::{prompt_cache::sha256, usage_attribution::Attribution},
     tools::code_mode::Cancellation,
 };
 use std::{
-    collections::BTreeMap,
-    future::Future,
-    path::{Path, PathBuf},
-    pin::Pin,
-    sync::Arc,
-    time::{Duration, Instant},
+    collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Instant,
 };
 use ycoding_schema::{
-    DomainDecode, JsonObject, JsonValue, LosslessString, ObjectEncoder, guardrail, model, session,
+    DomainDecode, DomainEncode, JsonObject, JsonValue, LosslessString, ObjectEncoder, guardrail,
+    model, session,
 };
 
-const SIDECAR_TIMEOUT: Duration = Duration::from_millis(500);
-const SIDECAR_BYTE_LIMIT: usize = 2048;
 const CONFIDENCE_ESCALATION_THRESHOLD: f64 = 0.6;
 const GRADE_MARGIN_THRESHOLD: f64 = 0.1;
 
@@ -132,6 +131,19 @@ impl TypedQuestion {
             | Self::ScoreNumeric { name, .. }
             | Self::Ranking { name, .. }
             | Self::Text { name, .. } => name,
+        }
+    }
+
+    fn instructions(&self) -> &str {
+        match self {
+            Self::Boolean { instructions, .. }
+            | Self::Choice { instructions, .. }
+            | Self::GradedChoice { instructions, .. }
+            | Self::MultiSelect { instructions, .. }
+            | Self::ScoreOrdinal { instructions, .. }
+            | Self::ScoreNumeric { instructions, .. }
+            | Self::Ranking { instructions, .. }
+            | Self::Text { instructions, .. } => instructions,
         }
     }
 
@@ -332,11 +344,83 @@ pub struct ValidatedAnswer {
     pub confidence: Confidence,
 }
 
+impl ValidatedAnswer {
+    pub fn outcome(&self) -> QuestionOutcome {
+        match self.value {
+            TypedAnswer::Abstain { .. } => QuestionOutcome::Abstained,
+            _ if self.uncertain() => QuestionOutcome::Uncertain,
+            _ => QuestionOutcome::Accepted,
+        }
+    }
+
+    pub fn uncertain(&self) -> bool {
+        let settled = |mut scores: Vec<f64>| {
+            scores.sort_by(|a, b| b.total_cmp(a));
+            let top = scores.first().copied().unwrap_or(0.0);
+            let second = scores.get(1).copied().unwrap_or(0.0);
+            top >= CONFIDENCE_ESCALATION_THRESHOLD && grade_margin_met(top, second)
+        };
+        match &self.value {
+            TypedAnswer::Abstain { .. } => true,
+            TypedAnswer::Grades(grades) => {
+                !settled(grades.iter().map(|grade| grade.confidence.get()).collect())
+            }
+            TypedAnswer::GradedOptions(grades) => {
+                !settled(grades.iter().map(|grade| grade.confidence).collect())
+            }
+            _ => self.confidence.self_reported < CONFIDENCE_ESCALATION_THRESHOLD,
+        }
+    }
+
+    fn settle(&self, name: &str) -> judgment::Answer {
+        let value = match &self.value {
+            TypedAnswer::Boolean(value) => judgment::Value::Predicate(*value),
+            TypedAnswer::Choice(value) => judgment::Value::Choice(value.clone()),
+            TypedAnswer::Grades(grades) => judgment::Value::Grades(
+                grades
+                    .iter()
+                    .map(|grade| judgment::Grade {
+                        choice: grade.choice.encode(),
+                        confidence: grade.confidence.get(),
+                        evidence: grade.evidence.clone(),
+                    })
+                    .collect(),
+            ),
+            TypedAnswer::GradedOptions(grades) => judgment::Value::Grades(
+                grades
+                    .iter()
+                    .map(|grade| judgment::Grade {
+                        choice: grade.choice.clone(),
+                        confidence: grade.confidence,
+                        evidence: grade.evidence.clone(),
+                    })
+                    .collect(),
+            ),
+            TypedAnswer::MultiSelect(values) => judgment::Value::MultiSelect(values.clone()),
+            TypedAnswer::ScoreOrdinal(value) => judgment::Value::Score(*value),
+            TypedAnswer::ScoreNumeric(value) => judgment::Value::NumericScore(*value),
+            TypedAnswer::Ranking(values) => judgment::Value::Ranking(values.clone()),
+            TypedAnswer::Text(value) => judgment::Value::Text(value.clone()),
+            TypedAnswer::Abstain { .. } => judgment::Value::Refusal,
+        };
+        let confidence = match value {
+            judgment::Value::Grades(_) | judgment::Value::Refusal => 0.0,
+            _ => self.confidence.self_reported,
+        };
+        judgment::Answer {
+            name: name.into(),
+            value,
+            confidence,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum EscalationPolicy {
     #[default]
     Never,
     OnUncertainty,
+    SingleCall,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -380,19 +464,66 @@ pub struct DecisionRequest {
     pub cache_policy: CachePolicy,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuestionOutcome {
+    Accepted,
+    Uncertain,
+    Abstained,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Answers(Vec<(String, ValidatedAnswer)>);
+
+impl Answers {
+    pub fn get(&self, name: &str) -> Option<&ValidatedAnswer> {
+        self.0
+            .iter()
+            .find(|(answered, _)| answered == name)
+            .map(|(_, answer)| answer)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ValidatedAnswer)> {
+        self.0.iter().map(|(name, answer)| (name.as_str(), answer))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &ValidatedAnswer> {
+        self.0.iter().map(|(_, answer)| answer)
+    }
+
+    pub fn outcomes(&self) -> impl Iterator<Item = (&str, QuestionOutcome)> {
+        self.iter().map(|(name, answer)| (name, answer.outcome()))
+    }
+}
+
+impl std::ops::Index<&str> for Answers {
+    type Output = ValidatedAnswer;
+
+    fn index(&self, name: &str) -> &ValidatedAnswer {
+        self.get(name).expect("an answer for every question")
+    }
+}
+
+impl FromIterator<(String, ValidatedAnswer)> for Answers {
+    fn from_iter<T: IntoIterator<Item = (String, ValidatedAnswer)>>(answers: T) -> Self {
+        Self(answers.into_iter().collect())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DecisionOutcome {
-    pub answers: BTreeMap<String, ValidatedAnswer>,
+    pub answers: Answers,
     pub path: ExecutionPath,
     pub model: Option<model::Ref>,
     pub system2_model: Option<model::Ref>,
     pub latency_ms: u64,
     pub tokens: Option<JsonValue>,
+    pub tokens_complete: bool,
     pub cached: bool,
     pub escalated: bool,
     pub validation_failures: u32,
     pub abstained: bool,
     pub sidecar_used: bool,
+    pub escalation_failure: Option<Error>,
 }
 
 pub struct BackendCall {
@@ -403,13 +534,17 @@ pub struct BackendCall {
     pub with_tools: bool,
     pub model_override: Option<model::Ref>,
     pub sidecar: Option<String>,
+    pub workspace: Option<workspace::Workspace>,
+    pub purpose: String,
     pub bypass_cache: bool,
+    pub budget: Budget,
 }
 
 pub struct BackendResponse {
     pub output: JsonValue,
     pub model: Option<model::Ref>,
     pub usage: Option<JsonValue>,
+    pub usage_complete: bool,
     pub cached: bool,
     pub validation_failures: u32,
 }
@@ -449,6 +584,7 @@ impl EngineBackend for ServiceEngineBackend {
                 output,
                 model,
                 usage,
+                usage_complete,
                 cached,
                 validation_failures,
             } = service
@@ -465,8 +601,11 @@ impl EngineBackend for ServiceEngineBackend {
                         with_tools: call.with_tools,
                         model_override: call.model_override,
                         sidecar: call.sidecar,
+                        workspace: call.workspace,
+                        purpose: Some(call.purpose),
                         bypass_cache: call.bypass_cache,
                         progression,
+                        budget: Some(call.budget),
                     },
                 )
                 .await?;
@@ -474,6 +613,7 @@ impl EngineBackend for ServiceEngineBackend {
                 output,
                 model,
                 usage,
+                usage_complete,
                 cached,
                 validation_failures,
             })
@@ -499,11 +639,13 @@ impl EngineBackend for ServiceEngineBackend {
 #[derive(Clone)]
 pub struct DecisionEngine {
     backend: Arc<dyn EngineBackend>,
+    feedback: Arc<Feedback>,
 }
 
 impl DecisionEngine {
     pub fn new(service: Arc<Service>) -> Self {
         Self {
+            feedback: service.feedback.clone(),
             backend: Arc::new(ServiceEngineBackend {
                 service,
                 progression: false,
@@ -513,6 +655,7 @@ impl DecisionEngine {
 
     pub(crate) fn for_progression(service: Arc<Service>) -> Self {
         Self {
+            feedback: service.feedback.clone(),
             backend: Arc::new(ServiceEngineBackend {
                 service,
                 progression: true,
@@ -521,7 +664,97 @@ impl DecisionEngine {
     }
 
     pub fn with_backend(backend: Arc<dyn EngineBackend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            feedback: Arc::default(),
+        }
+    }
+
+    pub(crate) fn ranking_off(&self, request: &DecisionRequest) -> bool {
+        self.feedback.off(request.component, &request.version())
+    }
+
+    pub(crate) fn ranks(
+        &self,
+        session: &session::Id,
+        basis: &Basis,
+        outcome: &DecisionOutcome,
+        ranked_out: Vec<String>,
+        usual_out: Vec<String>,
+    ) -> bool {
+        let ranked = self.feedback.ranks(Contest {
+            identity: basis.identity.clone(),
+            session: session.as_lossless().to_utf8().unwrap_or_default(),
+            cohort: basis.cohort(outcome.model.as_ref()),
+            ranked_out,
+            usual_out,
+        });
+        self.feedback.save_later();
+        ranked
+    }
+
+    pub(crate) fn watches(
+        &self,
+        session: &session::Id,
+        basis: &Basis,
+        outcome: &DecisionOutcome,
+        ranked_out: Vec<String>,
+        usual_out: Vec<String>,
+    ) {
+        self.feedback.watches(Contest {
+            identity: basis.identity.clone(),
+            session: session.as_lossless().to_utf8().unwrap_or_default(),
+            cohort: basis.cohort(outcome.model.as_ref()),
+            ranked_out,
+            usual_out,
+        });
+        self.feedback.save_later();
+    }
+
+    pub(crate) fn needed(&self, session: &session::Id, workflow: &str, item: &str) {
+        let session = session.as_lossless().to_utf8().unwrap_or_default();
+        if self.feedback.needed(&session, workflow, item) {
+            self.feedback.save_later();
+        }
+    }
+
+    fn remember(
+        &self,
+        session: &session::Id,
+        basis: Basis,
+        latency_ms: u64,
+        outcome: &Result<DecisionOutcome, Error>,
+    ) {
+        let settled = outcome.as_ref().ok();
+        if settled.is_some_and(|outcome| outcome.model.is_none()) {
+            return;
+        }
+        self.feedback.record(Decision {
+            cohort: basis.cohort(settled.and_then(|outcome| outcome.model.as_ref())),
+            identity: basis.identity,
+            session: session.as_lossless().to_utf8().unwrap_or_default(),
+            settlement: match outcome {
+                Ok(outcome) if any_abstained(&outcome.answers) => Settlement::Abstained,
+                Ok(outcome)
+                    if outcome.escalation_failure.is_some()
+                        || needs_escalation(&outcome.answers) =>
+                {
+                    Settlement::Unresolved
+                }
+                Ok(_) => Settlement::Answered,
+                Err(Error::Cancelled) => Settlement::Cancelled,
+                Err(_) => Settlement::Failed,
+            },
+            cached: settled.is_some_and(|outcome| outcome.cached),
+            latency_ms,
+            validation_failures: settled.map_or(0, |outcome| outcome.validation_failures),
+            escalated: settled.is_some_and(|outcome| outcome.escalated),
+            tokens: settled
+                .and_then(|outcome| outcome.tokens.as_ref())
+                .and_then(total_tokens),
+            tokens_complete: settled.is_some_and(|outcome| outcome.tokens_complete),
+        });
+        self.feedback.save_later();
     }
 
     pub async fn evaluate(
@@ -535,6 +768,30 @@ impl DecisionEngine {
     }
 
     pub async fn evaluate_with_deterministic<F>(
+        &self,
+        request: DecisionRequest,
+        session_id: &session::Id,
+        cancellation: &Cancellation,
+        deterministic_fn: F,
+    ) -> Result<DecisionOutcome, Error>
+    where
+        F: FnOnce(&DecisionRequest) -> Option<BTreeMap<String, ValidatedAnswer>>,
+    {
+        let started = Instant::now();
+        let basis = request.basis();
+        let outcome = self
+            .settle(request, session_id, cancellation, deterministic_fn)
+            .await;
+        self.remember(
+            session_id,
+            basis,
+            started.elapsed().as_millis() as u64,
+            &outcome,
+        );
+        outcome
+    }
+
+    async fn settle<F>(
         &self,
         request: DecisionRequest,
         session_id: &session::Id,
@@ -561,69 +818,108 @@ impl DecisionEngine {
                 system2_model: None,
                 latency_ms: started.elapsed().as_millis() as u64,
                 tokens: None,
+                tokens_complete: true,
                 cached: false,
                 escalated: false,
                 validation_failures: 0,
                 abstained: true,
                 sidecar_used: false,
-            };
-            log_outcome(request.component, &types, &outcome);
-            return Ok(outcome);
-        }
-
-        if let Some(answers) = deterministic_fn(&request)
-            && request
-                .questions
-                .iter()
-                .all(|question| answers.contains_key(question.name()))
-        {
-            let outcome = DecisionOutcome {
-                answers,
-                path: ExecutionPath::Deterministic,
-                model: None,
-                system2_model: None,
-                latency_ms: started.elapsed().as_millis() as u64,
-                tokens: None,
-                cached: false,
-                escalated: false,
-                validation_failures: 0,
-                abstained: false,
-                sidecar_used: false,
+                escalation_failure: None,
             };
             log_outcome(request.component, &types, &outcome);
             return Ok(outcome);
         }
 
         let envelope = build_envelope(&request);
+        let contract = contract(&envelope)?;
+        if let Some(answers) = deterministic_fn(&request)
+            && request
+                .questions
+                .iter()
+                .all(|question| answers.contains_key(question.name()))
+        {
+            admitted_deterministic(&contract, &answers)?;
+            let mut answers = answers;
+            let answers = request
+                .questions
+                .iter()
+                .filter_map(|question| answers.remove_entry(question.name()))
+                .collect::<Answers>();
+            let abstained = any_abstained(&answers);
+            let outcome = DecisionOutcome {
+                answers,
+                path: if abstained {
+                    ExecutionPath::Abstained
+                } else {
+                    ExecutionPath::Deterministic
+                },
+                model: None,
+                system2_model: None,
+                latency_ms: started.elapsed().as_millis() as u64,
+                tokens: None,
+                tokens_complete: true,
+                cached: false,
+                escalated: false,
+                validation_failures: 0,
+                abstained,
+                sidecar_used: false,
+                escalation_failure: None,
+            };
+            log_outcome(request.component, &types, &outcome);
+            return Ok(outcome);
+        }
+
+        let budget = match request.escalation {
+            EscalationPolicy::SingleCall => Budget::single(),
+            _ if request.allow_read_tools => Budget::inspected(),
+            _ => Budget::plain(),
+        };
+        let purpose = format!("{}:{}", request.component, request.version());
         let backend = self.backend.clone();
         let session_owned = session_id.clone();
         let cancel_owned = cancellation.clone();
         let outcome = DecisionScope {
             depth: 1,
             future: Box::pin(async move {
-                let sidecar = if request.include_workspace_sidecar {
-                    match backend.session_directory(&session_owned) {
-                        Some(dir) => workspace_sidecar(&dir).await,
-                        None => None,
-                    }
-                } else {
-                    None
-                };
-                let sidecar_used = sidecar.is_some();
                 let bypass_cache = request.cache_policy == CachePolicy::Bypass;
-
-                let s1_result = backend
-                    .evaluate(BackendCall {
+                let look = async || {
+                    if !request.include_workspace_sidecar && !request.allow_read_tools {
+                        return (None, None);
+                    }
+                    let Some(directory) = backend.session_directory(&session_owned) else {
+                        return (None, None);
+                    };
+                    match workspace::read(&directory).await {
+                        Some(seen) => (
+                            seen.text.filter(|_| request.include_workspace_sidecar),
+                            Some(seen.workspace),
+                        ),
+                        None => (None, None),
+                    }
+                };
+                let ask = |sidecar: Option<String>, workspace: Option<workspace::Workspace>| {
+                    backend.evaluate(BackendCall {
                         input: envelope.clone(),
                         session_id: session_owned.clone(),
                         cancellation: cancel_owned.clone(),
                         invocation_key: request.invocation_key.clone(),
                         with_tools: request.allow_read_tools,
                         model_override: None,
-                        sidecar: sidecar.clone(),
+                        sidecar,
+                        workspace,
+                        purpose: purpose.clone(),
                         bypass_cache,
+                        budget: budget.clone(),
                     })
-                    .await;
+                };
+                let (mut sidecar, mut workspace) = look().await;
+                let mut s1_result = ask(sidecar.clone(), workspace.clone()).await;
+                let stale = matches!(s1_result, Err(Error::Stale));
+                if stale && !budget.exhausted() {
+                    (sidecar, workspace) = look().await;
+                    s1_result = ask(sidecar.clone(), workspace.clone()).await;
+                }
+                let sidecar_used = sidecar.is_some();
 
                 let s1 = match s1_result {
                     Ok(response) => response,
@@ -640,10 +936,12 @@ impl DecisionEngine {
                     }
                 };
 
-                let mut total_validation_failures = s1.validation_failures;
-                let s1_answers = parse_typed_answers(&request.questions, &s1.output)?;
+                let total_validation_failures = s1.validation_failures;
+                let s1_answers = parse_typed_answers(&contract, &s1.output)?;
                 let uncertain = needs_escalation(&s1_answers);
 
+                let mut escalation_failure = None;
+                let mut tokens_complete = s1.usage_complete && !stale;
                 if request.escalation == EscalationPolicy::OnUncertainty
                     && uncertain
                     && let Some(s2_candidate) =
@@ -653,43 +951,68 @@ impl DecisionEngine {
                         .invocation_key
                         .as_ref()
                         .map(|key| format!("{key}:s2"));
-                    let s2_result = backend
-                        .evaluate(BackendCall {
-                            input: envelope,
-                            session_id: session_owned,
-                            cancellation: cancel_owned,
-                            invocation_key: s2_key,
-                            with_tools: request.allow_read_tools,
-                            model_override: Some(s2_candidate.clone()),
-                            sidecar,
-                            bypass_cache,
-                        })
-                        .await;
-                    if let Ok(s2) = s2_result {
-                        total_validation_failures += s2.validation_failures;
-                        if let Ok(s2_answers) = parse_typed_answers(&request.questions, &s2.output)
-                        {
+                    let s2 = if budget.exhausted() {
+                        Err(Error::Unavailable)
+                    } else {
+                        let answered = backend
+                            .evaluate(BackendCall {
+                                input: envelope,
+                                session_id: session_owned,
+                                cancellation: cancel_owned,
+                                invocation_key: s2_key,
+                                with_tools: request.allow_read_tools,
+                                model_override: Some(s2_candidate.clone()),
+                                sidecar,
+                                workspace,
+                                purpose,
+                                bypass_cache,
+                                budget: budget.clone(),
+                            })
+                            .await;
+                        tokens_complete &= answered.is_ok();
+                        answered
+                    };
+                    let s2 = s2.and_then(|s2| {
+                        parse_typed_answers(&contract, &s2.output).map(|answers| (s2, answers))
+                    });
+                    match s2 {
+                        Ok((s2, s2_answers)) => {
                             let abstained = any_abstained(&s2_answers);
+                            let usage = merge_usage(
+                                Usage {
+                                    known: s1.usage,
+                                    complete: tokens_complete,
+                                },
+                                Usage {
+                                    known: s2.usage,
+                                    complete: s2.usage_complete,
+                                },
+                            );
                             let outcome = DecisionOutcome {
                                 answers: s2_answers,
                                 path: ExecutionPath::System2Escalated,
                                 model: s1.model,
                                 system2_model: s2.model.or(Some(s2_candidate)),
                                 latency_ms: started.elapsed().as_millis() as u64,
-                                tokens: merge_usage(s1.usage, s2.usage),
+                                tokens: usage.known,
+                                tokens_complete: usage.complete,
                                 cached: s1.cached && s2.cached,
                                 escalated: true,
-                                validation_failures: total_validation_failures,
+                                validation_failures: total_validation_failures
+                                    + s2.validation_failures,
                                 abstained,
                                 sidecar_used,
+                                escalation_failure: None,
                             };
                             log_outcome(request.component, &types, &outcome);
                             return Ok(outcome);
                         }
+                        Err(Error::Cancelled) => return Err(Error::Cancelled),
+                        Err(error) => escalation_failure = Some(error),
                     }
                 }
 
-                let abstained = any_abstained(&s1_answers);
+                let abstained = escalation_failure.is_some() || any_abstained(&s1_answers);
                 let path = if abstained {
                     ExecutionPath::Abstained
                 } else {
@@ -702,11 +1025,13 @@ impl DecisionEngine {
                     system2_model: None,
                     latency_ms: started.elapsed().as_millis() as u64,
                     tokens: s1.usage,
+                    tokens_complete,
                     cached: s1.cached,
                     escalated: false,
                     validation_failures: total_validation_failures,
                     abstained,
                     sidecar_used,
+                    escalation_failure,
                 };
                 log_outcome(request.component, &types, &outcome);
                 Ok(outcome)
@@ -718,17 +1043,82 @@ impl DecisionEngine {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct Basis {
+    identity: String,
+    component: &'static str,
+    version: String,
+}
+
+impl Basis {
+    pub(crate) fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    fn cohort(&self, model: Option<&model::Ref>) -> Cohort {
+        Cohort {
+            workflow: self.component.to_owned(),
+            version: self.version.clone(),
+            model: model.map(model_label).unwrap_or_default(),
+        }
+    }
+}
+
+impl DecisionRequest {
+    pub(crate) fn basis(&self) -> Basis {
+        Basis {
+            identity: sha256(&format!(
+                "{}\n{}\n{}",
+                self.component,
+                self.version(),
+                ycoding_schema::stringify_json(&self.state)
+            )),
+            component: self.component,
+            version: self.version(),
+        }
+    }
+
+    fn version(&self) -> String {
+        let text = self
+            .criteria
+            .iter()
+            .chain(&self.constraints)
+            .map(String::as_str)
+            .chain(self.questions.iter().map(TypedQuestion::instructions))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sha256(&text)[..8].to_owned()
+    }
+}
+
+fn model_label(model: &model::Ref) -> String {
+    format!(
+        "{}/{}",
+        model.provider_id.0.to_utf8().unwrap_or_default(),
+        model.id.to_utf8().unwrap_or_default()
+    )
+}
+
+fn total_tokens(usage: &JsonValue) -> Option<u64> {
+    let JsonValue::Object(usage) = usage else {
+        return None;
+    };
+    let number = |usage: &JsonObject, key: &str| match usage.get(&key.into()) {
+        Some(JsonValue::Number(value)) => *value as u64,
+        _ => 0,
+    };
+    let cache = match usage.get(&"cache".into()) {
+        Some(JsonValue::Object(cache)) => number(cache, "read") + number(cache, "write"),
+        _ => 0,
+    };
+    Some(number(usage, "input") + number(usage, "output") + number(usage, "reasoning") + cache)
+}
+
 fn log_outcome(component: &str, decision_types: &str, outcome: &DecisionOutcome) {
     let model_id = outcome
         .model
         .as_ref()
-        .map(|m| {
-            format!(
-                "{}/{}",
-                m.provider_id.0.to_utf8().unwrap_or_default(),
-                m.id.to_utf8().unwrap_or_default()
-            )
-        })
+        .map(model_label)
         .unwrap_or_else(|| "none".to_owned());
     tracing::info!(
         component,
@@ -741,8 +1131,16 @@ fn log_outcome(component: &str, decision_types: &str, outcome: &DecisionOutcome)
         abstained = outcome.abstained,
         escalated = outcome.escalated,
         sidecar_used = outcome.sidecar_used,
+        escalation_failure = ?outcome.escalation_failure,
         "decision engine settled"
     );
+}
+
+fn contract(envelope: &JsonValue) -> Result<judgment::Request, Error> {
+    let JsonValue::Object(root) = envelope else {
+        return Err(Error::InvalidRequest);
+    };
+    judgment::Request::decode(root.get(&"request".into()).ok_or(Error::InvalidRequest)?)
 }
 
 fn build_envelope(request: &DecisionRequest) -> JsonValue {
@@ -783,10 +1181,7 @@ fn build_envelope(request: &DecisionRequest) -> JsonValue {
         .finish()
 }
 
-fn abstained_map(
-    questions: &[TypedQuestion],
-    reason: Option<&str>,
-) -> BTreeMap<String, ValidatedAnswer> {
+fn abstained_map(questions: &[TypedQuestion], reason: Option<&str>) -> Answers {
     questions
         .iter()
         .map(|question| {
@@ -803,322 +1198,193 @@ fn abstained_map(
         .collect()
 }
 
-fn any_abstained(answers: &BTreeMap<String, ValidatedAnswer>) -> bool {
+fn any_abstained(answers: &Answers) -> bool {
     answers
         .values()
         .any(|answer| matches!(answer.value, TypedAnswer::Abstain { .. }))
 }
 
-fn needs_escalation(answers: &BTreeMap<String, ValidatedAnswer>) -> bool {
-    for answer in answers.values() {
-        match &answer.value {
-            TypedAnswer::Abstain { .. } => return true,
-            TypedAnswer::Grades(grades) => {
-                let mut scores = grades
-                    .iter()
-                    .map(|grade| grade.confidence.get())
-                    .collect::<Vec<_>>();
-                scores.sort_by(|a, b| b.total_cmp(a));
-                let top = scores.first().copied().unwrap_or(0.0);
-                let second = scores.get(1).copied().unwrap_or(0.0);
-                if top < CONFIDENCE_ESCALATION_THRESHOLD || !grade_margin_met(top, second) {
-                    return true;
-                }
-            }
-            TypedAnswer::GradedOptions(grades) => {
-                let mut scores = grades
-                    .iter()
-                    .map(|grade| grade.confidence)
-                    .collect::<Vec<_>>();
-                scores.sort_by(|a, b| b.total_cmp(a));
-                let top = scores.first().copied().unwrap_or(0.0);
-                let second = scores.get(1).copied().unwrap_or(0.0);
-                if top < CONFIDENCE_ESCALATION_THRESHOLD || !grade_margin_met(top, second) {
-                    return true;
-                }
-            }
-            _ => {
-                if answer.confidence.self_reported < CONFIDENCE_ESCALATION_THRESHOLD {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+fn needs_escalation(answers: &Answers) -> bool {
+    answers.values().any(ValidatedAnswer::uncertain)
 }
 
 pub(crate) fn grade_margin_met(top: f64, second: f64) -> bool {
     top + f64::EPSILON >= second + GRADE_MARGIN_THRESHOLD
 }
 
-fn parse_typed_answers(
-    questions: &[TypedQuestion],
-    output: &JsonValue,
-) -> Result<BTreeMap<String, ValidatedAnswer>, Error> {
+fn parse_typed_answers(request: &judgment::Request, output: &JsonValue) -> Result<Answers, Error> {
     let JsonValue::Object(root) = output else {
         return Err(Error::InvalidOutput);
     };
     let Some(JsonValue::Object(response)) = root.get(&"response".into()) else {
         return Err(Error::InvalidOutput);
     };
-    let Some(JsonValue::Array(raw_answers)) = response.get(&"answers".into()) else {
-        return Err(Error::InvalidOutput);
-    };
-    let mut by_name: BTreeMap<String, &JsonObject> = BTreeMap::new();
-    for item in raw_answers {
-        let JsonValue::Object(object) = item else {
-            return Err(Error::InvalidOutput);
-        };
-        let Some(JsonValue::String(name)) = object.get(&"name".into()) else {
-            return Err(Error::InvalidOutput);
-        };
-        let Ok(name) = name.to_utf8() else {
-            return Err(Error::InvalidOutput);
-        };
-        by_name.insert(name, object);
-    }
-
-    let mut parsed = BTreeMap::new();
-    for question in questions {
-        let object = by_name.get(question.name()).ok_or(Error::InvalidOutput)?;
-        let Some(JsonValue::String(kind)) = object.get(&"type".into()) else {
-            return Err(Error::InvalidOutput);
-        };
-        let Some(JsonValue::Number(confidence)) = object.get(&"confidence".into()) else {
-            return Err(Error::InvalidOutput);
-        };
-        if !confidence.is_finite() || !(0.0..=1.0).contains(confidence) {
-            return Err(Error::InvalidOutput);
-        }
-        if kind.as_str() == Some("refusal") {
-            parsed.insert(
-                question.name().to_owned(),
-                ValidatedAnswer {
-                    value: TypedAnswer::Abstain { reason: None },
-                    confidence: Confidence::uncalibrated(0.0),
-                },
-            );
-            continue;
-        }
-        let validated = match question {
-            TypedQuestion::Boolean { .. } => {
-                let Some(JsonValue::Bool(value)) = object.get(&"answer".into()) else {
-                    return Err(Error::InvalidOutput);
-                };
-                ValidatedAnswer {
-                    value: TypedAnswer::Boolean(*value),
-                    confidence: Confidence::uncalibrated(*confidence),
-                }
-            }
-            TypedQuestion::Choice { .. } => {
-                let value = object.get(&"choice".into()).ok_or(Error::InvalidOutput)?;
-                ValidatedAnswer {
-                    value: TypedAnswer::Choice(value.clone()),
-                    confidence: Confidence::uncalibrated(*confidence),
-                }
-            }
-            TypedQuestion::GradedChoice { .. } => {
-                let Some(JsonValue::Array(grades)) = object.get(&"grades".into()) else {
-                    return Err(Error::InvalidOutput);
-                };
-                let mut guardrail_grades = Vec::with_capacity(grades.len());
-                let mut option_grades = Vec::with_capacity(grades.len());
-                let mut all_guardrail = true;
-                let mut max_conf = 0.0_f64;
-                for grade in grades {
-                    let JsonValue::Object(item) = grade else {
-                        return Err(Error::InvalidOutput);
-                    };
-                    let choice = item.get(&"choice".into()).ok_or(Error::InvalidOutput)?;
-                    let Some(JsonValue::Number(conf)) = item.get(&"confidence".into()) else {
-                        return Err(Error::InvalidOutput);
-                    };
-                    let Some(JsonValue::String(evidence)) = item.get(&"evidence".into()) else {
-                        return Err(Error::InvalidOutput);
-                    };
-                    if !conf.is_finite() || !(0.0..=1.0).contains(conf) {
-                        return Err(Error::InvalidOutput);
-                    }
-                    max_conf = max_conf.max(*conf);
-                    if all_guardrail
-                        && let Ok(decision_choice) = guardrail::DecisionChoice::decode(choice)
-                        && let Ok(conf_val) = guardrail::Confidence::new(*conf)
-                    {
-                        guardrail_grades.push(guardrail::Grade {
-                            choice: decision_choice,
-                            confidence: conf_val,
-                            evidence: evidence.clone(),
-                        });
-                    } else {
-                        all_guardrail = false;
-                    }
-                    option_grades.push(OptionGrade {
-                        choice: choice.clone(),
-                        confidence: *conf,
-                        evidence: evidence.clone(),
-                    });
-                }
-                let value = if all_guardrail && !guardrail_grades.is_empty() {
-                    TypedAnswer::Grades(guardrail_grades)
-                } else {
-                    TypedAnswer::GradedOptions(option_grades)
-                };
-                ValidatedAnswer {
-                    value,
-                    confidence: Confidence::uncalibrated(max_conf),
-                }
-            }
-            TypedQuestion::MultiSelect { .. } => {
-                let Some(JsonValue::Array(values)) = object.get(&"choices".into()) else {
-                    return Err(Error::InvalidOutput);
-                };
-                ValidatedAnswer {
-                    value: TypedAnswer::MultiSelect(values.clone()),
-                    confidence: Confidence::uncalibrated(*confidence),
-                }
-            }
-            TypedQuestion::ScoreOrdinal { levels, .. } => {
-                let Some(JsonValue::Number(score)) = object.get(&"score".into()) else {
-                    return Err(Error::InvalidOutput);
-                };
-                if !score.is_finite()
-                    || *score < 0.0
-                    || score.fract() != 0.0
-                    || (*score as usize) >= levels.len()
-                {
-                    return Err(Error::InvalidOutput);
-                }
-                ValidatedAnswer {
-                    value: TypedAnswer::ScoreOrdinal(*score as usize),
-                    confidence: Confidence::uncalibrated(*confidence),
-                }
-            }
-            TypedQuestion::ScoreNumeric { min, max, .. } => {
-                let Some(JsonValue::Number(score)) = object.get(&"score".into()) else {
-                    return Err(Error::InvalidOutput);
-                };
-                if !score.is_finite() || *score < *min || *score > *max {
-                    return Err(Error::InvalidOutput);
-                }
-                ValidatedAnswer {
-                    value: TypedAnswer::ScoreNumeric(*score),
-                    confidence: Confidence::uncalibrated(*confidence),
-                }
-            }
-            TypedQuestion::Ranking { .. } => {
-                let Some(JsonValue::Array(values)) = object.get(&"ranking".into()) else {
-                    return Err(Error::InvalidOutput);
-                };
-                ValidatedAnswer {
-                    value: TypedAnswer::Ranking(values.clone()),
-                    confidence: Confidence::uncalibrated(*confidence),
-                }
-            }
-            TypedQuestion::Text { .. } => {
-                let Some(JsonValue::String(text)) = object.get(&"text".into()) else {
-                    return Err(Error::InvalidOutput);
-                };
-                ValidatedAnswer {
-                    value: TypedAnswer::Text(text.clone()),
-                    confidence: Confidence::uncalibrated(*confidence),
-                }
-            }
-        };
-        parsed.insert(question.name().to_owned(), validated);
-    }
-    Ok(parsed)
+    let answers = response
+        .get(&"answers".into())
+        .ok_or(Error::InvalidOutput)?;
+    request
+        .answers(answers)?
+        .into_iter()
+        .map(|answer| {
+            let name = answer.name.to_utf8().map_err(|_| Error::InvalidOutput)?;
+            Ok((name, ValidatedAnswer::from(answer)))
+        })
+        .collect()
 }
 
-fn merge_usage(first: Option<JsonValue>, second: Option<JsonValue>) -> Option<JsonValue> {
-    match (first, second) {
-        (None, None) => None,
-        (Some(one), None) | (None, Some(one)) => Some(one),
-        (Some(JsonValue::Object(a)), Some(JsonValue::Object(b))) => {
-            let num = |map: &JsonObject, key: &str| match map.get(&key.into()) {
-                Some(JsonValue::Number(value)) => *value,
-                _ => 0.0,
-            };
-            let cache = |map: &JsonObject, key: &str| match map.get(&"cache".into()) {
-                Some(JsonValue::Object(cache)) => num(cache, key),
-                _ => 0.0,
-            };
-            Some(
-                ObjectEncoder::new()
-                    .field("input", &(num(&a, "input") + num(&b, "input")))
-                    .field("output", &(num(&a, "output") + num(&b, "output")))
-                    .field("reasoning", &(num(&a, "reasoning") + num(&b, "reasoning")))
-                    .field(
-                        "cache",
-                        &ObjectEncoder::new()
-                            .field("read", &(cache(&a, "read") + cache(&b, "read")))
-                            .field("write", &(cache(&a, "write") + cache(&b, "write")))
-                            .finish(),
-                    )
-                    .finish(),
-            )
+fn admitted_deterministic(
+    request: &judgment::Request,
+    answers: &BTreeMap<String, ValidatedAnswer>,
+) -> Result<(), Error> {
+    let encoded = answers
+        .iter()
+        .map(|(name, answer)| answer.settle(name).encode())
+        .collect();
+    request.answers(&JsonValue::Array(encoded))?;
+    Ok(())
+}
+
+impl From<judgment::Answer> for ValidatedAnswer {
+    fn from(answer: judgment::Answer) -> Self {
+        let mut confidence = answer.confidence;
+        let value = match answer.value {
+            judgment::Value::Predicate(value) => TypedAnswer::Boolean(value),
+            judgment::Value::Choice(value) => TypedAnswer::Choice(value),
+            judgment::Value::Grades(grades) => {
+                confidence = grades
+                    .iter()
+                    .map(|grade| grade.confidence)
+                    .fold(0.0, f64::max);
+                guardrail_grades(&grades).map_or_else(
+                    || {
+                        TypedAnswer::GradedOptions(
+                            grades
+                                .iter()
+                                .map(|grade| OptionGrade {
+                                    choice: grade.choice.clone(),
+                                    confidence: grade.confidence,
+                                    evidence: grade.evidence.clone(),
+                                })
+                                .collect(),
+                        )
+                    },
+                    TypedAnswer::Grades,
+                )
+            }
+            judgment::Value::MultiSelect(values) => TypedAnswer::MultiSelect(values),
+            judgment::Value::Score(value) => TypedAnswer::ScoreOrdinal(value),
+            judgment::Value::NumericScore(value) => TypedAnswer::ScoreNumeric(value),
+            judgment::Value::Ranking(values) => TypedAnswer::Ranking(values),
+            judgment::Value::Text(value) => TypedAnswer::Text(value),
+            judgment::Value::Refusal => TypedAnswer::Abstain { reason: None },
+        };
+        Self {
+            value,
+            confidence: Confidence::uncalibrated(confidence),
         }
-        (Some(first), _) => Some(first),
     }
 }
 
-pub async fn workspace_sidecar(workspace: &Path) -> Option<String> {
-    if !workspace.is_dir() {
-        return None;
-    }
-    let dir = workspace.to_path_buf();
-    let git_dir = dir.clone();
-    let git_output = crate::exec::timeout(
-        SIDECAR_TIMEOUT,
-        crate::exec::spawn_local(async move {
-            let mut command = compio::process::Command::new("git");
-            command
-                .args(["status", "--short", "--branch"])
-                .current_dir(&git_dir);
-            let _ = command.stdin(std::process::Stdio::null());
-            let _ = command.stdout(std::process::Stdio::piped());
-            let _ = command.stderr(std::process::Stdio::null());
-            command.output().await
-        }),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(Result::ok);
+fn guardrail_grades(grades: &[judgment::Grade]) -> Option<Vec<guardrail::Grade>> {
+    grades
+        .iter()
+        .map(|grade| {
+            Some(guardrail::Grade {
+                choice: guardrail::DecisionChoice::decode(&grade.choice).ok()?,
+                confidence: guardrail::Confidence::new(grade.confidence).ok()?,
+                evidence: grade.evidence.clone(),
+            })
+        })
+        .collect()
+}
 
-    let raw = if let Some(output) = git_output
-        && output.status.success()
-    {
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if text.is_empty() {
-            "git status: clean".to_owned()
-        } else {
-            format!("git status:\n{text}")
+struct Usage {
+    known: Option<JsonValue>,
+    complete: bool,
+}
+
+fn merge_usage(first: Usage, second: Usage) -> Usage {
+    let (first, second) = match (first, second) {
+        (
+            Usage {
+                known: Some(JsonValue::Object(first)),
+                complete: true,
+            },
+            Usage {
+                known: Some(JsonValue::Object(second)),
+                complete: true,
+            },
+        ) => (first, second),
+        (
+            Usage {
+                known: None,
+                complete: true,
+            },
+            other,
+        )
+        | (
+            other,
+            Usage {
+                known: None,
+                complete: true,
+            },
+        ) => return other,
+        (first, second) => {
+            let known = match (first.known, second.known) {
+                (Some(JsonValue::Object(first)), Some(JsonValue::Object(second))) => {
+                    Some(added(&first, &second).0)
+                }
+                (known, None) | (None, known) | (known, _) => known,
+            };
+            return Usage {
+                known,
+                complete: false,
+            };
         }
-    } else {
-        let mut names = std::fs::read_dir(&dir)
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        names.sort();
-        let total = names.len();
-        names.truncate(30);
-        format!("workspace entries ({total}): {}", names.join(", "))
     };
+    let (known, complete) = added(&first, &second);
+    Usage {
+        known: Some(known),
+        complete,
+    }
+}
 
-    let redacted = match redact_value(&JsonValue::String(raw.into())) {
-        JsonValue::String(value) => value.to_utf8().unwrap_or_default(),
-        _ => String::new(),
+fn added(first: &JsonObject, second: &JsonObject) -> (JsonValue, bool) {
+    let number = |map: Option<&JsonObject>, key: &str| match map?.get(&key.into()) {
+        Some(JsonValue::Number(value)) => Some(*value),
+        _ => None,
     };
-    if redacted.is_empty() {
-        return None;
+    let sum = |first: Option<f64>, second: Option<f64>| {
+        (first.is_some() || second.is_some())
+            .then(|| first.unwrap_or_default() + second.unwrap_or_default())
+    };
+    let nested = |map: &JsonObject| match map.get(&"cache".into()) {
+        Some(JsonValue::Object(cache)) => Some(cache.clone()),
+        _ => None,
+    };
+    let caches = [nested(first), nested(second)];
+    let mut complete = true;
+    let mut add = |first: Option<f64>, second: Option<f64>| {
+        complete &= first.is_some() && second.is_some();
+        sum(first, second)
+    };
+    let mut total = ObjectEncoder::new();
+    for key in ["input", "output", "reasoning"] {
+        total = total.optional(
+            key,
+            &add(number(Some(first), key), number(Some(second), key)),
+        );
     }
-    if redacted.len() <= SIDECAR_BYTE_LIMIT {
-        return Some(redacted);
+    let mut cache = ObjectEncoder::new();
+    for key in ["read", "write"] {
+        cache = cache.optional(
+            key,
+            &add(
+                number(caches[0].as_ref(), key),
+                number(caches[1].as_ref(), key),
+            ),
+        );
     }
-    let mut end = SIDECAR_BYTE_LIMIT;
-    while end > 0 && !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(format!("{}\n[truncated]", &redacted[..end]))
+    let total = total.field("cache", &cache.finish()).finish();
+    (total, complete)
 }

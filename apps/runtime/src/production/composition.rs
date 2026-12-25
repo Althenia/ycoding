@@ -15,7 +15,7 @@ use std::{
 use ycoding_core::exec::WorkerThread;
 
 const MAX_COMPOSITIONS: usize = 64;
-const JOIN_BUDGET: Duration = Duration::from_secs(3);
+const JOIN_BUDGET: Duration = Duration::from_secs(30);
 const STOP_RESERVE: Duration = Duration::from_secs(15);
 const REPORT_GRACE: Duration = Duration::from_secs(2);
 
@@ -565,6 +565,9 @@ impl Composition {
                 Ok(())
             };
             if let Some(inputs) = inputs {
+                if !on_executor && let Err(error) = inputs.views.retain() {
+                    tracing::warn!("Usage figures could not be retained ({error})");
+                }
                 inputs.views.invalidate();
                 inputs.quota.retire_publications();
             }
@@ -584,6 +587,10 @@ impl Composition {
     }
 
     pub fn close(&self) -> Result<(), Failure> {
+        self.close_within(JOIN_BUDGET)
+    }
+
+    fn close_within(&self, patience: Duration) -> Result<(), Failure> {
         self.closed.store(true, Ordering::Release);
         let owner = self
             .owner
@@ -610,7 +617,7 @@ impl Composition {
         let executor = if on_executor {
             Ok(())
         } else {
-            task.join_until(Instant::now() + JOIN_BUDGET)
+            task.join_until(Instant::now() + patience)
                 .map_err(|_| unavailable("composition runtime"))
                 .and_then(|result| result)
         };
@@ -931,7 +938,12 @@ fn maintain_presentations(
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         contained("usage presentations", || {
-            if let Some(source) = source
+            if let Some(source) = &source
+                && let Err(error) = source.views.recheck_retained()
+            {
+                tracing::warn!("Retained Usage figures could not be checked ({error})");
+            }
+            if let Some(source) = &source
                 && let Err(error) = source.views.register_standard(crate::ids::now_millis())
             {
                 tracing::error!("Usage standard recipes unavailable ({error})");
@@ -966,6 +978,7 @@ fn maintain_usage(
 ) {
     let mut capacity_blocked = false;
     let mut retry_at = None;
+    let mut views = None;
     loop {
         if wake.stopped.load(Ordering::Acquire) {
             break;
@@ -980,6 +993,14 @@ fn maintain_usage(
             }
             continue;
         };
+        if views.is_none() {
+            if let Some(Err(error)) = contained("usage figures restore", || source.views.restore())
+            {
+                tracing::warn!("Retained Usage figures could not be read ({error})");
+            }
+            views = Some(source.views.clone());
+            wake.usage_published.send_modify(|_| {});
+        }
         if let Some(deadline) = retry_at
             && std::time::Instant::now() < deadline
         {
@@ -1018,6 +1039,19 @@ fn maintain_usage(
                     wake.notify_mirror();
                 }
                 source.views.canonical_capacity_blocked(false);
+                if let Some(Ok(Some(wait))) =
+                    contained("usage publication", || source.views.refresh_in())
+                {
+                    let wait =
+                        wait.min(next_usage_wait(crate::ids::now_millis(), needs_retry, None));
+                    if matches!(
+                        incoming.recv_timeout(wait),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
                 contained("usage publication", || source.views.publish()).unwrap_or(Err(
                     ycoding_core::ycoding_store::Error::Rejected("usage publication panicked"),
                 ))
@@ -1063,6 +1097,11 @@ fn maintain_usage(
         ) {
             break;
         }
+    }
+    if let Some(views) = views
+        && let Some(Err(error)) = contained("usage figures retention", || views.retain())
+    {
+        tracing::warn!("Usage figures could not be retained ({error})");
     }
 }
 
@@ -1478,6 +1517,33 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn a_composition_job_still_busy_after_three_seconds_stops_without_a_failure() {
+        use std::{
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+        let composition = Composition::start().unwrap();
+        let handle = composition.handle.clone();
+        let (entered, ready) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let caller = std::thread::spawn(move || {
+            handle.block_on(async move {
+                entered.send(()).unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(4));
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let began = Instant::now();
+        let outcome = composition.close();
+        let elapsed = began.elapsed();
+        drop(release);
+        let _ = caller.join().unwrap();
+        eprintln!("composition stop: {elapsed:?} {outcome:?}");
+        assert_eq!(outcome, Ok(()));
+        assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+    }
+
+    #[test]
     fn worker_lifecycle_composition_stall_does_not_release_borrowed_work_early() {
         use std::{
             sync::mpsc,
@@ -1499,7 +1565,7 @@ mod tests {
         });
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
         let start = Instant::now();
-        let outcome = composition.close();
+        let outcome = composition.close_within(Duration::from_secs(3));
         let elapsed = start.elapsed();
         let pending = !caller.is_finished();
         let _ = release.send(());

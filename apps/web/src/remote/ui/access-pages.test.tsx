@@ -31,3 +31,8 @@ test("recovery without a draft or an interruption claims neither", () => {
   expect(html).not.toContain("interrupted")
   expect(html).not.toContain("Reconnect")
 })
+
+test("the Runtime value takes only its own width beside its label", async () => {
+  const css = await Bun.file(new URL("./access-pages.css", import.meta.url)).text()
+  expect(css).toContain(".access-row > .input { flex: none; inline-size: auto; }")
+})

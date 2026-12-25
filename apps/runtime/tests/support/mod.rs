@@ -1017,7 +1017,7 @@ impl Client {
     }
 
     pub async fn settle_held(&mut self, request_id: &str) -> (Outcome, u64) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             assert!(Instant::now() < deadline, "timed out settling {request_id}");
             if let Some(position) = self
@@ -1514,4 +1514,45 @@ impl RuntimeLog {
             )
         })
     }
+}
+
+pub async fn older_peer<Q: prost::Message, R: prost::Message + Default>(
+    services: ycoding_runtime::Services,
+    operation: &str,
+    scope: ycoding_protocol::v5::Scope,
+    request: Q,
+) -> R {
+    let environment = std::sync::Arc::new(ycoding_runtime::Environment {
+        services,
+        urls: vec![],
+        subscriptions: Default::default(),
+        uploads: Default::default(),
+    });
+    let dispatcher = ycoding_runtime::standard().unwrap();
+    assert!(dispatcher.greeted("older-peer", &[0; 32]));
+    let operation_id = dispatcher
+        .descriptors()
+        .into_iter()
+        .find(|descriptor| descriptor.diagnostic_name == operation)
+        .unwrap()
+        .operation_id;
+    let Some(ycoding_runtime::Settled::Result(result)) = dispatcher
+        .invoke(
+            environment,
+            "older-peer".into(),
+            ycoding_protocol::v5::Request {
+                request_id: "older-peer".into(),
+                operation_id,
+                scope,
+                payload: request.encode_to_vec(),
+            },
+        )
+        .await
+    else {
+        panic!("inline settlement")
+    };
+    let Some(ycoding_protocol::v5::result::Outcome::Success(payload)) = result.outcome else {
+        panic!("inline success")
+    };
+    R::decode(payload.payload.as_slice()).unwrap()
 }

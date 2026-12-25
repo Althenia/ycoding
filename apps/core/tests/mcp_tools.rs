@@ -10,12 +10,13 @@ use ycoding_core::{
     },
     tools::{
         builtin::mcp::{Background, Error, McpTools, Notification, Notifier},
+        policy::forms::Forms,
         registry::Registry,
     },
 };
 use ycoding_schema::{
-    DomainDecode, JsonObject, JsonValue, guardrail::RuleDecision, llm::ToolContent, parse_json,
-    permission, stringify_json,
+    DomainDecode, JsonObject, JsonValue, form, guardrail::RuleDecision, llm::ToolContent,
+    parse_json, permission, stringify_json,
 };
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -63,6 +64,550 @@ fn app_server() -> (&'static str, Value, Value) {
         "_meta": {"ui": {"csp": {"connectDomains": ["https://example.invalid"]}}}
     }]});
     ("demo", json!({"codemode": false}), table)
+}
+
+#[compio::test]
+async fn a_server_elicitation_is_asked_in_the_calling_session_and_the_reply_reaches_the_server() {
+    let ask = json!({"elicit": {
+        "message": "Which branch?",
+        "requestedSchema": {"type": "object", "properties": {"branch": {"type": "string"}}, "required": ["branch"]}
+    }});
+    let table = server_tools(json!([tool("ask", "Ask")]), json!({"ask": ask}));
+    let world = World::new(
+        ToolFixture::new(),
+        vec![("demo", json!({"codemode": false}), table)],
+    );
+    let forms = Forms::new(
+        world.fixture.authority.authority(),
+        world.fixture.authority.publisher(),
+    );
+    let tools = McpTools::start(
+        world.service.clone(),
+        world.registry.clone(),
+        world.fixture.policy.clone(),
+        None,
+        Some(forms.clone()),
+    );
+    world.until(true, "demo_ask").await;
+    for (accept, expected) in [(true, "accept"), (false, "decline")] {
+        let (settlement, ()) = futures_util::join!(world.invoke("demo_ask", json!({})), async {
+            let asked = ycoding_core::exec::timeout(WAIT, async {
+                loop {
+                    if let Some(asked) = forms.list(None).into_iter().next() {
+                        break asked;
+                    }
+                    ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the server's question reached the Session");
+            assert_eq!(asked.session_id.as_str(), Some("ses_tool"));
+            if accept {
+                let mut answer = JsonObject::new();
+                answer.insert("branch".into(), JsonValue::String("main".into()));
+                forms.reply(&asked.id, form::Answer(answer)).unwrap();
+            } else {
+                forms.cancel(&asked.id).unwrap();
+            }
+        });
+        let result = format!("{:?}", settlement.result);
+        assert!(result.contains(expected), "{result}");
+        assert_eq!(result.contains("main"), accept, "{result}");
+    }
+    world.finish(tools).await;
+}
+
+struct Asking {
+    world: World,
+    forms: Forms,
+    tools: McpTools,
+}
+
+impl Asking {
+    async fn new(arguments: &[&str]) -> Self {
+        let mut command = vec![
+            "python3".to_owned(),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mcp_elicit.py").to_owned(),
+        ];
+        command.extend(arguments.iter().map(|argument| (*argument).to_owned()));
+        let world = World::new(
+            ToolFixture::new(),
+            vec![(
+                "demo",
+                json!({"codemode": false, "command": command}),
+                json!({}),
+            )],
+        );
+        world
+            .fixture
+            .authority
+            .session("ses_other", None, 2, false, None);
+        let forms = Forms::new(
+            world.fixture.authority.authority(),
+            world.fixture.authority.publisher(),
+        );
+        let tools = McpTools::start(
+            world.service.clone(),
+            world.registry.clone(),
+            world.fixture.policy.clone(),
+            None,
+            Some(forms.clone()),
+        );
+        world.until(true, "demo_ask").await;
+        Self {
+            world,
+            forms,
+            tools,
+        }
+    }
+
+    async fn call(&self, session: &str, input: Value) -> String {
+        let context =
+            ycoding_core::tools::context::Context::new(session, "test", "msg_tool", "call_tool")
+                .unwrap();
+        let settlement = self.world.invoke_as("demo_ask", input, context).await;
+        format!("{:?}", settlement.result)
+    }
+
+    async fn questions(&self, count: usize) -> Vec<form::Info> {
+        ycoding_core::exec::timeout(WAIT, async {
+            loop {
+                let questions = self.forms.list(None);
+                if questions.len() == count {
+                    break questions;
+                }
+                ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{count} questions did not become pending"))
+    }
+
+    async fn settled(&self, id: &form::Id) -> form::State {
+        ycoding_core::exec::timeout(WAIT, async {
+            loop {
+                let state = self.forms.state(id).unwrap();
+                if state != form::State::Pending {
+                    break state;
+                }
+                ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the question was withdrawn")
+    }
+}
+
+fn answer(value: Value) -> form::Answer {
+    let JsonValue::Object(answer) = parse_json(&value.to_string()).unwrap() else {
+        panic!("an answer is an object");
+    };
+    form::Answer(answer)
+}
+
+fn title(question: &form::Info) -> String {
+    format!("{:?}", question.title)
+}
+
+async fn each_session_answers_its_own(asking: &Asking, arguments: [Value; 2]) {
+    let [first, second] = arguments;
+    let (first, second, ()) = futures_util::join!(
+        asking.call("ses_tool", first),
+        asking.call("ses_other", second),
+        async {
+            for question in asking.questions(2).await {
+                let session = question.session_id.to_utf8().unwrap();
+                let who = if session == "ses_tool" {
+                    "first"
+                } else {
+                    "second"
+                };
+                asking
+                    .forms
+                    .reply(
+                        &question.id,
+                        answer(json!({"answer": format!("for-{who}")})),
+                    )
+                    .unwrap();
+            }
+        }
+    );
+    assert!(first.contains("for-first"), "{first}");
+    assert!(!first.contains("for-second"), "{first}");
+    assert!(second.contains("for-second"), "{second}");
+    assert!(!second.contains("for-first"), "{second}");
+}
+
+#[compio::test]
+async fn two_sessions_calling_one_server_each_get_the_question_that_names_their_call() {
+    let asking = Asking::new(&[]).await;
+    each_session_answers_its_own(
+        &asking,
+        [
+            json!({"who": "first", "bind": "related", "together": 2}),
+            json!({"who": "second", "bind": "related", "together": 2}),
+        ],
+    )
+    .await;
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn an_input_required_question_goes_to_the_session_of_its_own_call() {
+    let asking = Asking::new(&["modern"]).await;
+    each_session_answers_its_own(
+        &asking,
+        [
+            json!({"who": "first", "together": 2}),
+            json!({"who": "second", "together": 2}),
+        ],
+    )
+    .await;
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn a_question_that_names_no_call_is_declined_while_two_calls_are_active() {
+    let asking = Asking::new(&[]).await;
+    let (first, second) = futures_util::join!(
+        asking.call("ses_tool", json!({"bind": "shared", "together": 2})),
+        asking.call("ses_other", json!({"bind": "shared", "together": 2}))
+    );
+    for result in [first, second] {
+        assert!(result.contains("decline"), "{result}");
+    }
+    assert!(asking.forms.list(None).is_empty());
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn a_question_for_an_unknown_or_ended_call_is_declined_and_shows_nothing() {
+    let asking = Asking::new(&[]).await;
+    let unknown = asking.call("ses_tool", json!({"bind": "unknown"})).await;
+    assert!(unknown.contains("decline"), "{unknown}");
+    let done = asking.call("ses_tool", json!({"bind": "late"})).await;
+    assert!(done.contains("done"), "{done}");
+    let report = ycoding_core::exec::timeout(WAIT, async {
+        loop {
+            let report = asking.call("ses_other", json!({"bind": "report"})).await;
+            if report.contains("declined=2 of 2") {
+                break report;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the ended call's question was declined");
+    assert!(!report.contains("accept"), "{report}");
+    assert!(asking.forms.list(None).is_empty());
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn a_cancelled_call_withdraws_its_question_and_ignores_a_later_answer() {
+    let asking = Asking::new(&[]).await;
+    let context = asking.world.fixture.context();
+    let cancel = context.cancellation.clone();
+    let materialized = asking.world.registry.materialize(&[]);
+    let input = parse_json(r#"{"who":"stop"}"#).unwrap();
+    let (result, question) = futures_util::join!(
+        ycoding_core::exec::timeout(WAIT, materialized.invoke("demo_ask", input, context)),
+        async {
+            let question = asking.questions(1).await.remove(0);
+            cancel.cancel();
+            question
+        }
+    );
+    assert!(matches!(
+        result.expect("tool settled"),
+        Err(ycoding_core::tools::materialization::Error::Execution(
+            ycoding_core::tools::registry::Failure::Cancelled
+        ))
+    ));
+    assert_eq!(asking.settled(&question.id).await, form::State::Cancelled);
+    assert!(
+        asking
+            .forms
+            .reply(&question.id, answer(json!({"answer": "late"})))
+            .is_err()
+    );
+    let report = asking.call("ses_tool", json!({"bind": "report"})).await;
+    assert!(!report.contains("late"), "{report}");
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn a_reconnect_withdraws_the_old_question_and_asks_the_new_call_afresh() {
+    let asking = Asking::new(&[]).await;
+    let (_, question) =
+        futures_util::join!(asking.call("ses_tool", json!({"who": "old"})), async {
+            let question = asking.questions(1).await.remove(0);
+            asking.world.service.disconnect("demo").await.unwrap();
+            question
+        });
+    assert_eq!(asking.settled(&question.id).await, form::State::Cancelled);
+    asking.world.until(false, "demo_ask").await;
+    asking.world.service.connect("demo").await.unwrap();
+    asking.world.until(true, "demo_ask").await;
+    assert!(
+        asking
+            .forms
+            .reply(&question.id, answer(json!({"answer": "stale"})))
+            .is_err()
+    );
+    let (result, ()) =
+        futures_util::join!(asking.call("ses_other", json!({"who": "new"})), async {
+            let question = asking.questions(1).await.remove(0);
+            assert!(title(&question).contains("new"), "{}", title(&question));
+            asking
+                .forms
+                .reply(&question.id, answer(json!({"answer": "fresh"})))
+                .unwrap();
+        });
+    assert!(result.contains("fresh"), "{result}");
+    assert!(!result.contains("stale"), "{result}");
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn an_answer_outside_the_schema_names_the_field_and_keeps_the_question_open() {
+    let asking = Asking::new(&[]).await;
+    let schema = json!({"type": "object", "required": ["count", "name"], "properties": {
+        "count": {"type": "integer", "minimum": 2, "maximum": 5},
+        "ratio": {"type": "number", "minimum": 0, "maximum": 1, "default": 9},
+        "name": {"type": "string", "minLength": 2, "maxLength": 4},
+        "colour": {"type": "string", "oneOf": [{"const": "r", "title": "Red"}, {"const": "g", "title": "Green"}]},
+        "tags": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"anyOf": [{"const": "a"}, {"const": "b"}, {"const": "c"}]}},
+        "size": {"type": "string", "enum": ["s", "m"], "default": "m"},
+        "mode": {"type": "string", "enum": ["on"], "default": "off"}
+    }});
+    let prompt = json!({"message": "Fill in", "requestedSchema": schema});
+    let (result, ()) =
+        futures_util::join!(asking.call("ses_tool", json!({"params": prompt})), async {
+            let question = asking.questions(1).await.remove(0);
+            let valid = json!({"count": 3, "name": "ab"});
+            for (field, value) in [
+                ("count", json!(1)),
+                ("count", json!(6)),
+                ("count", json!(2.5)),
+                ("ratio", json!(1.5)),
+                ("name", json!("a")),
+                ("name", json!("abcde")),
+                ("colour", json!("blue")),
+                ("tags", json!([])),
+                ("tags", json!(["a", "b", "c"])),
+                ("tags", json!(["z"])),
+                ("size", json!("xl")),
+            ] {
+                let mut values = valid.clone();
+                values[field] = value.clone();
+                let error = asking
+                    .forms
+                    .reply(&question.id, answer(values))
+                    .unwrap_err();
+                assert!(format!("{error:?}").contains(field), "{value}: {error:?}");
+                assert_eq!(
+                    asking.forms.state(&question.id).unwrap(),
+                    form::State::Pending
+                );
+            }
+            let missing = asking
+                .forms
+                .reply(&question.id, answer(json!({"count": 3})))
+                .unwrap_err();
+            assert!(format!("{missing:?}").contains("name"), "{missing:?}");
+            asking.forms.reply(&question.id, answer(valid)).unwrap();
+        });
+    assert!(result.contains("accept"), "{result}");
+    assert!(result.contains("size"), "{result}");
+    assert!(!result.contains("ratio"), "{result}");
+    assert!(!result.contains("off"), "{result}");
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn a_link_question_waits_for_a_person_in_an_auto_session() {
+    let asking = Asking::new(&[]).await;
+    asking.world.fixture.authority.session_with(
+        "ses_auto",
+        None,
+        ["auto", "auto", "auto"],
+        false,
+        None,
+    );
+    let prompt =
+        json!({"mode": "url", "url": "https://example.invalid/authorize", "message": "Sign in"});
+    let (result, ()) =
+        futures_util::join!(asking.call("ses_auto", json!({"params": prompt})), async {
+            let question = asking.questions(1).await.remove(0);
+            ycoding_core::exec::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                asking.forms.state(&question.id).unwrap(),
+                form::State::Pending
+            );
+            asking.forms.cancel(&question.id).unwrap();
+        });
+    assert!(result.contains("decline"), "{result}");
+    asking.world.finish(asking.tools).await;
+}
+
+async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
+    ycoding_core::exec::timeout(WAIT, future)
+        .await
+        .expect("settled in bounded time")
+}
+
+fn lost_while_waiting(result: &str) {
+    assert!(
+        result.contains("The server disconnected while it was waiting for an answer"),
+        "{result}"
+    );
+}
+
+fn refuses_a_late_answer(asking: &Asking, question: &form::Id) {
+    assert!(
+        asking
+            .forms
+            .reply(question, answer(json!({"answer": "late"})))
+            .is_err()
+    );
+}
+
+#[compio::test]
+async fn a_modern_question_is_withdrawn_when_its_server_is_disconnected() {
+    let asking = Asking::new(&["modern"]).await;
+    let (result, question) = bounded(async {
+        futures_util::join!(asking.call("ses_tool", json!({"who": "old"})), async {
+            let question = asking.questions(1).await.remove(0);
+            asking.world.service.disconnect("demo").await.unwrap();
+            question
+        })
+    })
+    .await;
+    lost_while_waiting(&result);
+    assert_eq!(asking.settled(&question.id).await, form::State::Cancelled);
+    refuses_a_late_answer(&asking, &question.id);
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn a_modern_question_ends_with_its_connection_and_the_new_one_receives_nothing() {
+    let asking = Asking::new(&["modern"]).await;
+    let (result, question) = bounded(async {
+        futures_util::join!(asking.call("ses_tool", json!({"who": "old"})), async {
+            let question = asking.questions(1).await.remove(0);
+            asking.world.service.connect("demo").await.unwrap();
+            question
+        })
+    })
+    .await;
+    lost_while_waiting(&result);
+    assert_eq!(asking.settled(&question.id).await, form::State::Cancelled);
+    refuses_a_late_answer(&asking, &question.id);
+    asking.world.until(true, "demo_ask").await;
+    let report = bounded(asking.call("ses_other", json!({"report": true}))).await;
+    assert!(report.contains("retries=0 stalls=0"), "{report}");
+    let (result, ()) = bounded(async {
+        futures_util::join!(asking.call("ses_other", json!({"who": "new"})), async {
+            let question = asking.questions(1).await.remove(0);
+            asking
+                .forms
+                .reply(&question.id, answer(json!({"answer": "fresh"})))
+                .unwrap();
+        })
+    })
+    .await;
+    assert!(result.contains("fresh"), "{result}");
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn a_modern_question_is_withdrawn_when_its_server_exits() {
+    let asking = Asking::new(&["modern"]).await;
+    let (result, question) = bounded(async {
+        futures_util::join!(asking.call("ses_tool", json!({"who": "old"})), async {
+            let question = asking.questions(1).await.remove(0);
+            asking.call("ses_other", json!({"exit": true})).await;
+            question
+        })
+    })
+    .await;
+    lost_while_waiting(&result);
+    assert_eq!(asking.settled(&question.id).await, form::State::Cancelled);
+    refuses_a_late_answer(&asking, &question.id);
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn a_modern_server_with_nothing_to_ask_ends_the_wait_when_it_is_disconnected() {
+    let asking = Asking::new(&["modern"]).await;
+    let (result, ()) = bounded(async {
+        futures_util::join!(asking.call("ses_tool", json!({"stall": true})), async {
+            ycoding_core::exec::sleep(Duration::from_millis(600)).await;
+            asking.world.service.disconnect("demo").await.unwrap();
+        })
+    })
+    .await;
+    lost_while_waiting(&result);
+    assert!(asking.forms.list(None).is_empty());
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn a_modern_question_naming_another_request_or_task_is_refused() {
+    let asking = Asking::new(&["modern"]).await;
+    for related in ["other", "task"] {
+        let result = bounded(asking.call("ses_tool", json!({"related": related}))).await;
+        assert!(result.contains("decline"), "{related}: {result}");
+        assert!(asking.forms.list(None).is_empty());
+    }
+    let (result, ()) = bounded(async {
+        futures_util::join!(asking.call("ses_tool", json!({"related": "self"})), async {
+            let question = asking.questions(1).await.remove(0);
+            asking
+                .forms
+                .reply(&question.id, answer(json!({"answer": "fine"})))
+                .unwrap();
+        })
+    })
+    .await;
+    assert!(result.contains("fine"), "{result}");
+    asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn defaults_that_break_the_form_go_back_to_the_person_before_anything_is_sent() {
+    let asking = Asking::new(&["modern"]).await;
+    let schema = json!({"type": "object", "required": ["note"], "properties": {
+        "note": {"type": "string", "default": ""},
+        "size": {"type": "string", "enum": ["s", "m"], "default": "m"}
+    }});
+    let prompt = json!({"message": "Fill in", "requestedSchema": schema});
+    let (result, ()) = bounded(async {
+        futures_util::join!(asking.call("ses_tool", json!({"params": prompt})), async {
+            let question = asking.questions(1).await.remove(0);
+            let error = asking
+                .forms
+                .reply(&question.id, answer(json!({})))
+                .unwrap_err();
+            assert!(format!("{error:?}").contains("note"), "{error:?}");
+            assert_eq!(
+                asking.forms.state(&question.id).unwrap(),
+                form::State::Pending
+            );
+            let report = asking.call("ses_other", json!({"report": true})).await;
+            assert!(report.contains("retries=0"), "{report}");
+            asking
+                .forms
+                .reply(&question.id, answer(json!({"note": "kept"})))
+                .unwrap();
+        })
+    })
+    .await;
+    assert!(result.contains("accept"), "{result}");
+    assert!(result.contains("kept"), "{result}");
+    assert!(result.contains("size"), "{result}");
+    asking.world.finish(asking.tools).await;
 }
 
 #[compio::test]
@@ -353,6 +898,7 @@ impl World {
             self.registry.clone(),
             self.fixture.policy.clone(),
             background,
+            None,
         )
     }
 
@@ -983,8 +1529,17 @@ async fn a_running_foreground_call_moves_to_the_background_and_delivers_the_comp
     world.until(true, "jobs_run_job").await;
     let session_id = world.fixture.context().session_id;
     let (settlement, moved) = futures_util::join!(world.invoke("jobs_run_job", json!({})), async {
-        ycoding_core::exec::sleep(Duration::from_millis(200)).await;
-        jobs.background_all(&session_id, None)
+        ycoding_core::exec::timeout(WAIT, async {
+            loop {
+                let moved = jobs.background_all(&session_id, None);
+                if !moved.is_empty() {
+                    break moved;
+                }
+                ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
     });
     assert_eq!(moved.len(), 1);
     assert_eq!(moved[0].status, Status::Running);
@@ -1023,7 +1578,13 @@ async fn cancelling_a_foreground_call_cancels_its_job() {
             materialized.invoke("jobs_run_job", parse_json("{}").unwrap(), context)
         ),
         async {
-            ycoding_core::exec::sleep(Duration::from_millis(200)).await;
+            ycoding_core::exec::timeout(WAIT, async {
+                while jobs.get("call_tool").is_none() {
+                    ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
             cancellation.cancel();
         }
     );

@@ -681,6 +681,8 @@ test("diagnostics workload names up to six running routes without account data a
   expect(fresh.routing.map((row) => row.label)).toEqual(["Run 0", "Run 1", "Run 2", "Run 3", "Run 4", "Run 5", "1 more running Sessions", "This browser"])
   expect(fresh.routing[0]!.value).toBe("openai/gpt · high · work")
   expect(workloadRows({ reading, sessions, connected: true, now: 16_001 }).workload[0]!.note).toEndWith("stale")
+  const counted = (shellsPartial: boolean) => workloadRows({ reading: { ...reading, open: { shells: 50, shellsPartial, subagents: 3 } }, sessions, connected: true, now: 1_000 }).workload[1]!.value
+  expect([counted(false), counted(true)]).toEqual(["50 shells running · 3 subagents", "50+ shells running · 3 subagents"])
   const offline = workloadRows({ reading, sessions: [], connected: false, now: 1_000 })
   expect(offline.workload[0]!.note).toEndWith("stale")
   expect(offline.routing[0]).toEqual({ label: "ses_0", value: "loading model" })

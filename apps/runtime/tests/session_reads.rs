@@ -34,6 +34,7 @@ fn snapshot_query(
             before: before.map(text),
             known_head: known_head.map(text),
             transcript: None,
+            ..Default::default()
         },
     }
     .encode_to_vec()
@@ -569,7 +570,7 @@ async fn snapshot_cursor_without_an_explicit_limit_is_rejected() {
 mod checkpoint;
 
 #[compio::test]
-async fn messages_and_the_oldest_snapshot_page_start_at_the_compaction_checkpoint() {
+async fn messages_and_snapshot_pages_keep_the_originals_a_compaction_covers() {
     bounded(async {
         let world = world();
         let scenario =
@@ -591,21 +592,6 @@ async fn messages_and_the_oldest_snapshot_page_start_at_the_compaction_checkpoin
                 Kind::Value9(message) => format!("{message:?}"),
             }
         };
-        let head = |info: &v5::SessionMessageInfo| {
-            let Some(v5::session_message_info::Kind::Value4(synthetic)) = &info.kind else {
-                panic!("expected the checkpoint synthetic message");
-            };
-            assert!(units(&synthetic.id).starts_with("msg_compaction_"));
-            assert_eq!(
-                units(synthetic.description.as_ref().unwrap()),
-                "Compaction checkpoint"
-            );
-            assert!(units(&synthetic.text).contains(checkpoint::SUMMARY));
-            let entries = &synthetic.metadata.as_ref().unwrap().entries;
-            assert_eq!(entries.len(), 1);
-            assert_eq!(units(&entries[0].key), "compactionCheckpoint");
-        };
-
         let listed: v5::SessionMessagesResult = success(
             client
                 .call(
@@ -616,16 +602,26 @@ async fn messages_and_the_oldest_snapshot_page_start_at_the_compaction_checkpoin
                 .await,
         );
         let listed = listed.data.data.items;
-        head(&listed[0]);
-        let retained = listed[1..].iter().map(id).collect::<Vec<_>>();
-        assert!(retained.contains(&scenario.ids.tail_user));
-        for covered in [
+        let shown = listed.iter().map(id).collect::<Vec<_>>();
+        let originals = [
             &scenario.ids.first_user,
+            &scenario.ids.first_answer,
             &scenario.ids.fork_target,
+            &scenario.ids.failed_answer,
+            &scenario.ids.covered_user,
             &scenario.ids.boundary,
-        ] {
-            assert!(!retained.contains(covered));
-        }
+            &scenario.ids.tail_user,
+            &scenario.ids.tail_answer,
+            &scenario.ids.failed_tail,
+        ];
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|id| originals.contains(id))
+                .collect::<Vec<_>>(),
+            originals
+        );
+        assert!(!shown.iter().any(|id| id.starts_with("msg_compaction_")));
 
         let mut paged = Vec::new();
         let mut before: Option<String> = None;
@@ -649,11 +645,28 @@ async fn messages_and_the_oldest_snapshot_page_start_at_the_compaction_checkpoin
                 None => break,
             }
         }
-        head(&paged[0]);
-        assert_eq!(
-            paged.iter().map(id).collect::<Vec<_>>(),
-            listed.iter().map(id).collect::<Vec<_>>()
+        assert_eq!(paged.iter().map(id).collect::<Vec<_>>(), shown);
+
+        let context = world
+            .core
+            .sessions
+            .context(&checkpoint::id("ses_checkpoint"))
+            .unwrap();
+        assert!(
+            context[0]
+                .id()
+                .as_lossless()
+                .to_utf8()
+                .unwrap()
+                .starts_with("msg_compaction_")
         );
+        for covered in &originals[..6] {
+            assert!(
+                !context
+                    .iter()
+                    .any(|message| message.id().as_lossless().as_str() == Some(covered.as_str()))
+            );
+        }
         server.shutdown().await.unwrap();
     })
     .await;
@@ -860,19 +873,21 @@ async fn snapshot_single_oversized_message_preserves_older_page() {
                         assert_eq!(units(&agent.agent), "build");
                     }
                     2 | 1 => {
-                        let Some(v5::session_message_info::Kind::Value5(notice)) = &message.kind else {
-                            panic!("expected omission notice");
-                        };
-                        let (id, kind, created) = if index == 2 {
-                            ("msg_snapshot_tool", "assistant", 3.0)
-                        } else {
-                            ("msg_snapshot_large", "agent selection", 2.0)
-                        };
-                        assert_eq!(units(&notice.id), id);
-                        assert_eq!(notice.time.created, created);
-                        assert!(units(&notice.text).contains(kind));
-                        assert!(units(&notice.text).contains("omitted from snapshot"));
-                        assert!(notice.metadata.is_none());
+                        use v5::session_message_info::Kind;
+                        match &message.kind {
+                            Some(Kind::Value8(assistant)) if index == 2 => {
+                                assert_eq!(units(&assistant.id), "msg_snapshot_tool");
+                                assert_eq!(assistant.time.created, 3.0);
+                                assert!(page.data.oversized.is_empty());
+                            }
+                            Some(Kind::Value1(agent)) if index == 1 => {
+                                assert_eq!(units(&agent.id), "msg_snapshot_large");
+                                assert_eq!(units(&agent.agent), "build");
+                                assert_eq!(agent.time.created, 2.0);
+                                assert!(page.data.oversized.is_empty());
+                            }
+                            other => panic!("the shortened row changed its kind: {other:?}"),
+                        }
                     }
                     _ => assert_eq!(message_id(message), "msg_snapshot_older"),
                 }
@@ -900,12 +915,255 @@ async fn snapshot_single_oversized_message_preserves_older_page() {
         ).await;
         let (preview, _) = snapshot_reply(&mut client, session, Some(1), None, Some("")).await;
         assert_eq!(preview.messages.items.len(), 1);
-        let Some(v5::session_message_info::Kind::Value5(notice)) = &preview.messages.items[0].kind else {
-            panic!("expected an omission preview for the oversized head");
+        let Some(v5::session_message_info::Kind::Value1(short)) = &preview.messages.items[0].kind else {
+            panic!("the shortened head changed its kind");
         };
-        assert_eq!(units(&notice.id), "msg_snapshot_oversized_head");
+        assert_eq!(units(&short.id), "msg_snapshot_oversized_head");
+        assert_eq!(units(&short.agent), "build");
         assert!(preview.before.is_some());
         assert!(preview.head_token.is_none());
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn a_snapshot_with_byte_limits_shortens_large_rows_that_stay_readable_in_parts() {
+    bounded(async {
+        let session = "ses_byte_limits";
+        insert_session(session, "/project", None).await;
+        let body = "ก🌍x".repeat(40_000);
+        insert_message(
+            session,
+            "msg_byte_small",
+            "user",
+            1,
+            r#"{"time":{"created":1},"text":"small"}"#,
+        )
+        .await;
+        insert_message(
+            session,
+            "msg_byte_large",
+            "user",
+            2,
+            &format!(r#"{{"time":{{"created":2}},"text":"{body}"}}"#),
+        )
+        .await;
+        insert_message(
+            session,
+            "msg_byte_last",
+            "user",
+            3,
+            r#"{"time":{"created":3},"text":"last"}"#,
+        )
+        .await;
+        let numbers = vec!["1"; 60_000].join(",");
+        insert_message(
+            session,
+            "msg_byte_wide",
+            "assistant",
+            4,
+            &format!(r#"{{"time":{{"created":4}},"agent":"build","model":{{"id":"m1","providerID":"p1"}},"content":[{{"type":"tool","id":"call_1","name":"write","time":{{"created":4}},"state":{{"status":"running","input":{{"list":[{numbers}]}},"content":[],"structured":{{}}}}}}]}}"#),
+        )
+        .await;
+        insert_message(
+            session,
+            "msg_byte_metadata",
+            "user",
+            5,
+            &format!(r#"{{"time":{{"created":5}},"text":"noted","metadata":{{"note":"{}"}}}}"#, "m".repeat(400_000)),
+        )
+        .await;
+        insert_message(
+            session,
+            "msg_byte_tiny",
+            "user",
+            6,
+            r#"{"time":{"created":6},"text":"."}"#,
+        )
+        .await;
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let page = |max_row_bytes| {
+            v5::SessionSnapshotRequest {
+                params: v5::SessionSnapshotRequestParams {
+                    session_id: text(session),
+                },
+                query: v5::SessionSnapshotQuery {
+                    limit: Some(100),
+                    max_bytes: Some(4 << 20),
+                    max_row_bytes,
+                    ..Default::default()
+                },
+            }
+            .encode_to_vec()
+        };
+        let whole: v5::SessionSnapshotResult = success(
+            client
+                .call("session.snapshot", session_scope(session), page(None))
+                .await,
+        );
+        assert!(whole.data.oversized.is_empty());
+        let short: v5::SessionSnapshotResult = success(
+            client
+                .call(
+                    "session.snapshot",
+                    session_scope(session),
+                    page(Some(65_536)),
+                )
+                .await,
+        );
+        assert_eq!(short.data.messages.items.len(), 6);
+        assert_eq!(
+            short.data.oversized.iter().map(units).collect::<Vec<_>>(),
+            ["msg_byte_large", "msg_byte_wide", "msg_byte_metadata"]
+        );
+        for (index, expected) in [(0, "small"), (2, "last"), (4, "noted"), (5, ".")] {
+            let Some(v5::session_message_info::Kind::Value3(user)) =
+                &short.data.messages.items[index].kind
+            else {
+                panic!("expected a user message at {index}");
+            };
+            assert_eq!(units(&user.text), expected);
+        }
+        assert!(short.encoded_len() < 65_536);
+
+        let read = |max_bytes, offset, limit| {
+            v5::SessionMessageRequest {
+                params: v5::SessionMessageRequestParams {
+                    session_id: text(session),
+                    message_id: text("msg_byte_large"),
+                },
+                query: Some(v5::SessionMessageRequestQuery {
+                    max_bytes,
+                    offset,
+                    limit,
+                    ..Default::default()
+                }),
+            }
+            .encode_to_vec()
+        };
+        let first: v5::SessionMessageResult = success(
+            client
+                .call(
+                    "session.message",
+                    session_scope(session),
+                    read(Some(65_536), None, None),
+                )
+                .await,
+        );
+        assert_eq!(first.slice.as_ref().unwrap().offset, 0);
+        let mut joined = String::new();
+        let mut at = Some(0);
+        while let Some(offset) = at {
+            let part: v5::SessionMessageResult = success(
+                client
+                    .call(
+                        "session.message",
+                        session_scope(session),
+                        read(None, Some(offset), Some(50_001)),
+                    )
+                    .await,
+            );
+            assert!(part.encoded_len() < 65_536);
+            let part = part.slice.unwrap();
+            assert_eq!((part.offset, part.total), (offset, body.len() as u64));
+            joined.push_str(&units(&part.text));
+            at = part.next;
+        }
+        assert!(joined == body);
+        let whole: v5::SessionMessageResult = success(
+            client
+                .call(
+                    "session.message",
+                    session_scope(session),
+                    message_request(session, "msg_byte_large"),
+                )
+                .await,
+        );
+        assert!(whole.slice.is_none());
+
+        let outlined = |bodies| {
+            v5::SessionSnapshotRequest {
+                params: v5::SessionSnapshotRequestParams {
+                    session_id: text(session),
+                },
+                query: v5::SessionSnapshotQuery {
+                    limit: Some(200),
+                    oldest: Some(true),
+                    max_bytes: Some(4 << 20),
+                    max_row_bytes: Some(65_536),
+                    outline: Some(true),
+                    bodies,
+                    ..Default::default()
+                },
+            }
+            .encode_to_vec()
+        };
+        let light: v5::SessionSnapshotResult = success(
+            client
+                .call("session.snapshot", session_scope(session), outlined(Some(false)))
+                .await,
+        );
+        let full: v5::SessionSnapshotResult = success(
+            client
+                .call("session.snapshot", session_scope(session), outlined(None))
+                .await,
+        );
+        assert!(light.data.messages.items.is_empty());
+        assert!(light.encoded_len() < 4_096);
+        assert_eq!(full.data.messages.items.len(), 6);
+        let named = |page: &v5::SessionSnapshotResult| {
+            page.data
+                .outline
+                .iter()
+                .map(|row| (units(&row.message_id), row.revision.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(named(&light), named(&full));
+        let cut = |row: &&v5::SnapshotOutlineRow| row.shortened;
+        assert_eq!(
+            full.data.outline.iter().filter(cut).map(|row| units(&row.message_id)).collect::<Vec<_>>(),
+            ["msg_byte_large", "msg_byte_wide", "msg_byte_metadata"]
+        );
+        for (id, revision) in named(&full) {
+            let mut json = String::new();
+            let mut at = Some(0);
+            while let Some(offset) = at {
+                let part: v5::SessionMessageResult = success(
+                    client
+                        .call(
+                            "session.message",
+                            session_scope(session),
+                            v5::SessionMessageRequest {
+                                params: v5::SessionMessageRequestParams {
+                                    session_id: text(session),
+                                    message_id: text(&id),
+                                },
+                                query: Some(v5::SessionMessageRequestQuery {
+                                    record: Some(true),
+                                    offset: Some(offset),
+                                    limit: Some(100_000),
+                                    ..Default::default()
+                                }),
+                            }
+                            .encode_to_vec(),
+                        )
+                        .await,
+                );
+                let slice = part.slice.unwrap();
+                assert_eq!(slice.revision, revision);
+                json.push_str(&units(&slice.text));
+                at = slice.next;
+            }
+            let id = session_message::Id::new(id).unwrap();
+            let (_, stored) = world().core.sessions.message(&id).unwrap().unwrap();
+            let read = session_message::Info::decode(
+                &ycoding_core::ycoding_schema::parse_json(&json).unwrap(),
+            )
+            .unwrap();
+            assert!(read == stored);
+        }
         server.shutdown().await.unwrap();
     })
     .await;
@@ -933,6 +1191,7 @@ fn message_request(session: &str, message: &str) -> Vec<u8> {
             session_id: text(session),
             message_id: text(message),
         },
+        query: None,
     }
     .encode_to_vec()
 }
@@ -1107,7 +1366,7 @@ async fn every_message_family_converts_with_its_exact_fields() {
         let Some(v5::session_message_compaction_value4::Kind::Value2(failed)) = &failed.kind else {
             panic!("current failed")
         };
-        assert_eq!((failed.code, failed.trigger), (7, 2));
+        assert_eq!((failed.code, failed.trigger), (7, 3));
 
         let one: v5::SessionMessageResult = success(
             client
@@ -1263,5 +1522,67 @@ async fn pending_list_returns_user_and_synthetic_inputs_in_admission_order() {
         assert_eq!(synthetic.time_created, 30.0);
         server.shutdown().await.unwrap();
     })
+    .await;
+}
+
+#[compio::test]
+async fn a_snapshot_taken_while_a_reply_is_written_carries_all_of_it_so_far() {
+    bounded(Box::pin(async {
+        let session = "ses_live_reply";
+        insert_session(session, "/project", None).await;
+        let row = message(
+            session,
+            "msg_live_reply",
+            "assistant",
+            1,
+            r#"{"agent":"build","model":{"id":"m","providerID":"p"},"content":[{"type":"text","text":""}],"time":{"created":1}}"#,
+        );
+        world()
+            .store
+            .submit(move |tx| {
+                ycoding_core::ycoding_store::session::MessageTable::insert(tx, &row)?;
+                ycoding_core::ycoding_store::session::reserve_sequence(tx, &session.into(), 3)?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let (before, _) = snapshot_reply(&mut client, session, Some(2), None, Some("")).await;
+        let token = units(before.head_token.as_ref().unwrap());
+        for delta in ["one ", "two "] {
+            world()
+                .core
+                .events
+                .emit(
+                    ycoding_core::event_feed::Data::SessionTextDelta(Box::new(
+                        ycoding_core::event_feed::ephemeral::Fragment {
+                            session_id: ycoding_core::ycoding_schema::session::Id::new(session)
+                                .unwrap(),
+                            assistant_message_id: session_message::Id::new("msg_live_reply")
+                                .unwrap(),
+                            ordinal: ycoding_core::ycoding_schema::schema::NonNegativeInt::new(0)
+                                .unwrap(),
+                            delta: delta.into(),
+                        },
+                    )),
+                    None,
+                )
+                .unwrap();
+        }
+        let (during, _) =
+            snapshot_reply(&mut client, session, Some(2), None, Some(token.as_str())).await;
+        assert_eq!(during.head_unchanged, None);
+        assert!(format!("{:?}", before.messages.items[0]).find("ycoding.live").is_none());
+        let shown = format!("{:?}", during.messages.items[0]);
+        assert!(shown.contains("ycoding.live"), "{shown}");
+        let Some(v5::session_message_info::Kind::Value8(assistant)) =
+            &during.messages.items[0].kind
+        else {
+            panic!("expected an assistant message: {shown}");
+        };
+        assert!(assistant.metadata.is_some());
+    }))
     .await;
 }

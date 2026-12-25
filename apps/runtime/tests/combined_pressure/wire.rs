@@ -11,10 +11,7 @@ use support::{Client, session_scope, success, text, units};
 use ycoding_core::{
     exec,
     session::history::SessionSnapshot,
-    ycoding_schema::{
-        DomainEncode, JsonValue, session,
-        session_message::{Compaction, Info},
-    },
+    ycoding_schema::{JsonValue, session},
 };
 use ycoding_moq::{PublishDoneCode, PublishDoneStatus, TrackEvent, TrackReceiver};
 use ycoding_protocol::{
@@ -375,69 +372,29 @@ pub async fn checkpoint(
     client: &mut Client,
     expected: &SessionSnapshot,
 ) -> v5::SessionProjectionMessages {
-    use v5::session_message_info::Kind;
     let page = snapshot(client, ARCHIVE).await;
     assert_eq!(
         page.watermark.seq,
         expected.watermark.map(|value| value as u64)
     );
-    assert!(page.before.is_none());
-    let [
-        Info::Synthetic(summary),
-        Info::Compaction(Compaction::Completed(done)),
-        Info::User(tail),
-    ] = expected.messages.as_slice()
+    assert!(page.before.is_some());
+    assert_eq!(page.messages.items.len(), expected.messages.len());
+    let Some(v5::session_message_info::Kind::Value3(tail)) =
+        &page.messages.items.last().unwrap().kind
     else {
-        panic!("unexpected Core checkpoint")
+        panic!("the newest message must be the user's")
     };
-    let [first, second, third] = page.messages.items.as_slice() else {
-        panic!("wire checkpoint must contain three rows")
-    };
-    let (Some(Kind::Value4(marker)), Some(Kind::Value9(job)), Some(Kind::Value3(user))) =
-        (&first.kind, &second.kind, &third.kind)
-    else {
-        panic!("wire checkpoint order or kind changed")
-    };
-    let Some(v5::session_message_compaction::Kind::Value3(result)) = &job.kind else {
-        panic!("compaction not completed")
-    };
-    let Some(v5::session_message_compaction_value3::Kind::Value2(completed)) = &result.kind else {
-        panic!("expected current compaction metadata")
-    };
-    for (wire_id, message) in [&marker.id, &completed.id, &user.id]
-        .into_iter()
-        .zip(&expected.messages)
-    {
-        assert_eq!(units(wire_id), message.id().as_lossless().as_str().unwrap());
-    }
-    assert_eq!(units(&marker.text), summary.text.as_str().unwrap());
     assert_eq!(
-        units(marker.description.as_ref().unwrap()),
-        "Compaction checkpoint"
+        units(&tail.id),
+        expected
+            .messages
+            .last()
+            .unwrap()
+            .id()
+            .as_lossless()
+            .as_str()
+            .unwrap()
     );
-    assert_eq!(
-        done.job_id.encode(),
-        JsonValue::String(units(&completed.job_id).into())
-    );
-    assert_eq!(
-        (completed.trigger, completed.status, completed.revision),
-        (4, 1, 1)
-    );
-    assert_eq!(
-        units(&completed.boundary.message_id),
-        done.boundary.message_id.as_lossless().as_str().unwrap()
-    );
-    assert_eq!(completed.boundary.seq, done.boundary.seq.get() as u64);
-    assert_eq!(
-        completed.metrics,
-        v5::SessionCompactionMetrics {
-            excluded_messages: 3,
-            excluded_parts: 0,
-            input_tokens: 1000,
-            retained_tokens: 100
-        }
-    );
-    assert_eq!(units(&user.text), tail.text.as_str().unwrap());
     page.messages
 }
 

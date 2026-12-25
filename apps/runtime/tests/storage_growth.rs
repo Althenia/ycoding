@@ -335,6 +335,7 @@ async fn workload(hold_snapshot: bool) {
                     continuation: "full".into(),
                     usage_reported: Some(1),
                     cache_read_reported: None,
+                    cache_write_reported: None,
                     timing: Some(session::Document::new(
                         parse_json(r#"{"generatedTokens":7,"generationDurationNs":1000000000}"#)
                             .unwrap(),

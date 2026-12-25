@@ -669,7 +669,17 @@ fn models(app: &App, at: usize, page: &mut Page<'_>) {
         "›",
         "Spend and provider quotas.",
     );
-    page.related(at, &[("Provider accounts", Row::Run(Command::Connect))]);
+    page.related(
+        at,
+        &[
+            ("Provider registry", Row::Run(Command::Connect)),
+            ("Provider accounts", Row::Run(Command::Connect)),
+            (
+                "Profile & effort",
+                Row::Run(Command::Tool(crate::tool_page::Kind::Profile)),
+            ),
+        ],
+    );
 }
 
 fn agents(app: &App, at: usize, page: &mut Page<'_>) {
@@ -718,10 +728,18 @@ fn agents(app: &App, at: usize, page: &mut Page<'_>) {
             "They live in the runtime machine's ycoding.json, which this terminal cannot reach.",
         ),
     }
+    page.section("Team");
+    page.choice(Row::Run(Command::Swarm), at, "Team tree", "›");
+    page.choice(Row::Page(PageId::Workspace), at, "Workspace", "›");
     page.related(
         at,
         &[
             ("Skills", Row::Run(Command::Skills)),
+            ("Skill conflict", Row::Run(Command::SessionSkills)),
+            (
+                "Cue & Recall",
+                Row::Run(Command::Tool(crate::tool_page::Kind::Recall)),
+            ),
             ("Session memory", Row::Run(Command::SessionMemory)),
         ],
     );

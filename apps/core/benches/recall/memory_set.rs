@@ -9,6 +9,7 @@ use ycoding_schema::{DomainDecode, parse_json, permission};
 pub struct MemorySet {
     pub recall: Context,
     pub session: ycoding_schema::session_id::SessionId,
+    pub _policy: policy_fixture::Fixture,
 }
 
 pub async fn build(root: &Path, documents: &[(String, String)]) -> MemorySet {
@@ -45,7 +46,9 @@ pub async fn build(root: &Path, documents: &[(String, String)]) -> MemorySet {
         recall: Context {
             memory: service,
             permissions: policy.permissions(),
+            ranking: None,
         },
         session,
+        _policy: policy,
     }
 }

@@ -515,8 +515,8 @@ async fn committed_revert_rejects_a_missing_or_foreign_boundary_without_side_eff
 async fn plan_collects_first_snapshot_per_file_from_assistant_messages_after_the_boundary() {
     let (store, _service) = seeded();
     seed_history(&store);
-    let snapshot = store.snapshot().unwrap();
-    let files = revert::plan(&snapshot, &id("ses_one"), &message_id("msg_boundary")).unwrap();
+    let client = store.client();
+    let files = revert::plan(&client, &id("ses_one"), &message_id("msg_boundary")).unwrap();
     let rendered = files
         .iter()
         .map(|(file, tree)| {
@@ -532,7 +532,7 @@ async fn plan_collects_first_snapshot_per_file_from_assistant_messages_after_the
         vec!["a.ts=tree_later", "b.ts=tree_later", "c.ts=tree_latest"]
     );
     assert!(
-        revert::plan(&snapshot, &id("ses_one"), &message_id("msg_latest"))
+        revert::plan(&client, &id("ses_one"), &message_id("msg_latest"))
             .unwrap()
             .is_empty()
     );
@@ -542,12 +542,12 @@ async fn plan_collects_first_snapshot_per_file_from_assistant_messages_after_the
 async fn plan_fails_with_message_not_found_for_a_missing_or_foreign_boundary() {
     let (store, _service) = seeded();
     seed_history(&store);
-    let snapshot = store.snapshot().unwrap();
+    let client = store.client();
     for target in ["msg_missing", "msg_other_session"] {
         let Err(Error::MessageNotFound {
             session_id,
             message_id: missing,
-        }) = revert::plan(&snapshot, &id("ses_one"), &message_id(target))
+        }) = revert::plan(&client, &id("ses_one"), &message_id(target))
         else {
             panic!("expected MessageNotFound for {target}")
         };

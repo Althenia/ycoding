@@ -1,6 +1,8 @@
 use super::{INTENT_BYTES, INTENT_LIMIT};
 use crate::{Error, IndexDefinition, KeyPart, Metadata, TableSpec, Write, tuple_key};
 
+const DELETED_ROWS: &[u8] = b"deleted-rows";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
     pub identity: [u8; 16],
@@ -91,7 +93,15 @@ impl Delivery {
         self.identity == metadata.database_identity && self.source_generation == metadata.generation
     }
     pub(crate) fn pending_purge(&self) -> bool {
-        self.purge_all || !self.purges.is_empty()
+        self.purge_all || self.purges.iter().any(|scope| scope != DELETED_ROWS)
+    }
+    pub(crate) fn owes_compaction(&self) -> bool {
+        self.purges.iter().any(|scope| scope == DELETED_ROWS)
+    }
+    pub(crate) fn finish_purge(&mut self, copied_after_last_delete: bool) {
+        self.purge_all = false;
+        self.purges
+            .retain(|scope| !copied_after_last_delete && scope == DELETED_ROWS);
     }
     fn encode(&self) -> Result<Vec<u8>, Error> {
         if self.intents > INTENT_LIMIT
@@ -212,13 +222,38 @@ impl Intent {
 }
 
 pub fn record(tx: &mut Write<'_>, change: Change) -> Result<u64, Error> {
+    let private = change.delete;
+    admit(tx, change, private)
+}
+
+pub fn expire(tx: &mut Write<'_>, source: &'static str, identity: Vec<u8>) -> Result<(), Error> {
+    let change = Change {
+        source,
+        identity,
+        delete: true,
+    };
+    admit(tx, change, false)?;
+    let result = owe_compaction(tx);
+    result.map_err(|error| tx.reject(error))
+}
+
+fn owe_compaction(tx: &mut Write<'_>) -> Result<(), Error> {
+    let mut state = current(tx)?;
+    if !state.owes_compaction() && state.purges.len() < INTENT_LIMIT {
+        state.purges.push(DELETED_ROWS.to_vec());
+        tx.put::<DeliveryTable>(&state)?;
+    }
+    Ok(())
+}
+
+fn admit(tx: &mut Write<'_>, change: Change, private: bool) -> Result<u64, Error> {
     let result = (|| {
         if !super::identifier(change.source) {
             return Err(Error::InvalidConfiguration("invalid analytics source name"));
         }
         let mut state = current(tx)?;
         state.order = increment(state.order)?;
-        if change.delete {
+        if private {
             state.privacy = increment(state.privacy)?;
             tx.mark_analytics_privacy_changed();
         }
@@ -282,6 +317,7 @@ pub fn privacy_changed(tx: &mut Write<'_>, scope: Vec<u8>, purge: bool) -> Resul
         state.order = increment(state.order)?;
         state.privacy = increment(state.privacy)?;
         tx.mark_analytics_privacy_changed();
+        tx.mark_analytics_revoked();
         state.valid = false;
         if purge && !state.purge_all && !state.purges.contains(&scope) {
             let bytes = state
@@ -300,6 +336,27 @@ pub fn privacy_changed(tx: &mut Write<'_>, scope: Vec<u8>, purge: bool) -> Resul
         }
         tx.put::<DeliveryTable>(&state)?;
         Ok(state.order)
+    })();
+    result.map_err(|error| tx.reject(error))
+}
+
+pub fn rows_deleted(tx: &mut Write<'_>) -> Result<(), Error> {
+    let result = (|| {
+        tx.mark_analytics_revoked();
+        if !current(tx)?.valid {
+            privacy_changed(tx, Vec::new(), true)?;
+            return Ok(());
+        }
+        if tx.registered::<super::facts::FactTable>() {
+            super::facts::withdraw(tx)?;
+            super::facts::append(
+                tx,
+                "analytics.purge",
+                Vec::new(),
+                super::facts::Change::Purge,
+            )?;
+        }
+        owe_compaction(tx)
     })();
     result.map_err(|error| tx.reject(error))
 }

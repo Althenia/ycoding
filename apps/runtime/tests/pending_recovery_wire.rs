@@ -11,6 +11,10 @@ use ycoding_core::{
         DomainDecode, DomainEncode, JsonValue, guardrail, parse_json, session, session_message,
         session_pending,
     },
+    ycoding_store::{
+        model_incident::{Incident, IncidentTable},
+        session::Document,
+    },
 };
 use ycoding_protocol::v5;
 
@@ -370,6 +374,7 @@ async fn sent_message_delete_checks_ownership_and_consumption_and_publishes_remo
             session_id: text(session_id),
             message_id: text(message_id),
         },
+        query: None,
     };
     let _: v5::SessionMessageResult =
         ask(&mut client, "session.message", scope.clone(), get(read)).await;
@@ -528,6 +533,188 @@ async fn sent_message_delete_checks_ownership_and_consumption_and_publishes_remo
     assert_eq!(
         sessions.pending_list(&session).unwrap()[0].id.as_str(),
         Some(pending)
+    );
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+fn incident(name: &str, kind: &str, time: i64, session: &str, request: &str) -> Incident {
+    let guardrail = kind != "fallback";
+    Incident {
+        id: format!("inc_retry_{name}").into(),
+        time_created: time,
+        kind: kind.into(),
+        provider_id: "provider-retry".into(),
+        model_id: "gpt".into(),
+        variant: None,
+        profile: None,
+        agent: "build".into(),
+        project_id: "prj_one".into(),
+        session_id: session.into(),
+        request_id: guardrail.then(|| request.into()),
+        category: if guardrail { "ordinary" } else { "rate_limit" }.into(),
+        rule_ids: Document::new(parse_json("[]").unwrap()).unwrap(),
+        target: (!guardrail).then(|| {
+            Document::new(parse_json(r#"{"id":"mini","providerID":"openai"}"#).unwrap()).unwrap()
+        }),
+        decided_by: (kind == "guardrail-rejected").then(|| "client".into()),
+    }
+}
+
+#[compio::test]
+async fn incident_recent_names_a_retry_target_only_while_the_escalation_waits() {
+    insert_session("ses_incident_retry", "/loc/incident-retry", None).await;
+    let id = session::Id::new("ses_incident_retry").unwrap();
+    let core = connector_status_support::with_guardrail(&world().core, &world().store);
+    let services = core.locations.session(&id).unwrap().1;
+    let admission = services
+        .guardrails
+        .assert(Input {
+            session_id: id,
+            action: "shell".into(),
+            resources: vec!["rm -rf ~/notes".into()],
+            metadata: None,
+            skip_review: false,
+            holder: None,
+            source: None,
+        })
+        .unwrap();
+    let JsonValue::String(request_id) = admission.request.unwrap().id.encode() else {
+        panic!("request ID must encode as a string")
+    };
+    let request_id = request_id.to_utf8().unwrap();
+    let rows = [
+        incident(
+            "wait",
+            "guardrail-escalated",
+            50,
+            "ses_incident_retry",
+            &request_id,
+        ),
+        incident(
+            "done",
+            "guardrail-escalated",
+            40,
+            "ses_incident_retry",
+            "grq_done",
+        ),
+        incident(
+            "gone",
+            "guardrail-escalated",
+            30,
+            "ses_incident_gone",
+            &request_id,
+        ),
+        incident(
+            "no",
+            "guardrail-rejected",
+            20,
+            "ses_incident_retry",
+            &request_id,
+        ),
+        incident("fall", "fallback", 10, "ses_incident_retry", ""),
+    ];
+    world()
+        .store
+        .submit(move |tx| {
+            rows.iter()
+                .try_for_each(|row| IncidentTable::insert(tx, row))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let mut server_services = support::services(ycoding_runtime::LocalAuth::disabled(), true);
+    server_services.core = Some(core.clone());
+    let server = start(server_services, ycoding_runtime::standard().unwrap()).await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let query = || v5::IncidentRecentRequest {
+        additions: None,
+        query: v5::ModelIncidentRecentQuery {
+            provider: text("provider-retry"),
+            model: text("gpt"),
+            agent: None,
+            limit: None,
+        },
+    };
+    let targets = |listed: v5::IncidentRecentResult| {
+        listed
+            .data
+            .items
+            .items
+            .into_iter()
+            .map(|item| {
+                (
+                    units(&item.id),
+                    item.retry
+                        .map(|retry| (units(&retry.session_id), units(&retry.request_id))),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let none =
+        |name: &str| -> (String, Option<(String, String)>) { (format!("inc_retry_{name}"), None) };
+    let listed: v5::IncidentRecentResult =
+        ask(&mut client, "incident.recent", machine(), query()).await;
+    let mut older_services = support::services(ycoding_runtime::LocalAuth::disabled(), true);
+    older_services.core = Some(core.clone());
+    let older: v5::IncidentRecentResult =
+        support::older_peer(older_services, "incident.recent", machine(), query()).await;
+    assert_eq!(older.data.items.items.len(), listed.data.items.items.len());
+    assert!(
+        older
+            .data
+            .items
+            .items
+            .iter()
+            .all(|item| item.retry.is_none())
+    );
+    assert_eq!(
+        targets(listed),
+        [
+            (
+                "inc_retry_wait".into(),
+                Some(("ses_incident_retry".into(), request_id.clone()))
+            ),
+            none("done"),
+            none("gone"),
+            none("no"),
+            none("fall"),
+        ]
+    );
+    let _: v5::SessionGuardrailRequestCancelResult = ask(
+        &mut client,
+        "session.guardrail.request.cancel",
+        session_scope("ses_incident_retry"),
+        v5::SessionGuardrailRequestCancelRequest {
+            params: v5::SessionGuardrailRequestCancelRequestParams {
+                session_id: text("ses_incident_retry"),
+                request_id: text(&request_id),
+            },
+        },
+    )
+    .await;
+    let _: v5::GuardrailRequestNotFoundError = refuse(
+        &mut client,
+        "session.guardrail.request.retry",
+        session_scope("ses_incident_retry"),
+        v5::SessionGuardrailRequestRetryRequest {
+            params: v5::SessionGuardrailRequestRetryRequestParams {
+                session_id: text("ses_incident_retry"),
+                request_id: text(&request_id),
+            },
+        },
+    )
+    .await;
+    let listed = ask(&mut client, "incident.recent", machine(), query()).await;
+    assert_eq!(
+        targets(listed),
+        [
+            none("wait"),
+            none("done"),
+            none("gone"),
+            none("no"),
+            none("fall")
+        ]
     );
     drop(client);
     server.shutdown().await.unwrap();

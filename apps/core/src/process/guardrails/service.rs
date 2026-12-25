@@ -2767,6 +2767,12 @@ impl Guardrails {
             decisions: None,
         }
     }
+    /// The state counter of one Session family, or nothing while the state is in use.
+    pub fn sequence(&self, root: &SessionId) -> Option<u64> {
+        self.0
+            .state
+            .try_read(|state| state.sequences.get(root).copied().unwrap_or_default())
+    }
     pub fn snapshot(&self, session: &SessionId) -> Result<Snapshot, Error> {
         self.with_snapshot(session, |snapshot| snapshot)
     }

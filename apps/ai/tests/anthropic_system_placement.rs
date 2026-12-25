@@ -791,3 +791,95 @@ fn auto_cache_places_rolling_breakpoints_on_moved_system_updates() {
     );
     assert_eq!(marked(&w2), vec![2, 6]);
 }
+
+#[test]
+fn input_and_output_limit_never_exceed_the_window_together() {
+    const THINKING: &str = r#"{"anthropic":{"thinking":{"type":"enabled","budgetTokens":32000}}}"#;
+    const ADAPTIVE: &str = r#"{"anthropic":{"thinking":{"type":"adaptive","budgetTokens":32000}}}"#;
+    let sized = |limit: Option<f64>, window: Option<f64>| {
+        let mut request = request(vec![Message::user("Question")]);
+        request.model.defaults.output_limit = limit;
+        request.model.defaults.context_limit = window;
+        request
+    };
+    let sent = |mut request: Request, input: i64| {
+        request.fit_output(input).ok()?;
+        let prepared = request.model.route.prepare(&request).unwrap();
+        let wire: Value = serde_json::from_str(&prepared.encoded_body).unwrap();
+        wire["max_tokens"].as_f64()
+    };
+    let large = || sized(Some(64_000.0), Some(200_000.0));
+    assert_eq!(sent(large(), 100_000), Some(64_000.0));
+    assert_eq!(sent(large(), 180_000), Some(20_000.0));
+    assert_eq!(sent(large(), 199_999), Some(1.0));
+    assert_eq!(sent(large(), 200_000), None);
+    assert_eq!(sent(sized(None, Some(200_000.0)), 10), Some(4_096.0));
+    assert_eq!(sent(sized(Some(64_000.0), None), 180_000), Some(64_000.0));
+
+    let options = |place: usize, options: &str| {
+        let mut request = large();
+        let options = Some(parse_json(options).unwrap());
+        match place {
+            0 => {
+                std::sync::Arc::make_mut(&mut request.model.route)
+                    .defaults
+                    .provider_options = options
+            }
+            1 => request.model.defaults.provider_options = options,
+            _ => request.provider_options = options,
+        }
+        request
+    };
+    for place in 0..3 {
+        assert_eq!(options(place, THINKING).most_input_tokens(), Some(167_999));
+        assert_eq!(options(place, ADAPTIVE).most_input_tokens(), Some(199_999));
+        assert!(options(place, THINKING).fit_output(167_999).is_ok());
+        let failure = options(place, THINKING).fit_output(168_000).unwrap_err();
+        assert!(failure.context_overflow);
+        assert!(failure.message.contains("lower thinking level"));
+    }
+    let mut disabled = options(1, THINKING);
+    disabled.provider_options =
+        Some(parse_json(r#"{"anthropic":{"thinking":{"type":"disabled"}}}"#).unwrap());
+    assert_eq!(disabled.most_input_tokens(), Some(199_999));
+
+    let mut fixed = large();
+    fixed.http.body = Some(parse_json(r#"{"max_tokens":50000}"#).unwrap());
+    assert!(fixed.fit_output(150_000).is_ok());
+    assert!(fixed.fit_output(150_001).is_err());
+
+    let refused = |request: &Request| {
+        let failure = request.fitted_output_tokens(10).unwrap_err();
+        assert!(!failure.context_overflow);
+        failure
+            .message
+            .contains("must be larger than the thinking budget of 32000")
+    };
+    for window in [Some(200_000.0), None] {
+        for (tokens, fits) in [(20_000, false), (32_000, false), (32_001, true)] {
+            let mut body = options(1, THINKING);
+            body.model.defaults.context_limit = window;
+            body.http.body = Some(parse_json(&format!(r#"{{"max_tokens":{tokens}}}"#)).unwrap());
+            let mut model = options(1, THINKING);
+            model.model.defaults.context_limit = window;
+            model.model.defaults.output_limit = Some(f64::from(tokens));
+            let mut asked = options(1, THINKING);
+            asked.model.defaults.context_limit = window;
+            asked.generation.max_tokens = Some(f64::from(tokens));
+            for request in [body, model, asked] {
+                match fits {
+                    true => assert!(request.fitted_output_tokens(10).is_ok()),
+                    false => assert!(refused(&request), "{tokens} {window:?}"),
+                }
+            }
+        }
+        let mut unset = options(1, THINKING);
+        unset.model.defaults.context_limit = window;
+        unset.model.defaults.output_limit = None;
+        assert!(refused(&unset));
+    }
+    let mut equal = options(1, THINKING);
+    equal.http.body = Some(parse_json(r#"{"max_tokens":32001}"#).unwrap());
+    assert!(equal.fit_output(167_999).is_ok());
+    assert!(equal.fit_output(168_000).unwrap_err().context_overflow);
+}

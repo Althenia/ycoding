@@ -28,13 +28,14 @@ function layoutLevel(version: string) {
   return minor === 0 ? 15 : 16
 }
 
-export const firstLinuxVersion = "0.4.6"
+export const firstLinuxVersion = "0.4.3-alpha.2"
 
 export function predatesLinuxRelease(version: string) {
+  if (version === firstLinuxVersion) return false
   const match = /^0[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
   if (!match) return false
   const minor = Number(match[1])
-  return minor < 4 || (minor === 4 && Number(match[2]) < 6)
+  return minor < 4 || (minor === 4 && Number(match[2]) < 7)
 }
 
 export function includesLinuxArchive(version: string) {
@@ -61,6 +62,7 @@ export function usesSplitLayout(version: string) {
 }
 
 export function includesDesktopArchive(version: string) {
+  if (version === firstLinuxVersion) return false
   const level = layoutLevel(version)
   return level >= 0 && level !== 15
 }

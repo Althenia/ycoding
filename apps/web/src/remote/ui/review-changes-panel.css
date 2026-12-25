@@ -6,12 +6,8 @@
   font: var(--yc-weight-regular) var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-app);
 }
 
-.review-changes__head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--yc-space-2);
+.review-changes__team {
+  justify-self: start;
 }
 
 .review-changes__title {
@@ -37,10 +33,8 @@
 .review-changes__row {
   display: grid;
   gap: var(--yc-space-2);
-  padding: var(--yc-space-3);
-  border: var(--yc-border-width) solid var(--yc-line-divider);
-  border-radius: var(--yc-radius-card);
-  background: var(--yc-plane-recess);
+  padding-block: var(--yc-space-3);
+  border-block-start: var(--yc-border-width) solid var(--yc-line-divider);
   min-inline-size: 0;
 }
 
@@ -52,21 +46,6 @@
   gap: var(--yc-space-2);
   font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono);
   overflow-wrap: anywhere;
-}
-
-.review-changes__counts {
-  display: inline-flex;
-  gap: var(--yc-space-2);
-  flex: none;
-  font-variant-numeric: tabular-nums;
-}
-
-.review-changes__added {
-  color: var(--yc-success-ink);
-}
-
-.review-changes__removed {
-  color: var(--yc-danger-ink);
 }
 
 .review-changes__actions {
@@ -104,7 +83,7 @@
 
 @media (max-width: 767px), (pointer: coarse) {
   .review-changes__actions button,
-  .review-changes__head button {
+  .review-changes__team {
     min-block-size: var(--yc-hit-min);
   }
 }
@@ -118,7 +97,7 @@
 
 @media (forced-colors: active) {
   .review-changes__row {
-    border: 1px solid CanvasText;
+    border-block-start: 1px solid CanvasText;
   }
 
   .review-changes :is(button):focus-visible {

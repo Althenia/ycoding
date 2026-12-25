@@ -372,11 +372,12 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
                 let _ = oneshot::Sender::<u64>::send(reply, frame.delivery_ordinal.unwrap());
             }
         }
-        if machine
+        if let Some(close) = machine
             .take_decisions()
-            .iter()
-            .any(|decision| matches!(decision, Decision::Closed(_)))
+            .into_iter()
+            .find(|decision| matches!(decision, Decision::Closed(_)))
         {
+            eprintln!("relay connection {generation} ended: {close:?}");
             break;
         }
         futures_util::select! {
@@ -412,7 +413,7 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
                 Err(_) => break,
             },
             next = socket.recv().fuse() => {
-                let bytes = match next { ycoding_moq::Incoming::Frame(bytes) => bytes, _ => break };
+                let bytes = match next { ycoding_moq::Incoming::Frame(bytes) => bytes, end => { eprintln!("relay connection {generation} ended: {end:?}"); break } };
                 let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
                 shared.frames.send(Seen { generation, frame: Some(frame.clone()) }).await.unwrap();
                 if generation == 1
@@ -425,7 +426,10 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
                 if generation == 1 && matches!(shared.first, FirstConnection::WithholdReady) {
                     continue;
                 }
-                let Some(token) = machine.admit_incoming(bytes.len() as u64) else { break; };
+                let Some(token) = machine.admit_incoming(bytes.len() as u64) else {
+                    eprintln!("relay connection {generation} ended: incoming budget refused {} bytes", bytes.len());
+                    break;
+                };
                 let ordinal = frame.delivery_ordinal;
                 let ledger = frame.ledger;
                 let decisions = machine.accept_incoming(&token, frame, started.elapsed().as_millis() as u64).unwrap();
@@ -459,7 +463,10 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
                             }
                             machine.consume(v5::LedgerClass::try_from(ledger.unwrap()).unwrap(), ordinal.unwrap(), started.elapsed().as_millis() as u64).unwrap();
                         },
-                        Decision::Closed(_) => closed = true,
+                        Decision::Closed(close) => {
+                            eprintln!("relay connection {generation} ended: {close:?}");
+                            closed = true;
+                        }
                         _ => {},
                     }
                 }

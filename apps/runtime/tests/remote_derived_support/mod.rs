@@ -238,14 +238,21 @@ pub struct Fixture {
     pub mcp: Arc<mcp::Service>,
     pub platform: Arc<PlatformServices>,
     pub child_platform: Arc<PlatformServices>,
+    pub more_platforms: Vec<(String, Arc<PlatformServices>)>,
     pub calls: Arc<AtomicUsize>,
 }
 impl Fixture {
     pub async fn new() -> Self {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         // Workspace discovery hides system temporary directories, so the fixture lives in Cargo's target scratch area.
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("remote-derived-{}-{n}", std::process::id()));
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "remote-derived-{}-{started}-{n}",
+            std::process::id()
+        ));
         std::fs::create_dir(&path).unwrap();
         std::fs::create_dir(path.join("child")).unwrap();
         let path = std::fs::canonicalize(path).unwrap();
@@ -372,6 +379,7 @@ impl Fixture {
             mcp,
             platform,
             child_platform,
+            more_platforms: Vec::new(),
             calls: Arc::new(AtomicUsize::new(0)),
         };
         fixture.oauth("code", true, "https://auth.invalid/authorize", None, false);
@@ -451,6 +459,7 @@ impl Fixture {
         let child_directory = self.child_directory.clone();
         let platform = self.platform.clone();
         let child_platform = self.child_platform.clone();
+        let more_platforms = self.more_platforms.clone();
         core.integrations = Some(Arc::new(move |_| {
             Ok(IntegrationServices {
                 registry: registry.clone(),
@@ -463,7 +472,12 @@ impl Fixture {
             match location.directory.as_lossless().as_str() {
                 Some(value) if value == directory => Ok(platform.clone()),
                 Some(value) if value == child_directory => Ok(child_platform.clone()),
-                _ => Err("unexpected Location".into()),
+                Some(value) => more_platforms
+                    .iter()
+                    .find(|(directory, _)| directory == value)
+                    .map(|(_, platform)| platform.clone())
+                    .ok_or_else(|| "unexpected Location".into()),
+                None => Err("unexpected Location".into()),
             }
         }));
         let resolve = core.platform.clone().unwrap();
@@ -491,6 +505,15 @@ impl Fixture {
             uploads: Default::default(),
         })
     }
+    pub async fn add_platform(&mut self, name: &str) -> String {
+        let path = self.path.join(name);
+        std::fs::create_dir(&path).unwrap();
+        let directory = path.to_str().unwrap().to_owned();
+        let roots = Roots::development(&self.path).unwrap();
+        let platform = make_platform(&path, &self.project, &roots, PLATFORM_CONFIG).await;
+        self.more_platforms.push((directory.clone(), platform));
+        directory
+    }
     pub async fn configure_platform(&mut self, config: &str) {
         self.platform.shell.shutdown().await.unwrap();
         self.platform.pty.shutdown().await.unwrap();
@@ -507,6 +530,10 @@ impl Fixture {
         self.child_platform.shell.shutdown().await.unwrap();
         self.platform.pty.shutdown().await.unwrap();
         self.child_platform.pty.shutdown().await.unwrap();
+        for (_, platform) in &self.more_platforms {
+            platform.shell.shutdown().await.unwrap();
+            platform.pty.shutdown().await.unwrap();
+        }
         self.mcp.shutdown().await.unwrap();
         self.registry.shutdown().await.unwrap();
         std::fs::remove_dir_all(self.path).unwrap();

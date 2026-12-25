@@ -883,7 +883,8 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
-        let framed = page::frame(&draft.request, now, size, left, lines);
+        let (_, asker) = draft.request.asker(|id| app.requester_name(id));
+        let framed = page::frame(&draft.request, &asker, now, size, left, lines);
         lines = framed.lines;
         links = framed.links;
         close_row += framed.offset;

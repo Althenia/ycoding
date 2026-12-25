@@ -1,6 +1,10 @@
-use crate::session::family;
+use super::{Goal, GoalFailure};
+use crate::{
+    job,
+    session::{completion, family, review_fold},
+};
 use std::ops::Bound;
-use ycoding_schema::{DomainEncode, JsonValue, session, session_message};
+use ycoding_schema::{DomainEncode, JsonValue, LosslessString, session, session_message};
 use ycoding_store::{Client, IndexOrder, session::Message};
 
 pub fn required_checks(objective: &str) -> Vec<String> {
@@ -97,7 +101,7 @@ fn work(part: &JsonValue) -> bool {
 fn unsettled(part: &JsonValue) -> bool {
     matches!(status(part), Some("streaming" | "running"))
 }
-fn calls(part: &JsonValue) -> Vec<JsonValue> {
+pub(crate) fn calls(part: &JsonValue) -> Vec<JsonValue> {
     if string(part, "type") != Some("tool") {
         return Vec::new();
     }
@@ -137,10 +141,10 @@ fn calls(part: &JsonValue) -> Vec<JsonValue> {
     }
     vec![JsonValue::Object(state)]
 }
-fn local_shell(call: &JsonValue) -> bool {
+pub(crate) fn local_shell(call: &JsonValue) -> bool {
     string(call, "name") == Some("shell") && field(call, "executed") != Some(&JsonValue::Bool(true))
 }
-fn change(call: &JsonValue) -> bool {
+pub(crate) fn change(call: &JsonValue) -> bool {
     string(call, "status") == Some("completed")
         && matches!(string(call, "name"), Some("edit" | "write" | "patch"))
 }
@@ -174,7 +178,110 @@ fn rows(client: &Client, owner: &session::Id) -> Result<Vec<Message>, ycoding_st
     Ok(rows)
 }
 
-pub(crate) fn check_rejection(
+pub(crate) struct Gate {
+    pub refusal: Option<Refusal>,
+    pub open_reviews: usize,
+    pub fence: review_fold::Fence,
+}
+
+pub(crate) struct Refusal {
+    pub reason: String,
+    pub detail: String,
+    pub charged: bool,
+}
+
+pub(crate) fn completion_gate(
+    client: &Client,
+    jobs: &job::Jobs,
+    active: &[session::Id],
+    owner: &session::Id,
+    goal: &Goal,
+) -> Result<Gate, ycoding_store::Error> {
+    let snapshot = client.snapshot()?;
+    let (open_reviews, fence) = review_fold::family_open(&snapshot, owner.as_lossless())?;
+    let gate = |refusal| Gate {
+        refusal,
+        open_reviews,
+        fence,
+    };
+    let charged = |(reason, detail)| {
+        Some(Refusal {
+            reason,
+            detail,
+            charged: true,
+        })
+    };
+    if let Some(failure) = &goal.failure {
+        return Ok(gate(charged(failure_rejection(failure))));
+    }
+    if let Some(open) = goal.rework_open.as_deref().filter(|open| !open.is_empty()) {
+        return Ok(gate(charged((
+            format!(
+                "Goal cannot complete: open rework {} is unresolved.",
+                open.iter()
+                    .map(|item| readable(&item.unit))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "Resolve each unit with goal rework state resolved and evidence after its check passes."
+                .into(),
+        ))));
+    }
+    let objective = readable(goal.raw_text.as_ref().unwrap_or(&goal.text));
+    if let Some(rejection) = check_rejection(client, owner, &objective)? {
+        return Ok(gate(charged(rejection)));
+    }
+    if let Some(rejection) = change_rejection(client, owner)? {
+        return Ok(gate(charged(rejection)));
+    }
+    let waiting = |reason: &str, detail: &str| {
+        Some(Refusal {
+            reason: reason.into(),
+            detail: detail.into(),
+            charged: false,
+        })
+    };
+    if completion::running_work(&snapshot, jobs, owner, active)? {
+        return Ok(gate(waiting(
+            "Goal cannot complete while a subagent or background shell in this Session family is still running.",
+            "Wait for it to finish or stop it.",
+        )));
+    }
+    if open_reviews > 0 {
+        return Ok(gate(waiting(
+            "Goal cannot complete while family reviews remain open",
+            "Answer or dismiss them in Review.",
+        )));
+    }
+    Ok(gate(None))
+}
+
+fn readable(value: &LosslessString) -> String {
+    String::from_utf16_lossy(&value.code_units().collect::<Vec<_>>())
+}
+
+fn failure_rejection(failure: &GoalFailure) -> (String, String) {
+    let unit = readable(&failure.unit);
+    let clears = match unit.strip_prefix("tool/") {
+        Some(tool) => format!("a successful {tool} call in this Session or a clean iteration"),
+        None => "a successful model step in this Session or a clean iteration".into(),
+    };
+    (
+        format!(
+            "Goal cannot complete: failure {} (class {}, unit {}) stopped this Session's own iteration and is unresolved.",
+            readable(&failure.fingerprint),
+            readable(&failure.class),
+            unit
+        ),
+        format!(
+            "{} occurrence{}. It clears after {clears}.",
+            failure.count,
+            if failure.count == 1 { "" } else { "s" }
+        ),
+    )
+}
+
+fn check_rejection(
     client: &Client,
     owner: &session::Id,
     objective: &str,
@@ -229,7 +336,7 @@ pub(crate) fn check_rejection(
     )))
 }
 
-pub(crate) fn change_rejection(
+fn change_rejection(
     client: &Client,
     owner: &session::Id,
 ) -> Result<Option<(String, String)>, ycoding_store::Error> {
@@ -291,7 +398,7 @@ fn runs(command: &str, check: &str) -> bool {
                 .is_none_or(|character| character.is_whitespace() || ";&|)".contains(character))
     })
 }
-fn passed(call: &JsonValue) -> bool {
+pub(crate) fn passed(call: &JsonValue) -> bool {
     let Some(structured) = field(call, "structured") else {
         return false;
     };

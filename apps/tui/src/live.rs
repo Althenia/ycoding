@@ -1,5 +1,5 @@
 use crate::{
-    chrome::{self, BACKGROUND, INFO, LABEL, SUBDUED, TEXT, WARNING},
+    chrome::{self, BACKGROUND, INFO, LABEL, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::style,
     ink,
     session::App,
@@ -22,11 +22,56 @@ pub(crate) fn moving(app: &App) -> bool {
 /// The status row above the composer while a unit runs: a breathing dot, the shimmering
 /// `Working` label (toward amber once no event has arrived for 20 s), the dim elapsed time and
 /// interrupt key, the running subagents and the cost; then the current step on a ` └ ` line.
+pub(crate) fn summary_rows(app: &App, width: usize) -> Vec<Line> {
+    use crate::rail::side::Summary;
+    crate::rail::side::live_summary(app, width.saturating_sub(6))
+        .into_iter()
+        .map(|line| {
+            let (text, color, bold) = match line {
+                Summary::Sky(stars, sun) => {
+                    let start = stars
+                        .char_indices()
+                        .nth(sun)
+                        .map_or(stars.len(), |(at, _)| at);
+                    let (before, after) = stars.split_at(start);
+                    return chrome::line(
+                        vec![
+                            (style(TEXT, BACKGROUND, false), "   ".into()),
+                            (style(INFO, BACKGROUND, false), before.into()),
+                            (style(WARNING, BACKGROUND, true), "☀".into()),
+                            (
+                                style(INFO, BACKGROUND, false),
+                                after.strip_prefix(' ').unwrap_or(after).into(),
+                            ),
+                        ],
+                        width,
+                        BACKGROUND,
+                    );
+                }
+                Summary::Landscape(text) => (text, INFO, false),
+                Summary::Title(text) => (text, SUCCESS, true),
+                Summary::Text(text) => (text, TEXT, false),
+                Summary::Heading(text) => (text, INFO, true),
+                Summary::Detail(text) => (text, SUBDUED, false),
+                Summary::Links => ("↳ Team /team   ↳ Review /reviews".into(), LABEL, false),
+            };
+            chrome::line(
+                vec![
+                    (style(TEXT, BACKGROUND, false), "   ".into()),
+                    (style(color, BACKGROUND, bold), text),
+                ],
+                width,
+                BACKGROUND,
+            )
+        })
+        .collect()
+}
+
 pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
     if !shown(app) {
         return Vec::new();
     }
-    let resident = &app.transcript.messages;
+    let resident = app.transcript.newest();
     let start = resident
         .iter()
         .rposition(|message| message["type"] == "user")

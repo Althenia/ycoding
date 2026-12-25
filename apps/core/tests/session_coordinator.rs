@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use maitake_sync::Semaphore;
 use std::{
     future::{Future, poll_fn},
@@ -58,37 +65,21 @@ fn runtime_drop_discards_pending_wakes_and_releases_admitted_waiters() {
     const CHILD: &str = "YCODING_COORDINATOR_DROP_CHILD";
     let runtime = compio::runtime::Runtime::new().unwrap();
     if std::env::var_os(CHILD).is_none() {
-        runtime.block_on(async {
-            let child = compio::process::Command::new(std::env::current_exe().unwrap())
+        let status = child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "runtime_drop_discards_pending_wakes_and_releases_admitted_waiters",
                     "--nocapture",
                 ])
-                .env(CHILD, "1")
-                .spawn()
-                .unwrap();
-            let pid = child.id();
-            let status =
-                match ycoding_core::exec::timeout(std::time::Duration::from_secs(5), child.wait())
-                    .await
-                {
-                    Ok(status) => status.unwrap(),
-                    Err(_) => {
-                        #[cfg(unix)]
-                        unsafe {
-                            libc::kill(pid as i32, libc::SIGKILL);
-                        }
-                        #[cfg(not(unix))]
-                        let _ = pid;
-                        panic!("runtime teardown blocked with a pending wake");
-                    }
-                };
-            assert!(
-                status.success(),
-                "coordinator teardown child failed: {status}"
-            );
-        });
+                .env(CHILD, "1"),
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .expect("runtime teardown blocked with a pending wake");
+        assert!(
+            status.success(),
+            "coordinator teardown child failed: {status}"
+        );
         return;
     }
     drop(runtime);

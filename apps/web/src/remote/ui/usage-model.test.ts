@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { usageOfflineStatus, usageReadFailure, usageStatus, breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, providerLimitStatus, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, reportingProviders, type UsageProvider } from "./usage-model"
+import { cacheHitFigure, cacheReadFigure, cacheWriteFigure, usageOfflineStatus, usageReadFailure, usageStatus, breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, providerLimitStatus, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, reportingProviders, type UsageProvider } from "./usage-model"
 
 const tokens = { input: 900, output: 100, reasoning: 20, cache: { read: 300, write: 40 } }
 const row = (label: string, cost?: number, costProvenance?: "recorded" | "current_catalog") => ({
@@ -418,4 +418,18 @@ test("the provider limits page counts and lists only providers that can report a
   const entry = (providerID: string, status: string, windows: number) => ({ providerID, status, windows: Array.from({ length: windows }, () => ({})) }) as unknown as UsageProvider
   const listed = reportingProviders([entry("codex", "available", 2), entry("catalogue", "unsupported", 0), entry("google", "stale", 0), entry("local", "unsupported", 1)])
   expect(listed.map((provider) => provider.providerID)).toEqual(["codex", "google", "local"])
+})
+
+test("cache figures count reads over the input that reported them and never invent a zero", () => {
+  const total = (input: number, read: number, write: number, readReported: boolean, writeReported: boolean, cacheReportedInput?: number) =>
+    ({ logical: 3, usageReportedRequests: 3, tokens: { input, output: 10, reasoning: 5, cache: { read, write } }, cacheReadReported: readReported, cacheWriteReported: writeReported, cacheReportedInput })
+  const reported = total(600, 700, 100, true, true, 1400)
+  expect([cacheReadFigure(reported), cacheWriteFigure(reported), cacheHitFigure(reported)]).toEqual(["700", "100", "50%"])
+  const mixed = total(1600, 700, 100, false, false, 1400)
+  expect([cacheReadFigure(mixed), cacheWriteFigure(mixed), cacheHitFigure(mixed)]).toEqual(["≥700", "≥100", "50% · incomplete"])
+  const silent = total(1000, 0, 0, false, false)
+  expect([cacheReadFigure(silent), cacheWriteFigure(silent), cacheHitFigure(silent)]).toEqual([undefined, undefined, undefined])
+  expect(cacheHitFigure(total(600, 700, 100, false, false))).toBeUndefined()
+  const zero = total(1000, 0, 0, true, true, 1000)
+  expect([cacheReadFigure(zero), cacheWriteFigure(zero), cacheHitFigure(zero)]).toEqual(["0", "0", "0%"])
 })

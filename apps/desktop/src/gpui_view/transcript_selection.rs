@@ -78,6 +78,13 @@ struct Model {
     has_artifact: bool,
     submit: Option<Rc<dyn Fn(Intent)>>,
     selection: u32,
+    linked_files: HashMap<(SharedString, String), LinkedFile>,
+}
+
+struct LinkedFile {
+    text: SharedString,
+    directory: Option<String>,
+    present: bool,
 }
 
 impl Default for Model {
@@ -106,6 +113,7 @@ impl Default for Model {
             has_artifact: false,
             submit: None,
             selection: crate::presentation::shell_palette("dark", true).selection,
+            linked_files: HashMap::new(),
         }
     }
 }
@@ -627,6 +635,62 @@ impl TranscriptUi {
         );
     }
 
+    fn link_present(
+        &self,
+        key: &SharedString,
+        text: &SharedString,
+        target: &LinkTarget,
+        cx: &mut App,
+    ) -> bool {
+        let Some(name) = target.bare_name() else {
+            return true;
+        };
+        let slot = (key.clone(), name.to_owned());
+        let (directory, previous) = {
+            let mut model = self.model.borrow_mut();
+            let directory = model.directory.clone();
+            let previous = match model.linked_files.get(&slot) {
+                Some(file) if file.text == *text && file.directory == directory => {
+                    return file.present;
+                }
+                Some(file) => file.directory == directory && file.present,
+                None => false,
+            };
+            model.linked_files.insert(
+                slot.clone(),
+                LinkedFile {
+                    text: text.clone(),
+                    directory: directory.clone(),
+                    present: previous,
+                },
+            );
+            (directory, previous)
+        };
+        let model = self.model.clone();
+        let target = target.clone();
+        let text = text.clone();
+        cx.spawn(async move |cx| {
+            let checked_in = directory.clone();
+            let present = cx
+                .background_executor()
+                .spawn(async move { target.present_in(checked_in.as_deref()) })
+                .await;
+            cx.update(|cx| {
+                let changed = model
+                    .borrow_mut()
+                    .linked_files
+                    .get_mut(&slot)
+                    .filter(|file| file.text == text && file.directory == directory)
+                    .is_some_and(|file| std::mem::replace(&mut file.present, present) != present);
+                if changed {
+                    cx.refresh_windows();
+                }
+            });
+        })
+        .detach();
+        previous
+    }
+
     pub(crate) fn notify(&self, cx: &mut App, text: String, error: bool) {
         let sequence = {
             let mut model = self.model.borrow_mut();
@@ -1036,7 +1100,7 @@ pub(crate) struct TranscriptText {
 }
 
 impl RenderOnce for TranscriptText {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let scoped = self.scope.is_some();
         let (ui, key, group, markdown, cell) = match self.scope {
             Some(scope) => (scope.ui, scope.key, scope.group, scope.markdown, scope.cell),
@@ -1051,6 +1115,19 @@ impl RenderOnce for TranscriptText {
                 None,
             ),
         };
+        let spans = &mut self.markdown;
+        let text = &self.text;
+        self.links.retain(|link| {
+            let present = ui.link_present(&key, text, &link.target, cx);
+            if !present {
+                for (range, style) in spans.iter_mut() {
+                    if range.start >= link.range.start && range.end <= link.range.end {
+                        style.link = false;
+                    }
+                }
+            }
+            present
+        });
         let focus = window
             .use_keyed_state(format!("{key}-focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
@@ -1546,6 +1623,36 @@ mod tests {
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_bare_file_link_is_checked_once_per_message_off_the_draw(cx: &mut gpui::TestAppContext) {
+        let folder =
+            std::env::temp_dir().join(format!("ycoding-link-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("note.md"), "note").unwrap();
+        let ui = TranscriptUi::default();
+        ui.model.borrow_mut().directory = folder.to_str().map(str::to_owned);
+        let target = LinkTarget::File {
+            path: "note.md".into(),
+            line: None,
+            column: None,
+        };
+        let key = SharedString::from("part");
+        let check = |cx: &mut gpui::TestAppContext, text: &'static str| {
+            cx.update(|cx| ui.link_present(&key, &text.into(), &target, cx))
+        };
+
+        assert!(!check(cx, "see note.md"));
+        cx.run_until_parked();
+        assert!(check(cx, "see note.md"));
+        std::fs::remove_file(folder.join("note.md")).unwrap();
+        cx.run_until_parked();
+        assert!(check(cx, "see note.md"));
+        check(cx, "see note.md again");
+        cx.run_until_parked();
+        assert!(!check(cx, "see note.md again"));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

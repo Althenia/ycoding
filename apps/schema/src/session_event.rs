@@ -738,6 +738,7 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("invalidation", false),
             ("continuation", false),
             ("cacheReadReported", true),
+            ("cacheWriteReported", true),
             ("timing", true),
             ("outcome", true),
             ("cost", true),
@@ -1418,7 +1419,7 @@ fn validate_event_field(
             validate_as::<crate::schema::DateTimeUtcFromMillis>(value, path)
         }
         ("session.archived", "removed") => validate_as::<bool>(value, path),
-        ("session.provider.request.recorded", "cacheReadReported") => {
+        ("session.provider.request.recorded", "cacheReadReported" | "cacheWriteReported") => {
             validate_as::<bool>(value, path)
         }
         (_, "sessionID" | "parentID" | "reviewSessionID") => {
@@ -1796,6 +1797,16 @@ struct AuditedAnswer {
     choice: Option<JsonValue>,
     score: Option<crate::schema::NonNegativeInt>,
     length: Option<crate::schema::NonNegativeInt>,
+    numeric_score: Option<f64>,
+    choices: Option<Vec<JsonValue>>,
+    grades: Option<Vec<crate::guardrail::Confidence>>,
+    count: Option<crate::schema::NonNegativeInt>,
+}
+fn audited_choice(value: &JsonValue, path: &JsonPath) -> Result<JsonValue, DecodeError> {
+    match value {
+        JsonValue::Bool(value) => Ok(JsonValue::Bool(*value)),
+        value => Ok(crate::domain::bounded_string(value, 0, 200, path)?.encode()),
+    }
 }
 impl DomainDecode for AuditedAnswer {
     fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
@@ -1812,6 +1823,10 @@ impl DomainDecode for AuditedAnswer {
                 "choice",
                 "score",
                 "length",
+                "numericScore",
+                "choices",
+                "grades",
+                "count",
             ]
             .iter()
             .any(|known| entry.0.as_str() == Some(*known))
@@ -1819,21 +1834,41 @@ impl DomainDecode for AuditedAnswer {
             return Err(path.error(DecodeErrorKind::Expected("known audited answer fields")));
         }
         let kind: LosslessString = object.field("type")?;
-        if !["predicate", "choice", "score", "text", "refusal"]
-            .iter()
-            .any(|known| kind.as_str() == Some(*known))
+        if ![
+            "predicate",
+            "choice",
+            "multiselect",
+            "score",
+            "ranking",
+            "text",
+            "refusal",
+        ]
+        .iter()
+        .any(|known| kind.as_str() == Some(*known))
         {
             return Err(path
                 .key("type")
                 .error(DecodeErrorKind::Expected("audited answer type")));
         }
-        let choice = match object.optional::<JsonValue>("choice")? {
-            None => None,
-            Some(JsonValue::Bool(value)) => Some(JsonValue::Bool(value)),
-            Some(value) => {
-                Some(crate::domain::bounded_string(&value, 0, 200, &path.key("choice"))?.encode())
-            }
-        };
+        let choice = object
+            .optional::<JsonValue>("choice")?
+            .map(|value| audited_choice(&value, &path.key("choice")))
+            .transpose()?;
+        let choices = object
+            .optional::<Vec<JsonValue>>("choices")?
+            .map(|values| {
+                values
+                    .iter()
+                    .map(|value| audited_choice(value, &path.key("choices")))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        let grades = object.optional::<Vec<crate::guardrail::Confidence>>("grades")?;
+        if choices.as_ref().is_some_and(|items| items.len() > 32)
+            || grades.as_ref().is_some_and(|items| items.len() > 32)
+        {
+            return Err(path.error(DecodeErrorKind::Expected("at most 32 audited options")));
+        }
         Ok(Self {
             name: crate::domain::bounded_string(
                 &object.field::<JsonValue>("name")?,
@@ -1847,6 +1882,10 @@ impl DomainDecode for AuditedAnswer {
             choice,
             score: object.optional("score")?,
             length: object.optional("length")?,
+            numeric_score: object.optional("numericScore")?,
+            choices,
+            grades,
+            count: object.optional("count")?,
         })
     }
 }
@@ -1860,6 +1899,10 @@ impl DomainEncode for AuditedAnswer {
             .optional("choice", &self.choice)
             .optional("score", &self.score)
             .optional("length", &self.length)
+            .optional("numericScore", &self.numeric_score)
+            .optional("choices", &self.choices)
+            .optional("grades", &self.grades)
+            .optional("count", &self.count)
             .finish()
     }
 }

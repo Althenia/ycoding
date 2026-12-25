@@ -459,7 +459,7 @@ fn relay(app: &App) -> String {
         .to_owned()
 }
 
-fn settings_url(capability: &str) -> &'static str {
+pub(crate) fn settings_url(capability: &str) -> &'static str {
     match capability {
         "screenRecording" => {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
@@ -698,6 +698,10 @@ fn machine_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
             relay(app)
         )));
     }
+    page.body.push(Body::Gap);
+    page.body.push(Body::Heading("Related pages"));
+    page.choice(Row::Run(Command::Machines), at, "Machine manager", "›");
+    page.choice(Row::Run(Command::Status), at, "Runtime diagnostics", "›");
 }
 
 fn privacy_page(app: &App, controls: &Controls, page: &mut Page<'_>) {

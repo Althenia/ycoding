@@ -1,7 +1,7 @@
 use super::{Local, antigravity, compaction::Helper, publish};
 use crate::{
     session::{
-        cache_diagnostics,
+        cache_diagnostics, compaction_gate, context_pressure,
         helper_generation::{Generate, Generation, Request, units},
         projector, prompt_cache, provider_request, usage,
         usage_attribution::Attribution,
@@ -12,8 +12,7 @@ use futures_util::FutureExt;
 use std::{collections::BTreeMap, sync::Arc};
 use ycoding_ai::llm;
 use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonValue, ObjectEncoder, permission, session, session_message,
-    token_usage,
+    DomainDecode, DomainEncode, JsonValue, ObjectEncoder, session, session_message, token_usage,
 };
 
 pub(super) struct StreamInput<'a> {
@@ -21,10 +20,10 @@ pub(super) struct StreamInput<'a> {
     pub session: &'a session::Id,
     pub source: &'static str,
     pub agent: &'a ycoding_schema::agent::Id,
-    pub permissions: &'a [permission::Rule],
     pub system: &'a str,
     pub prompt: String,
     pub cancellation: Option<&'a Cancellation>,
+    pub deadline: Option<std::time::Instant>,
     pub character_limit: Option<usize>,
     pub require_stop: bool,
     pub attribution: Attribution,
@@ -62,7 +61,15 @@ impl Local {
         );
         request.system = vec![input.system.into()];
         request.messages = vec![llm::Message::user(input.prompt)];
-        request.generation.max_tokens = request.model.defaults.output_limit;
+        request.generation.max_tokens = request.model.unset_output_tokens();
+        let input_tokens = compaction_gate::estimated_provider_input_tokens(&request);
+        if helper.context_window > 0
+            && input_tokens
+                >= helper.context_window - services.compaction.context_safety_margin_tokens
+        {
+            return None;
+        }
+        request.fit_output(input_tokens).ok()?;
         let provider = request.model.provider.0.clone();
         let begin = provider_request::Begin {
             session: session.clone(),
@@ -81,9 +88,6 @@ impl Local {
                 provider_id: provider.clone(),
                 model_id: helper.selection.id.clone(),
                 account_identity_digest: helper.account_identity.as_deref(),
-                permissions: input.permissions,
-                system: &request.system,
-                tools: &request.tools,
             }),
             system_digest: prompt_cache::system_digest(&request.system),
             tool_digest: prompt_cache::tool_digest(&request.tools),
@@ -102,6 +106,9 @@ impl Local {
         request.provider_options = Some(cache.provider_options);
         if let Some(policy) = cache.cache {
             request.cache = policy;
+        }
+        if matches!(input.source, "goal" | "prompt") {
+            prompt_cache::without_writes(&mut request);
         }
         let pending = services
             .store
@@ -129,59 +136,71 @@ impl Local {
             Arc::new(move || clock.nanos()),
         );
         meter.waiting(services.clock.nanos());
-        let opened = match input.cancellation {
-            Some(cancellation) => futures_util::select_biased! {
-                _ = cancellation.cancelled().fuse() => None,
-                opened = services.executor.stream(&request).fuse() => Some(opened),
-            },
-            None => Some(services.executor.stream(&request).await),
-        };
-        match opened {
-            None => streamed.cancelled = true,
-            Some(Err(_)) => streamed.failed = true,
-            Some(Ok(mut stream)) => loop {
-                let next = match input.cancellation {
-                    Some(cancellation) => futures_util::select_biased! {
-                        _ = cancellation.cancelled().fuse() => {
-                            streamed.cancelled = true;
+        let reading = async {
+            let opened = match input.cancellation {
+                Some(cancellation) => futures_util::select_biased! {
+                    _ = cancellation.cancelled().fuse() => None,
+                    opened = services.executor.stream(&request).fuse() => Some(opened),
+                },
+                None => Some(services.executor.stream(&request).await),
+            };
+            match opened {
+                None => streamed.cancelled = true,
+                Some(Err(_)) => streamed.failed = true,
+                Some(Ok(mut stream)) => loop {
+                    let next = match input.cancellation {
+                        Some(cancellation) => futures_util::select_biased! {
+                            _ = cancellation.cancelled().fuse() => {
+                                streamed.cancelled = true;
+                                break;
+                            }
+                            next = stream.next().fuse() => next,
+                        },
+                        None => stream.next().await,
+                    };
+                    if let Ok(Some(event)) = &next {
+                        meter.observe(event, services.clock.nanos());
+                    }
+                    match next {
+                        Ok(Some(llm::Event::TextDelta(delta))) => {
+                            let text = delta.text.to_utf8().unwrap_or_default();
+                            length += units(&text).len();
+                            if input.character_limit.is_some_and(|limit| length > limit) {
+                                streamed.failed = true;
+                            }
+                            if !streamed.failed {
+                                streamed.text.push_str(&text);
+                            }
+                        }
+                        Ok(Some(llm::Event::ProviderError { .. })) => streamed.failed = true,
+                        Ok(Some(llm::Event::StepFinish {
+                            finish: settled, ..
+                        })) => finishes.push(settled),
+                        Ok(Some(llm::Event::Finish(settled))) => {
+                            streamed.settled = true;
+                            if input.require_stop && settled.reason != llm::FinishReason::Stop {
+                                streamed.failed = true;
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(_) => {
+                            streamed.failed = true;
                             break;
                         }
-                        next = stream.next().fuse() => next,
-                    },
-                    None => stream.next().await,
-                };
-                if let Ok(Some(event)) = &next {
-                    meter.observe(event, services.clock.nanos());
-                }
-                match next {
-                    Ok(Some(llm::Event::TextDelta(delta))) => {
-                        let text = delta.text.to_utf8().unwrap_or_default();
-                        length += units(&text).len();
-                        if input.character_limit.is_some_and(|limit| length > limit) {
-                            streamed.failed = true;
-                        }
-                        if !streamed.failed {
-                            streamed.text.push_str(&text);
-                        }
                     }
-                    Ok(Some(llm::Event::ProviderError { .. })) => streamed.failed = true,
-                    Ok(Some(llm::Event::StepFinish {
-                        finish: settled, ..
-                    })) => finishes.push(settled),
-                    Ok(Some(llm::Event::Finish(settled))) => {
-                        streamed.settled = true;
-                        if input.require_stop && settled.reason != llm::FinishReason::Stop {
-                            streamed.failed = true;
-                        }
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(_) => {
-                        streamed.failed = true;
-                        break;
-                    }
-                }
-            },
+                },
+            }
+        };
+        let ended = match input.deadline {
+            Some(deadline) => crate::exec::timeout_at(deadline, reading).await.is_ok(),
+            None => {
+                reading.await;
+                true
+            }
+        };
+        if !ended && !streamed.settled {
+            streamed.failed = true;
         }
         let outcome = if streamed.cancelled {
             super::super::generation_meter::Outcome::Cancelled
@@ -194,6 +213,7 @@ impl Local {
         let mut totals = [0.0; 5];
         let mut cost = None;
         let mut cache_read_reported = false;
+        let mut cache_write_reported = false;
         for finish in &finishes {
             let reported = finish.usage.as_ref();
             let tokens = usage::tokens(reported);
@@ -223,12 +243,13 @@ impl Local {
             {
                 cost = Some(cost.unwrap_or(0.0) + priced);
             }
-            cache_read_reported |= cache_diagnostics::reported(
+            let explicit = cache_diagnostics::reported(
                 &request.model.route.id,
                 request.model.provider.0.as_str().unwrap_or_default(),
                 reported,
-            )
-            .read;
+            );
+            cache_read_reported |= explicit.read;
+            cache_write_reported |= explicit.write;
         }
         let usage_reported = !finishes.is_empty()
             && finishes
@@ -281,6 +302,7 @@ impl Local {
                 continuation: "full",
                 attempts: 1,
                 cache_read_reported: (!finishes.is_empty()).then_some(cache_read_reported),
+                cache_write_reported: (!finishes.is_empty()).then_some(cache_write_reported),
                 usage_reported,
                 timing: meter.recorded_timing(services.store.telemetry_enabled().ok()?),
                 cost,
@@ -393,7 +415,10 @@ impl Local {
             selection: selected,
             costs: resolution.resolved.info.cost.clone(),
             account_identity: resolution.account_identity,
-            context_window: resolution.resolved.info.limit.context.get(),
+            context_window: context_pressure::effective_input_window(
+                &resolution.resolved.info,
+                self.0.services.compaction.output_reserve_tokens(None),
+            ),
             binding: resolution.binding,
         })
     }
@@ -446,7 +471,6 @@ impl Local {
                 session: &request.session.id,
                 source: request.source,
                 agent: &request.agent.id,
-                permissions: &request.agent.permissions,
                 system: &request
                     .agent
                     .system
@@ -455,6 +479,7 @@ impl Local {
                     .unwrap_or_default(),
                 prompt: request.user,
                 cancellation: Some(request.cancellation),
+                deadline: None,
                 character_limit: Some(request.character_limit),
                 require_stop: request.role != crate::tools::policy::helper::Role::Goal,
                 attribution: request.attribution,

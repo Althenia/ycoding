@@ -119,7 +119,7 @@
 .op-page__detail .team-ops__info-row { grid-template-columns: max-content minmax(0,1fr); gap: 10px; }
 .op-page__detail .team-ops__info dd { font-family: inherit; }
 .op-page__detail .team-ops__inline-link { max-inline-size: 100%; text-decoration: none; white-space: normal; text-align: end; overflow-wrap: anywhere; }
-.op-page__detail .team-ops__steer { border-radius: 14px; background: var(--yc-plane-hover); border-color: var(--ops-line); }
+.op-page__detail .team-ops__steer { border-radius: 14px; background: var(--yc-plane-sheet); border-color: var(--ops-line); }
 .op-page__detail .team-ops__steer input { font: 450 var(--yc-size-sm)/1.45 var(--ops-font); }
 .op-page__detail .team-ops__steer button { min-inline-size: 32px; border-radius: 50%; background: var(--yc-accent-solid); color: var(--yc-on-accent); padding: 0; }
 .team-ops__output-heading { display:flex; align-items:center; justify-content:space-between; gap:var(--yc-space-2); flex-wrap:wrap; }
@@ -132,7 +132,6 @@
 .op-page__detail .team-ops__detail-identity h3, .team-ops__undo button { overflow-wrap:anywhere; }
 .op-page__detail .team-ops__avatar { inline-size:34px; block-size:34px; }
 .op-page__detail .team-ops__ctrl .team-view__button--danger svg { fill:currentColor; }
-.op-page__detail .team-ops__steer { position:sticky; inset-block-end:0; background:var(--yc-plane-sheet); }
 .op-page__detail .team-ops__avatar-dot { inset-block-end:-1px; inset-inline-end:-1px; }
 @container (min-width: 780px) {
   .op-page--with-detail .op-page__body { grid-template-columns: minmax(0,1fr) min(358px,45%); }

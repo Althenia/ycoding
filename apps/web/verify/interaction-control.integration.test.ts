@@ -63,7 +63,7 @@ async function open(width: number) {
   return page
 }
 
-test("Interaction row is hidden when unavailable or errored and adds no offset above chat", async () => {
+test("Interaction row is hidden when unavailable, keeps only Stop for an announced grant it cannot read", async () => {
   const baseline = await browser!.openPage()
   let baselineTop: unknown = 0
   try {
@@ -83,10 +83,9 @@ test("Interaction row is hidden when unavailable or errored and adds no offset a
     expect(await page.evaluate(`document.querySelector('.workspace__scroll').getBoundingClientRect().top`)).toBe(baselineTop)
 
     await page.evaluate(`interactionFixture.change({ invalid: true, generation: ${JSON.stringify(first)} })`)
-    await wait(page, `requestLog.filter(call => call.operation === 'session.interaction.status').length >= 2 && document.querySelector(${JSON.stringify(status)}) === null`)
-    expect(await page.evaluate(`document.body.textContent.includes('Interaction status unavailable')`)).toBe(false)
-    await settledTop(page)
-    expect(await page.evaluate(`document.querySelector('.workspace__scroll').getBoundingClientRect().top`)).toBe(baselineTop)
+    await wait(page, `requestLog.filter(call => call.operation === 'session.interaction.status').length >= 2 && document.querySelector('button[aria-label="Stop control"]') !== null`)
+    expect(await page.evaluate(labels)).toEqual(["Stop control", "Refresh interaction status"])
+    expect(await page.evaluate(`document.querySelector(${JSON.stringify(status)}).textContent`)).toContain("Interaction status unavailable")
 
     const beforeRefresh = await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.status').length`)
     await click(page, `button[aria-label="Open command palette"]`)
@@ -103,7 +102,7 @@ test("Interaction status distinguishes pending and stops pending consent once", 
     expect(await page.evaluate(`document.querySelector(${JSON.stringify(status)})`)).toBeNull()
     await page.evaluate(`interactionFixture.change({ state: 'pending', platform: 'chrome', generation: ${JSON.stringify(first)} })`)
     await wait(page, text(status, "Chrome control · Awaiting local approval"))
-    expect(await page.evaluate(`Array.from(document.querySelector(${JSON.stringify(status)}).querySelectorAll('button'), button => button.getAttribute('aria-label'))`)).toEqual(["Stop control"])
+    expect(await page.evaluate(`Array.from(document.querySelector(${JSON.stringify(status)}).querySelectorAll('button'), button => button.getAttribute('aria-label') ?? button.textContent.trim())`)).toEqual(["Stop control"])
     await page.evaluate(`const stop = document.querySelector(${JSON.stringify(stop)}); stop.click(); stop.click()`)
     await wait(page, text(status, "Cleanup pending"))
     expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.stop').map(call => call.input)`)).toEqual([{ generation: first }])
@@ -319,7 +318,7 @@ test("Interaction PiP has no fallback when the browser API is unsupported", asyn
     await page.navigate(`${origin}/verify/remote.html?interaction=1`)
     await revealPiPFrame(page)
     expect(await page.evaluate(`document.querySelector(${JSON.stringify(detach)})`)).toBeNull()
-    expect(await page.evaluate(`${interactionCalls}.map(call => call.operation).filter(operation => operation !== 'session.interaction.status')`)).toEqual(["session.interaction.preview"])
+    expect(await page.evaluate(`${interactionCalls}.map(call => call.operation).filter(operation => !['session.interaction.status', 'session.interaction.detail', 'session.interaction.capabilities'].includes(operation))`)).toEqual(["session.interaction.preview"])
   } finally { await page.close() }
 }, 30_000)
 
@@ -330,7 +329,7 @@ const attended = (state: "active" | "paused", extra: Record<string, unknown> = {
 })
 const correction = `input[aria-label="Correction"]`
 const controlCalls = `requestLog.filter(call => call.operation === 'session.interaction.control').map(call => call.input)`
-const labels = `Array.from(document.querySelector(${JSON.stringify(status)}).querySelectorAll('button'), button => button.getAttribute('aria-label'))`
+const labels = `Array.from(document.querySelector(${JSON.stringify(status)}).querySelectorAll('button'), button => button.getAttribute('aria-label') ?? button.textContent.trim())`
 
 test("Live control names the controlled machine, mode, step and verified outcome without a screen feed", async () => {
   const page = await open(1440)
@@ -464,7 +463,7 @@ test("Interaction pen draws, undoes, clears and puts itself away on the authoriz
     await realClick(page, `button[aria-label="Draw on preview"]`)
     await drag(page, ink, [0.3, 0.3], [0.6, 0.6])
     expect(await page.evaluate(paths)).toBe(1)
-    expect(await page.evaluate(`requestLog.filter(call => call.operation !== 'session.interaction.status' && call.operation !== 'session.interaction.preview' && call.operation.startsWith('session.interaction.')).length`)).toBe(0)
+    expect(await page.evaluate(`requestLog.filter(call => !['session.interaction.status', 'session.interaction.preview', 'session.interaction.detail', 'session.interaction.capabilities'].includes(call.operation) && call.operation.startsWith('session.interaction.')).length`)).toBe(0)
     await page.evaluate(`interactionFixture.change({ state: 'paused', platform: 'chrome', label: 'Synthetic tab', generation: ${JSON.stringify(first)}, reason: 'user_takeover' })`)
     await wait(page, `document.querySelector(${JSON.stringify(ink)}) === null`)
   } finally { await page.close() }
@@ -526,7 +525,7 @@ test("Live control Pause and Stop action keep the grant and are distinct from St
     await wait(page, `document.querySelector('button[aria-label="Pause control"]') !== null`)
     await click(page, `button[aria-label="Pause control"]`)
     await wait(page, text(status, "macOS control paused · Selected macOS window · Work with me · Stepped back"))
-    expect(await page.evaluate(labels)).toEqual(["Resume interaction", "Stop action", "Stop control", "Send correction"])
+    expect(await page.evaluate(labels)).toEqual(["Mac setup", "Resume interaction", "Stop action", "Stop control", "Send correction"])
     await click(page, `button[aria-label="Stop action"]`)
     await wait(page, `${controlCalls}.length === 2`)
     expect(await page.evaluate(controlCalls)).toEqual([{ generation: first, action: "pause" }, { generation: first, action: "stop_action" }])

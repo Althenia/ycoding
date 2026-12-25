@@ -69,6 +69,13 @@ pub(crate) async fn authorize(
             .query
             .location
             .is_some(),
+        "mcp.resource.catalog" => {
+            decode_compatible::<v5::McpResourceCatalogRequest>(&request.payload)
+                .map_err(|_| Failure::Invalid("Invalid MCP request".into()))?
+                .query
+                .location
+                .is_some()
+        }
         "mcp.add" => decode_compatible::<v5::McpAddRequest>(&request.payload)
             .map_err(|_| Failure::Invalid("Invalid MCP request".into()))?
             .query

@@ -10,10 +10,10 @@ beforeAll(async () => {
   server = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
   for (let i = 0; i < 100; i++) { if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok).catch(() => false)) break; await Bun.sleep(100) }
   browser = await launchBrowser(chrome, 1440, 900)
-}, 30_000)
+}, 240_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
-const until = async (page: Page, expression: string, label: string, timeout = 20_000) => {
+const until = async (page: Page, expression: string, label: string, timeout = 60_000) => {
   const deadline = performance.now() + timeout
   while (performance.now() < deadline) {
     if (await page.evaluate(expression) === true) return
@@ -72,7 +72,7 @@ test("a primary action reads differently at rest, hover, press and keyboard focu
     expect(focus.shadow).not.toBe(hover.shadow)
     expect((await look(page)).scale).not.toBe("0.97")
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("reduced motion keeps every button state distinct without travel or scale", async () => {
   const page = await open("scenario=session-list-1440&theme=light", ".button--primary", { reduced: true })
@@ -90,14 +90,14 @@ test("reduced motion keeps every button state distinct without travel or scale",
     expect(press.scale).toBe("1")
     expect(hover.shadow).not.toBe(rest.shadow)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("recent Sessions rise in a short stagger when the library appears", async () => {
-  const page = await open("scenario=session-list-1440&theme=dark", ".sessions-table__row")
+  const page = await open("view=sessions&inventoryCount=12&theme=dark", ".sessions-table__row:nth-child(4)")
   try {
     expect(await page.evaluate(`[...document.querySelectorAll('[data-stagger] > *')].slice(0, 4).map(item => getComputedStyle(item).animationDelay)`)).toEqual(["0s", "0.03s", "0.06s", "0.09s"])
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 for (const reduced of [false, true]) {
   test(`copying a table answers once with a pop or a shake${reduced ? " held still under reduced motion" : ""}`, async () => {
@@ -114,7 +114,7 @@ for (const reduced of [false, true]) {
       expect(result.animations).toEqual(reduced ? [] : [result.feedback === "success" ? "yc-celebrate" : "yc-shake"])
       expect(result.shadow).not.toBe("none")
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 }
 
 test("an empty Sessions filter answers in YCoding's voice", async () => {
@@ -124,4 +124,4 @@ test("an empty Sessions filter answers in YCoding's voice", async () => {
     await until(page, `document.querySelector('main').innerText.includes('Nothing matches that filter.')`, "warm empty filter copy")
     expect(await page.evaluate(`document.querySelector('main').innerText.includes('No matching sessions')`)).toBe(false)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)

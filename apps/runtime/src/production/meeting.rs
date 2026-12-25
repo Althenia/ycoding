@@ -15,7 +15,7 @@ use ycoding_core::{
         participant::Coordinator,
         runtime::SessionFactory,
         service::{MeetingService, ServiceOptions, saved_config},
-        store::MeetingDatabase,
+        store::{CaptureMeeting, MeetingDatabase},
         transcription::create_live_provider,
     },
     platform::{git, project_identity},
@@ -87,6 +87,7 @@ pub(crate) struct LocationMeeting {
     configuration: Arc<Configuration>,
     meeting: Mutex<MeetingSettings>,
     started: Mutex<Option<StartedHandles>>,
+    history: Arc<async_lock::Mutex<()>>,
 }
 
 pub(super) struct Attached {
@@ -190,6 +191,7 @@ impl Meetings {
                 configuration: target.configuration.clone(),
                 meeting: Mutex::new(target.meeting.clone()),
                 started: Mutex::new(None),
+                history: Arc::default(),
             }),
         };
         if !self.inner.enabled {
@@ -321,6 +323,10 @@ impl LocationMeeting {
             .clone()
     }
 
+    pub async fn history_guard(&self) -> async_lock::MutexGuardArc<()> {
+        self.history.lock_arc().await
+    }
+
     pub fn history_database(&self) -> Result<Option<MeetingDatabase>, String> {
         if let Some(started) = self
             .started
@@ -339,6 +345,48 @@ impl LocationMeeting {
             .map_err(|error| error.to_string())
     }
 
+    pub async fn capture_meeting(
+        &self,
+        id: Option<String>,
+    ) -> Result<Option<CaptureMeeting>, String> {
+        let _history = self.history_guard().await;
+        let _entries = self.inner.entries.lock().await;
+        let started = self
+            .started
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|started| started.runtime.clone());
+        let path = self.meeting_dir.join("meetings.redb");
+        let (database, found) = exec::spawn_blocking(move || {
+            if let Some(runtime) = started {
+                let found = runtime
+                    .capture_meeting(id.as_deref())
+                    .map_err(|error| error.0);
+                return (None, found);
+            }
+            if !path.is_file() {
+                return (None, Ok(None));
+            }
+            let database = match MeetingDatabase::open(&path) {
+                Ok(database) => database,
+                Err(error) => return (None, Err(error.0)),
+            };
+            let found = match &id {
+                Some(id) => database.capture_meeting(id, false, None),
+                None => database.running_capture(false, None),
+            }
+            .map_err(|error| error.0);
+            (Some(database), found)
+        })
+        .await
+        .map_err(|_| "Meeting history task failed".to_owned())?;
+        if let Some(database) = database {
+            database.close().await.map_err(|error| error.0)?;
+        }
+        found
+    }
+
     pub async fn start(&self) -> Result<Arc<Coordinator>, String> {
         let settings = self.settings().await;
         if let Some(issue) = settings.setup_issue() {
@@ -347,6 +395,7 @@ impl LocationMeeting {
         if let Some(coordinator) = self.coordinator() {
             return Ok(coordinator);
         }
+        let _history = self.history_guard().await;
         let mut entries = self.inner.entries.lock().await;
         let entries = entries
             .as_mut()

@@ -243,6 +243,10 @@ fn put(store: &Store, rows: Vec<Incident>) {
     }
 }
 
+fn none_waiting(_: model_incident::Retry) -> std::future::Ready<bool> {
+    std::future::ready(false)
+}
+
 fn gpt() -> ModelKey {
     ModelKey {
         provider: provider::Id(s("openai")),
@@ -954,7 +958,10 @@ async fn recent_lists_one_model_newest_first_with_identifier_only_items() {
         agent: agent.map(s),
         limit,
     };
-    let recent = service.recent(input(None, None)).await.unwrap();
+    let recent = service
+        .recent(input(None, None), none_waiting)
+        .await
+        .unwrap();
     assert_eq!(recent.items.len(), 20);
     let ids = recent
         .items
@@ -982,14 +989,17 @@ async fn recent_lists_one_model_newest_first_with_identifier_only_items() {
     assert!(first.decided_by.is_none());
     assert_eq!(
         service
-            .recent(input(None, Some(50)))
+            .recent(input(None, Some(50)), none_waiting)
             .await
             .unwrap()
             .items
             .len(),
         31
     );
-    let plan = service.recent(input(Some("plan"), Some(3))).await.unwrap();
+    let plan = service
+        .recent(input(Some("plan"), Some(3)), none_waiting)
+        .await
+        .unwrap();
     assert_eq!(
         plan.items
             .iter()
@@ -1000,12 +1010,77 @@ async fn recent_lists_one_model_newest_first_with_identifier_only_items() {
     for limit in [0, 51] {
         assert!(
             matches!(
-                service.recent(input(None, Some(limit))).await,
+                service.recent(input(None, Some(limit)), none_waiting).await,
                 Err(Error::InvalidInput(_))
             ),
             "{limit}"
         );
     }
+}
+
+#[compio::test]
+async fn only_a_waiting_escalation_names_a_retry_target() {
+    let store = store();
+    put(
+        &store,
+        vec![
+            row(
+                "inc_wait",
+                "guardrail-escalated",
+                40,
+                "grq_wait",
+                &["custom"],
+            ),
+            row(
+                "inc_done",
+                "guardrail-escalated",
+                30,
+                "grq_done",
+                &["custom"],
+            ),
+            row("inc_no", "guardrail-rejected", 20, "grq_wait", &["custom"]),
+            row("inc_fall", "fallback", 10, "", &[]),
+        ],
+    );
+    let asked = std::sync::Mutex::new(Vec::new());
+    let recent = Service::new(store.client())
+        .recent(
+            RecentInput {
+                provider: provider::Id(s("openai")),
+                model: s("gpt"),
+                agent: None,
+                limit: None,
+            },
+            |target| {
+                asked.lock().unwrap().push(target.request_id.clone());
+                std::future::ready(target.request_id == request_id("grq_wait"))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recent
+            .items
+            .iter()
+            .map(|item| (item.id.0.as_str().unwrap(), item.retry.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "inc_wait",
+                Some(model_incident::Retry {
+                    session_id: session::Id::new("ses_one").unwrap(),
+                    request_id: request_id("grq_wait"),
+                })
+            ),
+            ("inc_done", None),
+            ("inc_no", None),
+            ("inc_fall", None),
+        ]
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [request_id("grq_wait"), request_id("grq_done")]
+    );
 }
 
 #[compio::test]

@@ -117,6 +117,13 @@ pub(crate) fn policy_intent(
                     .as_ref()
                     .is_some_and(|goal| &goal.0 == text && &goal.1 == status)
         }
+        crate::ui::SessionManage::CompleteGoal { text, status } => {
+            status == "active"
+                && policy
+                    .goal
+                    .as_ref()
+                    .is_some_and(|goal| &goal.0 == text && &goal.1 == status)
+        }
         crate::ui::SessionManage::SaveAutonomyDefault {
             category, previous, ..
         } => context
@@ -160,6 +167,7 @@ pub enum Query {
     Shell { id: String, cursor: Option<u64> },
     Changes,
     Context,
+    Compactions(Vec<String>),
     Accounting(Account),
     ChildContext(String),
     DockProjects(crate::usage::LedgerRange),
@@ -213,6 +221,7 @@ pub struct Snapshot {
     pub shell: Read<ShellOutput>,
     pub changes: Read<Changes>,
     pub context: Read<Context>,
+    pub(crate) compactions: CompactionPages,
     pub(crate) child_context: Option<(String, Read<ChildContext>)>,
     pub(crate) projects: Option<(
         crate::usage::LedgerRange,
@@ -260,6 +269,7 @@ impl Snapshot {
             shell: Read::Unavailable,
             changes: Read::Unavailable,
             context: Read::Unavailable,
+            compactions: CompactionPages::default(),
             child_context: None,
             projects: None,
             accounting: Default::default(),
@@ -276,6 +286,7 @@ impl Snapshot {
                 *self = Self::new(owner);
                 return;
             }
+            self.compactions = CompactionPages::default();
             self.child_context = None;
             self.projects = None;
             self.owner = owner;
@@ -378,11 +389,12 @@ pub struct Section {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Context {
+    pub completes_goal: bool,
     pub policy: Result<SessionPolicy, String>,
     pub defaults: Result<crate::ui::AutonomyModes, String>,
     pub guardrails: Result<GuardrailHistory, String>,
     pub tasks: Result<Vec<Todo>, String>,
-    pub compactions: Result<Vec<Compaction>, String>,
+    pub compactions: Result<Compactions, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -413,6 +425,40 @@ impl Todo {
         } else {
             format!("Session tasks · {done} of {} done", tasks.len())
         }
+    }
+}
+
+/// One page of recorded compactions, oldest first.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Compactions {
+    pub jobs: Vec<Compaction>,
+    pub older: Option<String>,
+    pub completed: u64,
+    pub completed_elsewhere: u64,
+    /// What the whole stored history amounts to, on the newest page only.
+    pub original: Option<String>,
+}
+
+/// The older page shown in place of the newest one. `places` leads back, one entry for each page
+/// opened, and `asked` is where the running or failed read goes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CompactionPages {
+    pub places: Vec<String>,
+    pub page: Option<Compactions>,
+    pub asked: Option<Vec<String>>,
+    pub error: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl CompactionPages {
+    pub(crate) fn older(&self, newest: &Compactions) -> Option<Vec<String>> {
+        let place = self.page.as_ref().unwrap_or(newest).older.clone()?;
+        Some(self.places.iter().cloned().chain([place]).collect())
+    }
+
+    pub(crate) fn newer(&self) -> Option<Vec<String>> {
+        let (_, places) = self.places.split_last()?;
+        Some(places.to_vec())
     }
 }
 
@@ -917,6 +963,7 @@ pub struct RetainedMessage {
 pub struct ContextTranscript {
     pub retained: Vec<RetainedMessage>,
     pub cache: Option<StepCache>,
+    pub summarized: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -929,6 +976,24 @@ pub struct StepCache {
     pub read_reported: bool,
     pub write_reported: bool,
     pub hit_tenths: Option<u16>,
+}
+
+/// The newest loaded message whose tool output the current summary replaces in the model context.
+pub(crate) fn summarized(items: &[serde_json::Value]) -> Option<String> {
+    let index = items.iter().rposition(|item| {
+        item["type"] == "compaction" && matches!(item["status"].as_str(), None | Some("completed"))
+    })?;
+    let covered = match items[index]["boundary"]["messageID"].as_str() {
+        Some(boundary) => &items[..=items.iter().position(|item| item["id"] == boundary)?],
+        None => &items[..index],
+    };
+    covered.iter().rfind(|item| {
+        item["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool"))
+    })?["id"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 pub(crate) fn retained_messages(items: &[serde_json::Value]) -> Vec<RetainedMessage> {
@@ -1403,6 +1468,7 @@ mod tests {
             .slot(),
             Query::Changes.slot(),
             Query::Context.slot(),
+            Query::Compactions(vec![]).slot(),
             Query::Bridges.slot(),
             child.slot(),
             projects.slot(),
@@ -1577,11 +1643,12 @@ mod tests {
         let older = json!({"revision":4,"mode":"normal","permissions":"manual","guardrails":"manual","answers":"manual",
             "effective":{"permissions":"manual","guardrails":"manual","answers":"manual","deferred":false}});
         data.finish(Output::Context(Ok(Context {
+            completes_goal: true,
             policy: Ok(SessionPolicy::reported(&older).unwrap()),
             defaults: Err(String::new()),
             guardrails: Err(String::new()),
             tasks: Ok(vec![]),
-            compactions: Ok(vec![]),
+            compactions: Ok(Compactions::default()),
         })));
         let Read::Ready(context) = &data.context else {
             panic!("Context missing")
@@ -1750,6 +1817,7 @@ mod tests {
         };
         assert_eq!(turn.label(1), "Turn 1 · User");
         turn.files.push(FileChange {
+            latest_only: false,
             path: "book/Illustrated guide cover and inside panel captions".into(),
             patch: String::new(),
             additions: 0,
@@ -1827,8 +1895,8 @@ mod tests {
                     "session.compaction.list" => json!({"data":{
                         "data":[{"jobID":"cmp_synthetic","trigger":"mandatory","status":"failed",
                             "created":1765900000000_u64,"code":"provider_failed"}],
-                        "truncated":false,"completedBefore":1765900200000_u64,
-                        "completedCount":0,"totalSavedTokens":0
+                        "truncated":false,"completedBefore":3,
+                        "completedCount":3,"totalSavedTokens":0
                     }}),
                     _ => return Err(crate::client::ClientError::Unavailable),
                 };
@@ -1887,6 +1955,152 @@ mod tests {
         }
     }
 
+    #[compio::test]
+    async fn every_one_of_2350_compactions_is_reached_page_by_page_and_back() {
+        use serde_json::json;
+        use workspace_support::{Script, get, json_domain, operation, request_data, success};
+        use ycoding_protocol::{domain_json, v5};
+        const TOTAL: usize = 2_350;
+        let refusal = |request: v5::Request, name: &str, message: &str| {
+            let type_name = format!("ycoding.v5.{name}");
+            let mut fields = json!({"_tag":name,"message":message});
+            if name == "InvalidRequestError" {
+                fields["kind"] = json!("Body");
+            }
+            v5::Result {
+                request_id: request.request_id.clone(),
+                operation_id: request.operation_id,
+                settlement: operation(&request).settlement,
+                outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                    payload: domain_json::encode(&type_name, &json_domain(fields), 1024).unwrap(),
+                    type_name,
+                })),
+            }
+        };
+        let gone = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refused = gone.clone();
+        let read_from = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(TOTAL));
+        let served = read_from.clone();
+        let mut script = Script::new(move |request| {
+            let refused = refused.clone();
+            let served = served.clone();
+            Box::pin(async move {
+                assert_eq!(
+                    operation(&request).diagnostic_name.as_str(),
+                    "session.compaction.list"
+                );
+                let sent = request_data(&request);
+                let query = crate::workspace::from_domain(get(&sent, "query").clone());
+                assert_eq!(query["limit"].as_f64(), Some(100.0));
+                let left = refused.load(std::sync::atomic::Ordering::Relaxed);
+                if left > 0 {
+                    refused.store(left - 1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(if left == 2 {
+                        refusal(request, "InvalidRequestError", "cursor is invalid")
+                    } else {
+                        refusal(request, "ServiceUnavailableError", "busy")
+                    });
+                }
+                let end = query["before"]
+                    .as_str()
+                    .map_or(TOTAL, |place| place.parse().unwrap());
+                let start = end.saturating_sub(100);
+                served.store(start, std::sync::atomic::Ordering::Relaxed);
+                let metrics = json!({"excludedMessages":1,"excludedParts":0,
+                    "inputTokens":100,"retainedTokens":40});
+                let jobs = (start..end)
+                    .map(|at| {
+                        json!({"jobID":format!("cmp_{at}"),"trigger":"mandatory",
+                            "status":"completed","created":at,"metrics":metrics})
+                    })
+                    .collect::<Vec<_>>();
+                let mut data = json!({"data":jobs,"truncated":start > 0,
+                    "completedBefore":TOTAL - (end - start),"completedCount":TOTAL,
+                    "totalSavedTokens":60 * TOTAL});
+                if start > 0 {
+                    data["older"] = json!(start.to_string());
+                }
+                if query["original"] == true {
+                    data["original"] = json!({"messages":9,"estimatedTokens":90,
+                        "earliestMessageID":"msg_first","complete":true});
+                }
+                Ok(success(request, json!({"data":data})))
+            })
+        });
+        std::sync::Arc::get_mut(&mut script)
+            .unwrap()
+            .matching_contract = true;
+        let workspace = crate::workspace::Workspace::default();
+        workspace.connect(2, script).unwrap();
+        let owner = Owner {
+            revision: 2,
+            generation: 1,
+            session: "ses_synthetic".into(),
+        };
+        let mut snapshot = Snapshot::new(owner.clone());
+        snapshot.context = Read::Ready(Context {
+            completes_goal: true,
+            policy: Err("not reported".into()),
+            defaults: Err("not reported".into()),
+            guardrails: Err("not reported".into()),
+            tasks: Ok(vec![]),
+            compactions: Err("not read".into()),
+        });
+        let newest = |snapshot: &Snapshot| {
+            let Read::Ready(context) = &snapshot.context else {
+                panic!("Context is gone")
+            };
+            context.compactions.clone().unwrap()
+        };
+        let first = || read_from.load(std::sync::atomic::Ordering::Relaxed);
+        let step = async |snapshot: &mut Snapshot, places: Vec<String>| {
+            let request = Request {
+                owner: owner.clone(),
+                query: Query::Compactions(places),
+            };
+            assert!(snapshot.begin(&request.query));
+            assert!(!snapshot.begin(&request.query));
+            let output = read(&workspace, &request, snapshot, vec![]).await;
+            snapshot.finish(output);
+        };
+        step(&mut snapshot, vec![]).await;
+        assert!(
+            newest(&snapshot)
+                .original
+                .unwrap()
+                .starts_with("Whole history: 9 messages")
+        );
+        let mut seen = newest(&snapshot).jobs.len();
+        let mut firsts = vec![first()];
+        while let Some(places) = snapshot.compactions.older(&newest(&snapshot)) {
+            step(&mut snapshot, places).await;
+            let page = snapshot.compactions.page.as_ref().unwrap();
+            assert_eq!(page.completed_elsewhere + page.jobs.len() as u64, 2_350);
+            seen += page.jobs.len();
+            firsts.push(first());
+        }
+        assert_eq!((seen, first()), (TOTAL, 0));
+        firsts.pop();
+        while let Some(places) = snapshot.compactions.newer() {
+            step(&mut snapshot, places).await;
+            assert_eq!(Some(first()), firsts.pop());
+        }
+        assert!(firsts.is_empty() && snapshot.compactions.page.is_none());
+
+        let places = snapshot.compactions.older(&newest(&snapshot)).unwrap();
+        gone.store(2, std::sync::atomic::Ordering::Relaxed);
+        step(&mut snapshot, places).await;
+        assert!(snapshot.compactions.error.is_some());
+        assert_eq!(first(), 2_250);
+        let retry = snapshot.compactions.asked.clone().unwrap();
+        assert!(retry.is_empty());
+        step(&mut snapshot, retry).await;
+        assert_eq!(snapshot.compactions, CompactionPages::default());
+        let places = snapshot.compactions.older(&newest(&snapshot)).unwrap();
+        step(&mut snapshot, places).await;
+        assert_eq!(first(), 2_150);
+    }
+
     #[test]
     fn context_sections_read_as_plain_words_without_wire_keys_or_epoch_values() {
         use serde_json::json;
@@ -1904,9 +2118,10 @@ mod tests {
                 {"jobID":"cmp_2","trigger":"manual","status":"failed","code":"provider_error",
                     "time":{"created":1765900100000_u64}}
             ],
-            "completedBefore":1765900200000_u64
+            "completedCount":1,"completedBefore":0
         }))
-        .unwrap();
+        .unwrap()
+        .jobs;
         let policy = SessionPolicy::reported(&json!({
             "revision":3,"mode":"normal",
             "effective":{"permissions":"approve_for_me","guardrails":"manual","answers":"auto",
@@ -1997,7 +2212,10 @@ mod tests {
         );
         assert!(reads::todos(&json!([{}])).is_err());
         assert!(reads::compactions(&json!({"data":[{"trigger":"auto"}]})).is_err());
-        assert_eq!(reads::compactions(&json!({"data":[]})).unwrap(), vec![]);
+        assert_eq!(
+            reads::compactions(&json!({"data":[]})).unwrap(),
+            Compactions::default()
+        );
     }
 
     #[test]
@@ -2282,6 +2500,7 @@ mod tests {
         assert!(!data.observe_guardrail(Some(&event("guardrail.replied", "ses_one", "ses_one"))));
 
         data.context = Read::Ready(Context {
+            completes_goal: true,
             policy: Err(String::new()),
             defaults: Err(String::new()),
             guardrails: Ok(GuardrailHistory {
@@ -2289,7 +2508,7 @@ mod tests {
                 decisions: Some(Vec::new()),
             }),
             tasks: Ok(Vec::new()),
-            compactions: Ok(Vec::new()),
+            compactions: Ok(Compactions::default()),
         });
         assert!(data.observe_guardrail(Some(&event("guardrail.replied", "ses_one", "ses_one"))));
         assert!(data.observe_guardrail(Some(&event(
@@ -2351,6 +2570,7 @@ mod tests {
         assert!(owner.can_retry_context_report(&state));
         let mut data = Snapshot::new(owner.clone());
         data.context = Read::Ready(Context {
+            completes_goal: true,
             policy: Ok(SessionPolicy {
                 configured_modes: None,
                 goal: Some(("Keep this goal".into(), "active".into())),
@@ -2366,7 +2586,7 @@ mod tests {
             defaults: Err("not reported".into()),
             guardrails: Err("not reported".into()),
             tasks: Ok(Vec::new()),
-            compactions: Ok(Vec::new()),
+            compactions: Ok(Compactions::default()),
         });
         state.companion = Some(data);
         assert!(matches!(
@@ -2777,6 +2997,7 @@ mod tests {
         let owner = Owner::current(&state).expect("connected Session");
         let mut data = Snapshot::new(owner.clone());
         data.context = Read::Ready(Context {
+            completes_goal: true,
             policy: Ok(SessionPolicy {
                 configured_modes: Some(ui::AutonomyModes([ui::Autonomy::Manual; 3])),
                 goal: None,
@@ -2792,7 +3013,7 @@ mod tests {
             defaults: Err("not reported".into()),
             guardrails: Err("not reported".into()),
             tasks: Ok(Vec::new()),
-            compactions: Ok(Vec::new()),
+            compactions: Ok(Compactions::default()),
         });
         state.companion = Some(data);
         state.session_action.uncertain = Some("ses_cooking".into());

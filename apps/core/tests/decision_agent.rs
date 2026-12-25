@@ -223,6 +223,10 @@ struct World {
 
 impl World {
     async fn new(mode: Mode, output_limit: u32, replies: Vec<Reply>) -> Self {
+        Self::sized(mode, 100_000, output_limit, replies).await
+    }
+
+    async fn sized(mode: Mode, context: u32, output_limit: u32, replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let provider = Arc::new(Provider {
@@ -237,24 +241,9 @@ impl World {
             ycoding_core::exec::spawn_local(async move {
                 let mut peers = JoinSet::new();
                 loop {
-                    let accepted = if peers.is_empty() {
-                        futures_util::select_biased! {
-                            _ = shutdown.cancelled().fuse() => break,
-                            accepted = listener.accept().fuse() => accepted,
-                        }
-                    } else {
-                        let next = futures_util::select_biased! {
-                            _ = shutdown.cancelled().fuse() => break,
-                            result = peers.join_next().fuse() => {
-                                result.unwrap().unwrap();
-                                None
-                            }
-                            accepted = listener.accept().fuse() => Some(accepted),
-                        };
-                        let Some(accepted) = next else {
-                            continue;
-                        };
-                        accepted
+                    let accepted = futures_util::select_biased! {
+                        _ = shutdown.cancelled().fuse() => break,
+                        accepted = listener.accept().fuse() => accepted,
                     };
                     let (socket, _) = accepted.unwrap();
                     peers.spawn_local(serve(socket, provider.clone(), mode, shutdown.clone()));
@@ -279,7 +268,7 @@ impl World {
             Mode::Anthropic => "@ai-sdk/anthropic",
             _ => "@ai-sdk/openai",
         };
-        let source = json!({(provider_id):{"id":provider_id,"name":"Synthetic","env":[],"npm":npm,"models":{(model_id):{"id":model_id,"name":"Judge","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"limit":{"context":100000,"output":output_limit},"cost":{"input":1,"output":2,"cache_read":0.1,"cache_write":1.25}}}}});
+        let source = json!({(provider_id):{"id":provider_id,"name":"Synthetic","env":[],"npm":npm,"models":{(model_id):{"id":model_id,"name":"Judge","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"limit":{"context":context,"output":output_limit},"cost":{"input":1,"output":2,"cache_read":0.1,"cache_write":1.25}}}}});
         let mut catalog =
             Catalog::new(models_dev::normalize(&parse_json(&source.to_string()).unwrap()).unwrap());
         catalog.configure(&[parse_json(&json!({"model":{"providerID":provider_id,"model":model_id},"providers":{(provider_id):{"package":package,"settings":{"apiKey":"synthetic-key","baseURL":endpoint}}}}).to_string()).unwrap()]).unwrap();
@@ -326,6 +315,7 @@ impl World {
                 models,
                 executor: Arc::new(executor),
                 flights: Default::default(),
+                feedback: Default::default(),
             },
             store,
             provider,
@@ -495,6 +485,52 @@ fn bounded<T>(
         .map(|result| result.expect("decision boundary did not settle"))
 }
 
+fn unmarked(body: &Value) -> Value {
+    match body {
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .filter(|(key, _)| *key != "cache_control")
+                .map(|(key, value)| (key.clone(), unmarked(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(unmarked).collect()),
+        value => value.clone(),
+    }
+}
+
+fn corrected(first: &Value, second: &Value, path: &str, code: &str) -> String {
+    let blocks = |body: &Value| {
+        unmarked(&body["messages"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| {
+                assert_eq!(message["role"], "user");
+                message["content"].as_array().unwrap().clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (before, after) = (blocks(first), blocks(second));
+    assert_eq!(after[..before.len()], before);
+    assert_eq!(after.len(), before.len() + 1);
+    let (mut first, mut second) = (first.clone(), second.clone());
+    first["messages"].take();
+    second["messages"].take();
+    assert_eq!(first, second);
+    let correction = after.last().unwrap()["text"].as_str().unwrap().to_owned();
+    assert!(correction.len() < 2048, "{correction}");
+    assert!(
+        correction.contains(&format!("Path: {path}\n")),
+        "{correction}"
+    );
+    assert!(
+        correction.contains(&format!("Error: {code}\n")),
+        "{correction}"
+    );
+    correction
+}
+
 fn assert_error(result: Result<JsonValue, decision::Error>, expected: &str) {
     assert_eq!(format!("{:?}", result.unwrap_err()), expected);
 }
@@ -649,14 +685,27 @@ async fn invalid_graded_json_is_rejected_without_a_pick_or_partial_grades() {
 }
 
 #[compio::test]
-async fn malformed_json_and_toon_recover_once_without_rewriting_model_visible_prefixes() {
+async fn malformed_output_is_corrected_once_behind_an_unchanged_prefix() {
     let toon = decision::toon::encode(
         &parse_json(&document(json!([
             serde_json::from_str::<Value>(ANSWER).unwrap()
         ])))
         .unwrap(),
     );
-    for malformed in ["{not-json".to_owned(), toon] {
+    let wrong = serde_json::from_str::<Value>(
+        &ANSWER.replace("\"answer\":true", "\"answer\":\"untrusted-model-text\""),
+    )
+    .unwrap();
+    for (malformed, path, code) in [
+        ("{not-json".to_owned(), "$", "not-json"),
+        (toon, "$", "not-json"),
+        (
+            document(json!([wrong])),
+            "decisions.answers[0].answer",
+            "wrong-type",
+        ),
+        (document(json!([])), "decisions.answers", "missing-answer"),
+    ] {
         let mut world = World::new(Mode::Anthropic, 16384, vec![stream(&malformed), valid()]).await;
         let response =
             bounded(world.evaluate(&parse_json(INPUT).unwrap(), &Cancellation::default()))
@@ -668,7 +717,9 @@ async fn malformed_json_and_toon_recover_once_without_rewriting_model_visible_pr
         );
         let seen = world.seen();
         assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0], seen[1]);
+        let correction = corrected(&seen[0], &seen[1], path, code);
+        assert!(!correction.contains("untrusted-model-text"));
+        assert!(!correction.contains("{not-json"));
         assert_eq!(seen[0]["max_tokens"], 4096);
         world.assert_settled(2);
         for record in world.ledger() {
@@ -708,7 +759,7 @@ async fn invalid_json_or_answers_exhaust_exactly_two_attempts() {
 
 #[compio::test]
 async fn truncation_expands_only_the_token_limit_within_the_model_ceiling() {
-    for (limit, expected) in [(16384, 8192), (6000, 6000), (2048, 4096)] {
+    for (limit, expected) in [(16384, 8192), (6000, 6000)] {
         let mut world = World::new(
             Mode::Anthropic,
             limit,
@@ -735,6 +786,27 @@ async fn truncation_expands_only_the_token_limit_within_the_model_ceiling() {
         world.assert_settled(2);
         world.stop().await;
     }
+}
+
+#[compio::test]
+async fn truncation_at_the_model_ceiling_is_not_asked_again() {
+    let mut world = World::new(
+        Mode::Anthropic,
+        2048,
+        vec![Reply::Stream {
+            text: "{".into(),
+            finish: Some("max_tokens"),
+            usage: true,
+        }],
+    )
+    .await;
+    assert_error(
+        bounded(world.evaluate(&parse_json(INPUT).unwrap(), &Cancellation::default())).await,
+        "TruncatedOutput",
+    );
+    assert_eq!(world.seen()[0]["max_tokens"], 2048);
+    world.assert_settled(1);
+    world.stop().await;
 }
 
 #[compio::test]
@@ -883,6 +955,8 @@ async fn transport_and_server_internal_failures_recover_on_one_new_request() {
             .await
             .unwrap();
         world.assert_settled(2);
+        let seen = world.seen();
+        assert_eq!(seen[0], seen[1]);
         let records = world.ledger();
         assert!(records[0].cost.is_none());
         assert_eq!(
@@ -891,6 +965,74 @@ async fn transport_and_server_internal_failures_recover_on_one_new_request() {
         );
         world.stop().await;
     }
+}
+
+#[compio::test]
+async fn provider_retry_guidance_sets_the_wait_and_never_outlasts_the_decision() {
+    let busy = |seconds: &'static str| Reply::Http(503, seconds);
+    let mut world = World::new(
+        Mode::Anthropic,
+        16384,
+        vec![
+            busy(r#"{"error":{"type":"overloaded_error","message":"busy","resets_in_seconds":1}}"#),
+            valid(),
+        ],
+    )
+    .await;
+    let started = std::time::Instant::now();
+    bounded(world.evaluate(&parse_json(INPUT).unwrap(), &Cancellation::default()))
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    world.assert_settled(2);
+    world.stop().await;
+
+    let mut world = World::new(
+        Mode::Anthropic,
+        16384,
+        vec![busy(
+            r#"{"error":{"type":"overloaded_error","message":"busy","resets_in_seconds":600}}"#,
+        )],
+    )
+    .await;
+    assert_error(
+        bounded(world.evaluate(&parse_json(INPUT).unwrap(), &Cancellation::default())).await,
+        "ProviderFailed",
+    );
+    world.assert_settled(1);
+    world.stop().await;
+}
+
+#[compio::test]
+async fn cancellation_while_waiting_to_retry_sends_nothing_more() {
+    let mut world = World::new(
+        Mode::Anthropic,
+        16384,
+        vec![Reply::Http(
+            503,
+            r#"{"error":{"type":"overloaded_error","message":"busy","resets_in_seconds":30}}"#,
+        )],
+    )
+    .await;
+    let cancellation = Cancellation::default();
+    let input = parse_json(INPUT).unwrap();
+    let result = {
+        let cancel = async {
+            while world.settled.load(Ordering::SeqCst) == 0 {
+                ycoding_core::exec::sleep(Duration::from_millis(5)).await;
+            }
+            cancellation.cancel();
+        };
+        let (result, ()) = bounded(futures_util::future::join(
+            world.evaluate(&input, &cancellation),
+            cancel,
+        ))
+        .await;
+        result
+    };
+    assert_error(result, "Cancelled");
+    world.assert_settled(1);
+    world.stop().await;
 }
 
 #[compio::test]
@@ -904,7 +1046,7 @@ async fn unexpected_tool_output_is_rejected_and_recovered_without_executing_tool
         json!([serde_json::from_str::<Value>(ANSWER).unwrap()])
     );
     let seen = world.seen();
-    assert_eq!(seen[0], seen[1]);
+    corrected(&seen[0], &seen[1], "$", "not-json");
     assert!(seen[0].get("tools").is_none());
     world.assert_settled(2);
     world.stop().await;
@@ -967,7 +1109,7 @@ async fn exact_utf8_input_and_output_byte_limits_are_accepted() {
     let remaining = BYTE_LIMIT - text.len();
     let text = format!("{text}{}", " ".repeat(remaining));
     assert_eq!(text.len(), BYTE_LIMIT);
-    let mut world = World::new(Mode::Anthropic, 16384, vec![stream(&text)]).await;
+    let mut world = World::sized(Mode::Anthropic, 2_000_000, 16384, vec![stream(&text)]).await;
     let mut input = serde_json::from_str::<Value>(INPUT).unwrap();
     input["request"]["state"] = json!("");
     input["taskContext"] = value(
@@ -995,6 +1137,23 @@ async fn exact_utf8_input_and_output_byte_limits_are_accepted() {
     .await
     .unwrap();
     world.assert_settled(1);
+    world.stop().await;
+}
+
+#[compio::test]
+async fn evidence_larger_than_the_model_takes_is_refused_as_too_large_and_nothing_is_sent() {
+    let mut input = serde_json::from_str::<Value>(INPUT).unwrap();
+    input["request"]["state"] = json!("word ".repeat(180_000));
+    let mut world = World::sized(Mode::Anthropic, 100_000, 16384, vec![]).await;
+    assert_error(
+        bounded(world.evaluate(
+            &parse_json(&input.to_string()).unwrap(),
+            &Cancellation::default(),
+        ))
+        .await,
+        "InputTooLarge",
+    );
+    world.assert_settled(0);
     world.stop().await;
 }
 
@@ -1321,36 +1480,105 @@ async fn every_decision_agent_sends_the_decision_prompt_once_in_its_effective_sy
     }
 }
 
+async fn at_once(
+    world: &World,
+    input: &JsonValue,
+    keys: &[String],
+) -> Vec<Result<JsonValue, decision::Error>> {
+    ycoding_core::exec::timeout(
+        Duration::from_secs(120),
+        Box::pin(futures_util::future::join_all(
+            keys.iter()
+                .map(|key| Box::pin(world.evaluate_as(input, Some(key)))),
+        )),
+    )
+    .await
+    .expect("decisions made at once did not settle")
+}
+
 #[compio::test]
-#[ignore = "local synthetic decision contention measurement"]
-async fn concurrent_decision_wake_latency() {
-    let replies = (0..45).map(|_| valid()).collect();
-    let mut world = World::new(Mode::Responses, 16384, replies).await;
+async fn forty_eight_decisions_at_once_are_answered_and_an_outage_leaves_nothing_waiting() {
+    const CALLERS: usize = 48;
+    let replies = (0..=CALLERS)
+        .map(|_| valid())
+        .chain((0..CALLERS * 2).map(|_| Reply::ProviderError))
+        .chain([valid()])
+        .collect();
+    let mut world = World::new(Mode::Anthropic, 16384, replies).await;
     let input = parse_json(INPUT).unwrap();
-    for round in 0..5 {
-        for shared in [true, false] {
-            let seen = world.seen().len();
-            let world = &world;
-            let input = &input;
-            let [a, b, c, d, e, f, g, h] = std::array::from_fn(|index| {
-                Box::pin(async move {
-                    let key = if shared {
-                        format!("shared-{round}")
-                    } else {
-                        format!("parallel-{round}-{index}")
-                    };
-                    let start = std::time::Instant::now();
-                    bounded(world.evaluate_as(input, Some(&key))).await.unwrap();
-                    start.elapsed().as_micros()
-                })
-            });
-            let latency = futures_util::join!(a, b, c, d, e, f, g, h);
-            let dispatched = world.seen().len() - seen;
-            assert_eq!(dispatched, if shared { 1 } else { 8 });
-            eprintln!(
-                "round={round} shared={shared} physical_requests={dispatched} decision_us={latency:?}"
-            );
-        }
+    let keys = |group: &str| {
+        (0..CALLERS)
+            .map(|index| format!("{group}-{index}"))
+            .collect::<Vec<_>>()
+    };
+
+    let began = std::time::Instant::now();
+    let separate = at_once(&world, &input, &keys("separate")).await;
+    let separate_time = began.elapsed();
+    assert!(separate.iter().all(Result::is_ok), "{separate:?}");
+    assert_eq!(world.seen().len(), CALLERS);
+
+    let shared = at_once(&world, &input, &vec!["shared".to_owned(); CALLERS]).await;
+    assert!(shared.iter().all(Result::is_ok), "{shared:?}");
+    assert_eq!(world.seen().len(), CALLERS + 1);
+
+    let began = std::time::Instant::now();
+    let outage = at_once(&world, &input, &keys("outage")).await;
+    let outage_time = began.elapsed();
+    assert!(outage.iter().all(Result::is_err), "{outage:?}");
+    assert_eq!(world.seen().len(), CALLERS * 3 + 1);
+
+    let recovered = at_once(&world, &input, &["recovered".to_owned()]).await;
+    assert!(recovered[0].is_ok(), "{recovered:?}");
+    assert_eq!(world.seen().len(), CALLERS * 3 + 2);
+    assert_eq!(world.started.load(Ordering::SeqCst), CALLERS * 3 + 2);
+    assert_eq!(world.settled.load(Ordering::SeqCst), CALLERS * 3 + 2);
+    println!(
+        "decision load: {CALLERS} at once={}us | {CALLERS} during an outage={}us",
+        separate_time.as_micros(),
+        outage_time.as_micros()
+    );
+    world.stop().await;
+}
+
+#[compio::test]
+async fn three_hundred_decisions_in_a_row_reuse_recent_results_and_drop_the_oldest() {
+    const RUNS: usize = 300;
+    let mut world = World::new(
+        Mode::Responses,
+        16384,
+        (0..=RUNS).map(|_| valid()).collect(),
+    )
+    .await;
+    let input = parse_json(INPUT).unwrap();
+    let mut times = Vec::with_capacity(RUNS);
+    for index in 0..RUNS {
+        let began = std::time::Instant::now();
+        let results = at_once(&world, &input, &[format!("run-{index}")]).await;
+        assert!(results[0].is_ok(), "decision {index}: {results:?}");
+        times.push(began.elapsed().as_micros());
     }
+    assert_eq!(world.seen().len(), RUNS);
+
+    let newest = at_once(&world, &input, &[format!("run-{}", RUNS - 1)]).await;
+    assert!(newest[0].is_ok(), "{newest:?}");
+    assert_eq!(world.seen().len(), RUNS);
+
+    let oldest = at_once(&world, &input, &["run-0".to_owned()]).await;
+    assert!(oldest[0].is_ok(), "{oldest:?}");
+    assert_eq!(world.seen().len(), RUNS + 1);
+    assert_eq!(world.started.load(Ordering::SeqCst), RUNS + 1);
+    assert_eq!(world.settled.load(Ordering::SeqCst), RUNS + 1);
+
+    let middle = |part: &[u128]| {
+        let mut part = part.to_vec();
+        part.sort_unstable();
+        part[part.len() / 2]
+    };
+    println!(
+        "decision run: first 50 median={}us | last 50 median={}us",
+        middle(&times[..50]),
+        middle(&times[RUNS - 50..])
+    );
     world.stop().await;
 }

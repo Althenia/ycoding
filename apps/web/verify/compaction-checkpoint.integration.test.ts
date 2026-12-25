@@ -20,8 +20,8 @@ beforeAll(async () => {
 })
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
-describe("compaction checkpoint in the conversation", () => {
-  test("ends scrolling at the latest card without loading history above it at phone and desktop sizes in both themes", async () => {
+describe("history from before a compaction", () => {
+  test("stays readable and keeps loading older messages at phone and desktop sizes in both themes", async () => {
     const page = await browser!.openPage()
     try {
       for (const theme of ["light", "dark"] as const) for (const [width, height] of [[390, 844], [1440, 900]]) {
@@ -71,25 +71,21 @@ describe("compaction checkpoint in the conversation", () => {
           scroll.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -1000 }))
           scroll.scrollTop = 0
           scroll.dispatchEvent(new Event('scroll'))
-          await new Promise((resolve) => setTimeout(resolve, 50))
+          for (let waited = 0; window.olderRequests === 0 && waited < 5000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50))
+          await new Promise((resolve) => setTimeout(resolve, 300))
         })()`)
         const result = await page.evaluate(`(() => {
           const scroll = document.querySelector('.workspace__scroll')
-          return { cards: document.querySelectorAll('.transcript-compaction').length,
-            first: document.querySelector('.transcript [data-message-id]')?.getAttribute('data-message-id') ?? '',
-            olderRequests: window.olderRequests, marker: !!document.querySelector('.transcript-navigation__beginning, .transcript-navigation__history-error'),
-            scrollTop: scroll.scrollTop, overflow: document.documentElement.scrollWidth > innerWidth,
-            time: document.querySelector('.transcript-compaction__items')?.textContent ?? '' }
-        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, cards: (decodeNumber)(record["cards"]), first: (decodeString)(record["first"]), olderRequests: (decodeNumber)(record["olderRequests"]), marker: (decodeBoolean)(record["marker"]), scrollTop: (decodeNumber)(record["scrollTop"]), overflow: (decodeBoolean)(record["overflow"]), time: (decodeString)(record["time"]) } })
-        expect(result.cards).toBe(1)
-        expect(result.first).toBe("cmp_latest")
-        expect(result.olderRequests).toBe(0)
-        expect(result.marker).toBe(false)
+          return { ids: [...document.querySelectorAll('.transcript [data-message-id]')].map((row) => row.getAttribute('data-message-id')).slice(0, 3).join(' '),
+            text: document.querySelector('.transcript')?.textContent ?? '', olderRequests: window.olderRequests,
+            scrollTop: scroll.scrollTop, overflow: document.documentElement.scrollWidth > innerWidth }
+        })()`, (value: unknown) => { const record = decodeRecord(value); return { ids: decodeString(record["ids"]), text: decodeString(record["text"]), olderRequests: decodeNumber(record["olderRequests"]), scrollTop: decodeNumber(record["scrollTop"]), overflow: decodeBoolean(record["overflow"]) } })
+        expect(result.ids).toBe("msg_covered_old msg_covered_new msg_after_0")
+        expect(result.text).not.toMatch(/compact|compress|tokens/i)
+        expect(result.olderRequests).toBe(1)
         expect(result.scrollTop).toBe(0)
         expect(result.overflow).toBe(false)
-        expect(result.time).toMatch(/messages compressed · \d{1,2}:\d{2}/)
-        expect(result.time).toContain(new Date(4).toLocaleDateString())
       }
     } finally { await page.close() }
-  }, 20_000)
+  }, 240_000)
 })

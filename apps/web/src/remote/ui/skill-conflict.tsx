@@ -142,7 +142,7 @@ function SkillConflictPanel(props: {
                   <span class="skill-conflict__source" data-skill-source={source().kind}>{source().label}</span>
                 </div>
                 <code>{entry().id}</code>
-                <details open={props.standalone}><summary>Compare instructions</summary><pre>{entry().content}</pre></details>
+                <details open={props.standalone}><summary>Compare instructions</summary><pre>{skillInstructions(entry().content)}</pre></details>
                 <button type="button" class="button" disabled={pending()} onClick={() => choose(pair, index)}>Keep {entry().id}</button>
               </div>
             }}</For>
@@ -199,4 +199,12 @@ export function SkillConflictPage(props: {
       />
     </section>
   )
+}
+
+function skillInstructions(content: string) {
+  const wrapped = content.match(/^<skill_content\b[^>]*>\r?\n(?:# Skill: [^\n]*\n)?([\s\S]*?)<\/skill_content>\s*$/)
+  if (!wrapped) return content
+  const body = wrapped[1]!
+  const footer = body.lastIndexOf("\nBase directory for this skill:")
+  return (footer < 0 ? body : body.slice(0, footer)).trim()
 }

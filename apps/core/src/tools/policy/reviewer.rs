@@ -130,7 +130,9 @@ impl ApprovalOutcome {
     pub(crate) fn from_error(error: decision::Error) -> Self {
         let reason = error.review_reason();
         let escalation_reason = match error {
-            decision::Error::Unavailable => guardrail::EscalationReason::Unavailable,
+            decision::Error::Unavailable | decision::Error::Stale => {
+                guardrail::EscalationReason::Unavailable
+            }
             decision::Error::InvalidRequest => guardrail::EscalationReason::InvalidRequest,
             decision::Error::ProviderFailed | decision::Error::Cancelled => {
                 guardrail::EscalationReason::ProviderFailed

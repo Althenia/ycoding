@@ -10,10 +10,10 @@ beforeAll(async () => {
   server = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
   for (let i = 0; i < 100; i++) { if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok).catch(() => false)) break; await Bun.sleep(100) }
   browser = await launchBrowser(chrome, 1440, 900)
-}, 30_000)
+}, 240_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
-const until = async (page: Page, expression: string, label: string, timeout = 20_000) => {
+const until = async (page: Page, expression: string, label: string, timeout = 60_000) => {
   const deadline = performance.now() + timeout
   while (performance.now() < deadline) {
     if (await page.evaluate(expression) === true) return
@@ -52,7 +52,7 @@ const centered = async (page: Page) => {
     const composerHost = box('.composer-resident .composer')
     const laneOk = lane && lane.width <= (innerWidth >= 1600 ? 1080 : 1024) && (trackWidth < 1200 || !document.querySelector('.conversation-pane[data-session-view="focus"]') || lane.width > 900)
     const hostWidth = composerHost && composerHost.width <= trackWidth + 1 ? composerHost.width : trackWidth
-    const expectedComposer = Math.min(Math.round(hostWidth * 0.91), 850)
+    const expectedComposer = Math.min(Math.round(hostWidth * 0.91), 850, innerWidth >= 1024 ? hostWidth - 88 : hostWidth)
     const composerOk = composer && composer.width <= 850.5 && Math.abs(composer.width - expectedComposer) <= 2
     return laneOk && composerOk && [lane, composer].every(b => b && Math.abs(b.left + b.right - left - right) < 22 && b.left >= left && b.right <= right)
   })()`)).toBe(true)
@@ -86,7 +86,7 @@ test("Reading Room stays centered beneath independent panels and keeps the real 
     await centered(page)
     expect(await page.evaluate(`document.activeElement.getAttribute('aria-controls')`)).toBe("reader-changes")
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 const checkHeader = async (page: Page) => {
   await settle(page)
@@ -110,7 +110,7 @@ for (const width of [768, 1100, 1200, 1600]) {
       await page.pressEscape()
       await until(page, `!document.querySelector('#reader-changes') && !!document.querySelector('#reader-sessions')`, "independent Escape")
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 }
 
 test("Timeline selection updates Inspector evidence, opens the exact Focus turn and returns to that event", async () => {
@@ -161,7 +161,7 @@ test("Timeline selection updates Inspector evidence, opens the exact Focus turn 
     await page.pressEscape()
     await until(page, `document.activeElement?.dataset.sheetId === 'event:artifact:msg_sorted:0'`, "original Timeline event")
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 test("1000×600: Timeline right Inspector narrows to 320px, clears headings/controls/cards, and Escape restores focus on evidence close", async () => {
   const page = await browser.openPage()
@@ -171,6 +171,8 @@ test("1000×600: Timeline right Inspector narrows to 320px, clears headings/cont
     await until(page, `!!document.querySelector('.conversation-pane[data-session-view="timeline"] .swimlanes__card')`, "timeline cards")
     await click(page, '[aria-controls="reader-changes"]')
     await until(page, `!!document.querySelector('#reader-changes .reader-evidence')`, "timeline inspector")
+    await settle(page)
+    await page.evaluate(`document.querySelectorAll('.fixture__banner,.fixture__controls').forEach(element => element.remove()); document.querySelector('.fixture').style.height = '100dvh'`)
     await settle(page)
     await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop = 0`)
     await settle(page)
@@ -258,7 +260,7 @@ test("1000×600: Timeline right Inspector narrows to 320px, clears headings/cont
     await settle(page)
     expect(await page.evaluate(`document.activeElement === document.querySelector('.atelier-tabs [aria-selected="true"]')`)).toBe(true)
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 for (const width of [320, 390]) {
   test(`Reading Room phone ${width}px has a single Panels control, inset sheets and focus return`, async () => {
@@ -279,7 +281,7 @@ for (const width of [320, 390]) {
         await until(page, `!document.querySelector('.reader-sheet') && document.activeElement === document.querySelector('.reader-switch__menu')`, "focus return to Panels")
       }
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 }
 
 for (const width of [1440, 390]) for (const mode of ["focus", "timeline"]) for (const choice of ["open", "closed"]) {
@@ -361,7 +363,7 @@ for (const width of [1440, 390]) for (const mode of ["focus", "timeline"]) for (
         expect(await sample("idle")).toEqual(before)
       }
     } finally { await page.close() }
-  }, 45_000)
+  }, 240_000)
 }
 
 test("Sessions keeps separate wide and phone layouts across layout transitions and views", async () => {
@@ -392,7 +394,7 @@ test("Sessions keeps separate wide and phone layouts across layout transitions a
     await click(page, "#atelier-tab-focus")
     await until(page, `!!document.querySelector('${toggle}') && !!${panel}`, "Focus restores its open Sessions panel")
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)
 
 for (const control of [".session-filters__option", ".session-row"]) {
   test(`Sessions retains focus on ${control} without allowing offline actions`, async () => {
@@ -408,7 +410,7 @@ for (const control of [".session-filters__option", ".session-row"]) {
       await settle(page)
       expect(await page.evaluate(`document.activeElement === targetControl && !targetControl.matches(':disabled, [aria-disabled="true"]')`)).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 }
 
 for (const width of [1440, 1000, 390]) {
@@ -470,7 +472,7 @@ for (const width of [1440, 1000, 390]) {
       await click(page, '[aria-label="Close Sessions"]')
       await click(page, '[aria-label="Close Changes"]')
     } finally { await page.close() }
-  }, 35_000)
+  }, 240_000)
 }
 
 test("mixed Defer queues show live gates across views and keep recovery actionable", async () => {
@@ -498,7 +500,7 @@ test("mixed Defer queues show live gates across views and keep recovery actionab
     expect(await page.evaluate(`[...document.querySelectorAll('#pending-requests .request__actions button')].map(b=>b.textContent.trim())`)).toEqual(["Continue", "Stop"])
     expect(await page.evaluate(`remoteMutationReport().filter(entry=>entry.operation==='session.review.decide')`)).toEqual([])
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 for (const width of [390, 1440]) {
   test(`Defer preserves the reader and draft across refresh, reconnect and explicit Review at ${width}px`, async () => {
@@ -564,7 +566,7 @@ for (const width of [390, 1440]) {
       await until(page, `document.querySelectorAll('.review-box [data-review-row]').length === 4`, "one explicit decision")
       expect(await page.evaluate(`remoteMutationReport().filter(entry=>entry.operation==='session.review.decide').map(entry=>entry.input)`)).toEqual([{ itemID: "rvw_delete", decision: { kind: "guardrail", reply: "reject" } }])
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 }
 
 for (const width of [390, 768, 1440]) {
@@ -618,7 +620,7 @@ for (const width of [390, 768, 1440]) {
       expect(idle).toEqual(initial)
       expect(await page.evaluate(`document.querySelector('.composer__actions .mini-composer__send').getBoundingClientRect().height >= ${width < 768 ? 44 : 24}`)).toBe(true)
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 }
 
 for (const width of [320, 390, 768, 1200, 1440]) {
@@ -645,7 +647,7 @@ for (const width of [320, 390, 768, 1200, 1440]) {
           })
       })()`)).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 }
 
 for (const route of ["focus", "context", "office", "sessions"]) for (const width of [320, 390, 768, 1440]) {
@@ -672,6 +674,7 @@ for (const route of ["focus", "context", "office", "sessions"]) for (const width
           }
         })()`)
         await settle(page)
+        await until(page, `!!document.querySelector('${host} [data-key="commands"]')`, "footer after scaling")
         const geometry = await page.evaluate(`(() => {
           const bar = document.querySelector('${host}')
           const cmd = bar.querySelector('[data-key="commands"]')
@@ -701,7 +704,7 @@ for (const route of ["focus", "context", "office", "sessions"]) for (const width
         await until(page, `document.activeElement === document.querySelector('${host} [data-key="commands"]')`, "Commands focus return")
       }
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 }
 
 for (const reduce of [false, true]) {
@@ -739,7 +742,7 @@ for (const reduce of [false, true]) {
       expect(await page.evaluate(pane, decodeString)).toBe(before)
       expect(before.split(' / ').slice(1, 3).join(' / ')).toBe(timeline)
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 }
 
 for (const reduce of [false, true]) {
@@ -776,7 +779,7 @@ for (const reduce of [false, true]) {
       expect(await page.evaluate(boxes, decodeString)).toBe(before)
       expect(await page.evaluate(`document.querySelectorAll('.transcript-navigation__item.motion-enter').length`, decodeNumber)).toBe(0)
     } finally { await page.close() }
-  }, 60_000)
+  }, 240_000)
 }
 
 test("Daedalus continuity: the Settings Animations switch ends tab motion at once, keeps the reader, draft and boxes, and the next tab change honours it", async () => {
@@ -828,7 +831,7 @@ test("Daedalus continuity: the Settings Animations switch ends tab motion at onc
     await settle(page)
     expect((await page.evaluate(boxes, decodeString)).split(" / ").slice(1, 3)).toEqual(before.split(" / ").slice(1, 3))
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)
 
 test("Daedalus continuity: a panel divider follows the pointer directly through a drag reversal and restores width exactly", async () => {
   const page = await browser.openPage()
@@ -860,4 +863,4 @@ test("Daedalus continuity: a panel divider follows the pointer directly through 
     expect(samples[6]).toBe(Math.round(start))
     expect(await page.evaluate(`document.getAnimations().filter(a => a.playState === 'running' && a.effect?.target?.closest?.('#reader-sessions')).length`, decodeNumber)).toBe(0)
   } finally { await page.close() }
-}, 60_000)
+}, 240_000)

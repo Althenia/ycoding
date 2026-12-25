@@ -293,11 +293,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         announce_new_texts(&target_install.directory);
         return Ok(ExitCode::SUCCESS);
     }
-    if !target_install.migrating
-        && !options.force
-        && options.version.is_none()
-        && selected.rank() < current.rank()
-    {
+    if !options.force && options.version.is_none() && selected.rank() < current.rank() {
         progress.clear();
         println!(
             "ycoding {installed} is newer than the latest release {target}; nothing to update"

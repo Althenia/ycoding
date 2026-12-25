@@ -14,7 +14,36 @@ impl DomainEncode for Id {
         self.0.encode()
     }
 }
-crate::schema::literal_enum_type!(Trigger,{Consider=>"consider",Advised=>"advised",Mandatory=>"mandatory",Manual=>"manual"});
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Trigger {
+    Automatic,
+    Manual,
+}
+impl Trigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "mandatory",
+            Self::Manual => "manual",
+        }
+    }
+}
+impl DomainDecode for Trigger {
+    fn decode_at(v: &JsonValue, p: &JsonPath) -> std::result::Result<Self, DecodeError> {
+        match LosslessString::decode_at(v, p)?.as_str() {
+            Some("mandatory" | "consider" | "advised") => Ok(Self::Automatic),
+            Some("manual") => Ok(Self::Manual),
+            _ => Err(p.error(crate::DecodeErrorKind::Literal(vec![
+                JsonValue::String("mandatory".into()),
+                JsonValue::String("manual".into()),
+            ]))),
+        }
+    }
+}
+impl DomainEncode for Trigger {
+    fn encode(&self) -> JsonValue {
+        JsonValue::String(self.as_str().into())
+    }
+}
 crate::schema::literal_enum_type!(FailureCode,{Cancelled=>"cancelled",Superseded=>"superseded",InvalidManifest=>"invalid_manifest",ProtectedStateChanged=>"protected_state_changed",ContextLimitUnresolved=>"context_limit_unresolved",MigrationFailed=>"migration_failed",ProviderFailed=>"provider_failed"});
 #[derive(Clone, Debug, PartialEq)]
 pub struct Boundary {
@@ -130,8 +159,9 @@ pub struct Result {
     pub requested_through: Boundary,
     pub time_created: crate::schema::DateTimeUtcFromMillis,
     pub failure: Option<FailureCode>,
+    pub request_id: Option<Id>,
 }
-crate::schema::literal_enum_type!(ResultStatus,{Ended=>"ended",Failed=>"failed"});
+crate::schema::literal_enum_type!(ResultStatus,{Ended=>"ended",Failed=>"failed",Pending=>"pending",Running=>"running"});
 impl DomainDecode for Result {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> std::result::Result<Self, DecodeError> {
         let o = ObjectDecoder::new(v, p)?;
@@ -143,6 +173,7 @@ impl DomainDecode for Result {
             requested_through: o.field("requestedThrough")?,
             time_created: o.field("timeCreated")?,
             failure: o.optional("failure")?,
+            request_id: o.optional("requestID")?,
         })
     }
 }
@@ -156,6 +187,7 @@ impl DomainEncode for Result {
             .field("requestedThrough", &self.requested_through)
             .field("timeCreated", &self.time_created)
             .optional("failure", &self.failure)
+            .optional("requestID", &self.request_id)
             .finish()
     }
 }

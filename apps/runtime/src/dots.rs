@@ -1163,10 +1163,11 @@ impl native::Backend for Backend {
                 self.sessions.clone(),
                 composed.models.clone(),
                 composed.credentials.clone(),
+                composed.agents.clone(),
                 composed.runner.compaction(),
                 composed.runner.attachments(),
             )
-            .resolve(&target, None)
+            .resolve(&target, None, None)
             .map_err(|_| access::Error::Unavailable)?;
             if !self.locations.is_current(&held) {
                 return Err(access::Error::Unavailable);

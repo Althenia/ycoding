@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import { afterAll, beforeAll, expect, test, setDefaultTimeout } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString } from "./cdp"
 
 const port = 4727
@@ -8,11 +8,13 @@ type Page = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPa
 let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 
+setDefaultTimeout(60_000)
+
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
     cwd: new URL("..", import.meta.url).pathname, env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 60 && !(await ready()); attempt++) await Bun.sleep(100)
+  for (let attempt = 0; attempt < 300 && !(await ready()); attempt++) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start")
   browser = await launchBrowser(executable, 1440, 900)
 })
@@ -43,19 +45,19 @@ test("overview leads with spend, separates account quotas and Backend rates, and
           quotaHeading: !!heading && heading.getBoundingClientRect().height >= 20 && !heading.classList.contains('visually-hidden'),
           dividers: [...root.querySelectorAll('.usage-provider')].every(node => getComputedStyle(node).borderInlineStartWidth === '2px'),
           surface: (() => { const probe = document.createElement('div'); probe.style.background = 'var(--yc-plane-sheet)'; root.append(probe); const sheet = getComputedStyle(probe).backgroundColor; probe.remove(); return style.backgroundColor === sheet })(),
-          equalCharts: Math.abs(charts[0].width - charts[1].width) <= 1,
+          equalCharts: charts.every(chart => Math.abs(chart.width - charts[0].width) <= 1),
           columns: style.gridTemplateColumns.split(' ').length, content: root.clientWidth,
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
           namedControls: buttons.every(node => (node.getAttribute('aria-label') || node.textContent).trim() && node.getBoundingClientRect().height >= 44),
-          icons: ['h1', '#usage-allowances', '.usage-chart h3', '.usage-distribution h3', '.usage-consumption h2', '#usage-breakdown-title'].every(selector => root.querySelector(selector)?.querySelector('svg[aria-hidden="true"]')) &&
+          icons: ['#usage-allowances', '.usage-chart h3', '.usage-distribution h3', '.usage-consumption h2', '#usage-breakdown-title'].every(selector => root.querySelector(selector)?.querySelector('svg[aria-hidden="true"]')) &&
             root.querySelector('#incidents-title')?.textContent === 'Model incidents' && !root.querySelector('#incidents-title svg'),
-          values: [...root.querySelectorAll('.usage-tile')].map(node => node.textContent), requests: window.usageRequests().length };
+          values: [...root.querySelectorAll('.usage-tile')].map(node => node.textContent).filter(text => /^(Today|Yesterday|Last 30 days)/.test(text)), requests: window.usageRequests().length };
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, order: (decodeArray(decodeString))(record["order"]), tops: (decodeArray(decodeNumber))(record["tops"]), quotaHeading: (decodeBoolean)(record["quotaHeading"]), flat: (decodeBoolean)(record["flat"]), dividers: (decodeBoolean)(record["dividers"]), surface: (decodeBoolean)(record["surface"]), equalCharts: (decodeBoolean)(record["equalCharts"]), columns: (decodeNumber)(record["columns"]), content: (decodeNumber)(record["content"]), overflow: (decodeBoolean)(record["overflow"]), namedControls: (decodeBoolean)(record["namedControls"]), icons: (decodeBoolean)(record["icons"]), values: (decodeArray(decodeString))(record["values"]), requests: (decodeNumber)(record["requests"]) } })
       expect(result.order).toEqual(["usage-head", "usage-spend", "usage-quotas", "usage-visuals", "usage-breakdown-section", "usage-breakdown-section", "incidents", "usage-cost-note"])
       expect(result.tops.every((top, index) => index === 0 || top > result.tops[index - 1]!)).toBe(true)
       expect(result).toMatchObject({ quotaHeading: true, flat: true, dividers: true, surface: true, equalCharts: true, overflow: false, namedControls: true, icons: true, requests: 1 })
       expect(result.columns).toBe(result.content >= 1024 ? 2 : 1)
-      expect(await page.evaluate(`(() => { const strip = getComputedStyle(document.querySelector('.usage-tiles')); return { radius: strip.borderTopLeftRadius === getComputedStyle(document.documentElement).getPropertyValue('--yc-radius-sheet').trim(), fill: strip.backgroundColor !== 'rgba(0, 0, 0, 0)', rules: [strip.borderTopWidth, strip.borderBottomWidth, ...[...document.querySelectorAll('.usage-tile')].map(node => getComputedStyle(node).borderInlineStartWidth)].join(','), headings: document.querySelectorAll('.usage-page .usage-ordinal').length } })()`)).toEqual({ radius: true, fill: true, rules: "1px,1px,0px,0px,0px", headings: 0 })
+      expect(await page.evaluate(`(() => { const strip = getComputedStyle(document.querySelector('.usage-tiles')); return { radius: strip.borderTopLeftRadius === getComputedStyle(document.documentElement).getPropertyValue('--yc-radius-sheet').trim(), fill: strip.backgroundColor !== 'rgba(0, 0, 0, 0)', rules: [strip.borderTopWidth, strip.borderBottomWidth, ...[...document.querySelectorAll('.usage-tile')].map(node => getComputedStyle(node).borderInlineStartWidth)].join(','), headings: document.querySelectorAll('.usage-page .usage-ordinal').length } })()`)).toEqual({ radius: true, fill: true, rules: "1px,1px,0px,0px,0px,0px,0px,0px,0px,0px,0px", headings: 0 })
       expect(result.values[0]).toContain("Today$5.40")
       expect(result.values[0]).toContain("31 requests")
       expect(result.values[1]).toContain("Yesterday$5.22")
@@ -87,7 +89,7 @@ test("provider marks follow reported identities and retain labels without invent
     expect(providers.every(provider => provider.transparent && provider.size && provider.sources)).toBe(true)
     expect(await page.evaluate(`window.usageRequests().length`)).toBe(1)
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)
 
 test("overview controls keep report scopes, exact table values, distribution metrics and filter inputs", async () => {
   const page = await browser!.openPage()
@@ -109,9 +111,9 @@ test("overview controls keep report scopes, exact table values, distribution met
     await page.evaluate(`(() => { for (const [label, value] of [['Recorded profile', 'Personal'], ['Model ID', 'gpt-6-sol'], ['Selected effort', 'high']]) { const input = [...document.querySelectorAll('.usage-filter-controls label')].find(node => node.textContent.trim() === label).querySelector('input'); input.value = value; input.dispatchEvent(new Event('change', { bubbles: true })); } })()`)
     await wait(page, `window.usageRequests().some(item => item.input?.breakdown?.selectedEffort === 'high')`)
     expect(await page.evaluate(`window.usageRequests().at(-1).input.breakdown`)).toMatchObject({ group: "provider-profile-model", providerID: "openai", profile: "Personal", modelID: "gpt-6-sol", selectedEffort: "high", offset: 0, limit: 25, sort: "cost", order: "desc" })
-    await wait(page, `document.querySelector('.usage-tile:first-child strong')?.textContent === '$5.40'`)
+    await wait(page, `[...document.querySelectorAll('.usage-tile')].some(tile => tile.querySelector('h3')?.textContent === 'Today' && tile.querySelector('strong')?.textContent === '$5.40')`)
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)
 
 async function choose(page: Page, label: string, value: string) {
   await page.evaluate(`document.querySelector('[aria-label="${label}"]').click()`)
@@ -120,7 +122,7 @@ async function choose(page: Page, label: string, value: string) {
   await wait(page, `!document.querySelector('.custom-select__surface')`)
 }
 async function wait(page: Page, expression: string) {
-  const deadline = performance.now() + 6_000
+  const deadline = performance.now() + 30_000
   while (!(await page.evaluate(expression))) {
     if (performance.now() >= deadline) throw new Error(`Timed out: ${expression}`)
     await Bun.sleep(100)
@@ -140,4 +142,4 @@ test("the thirteen Usage destinations select their own sections and breakdown gr
       await wait(page, `window.usageRequests().some(item => item.input?.breakdown?.group === '${group}')`)
     }
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)

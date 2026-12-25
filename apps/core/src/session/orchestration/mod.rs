@@ -13,8 +13,7 @@ pub use identity::{Launch, send as send_message_id};
 pub use notifier::Notice;
 pub use page::Listing;
 pub use preflight::{
-    DelegationAssessmentInput, DelegationAssessmentOutcome, DelegationRoleCandidate, ModelSwitch,
-    Preflight, Request as PreflightRequest, ResolvedSwitch, ToolCall, assess_delegation, authorize,
+    ModelSwitch, Preflight, Request as PreflightRequest, ResolvedSwitch, ToolCall, authorize,
     reserve,
 };
 pub use projection::{apply, delete_session, mark_attempt};

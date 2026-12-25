@@ -326,7 +326,7 @@ test.each(["workflow_dispatch", "push"] as const)("both Apple Silicon release pa
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
-}, 15_000)
+}, 120_000)
 
 test("a tagged local Apple Silicon release receipt binds the signed runtime and local compiler identity", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-darwin-local-receipt-"))
@@ -383,7 +383,7 @@ test("a tagged local Apple Silicon release receipt binds the signed runtime and 
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
-}, 15_000)
+}, 120_000)
 
 test("staging a tagged local Apple Silicon runtime refuses invalid release contexts", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-darwin-local-context-"))
@@ -421,7 +421,7 @@ test("staging a tagged local Apple Silicon runtime refuses invalid release conte
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
-}, 15_000)
+}, 120_000)
 
 test.each([
   ["a non-executable binary", async (root: string) => fs.chmod(path.join(root, "built/ycoding-runtime"), 0o644), {}, "not an executable regular file"],

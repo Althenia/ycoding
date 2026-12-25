@@ -221,6 +221,10 @@ impl Room {
         matches!(self.phase.as_str(), "left" | "denied" | "failed")
     }
 
+    pub fn capture(&self) -> bool {
+        self.meeting_id.is_some() && self.mode == "listen" && self.live_provider.is_none()
+    }
+
     pub fn active(&self) -> bool {
         matches!(
             self.phase.as_str(),
@@ -821,7 +825,10 @@ impl View {
         self.capabilities
             .as_ref()
             .is_some_and(|c| c.enabled && c.configured)
-            && self.room.as_ref().is_some_and(|r| r.phase == "ready")
+            && self
+                .room
+                .as_ref()
+                .is_some_and(|r| r.phase == "ready" && !r.capture())
             && self.session().is_some()
     }
 
@@ -900,8 +907,16 @@ impl View {
             Command::SwitchAgent(agent) => self.pending_agent.as_ref() == Some(agent),
             Command::Join(join) => meet_url(&join.url).is_some() && self.can_join(),
             Command::Control(action) => self.room.as_ref().is_some_and(|room| {
-                room.active()
+                (room.active() || (room.capture() && room.phase == "ready"))
                     && room.phase != "leaving"
+                    && (!room.capture()
+                        || match room.phase.as_str() {
+                            "reconnecting" => matches!(action, Control::Retry),
+                            "ready" | "listening" => {
+                                matches!(action, Control::Pause | Control::Resume)
+                            }
+                            _ => false,
+                        })
                     && match action {
                         Control::Pause | Control::Mute(false) => !room.paused(),
                         Control::Resume => room.paused(),
@@ -913,10 +928,9 @@ impl View {
                 !trimmed.is_empty()
                     && trimmed.encode_utf16().count() <= 16_384
                     && safe_text(trimmed) == trimmed
-                    && self
-                        .room
-                        .as_ref()
-                        .is_some_and(|room| room.active() || room.phase == "ready")
+                    && self.room.as_ref().is_some_and(|room| {
+                        !room.capture() && (room.active() || room.phase == "ready")
+                    })
             }
             Command::Speak(text) => {
                 reviewable(text) && self.speech_ready(Some(r.revision), self.session())
@@ -1097,10 +1111,11 @@ impl View {
                 .into();
             }
             self.selected_recent = Some(item);
-            if self
-                .recent_notes
-                .as_ref()
-                .is_none_or(|n| n.meeting_id != id)
+            if room.capture()
+                || self
+                    .recent_notes
+                    .as_ref()
+                    .is_none_or(|n| n.meeting_id != id)
             {
                 self.recent_notes.clone_from(&self.notes);
             }
@@ -1551,12 +1566,24 @@ async fn perform(
         }
     };
     let mut room: Room = if name == "session.switchAgent" {
-        prior.ok_or(INVALID_DATA)?
+        prior.clone().ok_or(INVALID_DATA)?
     } else if reply.write {
         decode(workspace.mutate(&lease, name, scope.clone(), body).await?)?
     } else {
         decode(workspace.read(&lease, name, scope.clone(), body).await?)?
     };
+    if reply.reloaded
+        && let Some(previous) = prior.filter(|previous| {
+            previous.capture()
+                && (room.meeting_id.is_none()
+                    || room.terminal() && room.meeting_id != previous.meeting_id)
+        })
+    {
+        room = previous;
+        room.phase = "left".into();
+        room.muted = false;
+        room.reason = None;
+    }
     room.reason = room.reason.as_deref().map(safe_status);
     room.partial_transcript = room.partial_transcript.as_deref().map(safe_text);
     room.live_profile = room.live_profile.filter(|s| label(s));
@@ -2923,5 +2950,36 @@ mod tests {
             "Unrelated meeting"
         );
         assert_eq!(live.room.as_ref().unwrap().phase, "listening");
+    }
+
+    #[test]
+    fn a_meeting_the_agent_started_takes_pause_resume_and_retry_while_armed_or_lost() {
+        for (phase, reason, action, taken) in [
+            ("ready", None, Control::Pause, true),
+            ("ready", Some("Paused"), Control::Resume, true),
+            (
+                "reconnecting",
+                Some("Capture was interrupted"),
+                Control::Retry,
+                true,
+            ),
+            ("listening", None, Control::Interrupt, false),
+            ("reconnecting", None, Control::Pause, false),
+            ("reconnecting", None, Control::Resume, false),
+            ("left", None, Control::Retry, false),
+        ] {
+            let mut view = state();
+            view.room = Some(serde_json::from_value(response("listening", 3)).unwrap());
+            let room = view.room.as_mut().unwrap();
+            room.phase = phase.into();
+            room.mode = "listen".into();
+            room.live_provider = None;
+            room.reason = reason.map(str::to_owned);
+            assert_eq!(
+                view.begin(&req(&view, Command::Control(action))),
+                taken,
+                "{phase}"
+            );
+        }
     }
 }

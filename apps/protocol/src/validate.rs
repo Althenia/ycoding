@@ -151,6 +151,11 @@ pub fn validate_compatible(name: &str, bytes: &[u8]) -> Result<(), WireError> {
     scan_message(name, bytes, true).map(|_| ())
 }
 
+/// The fields one encoded message adds to the `TOTAL_FIELDS` of the message that holds it.
+pub fn field_count(name: &str, bytes: &[u8]) -> Result<usize, WireError> {
+    counted(name, bytes, false).map(|(_, count)| count)
+}
+
 fn scan_root<'a>(name: &str, bytes: &'a [u8]) -> Result<Node<'a>, WireError> {
     scan_message(name, bytes, false)
 }
@@ -162,26 +167,28 @@ struct Scan {
 }
 
 fn scan_message<'a>(name: &str, bytes: &'a [u8], compatible: bool) -> Result<Node<'a>, WireError> {
+    counted(name, bytes, compatible).map(|(node, _)| node)
+}
+
+fn counted<'a>(
+    name: &str,
+    bytes: &'a [u8],
+    compatible: bool,
+) -> Result<(Node<'a>, usize), WireError> {
     if bytes.len() > limits::BULK_MESSAGE_BYTES as usize {
         return Err(WireError("byte limit"));
     }
-    scan(
-        name,
-        bytes,
-        &mut Scan {
-            count: 0,
-            frame_bytes: if name == "ycoding.v5.Frame" {
-                bytes.len()
-            } else {
-                0
-            },
-            compatible,
+    let mut work = Scan {
+        count: 0,
+        frame_bytes: if name == "ycoding.v5.Frame" {
+            bytes.len()
+        } else {
+            0
         },
-        0,
-        0,
-        None,
-        false,
-    )
+        compatible,
+    };
+    let node = scan(name, bytes, &mut work, 0, 0, None, false)?;
+    Ok((node, work.count))
 }
 
 fn scan<'a>(

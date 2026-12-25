@@ -300,7 +300,7 @@ fn model_menu_rows(
         icons::Icon::Plus,
         "Custom model".into(),
         None,
-        Action::System(management::Tab::Providers),
+        Action::CustomModel(false),
         palette,
     );
     (rows, custom)
@@ -884,8 +884,8 @@ pub(super) fn composer_frame(input: impl IntoElement, edge: u32) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        Action, PICK_FILES, attach_row, destination_action, live_control, management,
-        model_menu_rows, popup_row, presentation,
+        Action, PICK_FILES, attach_row, destination_action, live_control, model_menu_rows,
+        popup_row, presentation,
     };
     use super::{
         CATALOG_OFFLINE_NOTE, composer_menu_note_44, composer_placeholder,
@@ -1147,7 +1147,7 @@ mod tests {
             [
                 Action::AutoModel,
                 Action::ProviderModels(provider),
-                Action::System(management::Tab::Providers),
+                Action::CustomModel(false),
             ] if provider == "openai"
         ));
     }

@@ -882,10 +882,18 @@ impl Service {
                 .cloned()
                 .collect::<Vec<_>>()
         };
+        for id in &sessions {
+            for member in super::removal::family_in_snapshot(&self.client.snapshot()?, id)? {
+                let member = ycoding_schema::session::Id::new(member)
+                    .map_err(|error| Error::Record(Box::new(error)))?;
+                self.forks_ready(&member).await?;
+            }
+        }
         let project_id = project_id.clone();
         let directory = directory.clone();
         let created = chrono::Utc::now().timestamp_millis();
-        self.client
+        let forgotten = self
+            .client
             .submit(move |tx| {
                 for id in sessions {
                     if tx.get::<SessionTable>(&super::key(&id))?.is_none_or(|row| {
@@ -904,7 +912,10 @@ impl Service {
                     KeyPart::String(&directory),
                 ]))
             })?
-            .await
+            .await?;
+        let client = self.client.clone();
+        crate::exec::spawn(async move { super::removal::finish(&client).await }).detach();
+        Ok(forgotten)
     }
 
     pub async fn record_project(
@@ -1470,6 +1481,17 @@ async fn staged_branch_shared_between_inventory_and_directory_branches_snapshot(
     let worktree = LosslessString::from(root.to_str().unwrap());
     let repo_insert = repo_key.clone();
     let plain_insert = plain_key.clone();
+    let service = Service::new(store.client());
+    let (release, unread) = std::sync::mpsc::channel::<()>();
+    let unread = Mutex::new(unread);
+    *service
+        .pipeline
+        .directory_probes()
+        .stat_gate
+        .lock()
+        .unwrap() = Some(Arc::new(move |_| {
+        let _ = unread.lock().unwrap().recv_timeout(Duration::from_secs(10));
+    }));
     store
         .submit(move |tx| {
             ProjectTable::insert(
@@ -1507,7 +1529,6 @@ async fn staged_branch_shared_between_inventory_and_directory_branches_snapshot(
         .await
         .unwrap();
 
-    let service = Service::new(store.client());
     let query = InventoryQuery {
         limit: 10,
         search: None,
@@ -1519,6 +1540,7 @@ async fn staged_branch_shared_between_inventory_and_directory_branches_snapshot(
     assert_eq!(unobserved_branches.get(&repo_key), None);
     assert_eq!(unobserved_branches.get(&plain_key), None);
 
+    drop(release);
     service.pipeline.reconcile_directories().await.unwrap();
     let observed = service.project_inventory(&query).unwrap();
     let repo_entry = observed

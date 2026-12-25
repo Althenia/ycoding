@@ -824,21 +824,40 @@ impl Locations {
             .map(|cached| cached.services)
             .collect::<Vec<_>>();
         let count = before - cache.len();
-        drop(cache);
         let mut retired = self
             .0
             .retired
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let superseded = retired
+            .iter()
+            .enumerate()
+            .map(|(index, services)| {
+                services.production.as_ref().is_some_and(|composed| {
+                    cache
+                        .values()
+                        .map(|cached| &cached.services)
+                        .chain(&retired[index + 1..])
+                        .filter_map(|newer| newer.production.as_ref())
+                        .any(|newer| Arc::ptr_eq(&newer.platform.shell, &composed.platform.shell))
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut superseded = superseded.into_iter();
         removed.extend(retired.extract_if(.., |services| {
+            let superseded = superseded.next() == Some(true);
             Arc::strong_count(services) == 1
                 && !services.pending().in_use()
-                && !services
-                    .production
-                    .as_ref()
-                    .is_some_and(|composed| composed.in_use())
+                && !services.production.as_ref().is_some_and(|composed| {
+                    if superseded {
+                        composed.held()
+                    } else {
+                        composed.in_use()
+                    }
+                })
         }));
         drop(retired);
+        drop(cache);
         self.close_sets(removed)?;
         Ok(count)
     }

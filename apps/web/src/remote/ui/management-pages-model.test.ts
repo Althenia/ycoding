@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test"
 import { createRoot, createSignal } from "solid-js"
 import { remoteOperations, type ProviderAuthInfo, type RemoteDeviceInfo } from "@ycoding-ai/remote"
 import { applySessionEvent, createSessionView, readSessionSkills, type SessionSkillsState } from "../projection"
+import type { InteractionView } from "../interaction-control"
 import type { CatalogView } from "../catalog"
 import type { SkillScope } from "../store"
 import {
@@ -82,9 +83,23 @@ describe("management pages model", () => {
   })
 
   test("filters MCP resources/templates, skills with activation/conflict state, and real plugins without substituting commands or agents", () => {
-    expect(filterMcpItems(undefined, "")).toEqual([])
-    expect(filterMcpItems(sampleCatalog, "").map((item) => item.kind)).toEqual(["resource", "template"])
-    expect(filterMcpItems(sampleCatalog, "api").map((item) => item.name)).toEqual(["api-spec"])
+    const templates = [
+      { server: "docs", name: "page", uriTemplate: "docs://page/{id}" },
+      { server: "search", name: "page", uriTemplate: "docs://page/{id}" },
+    ]
+    expect(filterMcpItems(undefined, undefined, "")).toEqual([])
+    expect(filterMcpItems(sampleCatalog, undefined, "").map((item) => item.kind)).toEqual(["resource", "reference"])
+    expect(filterMcpItems(sampleCatalog, templates, "").map((item) => [item.kind, item.name, item.server])).toEqual([
+      ["resource", "workspace-doc", undefined],
+      ["template", "page", "docs"],
+      ["template", "page", "search"],
+      ["reference", "api-spec", undefined],
+    ])
+    expect(new Set(filterMcpItems(sampleCatalog, templates, "").map((item) => item.key)).size).toBe(4)
+    expect(filterMcpItems(sampleCatalog, templates, "search").map((item) => item.server)).toEqual(["search"])
+    expect(filterMcpItems(sampleCatalog, templates, "template").map((item) => item.name)).toEqual(["page", "page", "api-spec"])
+    expect(filterMcpItems(undefined, templates, "").map((item) => item.uri)).toEqual(["docs://page/{id}", "docs://page/{id}"])
+    expect(filterMcpItems(sampleCatalog, templates, "api").map((item) => item.name)).toEqual(["api-spec"])
 
     const sessionSkills = {
       active: [{ id: "sk_review", name: "Code review", content: "A", activationMessageID: "m1" }],
@@ -315,7 +330,7 @@ describe("management pages model", () => {
   test("the remote catalog excludes local credential, skill and plugin administration and allows only the W200 MCP server actions", () => {
     expect(remoteOperations).toContain("provider.auth.list")
     expect(remoteOperations).toContain("session.skill")
-    expect<readonly string[]>(remoteOperations.filter(operation => /^(credential\.|mcp\.(?!app\.)|skill\.|plugin\.)/.test(operation))).toEqual(["mcp.list", "mcp.add", "mcp.connect", "mcp.disconnect"])
+    expect<readonly string[]>(remoteOperations.filter(operation => /^(credential\.|mcp\.(?!app\.)|skill\.|plugin\.)/.test(operation))).toEqual(["mcp.list", "mcp.add", "mcp.connect", "mcp.disconnect", "mcp.resource.catalog"])
   })
 })
 
@@ -327,4 +342,51 @@ test("the selected Session's interaction is watched while the conversation or Br
   expect(watched(false, 107)).toBe(false)
   expect(watched(false, undefined)).toBe(false)
   expect(watched(false, 108, false)).toBe(false)
+})
+
+describe("browser target state", () => {
+  const generation = "11111111-1111-4111-8111-111111111111"
+  const chrome = { platform: "chrome", generation } as const
+  const of = (status: InteractionView["status"]) => browserTargetSummary({ revealed: false, status }, "open")
+  const stopped = (reason: string) => of(JSON.parse(JSON.stringify({ state: "stopped", ...chrome, reason, cleanup: "complete" })))
+
+  test("an active and a paused Chrome target keep their label", () => {
+    expect(of({ state: "active", ...chrome, label: "Docs tab" })).toMatchObject({ state: "active", label: "Docs tab" })
+    expect(of({ state: "paused", ...chrome, label: "Docs tab", reason: "user_takeover" })).toMatchObject({ state: "paused", label: "Docs tab" })
+  })
+
+  test("a normal stop and every other known reason stay a stop", () => {
+    for (const reason of ["stopped", "rejected", "expired", "uncertain", "permission", "shutdown"])
+      expect(stopped(reason).detail).toBe("Target control stopped.")
+  })
+
+  test("a lost target says it was lost and how to connect again", () => {
+    expect(stopped("target_lost").detail).toBe("Target lost. To connect again, open Live Control.")
+    expect(stopped("disconnected").detail).toBe("Target lost: the platform disconnected. To connect again, open Live Control.")
+  })
+
+  test("an unknown reason is never called a loss", () => {
+    for (const reason of ["something_new", "constructor", "toString"]) expect(stopped(reason).detail).toBe("Target control stopped.")
+  })
+
+  test("a target that returns after a loss is shown as active again", () => {
+    expect(stopped("target_lost").state).toBe("stopped")
+    expect(of({ state: "active", ...chrome, label: "Docs tab" })).toMatchObject({ state: "active", label: "Docs tab", detail: "Active chrome target." })
+  })
+
+  test("a macOS window is never filed under Chrome", () => {
+    for (const status of [
+      { state: "pending", platform: "macos", generation },
+      { state: "active", platform: "macos", generation, label: "Editor window" },
+      { state: "paused", platform: "macos", generation, label: "Editor window", reason: "user_takeover" },
+      { state: "stopped", platform: "macos", generation, reason: "target_lost", cleanup: "complete" },
+    ] as const)
+      expect(of(status)).toEqual({ state: "unavailable", label: "No active target", detail: "No paired Chrome tab is currently attached." })
+  })
+
+  test("the live target belongs to the entry its kind names, and to Chrome when the kind is unknown", () => {
+    const view = { revealed: false, status: { state: "active", ...chrome, label: "Docs tab" } } as const
+    for (const [target, entry] of [["chrome-tab", "chrome"], ["chrome-owned", "tab"], ["chrome-isolated", "isolated"], [undefined, "chrome"]] as const)
+      expect(browserTargetSummary({ ...view, ...(target ? { target } : {}) }, "open").entry).toBe(entry)
+  })
 })

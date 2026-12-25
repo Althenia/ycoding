@@ -18,6 +18,7 @@ use ycoding_schema::{
 use ycoding_store::{IndexOrder, IndexQuery};
 
 const SUPPRESSED_REASON: &str = "Repeated intervention on unchanged evidence; waiting for new user input, tool outcome, or state change.";
+const STALLED: u64 = 2;
 const DEFAULT_WAIT_REASON: &str = "Waiting for new user input, tool outcome, or state change.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,6 +82,10 @@ pub type SteerFuture<'a> = Pin<Box<dyn Future<Output = Option<SteerDecision>> + 
 
 pub trait Steer: Send + Sync {
     fn steer(&self, request: SteerRequest) -> SteerFuture<'_>;
+
+    fn unstick(&self, _: SteerRequest) -> SteerFuture<'_> {
+        Box::pin(async { None })
+    }
 }
 
 #[derive(Debug)]
@@ -257,7 +262,7 @@ pub(crate) async fn prepare_continuation(
         .steer(SteerRequest {
             session_id: session_id.clone(),
             goal: goal.clone(),
-            latest_assistant_text,
+            latest_assistant_text: latest_assistant_text.clone(),
         })
         .await
     else {
@@ -309,7 +314,18 @@ pub(crate) async fn prepare_continuation(
     } else {
         0
     };
-    if same_condition && repeat_count >= 2 {
+    let turn = if same_condition && repeat_count == STALLED {
+        steer
+            .unstick(SteerRequest {
+                session_id: session_id.clone(),
+                goal: goal.clone(),
+                latest_assistant_text,
+            })
+            .await
+    } else {
+        None
+    };
+    if same_condition && repeat_count >= STALLED && turn.is_none() {
         let suppressed = GoalSupervision {
             last_kind: prev.and_then(|s| s.last_kind).or(Some(decision.kind)),
             last_focus: prev.and_then(|s| s.last_focus.clone()).or(Some(focus_key)),
@@ -326,6 +342,13 @@ pub(crate) async fn prepare_continuation(
             .await?;
         return Ok(None);
     }
+    let (decision, normalized_directive, repeat_count) = match turn {
+        Some(turn) => {
+            let directive = GoalSupervision::bound_text(&turn.text, 400);
+            (turn, directive, STALLED + 1)
+        }
+        None => (decision, normalized_directive, repeat_count),
+    };
     let next_supervision = GoalSupervision {
         last_kind: Some(decision.kind),
         last_focus: Some(focus_key),

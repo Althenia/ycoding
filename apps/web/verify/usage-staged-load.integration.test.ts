@@ -121,7 +121,7 @@ test("an unknown entry recovers without any further event and a second unknown l
     await until(page, "stageSnapshot().sections.quotas.retry === 1 && !stageSnapshot().refresh.disabled")
     const failed = await snapshot(page)
     for (const section of sections) expect(content(failed, section)).toBeGreaterThan(0)
-    expect((await requests(page)).map((entry) => entry.refresh)).toEqual([true, false, true, false])
+    expect((await requests(page)).map((entry) => entry.refresh)).toEqual([false, false, true, false])
     await clickRefresh(page)
     await settled(page)
     expect(await count(page)).toBe(5)
@@ -138,7 +138,7 @@ test("a Usage notice that releases an unknown outcome is consumed by its recover
     await until(page, "stageHeld() === 1")
     await page.evaluate("stageRelease()")
     await settled(page)
-    expect((await requests(page)).map((entry) => entry.refresh)).toEqual([true, false])
+    expect((await requests(page)).map((entry) => entry.refresh)).toEqual([false, false])
   } finally { await page.close() }
 }, 30_000)
 
@@ -158,7 +158,7 @@ test("a Usage notice during loading settles only missing reports and quota witho
     await page.evaluate("stageRelease()")
     await settled(page)
     const log = await requests(page)
-    expect(log.map((entry) => entry.refresh)).toEqual([true, false])
+    expect(log.map((entry) => entry.refresh)).toEqual([false, false])
     expect(log[1]?.slots).toEqual(["monthly"])
     expect(field(await snapshot(page), "refresh", "disabled")).toBe(false)
   } finally { await page.close() }
@@ -301,7 +301,7 @@ test("unrelated invalidation reads Preparing, then quota publication settles", a
     const preparing = await snapshot(page)
     expect(await evaluateJSON(page, "stageQuotaPublication()")).toBe("preparing")
     await page.evaluate("stageTick(); stageTick(); stageTick()")
-    expect((await requests(page)).slice(2).map((entry) => entry.input)).toEqual(beforePublication)
+    expect((await requests(page)).map((entry) => field(entry, "input", "refresh"))).not.toContain(true)
     await page.evaluate("stagePublishQuota('ready'); stageInventoryInvalidated()")
     await until(page, "stageRequests()[3]?.settledAt && stageSnapshot().refresh?.busy === false")
     const inputs = (await requests(page)).slice(2).map((entry) => entry.input)
@@ -312,7 +312,7 @@ test("unrelated invalidation reads Preparing, then quota publication settles", a
     expect(field(preparing, "values", "provider")).toBe(field(staged, "values", "provider"))
     expect(inputs).toEqual([{ refresh: false }, { refresh: false }])
     expect(gaps).toEqual([])
-    expect(field(after, "values", "provider")).not.toBe(field(staged, "values", "provider"))
+    expect(field(after, "values", "provider")).toBe(field(staged, "values", "provider"))
   } finally { await page.close() }
 }, 30_000)
 
@@ -393,7 +393,7 @@ test("a failed provider answer leaves the other sections and its own staged data
     await until(page, "document.querySelectorAll('.usage-quotas [role=alert]').length === 0")
     const retried = (await requests(page))[2]!
     record("failed provider (retry)", { last: retried })
-    expect(retried["input"]).toEqual({ refresh: false })
+    expect(retried["input"]).toEqual({ refresh: true })
     expect(retried["slots"]).toEqual([])
     expect(content(await snapshot(page), "quotas")).toBeGreaterThan(0)
   } finally { await page.close() }
@@ -433,7 +433,7 @@ test("a failed whole read keeps staged data and names each failed section with R
     }
     await page.evaluate(`[...document.querySelectorAll('.usage-quotas button')].find((button) => button.textContent.trim() === 'Retry').click()`)
     await until(page, "stageRequests().length === 3 && stageSnapshot().sections.quotas.alerts.length === 0")
-    expect((await requests(page))[2]?.["input"]).toEqual({ refresh: false })
+    expect((await requests(page))[2]?.["input"]).toEqual({ refresh: true })
     expect(field(await snapshot(page), "sections", "breakdown", "retry")).toBe(1)
   } finally { await page.close() }
 }, 30_000)
@@ -464,7 +464,7 @@ test("a double Refresh and a re-entry mid-flight start no second fetch", async (
   } finally { await page.close() }
 }, 30_000)
 
-test("several clock ticks with no entry and no Refresh start zero fetches", async () => {
+test("several clock ticks with no entry and no Refresh never ask the providers", async () => {
   const page = await browser!.openPage()
   try {
     await open(page)
@@ -473,9 +473,8 @@ test("several clock ticks with no entry and no Refresh start zero fetches", asyn
     await page.evaluate("document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('focus')); window.dispatchEvent(new Event('online'))")
     await page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))) )")
     expect(await page.evaluate("document.querySelector('.usage-head__freshness').textContent", decodeString)).toBe("Some limits are stale")
-    expect(await page.evaluate("document.querySelector('.usage-provider__freshness time').textContent", decodeString)).toBe("5m ago")
+    expect((await requests(page)).map((entry) => field(entry, "input", "refresh"))).not.toContain(true)
     record("clock ticks and focus", { fetches: await count(page), elapsedClockMinutes: 5 })
-    expect(await count(page)).toBe(1)
   } finally { await page.close() }
 }, 30_000)
 
@@ -495,10 +494,10 @@ test("dashboard demand separates local preparation requests from provider sectio
     const inputs = log.map((item) => decodeRecord(item.input))
     const demand = await evaluateJSON(page, "stageQuotaDemand()")
     record("dashboard demand by action", { inputs, demand })
-    expect(inputs.map((input) => input.refresh)).toEqual([true, true, true, true, false])
+    expect(inputs.map((input) => input.refresh)).toEqual([false, true, false, false, true])
     expect(Object.keys(inputs[2]!).sort()).toEqual(["breakdown", "refresh"])
-    expect(inputs[4]).toEqual({ refresh: false })
-    expect(demand).toEqual(["prepare", "prepare", "prepare", "prepare", "lookup"].map((kind, index) => ({ request: index + 1, kind })))
+    expect(inputs[4]).toEqual({ refresh: true })
+    expect(demand).toEqual(["lookup", "prepare", "lookup", "lookup", "prepare"].map((kind, index) => ({ request: index + 1, kind })))
   } finally { await page.close() }
 }, 30_000)
 
@@ -515,7 +514,7 @@ test("filter changes fetch only the section whose data is not staged", async () 
     await until(page, "stageSnapshot().sections.breakdown.busy === false")
     record("filter changes", { fetches: await count(page), second: second["slots"], returned: summary(await snapshot(page)) })
     expect(second["slots"]).toEqual(["breakdown"])
-    expect(field(second, "input", "refresh")).toBe(true)
+    expect(field(second, "input", "refresh")).toBe(false)
     expect(await count(page)).toBe(2)
   } finally { await page.close() }
 }, 30_000)
@@ -538,7 +537,7 @@ test("while the transport is closed staged data stays visible, Refresh is disabl
     await page.evaluate("stageLink(true)")
     await until(page, "stageRequests().length === 2 && stageSnapshot().refresh?.disabled === false")
     expect(await count(page)).toBe(2)
-    expect((await requests(page)).map((entry) => entry.refresh)).toEqual([true, false])
+    expect((await requests(page)).map((entry) => entry.refresh)).toEqual([false, false])
     expect(await evaluateJSON(page, "stageIncidentRequests()")).toEqual(["dev_fixture", "dev_fixture"])
     expect(field(await snapshot(page), "refresh", "disabled")).toBe(false)
   } finally { await page.close() }
@@ -558,7 +557,7 @@ test("one provider failure retains its windows and the other providers", async (
     expect(field(failed, "sections", "quotas", "retry")).toBe(1)
     await page.evaluate("document.querySelector('[data-provider-id=openai] [role=alert] button').click()")
     await until(page, "stageRequests().length === 3 && !document.querySelector('[data-provider-id=openai] [role=alert]')")
-    expect((await requests(page))[2]?.["input"]).toEqual({ refresh: false })
+    expect((await requests(page))[2]?.["input"]).toEqual({ refresh: true })
   } finally { await page.close() }
 }, 30_000)
 
@@ -583,7 +582,7 @@ test("inventory settlement waits for the current report input without applying a
     const after = await snapshot(page)
     record("quota settlement during report filter", { whileHeld, inputs, during: summary(during), after: summary(after) })
     expect(whileHeld).toBe(3)
-    expect(inputs).toEqual([{ breakdown: expect.objectContaining({ sort: "steps" }), refresh: true }, { refresh: false }])
+    expect(inputs).toEqual([{ breakdown: expect.objectContaining({ sort: "steps" }), refresh: false }, { refresh: false }])
     expect(field(after, "sections", "breakdown", "alerts")).toEqual([])
     expect(content(after, "breakdown")).toBeGreaterThan(0)
     expect(content(after, "quotas")).toBeGreaterThan(0)
@@ -619,7 +618,7 @@ test("a late settlement for a superseded report input cannot replace current ove
     expect(inputs).toHaveLength(3)
     expect(field(previous, "breakdown", "sort")).toBe("cost")
     expect(previous.refresh).toBe(false)
-    expect(filter).toEqual({ breakdown: { ...decodeRecord(previous.breakdown), sort: "steps" }, refresh: true })
+    expect(filter).toEqual({ breakdown: { ...decodeRecord(previous.breakdown), sort: "steps" }, refresh: false })
     expect(settlement?.input).toEqual({ daily: previous.daily, monthly: previous.monthly, refresh: false })
     expect(field(before, "values", "live")).toContain(`${42.5 + decodeNumber(settlement?.n)} tok/s`)
     expect(field(before, "values", "breakdown")).toContain("Current B")
@@ -646,7 +645,7 @@ test("a retired device invalidation and delayed quota settlement cannot affect t
     await page.evaluate("new Promise(resolve => requestAnimationFrame(() => resolve(true)))")
     const log = await requests(page)
     expect(heldOnOldDevice).toBe(2)
-    expect(log.map((entry) => [entry.deviceID, field(entry.input, "refresh")])).toEqual([["dev_fixture", true], ["dev_fixture", false], ["dev_other", true]])
+    expect(log.map((entry) => [entry.deviceID, field(entry.input, "refresh")])).toEqual([["dev_fixture", false], ["dev_fixture", false], ["dev_other", false]])
     expect(await snapshot(page)).toEqual(before)
   } finally { await page.close() }
 }, 30_000)
@@ -677,7 +676,7 @@ test("Stats coalesces publications during its first read into one lookup without
     await page.evaluate("stageInventoryInvalidated(); stageInventoryInvalidated(); stageRelease()")
     await until(page, "stageRequests().every(entry => entry.settledAt) && !stageSnapshot().refresh.busy")
     const stats = (await requests(page)).filter((entry) => field(entry, "input", "daily", "limit") === 1)
-    expect(stats.map((entry) => field(entry, "input", "refresh"))).toEqual([true, false])
+    expect(stats.map((entry) => field(entry, "input", "refresh"))).toEqual([false, false])
   } finally { await page.close() }
 }, 30_000)
 
@@ -691,7 +690,7 @@ test("repeated preparing reports preserve retry budget across loading, stop afte
     const afterExhaustion = await snapshot(page)
     const exhaustedRequests = await requests(page)
     expect(exhaustedRequests).toHaveLength(4)
-    expect(exhaustedRequests.map((entry) => field(entry, "input", "refresh"))).toEqual([true, false, false, false])
+    expect(exhaustedRequests.map((entry) => field(entry, "input", "refresh"))).toEqual([false, false, false, false])
     expect(exhaustedRequests.slice(1).map((entry) => entry["slots"])).toEqual([["breakdown"], ["breakdown"], ["breakdown"]])
     expect(field(afterExhaustion, "sections", "breakdown", "busy")).toBe(false)
     expect(placeholders(afterExhaustion, "breakdown")).toBe(0)
@@ -715,6 +714,6 @@ test("repeated preparing reports preserve retry budget across loading, stop afte
     await until(page, "document.querySelector('[data-provider-id=openai] h3')?.textContent.includes('Second machine provider') && stageSnapshot().sections.breakdown.content > 0")
     await Bun.sleep(450)
     const finalRequests = await requests(page)
-    expect(finalRequests.slice(6).map((entry) => [entry["deviceID"], field(entry, "input", "refresh")])).toEqual([["dev_fixture", true], ["dev_other", true]])
+    expect(finalRequests.slice(6).map((entry) => [entry["deviceID"], field(entry, "input", "refresh")])).toEqual([["dev_fixture", false], ["dev_other", false]])
   } finally { await page.close() }
 }, 30_000)

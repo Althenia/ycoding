@@ -1,8 +1,6 @@
 use ring::digest;
 use ycoding_ai::{cache::HintType, llm};
-use ycoding_schema::{
-    DomainEncode, JsonValue, LosslessString, ObjectEncoder, permission, stringify_json,
-};
+use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, stringify_json};
 
 pub const POLICY_REVISION: &str = "provider-native/v8";
 
@@ -19,9 +17,6 @@ pub struct Namespace<'a> {
     pub provider_id: LosslessString,
     pub model_id: LosslessString,
     pub account_identity_digest: Option<&'a str>,
-    pub permissions: &'a [permission::Rule],
-    pub system: &'a [llm::TextPart],
-    pub tools: &'a [llm::ToolDefinition],
 }
 
 pub fn sha256(text: &str) -> String {
@@ -101,7 +96,7 @@ pub fn tool_digest(tools: &[llm::ToolDefinition]) -> String {
 pub fn namespace(input: &Namespace) -> String {
     sha256(&canonical_json(
         &ObjectEncoder::new()
-            .field("namespace", "session-prompt-cache/v2")
+            .field("namespace", "session-prompt-cache/v3")
             .optional(
                 "scope",
                 &input.scope.map(|scope| {
@@ -120,12 +115,6 @@ pub fn namespace(input: &Namespace) -> String {
                 &input.account_identity_digest.map(LosslessString::from),
             )
             .field("policyRevision", POLICY_REVISION)
-            .field(
-                "permissions",
-                &JsonValue::Array(input.permissions.iter().map(|rule| rule.encode()).collect()),
-            )
-            .field("system", &system_value(input.system))
-            .field("tools", &tools_value(input.tools))
             .finish(),
     ))
 }
@@ -472,6 +461,34 @@ pub fn provider_options(input: &OptionsInput) -> Options {
             .field("openrouter", &openrouter)
             .finish(),
         cache,
+    }
+}
+
+pub fn without_writes(request: &mut llm::Request) {
+    request.cache = ycoding_ai::cache::Policy::None;
+    let route = request.model.route.id.clone();
+    let model = request.model.id.as_str().unwrap_or_default().to_lowercase();
+    if ycoding_ai::cache::supports_prompt_cache_breakpoints(&route, &model) {
+        crate::session::runner::with_provider_field(
+            &mut request.provider_options,
+            "openai",
+            "promptCacheOptions",
+            ObjectEncoder::new()
+                .field("mode", "explicit")
+                .field("ttl", "30m")
+                .finish(),
+        );
+    }
+    if route == "gemini" && (model.starts_with("gemini-4") || model == "gemini-helium") {
+        let mut body = match request.http.body.take() {
+            Some(JsonValue::Object(body)) => body,
+            _ => ycoding_schema::JsonObject::new(),
+        };
+        body.insert(
+            "cacheControl".into(),
+            ObjectEncoder::new().field("mode", "OFF").finish(),
+        );
+        request.http.body = Some(JsonValue::Object(body));
     }
 }
 

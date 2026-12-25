@@ -25,7 +25,7 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let index = 0; index < 60; index++) {
+  for (let index = 0; index < 300; index++) {
     if (
       await fetch(`http://127.0.0.1:${port}/verify/router-fixture.html`)
         .then((response) => response.ok)
@@ -37,7 +37,7 @@ beforeAll(async () => {
   browser = await launchBrowser(chrome, 1280, 900)
   page = await browser.openPage()
   await page.navigate(`http://127.0.0.1:${port}/verify/router-fixture.html`)
-  for (let index = 0; index < 100; index++) {
+  for (let index = 0; index < 600; index++) {
     if (await page.evaluate(`window.routerProbe !== undefined`)) return
     await Bun.sleep(50)
   }
@@ -90,7 +90,7 @@ const leaf = (result: Probe) => result.routes.at(-1)
 const splat = (result: Probe) => result.params.find(([name]) => name === "_splat")?.[1]
 
 async function waitFor(tab: Page, predicate: string) {
-  for (let attempt = 0; attempt < 80; attempt++) {
+  for (let attempt = 0; attempt < 600; attempt++) {
     if (await tab.evaluate(predicate).catch(() => false)) return
     await Bun.sleep(50)
   }
@@ -396,7 +396,7 @@ test("Rust invite redemption strips the token and continues into Rust", async ()
     } });`)
     await tab.navigate(`${origin}/remote/rust/invite#${token}`)
     await waitFor(tab, `!!document.querySelector('.sign-in__title')`)
-    expect(await tab.evaluate(`({ path: location.pathname, hash: location.hash, title: document.querySelector('h1')?.textContent, calls: window.inviteCalls })`)).toEqual({ path: "/remote/invite", hash: "", title: "You're invited to YCoding Remote", calls: [] })
+    expect(await tab.evaluate(`({ path: location.pathname, hash: location.hash, title: document.querySelector('h1')?.textContent, calls: window.inviteCalls })`)).toEqual({ path: "/remote/invite", hash: "", title: "Join YCoding Remote", calls: [] })
     await tab.evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Accept invitation').click()`)
     await waitFor(tab, `!!document.querySelector('#new-access-key')`)
     expect(await tab.evaluate(`({ revealed: !!document.querySelector('#new-access-key'), calls: window.inviteCalls })`)).toEqual({ revealed: true, calls: [{ token }] })

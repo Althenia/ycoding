@@ -277,13 +277,16 @@ pub(super) fn cache_hit(total: &Value) -> String {
     let tokens = &total["tokens"];
     let read = number(&tokens["cache"]["read"]);
     let input = read + number(&tokens["input"]) + number(&tokens["cache"]["write"]);
-    if coverage(total) == Some(Coverage::Unreported)
-        || cache_read(total, compact_number).is_empty()
-        || input <= 0.0
-    {
+    let reported = number(&total["cacheReportedInput"]);
+    if coverage(total) == Some(Coverage::Unreported) || reported <= 0.0 {
         NOT_REPORTED.to_owned()
     } else {
-        format!("{}%", to_fixed(read / input * 100.0, 0))
+        let incomplete = if reported < input {
+            " · incomplete"
+        } else {
+            ""
+        };
+        format!("{}%{incomplete}", to_fixed(read / reported * 100.0, 0))
     }
 }
 
@@ -351,10 +354,7 @@ impl Usage {
             ],
             "session" => vec![("Sessions", count), ("Active", self.active_count())],
             "project" => vec![("Projects", count), ("Machines", NOT_REPORTED.to_owned())],
-            "agent" => vec![
-                ("Subagents", count),
-                ("Active hosts", NOT_REPORTED.to_owned()),
-            ],
+            "agent" => vec![("Agents", count), ("Active hosts", NOT_REPORTED.to_owned())],
             "prompt" => vec![
                 ("Turns", count),
                 (
@@ -363,10 +363,17 @@ impl Usage {
                 ),
             ],
             "task" => vec![("Tasks", count), ("Longest", longest_task(report, rows))],
-            _ => vec![
-                ("Top model", named(largest(rows, 0))),
-                ("Profiles", distinct("profile")),
-            ],
+            _ => {
+                let top = match group {
+                    "provider" => "Top provider",
+                    "profile" => "Top profile",
+                    _ => "Top model",
+                };
+                vec![
+                    (top, named(largest(rows, 0))),
+                    ("Profiles", distinct("profile")),
+                ]
+            }
         }
     }
 
@@ -464,7 +471,10 @@ impl Usage {
             )]));
             let tokens = token_total(row, compact_number);
             let cost = table_cost(row);
-            let mut parts = vec![format!("{} steps", format_number(number(&row["logical"])))];
+            let mut parts = vec![crate::sheet_view::noun(
+                &format_number(number(&row["logical"])),
+                "step",
+            )];
             if !tokens.is_empty() {
                 parts.push(format!("{tokens} tokens"));
             } else if coverage(row) == Some(Coverage::Unreported) {
@@ -472,6 +482,38 @@ impl Usage {
             }
             if !cost.is_empty() {
                 parts.push(cost);
+            }
+            match group {
+                "prompt" => {
+                    let count = |value: &Value| {
+                        value
+                            .as_f64()
+                            .filter(|_| coverage(row) != Some(Coverage::Unreported))
+                            .map_or_else(|| NOT_REPORTED.to_owned(), compact_number)
+                    };
+                    let tokens = &row["tokens"];
+                    parts = vec![
+                        format!("in {}", count(&tokens["input"])),
+                        format!("out {}", count(&tokens["output"])),
+                        format!("cached {}", count(&tokens["cache"]["read"])),
+                    ];
+                }
+                "task" => {
+                    parts = vec![
+                        Some(table_cost(row))
+                            .filter(|cost| !cost.is_empty())
+                            .unwrap_or_else(|| format!("cost {NOT_REPORTED}")),
+                        super::task_duration(row),
+                        format!(
+                            "owner {}",
+                            wire::field(&row["owner"], "title")
+                                .or_else(|| wire::field(&row["owner"], "sessionID"))
+                                .unwrap_or(NOT_REPORTED)
+                        ),
+                    ];
+                }
+                "agent" => parts.push(descendant_totals(&row["inclusive"])),
+                _ => {}
             }
             lines.push(title);
             lines.push(glyphs(&[span(
@@ -560,6 +602,23 @@ impl Usage {
     }
 }
 
+fn descendant_totals(inclusive: &Value) -> String {
+    let totals = [
+        Some(token_total(inclusive, compact_number))
+            .filter(|tokens| !tokens.is_empty())
+            .map(|tokens| format!("{tokens} tokens")),
+        Some(table_cost(inclusive)).filter(|cost| !cost.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if totals.is_empty() {
+        format!("with descendants {NOT_REPORTED}")
+    } else {
+        format!("with descendants {}", totals.join(" · "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +632,72 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_total_counts_cache_reads_over_the_input_that_reported_them() {
+        let total = |read: u64, write: u64, input: u64, reported: Option<u64>| {
+            let mut total = serde_json::json!({
+                "tokens":{"input":input,"output":10,"reasoning":5,"cache":{"read":read,"write":write}}
+            });
+            if let Some(reported) = reported {
+                total["cacheReportedInput"] = reported.into();
+            }
+            total
+        };
+        assert_eq!(cache_hit(&total(700, 100, 600, Some(1400))), "50%");
+        assert_eq!(
+            cache_hit(&total(700, 100, 1600, Some(1400))),
+            "50% · incomplete"
+        );
+        assert_eq!(cache_hit(&total(0, 0, 1000, None)), NOT_REPORTED);
+        assert_eq!(cache_hit(&total(700, 100, 600, None)), NOT_REPORTED);
+        assert_eq!(cache_hit(&total(0, 0, 1000, Some(1000))), "0%");
+    }
+
+    #[test]
+    fn an_agent_row_shows_the_totals_with_descendants_or_says_they_are_missing() {
+        let reported = descendant_totals(&serde_json::json!({
+            "tokens":{"input":900,"output":100,"reasoning":0,"cache":{"read":0,"write":0}},
+            "cost":2.5
+        }));
+        assert!(
+            reported.starts_with("with descendants ")
+                && reported.contains("tokens")
+                && reported.contains("$2.50"),
+            "{reported}"
+        );
+        assert_eq!(
+            descendant_totals(&Value::Null),
+            format!("with descendants {NOT_REPORTED}")
+        );
+    }
+
+    #[test]
+    fn a_summary_card_names_what_its_number_counts() {
+        let (usage, _) = Usage::open();
+        let report = serde_json::json!({"rowCount":2,"rows":[{"key":"openai","label":"openai","cost":1.0,"tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}],"total":{}});
+        for (group, title) in [
+            ("agent", "Agents"),
+            ("provider", "Top provider"),
+            ("profile", "Top profile"),
+            ("model", "Top model"),
+        ] {
+            assert_eq!(usage.summary_cards(&report, group)[0].0, title, "{group}");
+        }
+    }
+
+    #[test]
+    fn a_project_row_starts_with_the_folder_name_and_keeps_the_path() {
+        for (label, shown) in [
+            ("/srv/work/app", "app · /srv/work/app"),
+            ("/srv/work/app/", "app · /srv/work/app/"),
+            ("Global (no project)", "Global (no project)"),
+            ("/", "/"),
+        ] {
+            let row = serde_json::json!({"key":"prj","label":label});
+            assert_eq!(report_label(&row, "project"), shown);
+        }
     }
 
     #[test]

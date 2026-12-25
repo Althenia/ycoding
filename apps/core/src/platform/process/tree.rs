@@ -261,7 +261,7 @@ impl Group {
     }
 
     async fn send(&mut self, signal: KillSignal) -> Result<(), CleanupError> {
-        if !self.populated().await.map_err(CleanupError::Observation)? {
+        if !self.observe().await.map_err(CleanupError::Observation)? {
             return Ok(());
         }
         let leader = self.leader as i32;
@@ -284,7 +284,7 @@ impl Group {
             if Instant::now() >= deadline {
                 return Ok(false);
             }
-            let Ok(populated) = crate::exec::timeout_at(deadline, self.populated()).await else {
+            let Ok(populated) = crate::exec::timeout_at(deadline, self.observe()).await else {
                 return Ok(false);
             };
             if !populated? {
@@ -298,7 +298,9 @@ impl Group {
     }
 
     pub(crate) async fn escalate(&mut self, options: KillOptions) -> Result<(), CleanupError> {
-        self.send(options.signal).await?;
+        if let Err(refused) = self.send(options.signal).await {
+            return self.gone_despite(refused).await;
+        }
         if options.signal == KillSignal::Term {
             if self
                 .gone(options.force_kill_after.unwrap_or(TERMINATE_GRACE))
@@ -307,7 +309,9 @@ impl Group {
             {
                 return Ok(());
             }
-            self.send(KillSignal::Kill).await?;
+            if let Err(refused) = self.send(KillSignal::Kill).await {
+                return self.gone_despite(refused).await;
+            }
         }
         if self
             .gone(KILL_CONFIRMATION)
@@ -319,6 +323,27 @@ impl Group {
         Err(CleanupError::Signal(io::Error::other(
             "Process group remained alive after SIGKILL",
         )))
+    }
+
+    async fn gone_despite(&mut self, refused: CleanupError) -> Result<(), CleanupError> {
+        if matches!(refused, CleanupError::Signal(_))
+            && matches!(self.gone(KILL_CONFIRMATION).await, Ok(true))
+        {
+            return Ok(());
+        }
+        Err(refused)
+    }
+
+    async fn observe(&mut self) -> io::Result<bool> {
+        let deadline = Instant::now() + KILL_CONFIRMATION;
+        loop {
+            match self.populated().await {
+                Err(_) if !self.recorded && Instant::now() < deadline => {
+                    crate::exec::sleep(MEMBERSHIP_POLL).await;
+                }
+                result => return result,
+            }
+        }
     }
 
     pub(crate) async fn stop(&mut self, options: KillOptions) -> io::Result<()> {

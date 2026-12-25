@@ -129,6 +129,18 @@ impl Folders {
     }
 }
 
+fn project_choices(
+    projects: &[(String, String, BTreeSet<String>)],
+    folders: &Folders,
+) -> Vec<(String, String)> {
+    projects
+        .iter()
+        .filter(|(_, name, _)| !name.trim().is_empty())
+        .map(|(id, name, _)| (id.clone(), name.clone()))
+        .chain(folders.choices())
+        .collect()
+}
+
 impl Selection {
     fn observe_agents(&mut self, team: &Team) {
         let runs: BTreeMap<_, _> = team
@@ -253,7 +265,12 @@ impl RenderOnce for Page {
         let view = selection
             .as_ref()
             .map(|selection| selection.read(cx).ops.view)
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                self.jump
+                    .and_then(team::ops_jump_for_screen)
+                    .map(|jump| jump.view)
+                    .unwrap_or_default()
+            });
         let heading = div()
             .flex()
             .flex_wrap()
@@ -276,14 +293,14 @@ impl RenderOnce for Page {
                 .flex_none(),
             );
         let back = self.submit.clone();
-        let heading = heading.child(desk::pill(
+        let back = desk::pill(
             "team-back-focus".into(),
             "\u{2190} Focus",
             Tone::Quiet,
             32.,
             palette,
             Rc::new(move || back(Intent::Show(ui::Page::Chat))),
-        ));
+        );
         let more = window.use_keyed_state("team-options-open", cx, |_, _| false);
         let more_open = *more.read(cx);
         let more_toggle = desk::pill_with_context(
@@ -374,14 +391,22 @@ impl RenderOnce for Page {
                     .gap_3()
                     .justify_between()
                     .when(!wide, |line| line.w_full())
-                    .child(summary)
+                    .children(more_open.then_some(summary))
                     .children(more_open.then(|| controls.flex_none()))
-                    .child(more_toggle),
+                    .children(selection.is_some().then_some(more_toggle))
+                    .child(back.ml_auto()),
             ),
         );
         let (Some(_), Some(selection), Some(data)) = (display_source, selection, data) else {
             let (label, role) = match (&self.state.team, display_source) {
-                (_, None) => ("Open a Session to see its Team.".into(), Role::Status),
+                (_, None) => (
+                    match view {
+                        team::OpsView::Subagents => "Open a Session to see its subagents.".into(),
+                        team::OpsView::Shells => "Open a Session to see its shells.".into(),
+                        _ => "Open a Session to see its Team.".into(),
+                    },
+                    Role::Status,
+                ),
                 (Read::Loading, _) => ("Reading direct subagents…".into(), Role::Status),
                 (Read::Failed(error), _) => (safe_text(error), Role::Alert),
                 _ => ("Team activity unavailable.".into(), Role::Status),
@@ -577,7 +602,8 @@ impl RenderOnce for Page {
                         team::OpsView::Shells => visible_shells.len(),
                         team::OpsView::Running => running_total,
                     };
-                    let label = format!("{} · {count}", view.label());
+                    let partial = data.shells_partial && view != team::OpsView::Subagents;
+                    let label = format!("{} · {}", view.label(), team::count_label(count, partial));
                     let select = selection.clone();
                     let activate: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
                         select.update(cx, |state, cx| {
@@ -695,11 +721,7 @@ impl RenderOnce for Page {
                 }))
         });
 
-        let choices: Vec<(String, String)> = projects
-            .iter()
-            .map(|(id, name, _)| (id.clone(), name.clone()))
-            .chain(folders.choices())
-            .collect();
+        let choices = project_choices(&projects, &folders);
         let empty_notice = ops_snapshot.filters.is_active().then(|| {
             let count = |ops: &team::OpsState, members: Option<&BTreeSet<String>>| {
                 let (children, shells) = match ops.view {
@@ -939,31 +961,33 @@ impl RenderOnce for Page {
             )
         });
 
+        let state_filter = state_toggle.map(|toggle| filter_dropdown(toggle, state_menu));
+        let (tree_state_filter, state_filter) = if ops_snapshot.view == team::OpsView::Tree {
+            (state_filter, None)
+        } else {
+            (None, state_filter)
+        };
         root = root
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .justify_between()
+                    .gap_2()
+                    .children(project_toggle.map(|toggle| filter_dropdown(toggle, project_menu)))
+                    .child(filter_dropdown(machine_toggle, machine_menu))
+                    .children(state_filter)
+                    .children(clear_filters),
+            )
+            .children(more_open.then(|| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
                     .gap_3()
                     .child(nav_bar)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .children(
-                                project_toggle.map(|toggle| filter_dropdown(toggle, project_menu)),
-                            )
-                            .child(filter_dropdown(machine_toggle, machine_menu))
-                            .children(
-                                state_toggle.map(|toggle| filter_dropdown(toggle, state_menu)),
-                            )
-                            .children(clear_filters),
-                    ),
-            )
+                    .children(tree_state_filter)
+            }))
             .children(empty_notice)
             .children(undo_bar)
             .children(
@@ -2005,6 +2029,11 @@ fn render_agent_detail(
     {
         card = card.child(fact("Directory", directory, palette));
     }
+    card = card.child(fact(
+        "Branch",
+        &super::branch_text(state, &child.session_id, revision, submit),
+        palette,
+    ));
     for (label, value) in team::detail(master_title, child, now) {
         card = card.child(fact(label, &value, palette));
     }
@@ -2425,7 +2454,11 @@ fn render_shell_detail(
                 .unwrap_or(&shell.directory),
             palette,
         ))
-        .child(fact("Branch", "Runtime sends no branch", palette))
+        .child(fact(
+            "Branch",
+            &super::branch_text(state, &shell.owner_session_id, revision, submit),
+            palette,
+        ))
         .child(
             fact("Command", &command_text, palette).debug_selector(|| "team-shell-command".into()),
         )
@@ -2660,12 +2693,11 @@ fn button(
 
 fn filter_dropdown(toggle: impl IntoElement, menu: Option<gpui::Stateful<gpui::Div>>) -> gpui::Div {
     div().relative().child(toggle).children(menu.map(|menu| {
-        div()
-            .absolute()
-            .top(px(34.))
-            .right_0()
-            .w(px(260.))
-            .child(gpui::deferred(menu.occlude()))
+        div().absolute().top(px(34.)).left_0().child(gpui::deferred(
+            gpui::anchored()
+                .snap_to_window_with_margin(px(8.))
+                .child(menu.w(px(260.)).occlude()),
+        ))
     }))
 }
 

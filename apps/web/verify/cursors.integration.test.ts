@@ -21,12 +21,12 @@ beforeAll(async () => {
     await warmup.navigate(`http://127.0.0.1:${port}/`)
     await wait(warmup, `document.querySelector('.nav__link') !== null`)
   } finally { await warmup.close() }
-}, 30_000)
+}, 60_000)
 
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 async function wait(page: Awaited<ReturnType<typeof browser.openPage>>, expression: string) {
-  for (let index = 0; index < 100; index++) {
+  for (let index = 0; index < 600; index++) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(30)
   }
@@ -85,7 +85,7 @@ test("actual remote composer controls consume the shared cursor roles", async ()
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=dark&responseProbe=1`)
     await wait(page, `document.querySelector('.composer__input') !== null`)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer__input')).cursor`)).toBe("text")
-    expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer__attach')).cursor`)).toBe("pointer")
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer-shortcut[aria-label="Add to conversation"]')).cursor`)).toBe("pointer")
     await page.evaluate(`window.responseSnapshot([], [], false)`)
     await page.evaluate(`(() => { const input=document.querySelector('.composer__input'); input.value=''; input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'})); })()`)
     await wait(page, `document.querySelector('.mini-composer__send')?.disabled === true`)

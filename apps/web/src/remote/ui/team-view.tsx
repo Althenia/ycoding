@@ -41,7 +41,7 @@ import {
   type OpsView,
 } from "./team-ops"
 import type { ReviewItemView } from "../projection"
-import { createTeamShellReader, shellExecution, taskExecution, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, taskStateLabel, teamActivityLabel, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShell, type TeamShellOutput, type TeamSubagent } from "./team-model"
+import { createTeamShellReader, shellExecution, taskExecution, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, readableSessionTitle, shellSessionName, taskStateLabel, teamActivityLabel, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShell, type TeamShellOutput, type TeamSubagent } from "./team-model"
 import "./team-view.css"
 
 type Tab = "subagents" | "review" | "shell" | "side-chats" | "swarm"
@@ -154,7 +154,7 @@ export function RunningExecution(props: {
     <section aria-label="Running shells">
       <Show when={running().shellNotice}>{notice => <p role="status">{notice()}</p>}</Show>
       <Show when={shellIDs().length} fallback={<Show when={!running().shellNotice}><p>No shells running right now.</p></Show>}>
-        {heading("Shells", shellIDs().length, 10, !!props.data().shellTruncated)}
+        {heading("Shells", shellIDs().length, 10, !!(props.data().shellRunningTruncated ?? props.data().shellTruncated))}
         <For each={shellIDs()}>{id => <OpsShellRow shell={shell(id)} ownerLabel={shellOwnerLabel(shell(id), props.data())} compact projects={props.projects ?? []} now={now}
           onSelect={() => props.onInspect ? props.onInspect({ kind: "shell", id }) : props.onOpen(shell(id).ownerID)} />}</For>
       </Show>
@@ -176,6 +176,7 @@ export function TeamView(props: {
   readonly onClose: () => void
   readonly onOpen: (sessionID: string) => void
   readonly onReadBranch?: (sessionID: string, signal: AbortSignal) => Promise<string | undefined>
+  readonly onReadDirectory?: (sessionID: string, signal: AbortSignal) => Promise<string | undefined>
   readonly onCancel: (childID: string) => Promise<TeamActionOutcome>
   readonly connectionKey?: string
   readonly connected?: boolean
@@ -563,6 +564,7 @@ type WorkspaceProps = {
   readonly onRestoreShell?: (shellID: string) => Promise<TeamActionOutcome>
   readonly onRestartShell?: (shellID: string, expectedPid?: number) => Promise<TeamActionOutcome>
   readonly onReadBranch?: (sessionID: string, signal: AbortSignal) => Promise<string | undefined>
+  readonly onReadDirectory?: (sessionID: string, signal: AbortSignal) => Promise<string | undefined>
 }
 
 export function TeamOpsWorkspace(props: WorkspaceProps): JSX.Element {
@@ -753,7 +755,7 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
         if (disposed || !current || scope() !== source || taskExecution(current) !== key || !connected()) return unavailable()
         if (isActiveSubagent(current.state)) return { status: "failed", message: "Stop requested. Remove after the task has stopped." }
       }
-      if (agent && (props.data().shellStatus !== "ready" || props.data().shellTruncated || props.data().shells.some(shell => shell.ownerID === row.sessionID && isShellRunning(shell)))) {
+      if (agent && (props.data().shellStatus !== "ready" || (props.data().shellRunningTruncated ?? props.data().shellTruncated) || props.data().shells.some(shell => shell.ownerID === row.sessionID && isShellRunning(shell)))) {
         return { status: "failed", message: "Confirm that all linked shells have stopped before removing this subagent." }
       }
       const result = agent ? await props.onRemoveSubagent!(row.sessionID) : await props.onRemoveShell!(row.id)
@@ -805,6 +807,10 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
   const [agentBranch, setAgentBranch] = createSignal<string>()
   const openBranch = latestBranch((sessionID, signal) => props.onReadBranch?.(sessionID, signal) ?? Promise.resolve(undefined), setAgentBranch)
   createEffect(on(createMemo(() => connected() ? inspectedTask()?.sessionID : undefined), openBranch))
+  const [agentDirectory, setAgentDirectory] = createSignal<string>()
+  const openDirectory = latestBranch((sessionID, signal) => props.onReadDirectory?.(sessionID, signal) ?? Promise.resolve(undefined), setAgentDirectory)
+  createEffect(on(createMemo(() => connected() && inspectedTask()?.directory === undefined ? inspectedTask()?.sessionID : undefined), openDirectory))
+  onCleanup(() => openDirectory(undefined))
   onCleanup(() => openBranch(undefined))
   let returnFocus: HTMLElement | undefined
   let backButton: HTMLButtonElement | undefined
@@ -883,7 +889,7 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
           <Show when={agentKey()} keyed>{key => {
             const row = () => inspectedTask()!
             const available = () => !disposed && canControl() && agentKey() === key && !!ownsTask(row())
-            return <AgentDetailView task={row()} branch={agentBranch()} rootID={props.data().rootID} parentName={row().parentID === props.data().rootID ? props.leadName : task(row().parentID)?.agent} linkedShells={displayData().shells.filter(item => item.ownerID === row().sessionID)}
+            return <AgentDetailView task={row()} branch={agentBranch()} directory={agentDirectory()} rootID={props.data().rootID} parentName={row().parentID === props.data().rootID ? props.leadName : task(row().parentID)?.agent} linkedShells={displayData().shells.filter(item => item.ownerID === row().sessionID)}
               projects={projects()} machines={machines()} now={now} canMessage={!!props.onMessageSubagent} canResume={!!props.onResumeSubagent} restarting={starting()?.sessionID === row().sessionID}
               disabled={!available()} onBack={back} onOpenSession={props.onOpen} onOpenProject={props.onOpenProject} onSelectShell={selectShell} onOpenParent={openOwner}
               onSteer={props.onMessageSubagent ? text => run(row().sessionID, async () => agentKey() === key && ownsTask(row()) && canCancelSubagent(row().state) ? props.onMessageSubagent!(row().sessionID, text, "steer") : unavailable()) : undefined}
@@ -905,7 +911,7 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
             }
             const page = () => loaded()?.page
             const available = () => !disposed && canControl() && execution() === key && !!ownsShell(row())
-            return <ShellOutputView shell={row()} ownerLabel={shellOwnerLabel(row(), props.data())} assignment={owner()?.description ?? row().ownerTitle} branch={owner()?.directory === row().cwd ? owner()?.branch : undefined} projectName={group()?.name ?? projectNameOf(projects(), row().projectID)}
+            return <ShellOutputView shell={row()} ownerLabel={shellOwnerLabel(row(), props.data())} sessionName={shellSessionName(row(), props.data())} assignment={owner()?.description ?? (row().ownerTitle ? readableSessionTitle(row().ownerTitle) : undefined)} branch={owner()?.directory === row().cwd ? owner()?.branch : undefined} projectName={group()?.name ?? projectNameOf(projects(), row().projectID)}
               machineName={machineNameOf(machines(), row().machineID, row().machineName)} machineLocation={machines().find(item => item.id === row().machineID)?.location}
               output={{ loading: !!loaded()?.loading, hasLoaded: !!page(), text: page()?.text ?? "", error: loaded()?.error, truncated: !!page()?.truncated,
                 command: page()?.command, status: page()?.status, evictedLines: loaded()?.evictedLines, hasMore: !!page() && page()!.cursor < page()!.size }}

@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test"
-import { cdpResponses, decodeArray, decodeBoolean, decodeCDPMessage, decodeDictionary, decodeLiteral, decodeNullable, decodeNumber, decodeOptional, decodeRecord, decodeString, decodeUnion } from "./cdp"
+import { chmod, mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { cdpResponses, decodeArray, decodeBoolean, decodeCDPMessage, decodeDictionary, decodeLiteral, decodeNullable, decodeNumber, decodeOptional, decodeRecord, decodeString, decodeUnion, launchBrowser } from "./cdp"
 
 test("the message boundary correlates responses and leaves events unclaimed", () => {
   expect(decodeCDPMessage({ method: "Page.loadEventFired", params: { timestamp: 1 } })).toBeUndefined()
@@ -90,3 +93,53 @@ test("primitive and compound decoders validate every consumed value", () => {
   expect(() => decodeUnion(decodeLiteral("ready"), decodeNumber)(false)).toThrow()
   expect(() => decodeDictionary(decodeBoolean)({ enabled: "true" })).toThrow()
 })
+
+test("a browser whose DevTools connection fails is ended, and it saw only the given environment", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ycoding-cdp-launch-"))
+  const chrome = join(root, "chrome")
+  await Bun.write(chrome, `#!/bin/sh
+[ "$1" = --version ] && { echo "Chromium 999.0.0.0"; exit 0; }
+echo $$ >"${root}/pid"
+echo "\${HOST_SENTINEL:-absent}" >"${root}/seen"
+echo "DevTools listening on ws://127.0.0.1:1/devtools" >&2
+exec /bin/sleep 8
+`)
+  await chmod(chrome, 0o755)
+  process.env.HOST_SENTINEL = "host-secret"
+  try {
+    await expect(launchBrowser(chrome, 100, 100, { profile: join(root, "profile"), env: { PATH: process.env.PATH!, HOME: root } })).rejects.toThrow("Chrome DevTools connection failed")
+    const pid = Number(await Bun.file(join(root, "pid")).text())
+    const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+    for (let attempt = 0; attempt < 20 && alive(); attempt += 1) await Bun.sleep(50)
+    expect(alive()).toBe(false)
+    expect((await Bun.file(join(root, "seen")).text()).trim()).toBe("absent")
+  } finally {
+    delete process.env.HOST_SENTINEL
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+for (const [behaviour, listening] of [["prints no endpoint", false], ["never completes the DevTools handshake", true]] as const) {
+  test(`a browser that ${behaviour} is ended at the start limit`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "ycoding-cdp-silent-"))
+    const silent = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {}, open() {} } })
+    const chrome = join(root, "chrome")
+    await Bun.write(chrome, `#!/bin/sh
+[ "$1" = --version ] && { echo "Chromium 999.0.0.0"; exit 0; }
+echo $$ >"${root}/pid"
+${listening ? `echo "DevTools listening on ws://127.0.0.1:${silent.port}/devtools" >&2` : ""}
+exec /bin/sleep 8
+`)
+    await chmod(chrome, 0o755)
+    try {
+      const began = Date.now()
+      await expect(launchBrowser(chrome, 100, 100, { profile: join(root, "profile"), startDeadline: 500 })).rejects.toThrow(listening ? "DevTools connection" : "no DevTools endpoint")
+      expect(Date.now() - began).toBeLessThan(4_000)
+      const pid = Number(await Bun.file(join(root, "pid")).text())
+      expect(() => process.kill(pid, 0)).toThrow()
+    } finally {
+      silent.stop(true)
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 15_000)
+}

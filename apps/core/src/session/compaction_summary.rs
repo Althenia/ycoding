@@ -5,7 +5,7 @@ use super::{
     summary_toon::{self, Confidence, Decision, DecisionStatus, Fact, Memory, ParseOptions},
 };
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     future::Future,
     pin::Pin,
     sync::{Arc, LazyLock},
@@ -21,7 +21,16 @@ pub const AUTHORITATIVE_STATE_PREFIX: &str = "Authoritative current Session stat
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, Source, local, parsed_memory};
+    use super::{
+        Choice, Plan, Rank, Run, Settings, Source, SourceSet, generate, local, parsed_memory,
+        summary_toon,
+    };
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
     use ycoding_schema::{DomainDecode, parse_json, session_message};
 
     fn source(sequence: i64, kind: &str, text: &str) -> Source {
@@ -37,6 +46,134 @@ mod tests {
         .unwrap();
         let message = session_message::Info::decode(&value).unwrap();
         Source::new(message.id().clone(), sequence, kind, Some(&message), &value)
+    }
+
+    struct Entries(Vec<Source>);
+
+    impl SourceSet for Entries {
+        fn sources(&self) -> &[Source] {
+            &self.0
+        }
+    }
+
+    async fn prompts(entries: i64, rank: Option<Rank<'_>>) -> Vec<String> {
+        let request = "Repair the nightly report.";
+        let sources = std::iter::once(source(1, "user", request))
+            .chain((2..=entries + 1).map(|sequence| {
+                source(
+                    sequence,
+                    "synthetic",
+                    &format!("mark{sequence}x routine detail. ").repeat(80),
+                )
+            }))
+            .chain([source(entries + 2, "user", "Continue with the report.")])
+            .collect::<Vec<_>>();
+        let first = parsed_memory(
+            &local(
+                &sources,
+                &Settings {
+                    max_bytes: 3_000,
+                    max_input_tokens: 4_096,
+                    accepts: &|_, _| true,
+                    required_texts: Vec::new(),
+                    required_skills: Vec::new(),
+                    previous: None,
+                },
+                None,
+            )
+            .unwrap(),
+            entries + 2,
+        )
+        .unwrap();
+        let run = Run::new(
+            Arc::new(Entries(sources)),
+            Arc::new(Plan {
+                max_calls: 4,
+                max_bytes: 8_000,
+                max_input_tokens: 4_096,
+                accepts: Arc::new(|_, _| true),
+                required_skills: Vec::new(),
+                previous: None,
+            }),
+        )
+        .unwrap();
+        let sent = Mutex::new(Vec::new());
+        let attempt = |text: String,
+                       _: Instant|
+         -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+            let marker = "up to and including ";
+            let through = text[text.find(marker).unwrap() + marker.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap();
+            sent.lock().unwrap().push(text);
+            let mut memory = first.clone();
+            memory.through_sequence = through;
+            memory.facts.clear();
+            Box::pin(async move { Some(summary_toon::encode(&memory)) })
+        };
+        generate(
+            run,
+            &attempt,
+            rank,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        sent.into_inner().unwrap()
+    }
+
+    fn whole(prompts: &[String], sequence: i64) -> bool {
+        prompts
+            .iter()
+            .any(|prompt| prompt.matches(&format!("mark{sequence}x")).count() >= 80)
+    }
+
+    #[compio::test]
+    async fn a_ranking_keeps_the_needed_entries_whole_within_the_passes_and_user_requests_always() {
+        let usual = prompts(40, None).await;
+        assert!(whole(&usual, 2));
+        assert!(!whole(&usual, 41));
+
+        let asked = Mutex::new(Vec::new());
+        let rank =
+            |choice: Choice| -> Pin<Box<dyn Future<Output = Option<Vec<usize>>> + Send + '_>> {
+                let count = choice.groups.len();
+                asked.lock().unwrap().push(choice);
+                Box::pin(async move { Some((0..count).rev().collect()) })
+            };
+        let ranked = prompts(40, Some(&rank)).await;
+        let asked = asked.into_inner().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!((2..=12).contains(&asked[0].groups.len()));
+        assert_eq!(asked[0].objective, "Continue with the report.");
+        assert!(ranked.len() <= 4);
+        assert!((38..=41).all(|sequence| whole(&ranked, sequence)));
+        assert!((2..=5).all(|sequence| !whole(&ranked, sequence)));
+        assert!((2..=41).all(|sequence| {
+            ranked
+                .iter()
+                .any(|prompt| prompt.contains(&format!("mark{sequence}x")))
+        }));
+        for request in ["Repair the nightly report.", "Continue with the report."] {
+            assert!(ranked.iter().any(|prompt| prompt.contains(request)));
+        }
+    }
+
+    #[compio::test]
+    async fn history_that_fits_asks_for_no_ranking_and_a_failed_ranking_changes_nothing() {
+        let calls = Mutex::new(0);
+        let refuse = |_: Choice| -> Pin<Box<dyn Future<Output = Option<Vec<usize>>> + Send + '_>> {
+            *calls.lock().unwrap() += 1;
+            Box::pin(async { None })
+        };
+        prompts(4, Some(&refuse)).await;
+        assert_eq!(*calls.lock().unwrap(), 0);
+        assert_eq!(prompts(40, Some(&refuse)).await, prompts(40, None).await);
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 
     #[test]
@@ -218,6 +355,10 @@ impl Source {
             user_request: matches!(message, Some(session_message::Info::User(_))),
         }
     }
+
+    pub fn bytes(&self) -> usize {
+        self.prompt.len() + self.extract.len() + self.capsule.len() + self.digest.len()
+    }
 }
 
 pub struct Settings<'a> {
@@ -229,8 +370,25 @@ pub struct Settings<'a> {
     pub previous: Option<Memory>,
 }
 
-pub type Generate<'a> =
-    &'a (dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> + Sync);
+/// One provider call for a prompt. It ends at the given instant and accounts for itself before it
+/// returns.
+pub type Generate<'a> = &'a (
+        dyn Fn(String, Instant) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> + Sync
+    );
+/// Orders the groups from most to least needed for the latest request.
+pub type Rank<'a> =
+    &'a (dyn Fn(Choice) -> Pin<Box<dyn Future<Output = Option<Vec<usize>>> + Send + 'a>> + Sync);
+
+pub struct Choice {
+    pub objective: String,
+    pub groups: Vec<String>,
+}
+
+const GROUPS: usize = 12;
+/// About four bytes make a token; a quarter of each pass stays free for the summary so far.
+const MATERIAL_BYTES_PER_TOKEN: usize = 3;
+const GROUP_EXCERPT_CHARS: usize = 600;
+
 pub type Accepts = Arc<dyn Fn(&str, i64) -> bool + Send + Sync>;
 
 pub trait SourceSet: Send + Sync {
@@ -275,6 +433,7 @@ pub struct Run {
     memory: Option<Memory>,
     summary: Option<String>,
     last: i64,
+    short: BTreeSet<usize>,
 }
 
 impl Run {
@@ -289,7 +448,91 @@ impl Run {
             memory,
             summary,
             last,
+            short: BTreeSet::new(),
         })
+    }
+
+    fn excess(&self) -> usize {
+        let source = self.source.sources();
+        let fixed = SUMMARY_TEMPLATE.len()
+            + self.summary.as_ref().map_or(0, String::len)
+            + source
+                .iter()
+                .map(|entry| entry.prompt.len())
+                .max()
+                .unwrap_or(0);
+        let room = (self.plan.max_input_tokens.max(0) as usize)
+            .saturating_mul(MATERIAL_BYTES_PER_TOKEN)
+            .saturating_sub(fixed)
+            .saturating_mul(self.plan.max_calls.max(0) as usize);
+        source
+            .iter()
+            .map(|entry| entry.prompt.len())
+            .sum::<usize>()
+            .saturating_sub(room)
+    }
+
+    fn groups(&self) -> Vec<Vec<usize>> {
+        let source = self.source.sources();
+        let latest = source.len().saturating_sub(1);
+        let optional = source[..latest]
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.user_request && entry.capsule.len() < entry.prompt.len())
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        optional
+            .chunks(optional.len().div_ceil(GROUPS).max(1))
+            .map(<[usize]>::to_vec)
+            .collect()
+    }
+
+    fn choice(&self) -> Option<Choice> {
+        if self.excess() == 0 {
+            return None;
+        }
+        let source = self.source.sources();
+        let groups = self.groups();
+        (groups.len() > 1).then(|| Choice {
+            objective: source
+                .iter()
+                .rev()
+                .find(|entry| entry.user_request)
+                .map(|entry| bounded_text(&entry.extract, GROUP_EXCERPT_CHARS))
+                .unwrap_or_default(),
+            groups: groups
+                .iter()
+                .map(|group| {
+                    let share = (GROUP_EXCERPT_CHARS / group.len()).max(40);
+                    let text = group
+                        .iter()
+                        .map(|index| bounded_text(&source[*index].capsule, share))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    bounded_text(&text, GROUP_EXCERPT_CHARS)
+                })
+                .collect(),
+        })
+    }
+
+    fn shorten(&mut self, order: &[usize]) {
+        let source = self.source.clone();
+        let source = source.sources();
+        let groups = self.groups();
+        let mut excess = self.excess();
+        for index in order
+            .iter()
+            .rev()
+            .filter_map(|group| groups.get(*group))
+            .flatten()
+        {
+            if excess == 0 {
+                break;
+            }
+            let entry = &source[*index];
+            self.short.insert(*index);
+            excess = excess.saturating_sub(entry.prompt.len() - entry.capsule.len());
+        }
     }
 
     fn advance(&mut self, remote: bool) -> Advance {
@@ -303,6 +546,7 @@ impl Run {
                 self.cursor,
                 self.summary.as_deref(),
                 settings.max_input_tokens,
+                &self.short,
             );
             if prefix.count == 0 {
                 let candidate = fallback_checkpoint(
@@ -356,14 +600,31 @@ pub fn generate_local(mut run: Run) -> Option<String> {
     }
 }
 
+/// What a call that reached its deadline has left to account for itself.
+const SETTLING: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub async fn generate(
     mut run: Run,
     attempt: Generate<'_>,
-    deadline: Option<Instant>,
+    rank: Option<Rank<'_>>,
+    deadline: Instant,
 ) -> Result<Option<String>, Failure> {
     let mut passes = 0;
     let mut fallback = None;
     let result = async {
+        if let Some(rank) = rank {
+            let (next, choice) = offload(move || {
+                let choice = run.choice();
+                (run, choice)
+            })
+            .await?;
+            run = next;
+            if let Some(choice) = choice
+                && let Some(order) = rank(choice).await
+            {
+                run.shorten(&order);
+            }
+        }
         loop {
             let remote = passes < run.plan.max_calls.max(0) as u64;
             let (next, step) = offload(move || {
@@ -380,19 +641,17 @@ pub async fn generate(
                     count,
                 } => (text, through, count),
             };
-            let generated = match deadline {
-                Some(deadline) if Instant::now() >= deadline => Err(crate::exec::Elapsed),
-                Some(deadline) => {
-                    passes += 1;
-                    crate::exec::timeout_at(deadline, attempt(text)).await
-                }
-                None => {
-                    passes += 1;
-                    Ok(attempt(text).await)
-                }
+            let generated = if Instant::now() >= deadline {
+                None
+            } else {
+                passes += 1;
+                crate::exec::timeout_at(deadline + SETTLING, attempt(text, deadline))
+                    .await
+                    .ok()
+                    .flatten()
             };
             match generated {
-                Ok(Some(generated)) => {
+                Some(generated) => {
                     let (next, accepted) = offload(move || {
                         let accepted = run.absorb(&generated, through, count);
                         (run, accepted)
@@ -404,8 +663,8 @@ pub async fn generate(
                     }
                     fallback = Some(Outcome::Failed);
                 }
-                Ok(None) => fallback = Some(Outcome::Failed),
-                Err(_) => fallback = Some(Outcome::Timeout),
+                None if Instant::now() >= deadline => fallback = Some(Outcome::Timeout),
+                None => fallback = Some(Outcome::Failed),
             }
             return offload(move || generate_local(run)).await;
         }
@@ -453,6 +712,21 @@ pub fn finalize(source: &[Source], settings: &Settings<'_>, candidate: &str) -> 
         return Some(repaired);
     }
     validate_checkpoint(source, settings, settings.previous.as_ref(), through)
+}
+
+/// Folds the oldest material into a memory of at most `max_bytes`, without a model.
+pub fn fold(source: &[Source], max_bytes: usize, previous: Option<&Memory>) -> Option<Memory> {
+    let through = source.last()?.terminal_seq;
+    let settings = Settings {
+        max_bytes,
+        max_input_tokens: 0,
+        accepts: &|_, _| true,
+        required_texts: Vec::new(),
+        required_skills: Vec::new(),
+        previous: previous.cloned().map(without_skills),
+    };
+    let candidate = fallback_checkpoint(source, through, &settings, settings.previous.as_ref());
+    parsed_memory(&finalize(source, &settings, &candidate)?, through)
 }
 
 pub fn checkpoint_memory(seq: i64, message: &session_message::Info) -> Option<Memory> {
@@ -595,7 +869,24 @@ fn validate_checkpoint(
         Some(&supersedes_authority),
     );
     required.facts.splice(..0, requests.iter().cloned());
-    let coverage = source
+    let newest = {
+        let mut left = settings.max_bytes;
+        source
+            .iter()
+            .rev()
+            .take_while(|entry| {
+                settings.max_bytes == 0
+                    || match left.checked_sub(entry.capsule.len()) {
+                        Some(rest) => {
+                            left = rest;
+                            true
+                        }
+                        None => false,
+                    }
+            })
+            .count()
+    };
+    let coverage = source[source.len() - newest..]
         .iter()
         .map(|entry| Fact {
             text: entry.capsule.clone(),
@@ -608,9 +899,9 @@ fn validate_checkpoint(
             skills.push(skill.clone());
         }
     }
-    let covered = coverage
+    let covered = source
         .iter()
-        .map(|item| item.text.as_str())
+        .map(|entry| entry.capsule.as_str())
         .collect::<HashSet<_>>();
     let non_duplicate = required
         .facts
@@ -642,7 +933,8 @@ fn validate_checkpoint(
     };
     let fact_bytes = |facts: &[Fact]| facts.iter().map(|fact| fact.text.len()).sum::<usize>();
     let everything_fits = settings.max_bytes == 0
-        || fact_bytes(&non_duplicate) + fact_bytes(&coverage) <= settings.max_bytes;
+        || newest == source.len()
+            && fact_bytes(&non_duplicate) + fact_bytes(&coverage) <= settings.max_bytes;
     if everything_fits {
         let mut all_facts = non_duplicate.clone();
         all_facts.extend(coverage.iter().cloned());
@@ -678,7 +970,7 @@ fn validate_checkpoint(
     if let Some(canonical) = fit(&trimmed) {
         return Some(canonical);
     }
-    let baseline = Memory {
+    let mut baseline = Memory {
         skill: skills,
         ..summary_toon::retain_required_texts(
             empty_checkpoint(through),
@@ -691,6 +983,10 @@ fn validate_checkpoint(
         minimal.facts.splice(..0, requests.iter().cloned());
         if let Some(canonical) = fit(&minimal) {
             return Some(canonical);
+        }
+        if !baseline.skill.is_empty() {
+            baseline.skill.remove(0);
+            continue;
         }
         match requests.len() {
             0 => return None,
@@ -766,12 +1062,20 @@ fn fit_prefix(
     cursor: usize,
     previous: Option<&str>,
     max_input_tokens: i64,
+    short: &BTreeSet<usize>,
 ) -> Prefix {
     let remaining = &source[cursor..];
     let join = |count: usize| {
         remaining[..count]
             .iter()
-            .map(|entry| entry.prompt.as_str())
+            .enumerate()
+            .map(|(index, entry)| {
+                if short.contains(&(cursor + index)) {
+                    entry.capsule.as_str()
+                } else {
+                    entry.prompt.as_str()
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n\n")
     };

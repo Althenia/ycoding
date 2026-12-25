@@ -1,11 +1,20 @@
-use super::{corpus::Corpus, latency, memory_set, memory_set::MemorySet};
+use super::{
+    corpus::Corpus,
+    eligibility::{self, Delivery, Score},
+    latency, memory_set,
+    memory_set::MemorySet,
+};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Instant};
 use ycoding_ai::{llm, route::Route};
 use ycoding_core::session::recall::Window;
-use ycoding_schema::{DomainDecode, parse_json, provider, recall, session_message};
+use ycoding_schema::{DomainDecode, LosslessString, parse_json, provider, session_message};
 
-async fn delivered(set: &MemorySet, prompt: &str) -> Vec<String> {
+async fn ask(set: &MemorySet, prompt: &str) -> (Delivery, u128) {
+    let agent = LosslessString::from("test");
+    if !eligibility::permitted(&set.recall, &set.session, &agent).expect("recall authority") {
+        return (Delivery::Denied, 0);
+    }
     let mut request = llm::Request::new(llm::Model {
         id: "fixture".into(),
         provider: provider::Id("fixture".into()),
@@ -27,10 +36,12 @@ async fn delivered(set: &MemorySet, prompt: &str) -> Vec<String> {
     let user =
         json!({"type":"user","id":"msg_bench","time":{"created":1,"consumed":2},"text":prompt});
     let user = session_message::Info::decode(&parse_json(&user.to_string()).unwrap()).unwrap();
-    set.recall
+    let started = Instant::now();
+    let appended = set
+        .recall
         .append(
             &set.session,
-            &"build".into(),
+            &agent,
             &[user],
             &mut request,
             Window {
@@ -39,12 +50,9 @@ async fn delivered(set: &MemorySet, prompt: &str) -> Vec<String> {
             },
             &[],
         )
-        .await
-        .items
-        .iter()
-        .filter(|item| item.stage == recall::Stage::Injected)
-        .map(|item| item.id.to_utf8().unwrap())
-        .collect()
+        .await;
+    let elapsed = started.elapsed().as_micros();
+    (eligibility::delivery(appended), elapsed)
 }
 
 pub async fn run(root: &Path, corpus: &Corpus) -> Value {
@@ -72,38 +80,51 @@ pub async fn run(root: &Path, corpus: &Corpus) -> Value {
         .iter()
         .filter(|query| !query.skill)
         .collect::<Vec<_>>();
+    let known = queries
+        .iter()
+        .find(|query| query.category == "exact-id" && !query.relevant.is_empty())
+        .expect("known positive");
+    let (probe, _) = ask(&set, &known.text).await;
+    assert!(
+        matches!(&probe, Delivery::Searched(ids) if ids.iter().any(|id| known.relevant.contains_key(id))),
+        "recall is not eligible: known positive {} gave {probe:?}",
+        known.id
+    );
     let mut report = serde_json::Map::new();
     for (name, long) in [("short", false), ("long", true)] {
-        let (mut found, mut positives, mut false_hits, mut negatives) = (0, 0, 0, 0);
+        let mut score = Score::default();
         let mut samples = Vec::new();
+        let mut records = Vec::new();
         for query in &queries {
             let prompt = if long {
                 format!("{filler}{}\n{filler}", query.text)
             } else {
                 query.text.clone()
             };
-            let started = Instant::now();
-            let ids = delivered(&set, &prompt).await;
-            samples.push(started.elapsed().as_micros());
-            if query.relevant.is_empty() {
-                negatives += 1;
-                false_hits += usize::from(!ids.is_empty());
-            } else {
-                positives += 1;
-                found += usize::from(ids.iter().any(|id| query.relevant.contains_key(id)));
+            let (delivery, elapsed) = ask(&set, &prompt).await;
+            let outcome = match &delivery {
+                Delivery::Denied => "denied",
+                Delivery::Skipped => "skipped",
+                Delivery::Budget => "budget",
+                Delivery::Searched(_) => "searched",
+            };
+            if matches!(delivery, Delivery::Searched(_)) {
+                samples.push(elapsed);
             }
+            records.push(json!({
+                "id": query.id,
+                "outcome": outcome,
+                "positive": !query.relevant.is_empty(),
+                "hit": delivery.hit(&query.relevant),
+                "latency_us": u64::try_from(elapsed).unwrap_or(u64::MAX),
+            }));
+            score.add(&query.relevant, delivery);
         }
         samples.sort_unstable();
-        report.insert(
-            name.into(),
-            json!({
-                "positives": positives,
-                "recall_at_5": found as f64 / positives.max(1) as f64,
-                "negatives": negatives,
-                "false_hits": false_hits,
-                "latency": latency(&samples),
-            }),
-        );
+        let mut shape = score.json();
+        shape["latency"] = json!((!samples.is_empty()).then(|| latency(&samples)));
+        shape["queries"] = Value::Array(records);
+        report.insert(name.into(), shape);
     }
     Value::Object(report)
 }

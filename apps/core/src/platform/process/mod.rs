@@ -27,6 +27,10 @@ pub use tree::{
 };
 const FORCED_DRAIN_IDLE: Duration = Duration::from_millis(100);
 const FORCED_DRAIN_TOTAL: Duration = Duration::from_secs(1);
+const LEFTOVER_RETRY_FIRST: Duration = Duration::from_secs(1);
+const LEFTOVER_RETRY_LAST: Duration = Duration::from_secs(60);
+const LEFTOVER_NOTE: &str =
+    "\n[ycoding] Some processes this command started could not be stopped and are still running.\n";
 const OUTPUT_CAPACITY: usize = 16;
 #[derive(Debug)]
 pub struct Command {
@@ -248,8 +252,20 @@ pub struct Control {
     group: Arc<maitake_sync::Mutex<tree::Group>>,
     abandon: Arc<WaitQueue>,
     teardown: watch::Receiver<Teardown>,
+    exited: watch::Receiver<Option<std::process::ExitStatus>>,
 }
 impl Control {
+    pub(crate) async fn reap_group(&self, grace: Duration) -> io::Result<()> {
+        self.group.lock().await.sweep(grace).await
+    }
+    pub(crate) async fn exited(&self) -> Option<std::process::ExitStatus> {
+        let mut exited = self.exited.clone();
+        exited
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|status| *status)
+    }
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
@@ -360,7 +376,7 @@ impl Process {
     }
     // Reaps descendants a leader left behind after it exited and was joined.
     pub async fn reap_group(&self, grace: Duration) -> io::Result<()> {
-        self.control.group.lock().await.sweep(grace).await
+        self.control.reap_group(grace).await
     }
     pub fn leader_started(&self) -> Option<String> {
         self.started.clone()
@@ -655,6 +671,7 @@ async fn spawn_standard(command: Command) -> io::Result<Process> {
         let group = Arc::new(maitake_sync::Mutex::new(group));
         let abandon = Arc::new(WaitQueue::new());
         let (teardown_sender, teardown) = watch::channel(Teardown::default());
+        let (exit_sender, exited) = watch::channel(None);
         let control = Control {
             running: Arc::new(AtomicBool::new(true)),
             pid,
@@ -662,6 +679,7 @@ async fn spawn_standard(command: Command) -> io::Result<Process> {
             group: group.clone(),
             abandon: abandon.clone(),
             teardown,
+            exited,
         };
         #[cfg(unix)]
         let parents = extra.parent;
@@ -712,6 +730,7 @@ async fn spawn_standard(command: Command) -> io::Result<Process> {
                     cleanup: command.group_cleanup,
                     abandon,
                     teardown: teardown_sender,
+                    exited: exit_sender,
                 },
             );
             let extra = async {
@@ -778,6 +797,25 @@ struct Settings {
     cleanup: bool,
     abandon: Arc<WaitQueue>,
     teardown: watch::Sender<Teardown>,
+    exited: watch::Sender<Option<std::process::ExitStatus>>,
+}
+fn clear_later(
+    group: Arc<maitake_sync::Mutex<tree::Group>>,
+    kill: KillOptions,
+    leader: Option<u32>,
+) {
+    crate::exec::spawn_local(async move {
+        let mut wait = LEFTOVER_RETRY_FIRST;
+        loop {
+            crate::exec::sleep(wait).await;
+            if group.lock().await.stop(kill).await.is_ok() {
+                break;
+            }
+            wait = (wait * 2).min(LEFTOVER_RETRY_LAST);
+        }
+        tracing::info!(group = ?leader, "processes of an ended command are gone");
+    })
+    .detach();
 }
 async fn attempt(
     group: &maitake_sync::Mutex<tree::Group>,
@@ -861,12 +899,19 @@ async fn supervise(
     let mut forced: Option<Instant> = None;
     let mut last_data = Instant::now();
     let mut unresolved = false;
+    let mut note = None;
+    let leader = child.id();
     let mut discard = false;
     let mut abandoned = false;
     let mut final_attempt = false;
     let result = async {
         while exit.is_none() || out_open || err_open || unresolved {
-            if !out_open && !err_open && pending.is_none() {
+            if !out_open
+                && !err_open
+                && pending.is_none()
+                && note.is_none()
+                && !(cleanup && exit.is_none())
+            {
                 output = None;
             }
             if exit.is_some() {
@@ -1118,8 +1163,28 @@ async fn supervise(
                 }
                 LoopEvent::Exit(status) => {
                     exit = Some(status?);
-                    if cleanup && cfg!(unix) && reason == Termination::Exit && !unresolved {
-                        unresolved = attempt(&group, &mut child, kill, teardown).await.is_err();
+                    let _ = settings.exited.send_replace(exit);
+                    if cleanup
+                        && cfg!(unix)
+                        && reason == Termination::Exit
+                        && !unresolved
+                        && group
+                            .lock()
+                            .await
+                            .terminate(&mut child, kill)
+                            .await
+                            .is_err()
+                    {
+                        forced.get_or_insert_with(Instant::now);
+                        tracing::warn!(
+                            group = ?leader,
+                            "processes of an ended command could not be cleared; retrying"
+                        );
+                        note = Some(Chunk {
+                            kind: StreamKind::Stderr,
+                            bytes: LEFTOVER_NOTE.as_bytes().to_vec(),
+                        });
+                        clear_later(group.clone(), kill, leader);
                     }
                 }
                 LoopEvent::Abandon => {
@@ -1309,6 +1374,13 @@ async fn supervise(
                     }
                 }
             }
+        }
+        if let Some(chunk) = note.take()
+            && !discard
+            && let Some(sender) = &output
+            && let Ok(permit) = output_budget.acquire_owned(1).await
+        {
+            let _ = sender.send((chunk, permit)).await;
         }
         let status = exit.ok_or_else(|| io::Error::other("Missing exit settlement"))?;
         #[cfg(unix)]

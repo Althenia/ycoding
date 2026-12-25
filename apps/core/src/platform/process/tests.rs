@@ -163,6 +163,7 @@ async fn harness() -> Harness {
             group: Arc::new(maitake_sync::Mutex::new(group)),
             abandon: Arc::new(WaitQueue::new()),
             teardown,
+            exited: watch::channel(None).1,
         },
         requests,
         teardown: teardown_sender,
@@ -398,4 +399,94 @@ async fn a_request_still_queued_when_the_child_exits_is_settled() {
         .await
         .unwrap_or_else(|_| panic!("{late:?} waited forever for a process that had exited"));
     }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+enum Refusal {
+    Inspection(std::sync::atomic::AtomicUsize),
+    Signal(std::sync::atomic::AtomicUsize),
+    Held(Arc<AtomicBool>, Arc<std::sync::atomic::AtomicUsize>),
+}
+
+#[cfg(unix)]
+impl tree::GroupSystem for Refusal {
+    fn read(&self, pid: u32, grouped: bool) -> tree::Members<'_> {
+        use std::sync::atomic::Ordering;
+        let member = |pid, pgid| tree::Member {
+            pid,
+            pgid,
+            started: "start".into(),
+        };
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let members = match self {
+            _ if !grouped => Ok(vec![member(pid, pid)]),
+            Refusal::Inspection(reads) if reads.fetch_add(1, Ordering::Relaxed) < 3 => denied(),
+            Refusal::Signal(reads) if reads.fetch_add(1, Ordering::Relaxed) == 0 => {
+                Ok(vec![member(pid + 1, pid)])
+            }
+            Refusal::Held(held, reads) if held.load(Ordering::Acquire) => {
+                reads.fetch_add(1, Ordering::AcqRel);
+                denied()
+            }
+            _ => Ok(Vec::new()),
+        };
+        Box::pin(async move { members })
+    }
+
+    fn signal(&self, _: i32, _: KillSignal) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+}
+
+#[cfg(unix)]
+async fn exits_with_three(refusal: Refusal) -> super::Process {
+    let mut command = super::Command::new("/bin/sh", ["-c", "exit 3"]);
+    command.detached = true;
+    command.group_cleanup = true;
+    command.system = Arc::new(refusal);
+    super::spawn(command).await.unwrap()
+}
+
+#[cfg(unix)]
+async fn ended(process: &mut super::Process) -> Option<i32> {
+    crate::exec::timeout(Duration::from_secs(20), process.wait())
+        .await
+        .expect("a command whose processes are gone must end")
+        .unwrap()
+        .code
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn a_command_whose_group_could_not_be_inspected_for_a_moment_ends_with_its_exit_code() {
+    let mut process = exits_with_three(Refusal::Inspection(Default::default())).await;
+    assert_eq!(ended(&mut process).await, Some(3));
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn a_command_whose_group_refused_a_signal_while_leaving_ends_with_its_exit_code() {
+    let mut process = exits_with_three(Refusal::Signal(Default::default())).await;
+    assert_eq!(ended(&mut process).await, Some(3));
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn a_command_with_a_process_that_cannot_be_cleared_ends_says_so_and_keeps_clearing() {
+    use std::sync::atomic::Ordering;
+    let held = Arc::new(AtomicBool::new(true));
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut process = exits_with_three(Refusal::Held(held.clone(), reads.clone())).await;
+    let output = process.take_output().unwrap();
+    assert_eq!(ended(&mut process).await, Some(3));
+    let mut text = Vec::new();
+    while let Ok(chunk) = output.recv().await {
+        text.extend(chunk.bytes);
+    }
+    assert!(String::from_utf8_lossy(&text).contains("still running"));
+    let before = reads.load(Ordering::Acquire);
+    crate::exec::sleep(Duration::from_secs(5)).await;
+    assert!(reads.load(Ordering::Acquire) > before);
+    held.store(false, Ordering::Release);
 }

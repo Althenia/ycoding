@@ -1312,12 +1312,14 @@ pub(crate) enum Request {
     Dots(u64, DotsOp),
     Server,
     Account(crate::account::Enroll),
+    Invitation(u64, ycoding_client::invitation::Invitation),
     Controls(crate::controls::Job),
     Devices(crate::manage::Job),
     Connect(crate::connect::Request),
 }
 
 pub(crate) enum Response {
+    Invitation(u64, ycoding_client::invitation::Outcome),
     KeepAwake(Option<bool>, Result<Value, String>),
     IsolatedBrowser(BrowserOrigin, BrowserStatus),
     IsolatedBrowserControl(BrowserOrigin, Result<BrowserStatus, String>),
@@ -2160,6 +2162,7 @@ enum SettingRow {
     Controls(crate::controls::Start),
     Page(crate::pages::PageId),
     Sandbox,
+    LiveControl,
 }
 
 fn settings_items(app: &App, values: &Value, query: &str) -> (Vec<Item>, Vec<SettingRow>) {
@@ -2330,6 +2333,14 @@ fn settings_items(app: &App, values: &Value, query: &str) -> (Vec<Item>, Vec<Set
             .describe("Command execution mode; enter switches sandboxed and full access")
     });
     rows.push(SettingRow::Sandbox);
+    items.push(Item {
+        keywords: "live control voice screen pill takeover".into(),
+        ..item("Live control")
+            .category("Setup")
+            .footer("↵ Open")
+            .describe("Open Live Control for this Session")
+    });
+    rows.push(SettingRow::LiveControl);
     (items, rows)
 }
 
@@ -2455,8 +2466,8 @@ fn workload_items(app: &App, observed: Option<u64>) -> Vec<Item> {
         items.push(
             item("This Session")
                 .footer(format!(
-                    "{} shells running · {} subagents",
-                    crate::composer::running(app),
+                    "shells running: {} · {} subagents",
+                    crate::composer::running_label(app),
                     app.subagents
                 ))
                 .category("Workload"),
@@ -2535,6 +2546,10 @@ fn diagnostic_items(app: &App) -> Vec<Item> {
         item("Last interruption")
             .footer(interruption)
             .category("Diagnostics"),
+        item("Reconnect")
+            .describe("Close this connection and open a new one")
+            .footer("↵ Reconnect")
+            .category("Diagnostics"),
         item("Diagnostic preferences")
             .describe("Telemetry, graphics and runtime settings")
             .footer("↵ Open")
@@ -2545,6 +2560,53 @@ fn diagnostic_items(app: &App) -> Vec<Item> {
         live.and_then(|live| live["observedAtMs"].as_u64()),
     ));
     items
+}
+
+fn metric_name(key: &str) -> String {
+    let words = ["_micros", "_millis", "_ms"]
+        .iter()
+        .find_map(|unit| key.strip_suffix(unit))
+        .unwrap_or(key)
+        .replace('_', " ");
+    let mut letters = words.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
+
+fn monitoring_item(line: &str) -> Item {
+    let (label, detail) = line.split_once(": ").unwrap_or((line, ""));
+    let mut metric = None;
+    let detail = detail
+        .split(" · ")
+        .filter_map(|part| match part.split_once(": ") {
+            Some(("metric", key)) => {
+                metric = Some(crate::terminal_text::safe(key));
+                (label != "Metric").then(|| format!("metric: {}", metric_name(key)))
+            }
+            Some((key, value)) => Some(
+                match (key.strip_suffix(" (Unix ms)"), value.parse::<u64>()) {
+                    (Some(key), Ok(at)) => format!(
+                        "{key}: {}",
+                        crate::decision_history::format_timestamp(Some(at))
+                    ),
+                    _ => part.to_owned(),
+                },
+            ),
+            None => Some(part.to_owned()),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let title = match &metric {
+        Some(key) if label == "Metric" => metric_name(key),
+        _ => label.to_owned(),
+    };
+    Item {
+        keywords: metric.unwrap_or_default(),
+        ..item(crate::terminal_text::safe(&title))
+            .details(vec![crate::terminal_text::safe(&detail)])
+            .category("Operational monitoring · machine")
+    }
 }
 
 fn status_items(app: &App) -> Vec<Item> {
@@ -2662,17 +2724,8 @@ fn status_items(app: &App) -> Vec<Item> {
         Some(Ok(value)) => {
             items.extend(
                 ycoding_client::monitoring::lines(value)
-                    .into_iter()
-                    .map(|line| {
-                        let (label, detail) = line.split_once(": ").unwrap_or((&line, ""));
-                        let detail = crate::terminal_text::safe(detail);
-                        Item {
-                            keywords: detail.clone(),
-                            ..item(crate::terminal_text::safe(label))
-                                .details(vec![detail])
-                                .category("Operational monitoring · machine")
-                        }
-                    }),
+                    .iter()
+                    .map(|line| monitoring_item(line)),
             );
         }
     }
@@ -3181,7 +3234,7 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
         },
         Dialog::Monitor(list) => {
             let items = monitor_items(app);
-            let spec = spec("Runtime monitor", &items);
+            let spec = monitor_spec(&items);
             match list.key(key, &spec, size) {
                 Outcome::Close => (false, Next::None),
                 Outcome::Submit(index) if items[index].title == "Runtime diagnostics" => {
@@ -3229,6 +3282,10 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                         copied: false,
                     };
                     (true, Next::None)
+                }
+                Outcome::Submit(index) if items[index].title == "Reconnect" => {
+                    app.reconnect_requested = true;
+                    (false, Next::None)
                 }
                 Outcome::Submit(index) if items[index].title == "Diagnostic preferences" => {
                     (false, Next::Command(Command::Settings))
@@ -3303,6 +3360,7 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                     SettingRow::Controls(start) => (false, crate::controls::open(app, start)),
                     SettingRow::Page(id) => (false, crate::controls::open_page(app, id)),
                     SettingRow::Sandbox => (true, Next::Sandbox),
+                    SettingRow::LiveControl => (false, Next::Command(Command::Interaction)),
                     SettingRow::OfficeReset => {
                         reset_office_defaults(app, values);
                         (true, Next::None)
@@ -3330,6 +3388,14 @@ fn spec<'a>(title: &'a str, items: &'a [Item]) -> Spec<'a> {
         locked: false,
         footer: Vec::new(),
         page: true,
+    }
+}
+
+fn monitor_spec(items: &[Item]) -> Spec<'_> {
+    Spec {
+        filter: false,
+        page: false,
+        ..spec("Runtime monitor", items)
     }
 }
 
@@ -3365,6 +3431,32 @@ fn plugin_name(id: &str) -> String {
     }
 }
 
+fn shortened(id: &str, room: usize) -> String {
+    let length = id.chars().count();
+    if length <= room {
+        return id.to_owned();
+    }
+    let head = (room - 1) / 2;
+    let start = id.chars().take(head).collect::<String>();
+    let end = id
+        .chars()
+        .skip(length - (room - 1 - head))
+        .collect::<String>();
+    format!("{start}…{end}")
+}
+
+fn plugin_row(id: &str, tools: Option<&[String]>) -> String {
+    let summary = plugin_tools_summary(tools);
+    let source = match id.strip_prefix("ycoding.") {
+        Some(rest) => rest.rsplit_once('.').map(|(family, _)| family.to_owned()),
+        None => Some(shortened(id, 24)),
+    };
+    match source {
+        Some(source) => format!("{summary} · {source}"),
+        None => summary,
+    }
+}
+
 fn plugin_options(plugins: &[PluginEntry]) -> Vec<dialog::SelectOption> {
     plugins
         .iter()
@@ -3376,11 +3468,7 @@ fn plugin_options(plugins: &[PluginEntry]) -> Vec<dialog::SelectOption> {
                 .unwrap_or_default();
             dialog::SelectOption {
                 title: plugin_name(&plugin.id),
-                description: Some(format!(
-                    "{} · {}",
-                    plugin_tools_summary(plugin.tools.as_deref()),
-                    plugin.id
-                )),
+                description: Some(plugin_row(&plugin.id, plugin.tools.as_deref())),
                 category: plugin.kind.category().into(),
                 keywords: format!("{} {} {}", plugin.id, plugin.kind.keyword(), tools_keywords),
                 footer: plugin.kind.label().into(),
@@ -3766,7 +3854,7 @@ pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
         Dialog::IsolatedBrowser(browser) => browser.panel(app, size),
         Dialog::Monitor(list) => {
             let items = monitor_items(app);
-            crate::listing::panel(&spec("Runtime monitor", &items), list, size)
+            crate::listing::panel(&monitor_spec(&items), list, size)
         }
         Dialog::Status(list) => {
             let items = status_items(app);
@@ -4179,6 +4267,9 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
         Request::Account(request) => {
             let serial = request.serial;
             Response::Account(serial, crate::account::enroll(client, request).await)
+        }
+        Request::Invitation(serial, invitation) => {
+            Response::Invitation(serial, invitation.accept().await)
         }
         Request::Devices(job) => Response::Devices(crate::manage::perform(job).await),
         Request::Controls(job) => {
@@ -4635,6 +4726,9 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
             }
         }
         Response::Account(serial, result) => return crate::account::settle(app, serial, result),
+        Response::Invitation(serial, outcome) => {
+            crate::account::settle_invitation(app, serial, outcome)
+        }
         Response::Devices(devices) => crate::manage::settle(app, devices),
         Response::Controls(serial, topic, result) => {
             return crate::controls::settle(app, serial, topic, result);
@@ -4671,6 +4765,16 @@ mod tests {
     };
 
     const SIZE: (usize, usize) = (110, 50);
+
+    #[test]
+    fn runtime_diagnostics_reconnects_on_request() {
+        let mut app = opened(Command::Status, (110, 40));
+        for ch in "Reconnect".chars() {
+            key(&mut app, Key::Char(ch), (110, 40));
+        }
+        key(&mut app, Key::Enter, (110, 40));
+        assert!(app.reconnect_requested);
+    }
 
     #[test]
     fn transcript_links_resolve_against_the_session_directory_and_keep_line_and_column() {
@@ -6095,7 +6199,7 @@ mod tests {
         let app = app();
         let (canonical, _) = super::settings_items(&app, &json!({}), "");
         let (all, _) = super::settings_items(&app, &json!({}), "x");
-        assert_eq!(all.len(), super::SETTINGS.len() + 20);
+        assert_eq!(all.len(), super::SETTINGS.len() + 21);
         for item in canonical.iter().chain(&all) {
             assert!(
                 item.description
@@ -7007,8 +7111,31 @@ mod tests {
             .unwrap()
             .details
             .join(" ");
-        assert!(details.contains("last observed (Unix ms): 29"));
+        assert!(details.contains("last observed: 1970-01-01 00:00:00Z"));
         assert!(details.contains("retained samples: 12"));
+        assert!(!details.contains("metric:"));
+        assert!(screen.contains("Snapshot lookup"), "{screen}");
+    }
+
+    #[test]
+    fn status_search_leaves_out_metrics_that_do_not_match() {
+        let size = (110, 50);
+        let mut app = app();
+        let _ = super::open(&mut app, Command::Status);
+        app.services.monitoring = Some(Ok(json!({
+            "scope": "machine", "live": {"state": "healthy", "observedAtMs": 30},
+            "historical": {"availability": "fresh", "version": "0.4.7", "build": "native",
+              "runtimeGeneration": "rg_1", "rows": [{
+              "metric": "projection_work_micros", "unit": "microseconds", "samples": 3
+            }]}
+        })));
+        for character in "round trip".chars() {
+            app.press(Key::Char(character), size);
+        }
+        let screen = render(&app, size);
+        assert!(screen.contains("Round trip"), "{screen}");
+        assert!(!screen.contains("Projection work"), "{screen}");
+        assert!(!screen.contains("rg_1"), "{screen}");
     }
 
     #[test]
@@ -7576,6 +7703,32 @@ mod tests {
             &app.modal,
             Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Plugins(_))
         ));
+    }
+
+    #[test]
+    fn settings_search_finds_live_control() {
+        let app = app();
+        let (items, rows) = super::settings_items(&app, &serde_json::Value::Null, "live control");
+        assert!(items.iter().any(|item| item.title == "Live control"));
+        assert_eq!(items.len(), rows.len());
+    }
+
+    #[test]
+    fn a_plugin_row_never_holds_a_part_of_an_id() {
+        assert_eq!(
+            super::plugin_row("ycoding.system-prompt.openai", Some(&[])),
+            "0 tools · system-prompt"
+        );
+        assert_eq!(super::plugin_row("ycoding.wellknown", Some(&[])), "0 tools");
+        assert!(super::plugin_row("acme.deploy", Some(&[])).ends_with("acme.deploy"));
+        assert_eq!(
+            super::plugin_row("com.northwind.tools.deploy", Some(&[])),
+            "0 tools · com.northwi…tools.deploy"
+        );
+        assert_ne!(
+            super::plugin_row("com.northwind.tools.deploy", Some(&[])),
+            super::plugin_row("org.contoso.tools.deploy-x", Some(&[]))
+        );
     }
 
     #[test]

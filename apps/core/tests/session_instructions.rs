@@ -334,7 +334,7 @@ async fn backward_windows_keep_notices_with_their_projected_message_span() {
             .snapshot(&id(), 1, before.as_deref(), &activity)
             .unwrap();
         assert_eq!(page.messages.len(), 1);
-        pages.push(page.messages.into_iter().next().unwrap());
+        pages.push((*page.messages[0]).clone());
         match page.before {
             Some(cursor) => {
                 assert_ne!(before.as_deref(), Some(cursor.as_str()));
@@ -436,7 +436,11 @@ async fn notices_sit_at_their_update_position_in_the_transcript_and_in_backward_
         )
         .unwrap();
     assert_eq!(
-        newest.messages.iter().map(label).collect::<Vec<_>>(),
+        newest
+            .messages
+            .iter()
+            .map(|message| label(message))
+            .collect::<Vec<_>>(),
         ["msg_later", "Instructions updated: core/instructions"]
     );
     let middle = service
@@ -448,7 +452,11 @@ async fn notices_sit_at_their_update_position_in_the_transcript_and_in_backward_
         )
         .unwrap();
     assert_eq!(
-        middle.messages.iter().map(label).collect::<Vec<_>>(),
+        middle
+            .messages
+            .iter()
+            .map(|message| label(message))
+            .collect::<Vec<_>>(),
         ["Instructions updated: core/date", "msg_assistant"]
     );
     let oldest = service
@@ -460,7 +468,11 @@ async fn notices_sit_at_their_update_position_in_the_transcript_and_in_backward_
         )
         .unwrap();
     assert_eq!(
-        oldest.messages.iter().map(label).collect::<Vec<_>>(),
+        oldest
+            .messages
+            .iter()
+            .map(|message| label(message))
+            .collect::<Vec<_>>(),
         ["msg_prompt"]
     );
     assert!(oldest.before.is_none());
@@ -469,7 +481,7 @@ async fn notices_sit_at_their_update_position_in_the_transcript_and_in_backward_
         .iter()
         .chain(&middle.messages)
         .chain(&newest.messages)
-        .map(label)
+        .map(|message| label(message))
         .collect::<Vec<_>>();
     assert_eq!(paged, full);
 }
@@ -660,6 +672,8 @@ async fn forked_session_does_not_leak_pre_compaction_parent_instruction_updates_
 
     service
         .compaction_end(EndInput {
+            basis: None,
+            fence: None,
             id: job_id,
             owner: "owner".into(),
             manifest: parse_manifest(&manifest).unwrap(),
@@ -710,8 +724,8 @@ async fn forked_session_does_not_leak_pre_compaction_parent_instruction_updates_
         "expected checkpoint initial instructions to contain pre-compaction update"
     );
 
-    let transcript = service.transcript(&child.id).unwrap();
-    let checkpoint_index = transcript
+    let history = service.context(&child.id).unwrap();
+    let checkpoint = history
         .iter()
         .position(|message| {
             matches!(
@@ -724,13 +738,13 @@ async fn forked_session_does_not_leak_pre_compaction_parent_instruction_updates_
                         .contains("<conversation-checkpoint>")
             )
         })
-        .expect("forked child must retain copied compaction checkpoint");
+        .expect("the copy starts its next request at the summary");
     assert!(
-        transcript[..checkpoint_index]
+        history[..checkpoint]
             .iter()
             .all(|message| !matches!(message, session_message::Info::System(_))),
         "pre-compaction instruction notice leaked before checkpoint: {:?}",
-        &transcript[..=checkpoint_index]
+        &history[..=checkpoint]
     );
 }
 

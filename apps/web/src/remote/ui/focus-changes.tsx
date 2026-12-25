@@ -1,6 +1,7 @@
 import type { RemoteCapturedChangesPage } from "@ycoding-ai/remote"
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, untrack, type JSX, type Setter, type Signal } from "solid-js"
 import { CustomSelect } from "../../ui/custom-select"
+import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { useRemote } from "../context"
 import { describeOutcome } from "../outcome"
@@ -15,7 +16,7 @@ import { FileChangeRow } from "./file-change-card"
 import { onScreenEvent } from "./intelligent/screen-events"
 import { promptUnits } from "./prompt-units"
 import type { ReadingRoom } from "./reading-room"
-import { ReviewChangesPanel, type FileReviewMark, type ReviewableChangeFile } from "./review-changes-panel"
+import { ReviewChangesPanel, type ReviewableChangeFile } from "./review-changes-panel"
 import { SessionFiles, createSessionFiles } from "./session-files"
 import type { ChangesSection, ChangesView } from "./focus-changes-view"
 import "./focus-changes.css"
@@ -177,13 +178,18 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
     return match?.label ?? "Selected turn"
   })
   const files = createMemo(() => (changes() ?? []).filter(file => !turn() || turn()!.messageIDs.includes(file.placementMessageID)))
+  const fileVersions = createMemo(() => {
+    const versions = new Map<string, string>()
+    for (const file of changes() ?? []) versions.set(file.path, `${versions.get(file.path) ?? ""}${computePatchHash(file)}.`)
+    return versions
+  })
   const reviewableFiles = createMemo((): readonly ReviewableChangeFile[] =>
     files().map(file => ({
       path: file.path,
       placementMessageID: file.placementMessageID,
       additions: file.additions,
       deletions: file.deletions,
-      patchHash: computePatchHash(file),
+      patchHash: fileVersions().get(file.path) ?? computePatchHash(file),
     })),
   )
   const restorableTurns = createMemo(() => {
@@ -383,37 +389,27 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
     const nextKey = key(nextFile)
     navRefs.get(nextKey)?.focus({ preventScroll: false })
   }
+  const [closed, setClosed] = createSignal<ReadonlySet<string>>(new Set<string>())
   const list = (expanded: boolean) => {
     const rows = createMemo(() => expanded && only() && current() ? [current()!] : files())
     return <section class="file-change-card" aria-label="Captured file changes" data-mode={mode()} data-wrap={expanded && wrap()}>
       <ul class="file-change-card__files"><For each={rows().map(key)}>{id => {
         const file = () => rows().find(file => key(file) === id)!
         return <FileChangeRow file={file} selection={{
-          get open() { return currentKey() === id },
-          toggle: () => select(currentKey() === id ? "" : id),
+          get open() { return expanded ? currentKey() === id : !closed().has(id) },
+          toggle: () => {
+            if (expanded) return select(currentKey() === id ? "" : id)
+            select(id)
+            setClosed(current => new Set(current.has(id) ? [...current].filter(entry => entry !== id) : [...current, id]))
+          },
         }} />
       }}</For></ul>
     </section>
   }
   return <div class="focus-changes" data-active-section={section()}>
-    <div class="focus-heading"><h3>Captured changes</h3>
-      <button class="button button--secondary button--small" type="button" disabled={loading() || state().connection.kind !== "connected"} onClick={() => void refresh()}>Refresh</button>
-      <button class="button button--secondary button--small" type="button" disabled={!files().length} onClick={event => setFull(event.currentTarget)}>Open full changes page</button>
-    </div>
-    <div class="focus-changes__sections" role="group" aria-label="Changes view">
-      <For each={sections}>{(item, index) => (
-        <button
-          ref={el => { sectionRefs.set(item.id, el) }}
-          type="button"
-          data-changes-section={item.id}
-          aria-pressed={section() === item.id}
-          onKeyDown={event => handleSectionKeyDown(event, index())}
-          onClick={() => setSection(item.id)}
-        >
-          {item.label}
-        </button>
-      )}</For>
-    </div>
+    <Show when={section() === "changes"}>
+      <button class="button button--ghost button--small focus-changes__lead" type="button" data-action="compare-revisions" onClick={() => setSection("compare")}><Icon name="git-branch" size={16} />Compare revisions</button>
+    </Show>
     <Show when={section() !== "changes"}>
       <Show when={loading()}><p role="status">Reading captured changes…</p></Show>
       <Show when={failure()}><p role="alert">{failure()}{changes() ? " Showing last confirmed changes." : ""}</p></Show>
@@ -476,28 +472,52 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
               <span class="file-change-card__added">+{totals().additions}</span>{" "}
               <span class="file-change-card__removed">−{totals().deletions}</span>
             </span>
-            <div class="focus-changes__actions">
-              <button class="button button--secondary button--small" type="button" data-action="copy-diff" onClick={() => void copyDiff()}>Copy diff</button>
-              <Show when={current() && fileTarget()}>
-                <button class="button button--secondary button--small" type="button" data-action="inspect-file" onClick={inspectSelectedFile}>Open file</button>
-              </Show>
-              <button class="button button--secondary button--small" type="button" data-action="open-conversation" onClick={openConversation}>Open conversation</button>
-              <button class="button button--secondary button--small" type="button" data-action="open-review" onClick={openReview}>Open review</button>
-            </div>
           </div>
-          <p class="focus-changes__boundary">Captured revision · {scopeLabel()}</p>
-          <Show when={copyStatus()}><p role="status" class="focus-meta">{copyStatus()}</p></Show>
         </Show>
-        <CustomSelect label="Scope" value={turn()?.id ?? ""} placeholder="Entire Session" options={options()} surfaceClass="focus-options" onChange={value => { setScope(value); select(undefined) }} />
-        <CustomSelect label="View" value={mode()} placeholder="Automatic" options={views} surfaceClass="focus-options" onChange={setMode} />
         <Show when={scope() && !turn()}><p role="status">Turn unavailable · Entire Session</p></Show>
         <Show when={loading()}><p role="status">Reading captured changes…</p></Show>
         <Show when={failure()}><p role="alert">{failure()}{changes() ? " Showing last confirmed changes." : ""}</p></Show>
-        <h3 class="focus-files-title">Changed files</h3>
         <Show when={files().length} fallback={<Show when={!loading() && !failure()}><p>{changes() === undefined ? state().live?.status === "loading" ? "Reading captured changes…" : "Captured changes unavailable." : turn() ? "No captured changes for this turn." : "No captured changes reported for this Session."}</p></Show>}>
           {list(false)}
         </Show>
+        <Show when={files().length > 0}>
+          <div class="focus-changes__actions">
+            <button class="button button--ghost button--small" type="button" data-action="copy-diff" onClick={() => void copyDiff()}><Icon name="copy" size={16} />Copy diff</button>
+            <button class="button button--secondary button--small" type="button" data-action="open-conversation" onClick={openConversation}>Open conversation</button>
+          </div>
+          <Show when={copyStatus()}><p role="status" class="focus-meta">{copyStatus()}</p></Show>
+        </Show>
         <Show when={checks().length}><h3 class="focus-files-title">Checks</h3><For each={checks()}>{node => <div class="focus-row">{node.label} · {node.state}<Show when={node.summary}><p>{node.summary}</p></Show></div>}</For></Show>
+      </Match>
+    </Switch>
+    <details class="preferences__more focus-changes__more" open={filesOpen()}>
+      <summary>More</summary>
+    <div class="focus-heading"><h3>Captured changes</h3>
+      <button class="button button--ghost button--small" type="button" disabled={loading() || state().connection.kind !== "connected"} onClick={() => void refresh()}>Refresh</button>
+      <button class="button button--ghost button--small" type="button" disabled={!files().length} onClick={event => setFull(event.currentTarget)}>Open full changes page</button>
+    </div>
+    <div class="focus-changes__sections" role="group" aria-label="Changes view">
+      <For each={sections}>{(item, index) => (
+        <button
+          ref={el => { sectionRefs.set(item.id, el) }}
+          type="button"
+          data-changes-section={item.id}
+          aria-pressed={section() === item.id}
+          onKeyDown={event => handleSectionKeyDown(event, index())}
+          onClick={() => setSection(item.id)}
+        >
+          {item.label}
+        </button>
+      )}</For>
+    </div>
+      <Show when={section() === "changes"}>
+        <p class="focus-changes__boundary">Captured revision · {scopeLabel()}</p>
+        <Show when={current() && fileTarget()}>
+          <button class="button button--ghost button--small" type="button" data-action="inspect-file" onClick={inspectSelectedFile}>Open file</button>
+        </Show>
+        <button class="button button--ghost button--small" type="button" data-action="open-review" onClick={openReview}>Open review</button>
+        <CustomSelect label="Scope" value={turn()?.id ?? ""} placeholder="Entire Session" options={options()} surfaceClass="focus-options" onChange={value => { setScope(value); select(undefined) }} />
+        <CustomSelect label="View" value={mode()} placeholder="Automatic" options={views} surfaceClass="focus-options" onChange={setMode} />
         <details class="focus-workspace-files" open={filesOpen()} onToggle={event => setFilesOpen(event.currentTarget.open)}>
           <summary>Workspace files</summary>
           <Show when={filesOpen() && fileTarget()}>{target => (
@@ -511,8 +531,8 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
             />
           )}</Show>
         </details>
-      </Match>
-    </Switch>
+      </Show>
+    </details>
     <Show when={preview()} keyed>{target => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
     <Show when={full()}>{trigger => <Modal class="overlay--dialog focus-full" label="Captured changes" returnFocus={trigger()} onClose={() => { navRefs.clear(); setFull(undefined) }}>
       <div class="focus-full__controls">

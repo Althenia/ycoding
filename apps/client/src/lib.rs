@@ -6,7 +6,9 @@ pub mod editor;
 pub mod editor_socket;
 mod endpoint;
 pub mod executor;
+pub mod history;
 pub mod interaction;
+pub mod invitation;
 pub mod lifecycle;
 pub mod live_deltas;
 pub mod monitoring;
@@ -294,6 +296,7 @@ impl Client {
                 ));
             }
         }
+        peer_additions(operation, &mut request, self.has_matching_contract());
         let request = Request::new(operation, scope, request, false)?;
         let (reply, answer) = oneshot::channel();
         self.owner
@@ -629,6 +632,23 @@ pub fn to_json(value: Domain) -> Result<Value, Error> {
 }
 
 type Events = VecDeque<(Domain, Option<u64>)>;
+
+fn peer_additions(operation: &str, request: &mut Domain, matching_contract: bool) {
+    if matches!(
+        operation,
+        "model.list"
+            | "session.team.shell.list"
+            | "incident.recent"
+            | "usage.report"
+            | "session.usageReport"
+    ) && let Domain::Object(fields) = request
+    {
+        fields.retain(|(name, _)| !name.iter().copied().eq("additions".encode_utf16()));
+        if matching_contract {
+            fields.push(("additions".encode_utf16().collect(), Domain::Bool(true)));
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

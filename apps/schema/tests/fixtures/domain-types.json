@@ -11483,8 +11483,8 @@
   },
   {
     "name": "SessionMessage.Compaction",
-    "input": "{\"id\":\"msg_x\",\"type\":\"compaction\",\"status\":\"pending\",\"jobID\":\"cmp_x\",\"trigger\":\"consider\",\"pressure\":{\"estimatedInputTokens\":1,\"safeInputTokens\":2},\"summary\":\"s\",\"recent\":\"r\",\"time\":{\"created\":0}}",
-    "output": "{\"type\":\"compaction\",\"id\":\"msg_x\",\"time\":{\"created\":0},\"jobID\":\"cmp_x\",\"trigger\":\"consider\",\"pressure\":{\"estimatedInputTokens\":1,\"safeInputTokens\":2},\"status\":\"pending\",\"summary\":\"s\",\"recent\":\"r\"}",
+    "input": "{\"id\":\"msg_x\",\"type\":\"compaction\",\"status\":\"pending\",\"jobID\":\"cmp_x\",\"trigger\":\"mandatory\",\"pressure\":{\"estimatedInputTokens\":1,\"safeInputTokens\":2},\"summary\":\"s\",\"recent\":\"r\",\"time\":{\"created\":0}}",
+    "output": "{\"type\":\"compaction\",\"id\":\"msg_x\",\"time\":{\"created\":0},\"jobID\":\"cmp_x\",\"trigger\":\"mandatory\",\"pressure\":{\"estimatedInputTokens\":1,\"safeInputTokens\":2},\"status\":\"pending\",\"summary\":\"s\",\"recent\":\"r\"}",
     "negativeZeros": []
   },
   {

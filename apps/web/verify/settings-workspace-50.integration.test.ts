@@ -58,15 +58,15 @@ async function openWorkspace(query: string, width = 375, height = 812) {
 }
 
 describe("Web #50 Workspace settings", () => {
-  test("no-session state shows Session defaults once and Reset resets only local tool grouping and paste preferences", async () => {
+  test("no-session state shows Workspace defaults once and Reset resets only local tool grouping and paste preferences", async () => {
     const page = await openWorkspace("view=settings&noSelection=1", 375, 812)
     try {
       const headingLabels = await page.evaluate(
         `(() => {
-          const text = document.querySelector('#workspace-current-session')?.textContent?.trim() ?? ''
-          const section = document.querySelector('[aria-labelledby="workspace-current-session"]')
+          const text = document.querySelector('#workspace-defaults-heading')?.textContent?.trim() ?? ''
+          const section = document.querySelector('[aria-labelledby="workspace-defaults-heading"]')
           const strongs = section ? [...section.querySelectorAll('.preferences__row strong')].map((el) => el.textContent?.trim() ?? '') : []
-          const occurrences = section ? (section.textContent?.match(/Session defaults/g) ?? []).length : 0
+          const occurrences = section ? (section.textContent?.match(/Workspace defaults/g) ?? []).length : 0
           const reset = document.querySelector('.preferences__heading .preferences__reset')
           return {
             heading: text,
@@ -87,9 +87,9 @@ describe("Web #50 Workspace settings", () => {
           }
         },
       )
-      expect(headingLabels.heading).toBe("Session defaults")
+      expect(headingLabels.heading).toBe("Workspace defaults")
       expect(headingLabels.occurrences).toBe(1)
-      expect(headingLabels.strongs).not.toContain("Session defaults")
+      expect(headingLabels.strongs).not.toContain("Workspace defaults")
       expect(headingLabels.resetText).toBe("Reset")
       expect(headingLabels.resetLabel).toBe("Reset local tool grouping and paste preferences")
 

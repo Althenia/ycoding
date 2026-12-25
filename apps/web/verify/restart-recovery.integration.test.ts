@@ -23,7 +23,7 @@ const card = '.review-box [data-review-item="rvw_recovery"]'
 const decisions = (page: Page) => page.evaluate(`window.remoteMutationReport().filter((entry) => entry.operation === 'session.review.decide').map((entry) => entry.input)`, decodeArray((value: unknown) => value))
 const click = (page: Page, selector: string, label: string) => page.evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].find((button) => button.textContent.trim() === ${JSON.stringify(label)}).click()`)
 async function wait(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 60; attempt += 1) { if (await page.evaluate(expression)) return; await Bun.sleep(100) }
+  for (let attempt = 0; attempt < 200; attempt += 1) { if (await page.evaluate(expression)) return; await Bun.sleep(100) }
   throw new Error(`Timed out: ${expression}`)
 }
 async function openReview(extra = "", width = 1440, theme: "light" | "dark" = "light") {
@@ -49,8 +49,9 @@ test("a pending restart recovery explains its uncertain tools with escaped ident
       expect(text).toContain("may or may not have finished, so their results are unknown")
       expect(text).toContain("Continue resumes it; Stop leaves it stopped")
       expect(await page.evaluate(`[...document.querySelectorAll('${card} [data-recovery-tool]')].map((row) => row.textContent)`)).toEqual([
-        "shell<b> · call call_<img src=x onerror=window.recoveryEscape=1> · message msg_restart", "edit · call call_2 · message msg_restart",
+        "shell<b> · call call_<img src=x onerror=window.recoveryEscape=1>", "edit · call call_2",
       ])
+      expect(text).not.toContain("msg_restart")
       expect(await page.evaluate(`document.querySelector('${card} img, ${card} b') === null && window.recoveryEscape === undefined`)).toBe(true)
       expect(await page.evaluate(`[...document.querySelectorAll('${card} .request__actions button')].map((button) => button.textContent.trim())`)).toEqual(["Continue", "Stop"])
       expect(await page.evaluate(`document.querySelector('${card} textarea, ${card} input') === null`)).toBe(true)

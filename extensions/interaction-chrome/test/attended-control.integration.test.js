@@ -210,7 +210,7 @@ async function launch(profile) {
     allowed_origins: ["chrome-extension://gdhiogddidamidlaagllklagfnghpjmn/"],
   }))
   await rm(join(profile, "DevToolsActivePort"), { force: true })
-  const browser = Bun.spawn([chrome, "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
+  const browser = Bun.spawn([chrome, "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--use-mock-keychain",
     "--no-default-browser-check", `--disable-extensions-except=${state.extension}`, `--load-extension=${state.extension}`, "about:blank"],
   { stdout: "ignore", stderr: "ignore" })
   const port = await waitFor(async () => {

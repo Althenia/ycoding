@@ -93,18 +93,17 @@ impl Harness {
         self.offset.store(seconds, Ordering::SeqCst);
         let now = NOW + self.wall_shift + seconds as i64 * 1_000;
         for owner in owners {
-            let published = ycoding_core::exec::timeout(
-                Duration::from_millis(300),
-                self.service.publish(
+            let published = self
+                .endpoint
+                .settled(self.service.publish(
                     &self.views,
                     &location(owner),
                     1,
                     &[provider::Id("openai".into())],
                     NonNegativeInt::new(now).unwrap(),
-                ),
-            )
-            .await;
-            assert!(published.is_err() || published.unwrap().is_ok());
+                ))
+                .await;
+            assert!(published.is_none_or(|published| published.is_ok()));
         }
         settle().await;
         for owner in owners {

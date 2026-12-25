@@ -4,6 +4,9 @@ import { RemoteProvider } from "../context"
 import { createRemoteHttp } from "../http"
 import { createRemoteStore } from "../store"
 import { SettingsPage } from "./settings-page"
+import { createOfficeSettings } from "../office/storage"
+import { OfficeSettings } from "./settings"
+import { defaultOfficePreferences } from "../office/preferences"
 
 const sections: Record<string, readonly string[]> = {
   notice: ["Attention", "Needs your input", "Task complete", "Task failed", "Delivery", "Attention sound", "System alerts", "Notification content", "Voice &amp; audio"],
@@ -17,7 +20,7 @@ const sections: Record<string, readonly string[]> = {
   account: ["Personal", "Profile", "Registered devices", "Devices", "Selected machine", "Machine &amp; pairing"],
 }
 
-function renderPage(slug: string, connected = false) {
+function inBrowser<T>(slug: string, run: () => T): T {
   const media = () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} })
   const values = {
     window: { location: { search: "", origin: "http://127.0.0.1:4173" }, matchMedia: media },
@@ -28,11 +31,23 @@ function renderPage(slug: string, connected = false) {
     Object.defineProperty(globalThis, key, { configurable: true, value })
     return [key, descriptor] as const
   })
-  const store = createRemoteStore({
-    http: createRemoteHttp(),
-    createTransport: () => {
-      throw new Error("Rendering must not connect")
-    },
+  try {
+    return run()
+  } finally {
+    previous.forEach(([key, descriptor]) => {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else Reflect.deleteProperty(globalThis, key)
+    })
+  }
+}
+
+function renderPage(slug: string, connected = false) {
+  return inBrowser(slug, () => {
+    const store = createRemoteStore({
+      http: createRemoteHttp(),
+      createTransport: () => {
+        throw new Error("Rendering must not connect")
+      },
   })
   store.container.setState((current) => ({
     ...current,
@@ -41,18 +56,12 @@ function renderPage(slug: string, connected = false) {
     devices: [{ id: "dev_1", name: "Studio Mac", status: "active", online: true, createdAt: 1, lastSeenAt: 2 }],
     ...(connected ? { transport: { ...current.transport, kind: "open" as const }, connection: { kind: "connected" as const, deviceName: "Studio Mac" } } : {}),
   }))
-  try {
     return renderToString(() => (
       <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>
-        <SettingsPage phoneLayout={false} office={undefined as never} connect={() => {}} dots={() => {}} />
+        <SettingsPage phoneLayout={false} office={createOfficeSettings(null)} connect={() => {}} dots={() => {}} />
       </RemoteProvider>
     ))
-  } finally {
-    previous.forEach(([key, descriptor]) => {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
-      else Reflect.deleteProperty(globalThis, key)
-    })
-  }
+  })
 }
 
 const text = (html: string) => html.slice(html.indexOf('class="settings"')).replace(/<!--[^>]*-->/g, "")
@@ -68,20 +77,39 @@ describe("v3 settings pages", () => {
     })
   })
 
-  test("takeover shows an on switch that cannot be turned off", () => {
-    const body = text(renderPage("control"))
-    expect(body).toMatch(/aria-label="Pause when I take over"[^>]*aria-checked="true"[^>]*disabled/)
+  test("takeover reads Always on and the control page offers no dead control", () => {
+    const html = renderPage("control")
+    expect(text(html)).toContain("Always on")
+    expect(html).not.toContain('role="switch"')
+    expect(text(html)).not.toContain("Recenter</button>")
   })
 
-  test("a switch the Web cannot change is shown disabled with the reason", () => {
+  test("the browser profile the Web cannot change is plain text with its value, not a dead switch", () => {
     const tools = text(renderPage("tools"))
-    expect(tools).toContain('aria-label="Browser profile"')
-    expect(tools).toMatch(/<button[^>]*disabled[^>]*>(<!--[^>]*-->)*Isolated/)
-    expect(tools).not.toContain('aria-pressed="true"')
-    expect(tools).toContain("Chosen on the machine")
+    expect(tools).toMatch(/Browser profile<\/strong>.*?class="preferences__value"[^>]*>(<!--[^>]*-->)*Chosen at each start/)
+    expect(tools).not.toContain('aria-label="Browser profile"')
+    expect(tools).not.toContain(">Isolated<")
+  })
+
+  test("the Office page has one Reset, in its header, and what it registers there restores the page's values", () => {
+    const html = renderPage("office")
+    expect(html).toMatch(/<button[^>]*class="preferences__reset"[^>]*aria-label="Reset Office"/)
+    expect(html).not.toContain("Reset office appearance")
+    const office = createOfficeSettings(null)
+    office.present("office")
+    office.update({ labels: false, followSelected: false })
+    const registered: Array<() => void> = []
+    inBrowser("office", () => renderToString(() => <OfficeSettings office={office} registerReset={(handler) => { if (handler) registered.push(handler) }} />))
+    registered.at(-1)?.()
+    expect(office.preferences()).toEqual(defaultOfficePreferences)
+    expect(office.presentation()).toBe("conversation")
+  })
+
+  test("the backend and remote access are plain values, not dead controls", () => {
     const machine = text(renderPage("machine", true))
-    expect(machine).toMatch(/<button[^>]*disabled[^>]*>(<!--[^>]*-->)*Shared/)
-    expect(machine).toMatch(/aria-label="Remote access"[^>]*aria-checked="true"[^>]*disabled/)
+    expect(machine).toContain("Starting a dedicated backend is only possible in YCoding on that machine.")
+    expect(machine).not.toContain('aria-label="Backend"')
+    expect(machine).not.toContain('aria-label="Remote access"')
     expect(machine).toContain("Manage access from your other devices.")
   })
 

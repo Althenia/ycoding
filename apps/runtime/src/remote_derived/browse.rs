@@ -290,71 +290,36 @@ fn browse_directory_sync(
         }
 
         let file_type = item.file_type().ok();
-        let (is_dir, needs_metadata) = match file_type {
-            Some(ft) if ft.is_dir() => (Some(true), false),
+        let is_dir = match file_type {
+            Some(ft) if ft.is_dir() => Some(true),
             Some(ft) if ft.is_file() => {
                 if !include_files {
                     continue;
                 }
-                (Some(false), true)
+                Some(false)
             }
-            _ => (None, true),
+            _ => None,
         };
 
         if let Some(known_dir) = is_dir {
+            let folded = fold_case(name_str);
             if heap.len() == MAX_ENTRIES
                 && let Some(worst) = heap.peek()
             {
-                if !known_dir && worst.is_dir {
-                    truncated = true;
-                    continue;
-                }
-                let folded = fold_case(name_str);
-                if compare_key(known_dir, &folded, name_str, worst) != CmpOrdering::Less {
-                    truncated = true;
-                    continue;
-                }
-                let size = if needs_metadata {
-                    control.check_active()?;
-                    let path = directory.join(name_str);
-                    let Ok(m) = metadata_fn(&path) else {
-                        continue;
-                    };
-                    if !m.is_file() {
-                        continue;
-                    }
-                    Some(m.len())
-                } else {
-                    None
-                };
-                heap.pop();
                 truncated = true;
-                heap.push(Candidate {
-                    is_dir: known_dir,
-                    folded,
-                    name: name_str.to_owned(),
-                    size,
-                });
-                continue;
-            }
-            let size = if needs_metadata {
-                control.check_active()?;
-                let path = directory.join(name_str);
-                let Ok(m) = metadata_fn(&path) else {
-                    continue;
-                };
-                if !m.is_file() {
+                if !known_dir && worst.is_dir {
                     continue;
                 }
-                Some(m.len())
-            } else {
-                None
-            };
+                if compare_key(known_dir, &folded, name_str, worst) != CmpOrdering::Less {
+                    continue;
+                }
+                heap.pop();
+            }
             heap.push(Candidate {
                 is_dir: known_dir,
-                folded: fold_case(name_str),
+                folded,
                 name: name_str.to_owned(),
-                size,
+                size: None,
             });
             continue;
         }
@@ -409,6 +374,16 @@ fn browse_directory_sync(
         let Some(path_str) = full_path.to_str().filter(|p| p.len() <= MAX_PATH_BYTES) else {
             continue;
         };
+        let size = match candidate.size {
+            None if !candidate.is_dir => {
+                control.check_active()?;
+                match metadata_fn(&full_path) {
+                    Ok(m) if m.is_file() => Some(m.len()),
+                    _ => continue,
+                }
+            }
+            size => size,
+        };
         entries.push(v5::ConnectorFsBrowseEntry {
             name: convert::text(&candidate.name),
             path: convert::text(path_str),
@@ -417,7 +392,7 @@ fn browse_directory_sync(
             } else {
                 v5::ConnectorFsBrowseEntryType::ConnectorFsbrowseentrytypeFile as i32
             },
-            size: candidate.size,
+            size,
         });
     }
     Ok(v5::FsBrowseResultData {
@@ -746,9 +721,10 @@ mod tests {
             );
             if count == 10_000 {
                 let calls = stat_calls.load(Ordering::Relaxed);
-                assert!(
-                    calls < count,
-                    "top-K selection should avoid stat on every file (got {calls} for {count} files)"
+                assert_eq!(
+                    calls,
+                    MAX_ENTRIES - 1,
+                    "only the directory and the listed files are read, in any listing order"
                 );
             }
         }
@@ -788,9 +764,10 @@ mod tests {
         assert_eq!(utf8(&result.entries[0].name), "f_000000");
         assert_eq!(utf8(&result.entries[MAX_ENTRIES - 1].name), "f_000499");
         let calls = stat_calls.load(Ordering::Relaxed);
-        assert!(
-            calls < 20_000,
-            "100k browse should avoid full metadata scan (got {calls} stats in {elapsed:?})"
+        assert_eq!(
+            calls,
+            MAX_ENTRIES + 1,
+            "only the directory and the listed files are read, in any listing order ({elapsed:?})"
         );
     }
 

@@ -483,14 +483,8 @@ fn unfinished(
         if row.is_some_and(|row| row.revert.is_some() || goal_active(row.autonomy.as_ref())) {
             return Ok(true);
         }
-        for state in ACTIVE_TASKS {
-            let prefix = tuple_key(&[KeyPart::String(id), KeyPart::String(&state.into())]);
-            if !reader
-                .range::<TaskTable>("session_task_parent_state_updated_idx", &prefix, 1)?
-                .is_empty()
-            {
-                return Ok(true);
-            }
+        if active_task(reader, id)? {
+            return Ok(true);
         }
     }
     let undelivered = tuple_key(&[KeyPart::I64(0)]);
@@ -505,19 +499,58 @@ fn unfinished(
     {
         return Ok(true);
     }
-    let members = |id: &str| session::Id::new(id).is_ok_and(|id| family.contains(id.as_lossless()));
     Ok(jobs
         .outstanding_sessions()
         .iter()
         .any(|id| family.contains(id.as_lossless()))
-        || jobs.list().iter().any(|info| {
-            info.status == job::Status::Running
-                && info
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("sessionID")?.as_str())
-                    .is_some_and(members)
-        }))
+        || running_job(jobs, &family))
+}
+
+fn active_task(reader: &mut Reader<'_, '_>, id: &LosslessString) -> Result<bool, Error> {
+    for state in ACTIVE_TASKS {
+        let prefix = tuple_key(&[KeyPart::String(id), KeyPart::String(&state.into())]);
+        if !reader
+            .range::<TaskTable>("session_task_parent_state_updated_idx", &prefix, 1)?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn running_job(jobs: &job::Jobs, family: &BTreeSet<LosslessString>) -> bool {
+    let member = |id: &str| session::Id::new(id).is_ok_and(|id| family.contains(id.as_lossless()));
+    jobs.list().iter().any(|info| {
+        info.status == job::Status::Running
+            && info
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("sessionID")?.as_str())
+                .is_some_and(member)
+    })
+}
+
+pub(super) fn running_work(
+    snapshot: &Snapshot,
+    jobs: &job::Jobs,
+    owner: &session::Id,
+    active: &[session::Id],
+) -> Result<bool, Error> {
+    let mut reader = Reader::Snapshot(snapshot);
+    let family = family(&mut reader, owner)?;
+    if active
+        .iter()
+        .any(|id| id != owner && family.contains(id.as_lossless()))
+    {
+        return Ok(true);
+    }
+    for id in &family {
+        if active_task(&mut reader, id)? {
+            return Ok(true);
+        }
+    }
+    Ok(running_job(jobs, &family))
 }
 
 pub fn shell_waiter(

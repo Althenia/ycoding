@@ -607,7 +607,7 @@ async fn session_metadata_reuses_usage_aggregates_without_reusing_stale_labels()
             .await
             .unwrap()
     );
-    assert!(handle.usage_data().unwrap().is_none());
+    assert!(handle.usage_outdated().unwrap());
     let renamed = prepare();
     let report = views
         .read_prepared(std::slice::from_ref(&input))

@@ -302,7 +302,7 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
     for literal in [
         "search({ query:",
         "tools.chatgpt.<connector>.<operation>",
-        "`chatgpt_*`",
+        "`chatgpt_<connector ID>_<tool>_<hash>`",
         "tools.chatgpt.library.prepare",
         "tools.chatgpt.library.upload",
         "tools.chatgpt.library.list",

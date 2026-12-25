@@ -7,7 +7,7 @@ import { usageRead } from "../queries"
 import { createRemoteQuery } from "../query"
 import { keepUsageCurrent } from "./usage-reread"
 import { compactTokens } from "./focus-context-model"
-import { buildUsageDockSeries, dockCost, usageDockProjectRows, type UsageDockBar, type UsageDockMetric, type UsageDockRange } from "./usage-dock-model"
+import { buildUsageDockSeries, dockCost, usageDockProjectRows, usageDockOutsideProject, type UsageDockBar, type UsageDockMetric, type UsageDockRange } from "./usage-dock-model"
 import { money, providerHeading, quotaWindow, relativeFreshness, visibleProviders, sortProvidersActiveFirst, usageBounds, usageProviderKey, type UsageProvider, type UsageReport, type UsageWindow } from "./usage-model"
 import { parseScreenHash } from "./screen-index-model"
 import { resolveUsageDockScreen } from "./usage-screens"
@@ -31,7 +31,7 @@ export type UsageDockProps = {
 }
 
 function formatAxisValue(value: number, metric: UsageDockMetric): string {
-  return metric === "cost" ? money(value) : compactTokens(value)
+  return metric === "cost" ? money(value, 4) : compactTokens(value)
 }
 
 function quotaPercentLeft(window: UsageWindow, now: number): number | undefined {
@@ -122,6 +122,7 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
 
   const series = createMemo(() => buildUsageDockSeries(dailyReport(), range(), metric(), now(), zone()))
   const projects = createMemo(() => usageDockProjectRows(projectReport(), metric()))
+  const outsideProject = createMemo(() => usageDockOutsideProject(projectReport(), metric()))
 
   const selectedBar = (): UsageDockBar | undefined => {
     const index = selectedIndex()
@@ -375,12 +376,18 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
         <strong>By project</strong>
         <small>{metric() === "cost" ? "Spend" : "Tokens"}</small>
       </div>
-      <For each={projects()} fallback={<p class="focus-meta">{projectError() ?? "No project usage rows for this period."}</p>}>{row =>
+      <For each={projects()} fallback={<Show when={!outsideProject()}><p class="focus-meta">{projectError() ?? "No project usage rows for this period."}</p></Show>}>{row =>
         <button type="button" class="usage-dock__project-btn" title={row.label} aria-label={`${row.label} ${row.valueText}`} onClick={() => { carryDockPeriod(range(), bounds()); remember(); props.onOpenProject?.(row.key) }}>
           <span class="usage-dock__project-path">{middlePath(row.label)}</span>
           <span class="usage-dock__project-value">{row.valueText} <Icon name="chevron-right" size={14} /></span>
         </button>
       }</For>
+      <Show when={outsideProject()}>{row =>
+        <p class="usage-dock__project-outside">
+          <span class="usage-dock__project-path">Outside a project</span>
+          <span class="usage-dock__project-value">{row().valueText}</span>
+        </p>
+      }</Show>
       <button
         type="button"
         class="usage-dock__context-link"

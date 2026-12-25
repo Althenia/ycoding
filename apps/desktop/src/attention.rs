@@ -254,7 +254,7 @@ pub fn nothing_running(autonomy: &Value, subagents: &Value, shells: &Value) -> b
     autonomy["data"].is_object()
         && autonomy["data"]["goal"]["status"] != "active"
         && subagents["data"]["summary"]["active"] == 0
-        && shells["truncated"] != true
+        && !crate::team::running_unlisted(shells)
         && shells["data"]
             .as_array()
             .is_some_and(|shells| shells.iter().all(|shell| shell["status"] != "running"))
@@ -562,6 +562,14 @@ mod tests {
         assert!(!nothing_running(&idle, &children(0), &shells("running")));
         assert!(!nothing_running(&goal, &children(0), &none));
         assert!(!nothing_running(&idle, &json!({"data":{}}), &none));
+        let listed = |truncated: bool, running_truncated: bool| json!({"data":[{"status":"exited"}],"truncated":truncated,"running_truncated":running_truncated});
+        assert!(nothing_running(&idle, &children(0), &listed(true, false)));
+        assert!(!nothing_running(&idle, &children(0), &listed(true, true)));
+        assert!(!nothing_running(
+            &idle,
+            &children(0),
+            &json!({"data":[],"truncated":true})
+        ));
     }
 
     #[test]

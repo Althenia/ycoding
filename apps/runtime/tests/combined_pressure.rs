@@ -284,7 +284,8 @@ async fn exercise(store: &Client, core: &Core, provider: fixture::Provider) -> !
             )
             .await;
             let page = verify_checkpoint(store, core).await;
-            let Info::Compaction(Compaction::Completed(completed)) = &page.messages[1] else {
+            let context = history::load(&store.snapshot().unwrap(), &id(ARCHIVE)).unwrap();
+            let Info::Compaction(Compaction::Completed(completed)) = &context[1] else {
                 unreachable!()
             };
             assert_eq!(completed.job_id.encode(), JsonValue::String(job.into()));
@@ -293,7 +294,7 @@ async fn exercise(store: &Client, core: &Core, provider: fixture::Provider) -> !
                 completed.boundary.seq.get(),
                 checkpoint::seq(store, &boundary)
             );
-            assert_eq!(page.messages[2].id(), &message_id(&tail));
+            assert_eq!(page.messages.last().unwrap().id(), &message_id(&tail));
         };
         futures_util::join!(work, wire::reads(address, &children));
     };
@@ -326,7 +327,7 @@ async fn exercise(store: &Client, core: &Core, provider: fixture::Provider) -> !
         .messages
         .iter()
         .rev()
-        .find(|message| matches!(message, Info::Assistant(_)))
+        .find(|message| matches!(message.as_ref(), Info::Assistant(_)))
         .unwrap()
         .id();
     let prediction = exec::timeout(Duration::from_secs(10), async {
@@ -497,16 +498,26 @@ async fn verify_checkpoint(store: &Client, core: &Core) -> history::SessionSnaps
     let snapshot = store.snapshot().unwrap();
     let watermark = session::latest_sequence(&snapshot, &ARCHIVE.into()).unwrap();
     assert_eq!(page.watermark, Some(watermark));
-    assert_eq!(
-        page.messages,
-        history::load(&snapshot, &id(ARCHIVE)).unwrap()
+    assert!(page.before.is_some());
+    let shown = page
+        .messages
+        .iter()
+        .map(|message| stringify_json(&message.encode()))
+        .collect::<Vec<_>>();
+    assert_eq!(shown.len(), 6);
+    assert!(
+        !shown
+            .iter()
+            .any(|message| message.contains("conversation-checkpoint"))
     );
-    assert!(page.before.is_none());
+    assert!(shown.iter().any(|message| message.contains("history-47 ")));
+    assert!(shown[5].contains(TAIL));
+    let context = history::load(&snapshot, &id(ARCHIVE)).unwrap();
     let [
         Info::Synthetic(summary),
         Info::Compaction(Compaction::Completed(completed)),
         Info::User(tail),
-    ] = page.messages.as_slice()
+    ] = context.as_slice()
     else {
         panic!("expected checkpoint, completed compaction, then retained user input")
     };

@@ -8,7 +8,6 @@ pub(super) struct ToolRecord {
     pub item: view::ToolItem,
     pub exit_code: Option<i64>,
     pub failed: bool,
-    pub running: bool,
 }
 
 pub(super) fn extract_exit_code(structured: Option<&str>, result: Option<&str>) -> Option<i64> {
@@ -54,7 +53,6 @@ pub(super) fn collect_tools(messages: &[ui::Message]) -> Vec<ToolRecord> {
             };
             let exit_code = extract_exit_code(structured.as_deref(), result.as_deref());
             let status_lower = item.status.trim().to_ascii_lowercase();
-            let running = matches!(status_lower.as_str(), "running" | "pending" | "in_progress");
             let failed = item.error.is_some()
                 || exit_code.is_some_and(|code| code != 0)
                 || matches!(
@@ -68,7 +66,6 @@ pub(super) fn collect_tools(messages: &[ui::Message]) -> Vec<ToolRecord> {
                 item,
                 exit_code,
                 failed,
-                running,
             });
         }
     }
@@ -106,29 +103,17 @@ pub(super) fn render(
                 .into_any_element();
         }
         Read::Failed(error) => {
-            return body
-                .child(
-                    card(palette)
-                        .child(status_badge("Read failed", palette.danger_ink, palette))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(rgb(palette.danger_ink))
-                                .child(view::safe_text(error)),
-                        ),
-                )
-                .into_any_element();
+            return body.child(read_failed(error, palette)).into_any_element();
         }
         _ => {}
     }
 
     let Some(messages) = view::displayable(&state.chat.transcript, &state.connection) else {
         return body
-            .child(
-                card(palette)
-                    .child(status_badge("Offline", palette.warning_ink, palette))
-                    .child("Reconnect to inspect tool inputs, outputs, and statuses."),
-            )
+            .child(offline_card(
+                "Reconnect to inspect tool inputs, outputs, and statuses.",
+                palette,
+            ))
             .into_any_element();
     };
 
@@ -172,8 +157,9 @@ pub(super) fn render(
                     ))
                 }),
         );
-    body = body.child(toolbar);
-
+    body = body.when(failed_count > 0 || turn_filter.is_some(), |body| {
+        body.child(toolbar)
+    });
     if all_tools.is_empty() {
         return body
             .child(card(palette).child("No tool calls in the loaded transcript window."))
@@ -226,81 +212,47 @@ pub(super) fn render(
         ));
     }
 
-    let calls = card(palette)
-        .child(panels::caps("Tool calls", palette))
-        .child(list);
+    let calls = (visible.len() > 1).then(|| {
+        card(palette)
+            .child(panels::caps("Tool calls", palette))
+            .child(list)
+    });
     let Some(selected) = selected else {
-        return body.child(calls).child(card(palette)
+        return body.children(calls).child(card(palette)
             .id("tool-details-stale")
             .debug_selector(|| "tool-details-stale".into())
             .child("The selected call is no longer in the loaded history. Choose another call.")).into_any_element();
     };
-    let tone = if selected.failed {
-        palette.danger_ink
-    } else if selected.running {
-        palette.warning_ink
-    } else {
-        palette.success_ink
-    };
-
-    let mut detail_card = card(palette)
+    let mut detail_card = column()
+        .gap_3()
         .id("tool-details-inspector")
         .debug_selector(|| "tool-details-inspector".into())
         .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
+            column()
+                .pb_3()
+                .border_b_1()
+                .border_color(rgb(palette.divider))
                 .child(
                     div()
-                        .text_size(px(15.))
+                        .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.ink))
-                        .child(view::safe_text(&selected.item.display_name)),
+                        .child(heard_line(view::safe_text(&selected.item.display_name))),
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(status_badge(&selected.item.status, tone, palette))
-                        .when_some(selected.exit_code, |row, code| {
-                            row.child(status_badge(
-                                &format!("exit {code}"),
-                                if code == 0 {
-                                    palette.success_ink
-                                } else {
-                                    palette.danger_ink
-                                },
-                                palette,
-                            ))
-                        }),
+                        .text_size(px(12.))
+                        .text_color(rgb(if selected.failed {
+                            palette.danger_ink
+                        } else {
+                            palette.secondary_ink
+                        }))
+                        .child(heard_line(match selected.item.duration.as_deref() {
+                            Some(duration) => format!("{} · {duration}", selected.item.status),
+                            None => selected.item.status.clone(),
+                        })),
                 ),
-        )
-        .child(
-            div()
-                .text_size(px(13.))
-                .text_color(rgb(palette.secondary_ink))
-                .child(match selected.item.duration.as_deref() {
-                    Some(duration) => format!("{} · {duration}", selected.item.status),
-                    None => format!("{} · duration not reported", selected.item.status),
-                }),
-        )
-        .child(
-            shell::mono()
-                .text_size(px(11.5))
-                .text_color(rgb(palette.tertiary_ink))
-                .child(format!(
-                    "source: {} · id: {} · message: {}",
-                    selected.item.source,
-                    view::safe_text(&selected.item.id),
-                    view::safe_text(&selected.message_id),
-                )),
         );
-
     let mut actions = div().flex().flex_wrap().gap_2();
     if let Some(output) = &selected.item.output {
         actions = actions.child(buttons.action_id(
@@ -358,19 +310,21 @@ pub(super) fn render(
                 .bg(rgb(palette.danger_tonal))
                 .border_1()
                 .border_color(rgb(palette.danger_ink))
-                .child(
+                .child(crate::gpui_view::says(
                     div()
                         .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.danger_ink))
-                        .child(heading),
-                )
-                .child(
+                        .text_color(rgb(palette.danger_ink)),
+                    gpui::Role::Label,
+                    heading,
+                ))
+                .child(crate::gpui_view::says(
                     shell::mono()
                         .text_size(px(12.))
-                        .text_color(rgb(palette.ink))
-                        .child(view::safe_text(&err.message)),
-                ),
+                        .text_color(rgb(palette.ink)),
+                    gpui::Role::Label,
+                    view::safe_text(&err.message),
+                )),
         );
     }
 
@@ -384,7 +338,12 @@ pub(super) fn render(
             palette,
         ));
     }
-    if let Some(structured) = &selected.item.structured {
+    if let Some(structured) = selected
+        .item
+        .structured
+        .as_ref()
+        .filter(|_| selected.item.output.is_none())
+    {
         detail_card = detail_card
             .child(panels::caps("Structured result", palette))
             .child(code_well(structured.clone(), palette));
@@ -403,7 +362,7 @@ pub(super) fn render(
     }
 
     body.child(detail_card.child(actions))
-        .child(calls)
+        .children(calls)
         .into_any_element()
 }
 
@@ -588,5 +547,55 @@ mod tests {
         assert!(cx.debug_bounds("tool-details-copy-input").is_some());
         assert!(cx.debug_bounds("tool-details-copy-output").is_some());
         assert!(cx.debug_bounds("tool-details-jump-turn").is_some());
+    }
+
+    #[gpui::test]
+    fn copy_output_of_a_failed_call_gives_exactly_the_recorded_output(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let copied = Rc::new(std::cell::RefCell::new(Vec::new()));
+        struct View {
+            state: State,
+            copied: Rc<std::cell::RefCell<Vec<(String, &'static str)>>>,
+        }
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let copied = self.copied.clone();
+                render(
+                    &self.state,
+                    false,
+                    None,
+                    Some(&("a1".into(), "t_err".into())),
+                    &ToolControls {
+                        palette: presentation::shell_palette("dark", true),
+                        emit: Rc::new(move |event| {
+                            if let Event::CopyText(text, notice) = event {
+                                copied.borrow_mut().push((text, notice));
+                            }
+                        }),
+                    },
+                )
+            }
+        }
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.transcript = Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: sample_messages(),
+        });
+        let seen = copied.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| View { state, copied });
+        cx.simulate_resize(gpui::size(px(1000.), px(1400.)));
+        cx.run_until_parked();
+        let button = cx.debug_bounds("tool-details-copy-output").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        assert_eq!(
+            *seen.borrow(),
+            [("assertion failed".to_owned(), "Tool output copied.")]
+        );
     }
 }

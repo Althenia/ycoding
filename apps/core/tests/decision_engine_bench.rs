@@ -178,24 +178,9 @@ impl BenchWorld {
             ycoding_core::exec::spawn_local(async move {
                 let mut peers = JoinSet::new();
                 loop {
-                    let accepted = if peers.is_empty() {
-                        futures_util::select_biased! {
-                            _ = shutdown.cancelled().fuse() => break,
-                            accepted = listener.accept().fuse() => accepted,
-                        }
-                    } else {
-                        let next = futures_util::select_biased! {
-                            _ = shutdown.cancelled().fuse() => break,
-                            result = peers.join_next().fuse() => {
-                                let _ = result;
-                                None
-                            }
-                            accepted = listener.accept().fuse() => Some(accepted),
-                        };
-                        let Some(accepted) = next else {
-                            continue;
-                        };
-                        accepted
+                    let accepted = futures_util::select_biased! {
+                        _ = shutdown.cancelled().fuse() => break,
+                        accepted = listener.accept().fuse() => accepted,
                     };
                     let (socket, _) = accepted.unwrap();
                     peers.spawn_local(serve(socket, provider.clone(), shutdown.clone()));
@@ -304,6 +289,7 @@ impl BenchWorld {
             models,
             executor: Arc::new(Executor::new(Executor::http_client().unwrap())),
             flights: Default::default(),
+            feedback: Default::default(),
         });
         let session = SessionId::new("ses_bench").unwrap();
         let autonomy = AutonomyState {

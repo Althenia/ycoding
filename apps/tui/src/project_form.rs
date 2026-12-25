@@ -136,6 +136,10 @@ impl Form {
             .copied()
     }
 
+    pub fn at(&self) -> Option<&str> {
+        self.cursor_key.as_deref()
+    }
+
     pub fn cursor_key(&self, rows: &[Row]) -> Option<String> {
         self.cursor(rows).map(|row| row.key.clone())
     }

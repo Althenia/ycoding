@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use super::{Directory, Isolated, Runtime, support};
 use std::{
     fs,
@@ -137,15 +144,17 @@ fn exit_during_backup_write() {
 }
 
 fn interrupt(backup: &Path) {
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "store_recovery::exit_during_backup_write",
-            "--ignored",
-        ])
-        .env("YCODING_TEST_INTERRUPTED_BACKUP", backup)
-        .status()
-        .unwrap();
+    let status = child_output::status(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store_recovery::exit_during_backup_write",
+                "--ignored",
+            ])
+            .env("YCODING_TEST_INTERRUPTED_BACKUP", backup),
+        None,
+    )
+    .unwrap();
     assert_eq!(status.code(), Some(23));
     assert!(matches!(
         redb::ReadOnlyDatabase::open(backup),
@@ -371,6 +380,9 @@ fn migrated_backup_must_prove_unchanged_prepared_usage_rows() {
     let directory = Directory::new();
     let file = directory.0.join("synthetic.redb");
     seed(&file, &directory.0);
+    let backup = backup::path(&file);
+    let original = pre_upgrade_copy(&file);
+    fs::copy(&backup, &original).unwrap();
     let run = || {
         directory
             .isolated("test-v1", "latest")
@@ -385,7 +397,6 @@ fn migrated_backup_must_prove_unchanged_prepared_usage_rows() {
         "{}",
         String::from_utf8_lossy(&upgraded.stderr)
     );
-    let original = pre_upgrade_copy(&file);
     let fixture = Store::open(&original, Options::core(), previous()).unwrap();
     fixture
         .submit(|tx| {
@@ -399,7 +410,6 @@ fn migrated_backup_must_prove_unchanged_prepared_usage_rows() {
         .wait()
         .unwrap();
     fixture.shutdown().unwrap();
-    let backup = backup::path(&file);
     let paths = [&file, &backup, &original];
     let before = paths.map(|p| fs::read(p).unwrap());
     let output = run();

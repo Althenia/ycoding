@@ -746,7 +746,7 @@ async fn codex_http_turn_state_does_not_reuse_pre_compaction_user_id_after_compa
             compaction_job::AdmitInput {
                 id: None,
                 session: id.clone(),
-                trigger: ycoding_schema::session_compaction::Trigger::Mandatory,
+                trigger: ycoding_schema::session_compaction::Trigger::Automatic,
                 requested_through_message: boundary_id,
                 requested_through_seq: boundary.seq,
                 base_context_revision: service
@@ -770,8 +770,8 @@ async fn codex_http_turn_state_does_not_reuse_pre_compaction_user_id_after_compa
                 store: service,
                 job: &job,
                 policy,
-                helper_context_window: None,
-                context_window: 0,
+                helper_input_tokens: None,
+                rank: None,
                 token_ratio: 1.0,
                 overhead_tokens: 0,
                 generate: None,
@@ -2490,10 +2490,6 @@ async fn test_042_unavailable_saved_selection_blocks_without_consuming_the_draft
 
 #[test]
 fn test_041_namespace_partition_round_trips_preserve_canonical_prefix_and_wire_key() {
-    let permissions = ycoding_schema::permission::Ruleset::decode(
-        &parse_json(r#"[{"action":"read","resource":"**","effect":"allow"}]"#).unwrap(),
-    )
-    .unwrap();
     let system = vec![ycoding_ai::llm::TextPart::from("Stable instructions")];
     let mut tools = vec![tool()];
     tools[0].input_schema = parse_json(r#"{"type":"object","properties":{"a\ud800":{"type":"string"},"2":{"const":2},"10":{"const":10},"pair":{"const":"\ud83d\ude80"}},"required":[]}"#).unwrap();
@@ -2510,12 +2506,9 @@ fn test_041_namespace_partition_round_trips_preserve_canonical_prefix_and_wire_k
         provider_id: "openai".into(),
         model_id: "gpt-5.6".into(),
         account_identity_digest: Some("account-a"),
-        permissions: &permissions,
-        system: &system,
-        tools: &tools,
     };
     let baseline = prompt_cache::namespace(&input);
-    let canonical = r#"{"accountIdentityDigest":"account-a","directory":"/fixture","modelID":"gpt-5.6","namespace":"session-prompt-cache/v2","permissions":[{"action":"read","effect":"allow","resource":"**"}],"policyRevision":"provider-native/v8","projectID":"fixture-project","providerID":"openai","system":[{"text":"Stable instructions","type":"text"}],"tools":[{"description":"Lookup","inputSchema":{"properties":{"10":{"const":10},"2":{"const":2},"a\ud800":{"type":"string"},"pair":{"const":"🚀"}},"required":[],"type":"object"},"name":"lookup"}]}"#;
+    let canonical = r#"{"accountIdentityDigest":"account-a","directory":"/fixture","modelID":"gpt-5.6","namespace":"session-prompt-cache/v3","policyRevision":"provider-native/v8","projectID":"fixture-project","providerID":"openai"}"#;
     assert_eq!(
         baseline,
         prompt_cache::sha256(canonical),
@@ -2526,23 +2519,6 @@ fn test_041_namespace_partition_round_trips_preserve_canonical_prefix_and_wire_k
     input.account_identity_digest = Some("account-b");
     assert!(distinct.insert(prompt_cache::namespace(&input)));
     input.account_identity_digest = Some("account-a");
-    assert_eq!(prompt_cache::namespace(&input), baseline);
-    let denied = ycoding_schema::permission::Ruleset::decode(
-        &parse_json(r#"[{"action":"read","resource":"**","effect":"deny"}]"#).unwrap(),
-    )
-    .unwrap();
-    input.permissions = &denied;
-    assert!(distinct.insert(prompt_cache::namespace(&input)));
-    input.permissions = &permissions;
-    assert_eq!(prompt_cache::namespace(&input), baseline);
-    let changed = vec![ycoding_ai::llm::TextPart::from("Changed instructions")];
-    input.system = &changed;
-    assert!(distinct.insert(prompt_cache::namespace(&input)));
-    input.system = &system;
-    assert_eq!(prompt_cache::namespace(&input), baseline);
-    input.tools = &[];
-    assert!(distinct.insert(prompt_cache::namespace(&input)));
-    input.tools = &tools;
     assert_eq!(prompt_cache::namespace(&input), baseline);
     let settings = prompt_cache::Settings {
         openai_mode: prompt_cache::OpenAIMode::Explicit,
@@ -2781,7 +2757,7 @@ async fn test_041_runner_instruction_tool_permission_profile_variant_away_back_a
                 let permission = if phase == 5 {
                     Some(
                         ycoding_store::session::Document::new(
-                            parse_json(r#"[{"action":"lookup","resource":"**","effect":"deny"}]"#)
+                            parse_json(r#"[{"action":"lookup","resource":"*","effect":"deny"}]"#)
                                 .unwrap(),
                         )
                         .unwrap(),
@@ -2820,7 +2796,7 @@ async fn test_041_runner_instruction_tool_permission_profile_variant_away_back_a
         coordinator.run(&id).await.unwrap();
     }
     let before = support::requests(&store, "ses_one");
-    for restored in [2, 4, 6, 8, 9, 10] {
+    for restored in [1, 2, 3, 4, 5, 6, 8, 9, 10] {
         assert_eq!(
             before[restored].prompt_cache_key, before[0].prompt_cache_key,
             "partition {restored}: gratuitous namespace rotation"
@@ -2830,12 +2806,10 @@ async fn test_041_runner_instruction_tool_permission_profile_variant_away_back_a
         before[9].model, before[8].model,
         "variant selection is recorded without rotating the cache key"
     );
-    for changed in [1, 5, 7] {
-        assert_ne!(
-            before[changed].prompt_cache_key, before[0].prompt_cache_key,
-            "partition {changed}: namespace not isolated"
-        );
+    for changed in [1, 5] {
+        assert_ne!(before[changed].tool_digest, before[0].tool_digest);
     }
+    assert_ne!(before[7].prompt_cache_key, before[0].prompt_cache_key);
     let history = service.model_history(&id).unwrap();
     let boundary = history.last().unwrap();
     let policy = compaction_policy::Resolved {
@@ -2848,7 +2822,7 @@ async fn test_041_runner_instruction_tool_permission_profile_variant_away_back_a
             compaction_job::AdmitInput {
                 id: None,
                 session: id.clone(),
-                trigger: ycoding_schema::session_compaction::Trigger::Mandatory,
+                trigger: ycoding_schema::session_compaction::Trigger::Automatic,
                 requested_through_message: ycoding_schema::session_message::Id::decode(
                     field(&boundary.message.encode(), "id").unwrap(),
                 )
@@ -2875,8 +2849,8 @@ async fn test_041_runner_instruction_tool_permission_profile_variant_away_back_a
                 store: service,
                 job: &job,
                 policy,
-                helper_context_window: None,
-                context_window: 0,
+                helper_input_tokens: None,
+                rank: None,
                 token_ratio: 1.0,
                 overhead_tokens: 0,
                 generate: None,
@@ -2909,6 +2883,19 @@ async fn test_041_runner_instruction_tool_permission_profile_variant_away_back_a
             field(&body(0), "prompt_cache_key")
         );
     }
+    for changed in [1, 5] {
+        let changed_body = body(changed);
+        assert_ne!(field(&changed_body, "tools"), field(&body(0), "tools"));
+        assert!(!actual[changed].body.contains(r#""name":"lookup""#));
+        assert_eq!(
+            field(&changed_body, "prompt_cache_key"),
+            field(&body(0), "prompt_cache_key")
+        );
+    }
+    assert_ne!(
+        field(&body(7), "prompt_cache_key"),
+        field(&body(0), "prompt_cache_key")
+    );
     assert!(actual[3].body.contains("Changed entry"));
     assert!(actual[4].body.contains("Stable entry"));
     assert!(matches!(

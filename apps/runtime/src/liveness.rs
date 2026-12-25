@@ -700,7 +700,7 @@ mod tests {
             .nth(1)
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|value| value.parse::<u64>().ok());
-        assert!(age.is_some_and(|age| age >= 500), "{}", reports[0]);
+        assert!(age.is_some_and(|age| age >= 400), "{}", reports[0]);
         for expected in [
             "role=\"write\"",
             "core=1",

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { decodeNumber, decodeRecord, launchBrowser } from "./cdp"
+import { decodeNumber, decodeRecord, decodeString, launchBrowser } from "./cdp"
 import { freePort } from "./free-port"
 
 const chrome = process.env.YCODING_WEB_CHROME!
@@ -36,24 +36,25 @@ async function measure(hash: string, title: string, width: number) {
     await page.evaluate(`document.fonts.ready`)
     return await page.evaluate(`(() => {
       const heading = document.querySelector('.preferences__heading'), h1 = heading.querySelector('h1').getBoundingClientRect()
-      const eyebrow = heading.querySelector('.mg-kicker')?.getBoundingClientRect(), reset = heading.querySelector('.preferences__reset')?.getBoundingClientRect()
+      const above = heading.querySelector('h1').previousElementSibling, eyebrow = above?.getBoundingClientRect(), reset = heading.querySelector('.preferences__reset')?.getBoundingClientRect()
       const box = heading.getBoundingClientRect()
-      return { titleInset: h1.left - box.left, eyebrowInset: eyebrow ? eyebrow.left - box.left : -1, eyebrowGap: eyebrow ? h1.top - eyebrow.bottom : -1, resetTrailing: reset ? box.right - reset.right : -100, resetAfterTitle: reset ? reset.left - h1.right : -1 }
+      return { eyebrow: above?.textContent.trim() ?? '', titleInset: h1.left - box.left, eyebrowInset: eyebrow ? eyebrow.left - box.left : -1, eyebrowGap: eyebrow ? h1.top - eyebrow.bottom : -1, resetTrailing: reset ? box.right - reset.right : -100, resetAfterTitle: reset ? reset.left - h1.right : -1 }
     })()`, (value: unknown) => {
       const record = decodeRecord(value)
-      return { titleInset: decodeNumber(record["titleInset"]), eyebrowInset: decodeNumber(record["eyebrowInset"]), eyebrowGap: decodeNumber(record["eyebrowGap"]), resetTrailing: decodeNumber(record["resetTrailing"]), resetAfterTitle: decodeNumber(record["resetAfterTitle"]) }
+      return { eyebrow: decodeString(record["eyebrow"]), titleInset: decodeNumber(record["titleInset"]), eyebrowInset: decodeNumber(record["eyebrowInset"]), eyebrowGap: decodeNumber(record["eyebrowGap"]), resetTrailing: decodeNumber(record["resetTrailing"]), resetAfterTitle: decodeNumber(record["resetAfterTitle"]) }
     })
   } finally { await page.close() }
 }
 
 describe("settings page heading", () => {
   for (const width of [1363, 950, 375]) {
-    for (const [hash, title] of [["#screen/67", "Pair a device"], ["#screen/101", "System overview"]] as const) {
+    for (const [hash, title, eyebrow] of [["#screen/67", "Pair a device", "Access & navigation"], ["#screen/101", "System overview", "Management"]] as const) {
       test(`${title} at ${width}px puts the eyebrow above the title on one left edge`, async () => {
         const box = await measure(hash, title, width)
+        expect(box.eyebrow).toBe(eyebrow)
         expect(Math.abs(box.titleInset)).toBeLessThanOrEqual(1)
         expect(Math.abs(box.eyebrowInset)).toBeLessThanOrEqual(1)
-        expect(box.eyebrowGap).toBeGreaterThanOrEqual(-0.5)
+        expect(box.eyebrowGap).toBeGreaterThanOrEqual(8)
       }, 60_000)
     }
     test(`Appearance at ${width}px keeps the title left and Reset at the right`, async () => {

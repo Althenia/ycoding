@@ -15,6 +15,8 @@ const ANTHROPIC: &str = "claude-haiku-5-5";
 const PROFILE: &str = "Claude fixture primary";
 const SELECTION: &str = r#"{"providerID":"anthropic","id":"claude-haiku-5-5","profile":"Claude fixture primary","variant":"low"}"#;
 
+const EMPTY_RESPONSE_NOTE: &str = r#"{"role":"user","text":"Your previous response was empty (no visible answer or tool call). Continue and respond to the user's latest request now, or call the needed tool."}"#;
+
 #[compio::test]
 async fn claude_acp_recovers_an_empty_response_on_a_fresh_provider_session() {
     let mut fixture = Fixture::start().await;
@@ -49,7 +51,12 @@ async fn claude_acp_recovers_an_empty_response_on_a_fresh_provider_session() {
         panic!("expected one original prompt and one recovery")
     };
     assert_eq!(current_request(prompt(original)), "Answer this request");
-    assert_eq!(prompt(recovery), prompt(original));
+    let current = "]\n\nCurrent user request:";
+    let (history, request) = prompt(original).split_once(current).unwrap();
+    assert_eq!(
+        prompt(recovery),
+        format!("{history},{EMPTY_RESPONSE_NOTE}{current}{request}")
+    );
     assert_ne!(connection(original), connection(recovery));
     fixture.finish().await;
 }

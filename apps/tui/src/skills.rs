@@ -1037,8 +1037,8 @@ fn conflict_panel(state: &Dialog, size: (usize, usize)) -> Panel {
             if selected { "›" } else { " " },
             terminal::safe(text(&skill["name"]))
         );
-        let id = format!("     {}", terminal::safe(text(&skill["id"])));
-        for text in [label, id] {
+        let origin = format!("     {}", origin(skill, &state.scopes));
+        for text in [label, origin] {
             panel.lines.push(row(
                 width,
                 vec![(0, format!("{text:<width$}"), style(fg, bg, false))],
@@ -1047,6 +1047,39 @@ fn conflict_panel(state: &Dialog, size: (usize, usize)) -> Panel {
     }
     panel.lines.truncate(dialog::page_geometry(size).3);
     panel.paged(size)
+}
+
+fn origin(skill: &Value, scopes: &[(String, String)]) -> String {
+    let id = text(&skill["id"]);
+    let source = field(skill, "source")
+        .and_then(normalize_skill_source)
+        .or_else(|| normalize_skill_scope(&skill["scope"]))
+        .or_else(|| {
+            scopes
+                .iter()
+                .find(|(owner, _)| owner == id)
+                .map(|(_, scope)| scope.clone())
+        });
+    let folder = field(skill, "location").map(|location| {
+        let parts = Path::new(location)
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>();
+        let tail = parts[parts.len().saturating_sub(3)..].join("/");
+        terminal::safe(&format!("…/{tail}"))
+    });
+    let shown = (id != text(&skill["name"])).then(|| terminal::safe(id));
+    let parts = [source, folder, shown]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        terminal::safe(id)
+    } else {
+        parts.join(" · ")
+    }
 }
 
 fn locked(title: &str, body: Vec<(String, ContentStyle)>, size: (usize, usize)) -> Panel {
@@ -1465,6 +1498,32 @@ mod tests {
         app.id = Some("ses_other".into());
         assert!(key(&mut app, Key::Enter, size).is_none());
         assert!(!engaged(&app));
+    }
+
+    #[test]
+    fn two_conflicting_skills_of_one_name_show_their_own_sources() {
+        let size = (110, 50);
+        let mut app = sample();
+        open_conflict(&mut app);
+        let mut list = conflicting_skills();
+        list.truncate(2);
+        list[0]["name"] = json!("release");
+        list[0]["source"] = json!("project");
+        list[0]["location"] = json!("/work/app/.ycoding/skills/release/SKILL.md");
+        list[0]["conflicts"] = json!([{"type":"skill","id":"deploy"}]);
+        list[1]["name"] = json!("release");
+        list[1]["source"] = json!("global");
+        list[1]["location"] = json!("/home/me/.agents/skills/release/SKILL.md");
+        settle_fixture(&mut app, 1, Ok(list));
+        let shown = crate::testing::grid(&crate::view::frame(&app, size))
+            .rows()
+            .join("\n");
+        for expected in [
+            "project · …/.ycoding/skills/release · review",
+            "global · …/.agents/skills/release · deploy",
+        ] {
+            assert!(shown.contains(expected), "{expected}\n{shown}");
+        }
     }
 
     #[test]

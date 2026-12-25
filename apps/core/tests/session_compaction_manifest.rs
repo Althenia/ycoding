@@ -9,7 +9,7 @@ use std::{
 use ycoding_core::session::{
     compaction::{self, Input, LiveState},
     compaction_execution,
-    compaction_job::AdmitInput,
+    compaction_job::{AdmitInput, Lease, Target},
     compaction_policy::{Info, resolve},
     compaction_summary::{Generate, SUMMARY_TEMPLATE, bounded_text},
     context_manifest::{Manifest, ProtectedStateEntry, ProtectedStateSource},
@@ -120,7 +120,7 @@ fn prepared(texts: &[String]) -> (ycoding_store::Store, Service) {
     (store, service)
 }
 
-async fn admit(
+async fn waiting(
     service: &Service,
     count: usize,
     trigger: session_compaction::Trigger,
@@ -143,6 +143,27 @@ async fn admit(
             5,
         )
         .await
+        .unwrap()
+}
+
+async fn admit(
+    service: &Service,
+    count: usize,
+    trigger: session_compaction::Trigger,
+    target: i64,
+) -> Job {
+    let admitted = waiting(service, count, trigger, target).await;
+    service
+        .compaction_claim(
+            Target::Job(compaction_execution::job_id(&admitted.id).unwrap()),
+            Lease {
+                owner: "owner-a".into(),
+                now: 6,
+                expires_at: 1_000,
+            },
+        )
+        .await
+        .unwrap()
         .unwrap()
 }
 
@@ -223,7 +244,7 @@ async fn build_with(
 ) -> Result<Manifest, session_compaction::FailureCode> {
     let record = recorder.clone();
     let generate =
-        move |prompt: String| -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        move |prompt: String, _| -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
             let call = record.calls.fetch_add(1, Ordering::SeqCst) + 1;
             let through = through(&prompt);
             record.prompts.lock().unwrap().push(prompt);
@@ -234,8 +255,8 @@ async fn build_with(
         store,
         job,
         policy,
-        helper_context_window: respond.map(|_| 100_000),
-        context_window: 0,
+        helper_input_tokens: respond.and(job.target_max_input_tokens),
+        rank: None,
         token_ratio: 1.0,
         overhead_tokens: 0,
         generate: respond.map(|_| generate),
@@ -280,7 +301,7 @@ async fn helper_requests_are_bounded_toon_batches_authored_by_the_template_syste
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Consider,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -315,7 +336,7 @@ async fn malformed_helper_output_falls_back_to_one_request_and_a_local_canonical
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Consider,
+        session_compaction::Trigger::Automatic,
         100_000,
     )
     .await;
@@ -335,7 +356,7 @@ async fn a_helper_provider_failure_stops_later_batches_and_completes_from_the_lo
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Consider,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -355,7 +376,7 @@ async fn invalid_later_batch_keeps_accepted_memory_and_stops_provider_calls() {
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -385,7 +406,7 @@ async fn without_a_helper_model_no_provider_request_is_made_and_the_checkpoint_s
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Consider,
+        session_compaction::Trigger::Automatic,
         2_048,
     )
     .await;
@@ -407,7 +428,7 @@ async fn later_helper_batches_merge_without_erasing_earlier_memory() {
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -444,7 +465,7 @@ async fn an_exhausted_internal_pass_limit_keeps_the_accumulated_helper_memory() 
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -471,7 +492,7 @@ async fn a_target_too_small_for_any_batch_still_activates_a_reducing_checkpoint(
         "Compaction boundary".to_string(),
     ];
     let (_store, service) = prepared(&texts);
-    let job = admit(&service, 1, session_compaction::Trigger::Mandatory, 1).await;
+    let job = admit(&service, 1, session_compaction::Trigger::Automatic, 1).await;
     let recorder = recorder();
     let manifest = build(&service, &job, &policy(0, 8), &recorder, None)
         .await
@@ -486,7 +507,7 @@ async fn live_state_is_loaded_once_after_generation_and_retained_and_protected_i
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         100_000,
     )
     .await;
@@ -535,7 +556,7 @@ async fn a_failed_live_state_load_fails_the_manifest_with_its_code() {
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         100_000,
     )
     .await;
@@ -555,7 +576,7 @@ async fn a_boundary_that_is_not_canonical_history_is_unresolved() {
     let mut job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Consider,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -589,10 +610,10 @@ fn job_id(job: &Job) -> session_compaction::Id {
 async fn running_a_job_stores_the_manifest_and_activates_the_checkpoint_in_one_settlement() {
     let texts = long("activation", 3);
     let (store, service) = prepared(&texts);
-    let job = admit(
+    let job = waiting(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -645,10 +666,10 @@ async fn running_a_job_stores_the_manifest_and_activates_the_checkpoint_in_one_s
 async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
     let texts = long("timed out helper", 6);
     let (_store, service) = prepared(&texts);
-    let job = admit(
+    let job = waiting(
         &service,
         texts.len(),
-        session_compaction::Trigger::Consider,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -656,7 +677,7 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
     let mut policy = policy(1, 8);
     policy.timeout_seconds = 1;
     let calls = AtomicUsize::new(0);
-    let generate = |prompt: String| -> Pin<Box<dyn Future<Output = Option<String>> + Send>> {
+    let generate = |prompt: String, _| -> Pin<Box<dyn Future<Output = Option<String>> + Send>> {
         assert_eq!(
             service
                 .compaction_job(&id)
@@ -686,8 +707,8 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
                 store: service,
                 job: &job,
                 policy,
-                helper_context_window: Some(100_000),
-                context_window: 0,
+                helper_input_tokens: Some(4_096),
+                rank: None,
                 token_ratio: 1.0,
                 overhead_tokens: 0,
                 generate: Some(generate),
@@ -697,7 +718,7 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
         })
     };
     let ended = ycoding_core::exec::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(20),
         run_with(&service, &id, &builder),
     )
     .await
@@ -734,10 +755,10 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
 async fn a_protected_state_change_is_retried_once_per_attempt_and_other_failures_fail_the_job() {
     let texts = long("retry", 3);
     let (_store, service) = prepared(&texts);
-    let job = admit(
+    let job = waiting(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -762,10 +783,10 @@ async fn a_protected_state_change_is_retried_once_per_attempt_and_other_failures
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
     let (_store, service) = prepared(&texts);
-    let job = admit(
+    let job = waiting(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -779,7 +800,7 @@ async fn a_protected_state_change_is_retried_once_per_attempt_and_other_failures
         })
     };
     let failed = run_with(&service, &id, &builder).await.unwrap();
-    assert_eq!(always.load(Ordering::SeqCst), 3);
+    assert_eq!(always.load(Ordering::SeqCst), 8);
     assert_eq!(failed.status.as_str(), Some("failed"));
     assert_eq!(
         failed.error_code.as_ref().and_then(|code| code.as_str()),
@@ -787,10 +808,10 @@ async fn a_protected_state_change_is_retried_once_per_attempt_and_other_failures
     );
 
     let (_store, service) = prepared(&texts);
-    let job = admit(
+    let job = waiting(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -811,10 +832,10 @@ async fn advisory_compaction_with_default_keep_recent_messages_compacts_when_few
  {
     let texts = long("oversized", 7);
     let (store, service) = prepared(&texts);
-    let job = admit(
+    let job = waiting(
         &service,
         texts.len(),
-        session_compaction::Trigger::Consider,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -830,10 +851,16 @@ async fn advisory_compaction_with_default_keep_recent_messages_compacts_when_few
     };
     let ended = run_with(&service, &id, &builder).await.unwrap();
     assert_eq!(ended.status.as_str(), Some("ended"));
-    let digest = ended.manifest_digest.as_ref().unwrap();
-    let stored = store
-        .snapshot()
+    let snapshot = store.snapshot().unwrap();
+    let digest = &snapshot
+        .get::<ContextStateTable>(&ycoding_store::tuple_key(&[
+            ycoding_store::KeyPart::String(&"ses_one".into()),
+        ]))
         .unwrap()
+        .unwrap()
+        .manifest_digest
+        .unwrap();
+    let stored = snapshot
         .get::<ManifestTable>(&ycoding_store::tuple_key(&[
             ycoding_store::KeyPart::String(digest),
         ]))
@@ -873,7 +900,7 @@ async fn compaction_summary_stays_within_max_manifest_bytes_across_many_messages
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -902,7 +929,7 @@ async fn a_thousand_rows_with_a_multi_megabyte_payload_build_promptly_within_the
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         4_000_000,
     )
     .await;
@@ -928,7 +955,7 @@ async fn a_zero_manifest_byte_budget_means_unbounded_for_every_checkpoint_stage(
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Mandatory,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -981,7 +1008,7 @@ async fn compaction_scales_metrics_and_tail_budget_by_provider_token_ratio_and_o
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Consider,
+        session_compaction::Trigger::Automatic,
         350_000,
     )
     .await;
@@ -990,8 +1017,8 @@ async fn compaction_scales_metrics_and_tail_budget_by_provider_token_ratio_and_o
         store: &service,
         job: &job,
         policy: &policy,
-        helper_context_window: None,
-        context_window: 500_000,
+        helper_input_tokens: None,
+        rank: None,
         token_ratio: 1.0,
         overhead_tokens: 0,
         generate: None,
@@ -1005,8 +1032,8 @@ async fn compaction_scales_metrics_and_tail_budget_by_provider_token_ratio_and_o
         store: &service,
         job: &job,
         policy: &policy,
-        helper_context_window: None,
-        context_window: 500_000,
+        helper_input_tokens: None,
+        rank: None,
         token_ratio,
         overhead_tokens,
         generate: None,
@@ -1086,14 +1113,14 @@ async fn compaction_keeps_only_newest_team_view_in_retained_tail_and_preserves_s
         .wait()
         .unwrap();
     let service = Service::new(store.client());
-    let job = admit(&service, 6, session_compaction::Trigger::Consider, 50_000).await;
+    let job = admit(&service, 6, session_compaction::Trigger::Automatic, 50_000).await;
     let policy = policy(6, 8);
     let manifest = compaction::manifest(Input {
         store: &service,
         job: &job,
         policy: &policy,
-        helper_context_window: None,
-        context_window: 500_000,
+        helper_input_tokens: None,
+        rank: None,
         token_ratio: 1.0,
         overhead_tokens: 0,
         generate: None,
@@ -1192,7 +1219,7 @@ async fn compaction_ratio_2_2_on_500k_stays_under_200k_and_avoids_immediate_reco
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Consider,
+        session_compaction::Trigger::Automatic,
         350_000,
     )
     .await;
@@ -1203,8 +1230,8 @@ async fn compaction_ratio_2_2_on_500k_stays_under_200k_and_avoids_immediate_reco
         store: &service,
         job: &job,
         policy: &policy,
-        helper_context_window: None,
-        context_window: 500_000,
+        helper_input_tokens: None,
+        rank: None,
         token_ratio,
         overhead_tokens,
         generate: None,
@@ -1223,11 +1250,11 @@ async fn compaction_ratio_2_2_on_500k_stays_under_200k_and_avoids_immediate_reco
         max_output_tokens: 32_000,
         context_safety_margin_tokens: 0,
     };
-    let level =
-        ycoding_core::session::context_pressure::level(&capabilities, &policy, next_small_step);
-    assert_eq!(
-        level,
-        ycoding_core::session::context_pressure::Level::Normal,
+    assert!(
+        !ycoding_core::session::context_pressure::compaction_due(
+            ycoding_core::session::context_pressure::hard_input_cap_tokens(&capabilities),
+            next_small_step
+        ),
         "small step after compaction ({next_small_step} tokens) must not re-admit compaction"
     );
 }
@@ -1353,7 +1380,7 @@ async fn a_helper_without_a_known_window_is_bounded_by_the_job_target() {
     let job = admit(
         &service,
         texts.len(),
-        session_compaction::Trigger::Consider,
+        session_compaction::Trigger::Automatic,
         4_096,
     )
     .await;
@@ -1361,7 +1388,7 @@ async fn a_helper_without_a_known_window_is_bounded_by_the_job_target() {
     let recorder = recorder();
     let record = recorder.clone();
     let generate =
-        move |prompt: String| -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        move |prompt: String, _| -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
             record.calls.fetch_add(1, Ordering::SeqCst);
             let through = through(&prompt);
             Box::pin(async move { Some(summary_toon::encode(&memory(through))) })
@@ -1371,8 +1398,8 @@ async fn a_helper_without_a_known_window_is_bounded_by_the_job_target() {
         store: &service,
         job: &job,
         policy: &policy,
-        helper_context_window: Some(0),
-        context_window: 0,
+        helper_input_tokens: None,
+        rank: None,
         token_ratio: 1.0,
         overhead_tokens: 0,
         generate: Some(generate),

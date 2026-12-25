@@ -1006,7 +1006,7 @@ fn uncertain_recovery_decision_returns_only_after_a_fresh_read_confirms_it_is_op
     let reopened = rows(&draw(&app, size)).join("\n");
     assert!(!reopened.contains("outcome uncertain"), "{reopened}");
     assert!(
-        reopened.contains("The earlier decision was not recorded. Choose again."),
+        reopened.contains("The request is still open. Choose again to send your choice."),
         "{reopened}"
     );
     app.edit(Key::Tab, size);

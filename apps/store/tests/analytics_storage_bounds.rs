@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use duckdb::types::Value;
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -530,17 +537,19 @@ fn analytics_write_with_exhausted_descriptors_returns_error_instead_of_aborting(
     }
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let root = Fixture::new();
-    let status = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg("ulimit -n 256 && exec \"$@\"")
-        .arg("_")
-        .arg(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg(TEST_NAME)
-        .arg("--nocapture")
-        .env(CHILD_ENV, &root.0)
-        .status()
-        .unwrap();
+    let status = child_output::status(
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -n 256 && exec \"$@\"")
+            .arg("_")
+            .arg(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(CHILD_ENV, &root.0),
+        None,
+    )
+    .unwrap();
     assert!(
         status.success(),
         "child process aborted or failed under EMFILE: {status:?}"

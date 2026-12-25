@@ -30,9 +30,10 @@ use ycoding_store::{
     model_incident,
     session::{
         CLEANUP_BATCH, CLEANUP_ROWS, CLEANUP_SCAN_BUDGET, CleanupCursor, CleanupSession,
-        Projection, SessionTable, cleanup_batch, delete_expired_external_invocations_batch,
-        delete_expired_facts, delete_expired_quota_samples, has_cleanup_rows,
-        has_expired_external_invocations, has_expired_facts, has_expired_quota_samples,
+        Projection, SessionTable, captured, cleanup_batch,
+        delete_expired_external_invocations_batch, delete_expired_facts,
+        delete_expired_quota_samples, has_cleanup_rows, has_expired_external_invocations,
+        has_expired_facts, has_expired_quota_samples, retire_orphan,
     },
 };
 
@@ -319,6 +320,30 @@ impl Cleanups {
             }
         }
         Ok(deleted)
+    }
+    pub async fn captured_writes(&self) -> Result<usize, Error> {
+        let mut found = 0;
+        loop {
+            let client = self.client.clone();
+            let orphans = crate::exec::spawn_blocking(move || {
+                captured::orphans(&client.snapshot()?, CLEANUP_BATCH)
+            })
+            .await
+            .map_err(Error::Worker)??;
+            if orphans.is_empty() {
+                return Ok(found);
+            }
+            found += orphans.len();
+            self.client
+                .submit_reclaim(move |tx| {
+                    for session in &orphans {
+                        retire_orphan(tx, session)?;
+                    }
+                    Ok(())
+                })?
+                .await?;
+            super::removal::purge(&self.client).await?;
+        }
     }
     pub async fn quota_samples(&self) -> Result<usize, Error> {
         let cutoff = self.cutoff((self.settings)().usage_days);
@@ -611,6 +636,7 @@ impl Cleanups {
                     Kind::QuotaSamples => sweep.quota_samples = count,
                     Kind::Incidents => sweep.incidents = count,
                     Kind::ExternalInvocations => sweep.external_invocations = count,
+                    Kind::CapturedWrites => sweep.captured_writes = count,
                     Kind::ToolOutputs => sweep.tool_outputs = count,
                     Kind::HarnessComparisons => sweep.harness_comparisons = count,
                     Kind::Tasks => sweep.tasks = count,
@@ -640,6 +666,7 @@ impl Cleanups {
             Kind::QuotaSamples => self.quota_samples().await,
             Kind::Incidents => self.incidents().await,
             Kind::ExternalInvocations => self.external_invocations().await,
+            Kind::CapturedWrites => self.captured_writes().await,
             Kind::ToolOutputs => self.tool_outputs().await,
             Kind::HarnessComparisons => self.harness_comparisons().await,
             Kind::Tasks => self.tasks().await,
@@ -704,6 +731,7 @@ pub enum Kind {
     QuotaSamples,
     Incidents,
     ExternalInvocations,
+    CapturedWrites,
     ToolOutputs,
     HarnessComparisons,
     Tasks,
@@ -723,6 +751,7 @@ impl Kind {
             Self::QuotaSamples => "quota samples",
             Self::Incidents => "incidents",
             Self::ExternalInvocations => "external invocations",
+            Self::CapturedWrites => "captured writes",
             Self::ToolOutputs => "tool outputs",
             Self::HarnessComparisons => "harness comparisons",
             Self::Tasks => "tasks",
@@ -733,7 +762,7 @@ impl Kind {
             Self::ComputerHistory => "computer history",
         }
     }
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::ContextExclusions,
         Self::FileChanges,
         Self::Usage,
@@ -741,6 +770,7 @@ impl Kind {
         Self::QuotaSamples,
         Self::Incidents,
         Self::ExternalInvocations,
+        Self::CapturedWrites,
         Self::ToolOutputs,
         Self::HarnessComparisons,
         Self::Tasks,
@@ -760,6 +790,7 @@ pub struct Sweep {
     pub quota_samples: usize,
     pub incidents: usize,
     pub external_invocations: usize,
+    pub captured_writes: usize,
     pub tool_outputs: usize,
     pub harness_comparisons: usize,
     pub tasks: usize,

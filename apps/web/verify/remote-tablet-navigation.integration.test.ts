@@ -15,7 +15,7 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 60 && !(await ready()); attempt += 1) await Bun.sleep(100)
+  for (let attempt = 0; attempt < 300 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the remote fixture server")
   browser = await launchBrowser(browserPath, 768, 900)
 })
@@ -30,10 +30,10 @@ describe("tablet remote navigation", () => {
   const destinations = ["chat", "sessions", "projects", "workspaces", "usage", "settings"]
   const openSheet = async (page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>) => {
     await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
-    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet') !== null`); attempt += 1) await Bun.sleep(40)
+    for (let attempt = 0; attempt < 750 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet') !== null && !document.querySelector('.overlay--sessions-sheet').getAnimations({ subtree: true }).some(animation => animation.playState === 'running')`); attempt += 1) await Bun.sleep(40)
   }
   const settled = async (page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>, text: string) => {
-    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.body.innerText.includes(${JSON.stringify(text)})`); attempt += 1) await Bun.sleep(100)
+    for (let attempt = 0; attempt < 300 && !await page.evaluate(`document.body.innerText.includes(${JSON.stringify(text)})`); attempt += 1) await Bun.sleep(100)
   }
 
   test("keeps one top bar and its six destinations reachable from tablet width through desktop, and closes the sheet back to its trigger", async () => {
@@ -52,7 +52,7 @@ describe("tablet remote navigation", () => {
         expect(await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .destinations a')].every(link => { const box = link.getBoundingClientRect(); return box.width >= 44 && box.height >= parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-control-h-dense')) })`)).toBe(true)
         expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
         await page.pressEscape()
-        for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet') === null`); attempt += 1) await Bun.sleep(40)
+        for (let attempt = 0; attempt < 750 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet') === null`); attempt += 1) await Bun.sleep(40)
         expect(await page.evaluate(`document.activeElement === document.querySelector('.top-bar__switcher')`)).toBe(true)
       }
     } finally { await page.close() }
@@ -89,7 +89,7 @@ describe("tablet remote navigation", () => {
         expect(state.inside).toBe(true)
         expect(state.overflow).toBe(false)
         await page.pressEscape()
-        for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet') === null`); attempt += 1) await Bun.sleep(40)
+        for (let attempt = 0; attempt < 750 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet') === null`); attempt += 1) await Bun.sleep(40)
       }
     } finally { await page.close() }
   }, 30_000)

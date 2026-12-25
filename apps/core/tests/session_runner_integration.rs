@@ -131,6 +131,7 @@ async fn delegation_restores_parent_memory_only_with_current_child_permission() 
     let context = Context {
         memory,
         permissions: p.permissions(),
+        ranking: None,
     };
     let request = || {
         let mut request = ycoding_ai::llm::Request::new(ycoding_ai::llm::Model {
@@ -686,7 +687,7 @@ impl Resolver for ReplayDeleteSkill {
 mod restart_fixture;
 
 #[compio::test]
-async fn pruning_changes_neither_next_provider_request_nor_live_state() {
+async fn covered_rows_an_earlier_version_removed_change_neither_next_request_nor_live_state() {
     let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let mut outbound = Vec::new();
     for prune in [false, true] {
@@ -724,14 +725,8 @@ async fn pruning_changes_neither_next_provider_request_nor_live_state() {
         let before =
             ycoding_core::session::live_state::capture(&store.snapshot().unwrap(), &id).unwrap();
         if prune {
-            assert!(
-                service
-                    .prune_compacted(&id, 2, Vec::new)
-                    .await
-                    .unwrap()
-                    .messages
-                    > 0
-            );
+            let through = checkpoint::seq(&store.client(), &boundary);
+            checkpoint::remove_covered(&store.client(), "ses_one", through);
         }
         assert_eq!(
             ycoding_core::session::live_state::capture(&store.snapshot().unwrap(), &id).unwrap(),
@@ -1528,6 +1523,7 @@ fn recovery_recall(
             ycoding_schema::project_id::ProjectId::new("prj_one").unwrap(),
             Arc::new(|_| Ok(())),
         ),
+        ranking: None,
     }
 }
 
@@ -4146,6 +4142,522 @@ async fn settled_empty_output_gets_one_text_only_recovery_without_an_extra_user_
 
 const RECOVERY_REQUEST: &str = "Give the response to the user's latest request now";
 
+fn reply(text: &str) -> &'static str {
+    let delta = serde_json::json!({"id": "reply", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]});
+    let stop = serde_json::json!({"id": "reply", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+    Box::leak(format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n").into_boxed_str())
+}
+
+fn texts(service: &Service) -> Vec<String> {
+    assistants(service)
+        .iter()
+        .flat_map(|assistant| &assistant.content)
+        .filter_map(|part| match part {
+            ycoding_schema::session_message::AssistantContent::Text(part) => {
+                Some(part.text.to_utf8().unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[compio::test]
+async fn an_answer_in_the_wrong_format_is_corrected_once_without_tools() {
+    for (second, session_texts) in [
+        ("[80]", ["Here it is: [80]", "[80]"]),
+        ("Still prose", ["Here it is: [80]", "Still prose"]),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit_input(
+            &service,
+            "input",
+            "List the ports. Return only JSON.",
+            "steer",
+        )
+        .await;
+        let (tools, _registration) = admitting_echo(&store, Vec::new());
+        let (endpoint, requests, server) =
+            server(vec![reply("Here it is: [80]"), reply(second)]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let first = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+        let correction = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+        assert!(requests.try_recv().is_err());
+        assert!(!first.contains("not valid JSON"));
+        assert!(correction.contains("not valid JSON"));
+        assert!(
+            correction.contains(r#""tool_choice":"none""#),
+            "{correction}"
+        );
+        assert_eq!(texts(&service), session_texts);
+        assert!(last_assistant(&service).error.is_none());
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn a_valid_json_answer_is_sent_once() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit_input(
+        &service,
+        "input",
+        "List the ports. Return only JSON.",
+        "steer",
+    )
+    .await;
+    let (endpoint, requests, server) = server(vec![reply("[80]")]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    server.await.unwrap();
+    requests.try_recv().unwrap();
+    assert!(requests.try_recv().is_err());
+    assert_eq!(texts(&service), ["[80]"]);
+    coordinator.shutdown().await.unwrap();
+}
+
+fn shell_call(id: usize, command: &str) -> &'static str {
+    let arguments = serde_json::json!({ "command": command }).to_string();
+    let delta = serde_json::json!({"id": "tool", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": format!("call_{id}"), "type": "function", "function": {"name": "shell", "arguments": arguments}}]}, "finish_reason": null}]});
+    let stop = serde_json::json!({"id": "tool", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});
+    Box::leak(format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n").into_boxed_str())
+}
+
+fn scripted_shell(
+    results: Vec<(&'static str, &'static str)>,
+) -> (
+    Arc<Registry>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Box<dyn std::any::Any>,
+) {
+    let registry = registry();
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = runs.clone();
+    let registration = registry
+        .register(
+            vec![(
+                "shell".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Run a command",
+                    parse_json(r#"{"type":"object","properties":{"command":{"type":"string"}}}"#)
+                        .unwrap(),
+                    None,
+                    None,
+                    move |_, _| {
+                        let run = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let (structured, text) = results[run];
+                        Box::pin(async move {
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: parse_json(structured).unwrap(),
+                                content: vec![ycoding_schema::llm::ToolContent::Text(
+                                    ycoding_schema::llm::ToolTextContent { text: text.into() },
+                                )],
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    (registry, runs, Box::new(registration))
+}
+
+const FAILED: &str = r#"{"exit":1}"#;
+const PREREQUISITE_STEER: &str = "something it needs is missing";
+const ASSERTION_STEER: &str = "Do not weaken, skip or delete the test";
+const UNKNOWN_EFFECT_STEER: &str = "Read the current state first";
+const REPEATED_STEER: &str = "Do not run it again unchanged";
+const ENVIRONMENT_STEER: &str = "because of its environment";
+const STEERS: [&str; 5] = [
+    PREREQUISITE_STEER,
+    ASSERTION_STEER,
+    UNKNOWN_EFFECT_STEER,
+    REPEATED_STEER,
+    ENVIRONMENT_STEER,
+];
+
+fn request_messages(request: &ycoding_schema::JsonValue) -> Vec<serde_json::Value> {
+    let request: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(request)).unwrap();
+    request["messages"].as_array().unwrap().clone()
+}
+
+fn notes(messages: &[serde_json::Value]) -> Vec<&'static str> {
+    messages
+        .iter()
+        .flat_map(|message| {
+            let text = message.to_string();
+            STEERS.into_iter().filter(move |steer| text.contains(steer))
+        })
+        .collect()
+}
+
+#[compio::test]
+async fn a_failed_command_tells_the_next_step_what_to_check_and_the_note_stays_in_place() {
+    let assertion = "assertion `left == right` failed\n left: 1\n right: 2";
+    for (name, commands, results, expected) in [
+        (
+            "dependency",
+            vec!["make"],
+            vec![(FAILED, "sh: cmake: command not found")],
+            vec![Some(PREREQUISITE_STEER)],
+        ),
+        (
+            "assertion",
+            vec!["test"],
+            vec![(FAILED, assertion)],
+            vec![Some(ASSERTION_STEER)],
+        ),
+        (
+            "ambiguous write",
+            vec!["upload"],
+            vec![(r#"{"exit":124,"timeout":true}"#, "Sending")],
+            vec![Some(UNKNOWN_EFFECT_STEER)],
+        ),
+        (
+            "repeated",
+            vec!["test", "test"],
+            vec![(FAILED, assertion), (FAILED, assertion)],
+            vec![Some(ASSERTION_STEER), Some(REPEATED_STEER)],
+        ),
+        (
+            "unrecognized",
+            vec!["odd", "ok"],
+            vec![(FAILED, "Something broke"), (r#"{"exit":0}"#, "Fine")],
+            vec![None, None],
+        ),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (tools, runs, _registration) = scripted_shell(results);
+        let mut replies = commands
+            .iter()
+            .enumerate()
+            .map(|(index, command)| shell_call(index, command))
+            .collect::<Vec<_>>();
+        replies.push(TEXT);
+        let (endpoint, requests, server) = server(replies).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        server.await.unwrap();
+        let mut sent = request_messages(&requests.try_recv().unwrap());
+        assert!(notes(&sent).is_empty(), "{name}");
+        for steer in expected {
+            let request = request_messages(&requests.try_recv().unwrap());
+            assert_eq!(request[..sent.len()], sent, "{name}");
+            assert_eq!(
+                notes(&request[sent.len()..]),
+                steer.into_iter().collect::<Vec<_>>(),
+                "{name}"
+            );
+            sent = request;
+        }
+        assert!(requests.try_recv().is_err());
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            commands.len(),
+            "{name}"
+        );
+        let stored = service
+            .context(&id)
+            .unwrap()
+            .iter()
+            .map(|message| ycoding_schema::stringify_json(&message.encode()))
+            .collect::<String>();
+        assert!(STEERS.iter().all(|steer| !stored.contains(steer)), "{name}");
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+struct ChoiceBackend {
+    question: &'static str,
+    choice: &'static str,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ycoding_core::resources::decision::engine::EngineBackend for ChoiceBackend {
+    fn evaluate(
+        &self,
+        _call: ycoding_core::resources::decision::engine::BackendCall,
+    ) -> ycoding_core::resources::decision::engine::BackendFuture {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let output = parse_json(
+            &serde_json::json!({"response":{"answers":[{"name":self.question,"type":"choice","answer":null,"choice":self.choice,"score":null,"confidence":0.9}]}})
+                .to_string(),
+        )
+        .unwrap();
+        Box::pin(async move {
+            Ok(ycoding_core::resources::decision::engine::BackendResponse {
+                output,
+                model: None,
+                usage: None,
+                usage_complete: true,
+                cached: false,
+                validation_failures: 0,
+            })
+        })
+    }
+}
+
+#[compio::test]
+async fn a_third_unrecognized_failure_in_a_row_asks_the_helper_model_once() {
+    for (cause, expected) in [("environment", Some(ENVIRONMENT_STEER)), ("unclear", None)] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let home = delegation_filesystem_fixture::Fixture::new();
+        let memory = Arc::new(
+            ycoding_core::resources::memory::Service::new(
+                ycoding_core::resources::memory::Options {
+                    home: home.0.clone(),
+                    data: home.0.join("data"),
+                    directory: home.0.clone(),
+                    repository: None,
+                    limits: Default::default(),
+                },
+            )
+            .unwrap(),
+        );
+        let backend = Arc::new(ChoiceBackend {
+            question: "cause",
+            choice: cause,
+            calls: Default::default(),
+        });
+        let mut recall = recovery_recall(&store, memory, Default::default());
+        recall.ranking = Some(
+            ycoding_core::resources::decision::engine::DecisionEngine::with_backend(
+                backend.clone(),
+            ),
+        );
+        let (tools, _runs, _registration) = scripted_shell(vec![
+            (FAILED, "One broke"),
+            (FAILED, "Two broke"),
+            (FAILED, "Three broke"),
+        ]);
+        let (endpoint, requests, server) = server(vec![
+            shell_call(0, "one"),
+            shell_call(1, "two"),
+            shell_call(2, "three"),
+            TEXT,
+        ])
+        .await;
+        let coordinator = Coordinator::new(Arc::new(
+            local(&store, &endpoint, tools).with_recall(recall),
+        ));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let bodies = (0..4)
+            .map(|_| ycoding_schema::stringify_json(&requests.try_recv().unwrap()))
+            .collect::<Vec<_>>();
+        assert!(
+            bodies[..3]
+                .iter()
+                .all(|body| STEERS.iter().all(|steer| !body.contains(steer)))
+        );
+        let sent = STEERS
+            .iter()
+            .find(|steer| bodies[3].contains(**steer))
+            .copied();
+        assert_eq!(sent, expected);
+        assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+fn judged(
+    question: &'static str,
+    choice: &'static str,
+) -> (
+    Arc<ChoiceBackend>,
+    ycoding_core::resources::decision::engine::DecisionEngine,
+) {
+    let backend = Arc::new(ChoiceBackend {
+        question,
+        choice,
+        calls: Default::default(),
+    });
+    (
+        backend.clone(),
+        ycoding_core::resources::decision::engine::DecisionEngine::with_backend(backend),
+    )
+}
+
+#[compio::test]
+async fn only_a_mixed_request_asks_the_helper_model_and_its_line_is_sent_once_and_stays() {
+    const INFORM: &str = "The request above asks for information.";
+    const CHECK: &str = "The request above asks for a check.";
+    for (request, choice, expected, calls) in [
+        ("What should I update here?", "information", Some(INFORM), 1),
+        ("What should I update here?", "check", Some(CHECK), 1),
+        ("What should I update here?", "change", None, 1),
+        ("What should I update here?", "unclear", None, 1),
+        ("Why does the login page reload?", "change", Some(INFORM), 0),
+        ("Verify the parser", "change", Some(CHECK), 0),
+        ("Rename the parser", "information", None, 0),
+        ("Go ahead with what you proposed", "information", None, 0),
+    ] {
+        let name = format!("{request} / {choice}");
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit_input(&service, "input", request, "steer").await;
+        let home = delegation_filesystem_fixture::Fixture::new();
+        let memory = Arc::new(
+            ycoding_core::resources::memory::Service::new(
+                ycoding_core::resources::memory::Options {
+                    home: home.0.clone(),
+                    data: home.0.join("data"),
+                    directory: home.0.clone(),
+                    repository: None,
+                    limits: Default::default(),
+                },
+            )
+            .unwrap(),
+        );
+        let (backend, engine) = judged("purpose", choice);
+        let mut recall = recovery_recall(&store, memory, Default::default());
+        recall.ranking = Some(engine);
+        let (tools, _registration) = admitting_echo(&store, Vec::new());
+        let (endpoint, requests, server) = server(vec![TOOL, TEXT]).await;
+        let coordinator = Coordinator::new(Arc::new(
+            local(&store, &endpoint, tools).with_recall(recall),
+        ));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let first = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+        let second = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+        for line in [INFORM, CHECK] {
+            for request in [&first, &second] {
+                assert_eq!(
+                    request.matches(line).count(),
+                    usize::from(expected == Some(line)),
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(
+            backend.calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls,
+            "{name}"
+        );
+        let stored = service
+            .context(&session::Id::new("ses_one").unwrap())
+            .unwrap()
+            .iter()
+            .map(|message| ycoding_schema::stringify_json(&message.encode()))
+            .collect::<String>();
+        assert!(
+            !stored.contains(INFORM) && !stored.contains(CHECK),
+            "{name}"
+        );
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn a_request_about_a_picture_names_the_detail_its_analysis_lacks_instead_of_guessing() {
+    const MISSING: &str = "does not show what the request asks for";
+    let folder = delegation_filesystem_fixture::Fixture::new();
+    let content = attachment_store::Store::new(folder.0.join("attachments"))
+        .unwrap()
+        .import(b"synthetic picture")
+        .unwrap();
+    let digest = content.digest.0.to_utf8().unwrap();
+    let content = ycoding_schema::stringify_json(&content.encode());
+    let message = |value: String| {
+        ycoding_schema::session_message::Info::decode(&parse_json(&value).unwrap()).unwrap()
+    };
+    let user = message(format!(
+        r#"{{"type":"user","id":"msg_picture","text":"Which total does the invoice show?","files":[{{"content":{content},"mime":"image/png","name":"invoice.png"}}],"time":{{"created":1}}}}"#
+    ));
+    let answered = message(
+        r#"{"type":"assistant","id":"msg_answer","agent":"build","model":{"providerID":"openai","id":"test"},"time":{"created":2,"completed":3},"content":[{"type":"text","text":"Reading it."}]}"#
+            .into(),
+    );
+    let seen = "[Image Analysis: invoice.png (image/png)]\nThe lower half is cut off.";
+    let failed = "[Image Analysis: invoice.png (image/png) \u{2014} FAILED]\nNo reply.";
+    for (name, analysis, choice, later, expected, calls) in [
+        ("missing", Some(seen), "missing", false, true, 1),
+        ("sufficient", Some(seen), "sufficient", false, false, 1),
+        ("unclear", Some(seen), "unclear", false, false, 1),
+        ("failed analysis", Some(failed), "missing", false, false, 0),
+        ("no analysis", None, "missing", false, false, 0),
+        ("already answering", Some(seen), "missing", true, false, 0),
+    ] {
+        let (backend, engine) = judged("evidence", choice);
+        let analyses = analysis
+            .map(|text| (digest.clone(), text.to_owned()))
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let messages = std::iter::once(user.clone())
+            .chain(later.then(|| answered.clone()))
+            .collect::<Vec<_>>();
+        let instruction = ycoding_core::session::runner::planning::instruction(
+            &messages,
+            &session::Id::new("ses_one").unwrap(),
+            Some(&engine),
+            Some(&analyses),
+        )
+        .await
+        .unwrap_or_default();
+        assert_eq!(instruction.contains(MISSING), expected, "{name}");
+        assert_eq!(
+            backend.calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls,
+            "{name}"
+        );
+    }
+}
+
+#[compio::test]
+async fn an_answer_without_the_requested_file_resumes_once_with_tools() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit_input(
+        &service,
+        "input",
+        "Write the summary to out/report.md",
+        "steer",
+    )
+    .await;
+    let (tools, _registration) = admitting_echo(&store, Vec::new());
+    let (endpoint, requests, server) =
+        server(vec![reply("Done."), reply("The folder is read-only.")]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the missing file was not followed up")
+        .unwrap();
+    let first = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+    let second = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+    assert!(requests.try_recv().is_err());
+    assert!(!first.contains("does not exist in the Session folder"));
+    assert!(second.contains("does not exist in the Session folder"));
+    assert!(!second.contains(r#""tool_choice":"none""#), "{second}");
+    assert_eq!(texts(&service), ["Done.", "The folder is read-only."]);
+    coordinator.shutdown().await.unwrap();
+}
+
 #[compio::test]
 async fn recovery_after_tools_and_a_silent_thought_asks_for_the_final_answer_once() {
     let store = support::store();
@@ -4661,7 +5173,8 @@ async fn user_reply_survives_tool_rounds_and_co_promoted_notices_while_a_child_r
         let body = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
         if recovery == EMPTY {
             assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
-            assert!(body.contains(RECOVERY_REQUEST) && !body.contains("\"tools\""));
+            assert!(body.contains(RECOVERY_REQUEST) && body.contains("\"tools\""));
+            assert!(body.contains(r#""tool_choice":"none""#));
         } else {
             assert_eq!(*delays.lock().unwrap(), vec![1_000]);
             assert!(!body.contains(RECOVERY_REQUEST) && body.contains("\"tools\""));
@@ -4836,6 +5349,11 @@ async fn tool_calls_at_the_step_limit_are_rejected_and_end_with_one_visible_caus
         .unwrap();
     assert_eq!(requests.len(), 5);
     assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    let bodies = std::iter::from_fn(|| requests.try_recv().ok())
+        .map(|request| ycoding_schema::stringify_json(&request))
+        .collect::<Vec<_>>();
+    assert!(bodies[1].contains("\"tools\"") && bodies[1].contains(r#""tool_choice":"none""#));
+    assert!(bodies[2..].iter().all(|body| !body.contains("\"tools\"")));
     let events = event_types(&store);
     assert_eq!(count(&events, "session.tool.success"), 1);
     assert_eq!(count(&events, "session.step.failed"), 1);
@@ -6294,7 +6812,7 @@ async fn settled_diagnostics_preserve_capacity_and_breakdown_after_reload() {
             .is_some_and(|breakdown| breakdown.user.get() > 0)
     );
     let window = reopened.snapshot(&id, 100, None, &generation).unwrap();
-    assert!(window.messages.iter().any(|message| matches!(message,
+    assert!(window.messages.iter().any(|message| matches!(message.as_ref(),
         session_message::Info::Assistant(assistant) if assistant.diagnostics.as_ref()
             .and_then(|details| details.context_breakdown.as_ref()) == diagnostics.context_breakdown.as_ref())));
     server.await.unwrap();
@@ -6952,7 +7470,8 @@ async fn promoting_new_user_input_resets_the_step_allowance() {
         .await
         .unwrap();
     assert!(ycoding_schema::stringify_json(&requests.recv().await.unwrap()).contains("\"tools\""));
-    assert!(!ycoding_schema::stringify_json(&requests.recv().await.unwrap()).contains("\"tools\""));
+    let limited = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(limited.contains("\"tools\"") && limited.contains(r#""tool_choice":"none""#));
     server_without_input.await.unwrap();
     coordinator.shutdown().await.unwrap();
 
@@ -7064,7 +7583,7 @@ async fn step_limit_notice_and_its_reset_are_durable_system_observations() {
     let limited = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
     assert!(!first.contains("MAXIMUM STEPS REACHED"));
     assert!(limited.contains("CRITICAL - MAXIMUM STEPS REACHED"));
-    assert!(!limited.contains("\"tools\""));
+    assert!(limited.contains("\"tools\"") && limited.contains(r#""tool_choice":"none""#));
     admit_input(&service, "again", "Again", "steer").await;
     coordinator.run(&id).await.unwrap();
     let reset = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
@@ -8047,7 +8566,7 @@ async fn runner_snapshots_restore_shell_and_external_tool_edits_through_revert_c
             .is_empty()
     );
     let boundary = session_message::Id::new("msg_input").unwrap();
-    let plan = revert::plan(&store.snapshot().unwrap(), &id, &boundary).unwrap();
+    let plan = revert::plan(&store.client(), &id, &boundary).unwrap();
     assert_eq!(plan.len(), 3);
     let session = service.get(&id).unwrap().unwrap();
     revert::stage(&service, snapshots.as_ref(), &session, &boundary, true, 3)
@@ -8095,7 +8614,7 @@ async fn runner_snapshots_restore_shell_and_external_tool_edits_through_revert_c
     );
     assert!(service.message(&assistants[0].id).unwrap().is_none());
     assert!(matches!(
-        revert::plan(&store.snapshot().unwrap(), &id, &boundary),
+        revert::plan(&store.client(), &id, &boundary),
         Err(revert::Error::MessageNotFound { .. })
     ));
     server.await.unwrap();
@@ -9313,6 +9832,7 @@ async fn a_backgrounded_mcp_completion_is_admitted_as_a_steer_input_and_wakes_th
             jobs: jobs.clone(),
             notifier: mcp_notifier(orchestration),
         }),
+        None,
     );
     ycoding_core::exec::timeout(std::time::Duration::from_secs(15), async {
         while !registry
@@ -11075,7 +11595,8 @@ async fn bad_reply_recovery_retries_four_attempts_with_backoff_tools_then_text_o
     assert!(
         req3.contains("\"tools\"") && req3.contains("empty") && !req3.contains(RECOVERY_REQUEST)
     );
-    assert!(!req4.contains("\"tools\"") && req4.contains(RECOVERY_REQUEST));
+    assert!(req4.contains("\"tools\"") && req4.contains(RECOVERY_REQUEST));
+    assert!(req4.contains(r#""tool_choice":"none""#));
     let rows = provider_requests(&store);
     assert_eq!(rows.len(), 4);
     for (index, expected) in [10.0, 11.0, 12.0, 13.0].into_iter().enumerate() {
@@ -11171,7 +11692,8 @@ async fn malformed_tool_call_retries_with_backoff_and_never_executes_bad_call() 
             && req3.contains("malformed")
             && !req3.contains(RECOVERY_REQUEST)
     );
-    assert!(!req4.contains("\"tools\"") && req4.contains(RECOVERY_REQUEST));
+    assert!(req4.contains("\"tools\"") && req4.contains(RECOVERY_REQUEST));
+    assert!(req4.contains(r#""tool_choice":"none""#));
     let types = event_types(&store);
     assert_eq!(count(&types, "session.tool.success"), 0);
     assert_eq!(count(&types, "session.step.started"), 4);
@@ -11239,7 +11761,8 @@ async fn unknown_tool_call_never_resets_recovery_and_exhausts_after_four_attempt
             && req3.contains("unknown tool")
             && !req3.contains(RECOVERY_REQUEST)
     );
-    assert!(!req4.contains("\"tools\"") && req4.contains(RECOVERY_REQUEST));
+    assert!(req4.contains("\"tools\"") && req4.contains(RECOVERY_REQUEST));
+    assert!(req4.contains(r#""tool_choice":"none""#));
     let types = event_types(&store);
     assert_eq!(count(&types, "session.tool.success"), 0);
     assert_eq!(count(&types, "session.step.started"), 4);

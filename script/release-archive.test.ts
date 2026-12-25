@@ -1,8 +1,11 @@
+import { readFileSync } from "node:fs"
 import { expect, test } from "bun:test"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { publishRelease, releaseArchives } from "./release-archive"
 import { copyChromeExtension } from "./chrome-extension"
+import { listedManifests, suiteRecords } from "./linux/suite-fixture"
 
 const script = path.join(import.meta.dir, "release-archive.ts")
 const version = "0.12.0"
@@ -778,13 +781,457 @@ if (process.platform === "darwin") test("native Desktop accepts the complete Int
   }
 })
 
-test.each(["0.4.6", "0.5.0"])("Linux x64 is a release target from v%s while the Mac release keeps its archive list", (release) => {
-  expect(execute(import.meta.dir, ["executable", "linux-x64", release]).stdout.toString()).toBe("ycoding-native\n")
-  expect(execute(import.meta.dir, ["executable", "darwin-x64", release]).stderr.toString()).toContain("Apple Silicon")
+test("the Ubuntu alpha advertises only its Linux package and keeps neighboring releases unchanged", () => {
+  expect(releaseArchives("0.4.3-alpha.2")).toEqual(["ycoding-0.4.3-alpha.2-linux-x64.tar.gz"])
+  expect(execute(import.meta.dir, ["executable", "darwin-arm64", "0.4.3-alpha.2"]).stderr.toString()).toContain("Linux x64 only")
+  expect(execute(import.meta.dir, ["create-desktop", "0.4.3-alpha.2", "missing", "unused"]).stderr.toString()).toContain("Linux x64 only")
+  for (const version of ["0.4.3-alpha.1", "0.4.3-alpha.3", "0.4.6", "0.4.7"]) {
+    expect(releaseArchives(version)).toEqual([`ycoding-${version}-darwin-arm64.tar.gz`, `YCoding-Desktop-v${version}-darwin-arm64.zip`])
+  }
 })
 
-test.each(["0.1.0", "0.4.5"])("Linux x64 is refused for v%s and the first Linux version is named", (release) => {
+test.each(["0.4.3-alpha.2", "0.4.7", "0.5.0"])("Linux x64 is a release target from v%s while the Mac release keeps its archive list", (release) => {
+  expect(execute(import.meta.dir, ["executable", "linux-x64", release]).stdout.toString()).toBe("ycoding-native\n")
+  expect(execute(import.meta.dir, ["executable", "darwin-x64", release]).stderr.toString()).toContain(release === "0.4.3-alpha.2" ? "Linux x64 only" : "Apple Silicon")
+})
+
+test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.3", "0.4.3", "0.4.6"])("Linux x64 is refused for v%s and the first Linux version is named", (release) => {
   const result = execute(import.meta.dir, ["executable", "linux-x64", release])
   expect(result.exitCode).not.toBe(0)
-  expect(result.stderr.toString()).toContain(`YCoding ${release} has no Linux build. Linux x64 releases start at 0.4.6`)
+  expect(result.stderr.toString()).toContain(`YCoding ${release} has no Linux build. Linux x64 releases start at 0.4.3-alpha.2`)
+})
+
+const jointVersion = "0.4.7"
+const jointMac = (release: string) => `ycoding-${release}-darwin-arm64.tar.gz`
+const jointDesktop = (release: string) => `YCoding-Desktop-v${release}-darwin-arm64.zip`
+const jointLinux = (release: string) => `ycoding-${release}-linux-x64.tar.gz`
+const elf = (text: string, machine = 0x3e) => {
+  const header = Buffer.alloc(64)
+  header.write("\x7fELF\x02\x01\x01", "latin1")
+  header.writeUInt16LE(machine, 18)
+  return Buffer.concat([header, Buffer.from(text)])
+}
+
+async function linuxArchive(root: string, release: string, programs: Partial<Record<"ycoding" | "ycoding-runtime" | "ycoding-chrome-host", Buffer>> = {}) {
+  await fs.rm(path.join(root, "linux-x64"), { recursive: true, force: true })
+  const source = await fixture(root, "linux-x64", version)
+  const contents = { ycoding: elf(`tui ${release}`), "ycoding-runtime": elf(`runtime ${release}`), "ycoding-chrome-host": elf("chrome host"), ...programs }
+  for (const [name, bytes] of Object.entries(contents)) {
+    await Bun.write(path.join(source, name), bytes)
+    await fs.chmod(path.join(source, name), 0o755)
+  }
+  await fs.rm(path.join(root, "prepared", jointLinux(release)), { force: true })
+  const created = execute(root, ["create", "linux-x64", release, source, "prepared"])
+  expect(created.exitCode, created.stderr.toString()).toBe(0)
+}
+
+async function jointSet(root: string, release = jointVersion, desktopRuntime = runtimeBytes) {
+  await prepareNativeCli(root, release)
+  const app = await nativeDesktopFixture(root, release, desktopRuntime)
+  const prepared = path.join(root, "prepared")
+  if (process.platform === "darwin") {
+    const archived = execute(root, ["create-desktop", release, app, prepared])
+    expect(archived.exitCode, archived.stderr.toString()).toBe(0)
+  } else zipDesktop(app, path.join(prepared, jointDesktop(release)))
+  return prepared
+}
+
+type ProofEntry = { check: string; system: string; mode: string; step: string; statement?: string; log: string; result: string; [key: string]: unknown }
+type LinuxProof = { version: string; source: string; versions: string[]; checks: ProofEntry[]; fixture: { sha256: string }; [key: string]: unknown }
+
+const sha = (bytes: string | Buffer) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
+
+async function proofFolder(root: string, release: string) {
+  await Bun.write(path.join(root, "source.sha256"), `100644 0000  README.md\n${listedManifests}`)
+  const next = release.replace(/[0-9]+$/, (patch) => String(Number(patch) + 1))
+  const packaged = async (folder: string, version: string, bytes: Buffer) => {
+    const directory = `${folder}-${version}`
+    const name = jointLinux(version)
+    await Bun.write(path.join(root, directory, name), bytes)
+    await Bun.write(path.join(root, directory, `ycoding-${version}-checksums.txt`), `${sha(bytes)}  ${name}\n`)
+  }
+  await packaged("package", release, Buffer.from(await Bun.file(path.join(root, "prepared", jointLinux(release))).arrayBuffer()))
+  await packaged("fixture", next, Buffer.from("fixture bytes"))
+  const checks = await Bun.file(path.join(import.meta.dir, "linux/checks.json")).json() as { check: string; system: string; mode: string; step: string; statement?: string; requires: string[] }[]
+  const named = checks.map((entry) => ({ ...entry, step: entry.step.replace("{version}", release), requires: entry.requires.map((line) => line.replaceAll("{version}", release)) }))
+  const readings = ["ycoding-native needs glibc 2.38", "ycoding-runtime needs glibc 2.38", "ycoding-chrome-host needs glibc 2.34"]
+  for (const step of new Set(named.filter((entry) => entry.check !== "suite").map((entry) => entry.step)))
+    await Bun.write(path.join(root, `${step}.log`), [...named.filter((entry) => entry.step === step).flatMap((entry) => entry.requires), ...(step === "oldest-glibc" ? readings : []), ""].join("\n"))
+  const source = sha(await Bun.file(path.join(root, "source.sha256")).text())
+  await suiteRecords(root, source).create()
+  return { next, named }
+}
+
+async function linuxProof(root: string, release = jointVersion, change: (proof: LinuxProof) => void = () => {}) {
+  const folder = await proofFolder(root, release)
+  const recorded = async (directory: string, name: string) => {
+    const bytes = Buffer.from(await Bun.file(path.join(root, directory, name)).arrayBuffer())
+    return { name, size: bytes.length, sha256: sha(bytes) }
+  }
+  const proof = {
+    version: release,
+    source: sha(await Bun.file(path.join(root, "source.sha256")).text()),
+    archive: await recorded(`package-${release}`, jointLinux(release)),
+    checksums: await recorded(`package-${release}`, `ycoding-${release}-checksums.txt`),
+    fixture: await recorded(`fixture-${folder.next}`, jointLinux(folder.next)),
+    fixtureChecksums: await recorded(`fixture-${folder.next}`, `ycoding-${folder.next}-checksums.txt`),
+    versions: [`ycoding-tui ${release}`, `ycoding-runtime ${release}`],
+    checks: await Promise.all(folder.named.map(async (entry) => ({
+      check: entry.check,
+      system: entry.system,
+      mode: entry.mode,
+      step: entry.step,
+      ...(entry.statement ? { statement: entry.statement } : {}),
+      log: sha(await Bun.file(path.join(root, `${entry.step}.log`)).text()),
+      result: "passed",
+    }))),
+  }
+  for (const step of qemuSteps) receipt(root, release, step)
+  change(proof)
+  await Bun.write(path.join(root, "proof.json"), JSON.stringify(proof))
+}
+
+const qemuSteps = ["sandbox-ubuntu-24.04-qemu", "sandbox-debian-13-qemu"]
+
+function receipt(root: string, release: string, step: string) {
+  const source = new Bun.CryptoHasher("sha256").update(readFileSync(path.join(root, "source.sha256"))).digest("hex")
+  const result = Bun.spawnSync(["python3", "-B", path.join(import.meta.dir, "linux/proof.py"), "receipt", root, source, release, step])
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+}
+
+const joint = (release = jointVersion) => ["finalize-joint", release, "prepared", "release", "proof.json", "source.sha256"]
+
+test("finalize-joint publishes the Mac, Desktop and Linux archives with five checksums", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-joint-"))
+  try {
+    await jointSet(root)
+    await linuxArchive(root, jointVersion)
+    await linuxProof(root)
+    const result = execute(root, joint())
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    const assets = ["LICENSE", "NOTICE", jointDesktop(jointVersion), jointMac(jointVersion), jointLinux(jointVersion)]
+    const checksums = `ycoding-${jointVersion}-checksums.txt`
+    expect((await fs.readdir(path.join(root, "release"))).sort()).toEqual([...assets, checksums].sort())
+    const records = (await Bun.file(path.join(root, "release", checksums)).text()).trim().split("\n")
+    expect(records.map((record) => record.slice(66)).sort()).toEqual(assets.sort())
+    for (const record of records)
+      expect(record.slice(0, 64)).toBe(new Bun.CryptoHasher("sha256").update(await Bun.file(path.join(root, "release", record.slice(66))).arrayBuffer()).digest("hex"))
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each([
+  ["a missing Linux archive", "Expected exactly 3 release archives"],
+  ["a missing Desktop archive", "Expected exactly 3 release archives"],
+  ["an extra file", "Expected exactly 3 release archives"],
+  ["the 0.4.8 fixture archive beside the set", "Expected exactly 3 release archives"],
+  ["a renamed Linux archive", "Expected exactly 3 release archives"],
+  ["a corrupt Linux archive", "Release archive command failed"],
+  ["a linked Linux archive", "Invalid release archive file"],
+  ["a Linux program of another version", "ycoding-runtime does not carry version 0.4.7"],
+  ["a local Linux build", "is a local build"],
+  ["a Linux program for another machine", "is not an x86-64 ELF"],
+  ["a non-ELF Linux program", "is not an x86-64 ELF"],
+  ["a Linux program that only carries 0.4.70", "ycoding-runtime does not carry version 0.4.7"],
+  ["a Linux program that only carries 10.4.7", "ycoding-runtime does not carry version 0.4.7"],
+])("finalize-joint refuses %s and leaves the output empty", async (kind, message) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-joint-refused-"))
+  try {
+    const prepared = await jointSet(root)
+    await linuxArchive(root, jointVersion, {
+      ...(kind === "a Linux program of another version" ? { "ycoding-runtime": elf("runtime 0.4.8") } : {}),
+      ...(kind === "a local Linux build" ? { ycoding: elf(`tui ${jointVersion}-local`) } : {}),
+      ...(kind === "a Linux program for another machine" ? { "ycoding-chrome-host": elf("chrome host", 0xb7) } : {}),
+      ...(kind === "a non-ELF Linux program" ? { "ycoding-chrome-host": Buffer.from("#!/bin/sh\n") } : {}),
+      ...(kind === "a Linux program that only carries 0.4.70" ? { "ycoding-runtime": elf("runtime 0.4.70") } : {}),
+      ...(kind === "a Linux program that only carries 10.4.7" ? { "ycoding-runtime": elf("runtime 10.4.7") } : {}),
+    })
+    await linuxProof(root)
+    const linux = path.join(prepared, jointLinux(jointVersion))
+    if (kind === "a missing Linux archive") await fs.rm(linux)
+    if (kind === "a missing Desktop archive") await fs.rm(path.join(prepared, jointDesktop(jointVersion)))
+    if (kind === "an extra file") await Bun.write(path.join(prepared, "notes.txt"), "extra\n")
+    if (kind === "the 0.4.8 fixture archive beside the set") await Bun.write(path.join(prepared, jointLinux("0.4.8")), "fixture\n")
+    if (kind === "a renamed Linux archive") await fs.rename(linux, path.join(prepared, jointLinux("0.4.8")))
+    if (kind === "a corrupt Linux archive") await Bun.write(linux, "corrupt")
+    if (kind === "a linked Linux archive") {
+      await fs.rename(linux, path.join(root, "outside.tar.gz"))
+      await fs.symlink(path.join(root, "outside.tar.gz"), linux)
+    }
+    const result = execute(root, joint())
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr.toString()).toContain(message)
+    expect(await fs.readdir(path.join(root, "release")).catch(() => [])).toEqual([])
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("finalize-joint refuses a Desktop runtime that differs from the Mac CLI runtime", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-joint-runtime-"))
+  try {
+    await jointSet(root, jointVersion, "a different signed runtime\n")
+    await linuxArchive(root, jointVersion)
+    await linuxProof(root)
+    const result = execute(root, joint())
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr.toString()).toContain("runtime digests do not match")
+    expect(await fs.readdir(path.join(root, "release"))).toEqual([])
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("finalize-joint is refused before 0.4.7", () => {
+  const result = execute(import.meta.dir, joint("0.4.6"))
+  expect(result.exitCode).not.toBe(0)
+  expect(result.stderr.toString()).toContain("YCoding 0.4.6 has no joint release. Linux x64 releases start at 0.4.3-alpha.2")
+})
+
+test("plain finalize for 0.4.8 still takes only the two Mac archives", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-joint-plain-"))
+  try {
+    await jointSet(root, "0.4.8")
+    const result = execute(root, ["finalize", "0.4.8", "prepared", "release"])
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    expect((await Bun.file(path.join(root, "release/ycoding-0.4.8-checksums.txt")).text()).trim().split("\n")).toHaveLength(4)
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("finalize-joint refuses a manifest that is not the frozen one", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-joint-manifest-"))
+  try {
+    await jointSet(root)
+    await linuxArchive(root, jointVersion)
+    await linuxProof(root)
+    await fs.appendFile(path.join(root, "source/apps/core/Cargo.toml"), "\n")
+    const result = execute(root, joint())
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr.toString()).toContain("apps/core/Cargo.toml is not the manifest of the frozen source")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("finalize-joint accepts the proof proof.py writes, with a sandbox closed by its journey", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-joint-produced-"))
+  try {
+    await jointSet(root)
+    await linuxArchive(root, jointVersion)
+    const folder = await proofFolder(root, jointVersion)
+    await fs.rm(path.join(root, "sandbox-ubuntu-24.04-qemu.log"))
+    await fs.appendFile(path.join(root, "journey-ubuntu-24.04-full.log"), "PASS full: a command runs inside bubblewrap and cannot write outside the workspace\n")
+    const source = sha(await Bun.file(path.join(root, "source.sha256")).text())
+    const proof = (command: string, ...args: string[]) => {
+      const result = Bun.spawnSync(["python3", "-B", path.join(import.meta.dir, "linux/proof.py"), command, root, source, jointVersion, ...args])
+      expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
+    }
+    const steps = new Set([`package-${jointVersion}`, `fixture-${folder.next}`, ...folder.named.map((entry) => entry.step)])
+    steps.delete("sandbox-ubuntu-24.04-qemu")
+    for (const step of steps) {
+      await fs.appendFile(path.join(root, `${step}.log`), "")
+      proof("receipt", step)
+    }
+    proof("prove")
+    await fs.rename(path.join(root, `linux-proof-${jointVersion}.json`), path.join(root, "proof.json"))
+    const result = execute(root, joint())
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+const rosettaLine = "UNPROVEN full: this bubblewrap cannot run under Rosetta emulation; the command did not run"
+
+test.each([
+  ["FAILED in a log", "oldest-glibc", (text: string) => `${text}FAILED something\n`, "contains \"FAILED something\""],
+  ["an UNPROVEN no QEMU run closes", "journey-debian-13-restricted", (text: string) => `${text}${rosettaLine}\n`, "open"],
+  ["another UNPROVEN beside a QEMU run", "journey-debian-13-full", (text: string) => `${text}UNPROVEN public: nothing changed\n`, "open"],
+  ["the Rosetta line in the QEMU run itself", "sandbox-debian-13-qemu", (text: string) => `${text}${rosettaLine}\n`, "open"],
+  ["two of three glibc readings", "oldest-glibc", (text: string) => text.replace("ycoding-chrome-host needs glibc 2.34\n", ""), "reading of ycoding-chrome-host, found 0"],
+  ["an empty glibc reading", "oldest-glibc", (text: string) => text.replace("ycoding-chrome-host needs glibc 2.34", "ycoding-chrome-host needs glibc "), "reading of ycoding-chrome-host"],
+  ["a doubled glibc reading", "oldest-glibc", (text: string) => `${text}ycoding-native needs glibc 2.38\n`, "found 2"],
+  ["a newer glibc reading", "oldest-glibc", (text: string) => text.replace("2.34", "2.39"), "newer than 2.38"],
+  ["an unclosed suite program", "suite-debian-13-core", (text: string) => text.replace("CLOSED 1 of 1", "CLOSED 0 of 1"), "does not match the records on disk"],
+  ["a suite of another source", "suite-debian-13-core", (text: string) => text.replace(/source=\w+/, `source=${"d".repeat(64)}`), "not the suite of this frozen source"],
+  ["the Rosetta line that its QEMU run closes", "journey-debian-13-full", (text: string) => `${text}${rosettaLine}\n`, undefined],
+] as const)("finalize-joint with %s in a proof log", async (_, step, change, message) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-joint-log-"))
+  try {
+    await jointSet(root)
+    await linuxArchive(root, jointVersion)
+    await linuxProof(root)
+    const log = path.join(root, `${step}.log`)
+    const before = await Bun.file(log).text()
+    const after = change(before)
+    expect(after).not.toBe(before)
+    await Bun.write(log, after)
+    const proofFile = path.join(root, "proof.json")
+    const proof = await Bun.file(proofFile).json() as LinuxProof
+    await Bun.write(proofFile, JSON.stringify({ ...proof, checks: proof.checks.map((entry) => entry.step === step ? { ...entry, log: sha(after) } : entry) }))
+    const result = execute(root, joint())
+    expect(result.exitCode === 0, result.stderr.toString()).toBe(message === undefined)
+    if (message) expect(result.stderr.toString()).toContain(message)
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each([
+  ["no proof file", "the proof file is missing"],
+  ["a proof of another version", "it is not for version 0.4.7"],
+  ["version lines of 0.4.70 while the binary mentions 0.4.7", "it is not for version 0.4.7"],
+  ["a proof of another source list", "another source list"],
+  ["an archive swapped after the proof", "another Linux archive"],
+  ["a check that is absent", "did not pass"],
+  ["a missing suite", "suite on debian-13 (tui) did not pass"],
+  ["a check that failed", "did not pass"],
+  ["a failed entry beside a passed one", "did not pass"],
+  ["a second entry for one check", "listed twice"],
+  ["a contradictory second sandbox entry", "has no line"],
+  ["an unknown check", "unknown check"],
+  ["an unknown system", "unknown check"],
+  ["an unknown sandbox mode", "unknown check"],
+  ["an unknown key in the proof", "unknown key"],
+  ["an unknown key in a check", "unknown key"],
+  ["a check naming another step", "does not name its own step"],
+  ["a changed log", "is not the one the proof names"],
+  ["a missing log", "is missing beside the proof"],
+  ["a changed fixture archive", "does not match the file beside the proof"],
+  ["a changed checksum file", "does not match the file beside the proof"],
+  ["a missing fixture record", "does not match the file beside the proof"],
+  ["a sandbox accepted from a journey without its line", "has no line"],
+])("finalize-joint refuses %s and leaves the output empty", async (kind, message) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-joint-proof-"))
+  try {
+    await jointSet(root)
+    await linuxArchive(root, jointVersion, { "ycoding-runtime": elf(`runtime ${jointVersion} built as 0.4.70`) })
+    await linuxProof(root, jointVersion, (proof) => {
+      if (kind === "a proof of another version") proof.version = "0.4.8"
+      if (kind === "version lines of 0.4.70 while the binary mentions 0.4.7") proof.versions = ["ycoding-tui 0.4.7", "ycoding-runtime 0.4.70"]
+      if (kind === "a proof of another source list") proof.source = "0".repeat(64)
+      if (kind === "a check that is absent") proof.checks.shift()
+      if (kind === "a missing suite") proof.checks.pop()
+      if (kind === "a check that failed") proof.checks[0]!.result = "failed"
+      const sandbox = proof.checks.find((entry) => entry.check === "sandbox")!
+      if (kind === "a failed entry beside a passed one") proof.checks.push({ ...proof.checks[0]!, result: "failed" })
+      if (kind === "a second entry for one check") proof.checks.push({ ...proof.checks[0]! })
+      const journey = proof.checks.find((entry) => entry.step === `journey-${sandbox.system}-full`)!
+      if (kind === "a contradictory second sandbox entry") proof.checks.push({ ...sandbox, mode: "journey", step: journey.step, log: journey.log })
+      if (kind === "an unknown check") proof.checks.push({ ...proof.checks[0]!, check: "extra" })
+      if (kind === "an unknown system") proof.checks.push({ ...proof.checks[0]!, system: "fedora-42" })
+      if (kind === "an unknown sandbox mode") sandbox.mode = "rosetta"
+      if (kind === "an unknown key in the proof") proof.note = "extra"
+      if (kind === "an unknown key in a check") proof.checks[0]!.note = "extra"
+      if (kind === "a check naming another step") sandbox.step = "journey-debian-13-full"
+      if (kind === "a missing fixture record") delete (proof as Record<string, unknown>).fixture
+      if (kind === "a sandbox accepted from a journey without its line") Object.assign(sandbox, { mode: "journey", step: journey.step, log: journey.log })
+    })
+    if (kind === "no proof file") await fs.rm(path.join(root, "proof.json"))
+    if (kind === "a changed log") await fs.appendFile(path.join(root, "oldest-glibc.log"), "later line\n")
+    if (kind === "a missing log") await fs.rm(path.join(root, "oldest-glibc.log"))
+    if (kind === "a changed fixture archive") await Bun.write(path.join(root, "fixture-0.4.8", jointLinux("0.4.8")), "other fixture")
+    if (kind === "a changed checksum file") await Bun.write(path.join(root, `package-${jointVersion}`, `ycoding-${jointVersion}-checksums.txt`), "other\n")
+    if (kind === "an archive swapped after the proof") await linuxArchive(root, jointVersion, { "ycoding-chrome-host": elf("other bytes") })
+    const result = execute(root, joint())
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr.toString()).toContain(message)
+    expect(await fs.readdir(path.join(root, "release")).catch(() => [])).toEqual([])
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+async function releaseInputs(root: string) {
+  return Promise.all(["first", "second"].map(async (name) => {
+    await Bun.write(path.join(root, name), `${name} bytes\n`)
+    return { name, source: path.join(root, name), digest: new Bun.CryptoHasher("sha256").update(`${name} bytes\n`).digest("hex") }
+  }))
+}
+
+test.each([
+  ["an input swapped between validation and copy", async (source: string, target: string) => {
+    await Bun.write(target, source.endsWith("second") ? "other bytes\n" : await Bun.file(source).text())
+  }, "Release input changed while it was published: second"],
+  ["a copy failing halfway", async (source: string, target: string) => {
+    if (source.endsWith("second")) throw new Error("synthetic disk full")
+    await fs.copyFile(source, target)
+  }, "synthetic disk full"],
+])("publishing with %s leaves the output empty and the same publish then succeeds", async (_, copy, message) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-publish-"))
+  try {
+    const inputs = await releaseInputs(root)
+    const output = path.join(root, "release")
+    await expect(publishRelease(jointVersion, inputs, output, copy)).rejects.toThrow(message)
+    expect(await fs.readdir(output)).toEqual([])
+    expect((await fs.readdir(root)).sort()).toEqual(["first", "release", "second"])
+    await publishRelease(jointVersion, inputs, output)
+    expect((await fs.readdir(output)).sort()).toEqual(["first", "second", `ycoding-${jointVersion}-checksums.txt`])
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("publishing into a filled output is refused and changes nothing there", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-publish-filled-"))
+  try {
+    const output = path.join(root, "release")
+    await Bun.write(path.join(output, "first"), "earlier release\n")
+    await expect(publishRelease(jointVersion, await releaseInputs(root), output)).rejects.toThrow("Release output must be empty")
+    expect(await fs.readdir(output)).toEqual(["first"])
+    expect(await Bun.file(path.join(output, "first")).text()).toBe("earlier release\n")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each([
+  ["no receipt", "has no current receipt"],
+  ["a receipt for another archive", "has no current receipt"],
+  ["a receipt of an older source", "has no current receipt"],
+  ["a log that changed after its receipt", "has no current receipt"],
+  ["a failed run", "contains \"FAILED something\""],
+  ["no log", "is missing beside the proof"],
+  ["a journey offered instead", "unknown check"],
+] as const)("finalize-joint refuses a Debian 13 sandbox with %s", async (kind, message) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-joint-qemu-"))
+  try {
+    await jointSet(root)
+    await linuxArchive(root, jointVersion)
+    await linuxProof(root)
+    const step = "sandbox-debian-13-qemu"
+    const log = path.join(root, `${step}.log`)
+    const recorded = path.join(root, `done/${step}.json`)
+    const proofFile = path.join(root, "proof.json")
+    const proof = await Bun.file(proofFile).json() as LinuxProof
+    const sandbox = proof.checks.find((entry) => entry.step === step)!
+    if (kind === "no receipt") await fs.rm(recorded)
+    if (kind === "a receipt for another archive") await Bun.write(recorded, JSON.stringify({ ...await Bun.file(recorded).json(), archive: "0".repeat(64) }))
+    if (kind === "a receipt of an older source") await Bun.write(recorded, JSON.stringify({ ...await Bun.file(recorded).json(), source: "0".repeat(64) }))
+    if (kind === "a log that changed after its receipt" || kind === "a failed run") {
+      await fs.appendFile(log, kind === "a failed run" ? "FAILED something\n" : "later\n")
+      sandbox.log = sha(await Bun.file(log).text())
+      if (kind === "a failed run") receipt(root, jointVersion, step)
+    }
+    if (kind === "no log") await fs.rm(log)
+    if (kind === "a journey offered instead") {
+      const journey = path.join(root, "journey-debian-13-full.log")
+      await fs.appendFile(journey, "PASS full: a command runs inside bubblewrap and cannot write outside the workspace\n")
+      const entry = proof.checks.find((item) => item.step === "journey-debian-13-full")!
+      entry.log = sha(await Bun.file(journey).text())
+      Object.assign(sandbox, { mode: "journey", step: entry.step, log: entry.log })
+      await fs.rm(log)
+      await fs.rm(recorded)
+    }
+    await Bun.write(proofFile, JSON.stringify(proof))
+    const result = execute(root, joint())
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr.toString()).toContain(message)
+    expect(await fs.readdir(path.join(root, "release")).catch(() => [])).toEqual([])
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
 })

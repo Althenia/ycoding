@@ -31,7 +31,7 @@ test("repository picker enters and exits with semantic closure across viewport, 
       await wait(page, `document.querySelector('.mini-picker__surface') !== null`)
       expect(await page.evaluate(`getComputedStyle(document.querySelector('.mini-picker__surface')).animationName`)).toBe(reduced ? "none" : width! < 768 ? "mini-sheet-enter" : "mini-float")
       await Bun.sleep(350)
-      await page.evaluate(`document.querySelector('.mini-picker__surface button[aria-label="Close Repository"]')?.click()`)
+      await page.evaluate(`document.querySelector('.overlay--composer-picker .overlay__close, .mini-picker__surface button[aria-label="Close Repository"]').click()`)
       const state = await page.evaluate(`(() => { const trigger=document.querySelector('.new-session-composer button[aria-label="Repository"]'), surface=document.querySelector('.mini-picker__surface'); return { expanded:trigger?.getAttribute('aria-expanded') ?? null, focused:document.activeElement === trigger, present:!!surface, inert:surface?.inert ?? false, hidden:surface?.getAttribute('aria-hidden') ?? null, animation:surface ? getComputedStyle(surface).animationName : 'none', duration:surface ? getComputedStyle(surface).animationDuration : '0s' } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, expanded: (decodeNullable(decodeString))(record["expanded"]), focused: (decodeBoolean)(record["focused"]), present: (decodeBoolean)(record["present"]), inert: (decodeBoolean)(record["inert"]), hidden: (decodeNullable(decodeString))(record["hidden"]), animation: (decodeString)(record["animation"]), duration: (decodeString)(record["duration"]) } })
       expect(state.expanded).toBe("false")
       expect(state.focused).toBe(true)
@@ -51,7 +51,7 @@ test("color scheme picker desktop popover and phone native sheet exit without tr
       await page.setViewport(width!, height!)
       await page.setReducedMotion(reduced)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings`)
-      await wait(page, `document.querySelector('button[aria-label="Color scheme"]:not([disabled])') !== null`)
+      await wait(page, `([...document.querySelectorAll('details:not([open]) > summary')].filter(s => s.textContent.trim() === 'More').forEach(s => s.click()), document.querySelector('button[aria-label="Color scheme"]:not([disabled])') !== null)`)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
       await Bun.sleep(600)
       await page.evaluate(`(() => { const button=document.querySelector('button[aria-label="Color scheme"]'); button.focus(); button.click(); })()`)
@@ -80,8 +80,8 @@ test("confirmation dialog releases its native modal focus before its visual exit
     try {
       await page.setViewport(width, width === 390 ? 844 : 900)
       await page.setReducedMotion(reduced)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&devices=revoked`)
-      await wait(page, `document.querySelector('button[aria-label="Remove all revoked devices"]') !== null`)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&devices=revoked#settings/machines`)
+      await wait(page, `([...document.querySelectorAll('details:not([open]) > summary')].filter(s => s.textContent.trim() === 'More').forEach(s => s.click()), document.querySelector('button[aria-label="Remove all revoked devices"]') !== null)`)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
       await Bun.sleep(600)
       await page.evaluate(`(() => { const trigger=document.querySelector('button[aria-label="Remove all revoked devices"]'); trigger.focus(); trigger.click(); })()`)
@@ -152,8 +152,8 @@ async function removalPage(width: number, reduced: boolean) {
   const page = await browser!.openPage()
   await page.setViewport(width, width === 390 ? 844 : 900)
   await page.setReducedMotion(reduced)
-  await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&devices=revoked`)
-  await wait(page, `document.querySelector('${removal.trigger}') !== null`)
+  await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&devices=revoked#settings/machines`)
+  await wait(page, `([...document.querySelectorAll('details:not([open]) > summary')].filter(s => s.textContent.trim() === 'More').forEach(s => s.click()), document.querySelector('${removal.trigger}')?.getClientRects().length > 0)`)
   return page
 }
 

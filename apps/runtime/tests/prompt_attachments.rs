@@ -312,6 +312,7 @@ async fn local_prompt_reports_one_safe_info_outcome_per_request() {
     let dispatcher = standard().unwrap();
     let lines = Arc::new(Mutex::new(Vec::new()));
     let output = lines.clone();
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || Log(output.clone()))

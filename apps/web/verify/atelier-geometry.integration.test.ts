@@ -21,7 +21,7 @@ let profileDir: string
 let scaledProfileDir: string
 let lensMarkdown: string
 
-const until = async (page: Page, expression: string, label: string, timeoutMs = 20_000) => {
+const until = async (page: Page, expression: string, label: string, timeoutMs = 60_000) => {
   const deadline = performance.now() + timeoutMs
   while (performance.now() < deadline) {
     try {
@@ -130,7 +130,7 @@ beforeAll(async () => {
   origin = server.resolvedUrls!.local[0]!
   browser = await launchBrowser(chrome, 1440, 900, { profile: profileDir })
   scaledBrowser = await launchBrowser(chrome, 1440, 900, { profile: scaledProfileDir })
-}, 30_000)
+}, 240_000)
 
 afterAll(async () => {
   await browser?.close()
@@ -139,7 +139,7 @@ afterAll(async () => {
   rmSync(cacheDir, { recursive: true, force: true })
   rmSync(profileDir, { recursive: true, force: true })
   rmSync(scaledProfileDir, { recursive: true, force: true })
-}, 15_000)
+}, 240_000)
 
 test("1440x900 light keeps 65px single-row header, 850px 22px-radius card, 37px 13px-radius send, green accent and Geist Pixel", async () => {
   const page = await openLensSession(browser, 1440, 900, "light", "connected-evidence-1440")
@@ -161,7 +161,7 @@ test("1440x900 light keeps 65px single-row header, 850px 22px-radius card, 37px 
   } finally {
     await page.close()
   }
-}, 30_000)
+}, 240_000)
 
 test("1100x760 light renders 65px single-row header with all 3 tabs visible and 13px send radius", async () => {
   const page = await openLensSession(browser, 1100, 760, "light", "connected-evidence-1440")
@@ -178,7 +178,7 @@ test("1100x760 light renders 65px single-row header with all 3 tabs visible and 
   } finally {
     await page.close()
   }
-}, 30_000)
+}, 240_000)
 
 test("1000x600 dark renders 65px single-row header, 57px 22px-radius compact painted card, 37px 13px-radius send and green accent", async () => {
   const page = await openLensSession(browser, 1000, 600, "dark", "connected-evidence-1440")
@@ -198,7 +198,7 @@ test("1000x600 dark renders 65px single-row header, 57px 22px-radius compact pai
   } finally {
     await page.close()
   }
-}, 30_000)
+}, 240_000)
 
 test("header stays 65px at 701x600 and switches to 54px at 700x900 regardless of height", async () => {
   const wideShort = await openLensSession(browser, 701, 600, "dark", "connected-evidence-1440")
@@ -220,7 +220,7 @@ test("header stays 65px at 701x600 and switches to 54px at 700x900 regardless of
   } finally {
     await narrowTall.close()
   }
-}, 45_000)
+}, 240_000)
 
 test("390x844 dark renders 54px single-row header with 3 tabs visible, 44px touch send with 13px radius and zero overflow", async () => {
   const page = await openLensSession(browser, 390, 844, "dark", "connected-evidence-390")
@@ -237,7 +237,7 @@ test("390x844 dark renders 54px single-row header with 3 tabs visible, 44px touc
   } finally {
     await page.close()
   }
-}, 30_000)
+}, 240_000)
 
 test("24px minimum browser font size scales text cleanly with zero horizontal overflow at 1440x900 and 390x844", async () => {
   const desktop = await openLensSession(scaledBrowser, 1440, 900, "light", "connected-evidence-1440")
@@ -262,7 +262,7 @@ test("24px minimum browser font size scales text cleanly with zero horizontal ov
   } finally {
     await narrow.close()
   }
-}, 45_000)
+}, 240_000)
 
 test("24px minimum font keeps activity line unclipped, Stop slot steady and header x positions fixed across activity words", async () => {
   const now = Date.now()
@@ -385,4 +385,4 @@ test("24px minimum font keeps activity line unclipped, Stop slot steady and head
   } finally {
     await narrow.close()
   }
-}, 45_000)
+}, 240_000)

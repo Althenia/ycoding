@@ -15,6 +15,9 @@ use ycoding_core::{
 };
 use ycoding_schema::{DomainDecode, parse_json, permission, session, session_message};
 
+#[path = "cache_series.rs"]
+mod cache_series;
+
 fn id(name: &str) -> session::Id {
     session::Id::new(name).unwrap()
 }
@@ -354,9 +357,9 @@ data: {"type":"response.completed","response":{"id":"resp_read","status":"comple
     let replaced = run(&restarted, &member, Some("input_replaced")).await;
     alpha(&replaced, "executor");
     assert_prefix(
-        &next,
+        &delta,
         &replaced,
-        "replacement retains the unaffected prefix",
+        "a replaced decision appends after the one already sent",
     );
     assert!(
         project_briefs(&to_serde(&replaced))
@@ -370,7 +373,9 @@ data: {"type":"response.completed","response":{"id":"resp_read","status":"comple
             .count(),
         1
     );
-    assert!(!to_serde(&replaced).to_string().contains("fixture.csv"));
+    let sent = to_serde(&replaced).to_string();
+    assert_eq!(sent.matches("fixture.csv").count(), 1);
+    assert!(sent.find("fixture.csv").unwrap() < sent.find("revised.csv").unwrap());
     live.set_owner(
         &group,
         coordination::OwnerInput {
@@ -392,7 +397,9 @@ data: {"type":"response.completed","response":{"id":"resp_read","status":"comple
             .flatten()
             .any(|tool| tool["name"] == "project")
     );
-    assert_ne!(read["prompt_cache_key"], released["prompt_cache_key"]);
+    assert_ne!(read["tools"], released["tools"]);
+    assert_eq!(read["prompt_cache_key"], released["prompt_cache_key"]);
+    assert!(released.get("previous_response_id").is_none());
     let opaque =
         released["input"].as_array().unwrap().iter().any(|item| {
             item["type"] == "item_reference" || item.get("encrypted_content").is_some()
@@ -512,6 +519,11 @@ data: {"type":"response.completed","response":{"id":"resp_read","status":"comple
     assert_eq!(summary["discover"]["tool"], "project");
     assert_eq!(summary["discover"]["action"], "work");
     assert!(!session_layout(&world.store, &id("ses_master")).is_empty());
+    assert_eq!(
+        stored_layout(&world.store, "session-project-layout", &id("ses_master")),
+        "",
+        "0.4.6 fails a Step on any layout under its own key that is not a map of numbers",
+    );
     admit_session_input(
         &service,
         "ses_master",
@@ -829,8 +841,12 @@ fn session_events(store: &ycoding_store::Store, id: &str) -> Vec<String> {
 }
 
 fn session_layout(store: &ycoding_store::Store, session: &session::Id) -> String {
+    stored_layout(store, "session-project-context", session)
+}
+
+fn stored_layout(store: &ycoding_store::Store, name: &str, session: &session::Id) -> String {
     let key: ycoding_schema::LosslessString = format!(
-        "session-project-layout:{}",
+        "{name}:{}",
         ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(
             session.as_lossless()
         ))

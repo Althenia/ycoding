@@ -8,7 +8,7 @@ use super::{
 use std::{collections::BTreeSet, ops::Bound, sync::Arc};
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, model,
-    provider_request, session, stringify_json, token_usage, usage_anchor,
+    provider_request, session, session_message, stringify_json, token_usage, usage_anchor,
 };
 use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
@@ -25,82 +25,17 @@ use ycoding_store::{
 
 pub(super) const REQUEST_ORDER: &str = "session_provider_request_session_request_idx";
 
-pub(super) struct Accounts {
-    entries: Vec<(LosslessString, LosslessString)>,
-    complete: bool,
-}
-
-impl Accounts {
-    pub(super) fn load(snapshot: &Snapshot, session: &session::Id) -> Result<Self, Error> {
-        const SMALL: usize = 8;
-        let prefix = key(session.as_lossless());
-        let mut end = prefix.clone();
-        end.push(u8::MAX);
-        let rows = snapshot.scan::<AccountTable>(
-            Bound::Included(&prefix),
-            Bound::Excluded(&end),
-            SMALL + 1,
-        )?;
-        let complete = rows.len() <= SMALL;
-        let entries = if complete {
-            rows.into_iter().map(|r| (r.digest, r.assistant)).collect()
-        } else {
-            Vec::new()
-        };
-        Ok(Self { entries, complete })
-    }
-
-    pub(super) fn weight(&self) -> usize {
-        size_of::<Self>()
-            + self.entries.capacity() * size_of::<(LosslessString, LosslessString)>()
-            + self
-                .entries
-                .iter()
-                .map(|(d, a)| d.heap_bytes() + a.heap_bytes())
-                .sum::<usize>()
-    }
-
-    pub(super) fn matching(&self, digest: &str) -> Option<BTreeSet<LosslessString>> {
-        self.complete.then(|| {
-            self.entries
-                .iter()
-                .filter(|(d, _)| d.as_str() == Some(digest))
-                .map(|(_, a)| a.clone())
-                .collect()
+/// The assistant messages in `history`, whose provider state a request may replay.
+pub(super) fn assistants<'a>(
+    history: impl IntoIterator<Item = &'a session_message::Info>,
+) -> BTreeSet<LosslessString> {
+    history
+        .into_iter()
+        .filter_map(|message| match message {
+            session_message::Info::Assistant(assistant) => Some(assistant.id.as_lossless().clone()),
+            _ => None,
         })
-    }
-
-    pub(super) fn range(
-        snapshot: &Snapshot,
-        owner: &session::Id,
-        digest: &str,
-    ) -> Result<BTreeSet<LosslessString>, Error> {
-        let mut start = tuple_key(&[
-            KeyPart::String(owner.as_lossless()),
-            KeyPart::String(&digest.into()),
-        ]);
-        let mut end = start.clone();
-        end.push(u8::MAX);
-        let mut matches = BTreeSet::new();
-        loop {
-            let rows = snapshot.scan::<AccountTable>(
-                Bound::Included(&start),
-                Bound::Excluded(&end),
-                128,
-            )?;
-            let done = rows.len() < 128;
-            if !done {
-                start = <AccountTable as ycoding_store::TableSpec>::primary_key(
-                    rows.last().expect("full account page"),
-                );
-                start.push(0);
-            }
-            matches.extend(rows.into_iter().map(|r| r.assistant));
-            if done {
-                return Ok(matches);
-            }
-        }
-    }
+        .collect()
 }
 
 #[derive(Clone)]
@@ -387,6 +322,7 @@ pub struct Completion<'a> {
     pub continuation: &'static str,
     pub attempts: u32,
     pub cache_read_reported: Option<bool>,
+    pub cache_write_reported: Option<bool>,
     pub usage_reported: bool,
     pub timing: Option<JsonValue>,
     pub cost: Option<f64>,
@@ -413,12 +349,27 @@ impl Service {
             .is_some_and(|row| row.enabled == 1))
     }
 
+    /// The messages among `assistants` that were answered through the account `digest`.
     pub fn provider_accounts(
         &self,
         session: &session::Id,
         digest: &str,
+        assistants: &BTreeSet<LosslessString>,
     ) -> Result<BTreeSet<LosslessString>, Error> {
-        self.pipeline.accounts(&self.client, session, digest)
+        let snapshot = self.client.projection_snapshot()?;
+        let digest = LosslessString::from(digest);
+        let mut matches = BTreeSet::new();
+        for assistant in assistants {
+            let row = tuple_key(&[
+                KeyPart::String(session.as_lossless()),
+                KeyPart::String(&digest),
+                KeyPart::String(assistant),
+            ]);
+            if snapshot.get::<AccountTable>(&row)?.is_some() {
+                matches.insert(assistant.clone());
+            }
+        }
+        Ok(matches)
     }
 
     pub async fn begin_provider_request(&self, begin: &Begin) -> Result<Pending, Error> {
@@ -684,6 +635,7 @@ pub(crate) fn request_fields(
         .field("invalidation", completion.invalidation)
         .field("continuation", completion.continuation)
         .optional("cacheReadReported", &completion.cache_read_reported)
+        .optional("cacheWriteReported", &completion.cache_write_reported)
         .field("usageReported", &completion.usage_reported)
         .optional("timing", &completion.timing)
         .field("outcome", completion.outcome.as_str())
@@ -720,6 +672,9 @@ pub(crate) fn apply(
         .map_err(record_error)?
         .get();
     let reported: Option<bool> = object.optional("cacheReadReported").map_err(record_error)?;
+    let written: Option<bool> = object
+        .optional("cacheWriteReported")
+        .map_err(record_error)?;
     let usage_reported = object
         .optional::<bool>("usageReported")
         .map_err(record_error)?
@@ -768,6 +723,7 @@ pub(crate) fn apply(
             invalidation: invalidation.clone(),
             continuation: continuation.clone(),
             cache_read_reported: reported.map(i64::from),
+            cache_write_reported: written.map(i64::from),
             usage_reported,
             timing: timing_document.clone(),
             cost: cost_value,
@@ -807,6 +763,7 @@ pub(crate) fn apply(
                     prompt_cache_key.code_units().take(8).collect(),
                 ),
                 cache_read_reported: reported.map(i64::from),
+                cache_write_reported: written.map(i64::from),
                 usage_reported,
                 tokens: tokens_document,
                 cost: cost_value,

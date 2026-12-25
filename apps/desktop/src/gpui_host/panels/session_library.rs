@@ -498,9 +498,8 @@ fn render_session_row(
         .items_center()
         .justify_between()
         .gap_3()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(gpui::transparent_black())
+        .border_b_1()
+        .border_color(rgb(palette.divider))
         .when(
             state.chat.selected_session.as_deref() == Some(row.id.as_str()),
             |el| {
@@ -520,7 +519,11 @@ fn render_session_row(
                 .gap_3()
                 .flex_1()
                 .min_w_0()
-                .child(session_signal(status, palette))
+                .child(icons::icon(
+                    icons::Icon::MessageSquare,
+                    16.,
+                    palette.current_ink,
+                ))
                 .child(
                     column()
                         .flex_1()
@@ -575,11 +578,13 @@ fn render_session_row(
                             .child(icons::icon(icons::Icon::Pin, 16., palette.secondary_ink)),
                     )
                 })
-                .child(shell::state_label(
-                    status,
-                    session_status_tone(status),
-                    palette,
-                ))
+                .when(row.waiting || row.running, |tail| {
+                    tail.child(shell::state_label(
+                        status,
+                        session_status_tone(status),
+                        palette,
+                    ))
+                })
                 .child(actions_group),
         )
 }
@@ -762,31 +767,7 @@ pub(super) fn render(inputs: LibraryInputs<'_>) -> Div {
                     .child(caps("SESSION TOOLS", palette))
                     .child(page_title("Session library", palette)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .children(narrow_pages_toggle)
-                    .child(icon_control(
-                        "pin-mode",
-                        "Edit pins",
-                        icons::Icon::Pin,
-                        Some(pin_mode),
-                        Action::PinMode,
-                    ))
-                    .child(secondary(
-                        button(
-                            "overview-workspaces".into(),
-                            "Open Workspaces".into(),
-                            None,
-                            Action::Intent(Intent::Show(Page::Workspaces)),
-                        ),
-                        palette,
-                    ))
-                    .child(new_chat),
-            ),
+            .children(narrow_pages_toggle),
     );
 
     let mut views = segmented("session-library-views", "Session library view");
@@ -821,14 +802,6 @@ pub(super) fn render(inputs: LibraryInputs<'_>) -> Div {
             Rc::new(move || {
                 let _ = tx.try_send(Action::SessionFilter(next_filter));
             }),
-        )
-        .child(
-            div()
-                .ml_1()
-                .font_family(MONO)
-                .text_size(px(11.))
-                .text_color(rgb(palette.secondary_ink))
-                .child(count.to_string()),
         );
         views = views.child(segment(option, active, palette));
     }
@@ -866,59 +839,40 @@ pub(super) fn render(inputs: LibraryInputs<'_>) -> Div {
             .flex()
             .flex_wrap()
             .items_center()
-            .justify_between()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(views)
-                    .children(scope_control),
-            )
-            .child(caps(
-                &format!(
-                    "{} loaded · {} pinned",
-                    view_items.len(),
-                    view_items.iter().filter(|row| row.pinned).count()
-                ),
-                palette,
-            )),
+            .child(views)
+            .child(new_chat),
+    );
+    let loaded = caps(
+        &format!(
+            "{} loaded · {} pinned",
+            view_items.len(),
+            view_items.iter().filter(|row| row.pinned).count()
+        ),
+        palette,
     );
 
+    let find = if actionable_revision.is_some() {
+        icon_control(
+            "search-sessions",
+            "Search Sessions",
+            icons::Icon::Search,
+            None,
+            Action::Search,
+        )
+    } else {
+        gpui_view::disabled_button("search-sessions".into(), "", "Search Sessions".into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .size(px(32.))
+            .p_0()
+            .child(icons::icon(icons::Icon::Search, 16., palette.tertiary_ink))
+    };
+    let find = search.is_some().then_some(find);
     if let Some(search) = search {
-        let find = if actionable_revision.is_some() {
-            icon_control(
-                "search-sessions",
-                "Search Sessions",
-                icons::Icon::Search,
-                None,
-                Action::Search,
-            )
-        } else {
-            gpui_view::disabled_button("search-sessions".into(), "", "Search Sessions".into())
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_none()
-                .size(px(32.))
-                .p_0()
-                .child(icons::icon(icons::Icon::Search, 16., palette.tertiary_ink))
-        };
-        main = main.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(field_frame(search, palette).max_w_full()),
-                )
-                .child(find),
-        );
+        main = main.child(field_frame(search, palette).max_w_full());
     }
 
     let mut status_filters = segmented("session-status-filters", "Session status");
@@ -949,14 +903,31 @@ pub(super) fn render(inputs: LibraryInputs<'_>) -> Div {
         );
         status_filters = status_filters.child(segment(option, active, palette));
     }
-    main = main.child(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(status_filters),
-    );
+    let more = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .children(find)
+        .child(icon_control(
+            "pin-mode",
+            "Edit pins",
+            icons::Icon::Pin,
+            Some(pin_mode),
+            Action::PinMode,
+        ))
+        .child(secondary(
+            button(
+                "overview-workspaces".into(),
+                "Open Workspaces".into(),
+                None,
+                Action::Intent(Intent::Show(Page::Workspaces)),
+            ),
+            palette,
+        ))
+        .children(scope_control)
+        .child(status_filters)
+        .child(loaded);
 
     let filtered_rows: Vec<&ui::SessionRow> = view_items
         .into_iter()
@@ -965,14 +936,7 @@ pub(super) fn render(inputs: LibraryInputs<'_>) -> Div {
         })
         .collect();
 
-    let mut list = column()
-        .id("sessions-list")
-        .gap(px(4.))
-        .rounded(px(8.))
-        .p_2()
-        .border_1()
-        .border_color(rgb(palette.divider))
-        .bg(rgb(palette.chrome));
+    let mut list = column().id("sessions-list").gap(px(4.));
 
     if filtered_rows.is_empty() {
         let empty_copy = if filter.view == LibraryView::Removed {
@@ -986,26 +950,30 @@ pub(super) fn render(inputs: LibraryInputs<'_>) -> Div {
         };
         list = list.child(div().px_3().py_2().child(hint(empty_copy, palette)));
     } else if filter.view == LibraryView::Recent && filter.status == 0 {
-        for (key, group_rows) in group_active_rows(&filtered_rows) {
+        let groups = group_active_rows(&filtered_rows);
+        let headed = groups.len() > 1;
+        for (key, group_rows) in groups {
             let group_id = format!(
                 "session-library-group-{}",
                 key.label().to_lowercase().replace(' ', "-")
             );
-            list = list.child(
-                div()
-                    .scene_probe(&group_id)
-                    .debug_selector({
-                        let group_id = group_id.clone();
-                        move || group_id.clone()
-                    })
-                    .px_3()
-                    .pt_2()
-                    .pb_1()
-                    .child(caps(
-                        &format!("{} · {}", key.label().to_uppercase(), group_rows.len()),
-                        palette,
-                    )),
-            );
+            list = list.when(headed, |list| {
+                list.child(
+                    div()
+                        .scene_probe(&group_id)
+                        .debug_selector({
+                            let group_id = group_id.clone();
+                            move || group_id.clone()
+                        })
+                        .px_3()
+                        .pt_2()
+                        .pb_1()
+                        .child(caps(
+                            &format!("{} · {}", key.label().to_uppercase(), group_rows.len()),
+                            palette,
+                        )),
+                )
+            });
             for row in group_rows {
                 list = list.child(render_session_row(
                     row,
@@ -1058,6 +1026,12 @@ pub(super) fn render(inputs: LibraryInputs<'_>) -> Div {
                 }),
         );
     }
+
+    main = main.child(settings_pages::PrefMore::new(
+        "session-library-more",
+        vec![more.into_any_element()],
+        palette,
+    ));
 
     wrap_with_rail(
         narrow,

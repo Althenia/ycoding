@@ -715,6 +715,8 @@ pub fn provider_summary(
                         requests: count(spend.requests),
                         tokens: tokens(&spend.tokens.encode())?,
                         cache_read_reported: spend.cache_read_reported,
+                        cache_write_reported: spend.cache_write_reported,
+                        cache_reported_input: spend.cache_reported_input.map(|input| input.get()),
                         cost: spend.cost.map(|cost| cost.get()),
                         cost_provenance: spend
                             .cost_provenance
@@ -757,6 +759,8 @@ pub fn provider_summary(
         continued: count(summary.continued),
         fallback: count(summary.fallback),
         cache_read_reported: summary.cache_read_reported,
+        cache_write_reported: summary.cache_write_reported,
+        cache_reported_input: summary.cache_reported_input.map(|input| input.get()),
         cost: summary.cost.map(|cost| cost.get()),
         cost_coverage: summary.cost_coverage.as_ref().map(wire_coverage),
         models,

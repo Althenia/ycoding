@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use ycoding_client::{Client, Location, Scope, voice_device::Provider};
 
 mod presentation;
-pub(crate) use presentation::panel;
+pub(crate) use presentation::{full_home, panel};
 #[cfg(test)]
 mod tests;
 
@@ -361,6 +361,8 @@ enum Item {
     Join,
     Source,
     Recent,
+    Search,
+    Past(usize),
     Mic,
     Pause,
     Ask,
@@ -431,7 +433,21 @@ pub(crate) struct State {
     notes: Value,
     speech: Editor,
     ask: Editor,
+    question: String,
+    back_to: Screen,
+    editing: Option<Edit>,
+    input: Editor,
+    filter: String,
+    only_marks: bool,
+    marks: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    export_path: Option<String>,
     link: Editor,
+    search: Editor,
+    searching: bool,
+    history: Option<Vec<Value>>,
+    past: Option<String>,
+    history_error: Option<String>,
+    last_audio: Option<String>,
     joining: Option<Value>,
     language: Option<&'static str>,
     scroll: Option<usize>,
@@ -444,6 +460,7 @@ pub(crate) struct State {
     pending: Option<Op>,
     queued: Option<Call>,
     refresh: Option<Instant>,
+    watch: Option<Instant>,
     prefixed: bool,
 }
 
@@ -453,6 +470,8 @@ enum Op {
     Current,
     Snapshot,
     Intelligence,
+    List,
+    Rename,
     Start,
     Join,
     Control,
@@ -464,7 +483,7 @@ impl Op {
     fn writes(self) -> bool {
         !matches!(
             self,
-            Self::Capabilities | Self::Current | Self::Snapshot | Self::Intelligence
+            Self::Capabilities | Self::Current | Self::Snapshot | Self::Intelligence | Self::List
         )
     }
 
@@ -473,6 +492,8 @@ impl Op {
             Self::Capabilities => "meeting.capabilities",
             Self::Current | Self::Snapshot => "meeting.snapshot",
             Self::Intelligence => "meeting.intelligence",
+            Self::List => "meeting.list",
+            Self::Rename => "meeting.rename",
             Self::Start => "meeting.start",
             Self::Join => "meeting.join",
             Self::Control => "meeting.control",
@@ -582,6 +603,34 @@ impl State {
         field(&self.room, "phase").unwrap_or("unknown")
     }
 
+    fn capture(&self) -> bool {
+        self.room["meeting_id"].is_string()
+            && field(&self.room, "mode") == Some("listen")
+            && field(&self.room, "live_provider").is_none()
+    }
+
+    pub(crate) fn home(&self) -> bool {
+        self.screen == Screen::Room && self.room["meeting_id"].is_null()
+    }
+
+    fn list(&mut self, location: &Location) {
+        let search = self.search.text();
+        if search.encode_utf16().count() > 256 {
+            self.history_error = Some("Search must be at most 256 characters".into());
+            return;
+        }
+        self.history_error = None;
+        self.request(
+            location,
+            Op::List,
+            json!({"limit": 50, "search": search.trim()}),
+        );
+    }
+
+    fn polling(&self) -> bool {
+        self.active() || (self.capture() && self.phase() == "ready")
+    }
+
     pub(crate) fn active(&self) -> bool {
         matches!(
             self.phase(),
@@ -636,7 +685,13 @@ impl State {
             segments
                 .iter()
                 .rev()
-                .take_while(|seg| field(seg, "source") != Some("gap"))
+                .take_while(|seg| {
+                    field(seg, "source") != Some("gap")
+                        && !self
+                            .last_audio
+                            .as_deref()
+                            .is_some_and(|id| field(seg, "id") == Some(id))
+                })
                 .any(|seg| {
                     matches!(
                         field(seg, "source"),
@@ -690,11 +745,12 @@ impl State {
         self.pending = Some(op);
         self.queued = Some(call);
         self.refresh = None;
+        self.watch = None;
     }
 
     fn request(&mut self, location: &Location, op: Op, mut body: Value) {
-        if !matches!(op, Op::Capabilities | Op::Start | Op::Current) {
-            if let Some(id) = field(&self.room, "meeting_id") {
+        if !matches!(op, Op::Capabilities | Op::Start | Op::Current | Op::List) {
+            if let Some(id) = self.id() {
                 body["meeting_id"] = json!(id);
             } else if op != Op::Snapshot {
                 return;
@@ -740,9 +796,15 @@ impl State {
     }
 
     fn forget_room(&mut self) {
+        let feedback = self.feedback.take();
+        self.reset_reader();
+        self.feedback = feedback;
         self.room = Value::Null;
         self.read_error = None;
         self.notes = Value::Null;
+        self.last_audio = None;
+        self.past = None;
+        self.searching = false;
         self.speech.clear();
         self.screen = Screen::Room;
         self.selected = 0;
@@ -765,8 +827,20 @@ pub(crate) fn open(app: &mut App) {
     if app.meeting.writing() {
         return;
     }
+    if app.meeting.capture() && app.meeting.phase() == "left" {
+        app.meeting.forget_room();
+    }
+    if app.meeting.past.is_some() {
+        app.meeting.notes = Value::Null;
+    }
+    app.meeting.reset_reader();
     app.meeting.selected = 0;
     app.meeting.prefixed = false;
+    app.meeting.history = None;
+    app.meeting.history_error = None;
+    app.meeting.search.clear();
+    app.meeting.searching = false;
+    app.meeting.past = None;
     app.meeting.read_error = None;
     app.meeting.speech.clear();
     app.meeting.fresh = false;
@@ -788,15 +862,21 @@ pub(crate) fn chat_label(app: &App) -> Option<String> {
         return None;
     }
     let state = &app.meeting;
-    let phase = if state.fresh {
-        terminal::safe(state.phase())
-    } else if let Some(message) = &state.feedback {
+    let phase = if let Some(message) = &state.feedback {
         terminal::safe(message)
-    } else {
+    } else if !state.fresh {
         "sync pending".into()
+    } else if matches!(state.phase(), "denied" | "failed")
+        && let Some(reason) = field(&state.room, "reason")
+    {
+        terminal::safe(&format!("{} · {reason}", state.phase()))
+    } else {
+        terminal::safe(state.phase())
     };
     let mic = if !state.fresh {
         ""
+    } else if state.paused() {
+        " · paused"
     } else if state.room["muted"] == true {
         " · muted"
     } else if state.room["speaking"] == true {
@@ -808,8 +888,23 @@ pub(crate) fn chat_label(app: &App) -> Option<String> {
 }
 
 pub(crate) fn refresh_at(app: &App) -> Option<Instant> {
-    if matches!(app.modal, Modal::Meeting) || attached(app) {
+    if app.online && (matches!(app.modal, Modal::Meeting) || attached(app)) {
         app.meeting.refresh
+    } else {
+        None
+    }
+}
+
+pub(crate) fn watch_at(app: &App) -> Option<Instant> {
+    let state = &app.meeting;
+    if app.online
+        && matches!(app.modal, Modal::Meeting)
+        && state.screen == Screen::Room
+        && state.pending.is_none()
+        && !state.polling()
+        && !state.searching
+    {
+        state.watch
     } else {
         None
     }
@@ -819,9 +914,18 @@ pub(crate) fn due(app: &mut App, now: Instant) -> Option<Job> {
     if !app.online {
         return None;
     }
+    if watch_at(app).is_some_and(|at| at <= now) {
+        app.meeting.watch = None;
+        app.meeting.request(&app.location, Op::Current, json!({}));
+    }
     if refresh_at(app).is_some_and(|at| at <= now) {
         let state = &mut app.meeting;
-        state.request(&app.location, Op::Snapshot, json!({}));
+        let op = if state.capture() {
+            Op::Current
+        } else {
+            Op::Snapshot
+        };
+        state.request(&app.location, op, json!({}));
     }
     let state = &mut app.meeting;
     let call = state.queued.take()?;
@@ -838,7 +942,56 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         return None;
     }
     let op = state.pending.take()?;
-    let value = match outcome.result {
+    if op == Op::Rename {
+        match outcome.result {
+            Ok(value)
+                if field(&value, "meeting_id") == state.id()
+                    && field(&value, "title").is_some() =>
+            {
+                if let Some(rows) = state.history.as_mut()
+                    && let Some(row) = rows
+                        .iter_mut()
+                        .find(|row| row["meeting_id"] == value["meeting_id"])
+                {
+                    row["title"] = value["title"].clone();
+                }
+                if state.room["meeting_id"] == value["meeting_id"] {
+                    state.room["title"] = value["title"].clone();
+                }
+                state.editing = None;
+                state.feedback = None;
+            }
+            Ok(_) => state.feedback = Some("Rename did not match this meeting".into()),
+            Err(error) => state.feedback = Some(error),
+        }
+        if state.polling() {
+            state.refresh = Some(Instant::now() + Duration::from_secs(2));
+        }
+        state.watch = Some(Instant::now() + Duration::from_secs(3));
+        return None;
+    }
+    if op == Op::List {
+        match outcome.result {
+            Ok(value) => {
+                let list = value.as_array().or_else(|| value["meetings"].as_array());
+                let rows = list
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| field(item, "meeting_id").is_some())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let select_first = !state.search.text().is_empty() && !rows.is_empty();
+                state.history = Some(rows);
+                if select_first {
+                    state.return_to_room(Item::Past(0));
+                }
+            }
+            Err(error) => state.history_error = Some(error),
+        }
+        state.watch = Some(Instant::now() + Duration::from_secs(3));
+        return None;
+    }
+    let mut value = match outcome.result {
         Ok(value) => {
             if !op.writes() && (op == Op::Intelligence || !state.reading()) {
                 state.read_error = None;
@@ -853,13 +1006,16 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
                 state.feedback = Some(error);
             } else {
                 state.read_error = Some(error);
-                if state.active() && matches!(op, Op::Snapshot | Op::Intelligence) {
+                if state.polling() && matches!(op, Op::Snapshot | Op::Current | Op::Intelligence) {
                     state.refresh = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
             if op == Op::Speak {
                 state.screen = Screen::Room;
                 state.selected = 0;
+            }
+            if matches!(op, Op::Snapshot | Op::Current) {
+                state.watch = Some(Instant::now() + Duration::from_secs(3));
             }
             if op.writes() || matches!(op, Op::Snapshot | Op::Current) {
                 state.fresh = false;
@@ -875,7 +1031,12 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
                     state.forget_room();
                 }
                 if op.writes() {
-                    state.request(&app.location, Op::Snapshot, json!({}));
+                    let read = if state.capture() {
+                        Op::Current
+                    } else {
+                        Op::Snapshot
+                    };
+                    state.request(&app.location, read, json!({}));
                 }
             }
             return None;
@@ -900,7 +1061,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         return None;
     }
     if op == Op::Intelligence {
-        if value["meeting_id"] != state.room["meeting_id"] {
+        if field(&value, "meeting_id") != state.id() {
             state.read_error = Some("Evidence belongs to a different meeting".into());
         } else {
             let live_translate = state.live_translate_active();
@@ -934,9 +1095,23 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         }
     } else {
         if op == Op::Current
+            && state.capture()
+            && (value["phase"] == "idle"
+                || matches!(field(&value, "phase"), Some("left" | "failed" | "denied"))
+                    && value["meeting_id"] != state.room["meeting_id"])
+        {
+            if state.phase() == "left" {
+                state.watch = Some(Instant::now() + Duration::from_secs(3));
+                return None;
+            }
+            value = state.room.clone();
+            value["phase"] = json!("left");
+            value["reason"] = Value::Null;
+            value["muted"] = json!(false);
+        }
+        if op == Op::Current
             && (value["meeting_id"] != state.room["meeting_id"]
-                || value["session_id"] != state.room["session_id"]
-                || state.room["revision"].as_u64() > value["revision"].as_u64())
+                || value["session_id"] != state.room["session_id"])
         {
             state.forget_room();
             state.feedback = None;
@@ -948,6 +1123,10 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
                 || state.room["revision"].as_u64() > value["revision"].as_u64())
         {
             state.feedback = Some("Room changed · refresh Meetings".into());
+            state.watch = Some(Instant::now() + Duration::from_secs(3));
+            if state.polling() {
+                state.refresh = Some(Instant::now() + Duration::from_secs(2));
+            }
             state.fresh = false;
             if state.screen == Screen::Review {
                 state.screen = Screen::Speech;
@@ -979,14 +1158,40 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         state.link.clear();
     }
     if op == Op::Start {
+        state.reset_reader();
+        state.past = None;
+        state.last_audio = None;
         state.notes = Value::Null;
         state.screen = Screen::Room;
         state.selected = 0;
     }
-    if state.active() {
+    if state.paused() || state.is_disconnected() {
+        state.last_audio = state.notes["segments"]
+            .as_array()
+            .and_then(|segments| segments.last())
+            .and_then(|seg| field(seg, "id"))
+            .map(str::to_owned);
+    }
+    if state.polling() {
         state.refresh = Some(Instant::now() + Duration::from_secs(2));
     }
-    if matches!(op, Op::Snapshot | Op::Current) && visible && state.reading() {
+    state.watch = Some(Instant::now() + Duration::from_secs(3));
+    if visible && state.capture() && state.phase() == "left" && op != Op::Intelligence {
+        state.screen = Screen::Notes;
+        state.scroll = Some(0);
+        state.request(&app.location, Op::Intelligence, json!({}));
+    } else if visible
+        && state.home()
+        && op == Op::Current
+        && state.history.is_none()
+        && state.history_error.is_none()
+        && app.capabilities.meeting_ready()
+    {
+        state.list(&app.location);
+    } else if matches!(op, Op::Snapshot | Op::Current)
+        && visible
+        && (state.reading() || matches!(state.screen, Screen::Activity | Screen::Ask))
+    {
         state.request(&app.location, Op::Intelligence, json!({}));
     }
     if op == Op::Start
@@ -1004,8 +1209,10 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
 pub(crate) enum Next {
     None,
     Chat(String),
-    Ask(String),
+    Copy(String),
+    Export(&'static str, String),
     Recaps,
+    Defaults,
 }
 
 fn start_body(model: Option<Value>) -> Value {
@@ -1044,13 +1251,219 @@ fn join_link(app: &mut App) {
     }
 }
 
-/// The question was admitted to the private chat.
-pub(crate) fn asked(app: &mut App, sent: bool) {
-    if sent {
-        app.meeting.ask.clear();
-        app.meeting.feedback = Some("Question sent to the private chat".into());
-    } else {
-        app.meeting.feedback = Some("Not sent · open the private chat".into());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    Find,
+    Rename,
+    Export,
+}
+
+impl State {
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.past
+            .as_deref()
+            .or_else(|| field(&self.room, "meeting_id"))
+    }
+
+    fn title(&self) -> &str {
+        self.past
+            .as_ref()
+            .and_then(|id| {
+                self.history
+                    .as_deref()?
+                    .iter()
+                    .find(|item| field(item, "meeting_id") == Some(id.as_str()))
+            })
+            .and_then(|item| field(item, "title"))
+            .or_else(|| field(&self.room, "title"))
+            .unwrap_or("Meeting")
+    }
+
+    fn reset_reader(&mut self) {
+        self.ask.clear();
+        self.question.clear();
+        self.editing = None;
+        self.input.clear();
+        self.filter.clear();
+        self.only_marks = false;
+        self.export_path = None;
+        self.feedback = None;
+    }
+
+    fn segments(&self) -> &[Value] {
+        if self.id() != field(&self.notes, "meeting_id") {
+            return &[];
+        }
+        self.notes["segments"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn marked(&self, segment: &Value) -> bool {
+        self.id()
+            .and_then(|id| self.marks.get(id))
+            .is_some_and(|marks| field(segment, "id").is_some_and(|key| marks.contains(key)))
+    }
+
+    fn matches_segment(&self, segment: &Value) -> bool {
+        (!self.only_marks || self.marked(segment))
+            && (self.filter.is_empty()
+                || ["text", "original_text", "translated_text"]
+                    .iter()
+                    .any(|key| {
+                        field(segment, key)
+                            .is_some_and(|text| text.to_lowercase().contains(&self.filter))
+                    }))
+    }
+
+    fn evidence(&self) -> Vec<usize> {
+        let query = self.question.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let ignored = "the and for with that this from about our your who what when where why how did does are was were will have has had can not into out any all";
+        let terms = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| {
+                s.chars().count() >= 3 && !ignored.split_whitespace().any(|stop| stop == *s)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut best = 0;
+        let mut found = Vec::new();
+        for (i, seg) in self.segments().iter().enumerate() {
+            if !matches!(
+                field(seg, "source"),
+                Some("chat" | "remote" | "microphone" | "system")
+            ) || field(seg, "id").is_none()
+            {
+                continue;
+            }
+            let text = field(seg, "text").unwrap_or_default().to_lowercase();
+            let score = if text.contains(&query) {
+                terms.len() + 1
+            } else {
+                terms.iter().filter(|term| text.contains(**term)).count()
+            };
+            if score > best {
+                best = score;
+                found.clear();
+            }
+            if best > 0 && score == best && found.len() < 5 {
+                found.push(i);
+            }
+        }
+        found
+    }
+
+    fn open_evidence(&mut self, index: usize, size: (usize, usize)) {
+        self.filter.clear();
+        self.only_marks = false;
+        self.transcript_view = TranscriptView::Both;
+        self.screen = Screen::Transcript;
+        self.scroll = Some(presentation::segment_position(self, index, size));
+    }
+
+    fn export(&self, transcript: bool) -> String {
+        let mut lines = vec![self.title().to_owned(), String::new()];
+        if transcript {
+            for item in self.segments() {
+                lines.push(presentation::segment_meta_parts(item).join(" · "));
+                if let Some(text) = field(item, "text") {
+                    lines.push(text.to_owned());
+                }
+                for key in ["original_text", "translated_text"] {
+                    if let Some(extra) = field(item, key)
+                        && Some(extra) != field(item, "text")
+                    {
+                        lines.push(extra.to_owned());
+                    }
+                }
+                lines.push(String::new());
+            }
+        } else {
+            for key in ["summary", "plan"] {
+                if let Some(text) = field(&self.notes, key) {
+                    lines.push(text.to_owned());
+                }
+            }
+            for (key, heading) in [("findings", "Findings"), ("proposals", "Next steps")] {
+                if let Some(items) = self.notes[key].as_array().filter(|items| !items.is_empty()) {
+                    lines.push(format!("\n{heading}"));
+                    for item in items {
+                        if let Some(text) = field(item, "text") {
+                            lines.push(format!(
+                                "{} · {text}",
+                                field(item, "status").unwrap_or("open")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn editing_key(&mut self, place: &Location, key: Key) -> Next {
+        let Some(edit) = self.editing else {
+            return Next::None;
+        };
+        if matches!(key, Key::Escape | Key::Ctrl('c')) {
+            self.editing = None;
+            self.feedback = None;
+            return Next::None;
+        }
+        if edit == Edit::Export {
+            let transcript = match key {
+                Key::Char('1') => false,
+                Key::Char('2') => true,
+                _ => return Next::None,
+            };
+            self.editing = None;
+            let text = self.export(transcript);
+            if text.trim() == self.title().trim() {
+                self.feedback = Some("No retained text to export".into());
+                return Next::None;
+            }
+            let kind = if transcript {
+                "meeting-transcript"
+            } else {
+                "meeting-summary"
+            };
+            return Next::Export(kind, text);
+        }
+        if key != Key::Enter {
+            self.input.edit(key);
+            return Next::None;
+        }
+        let value = self.input.text();
+        let text = value.trim();
+        if edit == Edit::Rename {
+            if text.is_empty() || text.encode_utf16().count() > 256 || terminal::safe(text) != text
+            {
+                self.feedback = Some("Enter 1–256 characters without controls".into());
+            } else {
+                self.request(place, Op::Rename, json!({"title":text}));
+            }
+        } else {
+            self.filter = text.to_lowercase();
+            self.scroll = Some(0);
+            self.editing = None;
+        }
+        Next::None
+    }
+
+    pub(crate) fn export_done(&mut self, id: &str, result: std::io::Result<String>) {
+        if self.id() != Some(id) {
+            return;
+        }
+        self.feedback = Some(match result {
+            Ok(path) => {
+                self.export_path = Some(path.clone());
+                format!("Saved · x Copy path · {path}")
+            }
+            Err(error) => format!("Export failed: {error}"),
+        });
     }
 }
 
@@ -1058,8 +1471,14 @@ fn toggle_pause(app: &mut App) {
     let state = &mut app.meeting;
     if !app.online || !state.fresh {
         state.feedback = Some("Refresh Meetings before using this control".into());
-    } else if state.active() && state.phase() != "leaving" {
-        let action = if state.paused() { "resume" } else { "pause" };
+    } else if state.polling() && state.phase() != "leaving" {
+        let action = if state.capture() && state.is_disconnected() {
+            "retry"
+        } else if state.paused() {
+            "resume"
+        } else {
+            "pause"
+        };
         state.request(&app.location, Op::Control, json!({"action":action}));
     }
 }
@@ -1081,12 +1500,13 @@ fn activate(app: &mut App, item: Item) -> Next {
             return Next::None;
         }
         Item::Ask => {
-            if attached(app) {
-                app.meeting.screen = Screen::Ask;
-                return Next::None;
-            }
-            return field(&app.meeting.room, "session_id")
-                .map_or(Next::None, |id| Next::Chat(id.to_owned()));
+            let state = &mut app.meeting;
+            state.back_to = state.screen;
+            state.screen = Screen::Ask;
+            state.question.clear();
+            state.ask.clear();
+            state.request(&app.location, Op::Intelligence, json!({}));
+            return Next::None;
         }
         Item::Pause => {
             toggle_pause(app);
@@ -1105,8 +1525,29 @@ fn activate(app: &mut App, item: Item) -> Next {
     let ready = state.phase() == "ready";
     match item {
         Item::Recent => return Next::Recaps,
+        Item::Search => {
+            state.searching = true;
+            state.search.select_all();
+        }
+        Item::Past(index) => {
+            if let Some(id) = state
+                .history
+                .as_ref()
+                .and_then(|rows| rows.get(index))
+                .and_then(|row| field(row, "meeting_id"))
+            {
+                state.past = Some(id.to_owned());
+                state.reset_reader();
+                state.notes = Value::Null;
+                state.screen = Screen::Notes;
+                state.scroll = Some(0);
+                state.request(place, Op::Intelligence, json!({}));
+            }
+        }
         Item::Refresh => {
             state.feedback = None;
+            state.history_error = None;
+            state.history = None;
             state.request(place, Op::Current, json!({}));
         }
         Item::Chat => {
@@ -1117,6 +1558,7 @@ fn activate(app: &mut App, item: Item) -> Next {
         Item::Activity => {
             state.screen = Screen::Activity;
             state.scroll = Some(0);
+            state.request(place, Op::Intelligence, json!({}));
         }
         Item::Transcript | Item::Notes => {
             state.screen = if item == Item::Transcript {
@@ -1212,6 +1654,38 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     ) {
         return Next::None;
     }
+    if app.meeting.editing.is_some() {
+        return app.meeting.editing_key(&app.location, key);
+    }
+    if app.meeting.home() {
+        let state = &mut app.meeting;
+        if state.searching {
+            match key {
+                Key::Escape | Key::Ctrl('c') => {
+                    state.searching = false;
+                    state.search.clear();
+                    state.list(&app.location);
+                }
+                Key::Enter => {
+                    state.list(&app.location);
+                    state.searching = state.history_error.is_some();
+                }
+                _ => state.search.edit(key),
+            }
+            return Next::None;
+        }
+        if key == Key::Char('/') {
+            return activate(app, Item::Search);
+        }
+        if let Key::Click { row, col } = key
+            && presentation::full_home(size)
+        {
+            if let Some(item) = presentation::home_hit(app, size, row, col) {
+                return activate(app, item);
+            }
+            return Next::None;
+        }
+    }
     let prefixed = std::mem::take(&mut app.meeting.prefixed);
     if !prefixed && app.keymap.select_uses_leader() && app.keymap.leader(&key) {
         app.meeting.prefixed = true;
@@ -1228,6 +1702,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         {
             back = true;
         } else if let Some((_, index)) = view.options.iter().find(|(y, _)| row == p.y + y) {
+            if app.meeting.screen == Screen::Ask {
+                app.meeting.open_evidence(*index, size);
+                return Next::None;
+            }
             app.meeting.selected = *index;
             action = Some(Submit);
         } else {
@@ -1238,6 +1716,28 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     }
     let state = &mut app.meeting;
     if back {
+        if state.screen == Screen::Ask && state.back_to != Screen::Room {
+            state.screen = state.back_to;
+            return Next::None;
+        }
+        if state.capture() && state.phase() == "left" && state.reading() {
+            state.forget_room();
+            state.history = None;
+            state.search.clear();
+            state.list(&app.location);
+            return Next::None;
+        }
+        if state.past.take().is_some() {
+            state.reset_reader();
+            state.screen = Screen::Room;
+            state.notes = Value::Null;
+            state.read_error = None;
+            state.serial = state.serial.wrapping_add(1);
+            state.pending = None;
+            state.queued = None;
+            state.watch = Some(Instant::now() + Duration::from_secs(3));
+            return Next::None;
+        }
         match state.screen {
             Screen::Review => state.screen = Screen::Speech,
             Screen::Transcript => state.return_to_room(Item::Transcript),
@@ -1258,12 +1758,69 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         if matches!(action, Some(Submit)) {
             let text = state.ask.text();
             if !text.trim().is_empty() {
-                return Next::Ask(text);
+                state.question = text;
+                state.ask.clear();
+            } else if let Some(index) = state.evidence().first() {
+                state.open_evidence(*index, size);
             }
         } else {
             state.ask.edit(key);
         }
         return Next::None;
+    }
+    if state.reading() {
+        match key {
+            Key::Char('?') => return activate(app, Item::Ask),
+            Key::Char('s') if state.polling() => return activate(app, Item::Leave),
+            Key::Char('r') if app.online => {
+                let title = state.title().to_owned();
+                state.input.clear();
+                state.input.insert(&title);
+                state.input.select_all();
+                state.editing = Some(Edit::Rename);
+                state.feedback = None;
+                return Next::None;
+            }
+            Key::Char('y') => {
+                if let Some(summary) = field(&state.notes, "summary") {
+                    return Next::Copy(summary.to_owned());
+                }
+                state.feedback = Some("No summary yet".into());
+                return Next::None;
+            }
+            Key::Char('x') if state.export_path.is_some() => {
+                return Next::Copy(state.export_path.clone().unwrap());
+            }
+            Key::Char('e') => {
+                state.editing = Some(Edit::Export);
+                state.feedback = None;
+                return Next::None;
+            }
+            Key::Char('/') => {
+                state.input.clear();
+                state.input.insert(&state.filter);
+                state.input.select_all();
+                state.editing = Some(Edit::Find);
+                state.screen = Screen::Transcript;
+                return Next::None;
+            }
+            Key::Char('B') => {
+                state.only_marks = !state.only_marks;
+                state.screen = Screen::Transcript;
+                state.scroll = Some(0);
+                return Next::None;
+            }
+            Key::Char('b') if state.screen == Screen::Transcript => {
+                if let Some((meeting, id)) = presentation::visible_segment(state, size) {
+                    let marks = state.marks.entry(meeting).or_default();
+                    if !marks.remove(&id) {
+                        marks.insert(id);
+                    }
+                }
+                return Next::None;
+            }
+            _ => {}
+        }
     }
     if state.reading() && matches!(key, Key::Left | Key::Right) {
         const TABS: [Screen; 3] = [Screen::Transcript, Screen::Notes, Screen::Actions];
@@ -1316,6 +1873,16 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             state.scroll = None;
             return Next::None;
         }
+        if state.screen == Screen::Transcript && presentation::ended_without_speech(state) {
+            match key {
+                Key::Char('n') => {
+                    state.return_to_room(Item::Start);
+                    return Next::None;
+                }
+                Key::Char('a') => return Next::Defaults,
+                _ => {}
+            }
+        }
         let review = state.screen == Screen::Review;
         if review && state.review_size != size {
             state.review_size = size;
@@ -1324,8 +1891,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             state.feedback = Some("Size changed · review from the start".into());
             return Next::None;
         }
-        state.scroll_width =
-            crate::dialog::bounded_width(size.0, crate::dialog::PANEL_WIDTH).saturating_sub(6);
+        state.scroll_width = presentation::reader_width(size);
         let (page, max) = presentation::range(app, size);
         let state = &mut app.meeting;
         let top = state.scroll.unwrap_or(max).min(max);
@@ -1389,6 +1955,12 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     let item = items[state.selected];
     match action {
         Some(Submit) => return activate(app, item),
+        _ if state.home() && matches!(key, Key::Right | Key::Tab) => {
+            state.selected = (state.selected + 1) % items.len()
+        }
+        _ if state.home() && matches!(key, Key::Left | Key::BackTab) => {
+            state.selected = state.selected.checked_sub(1).unwrap_or(last)
+        }
         Some(Down) => state.selected = (state.selected + 1) % items.len(),
         Some(Previous) => state.selected = state.selected.checked_sub(1).unwrap_or(last),
         Some(PageUp) => state.selected = state.selected.saturating_sub(8),

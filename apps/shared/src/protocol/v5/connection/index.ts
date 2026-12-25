@@ -86,6 +86,8 @@ export type Options = {
   tracks?: boolean
   /** A remote client offers, and a relay acknowledges, early terminal settlement of a started relay transfer. */
   transferAbort?: boolean
+  /** The contract digest a relay reports when it answers a hello; its own when not given. */
+  contractDigest?: () => string
 }
 
 type CloseDetail = { reason?: string; deadline?: "handshake" | "heartbeat" | "delivery" }
@@ -194,6 +196,8 @@ export type ConnectionSnapshot = {
   started: boolean
   tracks?: boolean
   transferAbort?: true
+  peerContract?: string
+  reportedContract?: string
   ledgers: LedgerState[]
   trackLedgers?: TrackLedgerState[]
   trackRotations?: (string | undefined)[]
@@ -245,7 +249,8 @@ export class Connection {
   private notifications: Decision[] = []
   private tracksEnabled: boolean
   private transferAbortNegotiated = false
-  private matchingContract = false
+  private peerContract?: string
+  private reportedContract?: string
   private ledgers: Map<LedgerClass, Ledger>
   private trackLedgers = new Map<string, TrackState>()
   private dynamicSendBytes = 0
@@ -353,7 +358,17 @@ export class Connection {
 
   /** True once the peer handshake reported the same contract digest. */
   get hasMatchingContract() {
-    return this.matchingContract
+    return this.peerContract === CONTRACT_DIGEST
+  }
+
+  /** The contract digest the peer reported in its handshake. */
+  get peerContractDigest() {
+    return this.peerContract
+  }
+
+  /** The contract digest this relay reported when it answered the peer's hello. */
+  get reportedContractDigest() {
+    return this.reportedContract
   }
 
   /** The bytes already queued for an open outgoing transfer, or undefined when none is open. */
@@ -992,6 +1007,7 @@ export class Connection {
       this.sourceEpoch = this.options.sourceEpoch!
       this.transferAbortNegotiated =
         this.acknowledgesTransferAbort && frame.body.value.capabilities?.transferAbort === true
+      this.reportedContract = this.options.contractDigest?.() ?? CONTRACT_DIGEST
       const ready = create(FrameSchema, {
         revision: 5,
         connectionEpoch: this.epoch,
@@ -999,7 +1015,7 @@ export class Connection {
           case: "ready",
           value: create(ReadySchema, {
             revision: 5,
-            contractDigest: digest(),
+            contractDigest: digest(this.reportedContract),
             role: this.options.role,
             receiveWindows: this.windows(),
             connectionEpoch: this.epoch,
@@ -1022,7 +1038,7 @@ export class Connection {
       })
       this.phase = "confirm"
       this.deadline = now + this.budgets.handshakeTimeoutMs
-      this.matchingContract = hex(body.contractDigest) === CONTRACT_DIGEST
+      this.peerContract = hex(body.contractDigest)
       logDigestMismatch(body.contractDigest)
       return []
     }
@@ -1041,7 +1057,7 @@ export class Connection {
     this.sourceEpoch = frame.body.value.sourceEpoch
     this.phase = "established"
     this.deadline = Infinity
-    this.matchingContract = hex(body.contractDigest) === CONTRACT_DIGEST
+    this.peerContract = hex(body.contractDigest)
     logDigestMismatch(body.contractDigest)
     const generated = this.ping(now)
     return [...generated, { type: "ready", epoch: this.epoch, sourceEpoch: this.sourceEpoch }]
@@ -1718,6 +1734,8 @@ export class Connection {
       started: this.started,
       ...(this.tracksEnabled ? { tracks: true } : {}),
       ...(this.transferAbortNegotiated ? { transferAbort: true as const } : {}),
+      ...(this.peerContract === undefined ? {} : { peerContract: this.peerContract }),
+      ...(this.reportedContract === undefined ? {} : { reportedContract: this.reportedContract }),
       ledgers: [...this.ledgers.values()].map((ledger) => ({
         kind: ledger.kind,
         window: ledger.window,
@@ -1776,6 +1794,8 @@ export class Connection {
     this.started = snapshot.started
     this.tracksEnabled = Boolean(this.options.tracks ?? snapshot.tracks)
     this.transferAbortNegotiated = snapshot.transferAbort === true
+    this.peerContract = snapshot.peerContract
+    this.reportedContract = snapshot.reportedContract
     this.readyHanded = true
     this.helloHanded = true
     for (const state of snapshot.ledgers) {
@@ -3447,8 +3467,8 @@ export class Connection {
   }
 }
 
-function digest() {
-  return Uint8Array.from(CONTRACT_DIGEST.match(/../g)!, (byte) => Number.parseInt(byte, 16))
+function digest(contract: string = CONTRACT_DIGEST) {
+  return Uint8Array.from(contract.match(/../g)!, (byte) => Number.parseInt(byte, 16))
 }
 
 function hex(bytes: Uint8Array) {

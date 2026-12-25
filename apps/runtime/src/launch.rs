@@ -754,6 +754,10 @@ pub fn configure(
     let kept = count(|action| matches!(action, Action::Kept(_)));
     let changed = report.changes.len() - kept;
     let directory = directory.display();
+    let saved_edits = report
+        .saved_edits
+        .as_deref()
+        .map(|edits| format!("Your edited files were saved in {}", edits.display()));
     if operation == ConfigOperation::Restore {
         let restored = count(|action| matches!(action, Action::Restored));
         let removed = count(|action| matches!(action, Action::Removed));
@@ -766,12 +770,7 @@ pub fn configure(
                 backup.display()
             )
         });
-        if let Some(edits) = &report.saved_edits {
-            lines.push(format!(
-                "Your edited files were saved in {}",
-                edits.display()
-            ));
-        }
+        lines.extend(saved_edits);
         return Ok((lines.join("\n"), EXIT_OK));
     }
     if changed == 0 {
@@ -792,6 +791,7 @@ pub fn configure(
         lines.push(format!("Previous files: {}", backup.display()));
         lines.push("Undo with: ycoding config restore".into());
     }
+    lines.extend(saved_edits);
     Ok((lines.join("\n"), EXIT_OK))
 }
 

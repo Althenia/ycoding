@@ -3,15 +3,14 @@ use super::{
     prompt_cache::{canonical_json, sha256},
     store::Service,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Bound,
-};
+use crate::skip;
+use std::collections::{BTreeMap, BTreeSet};
 use ycoding_schema::{JsonValue, LosslessString, session, session_message};
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, Write,
+    Error, KeyPart, Write,
     resources::{StateBlob, StateBlobTable, StateLink, StateLinkTable, capture_state},
     session::{ContextStateTable, Document},
+    tuple_key,
 };
 
 pub struct Capture {
@@ -80,30 +79,18 @@ impl Service {
         messages: &BTreeSet<LosslessString>,
     ) -> Result<BTreeMap<String, JsonValue>, Error> {
         let snapshot = self.client.snapshot()?;
-        let prefix = key(session.as_lossless());
         let mut states = BTreeMap::new();
-        let mut after = None;
-        loop {
-            let page = snapshot.index_range::<StateLinkTable>(
-                "session_provider_state_link_revision_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: after.as_ref(),
-                    limit: 128,
-                },
+        for message in messages {
+            let links = skip::primary_all::<StateLinkTable>(
+                &snapshot,
+                &tuple_key(&[
+                    KeyPart::String(session.as_lossless()),
+                    KeyPart::String(message),
+                ]),
+                "provider state",
             )?;
-            let Some(last) = page.last() else {
-                return Ok(states);
-            };
-            after = Some(last.cursor.clone());
-            for link in page.into_iter().map(|entry| entry.record) {
-                if link.provider != *provider
-                    || link.model_id != *model_id
-                    || !messages.contains(&link.message_id)
-                {
+            for link in links {
+                if link.provider != *provider || link.model_id != *model_id {
                     continue;
                 }
                 let Some(blob) = snapshot.get::<StateBlobTable>(&key(&link.blob_digest))? else {
@@ -121,6 +108,7 @@ impl Service {
                 }
             }
         }
+        Ok(states)
     }
 }
 

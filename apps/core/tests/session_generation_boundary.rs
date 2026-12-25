@@ -33,6 +33,10 @@ fn id(value: &str) -> session::Id {
     session::Id::new(value).unwrap()
 }
 
+fn names(values: &[&str]) -> std::collections::BTreeSet<ycoding_schema::LosslessString> {
+    values.iter().map(|value| (*value).into()).collect()
+}
+
 fn message_id(value: &str) -> session_message::Id {
     session_message::Id::new(value).unwrap()
 }
@@ -131,6 +135,7 @@ impl<'a> Step<'a> {
             continuation: "full".into(),
             usage_reported: Some(1),
             cache_read_reported: None,
+            cache_write_reported: None,
             timing: self
                 .timing
                 .as_deref()
@@ -317,7 +322,10 @@ fn final_review_provider_accounts_never_mix_atomic_request_deletions() {
     });
     let sessions = Service::new(store.client());
     let owner = id("ses_one");
-    let both = sessions.provider_accounts(&owner, "synthetic-a").unwrap();
+    let asked = names(&["msg_ses_one_a", "msg_ses_one_b"]);
+    let both = sessions
+        .provider_accounts(&owner, "synthetic-a", &asked)
+        .unwrap();
     assert_eq!(
         both,
         ["msg_ses_one_a".into(), "msg_ses_one_b".into()].into()
@@ -336,7 +344,7 @@ fn final_review_provider_accounts_never_mix_atomic_request_deletions() {
         })
         .unwrap();
     observed.recv_timeout(Duration::from_secs(5)).unwrap();
-    let during = sessions.provider_accounts(&owner, "synthetic-a");
+    let during = sessions.provider_accounts(&owner, "synthetic-a", &asked);
     release.send(()).unwrap();
     deleted.wait().unwrap();
     let during = during.unwrap();
@@ -346,14 +354,14 @@ fn final_review_provider_accounts_never_mix_atomic_request_deletions() {
     );
     assert!(
         sessions
-            .provider_accounts(&owner, "synthetic-a")
+            .provider_accounts(&owner, "synthetic-a", &asked)
             .unwrap()
             .is_empty()
     );
 }
 
 #[test]
-fn isolation_provider_accounts_cold_and_after_overflow_skip_unrelated_requests() {
+fn provider_accounts_read_one_row_for_each_asked_message_at_any_request_count() {
     use ycoding_store::TableSpec;
 
     let store = support::store();
@@ -377,16 +385,15 @@ fn isolation_provider_accounts_cold_and_after_overflow_skip_unrelated_requests()
     };
     seed(1, 257);
     let owner_service = Service::new(store.client());
+    let asked = names(&["msg_ses_one_match", "msg_ses_one_unknown"]);
     let reads = store.read_statement(usize::MAX);
     let reader = Service::new(reads.client().clone());
-    let query = || reader.provider_accounts(&owner, "match").unwrap();
+    let query = || reader.provider_accounts(&owner, "match", &asked).unwrap();
     let expected = std::collections::BTreeSet::from([ycoding_schema::LosslessString::from(
         "msg_ses_one_match",
     )]);
     assert_eq!(query(), expected);
     let cold = reads.usage();
-    assert_eq!(query(), expected);
-    assert_eq!(reads.usage(), cold);
     seed(258, 386);
     assert_eq!(query(), expected);
     let after = reads.usage();
@@ -399,7 +406,7 @@ fn isolation_provider_accounts_cold_and_after_overflow_skip_unrelated_requests()
             .unwrap();
         assert_eq!(
             owner_service
-                .provider_accounts(&owner, "match")
+                .provider_accounts(&owner, "match", &asked)
                 .unwrap()
                 .is_empty(),
             n == 386
@@ -410,7 +417,12 @@ fn isolation_provider_accounts_cold_and_after_overflow_skip_unrelated_requests()
         !after.tables.contains_key(RequestTable::NAME),
         "account lookup decoded provider request history"
     );
-    assert!(after.work <= 16, "unrelated request work: {after:?}");
+    assert_eq!(
+        after.work,
+        2 * cold.work,
+        "unrelated request work: {after:?}"
+    );
+    assert!(cold.work <= 4, "unrelated request work: {cold:?}");
 }
 
 #[test]
@@ -420,6 +432,7 @@ fn review_cqrs_provider_account_updates_do_not_rescan_previous_steps() {
     let store = support::store();
     let sessions = Service::new(store.client());
     let owner = id("ses_one");
+    let asked = names(&["msg_ses_one_old", "msg_ses_one_new"]);
     store
         .submit(|tx| {
             for ordinal in 1..=128 {
@@ -432,7 +445,9 @@ fn review_cqrs_provider_account_updates_do_not_rescan_previous_steps() {
         .unwrap()
         .wait()
         .unwrap();
-    let previous = sessions.provider_accounts(&owner, "synthetic-a").unwrap();
+    let previous = sessions
+        .provider_accounts(&owner, "synthetic-a", &asked)
+        .unwrap();
     assert_eq!(previous, ["msg_ses_one_old".into()].into());
     let read = store.read_statement(32);
     let bounded = Service::new(read.client().clone());
@@ -444,7 +459,7 @@ fn review_cqrs_provider_account_updates_do_not_rescan_previous_steps() {
         .unwrap()
         .wait()
         .unwrap();
-    let current = bounded.provider_accounts(&owner, "synthetic-a");
+    let current = bounded.provider_accounts(&owner, "synthetic-a", &asked);
     assert_eq!(
         current.expect("one Step rescanned the owner's request history"),
         ["msg_ses_one_old".into(), "msg_ses_one_new".into()].into()
@@ -463,18 +478,22 @@ fn review_cqrs_provider_account_updates_do_not_rescan_previous_steps() {
         .wait()
         .unwrap();
     assert_eq!(
-        bounded.provider_accounts(&owner, "synthetic-a").unwrap(),
+        bounded
+            .provider_accounts(&owner, "synthetic-a", &asked)
+            .unwrap(),
         previous
     );
     assert_eq!(
-        bounded.provider_accounts(&owner, "synthetic-b").unwrap(),
+        bounded
+            .provider_accounts(&owner, "synthetic-b", &asked)
+            .unwrap(),
         ["msg_ses_one_new".into()].into()
     );
     assert!(read.usage().work <= 32);
 }
 
 #[test]
-fn cqrs_provider_accounts_share_a_session_fill_and_follow_request_moves() {
+fn provider_accounts_follow_requests_that_move_or_go() {
     use ycoding_store::TableSpec;
 
     let store = support::store();
@@ -487,20 +506,13 @@ fn cqrs_provider_accounts_share_a_session_fill_and_follow_request_moves() {
         .unwrap()
         .wait()
         .unwrap();
-    let accounts = |owner: &str, digest: &str| service.provider_accounts(&id(owner), digest);
+    let asked = names(&["msg_ses_one_a0"]);
+    let accounts =
+        |owner: &str, digest: &str| service.provider_accounts(&id(owner), digest, &asked);
     let first = accounts("ses_one", "synthetic-a").unwrap();
     assert_eq!(first, ["msg_ses_one_a0".into()].into());
     assert!(accounts("ses_two", "synthetic-a").unwrap().is_empty());
-    let pins = std::iter::repeat_with(|| store.snapshot())
-        .map_while(Result::ok)
-        .collect::<Vec<_>>();
-    let other_digest = accounts("ses_one", "synthetic-b");
-    drop(pins);
-    assert!(
-        other_digest
-            .expect("digest triggered another collection scan")
-            .is_empty()
-    );
+    assert!(accounts("ses_one", "synthetic-b").unwrap().is_empty());
     let moved = key.clone();
     store
         .submit(move |tx| {

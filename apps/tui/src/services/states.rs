@@ -249,7 +249,7 @@ impl Gallery {
                 self.buttons_page(width, &mut lines);
                 None
             }
-            1 => self.inputs_page(width, &mut lines),
+            1 => self.inputs_page(width, height >= 32, &mut lines),
             2 => {
                 self.loading_page(width, &mut lines);
                 None
@@ -316,7 +316,17 @@ impl Gallery {
         ));
     }
 
-    fn inputs_page(&self, width: usize, lines: &mut Vec<Line>) -> Option<(usize, usize)> {
+    fn inputs_page(
+        &self,
+        width: usize,
+        tall: bool,
+        lines: &mut Vec<Line>,
+    ) -> Option<(usize, usize)> {
+        let gap = |lines: &mut Vec<Line>| {
+            if tall {
+                lines.push(row(width, Vec::new()));
+            }
+        };
         let wide = width.saturating_sub(4);
         let mark = |index: usize| if self.focus == index { "› " } else { "  " };
         let label = |lines: &mut Vec<Line>, text: String| {
@@ -351,7 +361,7 @@ impl Gallery {
                 lines.push(row(
                     width,
                     vec![(
-                        2,
+                        4,
                         "Enter a full email address".into(),
                         style(ERROR, PANEL, false),
                     )],
@@ -370,6 +380,7 @@ impl Gallery {
                 style(LABEL, PANEL, false),
             )]],
         ));
+        gap(lines);
         lines.push(row(
             width,
             vec![
@@ -381,6 +392,7 @@ impl Gallery {
                 ),
             ],
         ));
+        gap(lines);
         lines.push(row(
             width,
             vec![
@@ -396,8 +408,9 @@ impl Gallery {
                 ),
             ],
         ));
-        let mut tabs: Cells = vec![(2, mark(4).into(), style(TEXT, PANEL, false))];
-        let mut column = 4;
+        gap(lines);
+        let mut tabs: Cells = vec![(2, mark(4).trim_end().into(), style(TEXT, PANEL, false))];
+        let mut column = 3;
         for (index, name) in TABS.iter().enumerate() {
             let text = format!(" {name} ");
             let next = column + terminal::cell_width(&text) + 1;
@@ -410,6 +423,7 @@ impl Gallery {
             column = next;
         }
         lines.push(row(width, tabs));
+        gap(lines);
         label(lines, format!("{}Volume · {}%", mark(5), self.volume()));
         let track = wide.saturating_sub(4);
         let knob = self.volume() * track.saturating_sub(1) / 100;
@@ -747,5 +761,25 @@ mod tests {
         press(&mut gallery, &mut app, &[Key::Escape]);
         assert!(!shown(&gallery).contains("esc closes"));
         assert!(!gallery.key(&mut app, Key::Escape));
+    }
+
+    #[test]
+    fn a_tall_inputs_page_separates_its_rows_and_aligns_their_labels() {
+        let gallery = Gallery::new();
+        let mut lines = Vec::new();
+        gallery.inputs_page(100, true, &mut lines);
+        let text = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>();
+        let at = |needle: &str| {
+            text.iter()
+                .position(|line| line.contains(needle))
+                .expect(needle)
+        };
+        let column = |needle: &str| text[at(needle)].find(needle);
+        assert_eq!(at("Save changes") - at("View"), 2);
+        assert_eq!(column("View"), column("Save changes"));
+        assert_eq!(column("View"), column("Board"));
     }
 }

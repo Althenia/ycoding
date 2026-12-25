@@ -420,7 +420,8 @@ describe("Projects", () => {
       await page.evaluate(`document.querySelector('[aria-label="Swarm Board"] summary').click()`)
       const board = `document.querySelector('[aria-label="Swarm Board"] .swarm-board')`
       await until(page, `${board}?.textContent.includes('Release task 0')`)
-      const toggle = `${board}.querySelector('[aria-label="Tasks"] .swarm-board__disclosure')`
+      await page.evaluate(`${board}.querySelector('.swarm-board__more > summary').click()`)
+      const toggle = `${board}.querySelector('[aria-label="Task details"] .swarm-board__disclosure')`
       const tasks = `document.getElementById(${toggle}.getAttribute('aria-controls'))`
       await page.evaluate(`${toggle}.focus()`)
       await page.pressKey("Enter", "Enter", 13, "\r")
@@ -770,11 +771,7 @@ describe("Projects", () => {
   test("live counts include the Master everywhere while the concurrency meter counts members only", async () => {
     const page = await open()
     try {
-      await openProjectHome(page)
-      await click(page, "Execution")
-      await until(page, `document.querySelectorAll('.project-card').length===2`)
-      const card = await page.evaluate(`[...document.querySelectorAll('.project-card')].find(e=>e.textContent.includes('Release train')).querySelector('.project-meta').textContent`)
-      expect(card).toBe("2 running · 1 waiting · 1 failed · 5 Sessions")
+      await until(page, `document.querySelectorAll('.project-box').length===2`)
       await click(page, "Open Master conversation for Release train")
       await until(page, `!!${button("Project")}`)
       if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
@@ -830,9 +827,10 @@ describe("Projects", () => {
 
       await until(page, `!!${button("Project home")}`)
       await click(page, "Project home")
-      await click(page, "Execution")
-      await until(page, `[...document.querySelectorAll('.project-card')].some(e=>e.textContent.includes('Fresh project'))`)
-      expect(await page.evaluate(`[...document.querySelectorAll('.project-card')].find(e=>e.textContent.includes('Fresh project')).querySelector('.project-meta').textContent`)).toBe("0 running · 3 Sessions")
+      await click(page, "All projects")
+      const fresh = `[...document.querySelectorAll('.project-box')].find(e=>e.textContent.includes('Fresh project'))`
+      await until(page, `${fresh}?.querySelector('.project-box__status')?.textContent.includes('3 sessions')===true`)
+      expect(await page.evaluate(`${fresh}.querySelectorAll('.project-box__link').length`)).toBeGreaterThanOrEqual(4)
     } finally { await page.close() }
   }, 60_000)
 
@@ -1023,8 +1021,6 @@ describe("Projects", () => {
     const page = await open()
     try {
       await openProjectHome(page)
-      await click(page, "Execution")
-      await until(page, `document.querySelectorAll('.project-card').length===2`)
       await click(page, "Settings")
       await click(page, "Delete project Release train")
       expect(await page.evaluate(`document.querySelector('dialog').textContent`)).toContain("keep running and keep their histories")

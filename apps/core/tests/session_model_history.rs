@@ -75,6 +75,9 @@ fn install_summary(store: &ycoding_store::Store) {
                 .finish(),
         )
         .finish();
+    let named = ycoding_schema::LosslessString::from(
+        ycoding_core::session::context_manifest::payload_digest(&manifest),
+    );
     store
         .submit(move |tx| {
             MessageTable::insert(tx, &before)?;
@@ -82,7 +85,7 @@ fn install_summary(store: &ycoding_store::Store) {
             ManifestTable::insert(
                 tx,
                 &Manifest {
-                    digest: "a".repeat(64).into(),
+                    digest: named.clone(),
                     schema_version: 1,
                     content: Document::new(manifest)?,
                     input_tokens: 10,
@@ -110,7 +113,7 @@ fn install_summary(store: &ycoding_store::Store) {
                     session_id: "ses_one".into(),
                     revision: 1,
                     parent_revision: Some(0),
-                    manifest_digest: Some("a".repeat(64).into()),
+                    manifest_digest: Some(named.clone()),
                     covered_through_message_id: Some("msg_before".into()),
                     covered_through_seq: Some(1),
                     activation_event_id: Some("evt_activate".into()),
@@ -124,7 +127,7 @@ fn install_summary(store: &ycoding_store::Store) {
                     session_id: "ses_one".into(),
                     status: "active".into(),
                     revision: 1,
-                    manifest_digest: Some("a".repeat(64).into()),
+                    manifest_digest: Some(named.clone()),
                     covered_through_message_id: Some("msg_before".into()),
                     covered_through_seq: Some(1),
                     activated_event_id: Some("evt_activate".into()),
@@ -195,7 +198,7 @@ fn rows_covered_by_the_active_summary_are_not_decoded() {
     assert!(
         matches!(&selected[1].message, ycoding_schema::session_message::Info::User(user) if user.text.as_str() == Some("Newest input"))
     );
-    assert!(service.context(&id).is_err());
+    assert!(!format!("{:?}", service.context(&id).unwrap()).contains("msg_covered"));
 }
 
 fn crate_hash(value: &JsonValue) -> JsonValue {
@@ -286,11 +289,7 @@ async fn checkpoint_and_copied_checkpoint_disable_sole_user_shortcut() {
     assert_eq!(sole("ses_two"), None);
 }
 
-#[test]
-fn prepared_summary_activates_when_summary_boundary_precedes_manifest_boundary() {
-    let store = support::store();
-    let service = Service::new(store.client());
-    let id = session::Id::new("ses_one").unwrap();
+fn install_prepared_summary(store: &ycoding_store::Store) {
     let before = user("msg_before", 1, "Earlier input");
     let digest = crate_hash(&before.data);
     let manifest = ObjectEncoder::new()
@@ -323,6 +322,9 @@ fn prepared_summary_activates_when_summary_boundary_precedes_manifest_boundary()
         .field("retainedTokens", &5.0)
         .finish();
     ycoding_core::session::context_manifest::parse_manifest(&manifest).unwrap();
+    let named = ycoding_schema::LosslessString::from(
+        ycoding_core::session::context_manifest::payload_digest(&manifest),
+    );
     store
         .submit(move |tx| {
             MessageTable::insert(tx, &before)?;
@@ -330,7 +332,7 @@ fn prepared_summary_activates_when_summary_boundary_precedes_manifest_boundary()
             ManifestTable::insert(
                 tx,
                 &Manifest {
-                    digest: "a".repeat(64).into(),
+                    digest: named.clone(),
                     schema_version: 1,
                     content: Document::new(manifest)?,
                     input_tokens: 10,
@@ -358,7 +360,7 @@ fn prepared_summary_activates_when_summary_boundary_precedes_manifest_boundary()
                     session_id: "ses_one".into(),
                     revision: 1,
                     parent_revision: Some(0),
-                    manifest_digest: Some("a".repeat(64).into()),
+                    manifest_digest: Some(named.clone()),
                     covered_through_message_id: Some("msg_after".into()),
                     covered_through_seq: Some(3),
                     activation_event_id: Some("evt_activate".into()),
@@ -372,7 +374,7 @@ fn prepared_summary_activates_when_summary_boundary_precedes_manifest_boundary()
                     session_id: "ses_one".into(),
                     status: "active".into(),
                     revision: 1,
-                    manifest_digest: Some("a".repeat(64).into()),
+                    manifest_digest: Some(named.clone()),
                     covered_through_message_id: Some("msg_after".into()),
                     covered_through_seq: Some(3),
                     activated_event_id: Some("evt_activate".into()),
@@ -384,6 +386,14 @@ fn prepared_summary_activates_when_summary_boundary_precedes_manifest_boundary()
         .unwrap()
         .wait()
         .unwrap();
+}
+
+#[test]
+fn prepared_summary_activates_when_summary_boundary_precedes_manifest_boundary() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    install_prepared_summary(&store);
     let selected = service.model_history(&id).unwrap();
     assert_eq!(selected.len(), 2);
     let ycoding_schema::session_message::Info::Synthetic(summary) = &selected[0].message else {
@@ -396,4 +406,58 @@ fn prepared_summary_activates_when_summary_boundary_precedes_manifest_boundary()
         &selected[1].message,
         ycoding_schema::session_message::Info::User(user) if user.text.as_str() == Some("Newest input")
     ));
+}
+
+#[test]
+fn a_summary_whose_stored_text_was_changed_is_never_used() {
+    for (install, pruned) in [
+        (install_summary as fn(&ycoding_store::Store), false),
+        (install_prepared_summary, false),
+        (install_prepared_summary, true),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        install(&store);
+        let text = || {
+            service
+                .model_history(&id)
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(
+                        &entry.message,
+                    ))
+                })
+                .collect::<String>()
+        };
+        assert!(text().contains("Verified earlier context"));
+        store
+            .submit(move |tx| {
+                let key = |id: &ycoding_schema::LosslessString| {
+                    ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(id)])
+                };
+                let digest = tx
+                    .get::<ContextStateTable>(&key(&"ses_one".into()))?
+                    .unwrap()
+                    .manifest_digest
+                    .unwrap();
+                let mut blob = tx.get::<ManifestTable>(&key(&digest))?.unwrap();
+                let content = ycoding_schema::stringify_json(blob.content.value())
+                    .replace("Verified earlier context", "Changed earlier context");
+                blob.content = Document::new(ycoding_schema::parse_json(&content).unwrap())?;
+                ManifestTable::put(tx, &blob)?;
+                if pruned {
+                    tx.delete::<MessageTable>(&key(&"msg_before".into()))?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let after = text();
+        assert!(!after.contains("earlier context"), "{after}");
+        assert_eq!(after.contains("Earlier input"), !pruned);
+        assert!(after.contains("Newest input"));
+    }
 }

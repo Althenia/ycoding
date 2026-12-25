@@ -225,6 +225,7 @@ fn files(state: &mut State) {
         text: Some(text.into()),
         truncated: false,
         binary: false,
+        picture: None,
         origin: DataOrigin::LiveFile,
     });
     state.files.working_diff = Read::Ready(diff(RevisionMode::Working, DataOrigin::VcsWorking));
@@ -575,11 +576,13 @@ fn project_board(state: &mut State) {
             ],
             ..Default::default()
         }),
+        open: true,
     });
 }
 
 fn captured_files(state: &mut State) {
     let file = |path: &str, patch: &str, additions, deletions| crate::workspace::FileChange {
+        latest_only: false,
         path: path.into(),
         patch: patch.into(),
         additions,
@@ -1180,6 +1183,7 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
                     window.resize(window_size);
                     let meeting = meeting::Screen::from_id(id)
                         .map(|_| meeting::Panel::new(Some(DIRECTORY_PATH.into())));
+                    crate::fonts::register(cx.text_system()).expect("fixture fonts");
                     match Desktop::new_window(app.clone(), layout, meeting, window, cx) {
                         Ok(mut desktop) => {
                             desktop.appearance = presentation::Presentation {

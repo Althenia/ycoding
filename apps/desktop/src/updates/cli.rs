@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 const ENV_START_MARKER: &[u8] = b"\0__YCODING_ENV_START__\0";
@@ -62,6 +62,88 @@ pub(super) async fn cleanup_rollback() -> bool {
         return true;
     }
     run(cleanup_command(Path::new(&home)), Duration::from_secs(60)).await
+}
+
+const ABANDONED_AFTER: Duration = Duration::from_secs(60);
+
+fn abandoned_install(home: &Path, version: &str, now: SystemTime) -> bool {
+    let bin = home.join(".ycoding/bin");
+    let Ok(entries) = std::fs::read_dir(&bin) else {
+        return false;
+    };
+    let installed = std::fs::metadata(bin.join(".ycoding-native-release"))
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    entries.filter_map(Result::ok).any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".ycoding-native-receipt.")
+            && entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|staged| {
+                    installed.is_none_or(|installed| installed <= staged)
+                        && now
+                            .duration_since(staged)
+                            .is_ok_and(|age| age >= ABANDONED_AFTER)
+                })
+            && std::fs::read_to_string(entry.path())
+                .is_ok_and(|record| record.split(' ').next() == Some(version))
+    })
+}
+
+pub(super) fn unfinished_message(version: &str) -> String {
+    format!(
+        "The terminal update did not finish and could not be repaired now. To finish it, run this in Terminal: curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v{version}/script/install.sh | YCODING_VERSION={version} sh. The app tries again the next time you open it."
+    )
+}
+
+#[cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(feature = "local-bundle")
+))]
+pub(super) fn abandoned_install_present(version: &str) -> bool {
+    let Some(home) = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute()) else {
+        return false;
+    };
+    abandoned_install(Path::new(&home), version, SystemTime::now())
+}
+
+#[cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(feature = "local-bundle")
+))]
+pub(super) async fn finish_install(version: &str, runtime_sha256: &str) -> bool {
+    let Some(home) = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute()) else {
+        return false;
+    };
+    run(
+        finish_command(Path::new(&home), version, runtime_sha256),
+        Duration::from_secs(900),
+    )
+    .await
+}
+
+fn finish_command(home: &Path, version: &str, runtime_sha256: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            include_str!("../../../../script/install.sh"),
+            "install.sh",
+            "--cli-only",
+            "--defer-rollback-cleanup",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", home)
+        .env("YCODING_VERSION", version)
+        .env("YCODING_EXPECTED_RUNTIME_SHA256", runtime_sha256)
+        .current_dir("/");
+    command
 }
 
 fn command(home: &Path, version: &str, cli_sha256: &str, runtime_sha256: &str) -> Command {
@@ -498,6 +580,68 @@ mod tests {
                 ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
                 ("YCODING_VERSION", "0.1.2"),
                 ("YCODING_EXPECTED_CLI_SHA256", cli.as_str()),
+                ("YCODING_EXPECTED_RUNTIME_SHA256", runtime.as_str()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_half_install_is_repaired_only_for_this_version_once_abandoned_and_not_replaced_since() {
+        let home =
+            std::env::temp_dir().join(format!("ycoding-abandoned-install-{}", std::process::id()));
+        let bin = home.join(".ycoding/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let now = SystemTime::now();
+        let later = now + ABANDONED_AFTER + Duration::from_secs(1);
+        let found = |at| abandoned_install(&home, "0.4.7", at);
+        assert!(!found(later));
+        std::fs::write(
+            bin.join(".ycoding-native-receipt-backup.Ab12Cd"),
+            "0.4.7 a\n",
+        )
+        .unwrap();
+        assert!(!found(later));
+        let staged = bin.join(".ycoding-native-receipt.Ab12Cd");
+        std::fs::write(&staged, "0.4.6 a\n").unwrap();
+        assert!(!found(later));
+        std::fs::write(&staged, "0.4.7 a\n").unwrap();
+        assert!(!found(now));
+        assert!(found(later));
+        let receipt = bin.join(".ycoding-native-release");
+        std::fs::write(&receipt, "0.4.6 a\n").unwrap();
+        let file = std::fs::File::options().write(true).open(&receipt).unwrap();
+        file.set_modified(now - Duration::from_secs(3600)).unwrap();
+        assert!(found(later));
+        file.set_modified(now + Duration::from_secs(30)).unwrap();
+        assert!(!found(later));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_failed_repair_names_the_command_that_finishes_it() {
+        assert!(unfinished_message("0.4.7").contains(
+            "curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.4.7/script/install.sh | YCODING_VERSION=0.4.7 sh."
+        ));
+    }
+
+    #[test]
+    fn finishing_a_half_install_reruns_the_pinned_installer_for_the_running_version() {
+        let runtime = "cd".repeat(32);
+        let command = finish_command(Path::new("/fixture home"), "0.4.7", &runtime);
+        assert_eq!(
+            command.get_args().skip(2).collect::<Vec<_>>(),
+            ["install.sh", "--cli-only", "--defer-rollback-cleanup"]
+        );
+        let env = command
+            .get_envs()
+            .map(|(key, value)| (key.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            env,
+            BTreeMap::from([
+                ("HOME", "/fixture home"),
+                ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+                ("YCODING_VERSION", "0.4.7"),
                 ("YCODING_EXPECTED_RUNTIME_SHA256", runtime.as_str()),
             ])
         );

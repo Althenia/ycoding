@@ -957,27 +957,70 @@ fn part_depth(scene: &Scene, part: &Part) -> usize {
     depth
 }
 
-fn scene_plot_rows(
-    scene: &Scene,
-    camera: &CameraState,
-    braille: bool,
-    cols: usize,
-    rows: usize,
-    kitty: bool,
-) -> Vec<(String, Option<Slice>)> {
+const SCENE_COLS: usize = 52;
+
+struct Stroke {
+    from: (f64, f64),
+    to: (f64, f64),
+    part: usize,
+    depth: f64,
+    emphasized: bool,
+}
+
+struct Fit {
+    center: (f64, f64),
+    span: (f64, f64),
+    zoom: f64,
+}
+
+impl Fit {
+    fn of(strokes: &[Stroke], camera: &CameraState) -> Self {
+        let mut min = (f64::INFINITY, f64::INFINITY);
+        let mut max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for (x, y) in strokes.iter().flat_map(|stroke| [stroke.from, stroke.to]) {
+            min = (min.0.min(x), min.1.min(y));
+            max = (max.0.max(x), max.1.max(y));
+        }
+        Self {
+            center: ((min.0 + max.0) * 0.5, (min.1 + max.1) * 0.5),
+            span: ((max.0 - min.0).max(1e-6), (max.1 - min.1).max(1e-6)),
+            zoom: f64::from(camera.zoom_pct.clamp(50, 200)) / 100.0,
+        }
+    }
+
+    fn pixel(&self, canvas: &CanvasPlot, (x, y): (f64, f64)) -> (isize, isize) {
+        let pw = canvas.px_width().saturating_sub(2).max(1) as f64;
+        let ph = canvas.px_height().saturating_sub(2).max(1) as f64;
+        let scale = (pw / self.span.0).min(ph / self.span.1) * self.zoom;
+        (
+            (canvas.px_width() as f64 * 0.5 + (x - self.center.0) * scale).round() as isize,
+            (canvas.px_height() as f64 * 0.5 - (y - self.center.1) * scale).round() as isize,
+        )
+    }
+
+    fn draw<'a>(&self, canvas: &mut CanvasPlot, strokes: impl Iterator<Item = &'a Stroke>) {
+        for stroke in strokes {
+            let from = self.pixel(canvas, stroke.from);
+            let to = self.pixel(canvas, stroke.to);
+            let glyph = if stroke.emphasized { '#' } else { '*' };
+            canvas.line(from.0, from.1, to.0, to.1, glyph);
+        }
+    }
+}
+
+fn scene_strokes(scene: &Scene, camera: &CameraState) -> Vec<Stroke> {
     let yaw = f64::from(camera.yaw_deg).to_radians();
     let pitch = f64::from(camera.pitch_deg).to_radians();
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();
-    let project = |[x, y, z]: [f64; 3]| -> (f64, f64) {
+    let project = |[x, y, z]: [f64; 3]| -> ((f64, f64), f64) {
         let rx = x * cy + z * sy;
         let rz = -x * sy + z * cy;
-        let ry = y * cp - rz * sp;
-        (rx, ry)
+        ((rx, y * cp - rz * sp), y * sp + rz * cp)
     };
     let explode = f64::from(camera.explode_pct) / 100.0;
-    let mut projected = Vec::new();
-    for part in &scene.parts {
+    let mut strokes = Vec::new();
+    for (index, part) in scene.parts.iter().enumerate() {
         if camera.hidden.contains(&part.id) {
             continue;
         }
@@ -991,44 +1034,87 @@ fn scene_plot_rows(
         let emphasized = camera.selected.as_ref() == Some(&part.id);
         let origin = part_origin(scene, part, explode);
         for (a, b) in part_segments(origin, part) {
-            projected.push((project(a), project(b), emphasized));
+            let ((from, near), (to, far)) = (project(a), project(b));
+            strokes.push(Stroke {
+                from,
+                to,
+                part: index,
+                depth: (near + far) * 0.5,
+                emphasized,
+            });
         }
     }
-    if projected.is_empty() {
+    strokes
+}
+
+fn part_at(
+    scene: &Scene,
+    camera: &CameraState,
+    braille: bool,
+    (cols, rows): (usize, usize),
+    (col, row): (usize, usize),
+) -> Option<usize> {
+    let strokes = scene_strokes(scene, camera);
+    let fit = Fit::of(&strokes, camera);
+    let mut touched = Vec::new();
+    let mut around = Vec::new();
+    for (index, _) in scene.parts.iter().enumerate() {
+        let own = || strokes.iter().filter(move |stroke| stroke.part == index);
+        let count = own().count();
+        if count == 0 || col >= cols || row >= rows {
+            continue;
+        }
+        let depth = own().map(|stroke| stroke.depth).sum::<f64>() / count as f64;
+        let mut canvas = CanvasPlot::new(cols, rows, braille);
+        fit.draw(&mut canvas, own());
+        let (cell_w, cell_h) = (canvas.px_width() / cols, canvas.px_height() / rows);
+        let center = (
+            (col * cell_w + cell_w / 2) as isize,
+            (row * cell_h + cell_h / 2) as isize,
+        );
+        let points = own()
+            .flat_map(|stroke| [stroke.from, stroke.to])
+            .map(|point| fit.pixel(&canvas, point))
+            .collect::<Vec<_>>();
+        let xs = points.iter().map(|point| point.0);
+        let ys = points.iter().map(|point| point.1);
+        if xs.clone().min() <= Some(center.0)
+            && xs.max() >= Some(center.0)
+            && ys.clone().min() <= Some(center.1)
+            && ys.max() >= Some(center.1)
+        {
+            around.push((index, depth));
+        }
+        let cell = row * cols + col;
+        if canvas.bits[cell] != 0 || canvas.ascii[cell] != ' ' {
+            touched.push((index, depth));
+        }
+    }
+    let candidates = if touched.is_empty() { around } else { touched };
+    candidates
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
+}
+
+fn scene_plot_rows(
+    scene: &Scene,
+    camera: &CameraState,
+    braille: bool,
+    cols: usize,
+    rows: usize,
+    kitty: bool,
+) -> Vec<(String, Option<Slice>)> {
+    let strokes = scene_strokes(scene, camera);
+    if strokes.is_empty() {
         return vec![("(all parts hidden)".to_owned(), None)];
     }
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for ((ax, ay), (bx, by), _) in &projected {
-        min_x = min_x.min(*ax).min(*bx);
-        max_x = max_x.max(*ax).max(*bx);
-        min_y = min_y.min(*ay).min(*by);
-        max_y = max_y.max(*ay).max(*by);
-    }
-    let span_x = (max_x - min_x).max(1e-6);
-    let span_y = (max_y - min_y).max(1e-6);
-    let zoom = f64::from(camera.zoom_pct.clamp(50, 200)) / 100.0;
+    let fit = Fit::of(&strokes, camera);
+    let (span_x, span_y) = fit.span;
+    let (cx, cy_mid) = fit.center;
+    let zoom = fit.zoom;
     let mut canvas = CanvasPlot::new(cols, rows, braille);
-    let pw = canvas.px_width().saturating_sub(2).max(1) as f64;
-    let ph = canvas.px_height().saturating_sub(2).max(1) as f64;
-    let scale = (pw / span_x).min(ph / span_y) * zoom;
-    let cx = (min_x + max_x) * 0.5;
-    let cy_mid = (min_y + max_y) * 0.5;
-    let half_w = canvas.px_width() as f64 * 0.5;
-    let half_h = canvas.px_height() as f64 * 0.5;
-    let map = |(x, y): (f64, f64)| -> (isize, isize) {
-        (
-            (half_w + (x - cx) * scale).round() as isize,
-            (half_h - (y - cy_mid) * scale).round() as isize,
-        )
-    };
-    for &(a, b, emphasized) in &projected {
-        let p0 = map(a);
-        let p1 = map(b);
-        canvas.line(p0.0, p0.1, p1.0, p1.1, if emphasized { '#' } else { '*' });
-    }
+    fit.draw(&mut canvas, strokes.iter());
     let lines = canvas.into_lines();
     let overlays: Vec<Slice> = if kitty {
         let bg = color_rgb(chrome::BACKGROUND);
@@ -1044,9 +1130,15 @@ fn scene_plot_rows(
                 (rhalf_h - (y - cy_mid) * rscale).round() as i32,
             )
         };
-        for &(a, b, emphasized) in &projected {
-            let p0 = rmap(a);
-            let p1 = rmap(b);
+        for &Stroke {
+            from,
+            to,
+            emphasized,
+            ..
+        } in &strokes
+        {
+            let p0 = rmap(from);
+            let p1 = rmap(to);
             let ink = if emphasized {
                 [144, 184, 255, 255]
             } else {
@@ -1288,7 +1380,18 @@ pub(crate) fn headline(text: &str) -> Option<Option<String>> {
                 .lines()
                 .map(str::trim)
                 .find(|line| !line.is_empty())
-                .map(str::to_owned),
+                .map(|line| {
+                    let drawn = compiled.segments.iter().find_map(|segment| match segment {
+                        ui::Segment::Block(id) => compiled.block(id),
+                        _ => None,
+                    });
+                    match drawn {
+                        Some(block) if line.ends_with(':') => {
+                            format!("{line} ◇ {}", block.spec.title)
+                        }
+                        _ => line.to_owned(),
+                    }
+                }),
             ui::Segment::Block(id) => compiled
                 .block(id)
                 .map(|block| format!("◇ {}", block.spec.title)),
@@ -1955,15 +2058,19 @@ pub(crate) struct Explore {
 enum PartHit {
     Part(usize),
     Ask,
-    Drawing,
+    Drawing { line: usize, braille: bool },
 }
 
 impl Explore {
+    fn scene_height(&self) -> usize {
+        if self.expanded { 14 } else { 8 }
+    }
+
     pub(crate) fn camera_at_drawing(&self, row: usize) -> Option<(i16, i16)> {
         self.hits
             .borrow()
             .iter()
-            .any(|(at, hit)| *at == row && matches!(hit, PartHit::Drawing))
+            .any(|(at, hit)| *at == row && matches!(hit, PartHit::Drawing { .. }))
             .then_some((self.yaw_deg, self.pitch_deg))
     }
 
@@ -2032,7 +2139,7 @@ fn found_live(
 }
 
 pub(crate) fn open(app: &mut App) -> bool {
-    let newest = app.transcript.messages.iter().rev().find_map(|message| {
+    let newest = app.transcript.newest().iter().rev().find_map(|message| {
         let id = field(message, "id")?;
         text_parts(message)
             .enumerate()
@@ -2054,6 +2161,9 @@ pub(crate) fn open(app: &mut App) -> bool {
     let Some((message, part, block)) = newest else {
         return false;
     };
+    if app.transcript.away() {
+        app.transcript.return_to_latest();
+    }
     open_resolved(app, message, part, block);
     true
 }
@@ -2172,7 +2282,19 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
                         .unwrap_or_default();
                     ask_prompt = Some(format!("About {}{part_note}: ", block.spec.title));
                     Outcome::Close
-                } else if matches!(clicked, Some((PartHit::Drawing, _))) {
+                } else if let Some((PartHit::Drawing { line, braille }, col)) = clicked {
+                    if let Some(scene) = &block.spec.scene
+                        && let Some(col) = col.checked_sub(2)
+                        && let Some(index) = part_at(
+                            scene,
+                            &explore.camera_state(),
+                            braille,
+                            (SCENE_COLS, explore.scene_height()),
+                            (col, line),
+                        )
+                    {
+                        explore.selected = Some(scene.parts[index].id.clone());
+                    }
                     Outcome::Stay
                 } else {
                     let out = explore.key(&block, key, &commands, session.clone());
@@ -3128,13 +3250,16 @@ impl Explore {
                 status.push_str(&format!(" · Selected {}", part_label(spec, selected)));
             }
             rows.push(Row::text(&status, INFO, false));
-            let scene_height = if self.expanded { 14 } else { 8 };
-            for (row, overlay) in scene_plot_rows(scene, &camera, braille, 52, scene_height, kitty)
+            let scene_height = self.scene_height();
+            for (line, (row, overlay)) in
+                scene_plot_rows(scene, &camera, braille, SCENE_COLS, scene_height, kitty)
+                    .into_iter()
+                    .enumerate()
             {
                 rows.push(
                     Row::text(&format!("  {row}"), TEXT, false)
                         .overlay(overlay)
-                        .hit(PartHit::Drawing),
+                        .hit(PartHit::Drawing { line, braille }),
                 );
             }
             heading(&mut rows, "PARTS");
@@ -3421,7 +3546,7 @@ impl Row {
     }
 
     fn wrapped(text: &str, ink: Color) -> Vec<Self> {
-        wrap_words(text, 96)
+        terminal::wrap_words(text, 96)
             .into_iter()
             .map(|line| Self::text(&line, ink, false))
             .collect()
@@ -3446,26 +3571,6 @@ impl Row {
         self.overlay = overlay;
         self
     }
-}
-
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        if !current.is_empty()
-            && terminal::cell_width(&current) + 1 + terminal::cell_width(word) > width
-        {
-            lines.push(std::mem::take(&mut current));
-        }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(word);
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
 }
 
 fn wrapped_lines(row: &Row, width: usize, background: Color) -> Vec<Line> {
@@ -4307,7 +4412,7 @@ mod tests {
     }
 
     #[test]
-    fn dragging_the_drawing_turns_the_assembly_and_a_plain_click_changes_nothing() {
+    fn dragging_the_drawing_turns_the_assembly_and_a_click_on_empty_space_changes_nothing() {
         let size = (120, 90);
         let mut app = test_app("ses_drone", "m_drone", SECOND_ASSEMBLY, false);
         assert!(open(&mut app));
@@ -4317,8 +4422,8 @@ mod tests {
             .unwrap()
             + 4;
         let untouched = render_explore(&app);
-        app.press(Key::MouseDown { row, col: 20 }, size);
-        app.press(Key::Click { row, col: 20 }, size);
+        app.press(Key::MouseDown { row, col: 2 }, size);
+        app.press(Key::Click { row, col: 2 }, size);
         assert_eq!(render_explore(&app), untouched);
         app.press(Key::MouseDown { row, col: 20 }, size);
         app.press(Key::MouseDrag { row, col: 20 }, size);
@@ -4346,9 +4451,72 @@ mod tests {
         let turned = render_explore(&app);
         assert!(turned.contains("Yaw 90° · Pitch 30°"));
         assert!(turned.contains("Camera yaw 90° · pitch 30°"));
-        app.press(Key::MouseDown { row, col: 20 }, size);
-        app.press(Key::Click { row, col: 20 }, size);
+        app.press(Key::MouseDown { row, col: 2 }, size);
+        app.press(Key::Click { row, col: 2 }, size);
         assert_eq!(render_explore(&app), turned);
+    }
+
+    #[test]
+    fn clicking_a_part_in_the_drawing_selects_it_like_its_row_in_the_list() {
+        let size = (120, 90);
+        let mut app = test_app("ses_drone", "m_drone", SECOND_ASSEMBLY, false);
+        assert!(open(&mut app));
+        key(&mut app, &Key::Char('x'));
+        let drawn = render_explore(&app);
+        let top = drawn
+            .lines()
+            .position(|line| line.contains("Yaw 30°"))
+            .unwrap();
+        let mut selected = std::collections::BTreeSet::new();
+        for row in top + 1..top + 15 {
+            for col in 2..54 {
+                app.press(Key::MouseDown { row, col }, size);
+                app.press(Key::Click { row, col }, size);
+                let shown = render_explore(&app);
+                if let Some(part) = ["Carbon chassis", "Front-left arm", "Front-left rotor"]
+                    .into_iter()
+                    .find(|part| shown.contains(&format!("Selected {part}")))
+                {
+                    selected.insert(part);
+                }
+            }
+        }
+        assert_eq!(selected.len(), 3, "{selected:?}");
+    }
+
+    #[test]
+    fn a_click_where_two_parts_cover_each_other_selects_the_front_one() {
+        let size = (120, 90);
+        let part = |id: &str, label: &str, position: [f64; 3]| {
+            json!({"id":id,"label":label,"shape":{"type":"box","size":[8,8,8]},
+                "position":position,"explode":[0,0,0],"connects":[]})
+        };
+        let spec = json!({"v":2,"op":"create","id":"stack","kind":"assembly","title":"Stack",
+        "fallback":"Stack","views":[{"id":"scene","type":"scene"}],"scene":{"units":"cm","parts":[
+            part("front", "Front plate", [-2.82, 2.052, 4.884]),
+            part("back", "Back plate", [0.0, 0.0, 0.0]),
+        ]}});
+        let text = format!("```ycoding-ui\n{spec}\n```\n");
+        let mut app = test_app("ses_stack", "m_stack", &text, false);
+        assert!(open(&mut app));
+        let top = render_explore(&app)
+            .lines()
+            .position(|line| line.contains("Yaw 30° · Pitch 20°"))
+            .unwrap();
+        let mut selected = std::collections::BTreeSet::new();
+        for row in top + 1..top + 9 {
+            for col in 2..54 {
+                app.press(Key::MouseDown { row, col }, size);
+                app.press(Key::Click { row, col }, size);
+                let shown = render_explore(&app);
+                selected.extend(
+                    ["Front plate", "Back plate"]
+                        .into_iter()
+                        .filter(|part| shown.contains(&format!("Selected {part}"))),
+                );
+            }
+        }
+        assert_eq!(Vec::from_iter(selected), ["Front plate"]);
     }
 
     #[test]

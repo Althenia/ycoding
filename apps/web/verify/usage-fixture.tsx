@@ -69,7 +69,6 @@ const observedProvider: UsageProvider = { providerID: "anthropic", label: "Claud
 ] }
 const pendingProvider: UsageProvider = { ...observedProvider, status: "unsupported", windows: [], message: "Quota is reported after the next response" }
 let quotaRefreshed = false
-let quotaRefreshReads = 0
 const tokens = longDistribution
   ? { input: 1_000_000_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
   : { input: 12_400, output: 3_200, reasoning: 1_440, cache: { read: 5_600, write: 320 } }
@@ -199,7 +198,7 @@ const report = (input: UsageReportInput) => {
 type DashboardRequest = { readonly daily?: UsageReportInput; readonly monthly?: UsageReportInput; readonly breakdown?: UsageReportInput; readonly refresh?: boolean }
 
 const providerSnapshot = (refresh: boolean) => {
-  if (quotaScenario === "pending" && refresh && quotaRefreshReads++ > 0) quotaRefreshed = true
+  if (quotaScenario === "pending" && refresh) quotaRefreshed = true
   const provider = quotaScenario === "pending"
     ? quotaRefreshed ? { ...observedProvider, windows: observedProvider.windows.map((window) => window.id === "window" ? { ...window, used: 0 } : window) } : pendingProvider
     : observedProvider

@@ -1,4 +1,5 @@
 use std::{
+    ops::Bound,
     sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -11,9 +12,9 @@ use ycoding_core::{
     event_feed::{Ephemeral, Feed, Item, Overflow, Payload, ResumeError, Scope, Subscriber},
     session::store::Service,
 };
-use ycoding_schema::{DomainDecode, parse_json, session};
+use ycoding_schema::{DomainDecode, LosslessString, parse_json, session};
 use ycoding_store::{
-    Client, Error,
+    Client, Error, TableSpec, Write,
     session::{self as tables, NewEvent},
 };
 
@@ -32,6 +33,19 @@ fn pinned(session: &str, event: &str, kind: &str) -> NewEvent {
         type_: kind.into(),
         data: parse_json(&format!(r#"{{"sessionID":"{session}"}}"#)).unwrap(),
     }
+}
+
+fn remove_events(
+    tx: &mut Write<'_>,
+    owner: &LosslessString,
+    removed: impl Fn(i64) -> bool,
+) -> Result<(), Error> {
+    for event in tx.scan::<tables::EventTable>(Bound::Unbounded, Bound::Unbounded, 1_000)? {
+        if event.aggregate_id == *owner && removed(event.seq) {
+            tx.delete::<tables::EventTable>(&tables::EventTable::primary_key(&event))?;
+        }
+    }
+    Ok(())
 }
 
 fn ephemeral(event: &str, session: Option<&str>) -> Ephemeral {
@@ -663,10 +677,7 @@ fn durable_resume_reports_pruned_sequence_and_invalid_page() {
         .subscribe_durable_session(session.clone(), || {})
         .unwrap();
     client
-        .submit(|tx| {
-            tables::prune_events(tx, &"ses_pruned".into(), 1, None, 10, |_| false)?;
-            Ok(())
-        })
+        .submit(|tx| remove_events(tx, &"ses_pruned".into(), |seq| seq == 0))
         .unwrap()
         .wait()
         .unwrap();
@@ -750,10 +761,7 @@ async fn durable_resume_skips_fork_reserved_sequences_without_hiding_pruned_even
     );
     let aggregate = fork.id.as_lossless().clone();
     client
-        .submit(move |tx| {
-            tables::prune_events(tx, &aggregate, 7, None, 10, |event| event.seq != 6)?;
-            Ok(())
-        })
+        .submit(move |tx| remove_events(tx, &aggregate, |seq| seq == 6))
         .unwrap()
         .wait()
         .unwrap();
@@ -766,10 +774,7 @@ async fn durable_resume_skips_fork_reserved_sequences_without_hiding_pruned_even
     ));
     let aggregate = fork.id.as_lossless().clone();
     client
-        .submit(move |tx| {
-            tables::prune_events(tx, &aggregate, 7, None, 10, |_| false)?;
-            Ok(())
-        })
+        .submit(move |tx| remove_events(tx, &aggregate, |seq| seq < 7))
         .unwrap()
         .wait()
         .unwrap();
@@ -1020,5 +1025,103 @@ fn retired_feeds_release_their_observer_even_without_a_commit() {
             matches!(result, Ok(true)),
             "an idle retired feed still consumed admission"
         );
+    }
+}
+
+fn text_delta(delta: &str) -> ycoding_core::event_feed::Data {
+    ycoding_core::event_feed::Data::SessionTextDelta(Box::new(
+        ycoding_core::event_feed::ephemeral::Fragment {
+            session_id: id("ses_writing"),
+            assistant_message_id: ycoding_schema::session_message::Id::new("msg_writing").unwrap(),
+            ordinal: ycoding_schema::schema::NonNegativeInt::new(0).unwrap(),
+            delta: delta.into(),
+        },
+    ))
+}
+
+fn offset(item: &Item) -> Option<f64> {
+    let Payload::Ephemeral(event) = &item.payload else {
+        panic!("expected an ephemeral event, got {item:?}");
+    };
+    match event.metadata.as_ref()?.get(&"ycoding.offset".into())? {
+        ycoding_schema::JsonValue::Number(value) => Some(*value),
+        other => panic!("expected a number, got {other:?}"),
+    }
+}
+
+fn written(feed: &Feed) -> Option<String> {
+    feed.replies(&id("ses_writing"))
+        .get(&LosslessString::from("msg_writing"))
+        .map(|live| {
+            ycoding_schema::stringify_json(&ycoding_schema::JsonValue::Object(live.clone()))
+        })
+}
+
+#[test]
+fn a_reply_being_written_is_readable_whole_and_its_deltas_say_where_they_belong() {
+    let store = support::store();
+    let feed = Feed::attach(&store);
+    let subscriber = live(&feed, Scope::Session(id("ses_writing")));
+    assert_eq!(written(&feed), None);
+    feed.emit(text_delta("one 😀 "), None).unwrap();
+    feed.emit(text_delta("two "), None).unwrap();
+    assert_eq!(
+        drain(&subscriber)
+            .iter()
+            .map(|item| offset(item))
+            .collect::<Vec<_>>(),
+        [Some(0.0), Some(7.0)]
+    );
+    assert_eq!(
+        written(&feed).as_deref(),
+        Some(r#"{"text":{"0":"one 😀 two "}}"#)
+    );
+    assert!(feed.replies(&id("ses_other")).is_empty());
+}
+
+#[test]
+fn a_stored_part_step_or_retry_ends_what_the_feed_keeps_for_it() {
+    let store = support::store();
+    let feed = Feed::attach(&store);
+    let stored = |event: &str, kind: &str, data: &str| NewEvent {
+        id: event.into(),
+        aggregate_id: "ses_writing".into(),
+        created: 5,
+        type_: kind.into(),
+        data: parse_json(data).unwrap(),
+    };
+    feed.emit(text_delta("one "), None).unwrap();
+    append_in_one_transaction(
+        &store,
+        vec![stored(
+            "evt_started",
+            "session.text.started.1",
+            r#"{"sessionID":"ses_writing","assistantMessageID":"msg_writing","ordinal":0}"#,
+        )],
+    );
+    assert_eq!(written(&feed).as_deref(), Some(r#"{"text":{"0":"one "}}"#));
+    append_in_one_transaction(
+        &store,
+        vec![stored(
+            "evt_ended",
+            "session.text.ended.1",
+            r#"{"sessionID":"ses_writing","assistantMessageID":"msg_writing","ordinal":0,"text":"one "}"#,
+        )],
+    );
+    assert_eq!(written(&feed), None);
+    for (event, kind) in [
+        ("evt_step", "session.step.failed.1"),
+        ("evt_retry", "session.retry.scheduled.1"),
+    ] {
+        feed.emit(text_delta("again "), None).unwrap();
+        append_in_one_transaction(
+            &store,
+            vec![stored(
+                event,
+                kind,
+                r#"{"sessionID":"ses_writing","assistantMessageID":"msg_writing"}"#,
+            )],
+        );
+        assert_eq!(written(&feed), None, "{kind}");
     }
 }

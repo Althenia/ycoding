@@ -723,6 +723,35 @@ export function CanvasView(props: {
       <button type="button" class="button button--ghost button--small" disabled={!explore.selected().size} aria-label="Inspect selected sheets" aria-description={`${explore.selected().size} selected`} data-tooltip="Inspect selected sheets" aria-haspopup="dialog" onClick={event => inspect(event.currentTarget, [...explore.selected()])}><Icon name="check-all" size={16} /><span>{explore.selected().size}<span> selected</span></span></button>
       <button type="button" class="button button--ghost button--small" disabled={!explore.selected().size} aria-label="Clear selection" data-tooltip="Clear selection" onClick={() => explore.clear()}><Icon name="reset" size={14} /></button>
     </div>
+    <Show when={filtered().groups.length > 0}>
+      <details class="preferences__more canvas__more"><summary>More</summary>
+      <div class="canvas__dock">
+        <div class="canvas__map">
+          <div class="minimap__caption"><span>Minimap</span><span>{laneCount() === 1 ? "1 lane" : `${laneCount()} lanes`}</span></div>
+          <nav class="minimap" data-cursor="action" aria-label="Board minimap" style={{ "inline-size": `${MINIMAP_WIDTH}px`, "block-size": `${mapHeight()}px` }} onClick={jumpMap}>
+          <svg class="minimap__plan" preserveAspectRatio="none" width={MINIMAP_WIDTH} height={mapHeight()} viewBox={`0 ${mapOffset() / scale()} ${Math.max(1, size().width)} ${Math.max(1, mapHeight() / scale())}`} aria-hidden="true">
+            <Index each={[...rects()]}>{(entry) => <rect class="minimap__sheet" data-selected={selectedIDs().has(entry()[0]) ? "" : undefined} data-kind={entry()[0].slice(0, entry()[0].indexOf(":"))} x={entry()[1].x} y={entry()[1].y} width={entry()[1].width} height={entry()[1].height} rx="12" />}</Index>
+            <rect class="minimap__view" x="0" y={view().top} width={Math.max(1, size().width)} height={view().height} rx="16" />
+          </svg>
+          <ol class="minimap__targets">
+            <For each={groupBoxes().map(entry => entry.group.id)}>{(id, index) => {
+              const entry = () => groupBoxes()[index()]!
+              return <li><button type="button" class="minimap__target" aria-label={`Go to ${groupLabel(entry().group)}`}
+                style={{ "inset-block-start": `${entry().y * scale() - mapOffset()}px`, "block-size": `${entry().height * scale()}px` }}
+                onFocus={(event) => { if (event.currentTarget.matches(":focus-visible")) setMapFocus(id) }} onBlur={() => setMapFocus(undefined)}
+                onClick={() => { revealGroup(id); track(); locate(`prompt:${id}`)?.focus({ preventScroll: true }) }} /></li>
+            }}</For>
+          </ol>
+          </nav>
+        </div>
+        <div class="board-zoom" role="group" aria-label="Zoom">
+          <button type="button" class="board-zoom__step" aria-label="Zoom out" disabled={zoom() <= ZOOM_MIN} onClick={() => step(-1)}><Icon name="minus" size={16} /></button>
+          <button type="button" class="board-zoom__value" aria-label={`Zoom ${Math.round(zoom() * 100)}%. Reset to 100%`} onClick={() => zoomTo(1)}>{Math.round(zoom() * 100)}%</button>
+          <button type="button" class="board-zoom__step" aria-label="Zoom in" disabled={zoom() >= ZOOM_MAX} onClick={() => step(1)}><Icon name="plus" size={16} /></button>
+        </div>
+      </div>
+      </details>
+    </Show>
     <Show when={explore.query().trim()} fallback={<Show when={latest()}>{(last) => <header class="canvas__thread">
       <span>Thread</span>
       <span>{board.value.groups.length === 1 ? "1 prompt" : `${board.value.groups.length} prompts`}</span>
@@ -759,33 +788,6 @@ export function CanvasView(props: {
     </div>
     <Show when={work()}>{current => <GroupWorkspace answer={current()} onBack={closeWorkingGroup} />}</Show>
     <Show when={inspection()}>{current => <BoardInspection keys={current().keys} trigger={current().trigger} sheets={sheets()} board={board.value} handlers={props.handlers} onClose={() => setInspection(undefined)} />}</Show>
-    <Show when={filtered().groups.length > 0}>
-      <div class="canvas__dock">
-        <div class="canvas__map">
-          <div class="minimap__caption"><span>Minimap</span><span>{laneCount() === 1 ? "1 lane" : `${laneCount()} lanes`}</span></div>
-          <nav class="minimap" data-cursor="action" aria-label="Board minimap" style={{ "inline-size": `${MINIMAP_WIDTH}px`, "block-size": `${mapHeight()}px` }} onClick={jumpMap}>
-          <svg class="minimap__plan" preserveAspectRatio="none" width={MINIMAP_WIDTH} height={mapHeight()} viewBox={`0 ${mapOffset() / scale()} ${Math.max(1, size().width)} ${Math.max(1, mapHeight() / scale())}`} aria-hidden="true">
-            <Index each={[...rects()]}>{(entry) => <rect class="minimap__sheet" data-selected={selectedIDs().has(entry()[0]) ? "" : undefined} data-kind={entry()[0].slice(0, entry()[0].indexOf(":"))} x={entry()[1].x} y={entry()[1].y} width={entry()[1].width} height={entry()[1].height} rx="12" />}</Index>
-            <rect class="minimap__view" x="0" y={view().top} width={Math.max(1, size().width)} height={view().height} rx="16" />
-          </svg>
-          <ol class="minimap__targets">
-            <For each={groupBoxes().map(entry => entry.group.id)}>{(id, index) => {
-              const entry = () => groupBoxes()[index()]!
-              return <li><button type="button" class="minimap__target" aria-label={`Go to ${groupLabel(entry().group)}`}
-                style={{ "inset-block-start": `${entry().y * scale() - mapOffset()}px`, "block-size": `${entry().height * scale()}px` }}
-                onFocus={(event) => { if (event.currentTarget.matches(":focus-visible")) setMapFocus(id) }} onBlur={() => setMapFocus(undefined)}
-                onClick={() => { revealGroup(id); track(); locate(`prompt:${id}`)?.focus({ preventScroll: true }) }} /></li>
-            }}</For>
-          </ol>
-          </nav>
-        </div>
-        <div class="board-zoom" role="group" aria-label="Zoom">
-          <button type="button" class="board-zoom__step" aria-label="Zoom out" disabled={zoom() <= ZOOM_MIN} onClick={() => step(-1)}><Icon name="minus" size={16} /></button>
-          <button type="button" class="board-zoom__value" aria-label={`Zoom ${Math.round(zoom() * 100)}%. Reset to 100%`} onClick={() => zoomTo(1)}>{Math.round(zoom() * 100)}%</button>
-          <button type="button" class="board-zoom__step" aria-label="Zoom in" disabled={zoom() >= ZOOM_MAX} onClick={() => step(1)}><Icon name="plus" size={16} /></button>
-        </div>
-      </div>
-    </Show>
   </div>
 }
 

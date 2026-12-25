@@ -198,6 +198,7 @@ fn request_row(
         continuation: "full".into(),
         usage_reported: Some(1),
         cache_read_reported: None,
+        cache_write_reported: None,
         timing: None,
         cost,
         tokens: Document::new(

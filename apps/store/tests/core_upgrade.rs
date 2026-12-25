@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 mod common;
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
@@ -352,6 +359,7 @@ fn request() -> resources::Request {
         continuation: s("full"),
         usage_reported: None,
         cache_read_reported: None,
+        cache_write_reported: None,
         timing: None,
         cost: Some(0.25),
         tokens: Document::new(json(
@@ -1915,11 +1923,13 @@ fn an_unclean_store_recovers_committed_rows_at_startup() {
         .unwrap()
         .shutdown()
         .unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "seed_unclean_store", "--ignored"])
-        .env("YCODING_UNCLEAN_STORE", &path)
-        .status()
-        .unwrap();
+    let status = child_output::status(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "seed_unclean_store", "--ignored"])
+            .env("YCODING_UNCLEAN_STORE", &path),
+        None,
+    )
+    .unwrap();
     assert_eq!(status.code(), Some(17));
     assert!(matches!(
         redb::ReadOnlyDatabase::open(&path),
@@ -1968,11 +1978,13 @@ fn an_unclean_store_recovers_when_an_abandoned_stage_fills_the_budget() {
         .unwrap()
         .shutdown()
         .unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "seed_unclean_store", "--ignored"])
-        .env("YCODING_UNCLEAN_STORE", &path)
-        .status()
-        .unwrap();
+    let status = child_output::status(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "seed_unclean_store", "--ignored"])
+            .env("YCODING_UNCLEAN_STORE", &path),
+        None,
+    )
+    .unwrap();
     assert_eq!(status.code(), Some(17));
     assert!(matches!(
         redb::ReadOnlyDatabase::open(&path),
@@ -2026,11 +2038,13 @@ fn an_unclean_store_is_not_replaced_if_its_sealed_backup_fails_validation() {
         backup::Status::Ready
     );
     store.shutdown().unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "seed_unclean_store", "--ignored"])
-        .env("YCODING_UNCLEAN_STORE", &path)
-        .status()
-        .unwrap();
+    let status = child_output::status(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "seed_unclean_store", "--ignored"])
+            .env("YCODING_UNCLEAN_STORE", &path),
+        None,
+    )
+    .unwrap();
     assert_eq!(status.code(), Some(17));
     assert!(matches!(
         redb::ReadOnlyDatabase::open(&path),
@@ -2093,11 +2107,13 @@ fn leave_unclean_store() {
 }
 
 fn make_unclean(path: &Path) {
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "leave_unclean_store", "--ignored"])
-        .env("YCODING_UNCLEAN_STORE", path)
-        .status()
-        .unwrap();
+    let status = child_output::status(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "leave_unclean_store", "--ignored"])
+            .env("YCODING_UNCLEAN_STORE", path),
+        None,
+    )
+    .unwrap();
     assert_eq!(status.code(), Some(17));
     assert!(matches!(
         redb::ReadOnlyDatabase::open(path),
@@ -3031,6 +3047,7 @@ fn with_ledger(store: &Store) {
                 &resources::Request {
                     source: s("title"),
                     cache_read_reported: Some(1),
+                    cache_write_reported: None,
                     timing: Some(
                         Document::new(json(
                             r#"{"generatedTokens":12,"generationDurationNs":2000000000}"#,
@@ -3089,6 +3106,7 @@ fn fact(
         prompt_cache_key: s(prompt_cache_key),
         usage_reported: None,
         cache_read_reported: request.cache_read_reported,
+        cache_write_reported: request.cache_write_reported,
         tokens: request.tokens,
         cost: request.cost,
         timing: request.timing,

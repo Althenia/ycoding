@@ -6,14 +6,14 @@ use crate::{
 };
 use arc_swap::ArcSwapOption;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 use ycoding_core::{
     exec::spawn_read_blocking,
     platform::filesystem::collation::compare,
-    session::index::SessionEntry,
+    session::index::{SessionEntry, SessionIndexSnapshot},
     ycoding_schema::{
         JsonObject, JsonValue, LosslessString, agent, location, permission, schema::AbsolutePath,
         session, workspace_id::WorkspaceId,
@@ -257,6 +257,29 @@ fn recorded_session(core: &Core, id: &session::Id) -> Result<session::Info, Fail
         .ok_or_else(|| error(5, "Session is deleted"))
 }
 
+pub(crate) fn verify_live_entry(core: &Core, entry: &SessionEntry) -> Result<(), Failure> {
+    let info = &entry.info;
+    recorded_project(core, info.project_id.as_lossless())?;
+    if entry.normalized_directory.is_none() {
+        return Err(error(1, "Invalid recorded directory"));
+    }
+    match usage_loaded(
+        core,
+        info.location.directory.as_lossless(),
+        info.location
+            .workspace_id
+            .as_ref()
+            .map(WorkspaceId::as_lossless),
+    )? {
+        Some(services)
+            if info.project_id.as_lossless() != services.info.project.id.as_lossless() =>
+        {
+            Err(error(5, "Session placement is unavailable"))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn recorded_project(core: &Core, id: &LosslessString) -> Result<(), Failure> {
     if !core
         .sessions
@@ -381,25 +404,50 @@ pub async fn session_recorded_async(invocation: &Invocation) -> Result<session::
     .await
 }
 
-pub(super) fn check_member(
-    root: &session::Info,
-    info: &session::Info,
-    managed: bool,
-) -> Result<(), Failure> {
+pub(super) fn check_member(root: &session::Info, info: &session::Info) -> Result<(), Failure> {
     if root.parent_id.is_some() {
         return Err(error(12, "Operation requires a root Session"));
     }
     if info.id != root.id
         && (info.parent_id.as_ref() != Some(&root.id)
-            || managed
-                && info
-                    .agent
-                    .as_ref()
-                    .is_some_and(|agent| agent.as_str() == Some("btw")))
+            || info
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.as_str() == Some("btw")))
     {
         return Err(error(12, "Session is not a direct family member"));
     }
     Ok(())
+}
+
+const FAMILY_DEPTH_LIMIT: usize = 64;
+
+pub(crate) fn descends(
+    index: &SessionIndexSnapshot,
+    ancestor: &session::Info,
+    info: &session::Info,
+) -> bool {
+    if info.id == ancestor.id {
+        return true;
+    }
+    let mut seen = BTreeSet::new();
+    let mut current = info;
+    while seen.len() < FAMILY_DEPTH_LIMIT
+        && seen.insert(current.id.as_lossless())
+        && current.project_id == ancestor.project_id
+    {
+        let Some(parent) = &current.parent_id else {
+            return false;
+        };
+        if *parent == ancestor.id {
+            return true;
+        }
+        let Some(entry) = index.get(parent.as_lossless()) else {
+            return false;
+        };
+        current = &entry.info;
+    }
+    false
 }
 
 pub fn reference(info: &location::Info) -> location::Ref {

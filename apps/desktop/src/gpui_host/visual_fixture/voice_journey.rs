@@ -743,8 +743,9 @@ impl Journey {
         self.lab_frame(cx, "09-lab-cloud-disclosure")?;
         self.busy_sample(cx).await?;
         let live_offered = self.offers(cx, "voice-lab-live-cloud").await?;
+        let key_offered = self.offers(cx, "voice-lab-key").await?;
         check(
-            probe("voice-lab-key").is_some()
+            key_offered
                 && live_offered
                 && self.lab(cx, |lab| {
                     !lab.draft.live_cloud && lab.draft.profile() == Some("studio-key")
@@ -865,10 +866,9 @@ impl Journey {
         .await?;
         draw_scene(self.window.into(), cx)?;
         let live_offered = self.offers(cx, "voice-lab-live-cloud").await?;
+        let key_offered = self.offers(cx, "voice-lab-key").await?;
         check(
-            self.lab(cx, |lab| !lab.draft.live_cloud)?
-                && !live_offered
-                && probe("voice-lab-key").is_none(),
+            self.lab(cx, |lab| !lab.draft.live_cloud)? && !live_offered && !key_offered,
             || "Switching source kept the cloud Live control opt-in".into(),
         )?;
         self.click(cx, "voice-lab-voice-0-preview")?;

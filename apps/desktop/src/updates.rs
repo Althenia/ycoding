@@ -26,7 +26,7 @@ mod transaction;
     target_arch = "aarch64",
     not(feature = "local-bundle")
 ))]
-pub(crate) use install::cleanup_verified_rollback;
+pub(crate) use install::{cleanup_verified_rollback, finish_abandoned_install};
 pub(crate) use install::{install, supported};
 
 use compio::{buf::BufResult, io::AsyncReadExt as _, process::Command};

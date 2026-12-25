@@ -128,12 +128,12 @@ async fn escalation_is_a_canonical_chronological_system_message_in_the_reviewed_
         assert_eq!(snapshot.messages.len(), 3);
         assert_eq!(snapshot.watermark, Some(2));
         assert!(
-            matches!(&snapshot.messages[0], session_message::Info::Synthetic(message) if message.text.as_str() == Some("before"))
+            matches!(&*snapshot.messages[0], session_message::Info::Synthetic(message) if message.text.as_str() == Some("before"))
         );
         assert!(
-            matches!(&snapshot.messages[2], session_message::Info::Synthetic(message) if message.text.as_str() == Some("after"))
+            matches!(&*snapshot.messages[2], session_message::Info::Synthetic(message) if message.text.as_str() == Some("after"))
         );
-        let session_message::Info::System(message) = &snapshot.messages[1] else {
+        let session_message::Info::System(message) = &*snapshot.messages[1] else {
             panic!("escalation must be a trusted System observation")
         };
         assert_eq!(
@@ -145,9 +145,15 @@ async fn escalation_is_a_canonical_chronological_system_message_in_the_reviewed_
         assert_eq!(message.text.as_str(), Some(text));
         assert_eq!(
             rehydrated.message(&message.id).unwrap(),
-            Some((child.clone(), snapshot.messages[1].clone()))
+            Some((child.clone(), (*snapshot.messages[1]).clone()))
         );
-        assert_eq!(rehydrated.transcript(&child).unwrap(), snapshot.messages);
+        assert!(
+            rehydrated
+                .transcript(&child)
+                .unwrap()
+                .iter()
+                .eq(snapshot.messages.iter().map(AsRef::as_ref))
+        );
         assert!(
             rehydrated
                 .snapshot(
@@ -222,9 +228,9 @@ async fn escalation_notice_text_matches_the_shared_typescript_corpus() {
         )
         .unwrap()
         .messages
-        .into_iter()
-        .map(|message| match message {
-            session_message::Info::System(message) => message.text,
+        .iter()
+        .map(|message| match message.as_ref() {
+            session_message::Info::System(message) => message.text.clone(),
             other => panic!("escalation must project a System message, got {other:?}"),
         })
         .collect::<Vec<_>>();

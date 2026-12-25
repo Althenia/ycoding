@@ -1,10 +1,20 @@
 use super::{compaction_gate, context_pressure, prompt_cache::sha256, shared_context};
 use crate::{
     resources::{
+        decision::{
+            engine::DecisionEngine,
+            workflows::{
+                self, RecallAssessmentInput, RecallCandidate, assess_recall_candidates,
+                within_ranking_limit,
+            },
+        },
         memory::{self, Scope},
-        recall::event::{Delivery, Event, Lessons, PER_EVENT, Reason},
+        recall::event::{Delivery, Event, Hit, Lesson, Lessons, PER_EVENT, Reason},
     },
-    tools::policy::{Effect, permissions::Permissions},
+    tools::{
+        code_mode::Cancellation,
+        policy::{Effect, permissions::Permissions},
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,16 +26,13 @@ use ycoding_store::analytics::operations::{self, Metric, Outcome, recall::Opport
 
 pub(crate) mod replay;
 
-pub use crate::resources::decision::workflows::{
-    RecallAssessmentInput, RecallAssessmentOutcome, RecallCandidate, assess_recall_candidates,
-};
-
 pub const AUTOMATIC_TOKEN_LIMIT: usize = 2048;
 pub const MEMORY_TOKEN_LIMIT: usize = 768;
 const SIMILAR_SCORE: f64 = 0.95;
+const RANKING_EXCERPT: usize = 600;
 
 pub fn message_tokens(message: &llm::Message) -> usize {
-    context_pressure::estimate_json(&context_pressure::message_value(message)) as usize + 8
+    context_pressure::message_tokens(message) as usize + 8
 }
 
 #[derive(Default)]
@@ -182,6 +189,7 @@ struct Query<'a> {
 pub struct Context {
     pub memory: Arc<memory::Service>,
     pub permissions: Permissions,
+    pub ranking: Option<DecisionEngine>,
 }
 
 pub struct Delegation<'a> {
@@ -321,27 +329,53 @@ impl Context {
         )
     }
 
-    pub async fn assess_recall_candidates(
+    async fn rank(
         &self,
-        engine: &crate::resources::decision::engine::DecisionEngine,
         session: &session::Id,
-        agent: &LosslessString,
-        mut input: RecallAssessmentInput,
-        cancellation: &crate::tools::code_mode::Cancellation,
-    ) -> RecallAssessmentOutcome {
-        let memory = self.memory.clone();
-        let Ok(Ok(state)) =
-            crate::exec::spawn_blocking(move || memory.status(Scope::Repository)).await
-        else {
-            input.memory_allowed = false;
-            input.memory_read_allowed = false;
-            return assess_recall_candidates(engine, session, input, cancellation).await;
+        query: String,
+        searched: &str,
+        budget: usize,
+        gathered: (
+            Vec<serde_json::Value>,
+            Vec<(usize, ycoding_schema::recall::Item)>,
+        ),
+    ) -> (
+        Vec<serde_json::Value>,
+        Vec<(usize, ycoding_schema::recall::Item)>,
+    ) {
+        let (groups, mut items) = gathered;
+        let Some(engine) = &self.ranking else {
+            return (groups, items);
         };
-        let resource: LosslessString = state.root.to_string_lossy().as_ref().into();
-        input.memory_allowed = state.enabled && self.allowed(session, agent, "memory", &resource);
-        input.memory_read_allowed =
-            state.enabled && self.allowed(session, agent, "memory_read", &resource);
-        assess_recall_candidates(engine, session, input, cancellation).await
+        let candidates = groups
+            .iter()
+            .enumerate()
+            .map(|(index, group)| ranked_candidate(index, group, &items))
+            .collect();
+        let order = ranking(
+            engine,
+            session,
+            RecallAssessmentInput {
+                workflow: workflows::RECALL,
+                query,
+                candidates,
+                token_budget: budget,
+                max_items: groups.len(),
+                invocation_key: Some(format!("recall:{searched}")),
+            },
+        )
+        .await;
+        for (group, _) in &mut items {
+            if let Some(position) = order.iter().position(|index| index == group) {
+                *group = position;
+            }
+        }
+        let mut groups = groups.into_iter().map(Some).collect::<Vec<_>>();
+        let groups = order
+            .into_iter()
+            .filter_map(|index| groups.get_mut(index)?.take())
+            .collect();
+        (groups, items)
     }
 
     pub async fn restore_delegation(
@@ -706,6 +740,7 @@ impl Context {
         let memory = self.memory.clone();
         let approved = state.clone();
         let delivered = delivered.to_vec();
+        let task = query.clone();
         let started = std::time::Instant::now();
         let gathered =
             crate::exec::spawn_blocking(move || gather(&memory, &approved, &query, &delivered))
@@ -722,18 +757,50 @@ impl Context {
         let Ok(Ok((items, candidates, empty))) = gathered else {
             return Appended::skipped(Opportunity::Failed);
         };
+        if !allowed() {
+            return Appended::skipped(Opportunity::Ineligible);
+        }
+        let (items, candidates) = self
+            .rank(session, task, &searched, remaining, (items, candidates))
+            .await;
+        let (selection, items) = suffix(items, candidates, remaining);
+        let shown = selection
+            .iter()
+            .filter(|value| value["kind"] == "memory")
+            .flat_map(|value| {
+                let digest = value["sha256"].as_str();
+                value["matches"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |found| {
+                        Some((found["id"].as_str()?.to_owned(), digest?.to_owned()))
+                    })
+            })
+            .collect::<Vec<_>>();
         let memory_recheck = self.memory.clone();
         let state_recheck = state.clone();
-        let current =
-            crate::exec::spawn_blocking(move || memory_recheck.status(Scope::Repository)).await;
+        let current = crate::exec::spawn_blocking(move || {
+            let current = memory_recheck.status(Scope::Repository)?;
+            let unchanged = shown.iter().all(|(id, digest)| {
+                memory_recheck
+                    .read_at(&current, id)
+                    .is_ok_and(|read| read.digest == *digest)
+            });
+            Ok::<_, memory::Error>((current, unchanged))
+        })
+        .await;
         match current {
-            Ok(Ok(current)) if current == state_recheck && allowed() => (),
+            Ok(Ok((current, unchanged))) if current == state_recheck && allowed() => {
+                if !unchanged {
+                    return Appended::skipped(Opportunity::Failed);
+                }
+            }
             Ok(Ok(_) | Err(memory::Error::NotFound | memory::Error::Disabled)) => {
                 return Appended::skipped(Opportunity::Ineligible);
             }
             _ => return Appended::skipped(Opportunity::Failed),
         }
-        let (selection, items) = suffix(items, candidates, remaining);
         if selection.is_empty() {
             let opportunity = if items
                 .iter()
@@ -788,7 +855,19 @@ impl Context {
             Default::default()
         };
         if let Some(lessons) = lessons {
-            add_lessons(lessons, events, shown, budget, &mut selection, &mut items).await;
+            add_lessons(
+                LessonSource {
+                    lessons,
+                    ranking: self.ranking.as_ref(),
+                    session,
+                },
+                events,
+                shown,
+                budget,
+                &mut selection,
+                &mut items,
+            )
+            .await;
         }
         if selection.iter().all(|source| source["kind"] == "withheld") {
             return Appended {
@@ -856,8 +935,119 @@ impl Context {
     }
 }
 
+async fn ranking(
+    engine: &DecisionEngine,
+    session: &session::Id,
+    input: RecallAssessmentInput,
+) -> Vec<usize> {
+    let cancellation = Cancellation::default();
+    let usual = input
+        .candidates
+        .iter()
+        .filter_map(|candidate| candidate.id.parse().ok())
+        .collect();
+    let Some(outcome) = within_ranking_limit(
+        &cancellation,
+        assess_recall_candidates(engine, session, input, &cancellation),
+    )
+    .await
+    else {
+        return usual;
+    };
+    outcome
+        .selected_ids
+        .iter()
+        .filter_map(|id| id.parse().ok())
+        .collect()
+}
+
+struct LessonSource<'a> {
+    lessons: &'a dyn Lessons,
+    ranking: Option<&'a DecisionEngine>,
+    session: &'a session::Id,
+}
+
+impl LessonSource<'_> {
+    async fn ranked(
+        &self,
+        event: &Event,
+        matched: Vec<(Lesson, Hit)>,
+        budget: usize,
+    ) -> Vec<(Lesson, Hit)> {
+        let Some(engine) = self.ranking else {
+            return matched;
+        };
+        let open = matched
+            .iter()
+            .enumerate()
+            .filter(|(_, (lesson, _))| !lesson.withheld)
+            .map(|(place, _)| place)
+            .collect::<Vec<_>>();
+        let revisions = open
+            .iter()
+            .map(|place| &matched[*place].0)
+            .map(|lesson| format!("{}@{}", lesson.id, lesson.revision))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let candidates = open
+            .iter()
+            .map(|place| (place, &matched[*place]))
+            .map(|(place, (lesson, hit))| RecallCandidate {
+                id: place.to_string(),
+                keys: Vec::new(),
+                title: lesson.title.clone(),
+                excerpt: lesson.text.chars().take(RANKING_EXCERPT).collect(),
+                freshness: "unknown".to_owned(),
+                trust: "unverified".to_owned(),
+                clear: hit.same_path,
+                estimated_tokens: context_pressure::estimate_json(
+                    &ycoding_schema::JsonValue::String(lesson.text.as_str().into()),
+                ) as usize,
+            })
+            .collect();
+        let query = event.failure.as_ref().map_or_else(
+            || format!("{} {}", event.tool, event.paths.join(" ")),
+            |failure| {
+                failure
+                    .text
+                    .chars()
+                    .take(RANKING_EXCERPT)
+                    .collect::<String>()
+            },
+        );
+        let order = ranking(
+            engine,
+            self.session,
+            RecallAssessmentInput {
+                workflow: workflows::LESSONS,
+                query,
+                candidates,
+                token_budget: budget,
+                max_items: open.iter().filter(|place| **place < PER_EVENT).count(),
+                invocation_key: Some(format!(
+                    "lessons:{}",
+                    sha256(&format!("{}\n{revisions}", event.call))
+                )),
+            },
+        )
+        .await;
+        let mut matched = matched.into_iter().map(Some).collect::<Vec<_>>();
+        let mut ranked = order.into_iter();
+        (0..matched.len())
+            .filter_map(|place| {
+                let source = if open.contains(&place) {
+                    ranked.next()?
+                } else {
+                    place
+                };
+                matched.get_mut(source)?.take()
+            })
+            .collect()
+    }
+}
+
 async fn add_lessons(
-    lessons: &dyn Lessons,
+    source: LessonSource<'_>,
     events: &[Event],
     mut seen: BTreeSet<String>,
     budget: usize,
@@ -865,7 +1055,8 @@ async fn add_lessons(
     items: &mut Vec<ycoding_schema::recall::Item>,
 ) {
     for event in events {
-        let mut matched = lessons
+        let mut matched = source
+            .lessons
             .candidates(event)
             .await
             .into_iter()
@@ -873,6 +1064,7 @@ async fn add_lessons(
             .filter(|(lesson, _)| !seen.contains(&lesson.id))
             .collect::<Vec<_>>();
         matched.sort_by_key(|(_, hit)| !hit.same_path);
+        let matched = source.ranked(event, matched, budget).await;
         let mut deliveries = Vec::new();
         for (lesson, hit) in matched.into_iter().take(PER_EVENT) {
             seen.insert(lesson.id.clone());
@@ -919,7 +1111,7 @@ async fn add_lessons(
             }
         }
         if !deliveries.is_empty() {
-            lessons.delivered(event, &deliveries).await;
+            source.lessons.delivered(event, &deliveries).await;
         }
     }
 }
@@ -1068,6 +1260,51 @@ fn gather(
         })
         .collect();
     Ok((items, candidates, empty))
+}
+
+fn ranked_candidate(
+    index: usize,
+    group: &serde_json::Value,
+    items: &[(usize, recall::Item)],
+) -> RecallCandidate {
+    let members = || {
+        items
+            .iter()
+            .filter(move |(group, _)| *group == index)
+            .map(|(_, item)| item)
+    };
+    let okf = members().find_map(|item| item.okf.as_ref());
+    let title = members()
+        .filter_map(|item| item.id.to_utf8().ok())
+        .collect::<Vec<_>>()
+        .join(", ");
+    RecallCandidate {
+        id: index.to_string(),
+        keys: members()
+            .filter(|item| item.kind == recall::Kind::Memory)
+            .filter_map(|item| item.id.to_utf8().ok())
+            .collect(),
+        title,
+        excerpt: group["content"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(RANKING_EXCERPT)
+            .collect(),
+        freshness: match okf.map(|okf| okf.freshness) {
+            Some(recall::Freshness::Fresh) => "fresh",
+            Some(recall::Freshness::Stale) => "stale",
+            _ => "unknown",
+        }
+        .to_owned(),
+        trust: match okf.map(|okf| okf.trust) {
+            Some(recall::Trust::Trusted) => "trusted",
+            _ => "unverified",
+        }
+        .to_owned(),
+        clear: members().any(|item| item.method == recall::Method::Exact),
+        estimated_tokens: message_tokens(&replay::message(false, std::slice::from_ref(group))),
+    }
 }
 
 fn memory_item(

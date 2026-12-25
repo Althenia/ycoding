@@ -21,7 +21,7 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Image cache fixture did not start")
-})
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()

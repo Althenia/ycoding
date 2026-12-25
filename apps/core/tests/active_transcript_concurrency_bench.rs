@@ -187,7 +187,7 @@ async fn active_transcript_concurrent_reads_during_large_write() {
                 .await
                 .unwrap();
             assert!(
-                matches!(large.messages.first(), Some(ycoding_schema::session_message::Info::Synthetic(row)) if row.text.as_str() == Some(revised.as_str()))
+                matches!(large.messages.first().map(AsRef::as_ref), Some(ycoding_schema::session_message::Info::Synthetic(row)) if row.text.as_str() == Some(revised.as_str()))
             );
         }
         report(

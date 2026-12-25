@@ -2,6 +2,10 @@
 
 Status: **Historical pre-release compatibility ledger.** Older entries retain the names and behavior that were accurate when written; current contracts live in Protocol, Schema, Core, and the indexed specifications.
 
+## 2026-12-24: Retry target on recent incidents
+
+- `ModelIncident_Item.retry` (tag 11, `sessionID`, `requestID`) is optional. `incident.recent` sets it only on a `guardrail-escalated` item whose guardrail request is still pending at read time. A client that does not read it sees the list as before, and an older runtime never sends it.
+
 ## 2026-12-22: Auto model selection and subagent run numbers
 
 - `session_switchModel_Request_payload.model` is optional. Omitting it returns the Session to Auto: the pending model intent is closed, the Session keeps no fixed model, the next Step resolves the agent's or the default model, and earlier Steps keep their recorded model. A transition in progress refuses the request as for any selection.
@@ -1420,3 +1424,17 @@ Compatibility:
 Compatibility:
 
 - Additive only. No new RPCs or authority widening; existing Session scope and auth checks apply. Old peers and records without `removed` treat archive state as a regular archive. Regenerate Rust and TypeScript bindings and handshake testdata during the combined release pass.
+
+## Interaction detail read
+
+- New read `session.interaction.detail` (ID 4134) returns `Interaction.Detail`: optional `generation`, `target` and `revealed`.
+- `revealed` is no longer a field of the Interaction status. The status messages keep their 0.4.6 shape, because 0.4.6 Rust clients refuse unknown fields.
+
+Compatibility:
+
+- A 0.4.6 client never calls the new operation. A newer client on an older runtime gets `unknown_operation` and claims no target kind. Regenerate the bindings and handshake testdata during the combined release pass.
+
+## Additions withheld from a 0.4.6 peer
+
+- `model.list` `configured`, the team shell list `running_truncated`, the incident item `retry` and the usage report row `inclusive` are sent on a direct connection only when the peer's Hello carries this contract digest, and through the remote connector only when the request sets `additions`.
+- `model.list`, `session.team.shell.list`, `incident.recent`, `usage.report` and `session.usageReport` requests gain an optional `additions` field. A 0.4.6 service ignores it.

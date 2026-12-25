@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use super::*;
 use crate::filesystem_fixture;
 use compio_ws::tungstenite::{Message as Frame, client::IntoClientRequest};
@@ -333,20 +340,22 @@ fn success<T: Message + Name + Default>(outcome: Outcome) -> T {
 fn authenticated_dots_respond_settles_once_and_rejects_stale_replay() {
     const CHILD: &str = "YCODING_DOTS_RESPOND_TEST_PROCESS";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                concat!(
-                    module_path!(),
-                    "::authenticated_dots_respond_settles_once_and_rejects_stale_replay"
-                )
-                .strip_prefix("ycoding_runtime::")
-                .unwrap(),
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::authenticated_dots_respond_settles_once_and_rejects_stale_replay"
+                    )
+                    .strip_prefix("ycoding_runtime::")
+                    .unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1"),
+            None,
+        )
+        .unwrap();
         assert!(
             status.success(),
             "isolated approval test exited with {status}"

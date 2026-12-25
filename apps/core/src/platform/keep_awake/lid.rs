@@ -72,6 +72,14 @@ fn machine_file(path: &Path) -> Option<File> {
     File::open(path).ok()
 }
 
+/// Gives a lock back at once. A process that starts at this moment holds a copy of the file, and
+/// closing ours alone would leave the lock with it for a while.
+fn release(file: &mut Option<File>) {
+    if let Some(file) = file.take() {
+        let _ = file.unlock();
+    }
+}
+
 fn nobody_else_holds(path: Option<&Path>) -> Option<Option<File>> {
     let Some(file) = path.and_then(machine_file) else {
         return Some(None);
@@ -132,6 +140,7 @@ pub(super) fn guard(
                         let _ = write_marker(file, false);
                     }
                 }
+                let _ = owner.unlock();
                 return;
             }
             Err(std::fs::TryLockError::WouldBlock) => {}
@@ -233,8 +242,8 @@ impl Controller {
     }
     pub fn close(&mut self) {
         if self.owner.is_some() && self.guarded {
-            self.owner = None;
-            self.machine = None;
+            release(&mut self.owner);
+            release(&mut self.machine);
             self.guarded = false;
             self.state = LidState::Off;
         } else {
@@ -284,7 +293,7 @@ impl Controller {
         let previously_armed = self.armed();
         if enabled && !previously_armed && self.write(true).is_err() {
             self.state = LidState::Error;
-            self.owner = None;
+            release(&mut self.owner);
             return;
         }
         if enabled {
@@ -296,7 +305,7 @@ impl Controller {
                     .filter(|file| file.try_lock_shared().is_ok());
             }
         } else {
-            self.machine = None;
+            release(&mut self.machine);
         }
         let claim = (!enabled).then(|| nobody_else_holds(self.shared.as_deref()));
         self.state = if matches!(claim, Some(None)) {
@@ -304,7 +313,7 @@ impl Controller {
         } else {
             (self.native)(enabled)
         };
-        drop(claim);
+        release(&mut claim.flatten().flatten());
         if enabled && !self.guarded && self.state != LidState::Unsupported {
             self.guarded = self.start_guard();
         }
@@ -315,7 +324,7 @@ impl Controller {
             {
                 self.state = LidState::Error;
             }
-            self.owner = None;
+            release(&mut self.owner);
             self.guarded = false;
         }
     }

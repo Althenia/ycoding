@@ -774,7 +774,20 @@ impl Desktop {
                 Some(Item::new(
                     "retry-send",
                     None,
-                    "Not sent · Retry",
+                    match self
+                        .state
+                        .send
+                        .as_ref()
+                        .filter(|result| {
+                            self.state.retry_send.as_ref() == Some(&result.ids.message_id)
+                        })
+                        .map(|result| &result.outcome)
+                    {
+                        Some(ui::SendOutcome::Unconfirmed(reason)) => {
+                            format!("{reason} · Retry")
+                        }
+                        _ => "Not sent · Retry".into(),
+                    },
                     Tone::Caution,
                 ))
             } else if self.companion.pending_goal.is_some()

@@ -5,7 +5,7 @@ use crate::{
     launch::{Selection, Target, random_hex},
     shell,
     terminal::{self, Editor, Key},
-    transcript::{Event, PAGE, Transcript},
+    transcript::{Event, PAGE, Placed, Transcript},
     ui::Terminal,
     view, wire,
 };
@@ -25,7 +25,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use ycoding_client::{Client, Error, Location, Scope};
+use ycoding_client::{Client, Error, Location, Scope, transcript::Place};
 
 mod member_execution;
 mod tool_pages;
@@ -146,7 +146,7 @@ pub(crate) struct App {
     pub(crate) session_preview: Option<Value>,
     pub(crate) transcript_layout: std::cell::RefCell<view::TranscriptCache>,
     pub(crate) presentation_time: Option<u64>,
-    quit_confirmation: Option<(Instant, bool)>,
+    quit_confirmation: Option<Instant>,
     pub recall: crate::recall::Recall,
     pub(crate) recall_places: std::cell::RefCell<std::rc::Rc<crate::recall::Places>>,
     editor_selection: Option<Value>,
@@ -164,6 +164,7 @@ pub(crate) struct App {
     clicks: Option<(Instant, (usize, usize), u8)>,
     pub(crate) hover: Option<(usize, usize)>,
     pub(crate) message_menu: Option<crate::message_menu::Menu>,
+    pub(crate) more_tools: Option<Box<crate::tool_page::Page>>,
     pub(crate) pending_edit: Option<PendingEditDraft>,
     pending_edit_in_flight: BTreeMap<(String, String), PendingEditSubmission>,
     next_pending_edit_id: u64,
@@ -178,6 +179,7 @@ pub(crate) struct App {
     frontend_route: Option<(usize, usize)>,
     pub online: bool,
     reconnect_overlay_at: Option<Instant>,
+    pub(crate) reconnect_requested: bool,
     pub fresh: bool,
     pub(crate) session_sync_error: Option<String>,
     pub notice: String,
@@ -229,9 +231,13 @@ pub(crate) struct App {
     pub terminals: Vec<Value>,
     pub shells: Vec<shell::Shell>,
     pub shell_list_error: Option<String>,
+    pub shell_coverage: shell::Coverage,
     pub shell_notice: String,
+    pub shell_filter: shell::Filter,
+    pub shell_armed: Option<String>,
     pub shell_serial: u64,
     pub shell_sync: shell::ShellSync,
+    shell_changes: VecDeque<(String, String)>,
     attachment_serial: u64,
     clipboard_serial: u64,
     clipboard_pending: bool,
@@ -295,10 +301,11 @@ pub(crate) struct App {
     pub services: crate::services::State,
     pub(crate) side_usage: Option<Box<crate::usage::Usage>>,
     pub(crate) side_meetings: Option<(u64, Option<Meetings>)>,
-    epoch: String,
+    pub(crate) epoch: String,
     busy: Option<Mutation>,
     priority_controls: BTreeSet<Identity>,
     switching_model: Option<Value>,
+    custom_model: Option<CustomModel>,
     model_failures: BTreeMap<String, (Value, String)>,
     auto_prompt: Option<(String, String, Prompt)>,
     home_copy_prompt: Option<(u64, Prompt)>,
@@ -966,7 +973,7 @@ enum Mutation {
     },
 }
 
-enum Settlement {
+pub(crate) enum Settlement {
     Unsent,
     Rejected(String),
     Unknown,
@@ -983,12 +990,14 @@ impl Settlement {
 }
 
 enum Reply {
+    MeetingExport(String, io::Result<String>),
     RepairTold(Option<String>),
     Operations(crate::operations::Response),
     ScenarioSaved(Box<crate::answer::ScenarioSave>, Result<(), String>),
     Scenarios(String, Result<Value, String>),
     ContextSource(String, Result<Box<crate::context_page::Child>, String>),
-    ContextHistory(String, Result<Vec<Value>, String>),
+    ContextHistory(String, String, Result<crate::context_page::Turns, String>),
+    ContextCompactions(String, Option<String>, io::Result<Value>),
     Undo(u64, io::Result<Value>),
     Files(u64, io::Result<ycoding_client::Domain>),
     FrontendManifest(u64, Location, Option<crate::frontend_extensions::Manifest>),
@@ -999,6 +1008,7 @@ enum Reply {
     DecisionHistory(u64, String, Result<Value, String>),
     Forms(u64, io::Result<Vec<decision::Pending>>),
     Older(u64, String, io::Result<Value>),
+    Place(u64, Place, io::Result<Value>),
     List(u64, io::Result<Vec<Value>>),
     Changes(u64, io::Result<Vec<Value>>),
     Autonomy(u64, String, bool, io::Result<Value>),
@@ -1006,7 +1016,7 @@ enum Reply {
     Models(u64, io::Result<crate::model::ProviderCatalog>),
     ProviderModels(u64, u64, io::Result<crate::model::ProviderCatalog>),
     Terminals(u64, io::Result<Vec<Value>>),
-    Shells(u64, io::Result<Vec<shell::Shell>>),
+    Shells(u64, io::Result<shell::Listing>),
     Output(u64, u64, io::Result<shell::Output>),
     VerifyKill(u64, u64, shell::Shell, io::Result<(Value, Location)>),
     Write(u64, Mutation, Option<Location>, Result<Value, Settlement>),
@@ -1325,19 +1335,56 @@ async fn accounting(client: &Client, session_gen: u64, id: String, revision: u64
     )
 }
 
-async fn context_history(client: &Client, id: &str) -> Result<Vec<Value>, String> {
+/// The turns before one place. Pages without a turn are passed over.
+async fn context_history(
+    client: &Client,
+    cache: &ycoding_client::transcript::Cache,
+    id: &str,
+    place: &str,
+) -> Result<crate::context_page::Turns, String> {
+    let mut rows = Vec::new();
+    let mut before = place.to_owned();
+    loop {
+        let (page, _) = read_snapshot(client, cache, id, Some(before.as_str()), None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let messages = page["messages"].as_array().ok_or("no messages were sent")?;
+        crate::context_page::earlier(messages, &mut rows);
+        let older = wire::field(&page, "before").map(str::to_owned);
+        match older {
+            Some(older) if older == before => return Err("the page did not move on".into()),
+            Some(older) if !rows.iter().any(crate::context_page::turn) => before = older,
+            older => return Ok(crate::context_page::Turns { rows, older }),
+        }
+    }
+}
+
+async fn context_compactions(client: &Client, id: &str, before: Option<&str>) -> io::Result<Value> {
+    let mut request = json!({"params":{"sessionID":id}});
+    if client.has_matching_contract() {
+        request["query"] = json!({"limit":COMPACTION_PAGE});
+        if let Some(before) = before {
+            request["query"]["before"] = json!(before);
+        } else {
+            request["query"]["original"] = json!(true);
+        }
+    }
     let mut result = wire::read(
         client,
-        "session.messages",
+        "session.compaction.list",
         Scope::Session(id.into()),
-        json!({"params":{"sessionID":id}}),
+        request,
     )
-    .await
-    .map_err(|error| error.to_string())?;
-    match result["data"]["data"].take() {
-        Value::Array(messages) => Ok(messages),
-        _ => Err("Invalid Session history".into()),
-    }
+    .await?;
+    Ok(result["data"].take())
+}
+
+fn compaction_job(jobs: &mut JoinSet<Reply>, client: &Client, id: String, before: Option<String>) {
+    let client = client.clone();
+    jobs.spawn(async move {
+        let result = context_compactions(&client, &id, before.as_deref()).await;
+        Reply::ContextCompactions(id, before, result)
+    });
 }
 
 async fn context_child(
@@ -1349,12 +1396,19 @@ async fn context_child(
     let (snapshot, _) = read_snapshot(client, cache, child, None, None)
         .await
         .map_err(|error| error.to_string())?;
-    let (messages, older) = {
+    let (messages, before) = {
         let mut transcript = Transcript::default();
         transcript
             .latest(child, epoch, snapshot)
             .map_err(|error| error.to_string())?;
-        (transcript.messages, transcript.before.is_some())
+        (
+            transcript
+                .recorded()
+                .into_iter()
+                .map(crate::context_page::outline)
+                .collect(),
+            transcript.before,
+        )
     };
     let diagnostics = wire::read(
         client,
@@ -1367,7 +1421,7 @@ async fn context_child(
         .take();
     Ok(Box::new(crate::context_page::Child {
         messages,
-        older,
+        before,
         diagnostics: Some(diagnostics).filter(Value::is_object),
     }))
 }
@@ -1377,8 +1431,11 @@ struct SessionControls {
     running: bool,
 }
 
+const COMPACTION_PAGE: u64 = 100;
+
 /// Recently visited Sessions whose last view is shown again while a switch back synchronizes.
 const VIEW_CACHE: usize = 8;
+const VIEW_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 struct SessionView {
     id: String,
@@ -1389,10 +1446,11 @@ struct SessionView {
     autonomy: Value,
     todos: Vec<Value>,
     shells: Vec<shell::Shell>,
+    shell_coverage: shell::Coverage,
     subagents: usize,
 }
 
-/// Least recently visited first; bounded by `VIEW_CACHE`.
+/// Least recently visited first; bounded by `VIEW_CACHE` and `VIEW_CACHE_BYTES`.
 #[derive(Default)]
 struct Views(VecDeque<SessionView>);
 
@@ -1403,6 +1461,16 @@ impl Views {
             self.0.pop_front();
         }
         self.0.push_back(view);
+        let mut bytes: usize = self
+            .0
+            .iter()
+            .map(|view| view.transcript.resident_bytes())
+            .sum();
+        while bytes > VIEW_CACHE_BYTES
+            && let Some(oldest) = self.0.pop_front()
+        {
+            bytes -= oldest.transcript.resident_bytes();
+        }
     }
 
     fn take(&mut self, id: &str, location: &Location, epoch: &str) -> Option<SessionView> {
@@ -1509,6 +1577,76 @@ impl SessionSync {
     }
 }
 
+const STILL_SENDING: &str = "Still sending your choice…";
+const STILL_OPEN: &str = "The request is still open. Choose again to send your choice.";
+const PACE: Duration = Duration::from_secs(1);
+const CHANGED_FILES_PACE: Duration = Duration::from_secs(5);
+const SHELL_CHANGES: usize = 256;
+
+#[derive(Clone, Copy)]
+enum Paced {
+    Sessions,
+    Projects,
+    Chrome,
+    Mcp,
+    Capabilities,
+    Forms,
+    Changes,
+    Accounting,
+    Tasks,
+    Operations,
+    Swarm,
+    Usage,
+    ChangesDialog,
+    Decisions,
+}
+
+const PACED: usize = Paced::Decisions as usize + decision::Kind::ALL.len();
+
+struct Pace {
+    next: [Option<Instant>; PACED],
+    held: Option<Instant>,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            next: [None; PACED],
+            held: None,
+        }
+    }
+}
+
+impl Pace {
+    fn ready(&mut self, slot: usize, now: Instant) -> bool {
+        let Some(at) = self.next[slot].filter(|at| now < *at) else {
+            return true;
+        };
+        self.held = Some(self.held.map_or(at, |held| held.min(at)));
+        false
+    }
+
+    fn spend(&mut self, slot: usize, now: Instant) {
+        self.next[slot] = Some(now + PACE);
+    }
+
+    fn take_every(&mut self, slot: usize, now: Instant, every: Duration) -> bool {
+        if !self.ready(slot, now) {
+            return false;
+        }
+        self.next[slot] = Some(now + every);
+        true
+    }
+
+    fn take(&mut self, slot: usize, now: Instant) -> bool {
+        if !self.ready(slot, now) {
+            return false;
+        }
+        self.spend(slot, now);
+        true
+    }
+}
+
 #[derive(Default)]
 struct DecisionRead {
     active: bool,
@@ -1518,8 +1656,12 @@ struct DecisionRead {
 }
 
 impl DecisionRead {
+    fn due(&self) -> bool {
+        !self.active && self.result.is_none()
+    }
+
     fn start(&mut self) -> bool {
-        if self.active || self.result.is_some() {
+        if !self.due() {
             return false;
         }
         self.active = true;
@@ -1550,12 +1692,14 @@ impl DecisionRead {
 }
 
 enum Action {
+    MeetingExport(String, &'static str, String),
     None,
     Quit,
     Files(crate::files::Op),
     Scenario(Box<crate::answer::ScenarioSave>),
     ContextSource(String),
-    ContextHistory(String),
+    ContextHistory(String, String),
+    ContextCompactions(String, Option<String>),
     Undo(crate::undo::Op),
     Switch(String),
     List,
@@ -1701,14 +1845,51 @@ impl App {
         )
     }
 
-    fn context_history(&mut self, session: &str, result: Result<Vec<Value>, String>) {
+    fn context_history(
+        &mut self,
+        session: &str,
+        place: &str,
+        result: Result<crate::context_page::Turns, String>,
+    ) {
         match std::mem::replace(&mut self.modal, Modal::None) {
             Modal::Context(mut page) => {
-                page.read(self, session, result);
+                page.read(self, session, place, result);
                 self.modal = Modal::Context(page);
             }
             other => self.modal = other,
         }
+    }
+
+    fn context_compactions(
+        &mut self,
+        session: &str,
+        before: Option<&str>,
+        result: io::Result<Value>,
+    ) -> Action {
+        let again = match &mut self.modal {
+            Modal::Context(page) => page.listed(session, before, result),
+            _ => false,
+        };
+        if again {
+            self.read_compactions()
+        } else {
+            Action::None
+        }
+    }
+
+    fn read_compactions(&mut self) -> Action {
+        self.step_compactions(crate::context_page::Step::Newest)
+    }
+
+    fn step_compactions(&mut self, step: crate::context_page::Step) -> Action {
+        let Modal::Context(mut page) = std::mem::replace(&mut self.modal, Modal::None) else {
+            return Action::None;
+        };
+        let wanted = page.compactions(self, step);
+        self.modal = Modal::Context(page);
+        wanted.map_or(Action::None, |(session, before)| {
+            Action::ContextCompactions(session, before)
+        })
     }
 
     fn agent_removed(&mut self, session: &str) -> bool {
@@ -2802,6 +2983,7 @@ impl App {
             clicks: None,
             hover: None,
             message_menu: None,
+            more_tools: None,
             pending_edit: None,
             pending_edit_in_flight: BTreeMap::new(),
             next_pending_edit_id: 0,
@@ -2816,6 +2998,7 @@ impl App {
             frontend_route: None,
             online: false,
             reconnect_overlay_at: None,
+            reconnect_requested: false,
             fresh: false,
             session_sync_error: None,
             notice: "Connecting".into(),
@@ -2867,9 +3050,13 @@ impl App {
             terminals: Vec::new(),
             shells: Vec::new(),
             shell_list_error: None,
+            shell_coverage: shell::Coverage::Unread,
             shell_notice: String::new(),
+            shell_filter: shell::Filter::default(),
+            shell_armed: None,
             shell_serial: 0,
             shell_sync: shell::ShellSync::default(),
+            shell_changes: VecDeque::new(),
             attachment_serial: 0,
             clipboard_serial: 0,
             clipboard_pending: false,
@@ -2937,6 +3124,7 @@ impl App {
             busy: None,
             priority_controls: BTreeSet::new(),
             switching_model: None,
+            custom_model: None,
             model_failures: BTreeMap::new(),
             auto_prompt: None,
             home_copy_prompt: None,
@@ -3363,15 +3551,20 @@ impl App {
                 self.providers = catalog.providers;
                 self.models = catalog.models;
             }
-            Err(_) if !asked && !self.models.is_empty() => {
-                self.catalog_retry.failed(Instant::now())
+            Err(error) => {
+                let never_loaded = self.models.is_empty();
+                if never_loaded || !asked {
+                    self.catalog_retry.failed(Instant::now());
+                }
+                if never_loaded || asked {
+                    self.status(
+                        format!(
+                            "Model catalog unavailable (draft kept · retry: Refresh models and providers): {error}"
+                        ),
+                        true,
+                    );
+                }
             }
-            Err(error) => self.status(
-                format!(
-                    "Model catalog unavailable (draft kept · retry: Refresh models and providers): {error}"
-                ),
-                true,
-            ),
         }
     }
 
@@ -3475,7 +3668,10 @@ impl App {
             Err(error) => {
                 self.recall.finished = true;
                 self.recall.incomplete = true;
-                self.status(format!("Recall history unavailable: {error}"), true);
+                if matches!(&self.modal, Modal::Tool(page) if page.kind == crate::tool_page::Kind::Recall)
+                {
+                    self.status(format!("Recall history unavailable: {error}"), true);
+                }
             }
         }
     }
@@ -3532,7 +3728,6 @@ impl App {
             self.park_view(previous);
         }
         let saved = self.saved_composers.remove(&id);
-        let chosen = created || saved.is_some();
         let (composer, view) = saved.unwrap_or_default();
         self.composer = composer;
         if let Some((page, cache)) = warm_composer {
@@ -3543,12 +3738,11 @@ impl App {
             self.draft = draft;
         }
         self.reset();
-        self.sheets.view = if conversation {
+        self.sheets.view = if created || conversation {
             crate::sheet::View::Focus
         } else {
             view
         };
-        self.sheets.chosen = chosen || conversation;
         self.restore_view(&id);
         if let Some(active) = self
             .composer
@@ -3645,6 +3839,7 @@ impl App {
             autonomy: std::mem::take(&mut self.autonomy),
             todos: std::mem::take(&mut self.todos),
             shells: std::mem::take(&mut self.shells),
+            shell_coverage: std::mem::take(&mut self.shell_coverage),
             subagents: self.subagents,
         });
     }
@@ -3658,6 +3853,7 @@ impl App {
         self.autonomy = view.autonomy;
         self.todos = view.todos;
         self.shells = view.shells;
+        self.shell_coverage = view.shell_coverage;
         self.subagents = view.subagents;
     }
 
@@ -3867,7 +4063,10 @@ impl App {
         self.todos.clear();
         self.terminals.clear();
         self.shells.clear();
+        self.shell_coverage = shell::Coverage::Unread;
         self.shell_sync.invalidate();
+        self.shell_sync.forget();
+        self.shell_changes.clear();
         self.shell_list_error = None;
         self.shell_notice.clear();
         self.changes.clear();
@@ -3882,6 +4081,7 @@ impl App {
             ..Default::default()
         };
         self.sheets = crate::sheet::State::default();
+        self.more_tools = None;
         self.find = crate::find::State::default();
         self.session_preview = None;
         self.diagnostics = None;
@@ -3965,21 +4165,28 @@ impl App {
         self.shell_sync.due(now).map(|generation| (id, generation))
     }
 
-    fn settle_shells(&mut self, generation: u64, result: io::Result<Vec<shell::Shell>>) {
-        if !self.shell_sync.settle(generation) {
+    fn settle_shells(&mut self, generation: u64, result: io::Result<shell::Listing>, now: Instant) {
+        if !self.shell_sync.settle(generation, now) {
             return;
         }
         self.shell_list_error = result.as_ref().err().map(ToString::to_string);
         match result {
-            Ok(shells) => {
+            Ok(mut listing) => {
                 self.shell_sync.succeeded();
-                self.shells = shells;
+                self.shell_sync
+                    .confirm(std::mem::take(&mut self.shells), &mut listing);
+                self.shell_coverage = match (listing.running_partial, listing.partial) {
+                    (true, _) => shell::Coverage::Partial,
+                    (false, true) => shell::Coverage::History,
+                    (false, false) => shell::Coverage::Complete,
+                };
+                self.shells = listing.shells;
                 if matches!(self.modal, Modal::Shells(_)) {
                     self.shell_notice.clear();
                 }
             }
             Err(error) => {
-                self.shell_sync.failed(Instant::now());
+                self.shell_sync.failed(now);
                 if matches!(self.modal, Modal::Shells(_))
                     && (self.shell_sync.reading_asked() || self.shells.is_empty())
                 {
@@ -4190,6 +4397,10 @@ impl App {
         }
     }
 
+    pub(crate) fn set_terminal_width(&mut self, width: usize) {
+        self.rail.wide = width >= crate::sheet::BOARD_MIN_WIDTH;
+    }
+
     pub(crate) fn presentation_time(&self) -> u64 {
         self.presentation_time.unwrap_or_else(epoch_millis)
     }
@@ -4352,6 +4563,11 @@ impl App {
     }
 
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
+        if !matches!(key, Key::Focus(_) | Key::ThemeMode(_) | Key::Reply(_))
+            && let Some(action) = self.more_key(&key, dimensions)
+        {
+            return action;
+        }
         match key {
             Key::PasteEvent
                 if matches!(
@@ -4477,6 +4693,12 @@ impl App {
         {
             return action;
         }
+        if matches!(key, Key::Click { .. } | Key::Wheel { .. })
+            && matches!(&self.modal, Modal::Tool(page) if page.popup())
+        {
+            self.pointer = None;
+            return self.tool_key(key, dimensions);
+        }
         if let Key::Click { row, col } = key {
             let link = crate::atelier::at(&self.page_spots.borrow(), row, col).cloned();
             if let Some(intent) = link {
@@ -4513,39 +4735,46 @@ impl App {
             self.open_decision(request);
             return Action::None;
         }
-        let deliberate = key == Key::CtrlCPress;
-        let key = if deliberate { Key::Ctrl('c') } else { key };
+        let key = if key == Key::CtrlCPress {
+            Key::Ctrl('c')
+        } else {
+            key
+        };
         let control_c = key == Key::Ctrl('c');
         let action = self.edit_intent_at(key, dimensions, now);
         if control_c && matches!(action, Action::Quit) {
-            return self.confirm_ctrl_c(now, deliberate);
+            if self.frontend_route.is_some()
+                || !matches!(self.modal, Modal::None)
+                || crate::actions::engaged(self)
+                || crate::drafting::engaged(self)
+                || crate::history::engaged(self)
+                || crate::navigate::engaged(self)
+                || crate::skills::engaged(self)
+            {
+                return self.edit_intent_at(Key::Escape, dimensions, now);
+            }
+            return self.confirm_ctrl_c(now);
         }
         self.quit_confirmation = None;
         action
     }
 
-    fn confirm_ctrl_c(&mut self, now: Instant, deliberate: bool) -> Action {
-        if deliberate
-            && self
-                .quit_confirmation
-                .is_some_and(|(deadline, armed)| armed && now < deadline)
+    fn confirm_ctrl_c(&mut self, now: Instant) -> Action {
+        if self
+            .quit_confirmation
+            .take()
+            .is_some_and(|deadline| now < deadline)
         {
-            self.quit_confirmation = None;
             return Action::Quit;
         }
-        self.quit_confirmation = Some((now + Duration::from_secs(2), deliberate));
+        self.quit_confirmation = Some(now + Duration::from_secs(2));
         Action::None
     }
 
     pub(crate) fn quit_hint(&self, now: Instant) -> Option<&'static str> {
-        let (deadline, deliberate) = self.quit_confirmation?;
-        (now < deadline).then_some(if deliberate {
-            "Press Ctrl+C again to exit"
-        } else if self.reconnect_overlay_age(now).is_some() {
-            "Press Ctrl+D to exit this terminal"
-        } else {
-            "Use /exit to quit in this terminal"
-        })
+        self.quit_confirmation
+            .filter(|deadline| now < *deadline)
+            .map(|_| "Press Ctrl+C again to quit")
     }
 
     fn pointer_down(
@@ -5322,18 +5551,19 @@ impl App {
             return match crate::meeting::key(self, key, dimensions) {
                 crate::meeting::Next::None => Action::None,
                 crate::meeting::Next::Chat(id) => Action::Switch(id),
+                crate::meeting::Next::Defaults => {
+                    let next = crate::controls::open(self, crate::controls::Start::Meetings);
+                    self.service(next)
+                }
                 crate::meeting::Next::Recaps => {
                     let next = crate::controls::open(self, crate::controls::Start::Recaps);
                     self.service(next)
                 }
-                crate::meeting::Next::Ask(question) => {
-                    let kept = std::mem::replace(&mut self.draft, Editor::tracked());
-                    self.draft.paste(question, false);
-                    let action = self.submit_prompt(None);
-                    let sent = self.draft.text().is_empty();
-                    self.draft = kept;
-                    crate::meeting::asked(self, sent);
-                    action
+                crate::meeting::Next::Copy(text) => Action::Copy(text),
+                crate::meeting::Next::Export(kind, text) => {
+                    self.meeting.id().map_or(Action::None, |id| {
+                        Action::MeetingExport(id.into(), kind, text)
+                    })
                 }
             };
         }
@@ -5378,6 +5608,7 @@ impl App {
                     self.attention.available();
                     return Action::None;
                 }
+                crate::interaction::focused(self);
                 let next = crate::controls::focused(self);
                 return self.service(next);
             }
@@ -5997,7 +6228,13 @@ impl App {
                         selected,
                         crate::attachment::list(&self.transcript.messages).len(),
                     ),
-                    Modal::Shells(selected) => (selected, self.shells.len()),
+                    Modal::Shells(selected) => (
+                        selected,
+                        self.shells
+                            .iter()
+                            .filter(|shell| self.shell_filter.shows(shell))
+                            .count(),
+                    ),
                     Modal::Decisions(selected) => (selected, inbox),
                     Modal::Changes {
                         selected,
@@ -6243,6 +6480,7 @@ impl App {
                 Key::Char('U') => {
                     let (mut usage, requests) = crate::usage::Usage::open();
                     usage.enable(&self.settings);
+                    usage.hold(self.id.as_deref(), &self.transcript.messages);
                     usage.quota_interval =
                         Some(crate::services::quota_refresh_footer(&self.services));
                     self.modal = Modal::Usage(Box::new(usage));
@@ -6590,6 +6828,9 @@ impl App {
             } => {
                 use crate::model::{Pick, Stage, is_antigravity, options};
                 use crate::wire::field;
+                if matches!(stage, Stage::Custom(_)) {
+                    return self.custom_model_key(key);
+                }
                 let choices = crate::model::list_options(
                     &self.models,
                     stage,
@@ -6663,7 +6904,7 @@ impl App {
                                 Pick::Profile(model, profile) => {
                                     crate::cycle::toggle_favorite(self, model, profile.as_deref());
                                 }
-                                Pick::Selection(_) => {}
+                                Pick::Selection(_) | Pick::Custom => {}
                             }
                         }
                         return Action::None;
@@ -6689,6 +6930,7 @@ impl App {
                                 .get(&self.id)
                                 .unwrap_or(&self.transcript.info["model"]);
                             let mut next_index = 0;
+                            let mut no_session = false;
                             let selection = match choice {
                                 Pick::Model(model) => {
                                     if is_antigravity(&model) {
@@ -6741,9 +6983,19 @@ impl App {
                                     }
                                 }
                                 Pick::Selection(r) => Some(r),
+                                Pick::Custom => {
+                                    no_session = self.id.is_none();
+                                    if !no_session {
+                                        *stage = Stage::Custom(Box::default());
+                                    }
+                                    None
+                                }
                             };
                             *selected = next_index;
                             filter.clear();
+                            if no_session {
+                                self.status("Open a Session to use a custom model", false);
+                            }
                             if selection.as_ref().is_some_and(Value::is_null) {
                                 self.stage_model(Value::Null);
                                 self.modal = Modal::None;
@@ -6856,36 +7108,16 @@ impl App {
                 return Action::None;
             }
             Modal::Shells(selected) => {
-                match key {
-                    Key::Escape => self.modal = Modal::None,
-                    Key::Char('r') => return Action::Shells,
-                    Key::Down => {
-                        *selected = selected
-                            .saturating_add(1)
-                            .min(self.shells.len().saturating_sub(1))
-                    }
-                    Key::Up => *selected = selected.saturating_sub(1),
-                    Key::Enter => {
-                        if let Some(shell) = self.shells.get(*selected) {
-                            self.modal = Modal::ShellOutput {
-                                shell: shell.clone(),
-                                text: String::new(),
-                                ansi: shell::EscapeState::default(),
-                                cursor: 0,
-                                back: 0,
-                            };
-                            self.shell_notice = "Loading output…".into();
-                            self.shell_serial += 1;
-                            return Action::Output;
-                        }
-                    }
-                    _ => {}
-                }
-                return Action::None;
+                let at = *selected;
+                return self.shell_list_key(key, at);
             }
             Modal::ShellOutput {
                 back, text, shell, ..
             } => {
+                let armed = self.shell_armed.take();
+                if armed.is_some() {
+                    self.shell_notice.clear();
+                }
                 let rows = dimensions.1.saturating_sub(7).max(1);
                 match key {
                     _ if commands.contains(&"shell_output_kill") && shell.status() == "running" => {
@@ -6896,6 +7128,24 @@ impl App {
                     _ if commands.contains(&"shell_output_back") => {
                         self.modal = Modal::None;
                         self.shell_serial += 1;
+                    }
+                    Key::Char('x') if shell.status() != "running" => {
+                        let id = shell.id.clone();
+                        let Some(session) = self.id.clone() else {
+                            return Action::None;
+                        };
+                        if armed.as_deref() != Some(id.as_str()) {
+                            self.shell_armed = Some(id);
+                            self.shell_notice = "x again removes this command".into();
+                            return Action::None;
+                        }
+                        self.shell_serial += 1;
+                        self.modal = Modal::Shells(0);
+                        return Action::Composer(crate::composer::Op::ShellRecord {
+                            session,
+                            shell: id,
+                            restore: false,
+                        });
                     }
                     Key::Char('r') => return Action::Output,
                     Key::Up | Key::PageUp => {
@@ -7010,20 +7260,31 @@ impl App {
                     self.modal = Modal::Context(page);
                     return child.map_or(Action::None, Action::ContextSource);
                 }
-                if key == Key::Left
-                    && let Some(wanted) = page.wanted(self)
-                {
-                    let action = match wanted {
-                        crate::context_page::Wanted::Page => Action::Older,
-                        crate::context_page::Wanted::All(session) => {
-                            Action::ContextHistory(session)
-                        }
-                    };
+                if let Key::Char(step @ ('o' | 'n')) = key {
                     self.modal = Modal::Context(page);
-                    return action;
+                    return self.step_compactions(match step {
+                        'n' => crate::context_page::Step::Newer,
+                        _ => crate::context_page::Step::Older,
+                    });
                 }
-                let points = crate::context_page::point_count(self, &page);
-                if page.key(points, &key, dimensions.1.saturating_sub(3)) {
+                let side = match key {
+                    Key::Left => Some(crate::context_page::Side::Older),
+                    Key::Right => Some(crate::context_page::Side::Newer),
+                    _ => None,
+                };
+                if let Some(side) = side {
+                    let wanted = page.turn(self, side);
+                    self.modal = Modal::Context(page);
+                    return wanted.map_or(Action::None, |(session, place)| {
+                        Action::ContextHistory(session, place)
+                    });
+                }
+                let rows = if dimensions.0 < crate::context_page::SIDE_FROM {
+                    dimensions.1
+                } else {
+                    crate::context_page::side_rows(dimensions.1)
+                };
+                if page.key(&key, rows.saturating_sub(3)) {
                     self.modal = Modal::Context(page);
                 }
                 return Action::None;
@@ -7330,7 +7591,7 @@ impl App {
                 "status_view" if idle || leader => self.run(Command::Status),
                 "session_new" if idle => Action::Landing,
                 "session_queued_prompts" if session => self.run(Command::Pending),
-                "app_exit" if leader && idle => Action::Quit,
+                "app_exit" if leader => Action::Quit,
                 "messages_redo" if idle && crate::actions::reverted(self) => {
                     self.run(Command::Redo)
                 }
@@ -7435,6 +7696,7 @@ impl App {
                 | "sidebar_tab"
                 | "board_classic"
                 | "board_column"
+                | "more_tools"
                 | "session_child_first"
                 | "session_rename" => continue,
                 name if idle => match crate::keymap::command(name) {
@@ -7448,6 +7710,83 @@ impl App {
             return Some(action);
         }
         None
+    }
+
+    fn shell_list_key(&mut self, key: Key, selected: usize) -> Action {
+        let listed = self
+            .shells
+            .iter()
+            .filter(|shell| self.shell_filter.shows(shell))
+            .cloned()
+            .collect::<Vec<_>>();
+        let current = listed.get(selected).cloned();
+        let armed = self.shell_armed.take();
+        if armed.is_some() {
+            self.shell_notice.clear();
+        }
+        match key {
+            Key::Escape => self.modal = Modal::None,
+            Key::Char('r') => return Action::Shells,
+            Key::Char('f') => {
+                self.shell_filter = self.shell_filter.next();
+                self.modal = Modal::Shells(0);
+            }
+            Key::Down => {
+                self.modal = Modal::Shells((selected + 1).min(listed.len().saturating_sub(1)))
+            }
+            Key::Up => self.modal = Modal::Shells(selected.saturating_sub(1)),
+            Key::Enter => {
+                if let Some(shell) = current {
+                    self.modal = Modal::ShellOutput {
+                        shell,
+                        text: String::new(),
+                        ansi: shell::EscapeState::default(),
+                        cursor: 0,
+                        back: 0,
+                    };
+                    self.shell_notice = "Loading output…".into();
+                    self.shell_serial += 1;
+                    return Action::Output;
+                }
+            }
+            Key::Char('x') => {
+                let (Some(shell), Some(session)) = (current, self.id.clone()) else {
+                    return Action::None;
+                };
+                let running = shell.status() == "running";
+                if armed.as_deref() != Some(shell.id.as_str()) {
+                    self.shell_notice = format!(
+                        "x again {} {}",
+                        if running { "stops" } else { "removes" },
+                        terminal::safe(shell.command())
+                    );
+                    self.shell_armed = Some(shell.id);
+                    return Action::None;
+                }
+                return if running {
+                    Action::Drafting(crate::drafting::kill(session, &shell))
+                } else {
+                    Action::Composer(crate::composer::Op::ShellRecord {
+                        session,
+                        shell: shell.id,
+                        restore: false,
+                    })
+                };
+            }
+            Key::Char('u') => {
+                if let (Some(shell), Some(session)) =
+                    (crate::composer::shell_undo(self), self.id.clone())
+                {
+                    return Action::Composer(crate::composer::Op::ShellRecord {
+                        session,
+                        shell: shell.id.clone(),
+                        restore: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+        Action::None
     }
 
     fn compose(&mut self, next: crate::composer::Next) -> Action {
@@ -8018,6 +8357,7 @@ impl App {
             Command::Usage => {
                 let (mut usage, requests) = crate::usage::Usage::open();
                 usage.enable(&self.settings);
+                usage.hold(self.id.as_deref(), &self.transcript.messages);
                 usage.quota_interval = Some(crate::services::quota_refresh_footer(&self.services));
                 self.modal = Modal::Usage(Box::new(usage));
                 Action::Usage(requests)
@@ -8060,7 +8400,7 @@ impl App {
             }
             Command::Swarm => {
                 let selected = self.office_selected.clone().or_else(|| self.id.clone());
-                self.modal = Modal::Swarm(crate::swarm::Page::open(false, selected));
+                self.modal = Modal::Swarm(crate::swarm::Page::board(selected));
                 Action::None
             }
             Command::Board => {
@@ -8080,7 +8420,6 @@ impl App {
                 Action::None
             }
             Command::BoardToggle => {
-                self.sheets.chosen = true;
                 if self.sheets.view == crate::sheet::View::Focus {
                     self.sheets.view = crate::sheet::View::Board;
                 } else {
@@ -8146,6 +8485,7 @@ impl App {
             }
             Command::Interaction => {
                 self.modal = Modal::Interaction;
+                crate::interaction::open_pill(self);
                 Action::None
             }
             Command::InteractionStop => {
@@ -8209,6 +8549,7 @@ impl App {
             Command::Context => {
                 if self.id.is_some() {
                     self.modal = Modal::Context(crate::context_page::Page::default());
+                    return self.read_compactions();
                 }
                 Action::None
             }
@@ -8620,20 +8961,23 @@ impl App {
         self.alerts.rows(self.alerts_now())
     }
 
+    pub(crate) fn requester_name(&self, id: &str) -> String {
+        let shown = (self.id.as_deref() == Some(id)).then(|| self.session_info());
+        shown
+            .into_iter()
+            .chain(
+                self.list
+                    .iter()
+                    .filter(|session| wire::field(session, "id") == Some(id)),
+            )
+            .filter_map(|session| wire::field(session, "title"))
+            .find(|title| !title.trim().is_empty() && !crate::system::default_title(title))
+            .map_or_else(|| "Untitled Session".to_owned(), crate::terminal::safe)
+    }
+
     fn alerts_now(&self) -> Vec<crate::alerts::Alert> {
-        let title = wire::field(self.session_info(), "title")
-            .filter(|title| !title.is_empty())
-            .map(crate::terminal::safe);
         self.inbox_decisions()
-            .map(|request| {
-                let mut alert = crate::alerts::Alert::from(request);
-                if let Some(title) = &title
-                    && self.id.as_deref() == Some(alert.who.as_str())
-                {
-                    alert.who = title.clone();
-                }
-                alert
-            })
+            .map(|request| crate::alerts::Alert::new(request, |id| self.requester_name(id)))
             .collect()
     }
 
@@ -8737,6 +9081,35 @@ impl App {
             .find(|request| request.identity == *identity)
     }
 
+    fn settle_place(&mut self, place: &Place, result: io::Result<Value>) {
+        let Some(id) = self.id.clone() else {
+            return;
+        };
+        if !self.transcript.expects(place) {
+            return;
+        }
+        let settled = result.and_then(|page| match place {
+            Place::After(cursor) => self
+                .transcript
+                .newer(&id, &self.epoch, cursor, &page)
+                .map(|_| ()),
+            Place::Search { .. } => crate::find::settled(self, &id, place, &page),
+            _ => self
+                .transcript
+                .place(&id, &self.epoch, place, &page)
+                .map(|placed| match placed {
+                    Placed::Shown if *place == Place::Oldest => crate::navigate::to_first(self),
+                    Placed::Missing => self.transcript.read_failed(),
+                    Placed::Shown | Placed::Again | Placed::Ignored => {}
+                }),
+        });
+        if let Err(error) = settled {
+            self.transcript.read_failed();
+            crate::find::failed(self, place);
+            self.status(format!("{error} · scroll again to retry the read"), true);
+        }
+    }
+
     pub(crate) fn open_focus_sheet(&mut self) {
         self.sheets.view = crate::sheet::View::Focus;
         self.sheets.from_board = false;
@@ -8748,7 +9121,8 @@ impl App {
         crate::navigate::jumped(self);
         let latest = crate::sheet::spans(&self.transcript.messages.iter().collect::<Vec<_>>())
             .last()
-            .is_some_and(|span| span.id == unit);
+            .is_some_and(|span| span.id == unit)
+            && !self.transcript.away();
         self.transcript.anchor = (!latest).then(|| crate::transcript::Anchor {
             id: unit.to_owned(),
             line: 0,
@@ -8765,7 +9139,8 @@ impl App {
         crate::navigate::jumped(self);
         let latest = crate::sheet::spans(&self.transcript.messages.iter().collect::<Vec<_>>())
             .last()
-            .is_some_and(|span| span.id == message);
+            .is_some_and(|span| span.id == message)
+            && !self.transcript.away();
         self.transcript.anchor = (!latest).then(|| crate::transcript::Anchor {
             id: message.to_owned(),
             line: 0,
@@ -9352,7 +9727,6 @@ impl App {
             state.focused = false;
         }
         use crate::sheet::{Key as Sheet, View};
-        self.sheets.chosen = true;
         if target == self.sheets.view {
             return;
         }
@@ -9705,6 +10079,7 @@ impl App {
             self.collapsed_decision = None;
         }
         if self.collapsed_decision.is_some()
+            || self.more_tools.is_some()
             || !self.online
             || !matches!(self.modal, Modal::None)
             || self.pointer.is_some()
@@ -9791,7 +10166,8 @@ impl App {
                 .uncertain
                 .iter()
                 .any(|pending| matches!(pending, Identity::Decision(_)))
-            && (self.notice == "Decision outcome uncertain. This request will not be repeated."
+            && (self.notice == STILL_SENDING
+                || self.notice == "Decision outcome uncertain. This request will not be repeated."
                 || self.notice == format!("Decision {}", Settlement::Unknown.description()))
         {
             self.notice.clear();
@@ -10284,6 +10660,15 @@ impl App {
         }
     }
 
+    fn forget_unconfirmed_stops(&mut self) {
+        let open = &self.id;
+        self.uncertain.retain(|identity| match identity {
+            Identity::Interrupt(session) => open.as_ref() != Some(session),
+            Identity::KillShell(..) => false,
+            _ => true,
+        });
+    }
+
     fn retire_autonomy_write(&mut self) {
         if let Some(Mutation::Control(
             identity @ (Identity::Autonomy(..) | Identity::AutonomyDefault(..)),
@@ -10369,6 +10754,7 @@ impl App {
         self.transcript.sample_execution(controls.running);
         self.reconcile_receipt(true);
         self.fresh = true;
+        self.forget_unconfirmed_stops();
         if self.notice == "Synchronizing Session" || self.notice.starts_with("Connection lost") {
             self.status("Connected", false);
         }
@@ -10402,6 +10788,7 @@ impl App {
             })
             .collect::<Vec<_>>();
         for id in reconciled {
+            let sending = self.notice == STILL_SENDING;
             self.reconcile_decision(&id);
             if open.contains(&id)
                 && let Some(draft) = self
@@ -10411,10 +10798,10 @@ impl App {
                     .or_else(|| self.review_drafts.get_mut(&id))
             {
                 draft.selected = None;
-                draft.feedback = Some((
-                    "The earlier decision was not recorded. Choose again.".into(),
-                    false,
-                ));
+                draft.feedback = Some((STILL_OPEN.into(), false));
+            }
+            if !open.contains(&id) && sending {
+                self.status("The request is settled", false);
             }
         }
     }
@@ -10453,10 +10840,7 @@ impl App {
                         .contains(&Identity::Decision(draft.request.identity.clone()))
                 {
                     draft.selected = None;
-                    draft.feedback = Some((
-                        "The earlier decision was not recorded. Choose again.".into(),
-                        false,
-                    ));
+                    draft.feedback = Some((STILL_OPEN.into(), false));
                 }
                 self.uncertain
                     .retain(|identity| !is_location_form_decision(identity));
@@ -10490,7 +10874,8 @@ impl App {
             } else {
                 data
             };
-            if let Some(request) = decision::Pending::parse(kind, &id, item) {
+            if let Some(mut request) = decision::Pending::parse(kind, &id, item) {
+                request.sent_at(event["created"].as_u64());
                 let identity = request.identity.clone();
                 self.replace_decisions(|current| current.identity == identity, vec![request]);
                 self.dock_live_decision();
@@ -10610,6 +10995,15 @@ impl App {
             })
             .map(|request| request.identity.clone())
             .collect();
+        let mut decisions = decisions;
+        for next in &mut decisions {
+            let known = self
+                .decisions
+                .iter()
+                .find(|request| request.identity == next.identity)
+                .and_then(|request| request.created());
+            next.sent_at(known);
+        }
         self.decisions.retain(|request| !from_source(request));
         for request in &decisions {
             if !self.decision_order.contains_key(&request.identity) {
@@ -10711,6 +11105,13 @@ impl App {
         }
         self.bind_location(location);
         self.discovery = Discovery::default();
+        if self.epoch != epoch {
+            self.shell_sync.invalidate();
+            self.shell_sync.forget();
+            self.shell_changes.clear();
+            self.shells.clear();
+            self.shell_coverage = shell::Coverage::Unread;
+        }
         self.epoch = epoch.to_owned();
     }
 
@@ -11175,7 +11576,7 @@ async fn while_waiting<F: Future>(
                             return Ok(None);
                         }
                         if matches!(key, Key::Ctrl('c') | Key::CtrlCPress) {
-                            if matches!(app.confirm_ctrl_c(Instant::now(), key == Key::CtrlCPress), Action::Quit) {
+                            if matches!(app.confirm_ctrl_c(Instant::now()), Action::Quit) {
                                 return Ok(None);
                             }
                         } else {
@@ -11323,7 +11724,7 @@ fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant>
     let time = app.presentation_time();
     let mut next = [
         app.actions.toast.as_ref().map(|toast| toast.until),
-        app.quit_confirmation.map(|(until, _)| until),
+        app.quit_confirmation,
         app.leader.map(|at| at + Duration::from_secs(2)),
         app.leader.map(|at| at + app.settings.leader_timeout()),
         app.reconnect_overlay_at.filter(|_| !app.online),
@@ -11382,6 +11783,7 @@ fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant>
             schedule(35);
         }
         let moving = match &app.modal {
+            Modal::Meeting => app.meeting.home() && crate::meeting::full_home(size),
             Modal::Sessions(_) => crate::switcher::moving(app),
             Modal::DotThreads(_) => app
                 .switcher
@@ -11427,6 +11829,7 @@ fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant>
         }
     }
     if app.transcript.running
+        || (app.subagents > 0 && matches!(app.modal, Modal::None) && size.1 >= 24)
         || app.shells.iter().any(|shell| shell.status() == "running")
         || matches!(app.modal, Modal::ShellOutput { .. } | Modal::Shells(_))
         || crate::composer::visible(app).is_some()
@@ -11453,10 +11856,7 @@ fn present(
 ) -> io::Result<Option<Duration>> {
     let now = Instant::now();
     app.presentation_time.get_or_insert_with(epoch_millis);
-    if app.id.is_some() {
-        app.sheets.adapt(size.0);
-    }
-    app.rail.wide = size.0 >= crate::sheet::BOARD_MIN_WIDTH;
+    app.set_terminal_width(size.0);
     let geometry = terminal.geometry();
     app.pictures.cell_px = (geometry.cell_width, geometry.cell_height);
     terminal.mouse(app.settings.mouse())?;
@@ -11685,19 +12085,21 @@ async fn read_snapshot(
     client: &Client,
     cache: &ycoding_client::transcript::Cache,
     id: &str,
-    before: Option<&str>,
+    place: impl Into<Place>,
     known_head: Option<&str>,
 ) -> io::Result<(Value, bool)> {
+    let place = place.into();
     let mut query = json!({"limit":PAGE});
-    if let Some(before) = before {
-        query["before"] = json!(before);
+    place.apply(&mut query);
+    if client.has_matching_contract() {
+        query["maxBytes"] = json!(ycoding_client::transcript::PAGE_BYTES);
     }
     if let Some(known_head) = known_head {
         query["knownHead"] = json!(known_head);
     }
     let read = client
         .has_matching_contract()
-        .then(|| cache.read(client.origin().as_str(), id, client.source_epoch(), before));
+        .then(|| cache.read(client.origin().as_str(), id, client.source_epoch(), place));
     let input = wire::encode(json!({"params":{"sessionID":id},"query":query}));
     let input = match &read {
         Some(read) => read
@@ -11731,16 +12133,19 @@ async fn recover_snapshot(
     known_head: Option<&str>,
     coverage: Option<ycoding_client::transcript::Coverage>,
 ) -> io::Result<(Value, Option<usize>)> {
-    let (mut snapshot, conditional) = read_snapshot(client, cache, id, None, known_head).await?;
+    let (mut snapshot, conditional) =
+        read_snapshot(client, cache, id, Place::Newest, known_head).await?;
     let recovered_older = match coverage {
         Some(coverage) if conditional => Some(
             coverage
                 .refresh(
                     &mut snapshot,
                     async |cursor| {
-                        Ok(read_snapshot(client, cache, id, Some(&cursor), None)
-                            .await?
-                            .0)
+                        Ok(
+                            read_snapshot(client, cache, id, Some(cursor.as_str()), None)
+                                .await?
+                                .0,
+                        )
                     },
                     || io::Error::other("the older transcript did not match the recovered Session"),
                 )
@@ -11841,7 +12246,122 @@ impl App {
         Some(call)
     }
 
-    fn settle_model_switch(&mut self, result: Result<Value, Settlement>) {
+    pub(crate) fn take_custom_switch(&mut self) -> Option<Call> {
+        if !self.custom_model.as_ref().is_some_and(|custom| custom.due)
+            || self.switching_model.is_some()
+        {
+            return None;
+        }
+        let session = self.id.clone()?;
+        let call = self.begin_model_switch(&session);
+        if let Some(custom) = &mut self.custom_model {
+            custom.due = false;
+        }
+        if call.is_none() {
+            self.custom_model = None;
+            self.modal = Modal::None;
+            self.status("This model is already in use", false);
+        }
+        call
+    }
+
+    fn settle_custom_model(&mut self, result: &Result<Value, Settlement>) {
+        let Some(custom) = self
+            .custom_model
+            .take_if(|custom| self.switching_model.as_ref() == Some(&custom.model))
+        else {
+            return;
+        };
+        if result.is_ok() {
+            if matches!(
+                &self.modal,
+                Modal::Models {
+                    stage: crate::model::Stage::Custom(_),
+                    ..
+                }
+            ) {
+                self.modal = Modal::None;
+            }
+            self.status("Model selected for next prompt", false);
+            return;
+        }
+        match custom.previous {
+            Some(previous) => self.preferred_models.insert(self.id.clone(), previous),
+            None => self.preferred_models.remove(&self.id),
+        };
+        let reason = match result {
+            Err(Settlement::Rejected(reason)) => reason.clone(),
+            Err(Settlement::Unsent) => "Not sent. Nothing changed.".into(),
+            _ => "Not confirmed. Check the model shown for this Session.".into(),
+        };
+        if let Modal::Models {
+            stage: crate::model::Stage::Custom(form),
+            ..
+        } = &mut self.modal
+        {
+            form.waiting = false;
+            form.refusal = Some(reason);
+        } else {
+            self.status(format!("Custom model: {reason}"), true);
+        }
+        if let Some(id) = &self.id {
+            self.model_failures.remove(id);
+        }
+        self.switching_model = None;
+    }
+
+    fn custom_model_key(&mut self, key: Key) -> Action {
+        let configured = crate::model::configured(&self.providers);
+        let rows = 2 + configured.len();
+        let Modal::Models {
+            stage: crate::model::Stage::Custom(form),
+            ..
+        } = &mut self.modal
+        else {
+            return Action::None;
+        };
+        match key {
+            Key::Escape => self.modal = Modal::None,
+            _ if form.waiting => {}
+            Key::Tab | Key::Down => form.focus = (form.focus + 1) % rows,
+            Key::Up => form.focus = (form.focus + rows - 1) % rows,
+            Key::Enter => {
+                if let Some((provider, model)) =
+                    form.focus.checked_sub(2).and_then(|at| configured.get(at))
+                {
+                    form.provider = Default::default();
+                    form.provider.insert(provider);
+                    form.model = Default::default();
+                    form.model.insert(model);
+                }
+                let provider = form.provider.text().trim().to_owned();
+                let id = form.model.text().trim().to_owned();
+                if provider.is_empty() || id.is_empty() {
+                    form.focus = usize::from(!provider.is_empty());
+                    return Action::None;
+                }
+                form.waiting = true;
+                form.refusal = None;
+                let model = json!({"providerID": provider, "id": id});
+                let previous = self.preferred_models.get(&self.id).cloned();
+                self.stage_model(model.clone());
+                self.custom_model = Some(CustomModel {
+                    model,
+                    previous,
+                    due: true,
+                });
+            }
+            key => match form.focus {
+                0 => form.provider.edit(key),
+                1 => form.model.edit(key),
+                _ => {}
+            },
+        }
+        Action::None
+    }
+
+    pub(crate) fn settle_model_switch(&mut self, result: Result<Value, Settlement>) {
+        self.settle_custom_model(&result);
         let (Some(model), Some(session)) = (self.switching_model.take(), self.id.as_ref()) else {
             return;
         };
@@ -11866,6 +12386,12 @@ impl App {
             self.draft = receipt.prompt.editor;
         }
     }
+}
+
+struct CustomModel {
+    model: Value,
+    previous: Option<Value>,
+    due: bool,
 }
 
 pub(crate) fn new_id(prefix: &str) -> io::Result<String> {
@@ -12392,6 +12918,9 @@ struct LiveState {
     project_read_active: bool,
     project_read_due: bool,
     project_snapshot: Option<crate::projects::Snapshot>,
+    pace: Pace,
+    switcher_due: bool,
+    usage_due: Option<String>,
 }
 
 fn location_value(location: &Location) -> Value {
@@ -12596,7 +13125,10 @@ fn settle_session_sync(app: &mut App, state: &mut LiveState) -> SyncSettle {
                 }
             }
         }
-        None => state.needs_sync = true,
+        None => {
+            app.transcript.reset_execution_observation();
+            state.needs_sync = true;
+        }
     }
     SyncSettle::Settled
 }
@@ -12743,6 +13275,7 @@ fn on_session_switched(
     state.changes_dirty = app.id.is_some();
     app.scenarios_read = None;
     state.accounting = AccountingRead::default();
+    state.pace = Pace::default();
     state.needs_sync = app.id.is_some();
     app.fresh = app.id.is_none();
     app.status(
@@ -12764,6 +13297,46 @@ fn on_session_switched(
         state.project_read_due = true;
     }
     start_history_reads(app, state, jobs, client);
+}
+
+/// The live events of `id` arrive again from here on, so what was recorded before is read again.
+fn on_session_covered(
+    app: &mut App,
+    state: &mut LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    id: &str,
+) {
+    if app.id.as_deref() == Some(id) {
+        crate::switcher::clear_active_close(app);
+        app.resubscribed();
+        if let Modal::Projects(projects) = &mut app.modal {
+            projects.invalidate_home();
+            state.project_reads = state.project_reads.wrapping_add(1);
+            state.project_read_due = true;
+        }
+        state.sync = None;
+        state.sync_retry.reset();
+        state.buffered = Backlog::default();
+        state.needs_sync = true;
+        for (_, read) in &mut state.decision_reads {
+            read.invalidate();
+        }
+        state.changes_dirty = true;
+        start_history_reads(app, state, jobs, client);
+    } else if app.decision_draft.as_ref().is_some_and(|draft| {
+        draft.request.identity.owner_session() == Some(id)
+            || draft.request.identity.child_session() == Some(id)
+    }) || app
+        .child_answer_owner
+        .as_ref()
+        .is_some_and(|owner| owner.session == id || owner.question.target.child == id)
+    {
+        for (_, read) in &mut state.decision_reads {
+            read.invalidate();
+        }
+        app.composer.dirty = true;
+    }
 }
 
 async fn apply_transition(
@@ -12913,6 +13486,7 @@ async fn apply_transition(
             state.buffered = Backlog::default();
             state.needs_sync = app.id.is_some();
             state.decision_reads = decision::Kind::ALL.map(|kind| (kind, DecisionRead::default()));
+            state.pace = Pace::default();
             app.fresh = app.id.is_none();
             state.needs_forms = true;
             app.forms_fresh = false;
@@ -12966,6 +13540,9 @@ impl LiveState {
             project_read_active: false,
             project_read_due: true,
             project_snapshot: None,
+            pace: Pace::default(),
+            switcher_due: false,
+            usage_due: None,
         }
     }
 }
@@ -12991,6 +13568,297 @@ fn defer_background_reads(app: &App, state: &LiveState) -> bool {
             || state.needs_sync
             || state.sync.is_some()
             || app.has_unsent_submissions())
+}
+
+fn view_root(app: &App) -> Option<String> {
+    let id = app.id.as_deref()?;
+    shell::family_root(&app.shell_sync.known, id).or_else(|| {
+        let info = app.session_info();
+        (info.is_object() && wire::field(info, "parentID").is_none()).then(|| id.to_owned())
+    })
+}
+
+fn first_shell_change(app: &mut App, command: Option<(String, String)>) -> bool {
+    let Some((id, event)) = command else {
+        return true;
+    };
+    let change = match strip_event_version(&event) {
+        "shell.created" | "session.shell.started" => "started",
+        "shell.exited" | "session.shell.ended" => "ended",
+        other => other,
+    };
+    let key = (id, change.to_owned());
+    if app.shell_changes.contains(&key) {
+        return false;
+    }
+    app.shell_changes.push_back(key);
+    if app.shell_changes.len() > SHELL_CHANGES {
+        app.shell_changes.pop_front();
+    }
+    true
+}
+
+fn shell_notice(app: &mut App, notice: &Value) {
+    let Some(id) = wire::field(notice, "request_id") else {
+        return;
+    };
+    let root = view_root(app);
+    let family = root.is_some() && root.as_deref() == wire::field(notice, "root_session_id");
+    let shown = app.shells.iter().any(|shell| shell.id == id);
+    let detail = wire::field(notice, "detail");
+    let at = notice["updated_ms"].as_u64();
+    match strip_event_version(wire::field(notice, "event_type").unwrap_or_default()) {
+        "shell.created" if family => {
+            let (Some(owner), Some(command)) = (wire::field(notice, "session_id"), detail) else {
+                return;
+            };
+            let label = if root.as_deref() == Some(owner) {
+                "Main chat".into()
+            } else {
+                app.shells
+                    .iter()
+                    .find(|shell| shell.owner == owner)
+                    .map_or_else(
+                        || shell::member_label(None, wire::field(notice, "title")),
+                        |shell| shell.label.clone(),
+                    )
+            };
+            let mut info = json!({
+                "id": id,
+                "status": "running",
+                "command": command,
+                "metadata": {"sessionID": owner},
+                "time": {"started": at},
+            });
+            if let Some(directory) = wire::field(notice, "secondary_detail") {
+                info["cwd"] = json!(directory);
+            }
+            let shell = shell::Shell {
+                id: id.into(),
+                owner: owner.into(),
+                session: "Release plan".into(),
+                label,
+                location: None,
+                info,
+            };
+            app.shell_sync.started(&mut app.shells, shell);
+        }
+        "shell.exited" if family || shown => {
+            if let Some(status) = detail {
+                app.shell_sync.ended(&mut app.shells, id, status, at);
+            }
+        }
+        "shell.deleted" if family || shown => app.shell_sync.deleted(&mut app.shells, id),
+        _ => {}
+    }
+}
+
+fn index_record(app: &mut App, state: &mut LiveState, raw: Value) -> Result<bool, &'static str> {
+    if wire::field(&raw, "sourceEpoch").is_some_and(|source| source != app.epoch) {
+        return Err("runtime source changed");
+    }
+    let descendant_attention =
+        is_index_notice(&raw) && descendant_attention(&raw, app.id.as_deref());
+    if is_index_notice(&raw) && wire::field(&raw, "kind") == Some("INDEX_NOTICE_SHELL_CHANGED") {
+        shell_notice(app, &raw);
+    }
+    let (event, notice_kind, notice_session, notice_root, notice_command) = if is_index_notice(&raw)
+    {
+        let owned = |name| wire::field(&raw, name).map(str::to_owned);
+        let command = owned("request_id").zip(owned("event_type"));
+        (
+            normalize_index_notice(&raw, &app.epoch),
+            owned("kind"),
+            owned("session_id"),
+            owned("root_session_id"),
+            command,
+        )
+    } else {
+        (raw, None, None, None, None)
+    };
+    if descendant_attention {
+        for (kind, read) in &mut state.decision_reads {
+            if matches!(kind, decision::Kind::Permission | decision::Kind::Guardrail) {
+                read.invalidate();
+            }
+        }
+    }
+    let coalesce = !matches!(
+        notice_kind.as_deref(),
+        Some(
+            "INDEX_NOTICE_USAGE_UPDATED"
+                | "INDEX_NOTICE_CHROME_INVALIDATED"
+                | "INDEX_NOTICE_MCP_INVALIDATED"
+                | "INDEX_NOTICE_SHELL_CHANGED"
+        )
+    );
+    if decision::location_form_changed(&event, &state.bound_location) {
+        app.forms_fresh = false;
+        state.needs_forms = true;
+    }
+    state.switcher_due |= crate::switcher::observe(app, &event);
+    let reads = app.project_event(&event);
+    if matches!(
+        notice_kind.as_deref(),
+        Some("INDEX_NOTICE_CHROME_INVALIDATED" | "INDEX_NOTICE_PROJECT_INVALIDATED")
+    ) || matches!(
+        wire::field(&event, "type"),
+        Some("vcs.branch.updated" | "agent.updated" | "command.updated" | "skill.updated")
+    ) {
+        state.needs_chrome = true;
+        app.discovery.invalidate();
+    }
+    if notice_kind.as_deref() == Some("INDEX_NOTICE_MCP_INVALIDATED")
+        || matches!(
+            wire::field(&event, "type"),
+            Some("mcp.status.changed" | "mcp.tools.changed")
+        )
+    {
+        state.needs_mcp = true;
+    }
+    if notice_kind.as_deref() == Some("INDEX_NOTICE_PROJECT_INVALIDATED")
+        || matches!(
+            wire::field(&event, "type"),
+            Some("config.updated" | "integration.updated" | "integration.connection.updated")
+        )
+    {
+        state.needs_capabilities = true;
+    }
+    if notice_kind.as_deref() == Some("INDEX_NOTICE_SHELL_CHANGED") {
+        if first_shell_change(app, notice_command) {
+            if notice_root
+                .zip(view_root(app))
+                .is_none_or(|(notice, view)| notice == view)
+            {
+                app.shell_sync.mark();
+            }
+            if let Modal::Operations(page) = &mut app.modal {
+                page.mark();
+            }
+        }
+    } else if matches!(
+        wire::field(&event, "type"),
+        Some("shell.created" | "shell.exited" | "shell.deleted")
+    ) {
+        app.shell_sync.mark();
+    }
+    if notice_kind.as_deref() == Some("INDEX_NOTICE_CHROME_INVALIDATED") {
+        crate::interaction::invalidate(app, notice_session.as_deref());
+    }
+    if notice_kind.as_deref() == Some("INDEX_NOTICE_USAGE_UPDATED") {
+        state
+            .accounting
+            .published(app.id.as_deref(), notice_session.as_deref());
+    }
+    if wire::field(&event, "type") == Some("server.connected") {
+        app.attention.available();
+    }
+    if let Some(kind) = wire::field(&event, "type")
+        && crate::usage::EVENTS.contains(&kind)
+    {
+        state.usage_due = Some(kind.to_owned());
+    }
+    notification_event(app, &event);
+    if reads.route || reads.attention {
+        state.project_reads = state.project_reads.wrapping_add(1);
+        state.project_read_due = true;
+    }
+    Ok(coalesce)
+}
+
+fn session_work(app: &mut App, state: &mut LiveState, event: &Value) {
+    if matches!(
+        wire::field(event, "type"),
+        Some("session.tool.success" | "session.task.updated")
+    ) {
+        state.changes_dirty = true;
+    }
+    app.observe_event(event);
+}
+
+fn read_changes(
+    app: &mut App,
+    state: &mut LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    now: Instant,
+    defer_background: bool,
+) {
+    let dialog = matches!(app.modal, Modal::Changes { .. });
+    let (slot, every) = if dialog {
+        (Paced::ChangesDialog, PACE)
+    } else {
+        (Paced::Changes, CHANGED_FILES_PACE)
+    };
+    if app.fresh
+        && (!defer_background || dialog)
+        && state.changes_dirty
+        && !state.reading_changes
+        && state.pace.take_every(slot as usize, now, every)
+        && let Some(id) = app.id.clone()
+    {
+        let client = client.clone();
+        let session_gen = state.session_gen;
+        if app.changes.is_empty() {
+            app.changes_status = "Loading captured changes".into();
+        }
+        jobs.spawn(
+            async move { Reply::Changes(session_gen, captured_changes(&client, &id).await) },
+        );
+        state.changes_dirty = false;
+        state.reading_changes = true;
+    }
+}
+
+fn changes_read(app: &mut App, state: &mut LiveState, result: io::Result<Vec<Value>>) {
+    state.reading_changes = false;
+    app.changes_result(result);
+}
+
+fn read_tasks(
+    app: &mut App,
+    state: &mut LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    now: Instant,
+) {
+    if (!app.composer.dirty || state.pace.ready(Paced::Tasks as usize, now))
+        && let Some(op) = crate::composer::due(app)
+    {
+        if matches!(op, crate::composer::Op::Tasks { .. }) {
+            state.pace.spend(Paced::Tasks as usize, now);
+        }
+        let client = client.clone();
+        let session_gen = state.session_gen;
+        jobs.spawn(async move {
+            Reply::Composer(session_gen, crate::composer::perform(&client, op).await)
+        });
+    }
+}
+
+fn read_shells(
+    app: &mut App,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    now: Instant,
+    defer_background: bool,
+) {
+    if (!defer_background
+        || matches!(app.modal, Modal::Shells(_) | Modal::ShellOutput { .. })
+        || crate::composer::visible(app) == Some(crate::composer::Tab::Shell))
+        && let Some((id, generation)) = app.due_shells(now)
+    {
+        let client = client.clone();
+        let known = app.shell_sync.known.clone();
+        let read = jobs.spawn(async move {
+            let read = shell::list(&client, &id, &known);
+            Reply::Shells(
+                generation,
+                wire::logged("session.team.shell.list", read).await,
+            )
+        });
+        app.shell_sync.reading(read);
+    }
 }
 
 async fn connected(
@@ -13079,6 +13947,9 @@ async fn connected(
                 .is_some_and(|fence| fence.source_epoch == app.epoch)
     });
     loop {
+        if std::mem::take(&mut app.reconnect_requested) {
+            return Ok(Flow::Lost("reconnect requested"));
+        }
         if burst >= 32 {
             burst = 0;
             let mut yielded = false;
@@ -13120,12 +13991,31 @@ async fn connected(
         }
         app.dock_live_decision();
         let defer_cold_reads = awaiting_initial_session_snapshot(app);
+        let now = Instant::now();
+        state.pace.held = None;
+        if state.switcher_due && !state.listing && state.pace.take(Paced::Sessions as usize, now) {
+            state.switcher_due = false;
+            refresh_switcher(&mut state, &mut jobs, client, app, true);
+        }
+        if state.usage_due.is_some()
+            && state.pace.take(Paced::Usage as usize, now)
+            && let Some(kind) = state.usage_due.take()
+        {
+            if let Modal::Usage(usage) = &mut app.modal {
+                usage_jobs(&mut jobs, client, &app.location, usage.event(&kind));
+            }
+            if let Some(usage) = shown_side_usage(app) {
+                let requests = usage.event(&kind);
+                usage_jobs(&mut jobs, client, &app.location, requests);
+            }
+        }
         let mut defer_background = defer_background_reads(app, &state);
         if state.project_read_due
             && !state.project_read_active
             && (!defer_background
                 || matches!(app.modal, Modal::Projects(_))
                 || app.inline_projects.is_some())
+            && state.pace.take(Paced::Projects as usize, now)
         {
             state.project_read_due = false;
             state.project_read_active = true;
@@ -13163,6 +14053,7 @@ async fn connected(
         if let Some(swarm) = &mut app.rail_swarm
             && swarm.dirty
             && swarm.read.is_none()
+            && state.pace.take(Paced::Swarm as usize, now)
         {
             swarm.dirty = false;
             state.swarm_read = state.swarm_read.wrapping_add(1);
@@ -13354,7 +14245,11 @@ async fn connected(
         {
             read_autonomy(&mut jobs, client, state.session_gen, owner, false);
         }
-        if !defer_cold_reads && state.needs_chrome && !state.reading_chrome {
+        if !defer_cold_reads
+            && state.needs_chrome
+            && !state.reading_chrome
+            && state.pace.take(Paced::Chrome as usize, now)
+        {
             let client = client.clone();
             let location = app.location.clone();
             let location_gen = state.location_gen;
@@ -13371,6 +14266,7 @@ async fn connected(
         if (!defer_background || matches!(app.modal, Modal::Mcp(_)))
             && state.needs_mcp
             && !state.reading_mcp
+            && state.pace.take(Paced::Mcp as usize, now)
         {
             let listing = client.clone();
             let location = app.location.clone();
@@ -13395,6 +14291,7 @@ async fn connected(
         if (!defer_background || matches!(app.modal, Modal::Meeting))
             && state.needs_capabilities
             && !state.reading_capabilities
+            && state.pace.take(Paced::Capabilities as usize, now)
         {
             service_jobs(
                 &mut jobs,
@@ -13431,6 +14328,9 @@ async fn connected(
             });
         }
         if let Some(id) = app.id.as_ref()
+            && state.accounting.dirty
+            && !state.accounting.active
+            && state.pace.take(Paced::Accounting as usize, now)
             && state.accounting.start()
         {
             let client = client.clone();
@@ -13485,23 +14385,7 @@ async fn connected(
                 Reply::Scenarios(id, result)
             });
         }
-        if app.fresh
-            && (!defer_background || matches!(app.modal, Modal::Changes { .. }))
-            && state.changes_dirty
-            && !state.reading_changes
-            && let Some(id) = app.id.clone()
-        {
-            let client = client.clone();
-            let session_gen = state.session_gen;
-            if app.changes.is_empty() {
-                app.changes_status = "Loading captured changes".into();
-            }
-            jobs.spawn(
-                async move { Reply::Changes(session_gen, captured_changes(&client, &id).await) },
-            );
-            state.changes_dirty = false;
-            state.reading_changes = true;
-        }
+        read_changes(app, &mut state, &mut jobs, client, now, defer_background);
         if let Some(request) = crate::services::dots_due(app) {
             service_jobs(&mut jobs, client, &app.location, vec![request]);
         }
@@ -13512,13 +14396,7 @@ async fn connected(
         if let Some(request) = crate::connect::due(app) {
             service_jobs(&mut jobs, client, &app.location, vec![request]);
         }
-        if let Some(op) = crate::composer::due(app) {
-            let client = client.clone();
-            let session_gen = state.session_gen;
-            jobs.spawn(async move {
-                Reply::Composer(session_gen, crate::composer::perform(&client, op).await)
-            });
-        }
+        read_tasks(app, &mut state, &mut jobs, client, now);
         if let Some(op) = crate::composer::cache_due(app) {
             let client = client.clone();
             let session_gen = state.session_gen;
@@ -13526,32 +14404,24 @@ async fn connected(
                 Reply::Composer(session_gen, crate::composer::perform(&client, op).await)
             });
         }
-        if (!defer_background
-            || matches!(app.modal, Modal::Shells(_) | Modal::ShellOutput { .. })
-            || crate::composer::visible(app) == Some(crate::composer::Tab::Shell))
-            && let Some((id, generation)) = app.due_shells(Instant::now())
-        {
-            let client = client.clone();
-            let known = app.shell_sync.known.clone();
-            jobs.spawn(async move {
-                let read = shell::list(&client, &id, &known);
-                Reply::Shells(
-                    generation,
-                    wire::logged("session.team.shell.list", read).await,
-                )
-            });
-        }
+        read_shells(app, &mut jobs, client, Instant::now(), defer_background);
         if app.online
             && let Modal::Operations(page) = &mut app.modal
+            && state.pace.ready(Paced::Operations as usize, now)
             && let Some(request) = page.due()
         {
+            state.pace.spend(Paced::Operations as usize, now);
             let client = client.clone();
             let view = app.id.clone();
             jobs.spawn(async move {
                 Reply::Operations(crate::operations::respond(&client, view, request).await)
             });
         }
-        if state.needs_forms && !state.reading_forms && feed.covers_index() {
+        if state.needs_forms
+            && !state.reading_forms
+            && feed.covers_index()
+            && state.pace.take(Paced::Forms as usize, now)
+        {
             let client = client.clone();
             let location = state.bound_location.clone();
             let location_gen = state.location_gen;
@@ -13578,8 +14448,10 @@ async fn connected(
             {
                 let client = client.clone();
                 let id = id.clone();
+                let bounded = client.has_matching_contract();
+                app.transcript.bounded = bounded;
                 let head = app.transcript.known_head(client.origin(), &id, &app.epoch);
-                let head = client.has_matching_contract().then(|| head.to_owned());
+                let head = bounded.then(|| head.to_owned());
                 let cache = app.snapshot_cache.clone();
                 let coverage = app.transcript.coverage(&id, &app.epoch);
                 jobs.spawn(async move {
@@ -13648,8 +14520,12 @@ async fn connected(
         }
         if let Some(id) = &app.id {
             let session_gen = state.session_gen;
-            for (kind, read) in &mut state.decision_reads {
-                if feed.covers_session(id) && read.start() {
+            for (slot, (kind, read)) in state.decision_reads.iter_mut().enumerate() {
+                if feed.covers_session(id)
+                    && read.due()
+                    && state.pace.take(Paced::Decisions as usize + slot, now)
+                    && read.start()
+                {
                     let (client, id, kind) = (client.clone(), id.clone(), *kind);
                     jobs.spawn(async move {
                         Reply::Decisions(
@@ -13662,6 +14538,28 @@ async fn connected(
                 }
             }
         }
+        app.transcript.settle();
+        if !state.needs_sync
+            && state.sync.is_none()
+            && app.fresh
+            && !app.paging
+            && let Some(id) = app.id.clone().filter(|id| feed.covers_session(id))
+            && let Some(place) = app.transcript.next_read()
+        {
+            let client = client.clone();
+            let cache = app.snapshot_cache.clone();
+            let session_gen = state.session_gen;
+            app.paging = true;
+            jobs.spawn(async move {
+                let result = read_snapshot(&client, &cache, &id, place.clone(), None)
+                    .await
+                    .map(|(page, _)| page);
+                match place {
+                    Place::Before(cursor) => Reply::Older(session_gen, cursor, result),
+                    place => Reply::Place(session_gen, place, result),
+                }
+            });
+        }
         if !state.needs_sync
             && state.sync.is_none()
             && let Some(id) = app.id.clone().filter(|id| feed.covers_session(id))
@@ -13672,7 +14570,7 @@ async fn connected(
             let session_gen = state.session_gen;
             app.paging = true;
             jobs.spawn(async move {
-                let result = read_snapshot(&client, &cache, &id, Some(&cursor), None)
+                let result = read_snapshot(&client, &cache, &id, Some(cursor.as_str()), None)
                     .await
                     .map(|(page, _)| page);
                 Reply::Older(session_gen, cursor, result)
@@ -13682,6 +14580,26 @@ async fn connected(
         if let Some(job) = crate::meeting::due(app, dispatch_at) {
             let client = client.clone();
             jobs.spawn(async move { Reply::Meeting(job.perform(&client).await) });
+        }
+        if let Some(call) = app.take_custom_switch() {
+            write(
+                &mut jobs,
+                client,
+                state.session_gen,
+                Mutation::SwitchModel,
+                call,
+            );
+        }
+        if crate::interaction::take_listen(app)
+            && let Some(id) = &app.id
+        {
+            app.voice.sync_capabilities(&app.capabilities);
+            app.voice.start(client, id);
+        }
+        if let Some(url) = crate::interaction::take_browse(app)
+            && let Err(error) = crate::services::browse(url)
+        {
+            app.status(format!("Could not open Settings: {error}"), true);
         }
         if let Some(job) = crate::interaction::due(app) {
             let client = client.clone();
@@ -13820,7 +14738,9 @@ async fn connected(
             crate::connect::poll_at(app),
             crate::dot_thread::retry_at(app),
             crate::meeting::refresh_at(app),
+            crate::meeting::watch_at(app),
             app.shell_sync.wake_at().filter(|at| *at > dispatch_at),
+            state.pace.held,
             app.list_retry.at(),
             app.autonomy_retry.at(),
             app.defaults_retry.at(),
@@ -13905,33 +14825,7 @@ async fn connected(
                                 continue;
                             }
                             Feed::SessionCovered(id) | Feed::SessionResubscribed(id) => {
-                                if app.id.as_deref() == Some(id.as_str()) {
-                                    crate::switcher::clear_active_close(app);
-                                    app.resubscribed();
-                                    if let Modal::Projects(projects) = &mut app.modal {
-                                        projects.invalidate_home();
-                                        state.project_reads = state.project_reads.wrapping_add(1);
-                                        state.project_read_due = true;
-                                    }
-                                    state.sync = None;
-                                    state.sync_retry.reset();
-                                    state.buffered = Backlog::default();
-                                    state.needs_sync = true;
-                                    for (_, read) in &mut state.decision_reads {
-                                        read.invalidate();
-                                    }
-                                    state.changes_dirty = true;
-                                } else if app.decision_draft.as_ref().is_some_and(|draft| {
-                                    draft.request.identity.owner_session() == Some(id.as_str())
-                                        || draft.request.identity.child_session() == Some(id.as_str())
-                                }) || app.child_answer_owner.as_ref().is_some_and(|owner| {
-                                    owner.session == id || owner.question.target.child == id
-                                }) {
-                                    for (_, read) in &mut state.decision_reads {
-                                        read.invalidate();
-                                    }
-                                    app.composer.dirty = true;
-                                }
+                                on_session_covered(app, &mut state, &mut jobs, client, &id);
                                 continue;
                             }
                             Feed::SessionGap(id) => {
@@ -13960,113 +14854,10 @@ async fn connected(
                                 let Ok(raw) = wire::decode(value) else {
                                     return Ok(Flow::Lost("event could not be decoded"));
                                 };
-                                if wire::field(&raw, "sourceEpoch").is_some_and(|source| source != app.epoch) {
-                                    return Ok(Flow::Lost("runtime source changed"));
-                                }
-                                let descendant_attention = is_index_notice(&raw)
-                                    && descendant_attention(&raw, app.id.as_deref());
-                                let (event, notice_kind, notice_session) = if is_index_notice(&raw) {
-                                    let kind = wire::field(&raw, "kind").map(str::to_owned);
-                                    let session = wire::field(&raw, "session_id").map(str::to_owned);
-                                    (normalize_index_notice(&raw, &app.epoch), kind, session)
-                                } else {
-                                    (raw, None, None)
-                                };
-                                if descendant_attention {
-                                    for (kind, read) in &mut state.decision_reads {
-                                        if matches!(kind, decision::Kind::Permission | decision::Kind::Guardrail) {
-                                            read.invalidate();
-                                        }
-                                    }
-                                }
-                                if !matches!(notice_kind.as_deref(), Some("INDEX_NOTICE_USAGE_UPDATED" | "INDEX_NOTICE_CHROME_INVALIDATED" | "INDEX_NOTICE_MCP_INVALIDATED" | "INDEX_NOTICE_SHELL_CHANGED")) {
-                                    terminal.coalesce();
-                                }
-                                if decision::location_form_changed(&event, &state.bound_location) {
-                                    app.forms_fresh = false;
-                                    state.needs_forms = true;
-                                }
-                                if crate::switcher::observe(app, &event) {
-                                    refresh_switcher(&mut state, &mut jobs, client, app, true);
-                                }
-                                let reads = app.project_event(&event);
-                                if matches!(
-                                    notice_kind.as_deref(),
-                                    Some(
-                                        "INDEX_NOTICE_CHROME_INVALIDATED"
-                                            | "INDEX_NOTICE_PROJECT_INVALIDATED"
-                                    )
-                                ) || matches!(
-                                    wire::field(&event, "type"),
-                                    Some(
-                                        "vcs.branch.updated"
-                                            | "agent.updated"
-                                            | "command.updated"
-                                            | "skill.updated"
-                                    )
-                                ) {
-                                    state.needs_chrome = true;
-                                    app.discovery.invalidate();
-                                }
-                                if notice_kind.as_deref() == Some("INDEX_NOTICE_MCP_INVALIDATED")
-                                    || matches!(
-                                        wire::field(&event, "type"),
-                                        Some("mcp.status.changed" | "mcp.tools.changed")
-                                    )
-                                {
-                                    state.needs_mcp = true;
-                                }
-                                if notice_kind.as_deref() == Some("INDEX_NOTICE_PROJECT_INVALIDATED")
-                                    || matches!(
-                                        wire::field(&event, "type"),
-                                        Some(
-                                            "config.updated"
-                                                | "integration.updated"
-                                                | "integration.connection.updated"
-                                        )
-                                    )
-                                {
-                                    state.needs_capabilities = true;
-                                }
-                                if notice_kind.as_deref() == Some("INDEX_NOTICE_SHELL_CHANGED") {
-                                    if notice_session.is_none()
-                                        || notice_session.as_deref() == app.id.as_deref()
-                                    {
-                                        app.shell_sync.mark();
-                                    }
-                                } else if matches!(
-                                    wire::field(&event, "type"),
-                                    Some("shell.created" | "shell.exited" | "shell.deleted")
-                                ) {
-                                    app.shell_sync.mark();
-                                }
-                                if let Modal::Operations(page) = &mut app.modal
-                                    && notice_kind.as_deref() == Some("INDEX_NOTICE_SHELL_CHANGED")
-                                {
-                                    page.mark();
-                                }
-                                if notice_kind.as_deref() == Some("INDEX_NOTICE_CHROME_INVALIDATED") {
-                                    crate::interaction::invalidate(app, notice_session.as_deref());
-                                }
-                                if notice_kind.as_deref() == Some("INDEX_NOTICE_USAGE_UPDATED") {
-                                    state.accounting.published(app.id.as_deref(), notice_session.as_deref());
-                                }
-                                if wire::field(&event, "type") == Some("server.connected") {
-                                    app.attention.available();
-                                }
-                                if let (Modal::Usage(usage), Some(kind)) =
-                                    (&mut app.modal, wire::field(&event, "type"))
-                                {
-                                    usage_jobs(&mut jobs, client, &app.location, usage.event(kind));
-                                }
-                                if let (Some(kind), Some(usage)) = (wire::field(&event, "type"), shown_side_usage(app)) {
-                                    let requests = usage.event(kind);
-                                    usage_jobs(&mut jobs, client, &app.location, requests);
-                                }
-                                notification_event(app, &event);
-                                if reads.route || reads.attention {
-                                    state.project_reads = state.project_reads.wrapping_add(1);
-                                    state.project_read_due = true;
+                                match index_record(app, &mut state, raw) {
+                                    Ok(true) => terminal.coalesce(),
+                                    Ok(false) => {}
+                                    Err(reason) => return Ok(Flow::Lost(reason)),
                                 }
                             }
                             Feed::SessionEvent { session, event } => {
@@ -14088,10 +14879,12 @@ async fn connected(
                                     }
                                     if state.sync.is_some() {
                                         state.buffered.hold(event);
-                                    } else if app.transcript.event(&session, &app.epoch, &event) == Event::Applied
-                                        && !matches!(app.modal, Modal::Usage(_) | Modal::Image(_))
-                                    {
-                                        terminal.coalesce_stream();
+                                    } else {
+                                        match app.transcript.event(&session, &app.epoch, &event) {
+                                            Event::Applied if !matches!(app.modal, Modal::Usage(_) | Modal::Image(_)) => terminal.coalesce_stream(),
+                                            Event::Resnapshot => state.needs_sync = true,
+                                            _ => {}
+                                        }
                                     }
                                     if burst < 32 && Instant::now() < until && !terminal.input_pending() && !terminal.paint_due() {
                                         pending = feed.next().now_or_never();
@@ -14130,7 +14923,10 @@ async fn connected(
                                             }
                                         }
                                     }
-                                    if kind == "session.task.updated" {
+                                    if kind == "session.task.updated"
+                                        && wire::field(&event["data"], "parentID")
+                                            == crate::composer::parent(app).as_deref()
+                                    {
                                         app.composer.dirty = true;
                                     }
                                     continue;
@@ -14169,13 +14965,7 @@ async fn connected(
                                 {
                                     app.todos = todos.clone();
                                 }
-                                if matches!(
-                                    wire::field(&event, "type"),
-                                    Some("session.tool.success" | "session.task.updated")
-                                ) {
-                                    state.changes_dirty = true;
-                                }
-                                app.observe_event(&event);
+                                session_work(app, &mut state, &event);
                                 app.observe_removal(&event);
                                 if state.sync.is_some() {
                                     if belongs {
@@ -14356,6 +15146,9 @@ async fn connected(
                                 crate::history::copied(app,&clip,result);
                             }
                             Action::Copy(text)=>copy_selection(terminal,app,&text),
+                            Action::MeetingExport(id,kind,text)=>{
+                                jobs.spawn_blocking(move || Reply::MeetingExport(id,crate::export::save_meeting(kind,&text)));
+                            }
                             Action::ClipboardText=>{
                                 jobs.spawn(async move {
                                     let result = compio::runtime::spawn_blocking(crate::clipboard::read_text)
@@ -14387,11 +15180,15 @@ async fn connected(
                                 let client=client.clone();
                                 jobs.spawn(async move {let result=crate::answer::save_scenario(&client,&save).await;Reply::ScenarioSaved(save,result)});
                             },
-                            Action::ContextHistory(id)=>{
-                                let client=client.clone();
-                                jobs.spawn(async move {let result=context_history(&client,&id).await;Reply::ContextHistory(id,result)});
+                            Action::ContextHistory(id,place)=>{
+                                let client=client.clone();let cache=app.snapshot_cache.clone();
+                                jobs.spawn(async move {let result=context_history(&client,&cache,&id,&place).await;Reply::ContextHistory(id,place,result)});
                             },
+                            Action::ContextCompactions(id,before)=>compaction_job(&mut jobs,client,id,before),
                             Action::ContextSource(child)=>{
+                                if let Action::ContextCompactions(id,before)=app.read_compactions() {
+                                    compaction_job(&mut jobs,client,id,before);
+                                }
                                 let client=client.clone();let cache=app.snapshot_cache.clone();let epoch=app.epoch.clone();
                                 jobs.spawn(async move {let result=context_child(&client,&cache,&epoch,&child).await;Reply::ContextSource(child,result)});
                             },
@@ -14419,7 +15216,7 @@ async fn connected(
                                     let client=client.clone(); app.paging=true;
                                     let session_gen=state.session_gen;
                                     let cache = app.snapshot_cache.clone();
-                                    jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(&cursor),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
+                                    jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(cursor.as_str()),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
                                 }
                             }
                             Action::Send(_)=>{},
@@ -14645,7 +15442,12 @@ async fn connected(
                         }
                     }
                     Reply::ContextSource(child,result)=>app.context_source(&child,result),
-                    Reply::ContextHistory(id,result)=>app.context_history(&id,result),
+                    Reply::ContextHistory(id,place,result)=>app.context_history(&id,&place,result),
+                    Reply::ContextCompactions(id,before,result)=>{
+                        if let Action::ContextCompactions(id,before)=app.context_compactions(&id,before.as_deref(),result) {
+                            compaction_job(&mut jobs,client,id,before);
+                        }
+                    }
                     Reply::ScenarioSaved(save,result)=>crate::answer::saved(app,&save,result),
                     Reply::Scenarios(session,result)=>crate::answer::listed(app,&session,result),
                     Reply::Accounting(session_gen,id,revision,diagnostics,usage,tree)=>{
@@ -14866,7 +15668,7 @@ async fn connected(
                     Reply::Terminals(session_gen,result)=>if session_gen==state.session_gen && matches!(app.modal,Modal::Terminals(_)) {
                         match result {Ok(items)=>app.terminals=items,Err(error)=>app.status(error.to_string(),true)}
                     },
-                    Reply::Shells(owner,result)=>app.settle_shells(owner,result),
+                    Reply::Shells(owner,result)=>app.settle_shells(owner,result,Instant::now()),
                     Reply::RepairTold(problem)=>if let Some(problem)=problem {app.status(format!("The model was not told this is a repair Session: {problem}"),true)},
                     Reply::Operations(response)=>match &mut app.modal {
                         Modal::Operations(page)=>page.settle(&mut app.operations,response),
@@ -14908,8 +15710,7 @@ async fn connected(
                     }
                     Reply::Changes(session_gen,result)=>{
                         if session_gen != state.session_gen { continue; }
-                        state.reading_changes=false;
-                        app.changes_result(result);
+                        changes_read(app, &mut state, result);
                     }
                     Reply::SyncSnapshot(serial,result)=>{
                         if SessionSync::accepts(&mut state.sync, serial).is_none() { continue; }
@@ -14950,7 +15751,7 @@ async fn connected(
                                             return Ok(Flow::Lost("event could not be applied"));
                                         }
                                     },
-                                    None=>state.needs_sync=true,
+                                    None=>app.transcript.reset_execution_observation(),
                                 }
                                 state.needs_sync=true;
                                 state.sync_retry.quietly(Instant::now());
@@ -15004,6 +15805,7 @@ async fn connected(
                         if let Some(id)=&app.id {
                             match result.and_then(|page|app.transcript.older(id,&app.epoch,&cursor,page)) {
                                 Ok(true)=>{loaded=true;crate::browse::paged(app,true);app.status("Older messages loaded",false)},
+                                Ok(false) if app.transcript.expects(&Place::Before(cursor.clone()))=>continue,
                                 Ok(false)=>{},
                                 Err(error)=>{crate::browse::paged(app,false);app.status(format!("{error} · Page Up to retry the read"),true)},
                             }
@@ -15018,7 +15820,7 @@ async fn connected(
                             crate::actions::Next::Older=>if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                                 let client=client.clone(); app.paging=true;
                                 let cache = app.snapshot_cache.clone();
-                                jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(&cursor),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
+                                jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(cursor.as_str()),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
                             },
                             crate::actions::Next::Review(op)=>undo_jobs(&mut jobs, client, op),
                             _=>{}
@@ -15026,8 +15828,13 @@ async fn connected(
                         if crate::navigate::paged(app,loaded) && !app.paging && let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                             let client=client.clone(); app.paging=true;
                             let cache = app.snapshot_cache.clone();
-                            jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(&cursor),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
+                            jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(cursor.as_str()),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
                         }
+                    }
+                    Reply::Place(session_gen,place,result)=>{
+                        if session_gen != state.session_gen { continue; }
+                        app.paging=false;
+                        app.settle_place(&place, result);
                     }
                     Reply::Navigate(session_gen,outcome)=>{
                         if session_gen != state.session_gen { continue; }
@@ -15091,6 +15898,7 @@ async fn connected(
                             }
                         }
                     }
+                    Reply::MeetingExport(id,result)=>app.meeting.export_done(&id,result),
                     Reply::Meeting(outcome)=>{
                         if let Some(id)=crate::meeting::apply(app,outcome) {
                             transition=Some(Transition::Created(id));
@@ -15264,8 +16072,14 @@ async fn connected(
                                         .filter(|draft| &draft.request.identity == id)
                                         .or_else(|| app.review_drafts.get_mut(id))
                                 {
-                                    draft.feedback = Some((format!("{label} {}", error.description()), true));
+                                    draft.feedback = Some(if matches!(error, Settlement::Unknown) {
+                                        (STILL_SENDING.into(), false)
+                                    } else {
+                                        (format!("{label} {}", error.description()), true)
+                                    });
                                 }
+                                let sending = matches!(&identity, Identity::Decision(_))
+                                    && matches!(error, Settlement::Unknown);
                                 if matches!(error,Settlement::Unknown) {
                                     app.mark_autonomy_uncertain(&identity);
                                     if form_location.is_none()
@@ -15285,7 +16099,11 @@ async fn connected(
                                 }
                                 if form_location.is_none() {
                                     state.needs_sync|=app.id.is_some();
-                                    app.status(format!("{label} {}",error.description()),true);
+                                    if sending {
+                                        app.status(STILL_SENDING, false);
+                                    } else {
+                                        app.status(format!("{label} {}",error.description()),true);
+                                    }
                                 }
                             }
                             (Mutation::SwitchModel | Mutation::ChildAnswer { .. } | Mutation::EditorContext(_), _) => unreachable!(),
@@ -15714,7 +16532,9 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
             5000,
         );
     }
-    if result != Event::Ignored || kind == "form.created" {
+    let covered_recall = matches!(kind, "session.recall.recorded" | "session.cue.detected")
+        && event["durable"]["aggregateID"].as_str() == app.id.as_deref();
+    if result != Event::Ignored || kind == "form.created" || covered_recall {
         app.recall.event(event);
     }
     if kind == "session.autonomy.updated" {
@@ -15772,9 +16592,314 @@ mod decision_history_tests;
 mod sheet_tests;
 #[cfg(test)]
 mod v3_shell_tests;
+#[cfg(test)]
+mod visual_fault_tests;
 
 #[cfg(test)]
 mod tests {
+    fn family_view(view: &str, parent: Option<&str>) -> App {
+        let location = Location {
+            directory: "/workspace".into(),
+            workspace_id: None,
+        };
+        let mut app = App::new(location, Selection::Exact(view.into()));
+        app.online = true;
+        app.epoch = "epoch_a".into();
+        let mut session = json!({"id": view, "location": {"directory": "/workspace"}});
+        if let Some(parent) = parent {
+            session["parentID"] = json!(parent);
+        }
+        let snapshot = json!({
+            "sourceEpoch": "epoch_a",
+            "session": session,
+            "watermark": {"aggregateID": view, "seq": 1},
+            "messages": [],
+        });
+        app.establish_snapshot(snapshot, "epoch_a", view).unwrap();
+        app.fresh = true;
+        app
+    }
+
+    fn member(id: &str, parent: Option<&str>) -> Value {
+        let mut info = json!({
+            "id": id, "projectID": "prj_family", "scope": "bound", "title": "Family",
+            "location": {"directory": "/workspace"}, "time": {"created": 1, "updated": 1},
+            "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+        });
+        if let Some(parent) = parent {
+            info["parentID"] = json!(parent);
+        }
+        json!({"data": info})
+    }
+
+    fn command_notices(
+        app: &mut App,
+        state: &mut LiveState,
+        command: u64,
+        root: &str,
+        ended: bool,
+    ) {
+        let events = if ended {
+            ["shell.exited", "session.shell.ended.1"]
+        } else {
+            ["shell.created", "session.shell.started.1"]
+        };
+        for event in events {
+            let notice = json!({
+                "kind": "INDEX_NOTICE_SHELL_CHANGED",
+                "event_type": event,
+                "request_id": format!("sh_{command}"),
+                "session_id": format!("ses_sub{}", command % 40),
+                "root_session_id": root,
+            });
+            index_record(app, state, notice).unwrap();
+        }
+    }
+
+    fn read_reply(operation: &str) -> Value {
+        match operation {
+            "session.capturedChanges.list" => json!({"data": []}),
+            "session.subagent.list" => json!({"data": {
+                "data": [],
+                "summary": {"total": 0, "active": 0, "running": 0, "waiting": 0},
+                "cursor": {},
+            }}),
+            _ => json!({"data": [], "truncated": false}),
+        }
+    }
+
+    async fn settle_reads(
+        app: &mut App,
+        state: &mut LiveState,
+        jobs: &mut JoinSet<Reply>,
+        now: Instant,
+    ) {
+        while !jobs.is_empty() {
+            match jobs.join_next().await.unwrap().unwrap() {
+                Reply::Shells(generation, result) => app.settle_shells(generation, result, now),
+                Reply::Composer(_, outcome) => crate::composer::apply(app, outcome),
+                Reply::Changes(_, result) => changes_read(app, state, result),
+                _ => panic!("unexpected read"),
+            }
+        }
+    }
+
+    async fn family_minute(command_root: &str) -> (BTreeMap<String, usize>, Vec<String>) {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_root", None);
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        app.shell_sync.mark();
+        read_shells(&mut app, &mut jobs, &client, Instant::now(), false);
+        assert_eq!(peer.answer(member("ses_root", None)).await.0, "session.get");
+        peer.answer(read_reply("session.team.shell.list")).await;
+        settle_reads(&mut app, &mut state, &mut jobs, Instant::now()).await;
+
+        let start = Instant::now() + Duration::from_secs(10);
+        let mut counts = BTreeMap::new();
+        let mut waiting = Vec::new();
+        for tick in 0..=260_u64 {
+            let at = tick * 250;
+            let now = start + Duration::from_millis(at);
+            if tick % 2 == 0 && tick / 4 < 60 {
+                command_notices(&mut app, &mut state, tick / 4, command_root, tick % 4 == 2);
+            }
+            if tick % 3 == 0 && tick / 3 < 80 {
+                let notice = json!({
+                    "kind": "INDEX_NOTICE_TASK",
+                    "event_type": "session.task.updated.1",
+                    "session_id": "ses_root",
+                    "root_session_id": "ses_root",
+                });
+                index_record(&mut app, &mut state, notice).unwrap();
+                let event =
+                    json!({"type": "session.task.updated", "data": {"sessionID": "ses_root"}});
+                session_work(&mut app, &mut state, &event);
+            }
+            let before = jobs.tasks.len();
+            read_changes(&mut app, &mut state, &mut jobs, &client, now, false);
+            if jobs.tasks.len() > before {
+                waiting.push("session.capturedChanges.list");
+            }
+            let before = jobs.tasks.len();
+            read_tasks(&mut app, &mut state, &mut jobs, &client, now);
+            if jobs.tasks.len() > before {
+                waiting.push("session.subagent.list");
+            }
+            let before = jobs.tasks.len();
+            read_shells(&mut app, &mut jobs, &client, now, false);
+            if jobs.tasks.len() > before {
+                waiting.push("session.team.shell.list");
+            }
+            if !(20_000..30_000).contains(&at) {
+                for operation in waiting.drain(..) {
+                    let (seen, _) = peer.answer(read_reply(operation)).await;
+                    assert_eq!(seen, operation);
+                    *counts.entry(seen).or_insert(0) += 1;
+                }
+                settle_reads(&mut app, &mut state, &mut jobs, now).await;
+            }
+        }
+
+        let notice = json!({
+            "kind": "INDEX_NOTICE_SHELL_CHANGED",
+            "event_type": "shell.created",
+            "request_id": "sh_nested",
+            "session_id": "ses_grandchild",
+            "root_session_id": "ses_root",
+        });
+        index_record(&mut app, &mut state, notice).unwrap();
+        read_shells(
+            &mut app,
+            &mut jobs,
+            &client,
+            start + Duration::from_secs(70),
+            false,
+        );
+        peer.answer(json!({"data": [{
+            "id": "sh_nested", "ownerID": "ses_grandchild", "ownerAgent": "build",
+            "ownerTitle": "Run tests", "command": "cargo test", "status": "running", "startedAt": 1,
+        }], "truncated": false}))
+            .await;
+        settle_reads(
+            &mut app,
+            &mut state,
+            &mut jobs,
+            start + Duration::from_secs(70),
+        )
+        .await;
+        let shown = app.shells.iter().map(|shell| shell.id.clone()).collect();
+        (counts, shown)
+    }
+
+    #[compio::test]
+    async fn a_minute_of_forty_subagents_and_sixty_commands_reads_under_130_times() {
+        let (counts, shown) = family_minute("ses_root").await;
+        println!("{counts:#?}");
+        assert!(counts.values().sum::<usize>() < 130, "{counts:?}");
+        assert!(counts["session.team.shell.list"] <= 61, "{counts:?}");
+        assert_eq!(shown, ["sh_nested"]);
+    }
+
+    #[compio::test]
+    async fn sixty_commands_of_another_family_cause_no_shell_read() {
+        let (counts, shown) = family_minute("ses_other").await;
+        assert_eq!(counts.get("session.team.shell.list"), None, "{counts:?}");
+        assert_eq!(shown, ["sh_nested"]);
+    }
+
+    #[compio::test]
+    async fn a_reconnect_or_view_change_forgets_the_family_root_its_rows_and_its_marks() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_child", Some("ses_root"));
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        let row = |id: &str, owner: &str| json!({"data": [{"id": id, "ownerID": owner, "command": "ls", "status": "running", "startedAt": 1}], "truncated": false});
+        let change = || Some(("sh_old".to_owned(), "shell.created".to_owned()));
+        app.shell_sync.mark();
+        read_shells(&mut app, &mut jobs, &client, Instant::now(), false);
+        peer.answer(member("ses_child", Some("ses_root"))).await;
+        peer.answer(member("ses_root", None)).await;
+        peer.answer(row("sh_old", "ses_root")).await;
+        settle_reads(&mut app, &mut state, &mut jobs, Instant::now()).await;
+        assert_eq!(app.shells.len(), 1);
+        assert!(first_shell_change(&mut app, change()));
+        assert!(!first_shell_change(&mut app, change()));
+
+        let location = app.location.clone();
+        app.bind_connection(location, "epoch_b");
+        assert!(app.shells.is_empty());
+        assert!(shell::family_root(&app.shell_sync.known, "ses_child").is_none());
+        assert!(first_shell_change(&mut app, change()));
+
+        app.shell_sync.ask();
+        read_shells(
+            &mut app,
+            &mut jobs,
+            &client,
+            Instant::now() + Duration::from_secs(5),
+            false,
+        );
+        peer.answer(member("ses_child", Some("ses_other"))).await;
+        let (_, root) = peer.answer(member("ses_other", None)).await;
+        assert!(root.to_string().contains("ses_other"), "{root}");
+        let (operation, list) = peer.answer(row("sh_new", "ses_other")).await;
+        assert_eq!(operation, "session.team.shell.list");
+        assert_eq!(list, json!({"additions": true}));
+        assert_eq!(
+            shell::family_root(&app.shell_sync.known, "ses_child").as_deref(),
+            Some("ses_other")
+        );
+        settle_reads(&mut app, &mut state, &mut jobs, Instant::now()).await;
+        let owners = app
+            .shells
+            .iter()
+            .map(|shell| shell.owner.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(owners, ["ses_other"]);
+        client.shutdown().await.unwrap();
+    }
+
+    #[compio::test]
+    async fn an_opened_child_reads_for_its_family_and_unknown_owners_only() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_child", Some("ses_root"));
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        app.shell_sync.mark();
+        read_shells(&mut app, &mut jobs, &client, Instant::now(), false);
+        peer.answer(member("ses_child", Some("ses_root"))).await;
+        peer.answer(member("ses_root", None)).await;
+        peer.answer(read_reply("session.team.shell.list")).await;
+        settle_reads(&mut app, &mut state, &mut jobs, Instant::now()).await;
+        let mut due = |root: Option<&str>, command: &str, seconds: u64| {
+            let mut notice = json!({
+                "kind": "INDEX_NOTICE_SHELL_CHANGED",
+                "event_type": "shell.created",
+                "request_id": command,
+            });
+            if let Some(root) = root {
+                notice["root_session_id"] = json!(root);
+            }
+            index_record(&mut app, &mut state, notice).unwrap();
+            let due = app.due_shells(Instant::now() + Duration::from_secs(seconds));
+            if let Some((_, generation)) = &due {
+                app.settle_shells(*generation, Ok(Vec::new().into()), Instant::now());
+            }
+            due.is_some()
+        };
+        assert!(due(Some("ses_root"), "sh_sibling", 10));
+        assert!(!due(Some("ses_other"), "sh_foreign", 20));
+        assert!(due(None, "sh_unknown", 30));
+        assert!(!due(None, "sh_unknown", 40));
+    }
+
+    #[test]
+    fn a_minute_of_notices_reads_each_kind_once_a_second_with_one_trailing_read() {
+        let mut pace = Pace::default();
+        let start = Instant::now();
+        let mut reads = [0; 2];
+        let mut pending = [false; 2];
+        for tick in 0..600 {
+            let now = start + Duration::from_millis(tick * 100);
+            pace.held = None;
+            for (index, slot) in [Paced::Sessions, Paced::Tasks].into_iter().enumerate() {
+                pending[index] = true;
+                if pace.take(slot as usize, now) {
+                    pending[index] = false;
+                    reads[index] += 1;
+                }
+            }
+        }
+        assert_eq!(reads, [60, 60]);
+        assert_eq!(pending, [true, true]);
+        let trailing = pace.held.unwrap();
+        assert!(trailing <= start + Duration::from_secs(60));
+        pace.held = None;
+        assert!(pace.take(Paced::Sessions as usize, trailing));
+        assert!(pace.held.is_none());
+    }
+
     use super::*;
 
     const LINK_FAILURE: &str = "/synthetic/project/draft/comments.md does not exist";
@@ -15959,7 +17084,7 @@ mod tests {
             Some(now + Duration::from_millis(230))
         );
         let until = now + Duration::from_millis(90);
-        app.quit_confirmation = Some((until, true));
+        app.quit_confirmation = Some(until);
         assert_eq!(next_visual(&app, size, now), Some(until));
         app.quit_confirmation = None;
         app.settings.update(&["animations"], json!(false)).unwrap();
@@ -16235,6 +17360,44 @@ mod tests {
         let frame = image_frame(&app);
         assert!(!frame.contains("⋯"), "{frame}");
         assert_eq!(frame.matches("Image data is invalid").count(), 1, "{frame}");
+    }
+
+    #[test]
+    fn an_attachment_shows_as_processing_while_it_uploads_and_is_sent_by_its_uploaded_id() {
+        let mut app = image_app("Review ");
+        let mut submission = Submission {
+            id: "msg_upload".into(),
+            prompt: Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap(),
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        submission.prompt.stage_files = true;
+        submission.prompt.uploaded.clear();
+        app.begin_submission(submission, true);
+        app.transcript.still = false;
+        app.transcript.clock = Some(0);
+        assert!(app.upload.is_some());
+        assert!(app.draft.text().is_empty());
+        let uploading = image_frame(&app);
+        assert!(uploading.contains("Review"), "{uploading}");
+        assert!(uploading.contains("..●"), "{uploading}");
+        app.transcript.clock = Some(250);
+        let later = image_frame(&app);
+        assert!(later.contains(".●."), "{later}");
+
+        let admission = app
+            .upload_settled(
+                app.upload_attempt,
+                Ok(vec![json!({
+                    "uri": "attachment://upload-7",
+                    "name": "clipboard.png"
+                })]),
+            )
+            .expect("an uploaded attachment is admitted");
+        assert!(app.upload.is_none());
+        let payload = image_wire(admission).to_string();
+        assert!(payload.contains("attachment://upload-7"), "{payload}");
     }
 
     #[test]
@@ -19266,6 +20429,7 @@ mod tests {
     fn team_activity_and_attention_are_visible_beside_the_roster() {
         let mut app = swarm_app();
         app.run(Command::Swarm);
+        app.edit(Key::Char('t'), (140, 42));
         for size in [(160, 48), (110, 40)] {
             let lines = swarm_lines(&app, size);
             let summary = lines[3..6].join(" ");
@@ -19313,6 +20477,7 @@ mod tests {
         for size in [(200, 52), (120, 40), (80, 40)] {
             let mut app = swarm_app();
             app.run(Command::Swarm);
+            app.edit(Key::Char('t'), (140, 42));
             let frame = view::frame(&app, size);
             let lines = swarm_lines(&app, size);
             let page = lines.join("\n");
@@ -19427,6 +20592,7 @@ mod tests {
         let size = (48, 24);
         let mut app = swarm_app();
         app.run(Command::Swarm);
+        app.edit(Key::Char('t'), (140, 42));
         let lines = swarm_lines(&app, size);
         let page = lines.join("\n");
         let lead = swarm_at(&lines, "Lead", size.0);
@@ -19583,6 +20749,52 @@ mod tests {
         assert!(jobs.is_empty());
     }
 
+    #[test]
+    fn a_recall_the_snapshot_already_covers_still_reaches_the_open_view() {
+        let mut app = reading_session();
+        app.epoch = "epoch_1".into();
+        let snapshot = json!({"sourceEpoch":app.epoch,"session":{"id":"ses_left"},
+            "watermark":{"aggregateID":"ses_left","seq":9},"messages":[]});
+        app.transcript
+            .latest("ses_left", &app.epoch, snapshot)
+            .unwrap();
+        let recorded = |id: &str, session: &str| {
+            json!({"id":id,"type":"session.recall.recorded","created":2,"sourceEpoch":app.epoch,
+                "durable":{"aggregateID":session,"seq":7},
+                "data":{"sessionID":session,"key":id,"trigger":"prompt","methods":["bm25"],
+                    "outcome":"abstained","items":[],"elapsedMs":1,"injectedTokens":0}})
+        };
+        let (ours, theirs) = (
+            recorded("evt_ours", "ses_left"),
+            recorded("evt_theirs", "ses_other"),
+        );
+        let mut needs_sync = false;
+        assert!(apply_event(&mut app, &ours, &mut needs_sync));
+        assert!(apply_event(&mut app, &ours, &mut needs_sync));
+        assert!(apply_event(&mut app, &theirs, &mut needs_sync));
+        let held = app
+            .recall
+            .entries
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(held, ["evt_ours"]);
+    }
+
+    #[compio::test]
+    async fn recalls_are_read_again_once_live_events_of_the_session_arrive_again() {
+        let mut server = crate::feed::tests::Fixture::bind().await;
+        let (client, _runtime) = server.connect().await;
+        let mut app = reading_session();
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        app.recall_read(Ok(crate::recall::Recall::with_gaps(false, false)));
+        on_session_covered(&mut app, &mut state, &mut jobs, &client, "ses_other");
+        assert!(app.recall.finished && jobs.is_empty());
+        on_session_covered(&mut app, &mut state, &mut jobs, &client, "ses_left");
+        assert!(!app.recall.finished && !jobs.is_empty());
+    }
+
     #[compio::test]
     async fn recalls_read_earlier_are_loading_again_after_a_reconnect_or_another_session() {
         let mut server = crate::feed::tests::Fixture::bind().await;
@@ -19667,6 +20879,7 @@ mod tests {
         let size = (120, 40);
         let mut app = swarm_app();
         app.run(Command::Swarm);
+        app.edit(Key::Char('t'), (140, 42));
         let at = |app: &mut App, time: u64| {
             app.presentation_time = Some(time);
             view::frame(app, size)
@@ -19724,6 +20937,7 @@ mod tests {
         let background = view::frame(&app, size);
         assert_eq!(crate::palette::slash(&app, "swarm"), Some(Command::Swarm));
         assert!(matches!(app.run(Command::Swarm), Action::None));
+        app.edit(Key::Char('t'), size);
         let details = |app: &App| {
             swarm_lines(app, size)[7]
                 .chars()
@@ -20184,7 +21398,7 @@ mod tests {
                 .map(|line| line.text)
                 .collect::<Vec<_>>()
                 .join("\n");
-            for expected in ["New meeting", "Start meeting capture", "Refresh"] {
+            for expected in ["New meeting", "Start recording", "Refresh"] {
                 assert!(text.contains(expected), "{expected}: {text}");
             }
             assert!(matches!(app.edit(Key::Escape, size), Action::None));
@@ -20246,21 +21460,11 @@ mod tests {
         let now = Instant::now();
         let footer = view::frame(&app, size).lines.last().unwrap().text.clone();
 
-        for _ in 0..8 {
-            assert!(matches!(
-                app.edit_at(Key::Ctrl('c'), size, now),
-                Action::None
-            ));
-        }
-        assert_eq!(
-            app.quit_hint(now),
-            Some("Use /exit to quit in this terminal")
-        );
         assert!(matches!(
-            app.edit_at(Key::CtrlCPress, size, now),
+            app.edit_at(Key::Ctrl('c'), size, now),
             Action::None
         ));
-        assert_eq!(app.quit_hint(now), Some("Press Ctrl+C again to exit"));
+        assert_eq!(app.quit_hint(now), Some("Press Ctrl+C again to quit"));
         let frame = view::frame(&app, size);
         assert_eq!(frame.lines.last().unwrap().text, footer);
         assert!(
@@ -20272,13 +21476,23 @@ mod tests {
         let later = now + Duration::from_secs(3);
         assert!(app.quit_hint(later).is_none());
         assert!(matches!(
-            app.edit_at(Key::CtrlCPress, size, later),
+            app.edit_at(Key::Ctrl('c'), size, later),
             Action::None
         ));
         assert!(matches!(
-            app.edit_at(Key::CtrlCPress, size, later),
+            app.edit_at(Key::Ctrl('c'), size, later),
             Action::Quit
         ));
+        app.run(Command::Help);
+        assert!(!matches!(app.modal, Modal::None));
+        assert!(!matches!(
+            app.edit_at(Key::Ctrl('c'), size, later),
+            Action::Quit
+        ));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.quit_hint(later).is_none());
+        app.edit(Key::Ctrl('x'), size);
+        assert!(matches!(app.edit(Key::Char('q'), size), Action::Quit));
         assert!(matches!(app.run(Command::Exit), Action::Quit));
         assert!(matches!(app.edit(Key::Ctrl('d'), size), Action::Quit));
     }
@@ -20370,8 +21584,6 @@ mod tests {
         let size = (80, 24);
         app.modal = Modal::Help;
         assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
-        assert!(matches!(app.modal, Modal::Help));
-        assert!(matches!(app.edit(Key::Escape, size), Action::None));
         assert!(matches!(app.modal, Modal::None));
         assert!(app.quit_hint(Instant::now()).is_none());
 
@@ -21521,7 +22733,7 @@ mod tests {
             );
             assert!(copy.starts_with("− CONTEXT"), "{copy:?}");
             assert!(copy.contains("Step cache"), "{copy:?}");
-            assert!(copy.contains("no counts"), "{copy:?}");
+            assert!(copy.contains("not reported"), "{copy:?}");
         }
     }
 
@@ -24154,6 +25366,43 @@ mod tests {
     }
 
     #[test]
+    fn a_context_page_step_reads_hits_over_input_and_names_missing_counts() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        let shown = |app: &App| {
+            view::frame(app, (120, 60))
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        app.diagnostics = Some(
+            json!({"model":{"providerID":"p","id":"m"},"context":{"total":1500,"limit":10000,"percent":15},"tokens":{"uncachedInput":400,"output":500,"reasoning":0,"cacheRead":600,"cacheWrite":0},"cache":{"readReported":true,"writeReported":true,"hitRatio":0.6}}),
+        );
+        app.run(Command::Context);
+        let text = shown(&app);
+        assert!(text.contains("Cache hit  60% of input"), "{text}");
+        assert!(text.contains("read 600 · write 0"), "{text}");
+
+        app.diagnostics = None;
+        app.transcript.messages = vec![
+            json!({"id":"msg_unreported","type":"assistant","finish":"stop","tokens":{"input":1000,"output":10,"reasoning":0,"cache":{"read":0,"write":0}},"diagnostics":{"providerCache":{"readReported":false,"writeReported":false}}}),
+        ];
+        let text = shown(&app);
+        assert!(
+            text.contains("read not reported · write not reported"),
+            "{text}"
+        );
+        assert!(text.contains("Cache hit  not reported"), "{text}");
+    }
+
+    #[test]
     fn context_breakdown_displays_session_diagnostics() {
         let mut app = App::new(
             Location {
@@ -24280,7 +25529,7 @@ mod tests {
         );
         assert!(
             text.lines()
-                .any(|row| row.contains("Step cache write") && row.contains("—")),
+                .any(|row| row.contains("Step cache write") && row.contains("not reported")),
             "{text}"
         );
         assert!(
@@ -24876,6 +26125,139 @@ mod tests {
     }
 
     #[test]
+    fn every_key_a_shell_page_or_shell_tab_names_does_what_it_says() {
+        let size = (160, 40);
+        let shell = |status: &str| shell::Shell {
+            id: "sh_1".into(),
+            owner: "ses_shell".into(),
+            session: "Release plan".into(),
+            label: "Main chat".into(),
+            location: Some(Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            }),
+            info: json!({"id":"sh_1","command":"sleep 30","status":status,"time":{"started":0,"completed":1000}}),
+        };
+        let page = |status: &str| Modal::ShellOutput {
+            shell: shell(status),
+            text: String::new(),
+            ansi: shell::EscapeState::default(),
+            cursor: 0,
+            back: 3,
+        };
+        let screen = |app: &App| {
+            crate::testing::grid(&view::frame(app, size))
+                .rows()
+                .join("\n")
+        };
+        let ctrl = Key::Ctrl;
+        let leader_x = vec![ctrl('x'), Key::Char('k')];
+        for (keybinds, leader, kill, kill_keys, back, back_key) in [
+            (
+                json!({}),
+                true,
+                "⌃x k",
+                leader_x.clone(),
+                "Esc",
+                Key::Escape,
+            ),
+            (
+                json!({"leader":"ctrl+a"}),
+                true,
+                "⌃a k",
+                vec![ctrl('a'), Key::Char('k')],
+                "Esc",
+                Key::Escape,
+            ),
+            (
+                json!({"leader":"none"}),
+                false,
+                "⌃d",
+                vec![ctrl('d')],
+                "Esc",
+                Key::Escape,
+            ),
+            (
+                json!({"shell_output_kill":"x","shell_output_back":"b"}),
+                true,
+                "⌃x k",
+                leader_x.clone(),
+                "b",
+                Key::Char('b'),
+            ),
+            (
+                json!({"leader":"none","shell_output_kill":"x"}),
+                false,
+                "x",
+                vec![Key::Char('x')],
+                "Esc",
+                Key::Escape,
+            ),
+        ] {
+            let mut app = transcript_app("ses_shell", vec![]);
+            app.apply_settings(crate::settings::Settings::with(
+                json!({"keybinds": keybinds.clone()}),
+            ));
+
+            app.modal = page("running");
+            let shown = screen(&app);
+            assert!(
+                shown.contains(&format!("{kill} kill · {back} back")),
+                "{keybinds}:\n{shown}"
+            );
+            let (last, first) = kill_keys.split_last().unwrap();
+            for key in first {
+                assert!(matches!(app.edit(key.clone(), size), Action::None));
+            }
+            assert!(
+                matches!(app.edit(last.clone(), size), Action::VerifyKill),
+                "{keybinds}: {kill} did not stop the command"
+            );
+            if keybinds.get("shell_output_kill").is_none() {
+                assert!(
+                    matches!(app.edit(ctrl('d'), size), Action::VerifyKill),
+                    "{keybinds}: Ctrl+D did not stop the command"
+                );
+            }
+            assert!(matches!(app.edit(Key::Char('r'), size), Action::Output));
+            app.edit(back_key.clone(), size);
+            assert!(
+                matches!(app.modal, Modal::None),
+                "{keybinds}: {back} did not go back"
+            );
+
+            app.modal = page("exited");
+            let shown = screen(&app);
+            assert!(
+                shown.contains(&format!("End latest · {back} back")) && !shown.contains(" kill"),
+                "{keybinds}:\n{shown}"
+            );
+            app.edit(Key::End, size);
+            assert!(matches!(app.modal, Modal::ShellOutput { back: 0, .. }));
+            app.edit(back_key, size);
+            assert!(matches!(app.modal, Modal::None));
+
+            app.shells = vec![shell("running")];
+            app.composer.tab = Some(crate::composer::Tab::Shell);
+            let shown = screen(&app);
+            assert!(shown.contains("view output"), "{keybinds}:\n{shown}");
+            if !leader {
+                assert!(!shown.contains(" kill"), "{keybinds}:\n{shown}");
+                continue;
+            }
+            assert!(
+                shown.contains(&format!("{kill} kill")),
+                "{keybinds}:\n{shown}"
+            );
+            assert!(matches!(app.edit(kill_keys[0].clone(), size), Action::None));
+            assert!(matches!(
+                app.edit(kill_keys[1].clone(), size),
+                Action::Drafting(crate::drafting::Op::KillShell { id, .. }) if id == "sh_1"
+            ));
+        }
+    }
+
+    #[test]
     fn shell_output_bindings_scope_kill_and_preserve_the_verify_gate() {
         let location = Location {
             directory: "/repo".into(),
@@ -24887,6 +26269,7 @@ mod tests {
             shell: shell::Shell {
                 id: "pty_test".into(),
                 owner: "ses_shell".into(),
+                session: "Release plan".into(),
                 label: "Main chat".into(),
                 location: Some(location),
                 info: json!({"status":"running"}),
@@ -26380,6 +27763,32 @@ mod tests {
     }
 
     #[test]
+    fn an_unanswered_choice_is_offered_again_only_after_the_request_is_read_still_open() {
+        let mut app = transcript_app("ses_root", Vec::new());
+        let request = || {
+            decision::Pending::parse(
+                decision::Kind::Permission,
+                "ses_root",
+                &json!({"id":"per_1", "sessionID":"ses_root", "action":"shell", "resources":["ls"]}),
+            )
+            .unwrap()
+        };
+        let identity = Identity::Decision(request().identity);
+        app.establish_decisions(decision::Kind::Permission, vec![request()]);
+        app.uncertain.insert(identity.clone());
+        app.status(STILL_SENDING, false);
+        app.establish_decisions(decision::Kind::Permission, vec![request()]);
+        assert!(!app.uncertain.contains(&identity));
+        assert_ne!(app.notice, STILL_SENDING);
+
+        app.uncertain.insert(identity.clone());
+        app.status(STILL_SENDING, false);
+        app.establish_decisions(decision::Kind::Permission, Vec::new());
+        assert!(!app.uncertain.contains(&identity));
+        assert_eq!(app.notice, "The request is settled");
+    }
+
+    #[test]
     fn a_child_held_after_restart_is_listed_as_a_pending_decision_and_opens() {
         for size in [(80, 24), (140, 42)] {
             let mut app = transcript_app("ses_root", Vec::new());
@@ -26537,16 +27946,188 @@ mod tests {
                 Ok(vec![shell::Shell {
                     id: id.into(),
                     owner: "ses_root".into(),
+                    session: "Release plan".into(),
                     label: "Main chat".into(),
                     location: Some(location.clone()),
                     info: json!({"id":id,"status":"running"}),
-                }]),
+                }]
+                .into()),
+                Instant::now(),
             );
             assert_eq!(app.shells.first().map(|shell| shell.id.as_str()), Some(id));
         }
         let last = app.due_shells(later()).unwrap().1;
-        app.settle_shells(last, Ok(Vec::new()));
+        app.settle_shells(last, Ok(Vec::new().into()), Instant::now());
         assert!(app.shells.is_empty() && app.due_shells(later()).is_none());
+    }
+
+    fn command_notice(
+        event: &str,
+        id: &str,
+        owner: &str,
+        root: &str,
+        detail: Option<&str>,
+    ) -> Value {
+        let mut notice = json!({
+            "kind": "INDEX_NOTICE_SHELL_CHANGED",
+            "event_type": event,
+            "request_id": id,
+            "session_id": owner,
+            "root_session_id": root,
+            "title": "Run tests",
+            "updated_ms": 1_000,
+        });
+        if let Some(detail) = detail {
+            notice["detail"] = json!(detail);
+        }
+        notice
+    }
+
+    fn footer(app: &App) -> String {
+        view::frame(app, (120, 30))
+            .lines
+            .iter()
+            .map(|line| line.text.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn listed_family(shells: Vec<shell::Shell>) -> (App, LiveState) {
+        let mut app = family_view("ses_root", None);
+        let state = LiveState::initial(&app);
+        app.shell_sync.mark();
+        let read = app.due_shells(later()).unwrap().1;
+        app.settle_shells(read, Ok(shells.into()), Instant::now());
+        (app, state)
+    }
+
+    #[test]
+    fn sixty_commands_are_each_drawn_at_their_start_and_their_end_before_any_read() {
+        let (mut app, mut state) = listed_family(Vec::new());
+        app.transcript.running = true;
+        for command in 0..60 {
+            let (id, owner) = (format!("sh_{command}"), format!("ses_sub{}", command % 40));
+            index_record(
+                &mut app,
+                &mut state,
+                command_notice("shell.created", &id, &owner, "ses_root", Some("sleep 1")),
+            )
+            .unwrap();
+            assert_eq!(crate::composer::running_label(&app), "1", "{id}");
+            let drawn = footer(&app);
+            assert!(
+                drawn.contains("1 shell") || drawn.contains("shells 1"),
+                "{id}: {drawn}"
+            );
+            index_record(
+                &mut app,
+                &mut state,
+                command_notice("shell.exited", &id, &owner, "ses_root", Some("exited")),
+            )
+            .unwrap();
+            assert_eq!(crate::composer::running_label(&app), "0", "{id}");
+        }
+    }
+
+    #[test]
+    fn a_reply_older_than_a_start_an_end_and_a_delete_undoes_none_of_them() {
+        let (mut app, mut state) =
+            listed_family(vec![running_shell("sh_end"), running_shell("sh_gone")]);
+        app.shell_sync.ask();
+        let read = app.due_shells(later()).unwrap().1;
+        for notice in [
+            command_notice(
+                "shell.created",
+                "sh_new",
+                "ses_root",
+                "ses_root",
+                Some("ls"),
+            ),
+            command_notice(
+                "shell.exited",
+                "sh_end",
+                "ses_root",
+                "ses_root",
+                Some("killed"),
+            ),
+            command_notice("shell.deleted", "sh_gone", "ses_root", "ses_root", None),
+        ] {
+            index_record(&mut app, &mut state, notice).unwrap();
+        }
+        app.settle_shells(
+            read,
+            Ok(vec![running_shell("sh_end"), running_shell("sh_gone")].into()),
+            Instant::now(),
+        );
+        let rows = app
+            .shells
+            .iter()
+            .map(|shell| (shell.id.as_str(), shell.status()))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [("sh_end", "killed"), ("sh_new", "running")]);
+    }
+
+    #[test]
+    fn a_durable_notice_first_still_leaves_the_command_shown_at_once() {
+        let (mut app, mut state) = listed_family(Vec::new());
+        for notice in [
+            command_notice(
+                "session.shell.started.1",
+                "sh_a",
+                "ses_root",
+                "ses_root",
+                None,
+            ),
+            command_notice("shell.created", "sh_a", "ses_root", "ses_root", Some("ls")),
+        ] {
+            index_record(&mut app, &mut state, notice).unwrap();
+        }
+        assert_eq!(app.shells.len(), 1);
+        assert_eq!(app.shells[0].command(), "ls");
+        assert_eq!(app.shells[0].label, "Main chat");
+    }
+
+    #[test]
+    fn a_foreign_family_adds_no_row_and_a_notice_without_a_command_only_reads() {
+        let (mut app, mut state) = listed_family(Vec::new());
+        let later_than_gap = || Instant::now() + Duration::from_secs(5);
+        let foreign = command_notice(
+            "shell.created",
+            "sh_x",
+            "ses_other",
+            "ses_other",
+            Some("ls"),
+        );
+        index_record(&mut app, &mut state, foreign).unwrap();
+        assert!(app.shells.is_empty());
+        assert!(app.due_shells(later_than_gap()).is_none());
+        let bare = command_notice("shell.created", "sh_y", "ses_root", "ses_root", None);
+        index_record(&mut app, &mut state, bare).unwrap();
+        assert!(app.shells.is_empty());
+        assert!(app.due_shells(later_than_gap()).is_some());
+    }
+
+    #[test]
+    fn a_reconnect_reads_once_and_drops_the_reply_from_before_it() {
+        let (mut app, _) = listed_family(vec![running_shell("sh_old")]);
+        app.shell_sync.ask();
+        let before = app.due_shells(later()).unwrap().1;
+        app.shell_sync.invalidate();
+        app.settle_shells(
+            before,
+            Ok(vec![running_shell("sh_stale")].into()),
+            Instant::now(),
+        );
+        assert_eq!(app.shells[0].id, "sh_old");
+        let after = app.due_shells(later()).unwrap().1;
+        assert!(app.due_shells(later()).is_none());
+        app.settle_shells(
+            after,
+            Ok(vec![running_shell("sh_new")].into()),
+            Instant::now(),
+        );
+        assert_eq!(app.shells.len(), 1);
+        assert_eq!(app.shells[0].id, "sh_new");
     }
 
     fn later() -> Instant {
@@ -26559,6 +28140,7 @@ mod tests {
         shell::Shell {
             id: id.into(),
             owner: "ses_root".into(),
+            session: "Release plan".into(),
             label: "Main chat".into(),
             location: None,
             info: json!({"id": id, "status": "running", "command": "sleep 60"}),
@@ -26665,10 +28247,13 @@ mod tests {
             Ok(vec![shell::Shell {
                 id: "sh_kept".into(),
                 owner: "ses_root".into(),
+                session: "Release plan".into(),
                 label: "Main chat".into(),
                 location: None,
                 info: json!({"id":"sh_kept","status":"running","command":"sleep 60"}),
-            }]),
+            }]
+            .into()),
+            Instant::now(),
         );
         let before = view::top_status(&app, 0).label;
         app.observe_event(&json!({"type":"shell.created"}));
@@ -26679,7 +28264,7 @@ mod tests {
             json!({}),
         )
         .await;
-        app.settle_shells(read, Err(late));
+        app.settle_shells(read, Err(late), Instant::now());
         let status = view::top_status(&app, 0);
         assert_eq!(status.label, before);
         assert_ne!(status.color, crate::chrome::ERROR);
@@ -26688,15 +28273,252 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_command_list_never_shows_an_exact_count() {
+        let mut app = crate::browse::sample();
+        let shell = |id: &str, status: &str| shell::Shell {
+            id: id.into(),
+            owner: "ses_root".into(),
+            session: "Release plan".into(),
+            label: "Main chat".into(),
+            location: None,
+            info: json!({"id":id,"status":status,"command":"sleep 60"}),
+        };
+        let read = |app: &mut App, shells: Vec<shell::Shell>, partial: bool| {
+            app.shell_sync.ask();
+            let generation = app.due_shells(later()).unwrap().1;
+            app.settle_shells(
+                generation,
+                Ok(shell::Listing {
+                    shells,
+                    partial,
+                    running_partial: partial,
+                }),
+                Instant::now(),
+            );
+        };
+        let shown = |app: &App| crate::composer::running_label(app);
+        let shows = |app: &App, message: &str| {
+            view::frame(app, (120, 30))
+                .lines
+                .iter()
+                .any(|line| line.text.contains(message))
+        };
+        assert_eq!(shown(&app), "not reported");
+        read(
+            &mut app,
+            vec![shell("sh_a", "running"), shell("sh_b", "running")],
+            true,
+        );
+        assert_eq!(shown(&app), "2+");
+        assert!(shows(&app, "shells 2+") || shows(&app, "Shells 2+"));
+        app.transcript.running = true;
+        assert!(shows(&app, "2+ shells"));
+        assert!(shows(&app, "SHELLS 2+"));
+        app.transcript.running = false;
+        let rail = |app: &App| {
+            crate::rail::side::live_summary(app, 80)
+                .into_iter()
+                .filter_map(|summary| match summary {
+                    crate::rail::side::Summary::Text(text)
+                    | crate::rail::side::Summary::Heading(text) => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let summary = rail(&app);
+        assert!(summary.contains("2+ shells"), "{summary}");
+        assert!(summary.contains("SHELLS 2+"), "{summary}");
+        app.modal = Modal::Shells(0);
+        assert!(shows(&app, "list is partial"));
+        app.modal = Modal::None;
+        app.shells.clear();
+        read(&mut app, vec![shell("sh_c", "exited")], true);
+        assert_eq!(shown(&app), "not reported");
+        assert!(shows(&app, "shells not reported") || shows(&app, "Shells not reported"));
+        read(&mut app, Vec::new(), true);
+        assert_eq!(shown(&app), "not reported");
+        app.shell_sync.ask();
+        let failed = app.due_shells(later()).unwrap().1;
+        app.settle_shells(
+            failed,
+            Err(io::Error::other("read timed out")),
+            Instant::now(),
+        );
+        assert_eq!(shown(&app), "not reported");
+        read(&mut app, Vec::new(), false);
+        assert_eq!(shown(&app), "0");
+    }
+
+    #[test]
+    fn a_command_count_is_known_only_when_the_runtime_vouches_for_it() {
+        let read = |shells: usize, partial: bool, running_partial: bool| {
+            let mut app = family_view("ses_root", None);
+            app.observe_event(&json!({"type":"shell.created"}));
+            let generation = app.due_shells(later()).unwrap().1;
+            app.settle_shells(
+                generation,
+                Ok(shell::Listing {
+                    shells: (0..shells)
+                        .map(|n| running_shell(&format!("sh_{n}")))
+                        .collect(),
+                    partial,
+                    running_partial,
+                }),
+                Instant::now(),
+            );
+            app
+        };
+        let failed = {
+            let mut app = family_view("ses_root", None);
+            app.observe_event(&json!({"type":"shell.created"}));
+            let generation = app.due_shells(later()).unwrap().1;
+            app.settle_shells(
+                generation,
+                Err(io::Error::other("read timed out")),
+                Instant::now(),
+            );
+            app
+        };
+        for (name, mut app, footer, title) in [
+            ("complete none", read(0, false, false), None, "Shells"),
+            (
+                "older commands left out",
+                read(0, true, false),
+                None,
+                "Shells · older commands not shown",
+            ),
+            (
+                "partial none",
+                read(0, true, true),
+                Some("shells not reported"),
+                "Shells · list is partial",
+            ),
+            (
+                "partial fifty",
+                read(50, true, true),
+                Some("shells 50+"),
+                "Shells · list is partial",
+            ),
+            (
+                "never read",
+                failed,
+                Some("shells not reported"),
+                "Shells · not reported",
+            ),
+            (
+                "fifty with older left out",
+                read(50, true, false),
+                Some("shells 50 "),
+                "Shells · older commands not shown",
+            ),
+        ] {
+            let text = |app: &App| {
+                view::frame(app, (120, 30))
+                    .lines
+                    .iter()
+                    .map(|line| format!("{} ", line.text))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let shown = text(&app);
+            match footer {
+                Some(item) => assert!(shown.contains(item), "{name}: {shown}"),
+                None => assert!(
+                    !shown.contains("shells 0") && !shown.contains("shells not reported"),
+                    "{name}: {shown}"
+                ),
+            }
+            app.modal = Modal::Shells(0);
+            let list = text(&app);
+            assert!(list.contains(title), "{name}: {list}");
+            if title == "Shells" {
+                assert!(!list.contains("Shells ·"), "{name}: {list}");
+            }
+        }
+    }
+
+    #[compio::test]
+    async fn fifty_running_commands_show_exactly_while_older_finished_ones_are_left_out() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_root", None);
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        let rows = (0..50)
+            .map(|n| json!({"id": format!("sh_{n}"), "ownerID": "ses_root", "command": "sleep 60", "status": "running", "startedAt": 1}))
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+        for (index, (running_truncated, shown)) in
+            [(Some(false), "50"), (Some(true), "50+"), (None, "50+")]
+                .into_iter()
+                .enumerate()
+        {
+            app.shell_sync.ask();
+            read_shells(
+                &mut app,
+                &mut jobs,
+                &client,
+                start + Duration::from_secs(10 * (index as u64 + 1)),
+                false,
+            );
+            if index == 0 {
+                peer.answer(member("ses_root", None)).await;
+            }
+            let mut reply = json!({"data": rows, "truncated": true});
+            if let Some(running_truncated) = running_truncated {
+                reply["running_truncated"] = json!(running_truncated);
+            }
+            let (operation, _) = peer.answer(reply).await;
+            assert_eq!(operation, "session.team.shell.list");
+            settle_reads(
+                &mut app,
+                &mut state,
+                &mut jobs,
+                start + Duration::from_secs(10 * (index as u64 + 1)),
+            )
+            .await;
+            assert_eq!(app.shells.len(), 50);
+            assert_eq!(crate::composer::running_label(&app), shown);
+            let header = view::frame(&app, (120, 30))
+                .lines
+                .iter()
+                .map(|line| line.text.to_lowercase())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(header.contains(&format!("shells {shown}")), "{header}");
+            assert_eq!(header.contains("50+"), shown == "50+", "{header}");
+            app.modal = Modal::Shells(0);
+            assert!(
+                view::frame(&app, (120, 30))
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains(if shown == "50" {
+                        "Shells · older commands not shown"
+                    } else {
+                        "Shells · list is partial"
+                    }))
+            );
+            app.modal = Modal::None;
+        }
+    }
+
+    #[test]
     fn a_timed_out_command_refresh_keeps_the_header_and_the_list_and_backs_off() {
         let mut app = crate::browse::sample();
         app.observe_event(&json!({"type":"shell.created"}));
-        let first = app.due_shells(later()).unwrap().1;
-        app.settle_shells(first, Ok(vec![running_shell("sh_kept")]));
+        let first = app
+            .due_shells(Instant::now() - Duration::from_secs(2))
+            .unwrap()
+            .1;
+        app.settle_shells(
+            first,
+            Ok(vec![running_shell("sh_kept")].into()),
+            Instant::now() - Duration::from_secs(2),
+        );
         let before = view::top_status(&app, 0).label;
         app.shell_sync.invalidate();
         let mut now = Instant::now();
-        for seconds in [2, 4, 8, 16, 30, 30] {
+        for seconds in [2, 4, 8, 16, 30] {
             let read = app.due_shells(now).expect("a refresh is due").1;
             app.settle_shells(
                 read,
@@ -26704,13 +28526,13 @@ mod tests {
                     io::ErrorKind::TimedOut,
                     "session.team.shell.list timed out",
                 )),
+                now,
             );
             let status = view::top_status(&app, 0);
             assert_eq!(status.label, before);
             assert_ne!(status.color, crate::chrome::ERROR);
             assert_eq!(app.shells.len(), 1);
             assert!(!app.danger);
-            now = Instant::now();
             assert!(
                 app.due_shells(now + Duration::from_secs(seconds - 1))
                     .is_none()
@@ -26718,7 +28540,7 @@ mod tests {
             now += Duration::from_secs(seconds);
         }
         let read = app.due_shells(now).unwrap().1;
-        app.settle_shells(read, Ok(Vec::new()));
+        app.settle_shells(read, Ok(Vec::new().into()), now);
         assert!(app.shells.is_empty());
     }
 
@@ -26732,16 +28554,27 @@ mod tests {
             if let Some((_, generation)) = app.due_shells(start + Duration::from_millis(step * 20))
             {
                 reads.push(generation);
-                app.settle_shells(generation, Ok(Vec::new()));
+                app.settle_shells(
+                    generation,
+                    Ok(Vec::new().into()),
+                    start + Duration::from_millis(step * 20),
+                );
             }
         }
         assert_eq!(reads.len(), 1);
         assert_eq!(
             app.shell_sync.wake_at(),
-            Some(start + Duration::from_secs(1))
+            Some(start + Duration::from_millis(1010))
         );
-        let last = app.due_shells(start + Duration::from_secs(1)).unwrap().1;
-        app.settle_shells(last, Ok(vec![running_shell("sh_final")]));
+        let last = app
+            .due_shells(start + Duration::from_millis(1010))
+            .unwrap()
+            .1;
+        app.settle_shells(
+            last,
+            Ok(vec![running_shell("sh_final")].into()),
+            Instant::now(),
+        );
         assert_eq!(app.shells.len(), 1);
         assert!(app.due_shells(start + Duration::from_secs(5)).is_none());
     }
@@ -26763,7 +28596,8 @@ mod tests {
         };
         let listed = json!({"data":[
             {"id":"sh_root","ownerID":"ses_root","command":"sleep 1","status":"running","startedAt":1},
-            {"id":"sh_child","ownerID":"ses_child","ownerAgent":"explore","ownerTitle":"Read docs","command":"ls","status":"exited","startedAt":1,"completedAt":2}
+            {"id":"sh_child","ownerID":"ses_child","ownerAgent":"explore","ownerTitle":"Read docs","command":"ls","status":"exited","startedAt":1,"completedAt":2},
+            {"id":"sh_nested","ownerID":"ses_grandchild","ownerAgent":"build","ownerTitle":"Run tests","command":"cargo test","status":"running","startedAt":1}
         ], "truncated": false});
         let (shells, ()) = futures_util::join!(shell::list(&client, "ses_child", &known), async {
             assert_eq!(
@@ -26776,21 +28610,22 @@ mod tests {
                 "session.team.shell.list"
             );
         });
-        let shells = shells.unwrap();
+        let shells = shells.unwrap().shells;
         assert_eq!(
             shells
                 .iter()
                 .map(|shell| shell.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Main chat", "explore · Read docs"]
+            ["Main chat", "explore · Read docs", "build · Run tests"]
         );
+        assert_eq!(shells[2].owner, "ses_grandchild");
         let (again, ()) = futures_util::join!(shell::list(&client, "ses_child", &known), async {
             assert_eq!(
                 peer.answer(listed.clone()).await.0,
                 "session.team.shell.list"
             );
         });
-        assert_eq!(again.unwrap().len(), 2);
+        assert_eq!(again.unwrap().shells.len(), 3);
 
         let shell = shells[1].clone();
         let elsewhere = || {
@@ -26840,17 +28675,16 @@ mod tests {
         let mut app = crate::browse::sample();
         app.observe_event(&json!({"type":"shell.created"}));
         let first = app.due_shells(later()).unwrap().1;
-        app.settle_shells(first, Ok(vec![running_shell("sh_kept")]));
+        app.settle_shells(
+            first,
+            Ok(vec![running_shell("sh_kept")].into()),
+            Instant::now(),
+        );
         app.modal = Modal::Shells(Default::default());
         app.shell_sync.invalidate();
         let quiet = app.due_shells(later()).unwrap().1;
-        app.settle_shells(quiet, Err(failed()));
-        assert!(app.shell_notice.is_empty());
-        app.shell_sync.ask();
-        let asked = app.due_shells(later()).unwrap().1;
-        app.settle_shells(asked, Err(failed()));
-        assert_eq!(app.shell_notice, "read timed out · r retry");
-        assert_eq!(app.shells.len(), 1);
+        app.settle_shells(quiet, Err(failed()), Instant::now());
+        assert!(!shows(&app, "read timed out"));
 
         for user in [false, true] {
             let mut app = crate::browse::sample();
@@ -26864,6 +28698,90 @@ mod tests {
             let mut app = crate::browse::sample();
             app.settle_autonomy_defaults(user, Err(failed()));
             assert_eq!(view::top_status(&app, 0).label != header, user);
+        }
+    }
+
+    #[compio::test]
+    async fn a_requested_command_list_that_times_out_says_so_beside_its_rows_until_a_retry_succeeds()
+     {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_root", None);
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        let sizes = [(100, 30), (44, 16)];
+        let row = |id: &str, command: &str| json!({"id": id, "ownerID": "ses_root", "command": command, "status": "running", "startedAt": 1});
+        let words = |app: &App, size: (usize, usize)| {
+            view::frame(app, size)
+                .lines
+                .iter()
+                .flat_map(|line| line.text.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let start = Instant::now();
+        app.shell_sync.ask();
+        read_shells(&mut app, &mut jobs, &client, start, false);
+        peer.answer(member("ses_root", None)).await;
+        peer.answer(json!({"data": [row("sh_a", "alpha"), row("sh_b", "bravo")], "truncated": false, "running_truncated": false}))
+            .await;
+        settle_reads(&mut app, &mut state, &mut jobs, Instant::now()).await;
+        app.modal = Modal::Shells(0);
+        app.edit(Key::Down, sizes[0]);
+        let header = view::top_status(&app, 0);
+
+        assert!(matches!(app.edit(Key::Char('r'), sizes[0]), Action::Shells));
+        app.shell_sync.ask();
+        let asked = app.due_shells(start + Duration::from_secs(5)).unwrap().1;
+        app.settle_shells(
+            asked,
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "session.team.shell.list timed out",
+            )),
+            Instant::now(),
+        );
+        for size in sizes {
+            let shown = words(&app, size);
+            for text in ["alpha", "bravo", "timed out", "r retry"] {
+                assert!(shown.contains(text), "{size:?} {text}: {shown}");
+            }
+        }
+        assert!(matches!(app.modal, Modal::Shells(1)));
+        assert_eq!(view::top_status(&app, 0).label, header.label);
+        assert_eq!(view::top_status(&app, 0).color, header.color);
+
+        assert!(matches!(app.edit(Key::Char('r'), sizes[0]), Action::Shells));
+        app.shell_sync.ask();
+        read_shells(
+            &mut app,
+            &mut jobs,
+            &client,
+            start + Duration::from_secs(7),
+            false,
+        );
+        let (operation, _) = peer
+            .answer(json!({"data": [row("sh_a", "alpha"), row("sh_b", "bravo"), row("sh_c", "charlie")], "truncated": false, "running_truncated": false}))
+            .await;
+        assert_eq!(operation, "session.team.shell.list");
+        settle_reads(&mut app, &mut state, &mut jobs, Instant::now()).await;
+        for size in sizes {
+            let shown = words(&app, size);
+            assert!(shown.contains("charlie"), "{size:?}: {shown}");
+            assert!(!shown.contains("timed out"), "{size:?}: {shown}");
+        }
+        assert!(matches!(app.modal, Modal::Shells(1)));
+        client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn a_catalog_that_never_loaded_retries_by_itself_after_a_failed_read() {
+        let failed = || io::Error::new(io::ErrorKind::TimedOut, "read timed out");
+        for asked in [false, true] {
+            let mut app = crate::browse::sample();
+            app.models.clear();
+            app.settle_catalog(asked, Err(failed()));
+            assert!(app.danger);
+            assert!(app.catalog_retry.at().is_some_and(|at| at > Instant::now()));
         }
     }
 
@@ -26905,7 +28823,11 @@ mod tests {
         };
         app.shell_sync.mark();
         let (_, failed) = app.due_shells(later()).unwrap();
-        app.settle_shells(failed, Err(io::Error::other("session.list timed out")));
+        app.settle_shells(
+            failed,
+            Err(io::Error::other("session.list timed out")),
+            Instant::now(),
+        );
         assert!(!app.danger);
         assert!(shows(&app, "session.list timed out"));
         assert!(shows(&app, "r retry"));
@@ -26913,7 +28835,7 @@ mod tests {
         assert!(matches!(app.edit(Key::Char('r'), size), Action::Shells));
         app.shell_sync.invalidate();
         let (_, retry) = app.due_shells(later()).unwrap();
-        app.settle_shells(retry, Ok(Vec::new()));
+        app.settle_shells(retry, Ok(Vec::new().into()), Instant::now());
         assert!(shows(&app, "No shell commands"));
         assert!(!shows(&app, "session.list timed out"));
         assert!(!shows(&app, "r retry"));
@@ -26946,6 +28868,7 @@ mod tests {
             Ok(vec![shell::Shell {
                 id: "sh_1".into(),
                 owner: "ses_root".into(),
+                session: "Release plan".into(),
                 label: "Main chat".into(),
                 location: Some(location.clone()),
                 info: json!({
@@ -26980,14 +28903,14 @@ mod tests {
             .due_shells(Instant::now())
             .expect("a synced Session reads its shells")
             .1;
-        app.settle_shells(hydrate, Ok(Vec::new()));
+        app.settle_shells(hydrate, Ok(Vec::new().into()), Instant::now());
         assert!(shows(&app, 0));
         app.observe_event(&event("shell.created"));
         let started = app
             .due_shells(later())
             .expect("a started shell triggers a read")
             .1;
-        app.settle_shells(started, listed("running"));
+        app.settle_shells(started, listed("running").map(Into::into), Instant::now());
         assert!(shows(&app, 1));
         app.observe_event(&event("shell.exited"));
         let exited = app
@@ -26995,7 +28918,7 @@ mod tests {
             .expect("an exited shell triggers a read")
             .1;
         app.observe_event(&event("shell.deleted"));
-        app.settle_shells(exited, listed("running"));
+        app.settle_shells(exited, listed("running").map(Into::into), Instant::now());
         assert!(
             shows(&app, 1),
             "the last confirmed count remains until the trailing read"
@@ -27004,11 +28927,11 @@ mod tests {
             .due_shells(later())
             .expect("the overtaking event triggers a read")
             .1;
-        app.settle_shells(latest, listed("killed"));
+        app.settle_shells(latest, listed("killed").map(Into::into), Instant::now());
         assert!(shows(&app, 0));
         app.observe_event(&event("shell.created"));
         let restarted = app.due_shells(later()).unwrap().1;
-        app.settle_shells(restarted, listed("running"));
+        app.settle_shells(restarted, listed("running").map(Into::into), Instant::now());
         assert!(shows(&app, 1));
         app.resubscribed();
         sync(&mut app);
@@ -27016,19 +28939,23 @@ mod tests {
             .due_shells(later())
             .expect("a reconnect rereads shells")
             .1;
-        app.settle_shells(reconnected, listed("exited"));
+        app.settle_shells(
+            reconnected,
+            listed("exited").map(Into::into),
+            Instant::now(),
+        );
         assert!(shows(&app, 0));
         app.observe_event(&event("shell.created"));
         let outgoing = app.due_shells(later()).unwrap().1;
         app.reset();
-        app.settle_shells(outgoing, listed("running"));
+        app.settle_shells(outgoing, listed("running").map(Into::into), Instant::now());
         assert!(shows(&app, 0), "a read for the previous view is dropped");
         sync(&mut app);
         let switched = app
             .due_shells(later())
             .expect("a Session switch rereads shells")
             .1;
-        app.settle_shells(switched, listed("running"));
+        app.settle_shells(switched, listed("running").map(Into::into), Instant::now());
         assert!(shows(&app, 1));
         assert_eq!(app.composer.tab, None);
         assert!(matches!(app.modal, Modal::None));
@@ -27563,7 +29490,7 @@ mod tests {
         };
         assert_eq!(target, "ses_master");
         app.switch(target);
-        app.sheets.adapt(size.0);
+        app.set_terminal_width(size.0);
         assert_eq!(app.sheets.view, crate::sheet::View::Focus);
         assert!(app.draft.text().is_empty());
         app.switch("ses_one".into());
@@ -27610,6 +29537,7 @@ mod tests {
         let size = (120, 30);
         let mut app = swarm_app();
         app.run(Command::Swarm);
+        app.edit(Key::Char('t'), (140, 42));
         let page = swarm_lines(&app, size).join("\n");
         assert!(page.contains("4 running"), "{page}");
         let settled = json!({
@@ -27721,6 +29649,7 @@ mod tests {
             "closing Office to conversation must suspend Office ticks"
         );
         app.run(Command::Swarm);
+        app.edit(Key::Char('t'), (140, 42));
         let reopened_team = frame_text(&app);
         assert!(
             reopened_team.contains("Scout") && reopened_team.contains("Open Session"),
@@ -28952,6 +30881,7 @@ mod tests {
         app.shells = vec![shell::Shell {
             id: "sh_main".into(),
             owner: "ses_main".into(),
+            session: "Release plan".into(),
             label: "Main chat".into(),
             location: Some(location.clone()),
             info: json!({"id": "sh_main", "command": "sleep 60", "status": "running"}),
@@ -29122,6 +31052,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_fresh_snapshot_lets_an_unconfirmed_stop_be_pressed_again_without_resending_it() {
+        let mut app = image_app("");
+        app.id = Some("ses_owner".into());
+        let interrupt = Identity::Interrupt("ses_owner".into());
+        let elsewhere = Identity::Interrupt("ses_other".into());
+        let shell = Identity::KillShell("ses_owner".into(), "sh_1".into());
+        app.uncertain
+            .extend([interrupt.clone(), elsewhere.clone(), shell.clone()]);
+        app.establish_controls(SessionControls {
+            pending: Vec::new(),
+            running: true,
+        });
+        assert!(!app.uncertain.contains(&interrupt));
+        assert!(!app.uncertain.contains(&shell));
+        assert!(app.uncertain.contains(&elsewhere));
+        assert!(app.due_stop().is_none());
     }
 
     #[test]

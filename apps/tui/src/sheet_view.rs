@@ -67,7 +67,7 @@ pub(crate) fn model(app: &App) -> Board {
         changes: &app.changes,
         gates,
         session: app.id.as_deref().unwrap_or_default(),
-        running: app.transcript.running,
+        running: app.transcript.running && !app.transcript.away(),
         older: app.transcript.before.is_some(),
     };
     match app.sheets.view {
@@ -94,7 +94,7 @@ fn with_unsent(app: &App) -> Cow<'_, [Value]> {
                 "unsent": true, "time": {}})
         })
         .collect::<Vec<_>>();
-    if unsent.is_empty() {
+    if unsent.is_empty() || app.transcript.away() {
         return Cow::Borrowed(&app.transcript.messages);
     }
     Cow::Owned([app.transcript.messages.clone(), unsent].concat())
@@ -361,7 +361,11 @@ fn elapsed_live(unit: &sheet::Unit, now: u64) -> Option<String> {
 }
 
 pub(crate) fn plural(count: usize, word: &str) -> String {
-    format!("{count} {word}{}", if count == 1 { "" } else { "s" })
+    noun(&count.to_string(), word)
+}
+
+pub(crate) fn noun(count: &str, word: &str) -> String {
+    format!("{count} {word}{}", if count == "1" { "" } else { "s" })
 }
 
 fn basename(path: &str) -> &str {
@@ -478,8 +482,7 @@ fn body(
         }
         Key::Folio => {
             let mut rows = Vec::new();
-            let folios = sheet::folios(&board.units[..start.min(board.units.len())]);
-            for folio in &folios {
+            if let Some(folio) = sheet::folio(&board.units[..start.min(board.units.len())]) {
                 let span = if folio.first == folio.last {
                     format!("Unit {}", folio.first)
                 } else {
@@ -496,13 +499,6 @@ fn body(
                     ),
                     TEXT,
                 ));
-                if folio.compacted {
-                    let mut fold = Row::text("┄ ", SEPARATOR);
-                    fold.spans.push(("compacted ".into(), SUBDUED, false));
-                    fold.spans
-                        .push(("┄".repeat(width.saturating_sub(12)), SEPARATOR, false));
-                    rows.push(fold);
-                }
             }
             if rows.is_empty() {
                 rows.push(Row::text("Earlier units are not loaded", SUBDUED));
@@ -884,9 +880,6 @@ fn minimap(board: &Board, unit: usize, focus: Option<&Key>, pinned: bool, width:
                 Some(Intent::Unit(item.id.clone())),
             )
         });
-        if item.compacted {
-            tokens.push(("┊".into(), SEPARATOR, false, None));
-        }
     }
     let mut rows = chip_rows(tokens, width);
     if rows.len() > 4 {
@@ -1764,9 +1757,6 @@ fn ribbon(board: &Board, unit: usize, width: usize) -> Vec<(Span, Option<Intent>
         } else {
             spans.push(((format!(" {glyph}"), outcome_ink(item.outcome), false), act));
         }
-        if item.compacted {
-            spans.push((("┊".into(), SEPARATOR, false), None));
-        }
     }
     if count == 0 {
         spans.push((("No prompts yet".into(), SUBDUED, false), None));
@@ -2135,7 +2125,7 @@ mod tests {
         if compacted {
             messages.push(json!({"id": "s1", "type": "synthetic", "description": "Compaction checkpoint", "metadata": {"compactionCheckpoint": {}}, "time": {"created": 2}}));
             messages.push(json!({"id": "c1", "type": "compaction", "jobID": "cmp_1", "trigger": "manual", "status": "completed", "boundary": {"messageID": "a2"}, "time": {"created": 3}}));
-            messages.push(json!({"id": "y1", "type": "system", "text": "Authoritative current Session state", "time": {"created": 3}}));
+            messages.push(json!({"id": "y1", "type": "system", "text": "Authoritative current Session state (JSON):\n{}", "time": {"created": 3}}));
         }
         if next_turn {
             messages.push(
@@ -2171,31 +2161,26 @@ mod tests {
     }
 
     #[test]
-    fn the_timeline_says_the_context_was_compacted_with_and_without_a_newer_turn() {
-        for (compacted, next_turn) in [(true, false), (true, true), (false, true)] {
-            let mut app = server_shaped(compacted, next_turn);
-            app.sheets.classic = true;
-            app.sheets.view = View::Timeline;
-            let screen = screen(&app);
-            assert_eq!(
-                screen.to_lowercase().matches("context compacted").count(),
-                usize::from(compacted),
-                "{screen}"
-            );
-            assert_eq!(screen.contains("1 unit"), next_turn, "{screen}");
-        }
-    }
-
-    #[test]
-    fn a_compaction_reads_as_compacted_and_never_as_a_turn_without_a_reply() {
+    fn a_compacted_chat_never_reads_as_a_turn_or_a_missing_reply() {
         for next_turn in [false, true] {
-            let mut app = server_shaped(true, next_turn);
-            app.sheets.view = View::Board;
-            let screen = screen(&app);
-            assert!(screen.contains("Conversation compacted"), "{screen}");
-            assert_eq!(screen.contains("third-turn"), next_turn, "{screen}");
-            for missing in ["Earlier prompt", "no reply", "No answer yet"] {
-                assert!(!screen.contains(missing), "{missing}: {screen}");
+            for (view, classic) in [
+                (View::Board, false),
+                (View::Board, true),
+                (View::Timeline, false),
+                (View::Timeline, true),
+            ] {
+                let mut app = server_shaped(true, next_turn);
+                app.sheets.view = view;
+                app.sheets.classic = classic;
+                let shown = screen(&app);
+                let mut plain = server_shaped(false, next_turn);
+                plain.sheets.view = view;
+                plain.sheets.classic = classic;
+                assert_eq!(shown, screen(&plain));
+                assert_eq!(shown.contains("third-turn"), next_turn, "{shown}");
+                for unwanted in ["ompact", "Earlier prompt", "no reply", "No answer yet"] {
+                    assert!(!shown.contains(unwanted), "{unwanted}: {shown}");
+                }
             }
         }
     }

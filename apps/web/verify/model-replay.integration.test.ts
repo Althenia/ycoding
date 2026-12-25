@@ -913,8 +913,8 @@ test("an existing Session without a model uses the catalog default identity, not
   const configuredDefault = { providerID: "openai", id: "model-a", variant: "high", profile: "profileA" }
   const h = await harness(null, preferred, configuredDefault)
   try {
-    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("OpenAI/Model A")
-    expect(await h.page.evaluate(`document.querySelector('.model-control__effort').textContent`)).toBe("profileA")
+    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__auto, .model-control__name')].map(node => node.textContent).join(' ')`)).toBe("Auto · Model A")
+    expect(await h.page.evaluate(`document.querySelector('.model-control__effort')`)).toBeNull()
     expect(await h.page.evaluate(`JSON.parse(localStorage.getItem('ycoding.remote.preferred-model'))`)).toEqual(preferred)
     await openModelSettings(h.page)
     expect(await h.page.evaluate(`document.querySelector('.model-control__switch strong').textContent`)).toBe("High")
@@ -968,14 +968,14 @@ test("model choices persist as recent-first rows, keep provider groups stable, a
     await choose(h.page, "Claude 1")
     expect(h.current()).toEqual({ providerID: "openai", id: "model-a", variant: "max" })
     await openModelList(h.page)
-    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].map(node=>node.childNodes[0].textContent.trim())`)).toEqual([
+    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].filter(node => !node.textContent.startsWith('Auto · ')).map(node=>node.childNodes[0].textContent.trim())`)).toEqual([
       "Claude 1", "Model B", "Claude 2", "Model A", "Model C", "Model D", "Model Plain",
     ])
     expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__provider')].map(node=>node.textContent.trim())`)).toEqual([
       "Recent", "Anthropic", "OpenAI",
     ])
     await h.page.evaluate(`document.querySelector('.mini-picker__search').value='Model'; document.querySelector('.mini-picker__search').dispatchEvent(new Event('input',{bubbles:true}))`)
-    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].map(node=>node.childNodes[0].textContent.trim())`)).toEqual([
+    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].filter(node => !node.textContent.startsWith('Auto · ')).map(node=>node.childNodes[0].textContent.trim())`)).toEqual([
       "Model B", "Model A", "Model C", "Model D", "Model Plain",
     ])
     await h.page.evaluate(`document.querySelector('.mini-picker__search').focus()`)
@@ -988,7 +988,7 @@ test("model choices persist as recent-first rows, keep provider groups stable, a
     await h.page.evaluate(`window.modelReplayStore.selectSession('ses_a')`)
     await wait(h.page, `document.querySelector('.model-control__trigger')?.disabled === false`)
     await openModelList(h.page)
-    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].map(node=>node.childNodes[0].textContent.trim())`)).toEqual([
+    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].filter(node => !node.textContent.startsWith('Auto · ')).map(node=>node.childNodes[0].textContent.trim())`)).toEqual([
       "Claude 1", "Model B", "Model A", "Model C", "Model D", "Model Plain", "Claude 2",
     ])
     expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__provider')].map(node=>node.textContent.trim())`)).toEqual([
@@ -1001,7 +1001,7 @@ test("model choices persist as recent-first rows, keep provider groups stable, a
     await h.page.evaluate(`window.modelReplayStore.loadCatalog({sessionID:'ses_a'}, {refresh:true})`)
     await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.length === 6`)
     await openModelList(h.page)
-    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].map(node=>node.childNodes[0].textContent.trim())`)).toEqual([
+    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].filter(node => !node.textContent.startsWith('Auto · ')).map(node=>node.childNodes[0].textContent.trim())`)).toEqual([
       "Model A", "Model C", "Model D", "Model Plain", "Claude 2",
     ])
     expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__provider')].map(node=>node.textContent.trim())`)).toEqual([
@@ -1027,9 +1027,9 @@ test("recent models with matching names identify their providers", async () => {
     await h.page.evaluate(`window.modelReplayStore.selectSession('ses_a')`)
     await wait(h.page, `document.querySelector('.model-control__trigger')?.disabled === false`)
     await openModelList(h.page)
-    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].slice(0,2).map(row=>row.querySelector('small')?.textContent.trim())`))
+    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].filter(node => !node.textContent.startsWith('Auto · ')).slice(0,2).map(row=>row.querySelector('small')?.textContent.trim())`))
       .toEqual(["OpenRouter · model-b", "OpenAI · model-b"])
-    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].slice(0,2).map(row=>row.getAttribute('aria-label'))`))
+    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].filter(node => !node.textContent.startsWith('Auto · ')).slice(0,2).map(row=>row.getAttribute('aria-label'))`))
       .toEqual(["Model B · OpenRouter · model-b", "Model B · OpenAI · model-b"])
   } finally { await h.close() }
 })

@@ -1484,7 +1484,7 @@ async fn session_snapshot_stays_prompt_while_retention_deletes_a_large_family() 
     let mut reduced = sessions.snapshot(&kept, 100, None, &activity).unwrap();
     assert_eq!(reduced.messages.len(), 100);
     let watermark = reduced.watermark;
-    reduced.retain_newest(25);
+    reduced.shrink(25);
     let expected = sessions.snapshot(&kept, 25, None, &activity).unwrap();
     assert_eq!(reduced.messages.len(), 25);
     assert_eq!(reduced.messages, expected.messages);

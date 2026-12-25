@@ -194,6 +194,7 @@ pub(crate) struct JsonRpcRequest {
     pub method: String,
     pub params: Option<Value>,
     pub app_read: bool,
+    pub related: Option<RequestId>,
 }
 
 impl JsonRpcRequest {
@@ -242,6 +243,7 @@ impl JsonRpcMessage {
             method: method.into(),
             params,
             app_read: false,
+            related: None,
         })
     }
 
@@ -338,6 +340,7 @@ impl<'de> Deserialize<'de> for JsonRpcMessage {
                         method,
                         params,
                         app_read: false,
+                        related: None,
                     }))
                 }
                 _ => Ok(Self::Notification(JsonRpcNotification { method, params })),

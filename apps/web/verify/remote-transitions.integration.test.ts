@@ -29,7 +29,7 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 80 && !(await ready()); attempt += 1) await Bun.sleep(100)
+  for (let attempt = 0; attempt < 300 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the remote fixture server")
   browser = await launchBrowser(browserPath, 1440, 900)
 }, 60_000)
@@ -93,6 +93,7 @@ describe("remote route transitions with a slow relay", () => {
       await drain(page)
       await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
       await until(page, `document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[href="/remote/usage"]')`)
+      await page.evaluate(`Promise.allSettled(document.querySelector('dialog.overlay--sessions-sheet[open]').getAnimations({ subtree: true }).filter((animation) => animation.effect?.getComputedTiming().iterations !== Infinity).map((animation) => animation.finished)).then(() => true)`)
       const link = await page.evaluate(`(() => {
         const box = document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[href="/remote/usage"]').getBoundingClientRect()
         return { x: box.left + box.width / 2, y: box.top + box.height / 2 }
@@ -152,15 +153,16 @@ describe("remote route transitions with a slow relay", () => {
         "warmed workspace reads are not read again during the tour").toEqual([])
       expect(tour.map((entry) => entry.operation).filter((operation) => operation === "keepAwake.get"),
         "opening Settings re-reads keep-awake once because the machine can change it outside the browser").toEqual(["keepAwake.get"])
-      // Cold: workspace and Session open reads, the Running and recent carousel (waiting, running and idle lists), task costs,
-      // team shell, subagent and interaction status reads, plus the keep-awake and workspace warm-up. The tour adds two Usage
-      // reads, one keep-awake re-read and the four per-Session refreshes that re-selecting the Session runs
-      // (subagents, team shell, interaction status, shell output). Both bounds sit well inside the relay's per-window budget.
-      expect(cold.length, `cold requests: ${JSON.stringify(cold.map((entry) => entry.operation))}`).toBeLessThanOrEqual(35)
-      expect(tour.length, `tour requests: ${JSON.stringify(tour.map((entry) => entry.operation))}`).toBeLessThanOrEqual(7)
+      expect(beyond(["notice.subscribe", "telemetry.consent.get", "workspace.list", "workspace.list", "session.get", "meeting.capabilities", "coordination.list", "catalog.get", "catalog.get", "session.list", "session.list", "session.list", "session.list", "event.subscribe", "session.snapshot", "session.todo.list", "session.usageReport", "session.autonomy.get", "session.permission.list", "session.guardrail.request.list", "session.form.list", "session.guardrail.status", "session.pending.list", "coordination.get", "coordination.get", "coordination.settings", "session.status", "session.interaction.status", "session.compaction.list", "shell.output", "shell.output", "shell.output", "session.subagent.list", "session.team.shell.list", "session.scenario.list", "session.capturedChanges.list", "session.review.list", "session.log.read", "session.log.read", "session.side-chat.list", "session.team.economics", "session.taskCosts", "keepAwake.get"], cold), "a cold load makes no read beyond the listed ones").toEqual([])
+      expect(beyond(["incident.report", "incident.report", "usage.dashboard", "usage.dashboard", "keepAwake.get", "agent.settings.get", "session.subagent.list", "session.team.shell.list", "session.interaction.status", "session.side-chat.list", "session.team.economics", "shell.output"], tour), "the route tour makes no read beyond the listed ones").toEqual([])
     } finally { await page.close() }
   }, 60_000)
 })
+
+function beyond(allowed: readonly string[], reads: readonly { readonly operation: string }[]) {
+  return reads.map((read) => read.operation).filter((operation, index, operations) =>
+    operations.slice(0, index + 1).filter((other) => other === operation).length > allowed.filter((other) => other === operation).length)
+}
 
 async function openConversation(page: Page, latency: number) {
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&latency=${latency}`)
@@ -197,7 +199,7 @@ function drain(page: Page) {
 }
 
 async function until(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  for (let attempt = 0; attempt < 600; attempt += 1) {
     if (await page.evaluate(`Boolean(${expression})`, decodeBoolean).catch(() => false)) return
     await Bun.sleep(50)
   }

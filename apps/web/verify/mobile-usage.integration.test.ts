@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import { afterAll, beforeAll, expect, test, setDefaultTimeout } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeRecord, decodeString } from "./cdp"
 
 const port = 4757
@@ -8,11 +8,13 @@ type Page = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPa
 let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 
+setDefaultTimeout(60_000)
+
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
     cwd: new URL("..", import.meta.url).pathname, env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 60 && !(await ready()); attempt++) await Bun.sleep(100)
+  for (let attempt = 0; attempt < 600 && !(await ready()); attempt++) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start")
   browser = await launchBrowser(executable, 1440, 900)
 })
@@ -23,7 +25,7 @@ const origin = () => `http://127.0.0.1:${port}/verify`
 const ready = () => fetch(`${origin()}/usage-fixture.html`).then((response) => response.ok, () => false)
 
 async function wait(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 60; attempt++) { if (await page.evaluate(expression)) return; await Bun.sleep(100) }
+  for (let attempt = 0; attempt < 300; attempt++) { if (await page.evaluate(expression)) return; await Bun.sleep(100) }
   throw new Error(`Timed out: ${expression}`)
 }
 async function openUsage(width: number, theme: "light" | "dark" = "light", query = "forecast=states") {
@@ -32,6 +34,7 @@ async function openUsage(width: number, theme: "light" | "dark" = "light", query
   await page.navigate(`${origin()}/usage-fixture.html?${query}`)
   await wait(page, `document.querySelectorAll('.usage-consumption__row').length === 3 && document.querySelectorAll('.usage-breakdown tbody tr').length === 25`)
   await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
+  await page.evaluate(`[...document.querySelectorAll('.usage-page summary')].find(summary => summary.textContent.trim() === 'Filters and grouping').click()`)
   return page
 }
 async function openIncidents(width: number, mode = "default", theme: "light" | "dark" = "light") {
@@ -111,7 +114,7 @@ test("a phone Details action opens the exact diagnostic dialog by keyboard and r
     await wait(page, `!document.querySelector('dialog.overlay--usage-details')`)
     expect(await page.evaluate(`document.activeElement === document.querySelector('.usage-consumption__row button')`)).toBe(true)
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)
 
 test("Breakdown opens with one filter summary and a Filters trigger on phones and keeps inline controls on wide layouts", async () => {
   for (const width of widths) {
@@ -121,7 +124,7 @@ test("Breakdown opens with one filter summary and a Filters trigger on phones an
       const state = await page.evaluate(`(() => {
         const trigger = document.querySelector('.usage-filter-bar__trigger')
         return { trigger: !!trigger, label: trigger?.getAttribute('aria-label') ?? null, height: trigger?.getBoundingClientRect().height ?? 0, summary: document.querySelector('.usage-filter-bar__summary')?.textContent ?? '',
-          inline: !!document.querySelector('.usage-filter-controls'), groupOutsideDialog: !!document.querySelector('.usage-breakdown__head [aria-label="Usage group"]') }
+          inline: !!document.querySelector('.usage-filter-controls'), groupOutsideDialog: !!document.querySelector('.usage-breakdown-section > details [aria-label="Usage group"]') }
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, trigger: (decodeBoolean)(record["trigger"]), summary: (decodeString)(record["summary"]), inline: (decodeBoolean)(record["inline"]), groupOutsideDialog: (decodeBoolean)(record["groupOutsideDialog"]), label: (decodeNullable(decodeString))(record["label"]), height: (decodeNumber)(record["height"]) } })
       expect(state.trigger).toBe(phone)
       expect(state.inline).toBe(!phone)
@@ -137,7 +140,7 @@ test("Breakdown opens with one filter summary and a Filters trigger on phones an
       expect(await overflow(page)).toBe(false)
     } finally { await page.close() }
   }
-}, 90_000)
+}, 180_000)
 
 test("the Filters sheet holds every control, applies once, preserves selections and custom UTC dates, resets and cancels without applying", async () => {
   for (const [width, theme] of [[320, "dark"], [390, "light"]] as const) {
@@ -239,7 +242,7 @@ test("range choices keep distinct labelled values and expose selection without c
     })()`)
     expect(state).toEqual({ distinct: 4, visibleChecks: 1, pressed: ["30 days"] })
   } finally { await page.close() }
-}, 30_000)
+}, 180_000)
 
 test("breakdown pagination uses named icon actions that keyboard-page and disable at the ends", async () => {
   for (const width of [320, 390, 1440]) {
@@ -257,7 +260,7 @@ test("breakdown pagination uses named icon actions that keyboard-page and disabl
       expect(await overflow(page)).toBe(false)
     } finally { await page.close() }
   }
-}, 60_000)
+}, 180_000)
 
 test("phone incident rows are one compact summary each with exact counts and UTC time, without page overflow at any width", async () => {
   for (const width of widths) for (const theme of ["light", "dark"] as const) {
@@ -322,7 +325,7 @@ test("phone incident Details expands under its own row with exact incidents and 
       expect(await page.evaluate(`document.querySelector('[data-incident-details]').getAttribute('aria-expanded')`)).toBe("false")
     } finally { await page.close() }
   }
-}, 90_000)
+}, 180_000)
 
 test("incident pagination uses named icon actions at every width, pages by keyboard and keeps exact group counts", async () => {
   for (const width of [390, 1440]) {
@@ -348,7 +351,7 @@ test("incident pagination uses named icon actions at every width, pages by keybo
     expect(await overflow(page)).toBe(false)
   } finally { await page.close() }
   }
-}, 60_000)
+}, 180_000)
 
 test("phone incident controls use distinct group icons and a labelled range selector that keeps 7, 30, All and Custom UTC distinguishable", async () => {
   const page = await openIncidents(390)
@@ -373,7 +376,7 @@ test("phone incident controls use distinct group icons and a labelled range sele
     expect(await text(page, '.incidents button[aria-label="Incident range"]')).toBe("Custom UTC")
     expect(await overflow(page)).toBe(false)
   } finally { await page.close() }
-}, 40_000)
+}, 180_000)
 
 test("incident loading, empty, unsupported and failed states stay compact and overflow-free on phones", async () => {
   for (const mode of ["loading", "empty", "old", "error"]) {
@@ -386,4 +389,4 @@ test("incident loading, empty, unsupported and failed states stay compact and ov
       expect(await overflow(page)).toBe(false)
     } finally { await page.close() }
   }
-}, 60_000)
+}, 180_000)

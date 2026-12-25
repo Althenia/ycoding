@@ -191,6 +191,7 @@ pub struct Shell {
     output_directory: PathBuf,
     canonical_output_directory: PathBuf,
     owner: Arc<()>,
+    held: Arc<()>,
     state: Arc<Mutex<State>>,
     events: async_broadcast::Sender<Event>,
     _events_inactive: async_broadcast::InactiveReceiver<Event>,
@@ -243,6 +244,7 @@ impl Shell {
             output_directory,
             canonical_output_directory,
             owner: Arc::new(()),
+            held: Arc::new(()),
             state: Arc::new(Mutex::new(State {
                 sessions: HashMap::new(),
                 exited: VecDeque::new(),
@@ -587,6 +589,14 @@ impl Shell {
         self.inventory(false)
     }
 
+    pub fn hold(&self) -> Arc<()> {
+        self.held.clone()
+    }
+
+    pub fn busy(&self) -> bool {
+        Arc::strong_count(&self.held) > 1 || !self.list().is_empty()
+    }
+
     pub fn retained(&self) -> Vec<Info> {
         self.inventory(true)
     }
@@ -615,6 +625,7 @@ impl Shell {
     pub async fn stop(&self, id: &Id) -> io::Result<()> {
         let session = self.require(id)?;
         if session.status()? == Status::Running {
+            stopping(id, "client", "stop requested");
             session.control()?.kill(TERMINATION).await?;
         }
         wait(&session).await.map(|_| ())
@@ -680,6 +691,7 @@ impl Shell {
                 return Err(error);
             }
         };
+        stopping(id, "client", "removal requested");
         self.state.lock().map_err(poison)?.sessions.remove(id);
         let (parts, state, id) = (self.parts(), self.state.clone(), id.clone());
         crate::exec::spawn_local(async move {
@@ -704,8 +716,17 @@ impl Shell {
         Ok(())
     }
     pub async fn remove(&self, id: &Id) -> io::Result<()> {
+        self.remove_for(id, "client", "removal requested").await
+    }
+    pub async fn remove_for(
+        &self,
+        id: &Id,
+        initiator: &'static str,
+        reason: &'static str,
+    ) -> io::Result<()> {
         let session = self.require(id)?;
         if session.info.lock().map_err(poison)?.status == Status::Running {
+            stopping(id, initiator, reason);
             session.removing.store(true, Ordering::Release);
             if let Err(error) = session.control()?.kill(TERMINATION).await {
                 session.removing.store(false, Ordering::Release);
@@ -749,16 +770,23 @@ impl Shell {
             .lock()
             .map_err(poison)?
             .sessions
-            .values()
-            .cloned()
+            .iter()
+            .map(|(id, session)| (id.clone(), session.clone()))
             .collect::<Vec<_>>();
         let mut failure = None;
         let mut settled = Vec::new();
-        for session in &sessions {
+        for (id, session) in &sessions {
             if session.status()? == Status::Killed && session.settled() {
                 continue;
             }
             let running = session.info.lock().map_err(poison)?.status == Status::Running;
+            if running {
+                stopping(
+                    id,
+                    "service",
+                    "the service stopped or the folder was closed",
+                );
+            }
             if running && let Err(error) = session.control()?.kill(TERMINATION).await {
                 session.fail(&error);
                 failure.get_or_insert(error);
@@ -812,10 +840,11 @@ impl Shell {
 impl Drop for Shell {
     fn drop(&mut self) {
         if let Ok(state) = self.state.lock() {
-            for session in state.sessions.values() {
+            for (id, session) in &state.sessions {
                 if let Ok(Status::Running) = session.info.lock().map(|info| info.status)
                     && let Some(control) = session.control.get()
                 {
+                    stopping(id, "service", "the shell service was dropped");
                     control.terminate_now();
                 }
             }
@@ -1061,6 +1090,15 @@ async fn drive(
         Termination::MemoryLimit => Status::MemoryLimit,
         Termination::Cancelled | Termination::Killed => Status::Killed,
     };
+    match exit.reason {
+        Termination::Timeout => stopping(&info.id, "timeout", "the command's timeout passed"),
+        Termination::MemoryLimit => stopping(
+            &info.id,
+            "memory limit",
+            "the command passed its memory limit",
+        ),
+        Termination::Exit | Termination::Cancelled | Termination::Killed => {}
+    }
     info.exit = (exit.reason == Termination::Exit)
         .then_some(exit.code)
         .flatten()
@@ -1069,6 +1107,9 @@ async fn drive(
     info.time.completed = Some(Finite::new(super::now()).map_err(io::Error::other)?);
     session.lifetime.lock().map_err(poison)?.clear();
     Ok(Some((info.clone(), monitor_error)))
+}
+fn stopping(id: &Id, initiator: &'static str, reason: &'static str) {
+    tracing::info!(shell = ?id, initiator, reason, "shell command stopped");
 }
 fn poison<T>(_: std::sync::PoisonError<T>) -> io::Error {
     io::Error::other("Shell state lock poisoned")

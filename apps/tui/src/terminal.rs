@@ -61,6 +61,21 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     result
 }
 
+pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::<String>::new();
+    for word in safe(text).split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if cell_width(line) + 1 + cell_width(word) <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.extend(wrap(word, width)),
+        }
+    }
+    lines
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Ink {
     Normal,

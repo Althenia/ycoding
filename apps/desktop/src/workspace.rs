@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     task::Poll,
 };
+use ycoding_client::transcript::{PAGE_BYTES, Place, ROW_BYTES};
 use ycoding_protocol::{
     OPERATIONS,
     domain_json::{self, Domain},
@@ -195,6 +196,8 @@ pub(crate) fn command_not_found_error(error: v5::TypedPayload) -> WorkspaceError
     WorkspaceError::CommandNotFound(detail)
 }
 
+pub(crate) const COMPACTIONS_MOVED: WorkspaceError =
+    WorkspaceError::Read("The list of compactions changed.");
 pub(crate) const INVALID_DATA: WorkspaceError =
     WorkspaceError::Read("The backend returned invalid workspace data.");
 pub(crate) const CHANGED: &str = "The backend connection changed.";
@@ -303,6 +306,8 @@ pub struct FileChange {
     pub patch: String,
     pub additions: u64,
     pub deletions: u64,
+    #[serde(skip)]
+    pub latest_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -392,6 +397,7 @@ pub struct ModelItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Models {
+    pub configured: Vec<ModelIdentity>,
     pub directory: String,
     pub items: Vec<ModelItem>,
     pub current: Option<ModelChoice>,
@@ -445,9 +451,25 @@ pub struct DraftProgress {
     image_admitted: Option<Value>,
     slash_action: Option<crate::slash::SlashAction>,
     pub(crate) listed_command: Option<(String, Option<String>, String)>,
+    pub(crate) folder: Option<String>,
+    pub(crate) written_in: Option<String>,
 }
 
 impl DraftProgress {
+    /// A kept message that is sent again, in the folder it was written for.
+    pub(crate) fn again(draft: &crate::ui::Draft, folder: Option<String>) -> Self {
+        Self {
+            folder,
+            desktop: Some(DesktopDraft {
+                revert: None,
+                restored: None,
+                images: draft.images.clone(),
+                pastes: draft.pastes.clone(),
+            }),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn rebind_revision(&mut self, revision: Revision) {
         if let Some((draft, _, _)) = &mut self.owner
             && draft.revision != revision
@@ -869,6 +891,13 @@ impl Workspace {
                     &reason,
                 )));
             }
+            Some(v5::result::Outcome::Error(error))
+                if matching
+                    && name == "session.get"
+                    && error.type_name == "ycoding.v5.SessionNotFoundError" =>
+            {
+                return Err(WorkspaceError::SessionRemoved);
+            }
             Some(v5::result::Outcome::Error(error)) if matching && name == "session.snapshot" => {
                 return Err(snapshot_error(error));
             }
@@ -934,6 +963,13 @@ impl Workspace {
                         |reason| WorkspaceError::Reported(sentence(reason)),
                     )
                 });
+            }
+            Some(v5::result::Outcome::Error(error))
+                if matching
+                    && name == "session.compaction.list"
+                    && error.type_name == "ycoding.v5.InvalidRequestError" =>
+            {
+                return Err(COMPACTIONS_MOVED);
             }
             _ if project_read => return Err(WorkspaceError::ProjectFence(FAILED.into())),
             _ => return Err(after(FAILED)),
@@ -1140,8 +1176,31 @@ impl Workspace {
         query["background"] = json!("exclude");
         let lease = self.lease(input.cursor.as_ref().map(|(rev, _)| *rev), false)?;
         self.verify_cursor(&lease, &input, false)?;
+        if input.cursor.is_some() {
+            query["parentID"] = Value::Null;
+        }
+        let mut page = self.listed_sessions(&lease, &query).await?;
+        if input.cursor.is_none() && page.items.iter().any(|item| item.parent_id.is_some()) {
+            query["parentID"] = Value::Null;
+            let recent = std::mem::replace(&mut page, self.listed_sessions(&lease, &query).await?);
+            page.items.extend(
+                recent
+                    .items
+                    .into_iter()
+                    .filter(|item| item.parent_id.is_some()),
+            );
+        }
+        self.remember_cursor(&lease, page.next.as_deref(), false)?;
+        Ok(lease.at(page))
+    }
+
+    async fn listed_sessions(
+        &self,
+        lease: &Lease,
+        query: &Value,
+    ) -> Result<SessionPage, WorkspaceError> {
         let response = self
-            .read(&lease, "session.list", machine(), json!({"query":query}))
+            .read(lease, "session.list", machine(), json!({"query":query}))
             .await?;
         let data = field(&response, "data")?;
         let next = next_cursor(data)?;
@@ -1149,8 +1208,7 @@ impl Workspace {
             .iter()
             .filter_map(|item| session_record(item).ok().map(|r| r.item))
             .collect();
-        self.remember_cursor(&lease, next.as_deref(), false)?;
-        Ok(lease.at(SessionPage { items, next }))
+        Ok(SessionPage { items, next })
     }
 
     pub async fn workload(&self, revision: Revision, open: Option<String>) -> crate::ui::Workload {
@@ -1354,6 +1412,16 @@ impl Workspace {
         Ok(())
     }
 
+    pub(crate) async fn session_removed(&self, revision: u64, id: &str) -> bool {
+        let Ok(lease) = self.lease(Some(revision), false) else {
+            return false;
+        };
+        match self.session_at(&lease, id).await {
+            Ok(record) => record.item.removed.is_some(),
+            Err(error) => matches!(error, WorkspaceError::SessionRemoved),
+        }
+    }
+
     pub(crate) async fn session_at(
         &self,
         lease: &Lease,
@@ -1380,18 +1448,24 @@ impl Workspace {
         &self,
         id: &str,
     ) -> Result<AtRevision<SessionData<Transcript>>, WorkspaceError> {
-        self.transcript_page(id, None).await
+        self.transcript_page(id, Place::Newest).await
     }
 
     pub(crate) async fn transcript_page(
         &self,
         id: &str,
-        before: Option<&str>,
+        place: Place,
     ) -> Result<AtRevision<SessionData<Transcript>>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(None, false)?;
-        let value = self.snapshot_page(&lease, id, before, None).await?;
+        let paged = lease.client.snapshot_head_source().is_some();
+        let place = match place {
+            Place::Search { from, .. } if !paged => *from,
+            place => place,
+        };
+        let value = self.snapshot_page(&lease, id, &place, None).await?;
         let mut page = transcript_paging::Page::parse(&value, id)?;
+        page.paged = paged;
         if let Some((origin, epoch)) = lease.client.snapshot_source() {
             if page.epoch != epoch {
                 return Err(INVALID_DATA);
@@ -1408,20 +1482,27 @@ impl Workspace {
         &self,
         lease: &Lease,
         id: &str,
-        before: Option<&str>,
+        place: &Place,
         known_head: Option<&str>,
     ) -> Result<Value, WorkspaceError> {
-        let mut query = json!({"limit":100});
-        if let Some(before) = before {
-            query["before"] = json!(before);
-        }
+        let bounded = lease.client.snapshot_head_source().is_some();
+        let asked = |rows: u64| {
+            let mut query = json!({"limit":rows});
+            place.apply(&mut query);
+            if bounded {
+                query["maxBytes"] = json!(PAGE_BYTES);
+                query["maxRowBytes"] = json!(ROW_BYTES);
+            }
+            query
+        };
+        let mut query = asked(100);
         if let Some(known_head) = known_head {
             query["knownHead"] = json!(known_head);
         }
-        let snapshot = lease
-            .client
-            .snapshot_head_source()
-            .map(|(origin, epoch)| self.snapshot_cache.read(origin.as_str(), id, epoch, before));
+        let snapshot = lease.client.snapshot_head_source().map(|(origin, epoch)| {
+            self.snapshot_cache
+                .read(origin.as_str(), id, epoch, place.clone())
+        });
         let input = to_domain(json!({"params":{"sessionID":id},"query":query}));
         let input = match &snapshot {
             Some(snapshot) => snapshot.request(input).map_err(|_| INVALID_DATA)?,
@@ -1439,15 +1520,11 @@ impl Workspace {
             .await
         {
             Err(WorkspaceError::SnapshotUnavailable(_)) => {
-                let mut query = json!({"limit":12});
-                if let Some(before) = before {
-                    query["before"] = json!(before);
-                }
                 self.read(
                     lease,
                     "session.snapshot",
                     session_scope(id),
-                    json!({"params":{"sessionID":id},"query":query}),
+                    json!({"params":{"sessionID":id},"query":asked(12)}),
                 )
                 .await?
             }
@@ -1464,14 +1541,17 @@ impl Workspace {
         coverage: Option<&transcript_paging::Coverage>,
     ) -> Result<(SessionRecord, transcript_paging::Page), WorkspaceError> {
         validate_session(id)?;
-        let mut value = self.snapshot_page(lease, id, None, known_head).await?;
+        let mut value = self
+            .snapshot_page(lease, id, &Place::Newest, known_head)
+            .await?;
         let source = lease.client.snapshot_source();
         if let Some((origin, epoch)) = source
             && let Some(coverage) = coverage.filter(|entry| entry.matches(origin, id, epoch))
         {
             coverage
                 .recover(&mut value, async |before| {
-                    self.snapshot_page(lease, id, Some(&before), None).await
+                    self.snapshot_page(lease, id, &Place::Before(before), None)
+                        .await
                 })
                 .await?;
         }
@@ -1482,7 +1562,8 @@ impl Workspace {
             }
             page.origin = Some(origin.clone());
         }
-        if lease.client.snapshot_head_source().is_some() {
+        page.paged = lease.client.snapshot_head_source().is_some();
+        if page.paged {
             if let Some(head) = &page.head
                 && head.unchanged
                 && known_head != Some(head.token.as_str())
@@ -1497,13 +1578,110 @@ impl Workspace {
         Ok((session_record(field(&value, "session")?)?, page))
     }
 
+    pub(crate) async fn message_part(
+        &self,
+        id: &str,
+        message: &str,
+        offset: u64,
+    ) -> Result<AtRevision<SessionData<crate::ui::MessageSlice>>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, false)?;
+        let value = self
+            .read(
+                &lease,
+                "session.message",
+                session_scope(id),
+                json!({
+                    "params": {"sessionID": id, "messageID": message},
+                    "query": {"offset": offset, "limit": crate::ui::SLICE_BYTES},
+                }),
+            )
+            .await?;
+        let slice = field(&value, "slice")?;
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: crate::ui::MessageSlice {
+                text: text(slice, "text")?.into(),
+                offset: integer(slice, "offset")?,
+                next: optional_integer(slice, "next")?,
+                total: integer(slice, "total")?,
+            },
+        }))
+    }
+
+    pub(crate) async fn copy_transcript(
+        &self,
+        revision: Revision,
+        id: &str,
+    ) -> std::io::Result<String> {
+        use std::io::Error;
+        use ycoding_client::history::{self, Step};
+        validate_session(id).map_err(Error::other)?;
+        let lease = self.lease(Some(revision), false).map_err(Error::other)?;
+        let mut markdown = String::new();
+        history::read(
+            id,
+            lease.client.has_matching_contract(),
+            async |operation, request| {
+                self.call_payload(
+                    &lease,
+                    operation,
+                    session_scope(id),
+                    to_domain(request),
+                    false,
+                    None,
+                )
+                .await
+                .map_err(Error::other)
+            },
+            |step| {
+                match step {
+                    Step::Start(_) => markdown.clear(),
+                    Step::Message(message) => {
+                        let item = from_domain(ycoding_client::from_json(message));
+                        for message in Self::project_messages(&[item], &mut Vec::new())
+                            .map_err(Error::other)?
+                        {
+                            crate::view::append_transcript_markdown(
+                                &mut markdown,
+                                &crate::application::ui_transcript_message(message),
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        self.lease(Some(revision), false).map_err(Error::other)?;
+        Ok(markdown)
+    }
+
     pub(crate) fn project_transcript(
         page: transcript_paging::Page,
     ) -> Result<Transcript, WorkspaceError> {
-        let mut messages = Vec::new();
         let mut model_usage = Vec::new();
         let items = page.messages.as_slice();
         let context = crate::companion::context_report(items);
+        let messages = Self::project_messages(items, &mut model_usage)?;
+        Ok(Transcript {
+            messages,
+            context_transcript: crate::companion::ContextTranscript {
+                retained: crate::companion::retained_messages(items),
+                cache: crate::companion::step_cache(items),
+                summarized: crate::companion::summarized(items),
+            },
+            model_usage,
+            context,
+            page,
+        })
+    }
+
+    fn project_messages(
+        items: &[Value],
+        model_usage: &mut Vec<(u64, ModelChoice)>,
+    ) -> Result<Vec<Message>, WorkspaceError> {
+        let mut messages = Vec::new();
         for message in items {
             let id = text(message, "id")?.to_owned();
             let role = text(message, "type")?;
@@ -1697,66 +1875,6 @@ impl Workspace {
                         parts,
                     )
                 }
-                "compaction" => {
-                    let Some(status) = message.get("status").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if !matches!(status, "pending" | "running" | "completed" | "failed") {
-                        continue;
-                    }
-                    let job_id = message
-                        .get("jobID")
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_owned);
-                    let failure_code = (status == "failed")
-                        .then(|| {
-                            message
-                                .get("code")
-                                .and_then(Value::as_str)
-                                .or_else(|| message["error"]["code"].as_str())
-                                .filter(|value| !value.is_empty())
-                                .map(str::to_owned)
-                        })
-                        .flatten();
-                    let visible = status == "running"
-                        || status == "completed"
-                        || (status == "failed"
-                            && matches!(
-                                failure_code.as_deref(),
-                                Some("cancelled" | "superseded")
-                                    | Some("aborted") if job_id.is_none()
-                            ));
-                    if !visible {
-                        continue;
-                    }
-                    let trigger = message
-                        .get("trigger")
-                        .or_else(|| message.get("reason"))
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_owned);
-                    let metrics = message.get("metrics").and_then(|value| {
-                        Some(crate::ui::CompactionMetrics {
-                            excluded_messages: value.get("excludedMessages")?.as_u64()?,
-                            input_tokens: value.get("inputTokens")?.as_u64()?,
-                            retained_tokens: value.get("retainedTokens")?.as_u64()?,
-                        })
-                    });
-                    let compaction = crate::ui::Compaction {
-                        status: status.to_owned(),
-                        job_id,
-                        failure_code,
-                        trigger,
-                        metrics,
-                    };
-                    (
-                        String::new(),
-                        String::new(),
-                        false,
-                        vec![MessagePart::Compaction(compaction)],
-                    )
-                }
                 "synthetic"
                     if id.starts_with("msg_goal_")
                         || message["metadata"]["autonomy"]["goal"] == true =>
@@ -1785,31 +1903,14 @@ impl Workspace {
                 }
                 _ => continue,
             };
-            let (created, consumed, streaming) = if role == "compaction" {
-                let created = message
-                    .get("time")
-                    .and_then(|time| time.get("created"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let streaming = message.get("status").and_then(Value::as_str) == Some("running");
-                (created, None, streaming)
+            let time = field(message, "time")?;
+            let created = integer(time, "created")?;
+            let consumed = if from_user && time.get("consumed").is_some_and(|v| !v.is_null()) {
+                optional_integer(time, "consumed")?
             } else {
-                let time = field(message, "time")?;
-                let consumed = if from_user {
-                    time.get("consumed")
-                        .filter(|v| !v.is_null())
-                        .map(|_| optional_integer(time, "consumed"))
-                        .transpose()?
-                        .flatten()
-                } else {
-                    None
-                };
-                (
-                    integer(time, "created")?,
-                    consumed,
-                    role == "assistant" && time.get("completed").is_none_or(Value::is_null),
-                )
+                None
             };
+            let streaming = role == "assistant" && time.get("completed").is_none_or(Value::is_null);
             messages.push(Message {
                 id,
                 created,
@@ -1825,42 +1926,7 @@ impl Workspace {
                     .and_then(crate::ui::Rating::parse),
             });
         }
-        let latest_compaction = messages
-            .iter()
-            .rev()
-            .find(|message| {
-                message.parts.iter().any(|part| {
-                    matches!(part, MessagePart::Compaction(compaction) if compaction.status == "running")
-                })
-            })
-            .or_else(|| {
-                messages.iter().rev().find(|message| {
-                    message
-                        .parts
-                        .iter()
-                        .any(|part| matches!(part, MessagePart::Compaction(_)))
-                })
-            })
-            .map(|message| message.id.clone());
-        if let Some(latest_id) = latest_compaction {
-            messages.retain(|message| {
-                !message
-                    .parts
-                    .iter()
-                    .any(|part| matches!(part, MessagePart::Compaction(_)))
-                    || message.id == latest_id
-            });
-        }
-        Ok(Transcript {
-            messages,
-            context_transcript: crate::companion::ContextTranscript {
-                retained: crate::companion::retained_messages(items),
-                cache: crate::companion::step_cache(items),
-            },
-            model_usage,
-            context,
-            page,
-        })
+        Ok(messages)
     }
 
     pub(crate) async fn transcript_newest(
@@ -2399,7 +2465,12 @@ impl Workspace {
                 "Staged controls require a new chat.",
             ));
         }
-        if !client_id(&draft.message_id, "msg_") || draft.text.trim().is_empty() {
+        let pictures = progress
+            .desktop
+            .as_ref()
+            .map_or(0, |desktop| desktop.images.len());
+        if !client_id(&draft.message_id, "msg_") || crate::ui::blank_message(&draft.text, pictures)
+        {
             return Err(WorkspaceError::NotSent(
                 "Enter a message with a valid draft ID.",
             ));
@@ -2549,6 +2620,16 @@ impl Workspace {
                         "Open the Session and review its autonomy before sending.",
                     ));
                 }
+            }
+        }
+        if let (Some(folder), DraftTarget::Existing) = (&progress.folder, &draft.target) {
+            let (current, _) = self
+                .source_at(&lease, &Source::Session(draft.session_id.clone()))
+                .await?;
+            if !crate::unsent::same_folder(&current, folder) {
+                return Err(WorkspaceError::Refused(
+                    "The Session is in another folder than when you wrote this.".into(),
+                ));
             }
         }
         if progress.slash_action.is_none() && crate::slash::command_candidate(&expanded.text) {
@@ -2833,12 +2914,15 @@ impl Workspace {
         explicit: Option<&str>,
         title: Option<&str>,
     ) -> Result<SessionItem, WorkspaceError> {
-        let directory =
-            explicit
-                .or(self.default_directory.as_deref())
-                .ok_or(WorkspaceError::NotSent(
-                    "Choose an opened directory for New chat.",
-                ))?;
+        let directory = match explicit {
+            Some(directory) => directory.to_owned(),
+            None => {
+                self.read_source_at(lease, &Source::Directory(None))
+                    .await
+                    .map_err(not_sent)?
+                    .0
+            }
+        };
         let mut payload = json!({"id":id,"scope":"bound"});
         if let Some(directory) = explicit {
             payload["location"] = json!({"directory":directory});
@@ -2850,7 +2934,7 @@ impl Workspace {
             .mutate(
                 lease,
                 "session.create",
-                location_scope(directory),
+                location_scope(&directory),
                 json!({"payload":payload}),
             )
             .await?;
@@ -3216,7 +3300,7 @@ impl Workspace {
         &self,
         revision: Revision,
         master_id: &str,
-    ) -> Result<Vec<crate::team::ShellRecord>, WorkspaceError> {
+    ) -> Result<(Vec<crate::team::ShellRecord>, bool), WorkspaceError> {
         validate_session(master_id)?;
         let lease = self.lease(Some(revision), false)?;
         let response = self
@@ -3228,7 +3312,11 @@ impl Workspace {
             )
             .await?;
         let items = array(field(&response, "data")?)?;
-        items.iter().map(crate::team::parse_shell_record).collect()
+        let records = items
+            .iter()
+            .map(crate::team::parse_shell_record)
+            .collect::<Result<_, _>>()?;
+        Ok((records, crate::team::running_unlisted(&response)))
     }
 
     pub(crate) async fn team_shell_control(
@@ -3242,13 +3330,11 @@ impl Workspace {
         validate_session(master_id)?;
         let payload = crate::team_control::shell_control_payload(shell_id, action)?;
         if expected_pid.is_some() && action != crate::team_control::ShellAction::Restore {
-            let rows = self.team_shell_list(revision, master_id).await?;
-            let current =
-                rows.iter()
-                    .find(|row| row.id == shell_id)
-                    .ok_or(WorkspaceError::NotSent(
-                        "This shell is no longer reported for the current family.",
-                    ))?;
+            let (rows, _) = self.team_shell_list(revision, master_id).await?;
+            let current = rows
+                .iter()
+                .find(|row| row.id == shell_id)
+                .ok_or(WorkspaceError::NotSent(crate::team_control::SHELL_GONE))?;
             if !crate::team_control::shell_action_allowed(
                 &current.status,
                 action,
@@ -3437,6 +3523,21 @@ impl Workspace {
             .iter()
             .filter_map(|item| model_item(item).ok())
             .collect();
+        let configured = list
+            .get("configured")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| {
+                        Some(ModelIdentity {
+                            id: text(model, "id").ok()?.to_owned(),
+                            provider_id: text(model, "providerID").ok()?.to_owned(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let default = field(&default, "data")?;
         let location_default = default
             .get("selection")
@@ -3451,6 +3552,7 @@ impl Workspace {
             .and_then(|entry| entry.model.clone())
             .or_else(|| location_default.clone());
         Ok(Models {
+            configured,
             directory,
             items,
             current,
@@ -3483,7 +3585,11 @@ impl Workspace {
             .models_at(&lease, &Source::Session(id.into()))
             .await
             .map_err(not_sent)?;
-        if !list.items.iter().any(|item| item.accepts(&choice)) {
+        let listed = list
+            .items
+            .iter()
+            .any(|item| item.identity == choice.identity);
+        if listed && !list.items.iter().any(|item| item.accepts(&choice)) {
             return Err(WorkspaceError::NotSent(
                 "Choose a listed model, variant and profile.",
             ));
@@ -3527,7 +3633,7 @@ impl Workspace {
     ) -> Result<AtRevision<crate::slash::ComposerCatalog>, WorkspaceError> {
         use futures_util::StreamExt;
         let lease = self.lease(Some(revision), false)?;
-        let (directory, workspace) = self.source_at(&lease, &source).await?;
+        let (directory, workspace) = self.read_source_at(&lease, &source).await?;
         let (scope, query) = location_request(&directory, workspace.as_deref());
         let mut catalog = crate::slash::ComposerCatalog {
             directory: directory.clone(),
@@ -3589,7 +3695,7 @@ impl Workspace {
             return Err(WorkspaceError::Read(problem));
         }
         let lease = self.lease(Some(revision), false)?;
-        let (directory, workspace) = self.source_at(&lease, &source).await?;
+        let (directory, workspace) = self.read_source_at(&lease, &source).await?;
         let (scope, mut input) = location_request(&directory, workspace.as_deref());
         let found = if query.is_empty() {
             self.read(&lease, "fs.list", scope, json!({"query":input}))
@@ -4392,7 +4498,7 @@ mod response_visibility_tests {
             ]),
             json!({"type":"provider.invalid-output","message":"Output limit reached"}),
         );
-        let reopened = Page::refresh(Some(&page), page.clone()).unwrap();
+        let reopened = Page::refresh(Some(&page), page.clone(), None).unwrap();
         for snapshot in [page, reopened] {
             let message = project(snapshot);
             assert_eq!(message.text, "Partial response");
@@ -5062,7 +5168,7 @@ fn to_domain(value: Value) -> Domain {
     }
 }
 
-fn from_domain(value: Domain) -> Value {
+pub(crate) fn from_domain(value: Domain) -> Value {
     match value {
         Domain::Null | Domain::Bytes(_) => Value::Null,
         Domain::Number(number)
@@ -5104,6 +5210,18 @@ mod image_tests {
         lose_wake_reply: bool,
         consume_on_wake: bool,
         large: bool,
+        picture_only: bool,
+    }
+
+    impl ImageClient {
+        fn text(&self) -> &'static str {
+            if self.picture_only { "[Image 1]" } else { TEXT }
+        }
+
+        fn mention(&self) -> Value {
+            let start = if self.picture_only { 0 } else { 3 };
+            json!({"start":start,"end":start + 9,"text":"[Image 1]"})
+        }
     }
 
     impl Client for ImageClient {
@@ -5192,8 +5310,8 @@ mod image_tests {
                     }
                     "session.pending.list" => json!({"data":[{"id":MESSAGE,"sessionID":SESSION,
                         "admittedSeq":1,"timeCreated":1,"type":"user","delivery":"steer",
-                        "data":{"text":TEXT,"files": if self.missing_managed { json!([]) } else { json!([{"name":"Image 1.png","mime":"image/png",
-                            "mention":{"start":3,"end":12,"text":"[Image 1]"},
+                        "data":{"text":self.text(),"files": if self.missing_managed { json!([]) } else { json!([{"name":"Image 1.png","mime":"image/png",
+                            "mention":self.mention(),
                             "content":{"type":"managed","digest":"a".repeat(64),"bytes":8,"path":"/synthetic/image"}}]) }}}]}),
                     "session.prompt" => {
                         let payload = &value["payload"];
@@ -5213,7 +5331,7 @@ mod image_tests {
                         }
                         let file = &payload["files"][0];
                         assert_eq!(payload["id"], MESSAGE);
-                        assert_eq!(payload["text"], TEXT);
+                        assert_eq!(payload["text"], self.text());
                         let attempt = self.prompts.fetch_add(1, Ordering::Relaxed);
                         if attempt == 0 {
                             assert_eq!(payload["resume"], false);
@@ -5231,10 +5349,7 @@ mod image_tests {
                             );
                         }
                         assert_eq!(file["name"], "Image 1.png");
-                        assert_eq!(
-                            file["mention"],
-                            json!({"start":3,"end":12,"text":"[Image 1]"})
-                        );
+                        assert_eq!(file["mention"], self.mention());
                         if self.lose_wake_reply && attempt == 1 {
                             self.consumed.store(self.consume_on_wake, Ordering::Relaxed);
                             return Err(ClientError::Unavailable);
@@ -5361,6 +5476,76 @@ mod image_tests {
         );
         assert_eq!(*client.uploaded.lock().unwrap(), vec![png.to_vec()]);
         assert_eq!(client.prompts.load(Ordering::Relaxed), 2);
+    }
+
+    #[compio::test]
+    async fn a_picture_without_text_survives_refusal_and_restart_and_is_sent() {
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-picture-only-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::unsent::Store::beside(&root.join("preferences.json"));
+        let png = b"\x89PNG\r\n\x1a\n";
+        let mut composed = crate::view::DraftEditor::default();
+        composed
+            .paste_image(Arc::from(png.as_slice()), 0, 0)
+            .unwrap();
+        let mut record = composed.to_unsent(MESSAGE.into(), Some(SESSION.into()));
+        record.text.clear();
+        store.keep(&record).unwrap();
+        store.refuse(MESSAGE).unwrap();
+        store.release(MESSAGE);
+        let kept = store.take("own", false).messages.remove(0);
+        let mut restored = crate::view::DraftEditor::from_unsent(kept);
+        let mut state = crate::ui::State::default();
+        state.connection.phase = crate::ui::ConnectionPhase::Ready {
+            revision: 1,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some(SESSION.into());
+        let Some(crate::ui::Intent::Send(draft)) =
+            restored.send(&state, None, || crate::ui::DraftIds {
+                session_id: SESSION.into(),
+                message_id: "msg_unused".into(),
+            })
+        else {
+            panic!("a picture alone can be sent");
+        };
+        let images = draft.images.clone();
+        let draft = Draft {
+            revision: 1,
+            session_id: draft.ids.session_id.clone(),
+            message_id: draft.ids.message_id.clone(),
+            target: DraftTarget::Existing,
+            text: draft.text.clone(),
+            picks: draft.picks.clone(),
+        };
+        assert_eq!(draft.message_id, MESSAGE);
+        let client = Arc::new(ImageClient {
+            picture_only: true,
+            ..Default::default()
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let mut progress = DraftProgress {
+            desktop: Some(DesktopDraft {
+                images,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        workspace
+            .send_staged(&draft, None, None, &mut progress)
+            .await
+            .unwrap();
+        assert_eq!(*client.uploaded.lock().unwrap(), vec![png.to_vec()]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[compio::test]

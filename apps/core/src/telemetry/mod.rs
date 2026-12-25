@@ -161,8 +161,14 @@ impl Service {
         )
         .map_err(|_| Error::InvalidConsent)?;
         let enabled = input.enabled;
+        if enabled {
+            erase_telemetry(&self.store).await?;
+        }
         self.store
             .submit(move |tx| {
+                if enabled {
+                    while resources::erase_telemetry_batch(tx)? {}
+                }
                 resources::ConsentTable::put(
                     tx,
                     &resources::Consent {
@@ -173,13 +179,44 @@ impl Service {
                     },
                 )?;
                 if !enabled {
-                    resources::purge_telemetry(tx)?;
+                    resources::begin_telemetry_erasure(tx, decided_at)?;
                 }
                 Ok(())
             })?
             .await?;
-        purge_pending(&self.store, Purge::Complete).await?;
+        self.finish_erasure_behind()?;
         Ok(consent)
+    }
+    fn finish_erasure_behind(&self) -> Result<(), PruningError> {
+        let snapshot = self.store.snapshot()?;
+        if !purge_owed(&snapshot)? && !resources::telemetry_erasure_owed(&snapshot)? {
+            return Ok(());
+        }
+        drop(snapshot);
+        let store = self.store.clone();
+        crate::exec::spawn_on_pool(async move {
+            let mut pause = Duration::from_secs(1);
+            loop {
+                let finished = match erase_telemetry(&store).await {
+                    Ok(()) => purge_pending(&store, Purge::Complete).await,
+                    Err(error) => Err(error.into()),
+                };
+                let Err(error) = finished else { return };
+                if store.snapshot().is_err()
+                    || matches!(&error, PruningError::Analytics(cause) if derived_engine_unavailable(cause))
+                {
+                    return;
+                }
+                tracing::warn!(
+                    cause = error.category(),
+                    "telemetry erasure failed and will be retried"
+                );
+                crate::exec::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(60));
+            }
+        })
+        .detach();
+        Ok(())
     }
     pub async fn append(&self, samples: Vec<telemetry::Sample>) -> Result<usize, Error> {
         let batch = telemetry::Batch::decode(&telemetry::Batch { samples }.encode())
@@ -216,15 +253,12 @@ impl Service {
                         excess.min(128),
                     )?;
                     for row in &page {
-                        resources::LatencyTable::delete(
+                        resources::LatencyTable::expire(
                             tx,
                             &resources::LatencyTable::primary_key(row),
                         )?;
                     }
                     excess -= page.len();
-                }
-                if count > MAX_ROWS {
-                    ycoding_store::analytics::privacy_changed(tx, Vec::new(), true)?;
                 }
                 Ok(Ok(samples.len()))
             })?
@@ -311,6 +345,9 @@ impl Service {
         if *shutdown.borrow() {
             return Ok(crate::exec::spawn(async {}));
         }
+        if resources::telemetry_erasure_owed(&self.store.snapshot()?)? {
+            self.finish_erasure_behind()?;
+        }
         let run_now = match self.prune_with(Purge::Brief).await {
             Ok(()) => false,
             Err(error @ PruningError::Analytics(AnalyticsError::Deadline)) => {
@@ -376,7 +413,6 @@ fn allowed(tx: &mut Write<'_>) -> Result<bool, ycoding_store::Error> {
         }))
 }
 fn prune(tx: &mut Write<'_>, cutoff: i64) -> Result<(), ycoding_store::Error> {
-    let mut deleted = false;
     loop {
         let page = tx.index_range::<resources::LatencyTable>(
             "web_latency_received_at_idx",
@@ -392,16 +428,12 @@ fn prune(tx: &mut Write<'_>, cutoff: i64) -> Result<(), ycoding_store::Error> {
         if page.is_empty() {
             break;
         }
-        deleted = true;
         for row in page {
-            resources::LatencyTable::delete(
+            resources::LatencyTable::expire(
                 tx,
                 &resources::LatencyTable::primary_key(&row.record),
             )?;
         }
-    }
-    if deleted {
-        ycoding_store::analytics::privacy_changed(tx, Vec::new(), true)?;
     }
     Ok(())
 }
@@ -437,12 +469,24 @@ impl Purge {
     }
 }
 
-async fn purge_pending(store: &Client, purge: Purge) -> Result<(), PruningError> {
-    let pending = store
-        .snapshot()?
+async fn erase_telemetry(store: &Client) -> Result<(), ycoding_store::Error> {
+    if resources::telemetry_erasure_owed(&store.snapshot()?)? {
+        while store
+            .submit_background(resources::erase_telemetry_batch)?
+            .await?
+        {}
+    }
+    Ok(())
+}
+
+fn purge_owed(snapshot: &ycoding_store::Snapshot) -> Result<bool, ycoding_store::Error> {
+    Ok(snapshot
         .get::<ycoding_store::analytics::DeliveryTable>(&[])?
-        .is_some_and(|state| state.purge_all || !state.purges.is_empty());
-    if !pending {
+        .is_some_and(|state| state.purge_all || !state.purges.is_empty()))
+}
+
+async fn purge_pending(store: &Client, purge: Purge) -> Result<(), PruningError> {
+    if !purge_owed(&store.snapshot()?)? {
         return Ok(());
     }
     let handle = store.analytics().map_err(PruningError::Analytics)?;

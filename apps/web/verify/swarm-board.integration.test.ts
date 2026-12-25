@@ -34,7 +34,7 @@ test("board renders hierarchy, explicit owners, dependencies, handoffs and resul
 
 test("board distinguishes empty collections and unknown dependencies", () => {
   const empty = renderToString(() => createComponent(SwarmBoard, { view: () => ({ participants: [], tasks: [], handoffs: [], reviews: [] }), onOpenSession: () => {} }))
-  for (const text of ["No participants reported.", "No tasks reported.", "No handoffs reported.", "Nothing waiting on you."]) expect(empty).toContain(text)
+  for (const text of ["No participants reported.", "Planned · 0", "No tasks in this lane.", "No handoffs reported.", "Nothing waiting on you."]) expect(empty).toContain(text)
   const unknown = renderToString(() => createComponent(SwarmBoard, { view: () => ({ ...view, tasks: [{ ...view.tasks[0]!, dependencies: ["msg_missing"] }] }), onOpenSession: () => {} }))
   expect(unknown).toContain("Dependencies: msg_missing")
 })
@@ -55,6 +55,7 @@ test("board keeps review target, keyboard controls and narrow layout in the brow
       for (let index = 0; index < 80 && !await page.evaluate(`!!document.querySelector('.swarm-board')`); index++) await Bun.sleep(50)
       expect(await page.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
       expect(await page.evaluate(`document.querySelector('[data-session-id="ses_master"] > ul > [data-session-id="ses_unowned"]') !== null`)).toBe(true)
+      await page.evaluate(`document.querySelector('.swarm-board__more > summary').click()`)
       await page.evaluate(`document.querySelector('[aria-label="Reviews"] [aria-label="Open request Session"]').focus()`)
       await page.pressKey("Enter", "Enter", 13, "\r")
       expect(await page.evaluate(`document.body.dataset.opened`)).toBe("ses_child")

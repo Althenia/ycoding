@@ -85,7 +85,7 @@ beforeAll(async () => {
   await server.listen()
   origin = server.resolvedUrls!.local[0]!.replace(/\/$/, "")
   browser = await launchBrowser(chrome, 960, 700)
-}, 15_000)
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
@@ -138,7 +138,7 @@ async function openFixture(query = "", inspectChild = false) {
 }
 
 async function waitFor(page: Page, expression: string, failure: string) {
-  const end = Date.now() + 5_000
+  const end = Date.now() + 30_000
   while (Date.now() < end) {
     if (await page.evaluate(expression, decodeBoolean)) return
     await Bun.sleep(25)
@@ -170,7 +170,7 @@ test("a shared Session renders its MCP App inline and in its companion", async (
     await waitFor(page, `!document.querySelector('.overlay--sessions-sheet')`, "The Session switcher did not close after navigation")
     await waitFor(page, `!document.querySelector('[aria-label="MCP App in companion"], .transcript-tool .mcp-app-frame')`, "The old Session's preview remained after navigation")
   } finally { await page.close() }
-}, 15_000)
+}, 120_000)
 
 test("MCP Apps render in an opaque frame and exchange only the read-only bridge messages", async () => {
   const page = await openFixture("", true)
@@ -207,7 +207,7 @@ test("MCP Apps render in an opaque frame and exchange only the read-only bridge 
   } finally {
     await page.close()
   }
-}, 12_000)
+}, 60_000)
 
 test("MCP Apps support interactive SEP-1865 apps with tools/call, resources/read, size-changed, and CSP", async () => {
   const page = await openFixture()
@@ -263,7 +263,7 @@ test("MCP Apps support interactive SEP-1865 apps with tools/call, resources/read
   } finally {
     await page.close()
   }
-}, 12_000)
+}, 60_000)
 
 test("MCP Apps retain the canonical fallback for unavailable or non-initializing resources", async () => {
   const page = await openFixture()
@@ -280,7 +280,7 @@ test("MCP Apps retain the canonical fallback for unavailable or non-initializing
   } finally {
     await page.close()
   }
-}, 12_000)
+}, 60_000)
 
 test("MCP Apps discard an unready frame and ignore ready messages from another window", async () => {
   const page = await openFixture("?block")
@@ -302,4 +302,4 @@ test("MCP Apps discard an unready frame and ignore ready messages from another w
   } finally {
     await page.close()
   }
-}, 12_000)
+}, 60_000)

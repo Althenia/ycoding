@@ -12,10 +12,7 @@ async fn v5_fork_and_revert_roundtrip_history_pruned_error() {
     let store = world().store.clone();
     let sessions = Service::new(store.clone());
     let scenario = checkpoint::scenario(&store, &sessions, "ses_pruned_socket", 1).await;
-    sessions
-        .prune_compacted(&scenario.session, 2, Vec::new)
-        .await
-        .unwrap();
+    checkpoint::remove_covered(&store, "ses_pruned_socket", scenario.through);
     let before = sessions.transcript(&scenario.session).unwrap();
     let admissions = sessions
         .log(&scenario.session, None, 512)
@@ -35,11 +32,11 @@ async fn v5_fork_and_revert_roundtrip_history_pruned_error() {
             },
             payload: v5::SessionPromptRequestPayload {
                 id: Some(text(&scenario.ids.first_user)),
-                text: text("a retry after compaction"),
+                text: text("a retry after removal"),
                 text_upload: None,
                 files: Some(v5::SessionPromptRequestPayloadFiles {
                     items: vec![v5::PromptInputFileAttachment {
-                        uri: text("file:///missing-after-compaction.txt"),
+                        uri: text("file:///missing-after-removal.txt"),
                         name: None,
                         description: None,
                         mention: None,

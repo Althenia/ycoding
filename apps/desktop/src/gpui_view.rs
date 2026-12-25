@@ -8,6 +8,7 @@ use gpui::{
 use crate::presentation::tokens;
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
 mod artifact_viewer;
+pub(crate) use artifact_viewer::image_format;
 mod composition;
 mod desk;
 pub mod intelligent;
@@ -33,12 +34,16 @@ pub(crate) fn begin_spoken_frame() {
 }
 
 fn spoken_id(name: &gpui::SharedString) -> gpui::SharedString {
+    let key = match name.char_indices().nth(128) {
+        Some((end, _)) => format!("{}…{}", &name[..end], name.len()).into(),
+        None => name.clone(),
+    };
     let seen = SPOKEN.with_borrow_mut(|seen| {
-        let count = seen.entry(name.clone()).or_default();
+        let count = seen.entry(key.clone()).or_default();
         *count += 1;
         *count
     });
-    format!("spoken-{seen}-{name}").into()
+    format!("spoken-{seen}-{key}").into()
 }
 
 pub(crate) fn spoken(
@@ -46,17 +51,39 @@ pub(crate) fn spoken(
     name: impl Into<gpui::SharedString>,
     shown: impl Into<gpui::SharedString>,
 ) -> gpui::Stateful<Div> {
+    named(gpui::div(), role, name).child(shown.into())
+}
+
+pub(crate) fn says(
+    element: Div,
+    role: Role,
+    text: impl Into<gpui::SharedString>,
+) -> gpui::Stateful<Div> {
+    let text = text.into();
+    named(element, role, text.clone()).child(text)
+}
+
+pub(crate) fn named(
+    element: Div,
+    role: Role,
+    name: impl Into<gpui::SharedString>,
+) -> gpui::Stateful<Div> {
     let name = name.into();
     let id = spoken_id(&name);
     #[cfg(test)]
     spoken_log::record(&id);
-    gpui::div()
-        .id(id)
-        .role(role)
-        .aria_label(name)
-        .child(shown.into())
+    element.id(id).role(role).aria_label(name)
 }
+
+pub(crate) fn said(text: impl Into<gpui::SharedString>) -> gpui::SharedString {
+    let text = text.into();
+    #[cfg(test)]
+    spoken_log::record(&format!("said-{text}").into());
+    text
+}
+pub(crate) use transcript_focus::history_gap;
 pub use transcript_focus::{focus_sheet, gate_decision, live_activity, running_tool};
+pub(crate) use transcript_notice::reading as transcript_reading;
 pub use transcript_selection::TranscriptUi;
 use transcript_selection::{
     Queued, Scope, Scoper, TranscriptText, copy_button, feedback_view, queued_actions, tracker,
@@ -111,6 +138,29 @@ pub(crate) trait SceneProbe: ParentElement + Sized {
 }
 
 impl<T: ParentElement> SceneProbe for T {}
+
+pub(crate) fn branch_text(
+    state: &ui::State,
+    session: &str,
+    revision: Option<u64>,
+    submit: &Rc<dyn Fn(Intent)>,
+) -> String {
+    match state.branches.get(session) {
+        Some(ui::Branch::Known(branch)) => crate::view::safe_text(branch),
+        Some(ui::Branch::Unknown) => "Unknown".into(),
+        Some(ui::Branch::Reading) => "Reading\u{2026}".into(),
+        None => match revision {
+            Some(connection) => {
+                submit(Intent::ReadBranch {
+                    connection,
+                    session: session.to_owned(),
+                });
+                "Reading\u{2026}".into()
+            }
+            None => "Unknown".into(),
+        },
+    }
+}
 
 pub(crate) fn action_button(
     id: String,
@@ -302,6 +352,8 @@ pub fn connection_banner(
             .text_size(px(12.))
             .line_height(px(18.))
             .text_color(rgb(palette.secondary_ink))
+            .role(Role::Label)
+            .aria_label(said(text.clone()))
             .child(text)
     };
     let mut copy = div()
@@ -325,7 +377,11 @@ pub fn connection_banner(
                         .rounded_full()
                         .bg(rgb(palette.danger_graphic)),
                 )
-                .child(banner.title.to_uppercase()),
+                .child(spoken(
+                    Role::Label,
+                    banner.title.to_string(),
+                    banner.title.to_uppercase(),
+                )),
         )
         .child(
             div()
@@ -333,6 +389,7 @@ pub fn connection_banner(
                 .scene_probe("connection-error")
                 .debug_selector(|| "connection-error".into())
                 .role(Role::Alert)
+                .aria_label(said(banner.message.to_string()))
                 .text_size(px(14.))
                 .line_height(px(20.))
                 .text_color(rgb(palette.ink))
@@ -590,6 +647,7 @@ pub fn workspace_rows(
                 usage_query: state.usage_query.clone(),
                 usage_error: state.usage_error.clone(),
                 usage_clear_pending: state.usage_clear_pending,
+                usage_retries: state.usage_retries.clone(),
                 usage_clear_confirm: state.usage_clear_confirm.clone(),
                 ..Default::default()
             },
@@ -1391,6 +1449,7 @@ fn response_failure(
         .min_w_0()
         .w_full()
         .text_color(rgb(palette.danger_ink))
+        .aria_label(said(reason.to_owned()))
         .child(reason.to_owned())
 }
 
@@ -1402,6 +1461,7 @@ pub(crate) fn transcript_failure(
     div()
         .id("transcript-failure")
         .role(Role::Alert)
+        .aria_label(said(crate::view::safe_text(error)))
         .flex()
         .flex_none()
         .items_center()
@@ -1567,7 +1627,7 @@ fn transcript_rows(
         });
         let floor = transcript_notice::window_floor(&messages.value, has_older);
         let scope = history.map(|history| history.session_id.as_str());
-        let list = history.map_or(0, |history| history.list);
+        let list = transcript_notice::window(state, history.map_or(0, |history| history.list));
         let placed = transcript_notice::slots(
             scope.unwrap_or_default(),
             list,
@@ -1591,20 +1651,10 @@ fn transcript_rows(
             }
             let anchor = transcript_notice::anchor_probe(
                 format!("message-{}", message.id),
+                Some(message.id.as_str()),
                 list,
                 interaction.scroll(),
             );
-            if let Some(compaction) = message.compaction() {
-                panel = panel.child(
-                    div()
-                        .relative()
-                        .child(transcript_focus::compaction_divider(
-                            message, compaction, palette,
-                        ))
-                        .child(anchor),
-                );
-                continue;
-            }
             let unanswered = crate::view::unanswered(state, &messages.value, message);
             if !unanswered && crate::view::only_silence(message) {
                 continue;
@@ -1757,6 +1807,13 @@ fn transcript_rows(
                     &submit,
                 ));
             }
+            row = row.children(transcript_focus::large_message(
+                state,
+                &message.id,
+                &submit,
+                interaction,
+                palette,
+            ));
             panel = panel.child(
                 row.relative()
                     .child(anchor)
@@ -1856,11 +1913,11 @@ fn tool_sections(items: &[crate::view::ToolItem]) -> Vec<Section> {
             if let Some(output) = &item.output {
                 body.push(Section::Plain(output.clone()));
             }
-            if let Some(structured) = &item.structured {
+            if let Some(structured) = item.card_structured() {
                 body.push(Section::Plain("Structured result".into()));
                 body.push(Section::Code {
                     language: json,
-                    text: structured.clone(),
+                    text: structured.to_owned(),
                 });
             }
             if let Some(error) = &item.error {
@@ -2801,6 +2858,16 @@ pub(crate) mod spoken_log {
     pub(crate) fn take() -> Vec<gpui::SharedString> {
         IDS.take()
     }
+
+    pub(crate) fn names() -> Vec<String> {
+        take()
+            .iter()
+            .map(|id| match id.strip_prefix("said-") {
+                Some(name) => name.to_owned(),
+                None => id.splitn(3, '-').nth(2).unwrap_or_default().to_owned(),
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -2872,6 +2939,7 @@ mod conversation_layout_tests {
             loading: false,
             error: None,
             prepend: 0,
+            reading: Default::default(),
             page: crate::workspace::transcript_paging::Page::parse(
                 &serde_json::json!({
                     "session": {"id":"ses_fixture"}, "sourceEpoch":"epoch",
@@ -2892,7 +2960,7 @@ mod conversation_layout_tests {
         let button = cx.debug_bounds("more-transcript").unwrap();
         cx.simulate_click(button.center(), Default::default());
         assert!(
-            matches!(&actions.borrow()[..], [Intent::MoreTranscript { revision: 4, session_id, cursor }] if session_id == "ses_fixture" && cursor == "cursor")
+            matches!(&actions.borrow()[..], [Intent::MoreTranscript { revision: 4, session_id, place }] if session_id == "ses_fixture" && *place == ycoding_client::transcript::Place::Before("cursor".into()))
         );
     }
 
@@ -3228,8 +3296,74 @@ mod conversation_layout_tests {
 }
 
 #[cfg(test)]
+pub(crate) mod recorded {
+    use super::{Intent, Rc};
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    thread_local! {
+        static BRANCH_READS: RefCell<BTreeSet<(u64, String)>> = const { RefCell::new(BTreeSet::new()) };
+    }
+
+    pub(crate) fn submit(sent: &Rc<RefCell<Vec<Intent>>>) -> Rc<dyn Fn(Intent)> {
+        let sent = sent.clone();
+        Rc::new(move |intent| match intent {
+            Intent::ReadBranch {
+                connection,
+                session,
+            } => {
+                BRANCH_READS.with_borrow_mut(|reads| reads.insert((connection, session)));
+            }
+            intent => sent.borrow_mut().push(intent),
+        })
+    }
+
+    pub(crate) fn branch_reads() -> BTreeSet<(u64, String)> {
+        BRANCH_READS.with_borrow(Clone::clone)
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::{Rc, branch_text, recorded, ui};
+    use std::cell::RefCell;
+
+    #[test]
+    fn a_branch_reads_as_the_name_and_says_unknown_only_without_one() {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let submit = recorded::submit(&sent);
+        let mut state = ui::State::default();
+        assert_eq!(branch_text(&state, "ses_a", None, &submit), "Unknown");
+        assert!(recorded::branch_reads().is_empty());
+        assert_eq!(
+            branch_text(&state, "ses_a", Some(7), &submit),
+            "Reading\u{2026}"
+        );
+        assert_eq!(
+            recorded::branch_reads().into_iter().collect::<Vec<_>>(),
+            [(7, "ses_a".to_owned())]
+        );
+        for (read, shown) in [
+            (ui::Branch::Reading, "Reading\u{2026}"),
+            (ui::Branch::Known("feat/child".into()), "feat/child"),
+            (ui::Branch::Unknown, "Unknown"),
+        ] {
+            state.branches.insert("ses_b".into(), read);
+            assert_eq!(branch_text(&state, "ses_b", Some(7), &submit), shown);
+        }
+        assert_eq!(recorded::branch_reads().len(), 1);
+        assert!(sent.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod spoken_tests {
     use super::*;
+    use crate::gpui_view::spoken_log;
+
+    fn palette() -> crate::presentation::ShellPalette {
+        crate::presentation::shell_palette("dark", true)
+    }
 
     #[test]
     fn text_repeated_in_one_frame_gets_distinct_ids_that_hold_across_frames() {
@@ -3239,5 +3373,30 @@ mod spoken_tests {
         assert_ne!(first[0], first[1]);
         begin_spoken_frame();
         assert_eq!([spoken_id(&name), spoken_id(&name)], first);
+    }
+
+    #[test]
+    fn a_failed_reply_or_load_is_heard_with_its_reason() {
+        spoken_log::take();
+        let _reply = response_failure("msg_1", "Provider refused the request", palette());
+        assert_eq!(spoken_log::names(), ["Provider refused the request"]);
+        let _load = transcript_failure("Conversation read timed out", palette(), Rc::new(|_| {}));
+        assert_eq!(spoken_log::names(), ["Conversation read timed out"]);
+    }
+
+    #[test]
+    fn a_lost_connection_is_heard_with_its_title_and_message_once() {
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Failed("health connection refused".into());
+        spoken_log::take();
+        let _banner = connection_banner(&state, palette(), Rc::new(|_| {}));
+        let names = spoken_log::names();
+        for text in ["Couldn't reach the backend", "health connection refused"] {
+            assert_eq!(
+                names.iter().filter(|name| *name == text).count(),
+                1,
+                "{names:?}"
+            );
+        }
     }
 }

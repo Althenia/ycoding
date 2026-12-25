@@ -337,6 +337,17 @@ fn decision_audit_keeps_typed_answers_without_raw_output() {
             "{answers}"
         );
     }
+    let every_kind = r#"{"sessionID":"ses_decision","purpose":"advisory","agent":"decision","outcome":"succeeded","fingerprint":"b","attempts":1,"answers":[{"name":"a","type":"choice","confidence":0,"choices":["sha256:11",true],"grades":[0.9,0.1],"count":2},{"name":"b","type":"multiselect","confidence":0.9,"choices":["sha256:11"],"count":1},{"name":"c","type":"score","confidence":0.9,"numericScore":-0.175},{"name":"d","type":"ranking","confidence":0.9,"choices":["sha256:22","sha256:11"],"count":2}]}"#;
+    let kept = durable("session.decision.audited", every_kind).unwrap();
+    let JsonValue::Object(expected) = json(every_kind) else {
+        panic!()
+    };
+    assert_eq!(field(&kept, "answers"), expected.get(&"answers".into()));
+    let crowded = format!(
+        r#"{{"sessionID":"ses_decision","purpose":"answer","agent":"a","outcome":"succeeded","fingerprint":"b","attempts":1,"answers":[{{"name":"q","type":"ranking","confidence":0.5,"choices":[{}]}}]}}"#,
+        vec!["true"; 33].join(",")
+    );
+    assert!(durable("session.decision.audited", &crowded).is_err());
     let many = format!(
         r#"{{"sessionID":"ses_decision","purpose":"answer","agent":"yolo-answer","outcome":"succeeded","fingerprint":"b","attempts":1,"answers":[{}]}}"#,
         vec![r#"{"name":"q","type":"score","score":1,"confidence":0.5}"#; 33].join(",")

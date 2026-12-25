@@ -45,8 +45,11 @@ pub async fn dial_websocket_with_options(
     options: Options,
 ) -> Result<Carrier, Error> {
     let session = dial_qmux_request(request).await.map_err(map_qmux_error)?;
+    let pace = session.pace();
     let control = session::client_setup(&session, None).await?;
-    session::initiate(session, control, options).await
+    let mut carrier = session::initiate(session, control, options).await?;
+    carrier.pace = Some(pace);
+    Ok(carrier)
 }
 
 fn map_qmux_error(error: QmuxError) -> Error {

@@ -20,7 +20,7 @@ use ycoding_schema::{
     session,
 };
 use ycoding_store::{
-    Error, Store,
+    Error, Store, TableSpec,
     project::{Project, ProjectTable},
     resources::{Request, RequestTable, UsageAnalyticsRequest, UsageAnalyticsRequestTable},
     session::{Document, SessionTable},
@@ -179,6 +179,7 @@ impl<'a> Spec<'a> {
             continuation: self.continuation.into(),
             usage_reported: Some(1),
             cache_read_reported: self.reported,
+            cache_write_reported: None,
             timing: self
                 .timing
                 .map(|timing| Document::new(parse_json(timing).unwrap()).unwrap()),
@@ -239,6 +240,7 @@ fn write_rows(store: &ycoding_store::Client, rows: Vec<Request>) {
                             ),
                             usage_reported: row.usage_reported,
                             cache_read_reported: row.cache_read_reported,
+                            cache_write_reported: row.cache_write_reported,
                             tokens: row.tokens.clone(),
                             cost: row.cost,
                             timing: row.timing.clone(),
@@ -2029,9 +2031,8 @@ fn a_read_holds_one_coherent_snapshot_while_pricing_resolves() {
         }
         Ok(Some(catalog(2.0)))
     })));
-    assert!(!store.views.publish().unwrap());
+    assert!(store.views.publish().unwrap());
     assert_eq!(writes.load(Ordering::SeqCst), 1);
-    assert!(service.usage(&id("ses_one"), None).is_err());
     store.price(None);
     store.publish();
     assert_eq!(
@@ -2142,9 +2143,8 @@ fn a_report_excludes_writes_during_pricing_and_the_next_read_includes_them() {
         write_rows(&client, vec![late.row()]);
         Ok(Some(catalog(2.0)))
     })));
-    assert!(!store.views.publish().unwrap());
+    assert!(store.views.publish().unwrap());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(service.usage_report(&id("ses_one"), None, &input).is_err());
     store.price(None);
     store.publish();
     let next = {
@@ -2220,9 +2220,8 @@ fn backend_report_predicates_and_pricing_share_the_captured_snapshot() {
         }
         Ok(Some(catalog(2.0)))
     })));
-    assert!(!store.views.publish().unwrap());
+    assert!(store.views.publish().unwrap());
     assert_eq!(calls.load(Ordering::SeqCst), 5);
-    assert!(service.usage_report_all(&input).is_err());
     store.price(None);
     store.publish();
     let next = {
@@ -2338,14 +2337,15 @@ fn unrepresentable_price_identities_never_alias_native_text_projection() {
     while store.analytics().unwrap().maintain().unwrap()
         == ycoding_store::analytics::Maintenance::Pending
     {}
-    assert!(store.views.publish().is_err());
-    let last_good = service.usage_all().unwrap();
-    assert_eq!(last_good.logical.get(), 0);
-    assert!(last_good.cost.is_none());
+    assert!(store.views.publish().is_ok());
+    assert!(service.usage_all().unwrap().cost.is_none());
     assert!(
         service
             .usage_report_all(&report_input(r#"{"group":"model"}"#))
-            .is_err()
+            .ok()
+            .is_none_or(
+                |report| !ycoding_schema::stringify_json(&report.encode()).contains('\u{FFFD}')
+            )
     );
 }
 
@@ -3240,6 +3240,347 @@ fn generation_samples_accept_observed_durations_of_one_second_and_reject_invalid
             number(&report, &format!("rows.0.speed.{path}")),
             expected,
             "{path}"
+        );
+    }
+}
+
+fn cache_row(number: i64, input: i64, read: i64, write: i64, reported: i64) -> Request {
+    let mut row = Spec::new("ses_one", &format!("prq_cache_{number}"), number).row();
+    row.cache_read_reported = Some(reported);
+    row.cache_write_reported = Some(reported);
+    row.tokens = Document::new(json(&format!(
+        r#"{{"input":{input},"output":5,"reasoning":0,"cache":{{"read":{read},"write":{write}}}}}"#
+    )))
+    .unwrap();
+    row
+}
+
+#[test]
+fn a_total_counts_cache_reported_input_only_from_requests_that_reported_reads() {
+    for (rows, input, read, write) in [
+        (
+            vec![cache_row(1, 600, 700, 100, 1), cache_row(2, 1000, 0, 0, 0)],
+            Some(1400.0),
+            false,
+            false,
+        ),
+        (vec![cache_row(1, 1000, 0, 0, 0)], None, false, false),
+        (vec![cache_row(1, 1000, 0, 0, 1)], Some(1000.0), true, true),
+    ] {
+        let (store, service) = setup();
+        insert_rows(&store, rows);
+        demand_support::prepare(&store.client(), None, &[]).unwrap();
+        let total = service.usage_all().unwrap();
+        assert_eq!(total.cache_reported_input.map(|value| value.get()), input);
+        assert_eq!(total.cache_read_reported, Some(read));
+        assert_eq!(total.cache_write_reported, Some(write));
+        let model = &total.models.as_ref().unwrap()[0];
+        assert_eq!(model.cache_reported_input.map(|value| value.get()), input);
+    }
+}
+
+#[test]
+fn usage_stays_readable_while_a_session_keeps_writing_and_then_refreshes() {
+    let (store, service) = setup();
+    insert(&store, vec![Spec::new("ses_one", "prq_first", 1)]);
+    assert!(store.views.refresh_in().unwrap().is_none());
+
+    let mut settled = Spec::new("ses_one", "prq_first", 1);
+    settled.cost = Some(2.0);
+    store
+        .client()
+        .submit(move |tx| RequestTable::put(tx, &settled.row()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    write_rows(
+        &store.client(),
+        vec![Spec::new("ses_one", "prq_second", 2).row()],
+    );
+    while !ycoding_store::usage_cells::maintain(&store.client()).unwrap() {}
+    while ycoding_store::usage_cells::consume(&store.client())
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+
+    let handle = store.client().analytics().unwrap();
+    assert!(handle.usage_data().unwrap().is_some());
+    assert!(handle.usage_outdated().unwrap());
+
+    store.publish();
+    assert!(store.views.refresh_in().unwrap().is_none());
+    demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
+    let summary = service.usage(&id("ses_one"), None).unwrap().encode();
+    assert_eq!(number(&summary, "logical"), 2.0);
+}
+
+fn restarted(
+    pricing: Option<ycoding_core::usage_view::PricingReader>,
+    client: ycoding_store::Client,
+) -> ycoding_core::usage_view::Service {
+    ycoding_core::usage_view::Service::new(Service::new(client), pricing)
+}
+
+fn published_before_a_stop(
+    name: &str,
+    price: Option<f64>,
+    stopped: bool,
+) -> (ReportStore, Service, std::path::PathBuf) {
+    let directory = std::env::temp_dir().join(format!("ycoding-{name}-{}", std::process::id()));
+    let (fixture, service) = setup();
+    let ReportStore {
+        _reports,
+        store,
+        views,
+        pricing,
+    } = fixture;
+    drop(_reports);
+    let kept = ReportStore {
+        _reports: start_in(store.client(), directory.clone()),
+        store,
+        views,
+        pricing,
+    };
+    if let Some(price) = price {
+        unpriced(&kept);
+        kept.price(Some(Arc::new(move |_| Ok(Some(catalog(price))))));
+        kept.publish();
+    } else {
+        insert(&kept, vec![Spec::new("ses_one", "prq_kept", 1)]);
+    }
+    let input = report_input(r#"{"group":"model"}"#);
+    demand_support::prepare(
+        &kept.client(),
+        Some(&id("ses_one")),
+        std::slice::from_ref(&input),
+    )
+    .unwrap();
+    if stopped {
+        kept.views.retain().unwrap();
+    }
+    (kept, service, directory)
+}
+
+#[test]
+fn a_restarted_runtime_serves_the_last_published_figures_until_it_publishes_again() {
+    let (kept, service, directory) = published_before_a_stop("retained", None, true);
+    let input = report_input(r#"{"group":"model"}"#);
+    let before = service
+        .usage_report(&id("ses_one"), None, &input)
+        .unwrap()
+        .encode();
+    let ReportStore {
+        _reports,
+        store,
+        views,
+        ..
+    } = kept;
+    drop(_reports);
+    let _reports = start_in(store.client(), directory.clone());
+    assert!(service.usage_report(&id("ses_one"), None, &input).is_err());
+
+    let next = restarted(None, store.client());
+    next.restore().unwrap();
+    let after = service
+        .usage_report(&id("ses_one"), None, &input)
+        .unwrap()
+        .encode();
+    assert_eq!(after, before);
+    assert_eq!(
+        service.usage(&id("ses_one"), None).unwrap().logical.get(),
+        1
+    );
+
+    write_rows(
+        &store.client(),
+        vec![Spec::new("ses_one", "prq_after", 2).row()],
+    );
+    prepared_support::publish(&store.client(), &views);
+    demand_support::prepare(
+        &store.client(),
+        Some(&id("ses_one")),
+        std::slice::from_ref(&input),
+    )
+    .unwrap();
+    let replaced = service.usage_report(&id("ses_one"), None, &input).unwrap();
+    assert_eq!(replaced.total.logical.get(), 2);
+    discard(&directory);
+}
+
+fn start_in(
+    client: ycoding_core::ycoding_store::Client,
+    directory: std::path::PathBuf,
+) -> report_support::Reports {
+    report_support::run(
+        client,
+        ycoding_core::ycoding_store::analytics::reports::SOURCES,
+        true,
+        Some(directory),
+    )
+}
+
+fn discard(directory: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(directory);
+    let _ = std::fs::remove_file(format!("{}.retained.json", directory.display()));
+}
+
+fn next_runtime(
+    store: &ycoding_store::Store,
+    directory: std::path::PathBuf,
+) -> (report_support::Reports, ycoding_core::usage_view::Service) {
+    let reports = start_in(store.client(), directory);
+    let views = restarted(None, store.client());
+    views.restore().unwrap();
+    (reports, views)
+}
+
+#[test]
+fn figures_published_before_a_kill_are_served_after_the_next_start() {
+    let (kept, service, directory) = published_before_a_stop("killed", None, false);
+    let input = report_input(r#"{"group":"model"}"#);
+    let before = service
+        .usage_report(&id("ses_one"), None, &input)
+        .unwrap()
+        .encode();
+    let ReportStore {
+        _reports, store, ..
+    } = kept;
+    drop(_reports);
+    let _next = next_runtime(&store, directory.clone());
+    assert_eq!(
+        service
+            .usage_report(&id("ses_one"), None, &input)
+            .unwrap()
+            .encode(),
+        before
+    );
+    discard(&directory);
+}
+
+#[test]
+fn a_damaged_or_half_written_file_is_ignored() {
+    for (name, damage) in [("torn", 0), ("garbled", 1)] {
+        let (kept, service, directory) = published_before_a_stop(name, None, true);
+        let ReportStore {
+            _reports, store, ..
+        } = kept;
+        drop(_reports);
+        let file = std::path::PathBuf::from(format!("{}.retained.json", directory.display()));
+        let mut bytes = std::fs::read(&file).unwrap();
+        if damage == 0 {
+            bytes.truncate(bytes.len() / 2);
+        } else {
+            let last = bytes.len() - 8;
+            bytes[last] ^= 0x80;
+        }
+        std::fs::write(&file, bytes).unwrap();
+        let _next = next_runtime(&store, directory.clone());
+        let input = report_input(r#"{"group":"model"}"#);
+        assert!(service.usage_report(&id("ses_one"), None, &input).is_err());
+        discard(&directory);
+    }
+}
+
+#[test]
+fn a_first_start_after_an_earlier_version_says_usage_is_rebuilt_after_the_update() {
+    let directory = std::env::temp_dir().join(format!("ycoding-updated-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &directory,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let (fixture, _service) = setup();
+    let ReportStore {
+        _reports, store, ..
+    } = fixture;
+    drop(_reports);
+    let _next = start_in(store.client(), directory.clone());
+    let notice = restarted(None, store.client()).rebuilding_notice().unwrap();
+    assert_eq!(
+        notice.as_str(),
+        Some("Usage is being rebuilt after the update. Nothing was lost.")
+    );
+    discard(&directory);
+}
+
+#[test]
+fn a_store_that_never_published_says_usage_is_rebuilt_without_naming_an_update() {
+    let directory = std::env::temp_dir().join(format!("ycoding-fresh-{}", std::process::id()));
+    let (fixture, _service) = setup();
+    let ReportStore {
+        _reports, store, ..
+    } = fixture;
+    drop(_reports);
+    let _next = start_in(store.client(), directory.clone());
+    let notice = restarted(None, store.client()).rebuilding_notice().unwrap();
+    assert_eq!(
+        notice.as_str(),
+        Some("Usage is being rebuilt. Nothing was lost.")
+    );
+    discard(&directory);
+}
+
+#[test]
+fn figures_of_deleted_records_are_not_served_after_a_restart() {
+    let (kept, service, directory) = published_before_a_stop("deleted", None, true);
+    let ReportStore {
+        _reports, store, ..
+    } = kept;
+    drop(_reports);
+    store
+        .client()
+        .submit(|tx| {
+            RequestTable::delete(
+                tx,
+                &RequestTable::primary_key(&Spec::new("ses_one", "prq_kept", 1).row()),
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let _reports = start_in(store.client(), directory.clone());
+    restarted(None, store.client()).restore().unwrap();
+    let input = report_input(r#"{"group":"model"}"#);
+    assert!(service.usage_report(&id("ses_one"), None, &input).is_err());
+    discard(&directory);
+}
+
+#[test]
+fn figures_priced_differently_since_the_stop_are_not_served() {
+    let (kept, service, directory) = published_before_a_stop("repriced", Some(2.0), true);
+    let ReportStore {
+        _reports, store, ..
+    } = kept;
+    drop(_reports);
+    let _reports = start_in(store.client(), directory.clone());
+    let changed: ycoding_core::usage_view::PricingReader = Arc::new(|_| Ok(Some(catalog(3.0))));
+    restarted(Some(changed), store.client()).restore().unwrap();
+    let input = report_input(r#"{"group":"model"}"#);
+    assert!(service.usage_report(&id("ses_one"), None, &input).is_err());
+    discard(&directory);
+}
+
+#[test]
+#[ignore = "measures the first build; run with --release -- --ignored --nocapture"]
+fn first_build_time_at_ten_and_a_hundred_thousand_requests() {
+    for count in [10_000_i64, 100_000] {
+        let (store, _service) = setup();
+        write_rows(
+            &store.client(),
+            (0..count)
+                .map(|number| Spec::new("ses_one", &format!("prq_{number}"), number + 1).row())
+                .collect(),
+        );
+        let started = std::time::Instant::now();
+        store.views.register_standard(1_800_000_000_000).unwrap();
+        store.publish();
+        println!(
+            "first build at {count} requests: {} ms",
+            started.elapsed().as_millis()
         );
     }
 }

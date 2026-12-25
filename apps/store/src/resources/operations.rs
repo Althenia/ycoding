@@ -10,7 +10,7 @@ use crate::{
     session, tuple_key,
 };
 use std::{collections::BTreeSet, ops::Bound};
-use ycoding_schema::{LosslessString, domain};
+use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, domain};
 
 pub fn set_kv(
     tx: &mut Write<'_>,
@@ -45,6 +45,22 @@ pub fn get_kv(
 }
 pub fn remove_kv(tx: &mut Write<'_>, key_: &LosslessString) -> Result<bool, Error> {
     tx.delete::<KvTable>(&key(key_))
+}
+pub fn first_kv(tx: &mut Write<'_>, prefix: &LosslessString) -> Result<Option<Kv>, Error> {
+    let units: Vec<u16> = prefix.code_units().collect();
+    Ok(tx
+        .scan::<KvTable>(Bound::Included(&key(prefix)), Bound::Unbounded, 1)?
+        .pop()
+        .filter(|row| row.key.code_units().take(units.len()).eq(units)))
+}
+pub(crate) fn purge_kv_prefix(tx: &mut Write<'_>, prefix: &LosslessString) -> Result<bool, Error> {
+    while tx.has_room() {
+        let Some(row) = first_kv(tx, prefix)? else {
+            return Ok(true);
+        };
+        remove_kv(tx, &row.key)?;
+    }
+    Ok(false)
 }
 pub fn remove_kv_prefix(tx: &mut Write<'_>, prefix: &LosslessString) -> Result<(), Error> {
     let start = key(prefix);
@@ -201,6 +217,42 @@ pub fn capture_state(tx: &mut Write<'_>, blob: &StateBlob, link: &StateLink) -> 
     }
     StateLinkTable::put(tx, link)
 }
+pub fn copy_state_links(
+    tx: &mut Write<'_>,
+    source: (&LosslessString, &LosslessString),
+    target: (&LosslessString, &LosslessString),
+    revision: i64,
+) -> Result<(), Error> {
+    let prefix = tuple_key(&[KeyPart::String(source.0), KeyPart::String(source.1)]);
+    let mut end = prefix.clone();
+    end.push(u8::MAX);
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let links = tx.scan::<StateLinkTable>(
+            after
+                .as_deref()
+                .map_or(Bound::Included(prefix.as_slice()), Bound::Excluded),
+            Bound::Excluded(end.as_slice()),
+            128,
+        )?;
+        let done = links.len() < 128;
+        after = links.last().map(StateLinkTable::primary_key);
+        for link in links {
+            StateLinkTable::put(
+                tx,
+                &StateLink {
+                    session_id: target.0.clone(),
+                    message_id: target.1.clone(),
+                    context_revision: revision,
+                    ..link
+                },
+            )?;
+        }
+        if done {
+            return Ok(());
+        }
+    }
+}
 pub fn state_blob_references(tx: &mut Write<'_>, digest: &LosslessString) -> Result<usize, Error> {
     let mut after: Option<Vec<u8>> = None;
     let mut count = 0usize;
@@ -243,17 +295,21 @@ fn release_state_links(
         Ok(())
     })?;
     for digest in released {
-        if tx
-            .index::<StateLinkTable>(
-                "session_provider_state_link_blob_idx",
-                &key(&digest),
-                None,
-                1,
-            )?
-            .is_empty()
-        {
-            tx.delete::<StateBlobTable>(&key(&digest))?;
-        }
+        release_blob(tx, &digest)?;
+    }
+    Ok(())
+}
+fn release_blob(tx: &mut Write<'_>, digest: &LosslessString) -> Result<(), Error> {
+    if tx
+        .index::<StateLinkTable>(
+            "session_provider_state_link_blob_idx",
+            &key(digest),
+            None,
+            1,
+        )?
+        .is_empty()
+    {
+        tx.delete::<StateBlobTable>(&key(digest))?;
     }
     Ok(())
 }
@@ -286,36 +342,114 @@ fn visit_session_rows<T: TableSpec>(
         }
     }
 }
-pub fn rebase_state(
+pub const COVERED: &str = "session-covered-state:";
+
+fn covered_key(session: &LosslessString) -> LosslessString {
+    LosslessString::from_utf16(COVERED.encode_utf16().chain(session.code_units()).collect())
+}
+
+/// Leaves what `revision` no longer reads for [`retire_covered`]: provider state of messages up to
+/// `through_seq` and exclusions of older revisions. Costs the same for any history length.
+pub fn cover_state(
     tx: &mut Write<'_>,
     session: &LosslessString,
+    revision: i64,
     through_seq: i64,
 ) -> Result<(), Error> {
-    let prefix = key(session);
-    let upper = tuple_key(&[KeyPart::String(session), KeyPart::I64(through_seq)]);
-    let mut after: Option<IndexCursor> = None;
-    loop {
-        let messages = tx.index_range::<crate::session::MessageTable>(
-            "session_message_session_seq_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Included(&upper),
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: 128,
-            },
-        )?;
-        if messages.is_empty() {
-            return Ok(());
-        }
-        after = messages.last().map(|row| row.cursor.clone());
-        release_state_links(tx, session, |row| {
-            messages
-                .iter()
-                .any(|message| message.record.id == row.message_id)
-        })?;
+    leave_covered(tx, session, revision, through_seq, None)
+}
+
+fn leave_covered(
+    tx: &mut Write<'_>,
+    session: &LosslessString,
+    revision: i64,
+    through_seq: i64,
+    after: Option<&[u8]>,
+) -> Result<(), Error> {
+    let value = ObjectEncoder::new()
+        .field("revision", &(revision as f64))
+        .field("through", &(through_seq as f64))
+        .optional("after", &after.map(crate::session::position_text))
+        .finish();
+    set_kv(
+        tx,
+        &covered_key(session),
+        &session::Document::new(value)?,
+        0,
+    )
+}
+
+/// Does one bounded part of the work [`cover_state`] left. `false` when nothing is left.
+pub(crate) fn retire_covered(tx: &mut Write<'_>) -> Result<bool, Error> {
+    let Some(row) = first_kv(tx, &COVERED.into())? else {
+        return Ok(false);
+    };
+    let session =
+        LosslessString::from_utf16(row.key.code_units().skip(COVERED.len()).collect::<Vec<_>>());
+    let number = |name: &str| match row.value.value() {
+        JsonValue::Object(value) => match value.get(&name.into()) {
+            Some(JsonValue::Number(number)) => Some(*number as i64),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (Some(revision), Some(through)) = (number("revision"), number("through")) else {
+        return remove_kv(tx, &row.key);
+    };
+    if tx.get::<session::SessionTable>(&key(&session))?.is_none() {
+        return remove_kv(tx, &row.key);
     }
+    let prefix = key(&session);
+    let current = tuple_key(&[KeyPart::String(&session), KeyPart::I64(revision)]);
+    loop {
+        if !tx.has_room() {
+            return Ok(true);
+        }
+        let Some(old) = tx
+            .scan::<session::ExclusionTable>(
+                Bound::Included(&prefix),
+                Bound::Excluded(&current),
+                1,
+            )?
+            .pop()
+        else {
+            break;
+        };
+        tx.delete::<session::ExclusionTable>(&session::ExclusionTable::primary_key(&old))?;
+    }
+    let mut after = crate::session::position(row.value.value(), "after");
+    let mut seen: Option<(LosslessString, bool)> = None;
+    while tx.has_room() {
+        let Some(link) = tx
+            .scan::<StateLinkTable>(
+                after
+                    .as_deref()
+                    .map_or(Bound::Included(prefix.as_slice()), Bound::Excluded),
+                Bound::Unbounded,
+                1,
+            )?
+            .pop()
+            .filter(|link| StateLinkTable::primary_key(link).starts_with(&prefix))
+        else {
+            remove_kv(tx, &row.key)?;
+            return Ok(true);
+        };
+        let primary = StateLinkTable::primary_key(&link);
+        let covered = match &seen {
+            Some((message, covered)) if *message == link.message_id => *covered,
+            _ => tx
+                .get::<session::MessageTable>(&key(&link.message_id))?
+                .is_some_and(|message| message.session_id == session && message.seq <= through),
+        };
+        seen = Some((link.message_id, covered));
+        if covered {
+            tx.delete::<StateLinkTable>(&primary)?;
+            release_blob(tx, &link.blob_digest)?;
+        }
+        after = Some(primary);
+    }
+    leave_covered(tx, &session, revision, through, after.as_deref())?;
+    Ok(true)
 }
 
 pub fn request_by_number(
@@ -409,26 +543,76 @@ pub fn require_telemetry_report(snapshot: &Snapshot) -> Result<(), Error> {
     }
     Ok(())
 }
-pub fn purge_telemetry(tx: &mut Write<'_>) -> Result<(), Error> {
-    remove_sources::<LatencyTable>(tx, "web_latency", |_| true)?;
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let rows = tx.scan::<RequestTable>(
-            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-            128,
-        )?;
-        if rows.is_empty() {
-            break;
-        }
-        after = rows.last().map(RequestTable::primary_key);
-        for mut row in rows.into_iter().filter(|row| row.timing.is_some()) {
-            row.timing = None;
-            RequestTable::put(tx, &row)?;
-        }
-    }
+const TELEMETRY_ERASURE: &str = "telemetry.erasure";
+
+pub fn begin_telemetry_erasure(tx: &mut Write<'_>, now: i64) -> Result<(), Error> {
+    set_kv(
+        tx,
+        &TELEMETRY_ERASURE.into(),
+        &session::Document::new(JsonValue::Null)?,
+        now,
+    )?;
     analytics::privacy_changed(tx, Vec::new(), true)?;
     Ok(())
+}
+
+pub fn telemetry_erasure_owed(snapshot: &Snapshot) -> Result<bool, Error> {
+    match snapshot.get::<KvTable>(&key(&TELEMETRY_ERASURE.into())) {
+        Ok(row) => Ok(row.is_some()),
+        Err(Error::UnregisteredTable(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn erase_telemetry_batch(tx: &mut Write<'_>) -> Result<bool, Error> {
+    let marker: LosslessString = TELEMETRY_ERASURE.into();
+    let Some(owed) = tx.get::<KvTable>(&key(&marker))? else {
+        return Ok(false);
+    };
+    let latency = tx.scan::<LatencyTable>(Bound::Unbounded, Bound::Unbounded, 128)?;
+    if !latency.is_empty() {
+        for row in &latency {
+            delete_source::<LatencyTable>(tx, "web_latency", &LatencyTable::primary_key(row))?;
+        }
+        return Ok(true);
+    }
+    let after = match owed.value.value() {
+        JsonValue::Array(bytes) => Some(
+            bytes
+                .iter()
+                .filter_map(|byte| match byte {
+                    JsonValue::Number(byte) => Some(*byte as u8),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+    let rows = tx.scan::<RequestTable>(
+        after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+        Bound::Unbounded,
+        128,
+    )?;
+    let Some(last) = rows.last().map(RequestTable::primary_key) else {
+        remove_kv(tx, &marker)?;
+        analytics::privacy_changed(tx, Vec::new(), true)?;
+        return Ok(false);
+    };
+    for mut row in rows.into_iter().filter(|row| row.timing.is_some()) {
+        row.timing = None;
+        RequestTable::put(tx, &row)?;
+    }
+    let reached = last
+        .into_iter()
+        .map(|byte| JsonValue::Number(f64::from(byte)))
+        .collect();
+    set_kv(
+        tx,
+        &marker,
+        &session::Document::new(JsonValue::Array(reached))?,
+        owed.time_updated,
+    )?;
+    Ok(true)
 }
 
 fn delete_source<T: TableSpec>(
@@ -444,7 +628,7 @@ fn delete_source<T: TableSpec>(
         source,
         "session_provider_request" | "session_usage" | "usage_analytics_request"
     ) {
-        analytics::privacy_changed(tx, Vec::new(), true)?;
+        analytics::rows_deleted(tx)?;
     }
     Ok(true)
 }
@@ -464,8 +648,12 @@ impl UsageTable {
     }
 }
 impl LatencyTable {
-    pub fn delete(tx: &mut Write<'_>, identity: &[u8]) -> Result<bool, Error> {
-        delete_source::<Self>(tx, "web_latency", identity)
+    pub fn expire(tx: &mut Write<'_>, identity: &[u8]) -> Result<bool, Error> {
+        if !tx.delete::<Self>(identity)? {
+            return Ok(false);
+        }
+        analytics::expire(tx, "web_latency", identity.to_vec())?;
+        Ok(true)
     }
 }
 impl ProviderQuotaSnapshotTable {
@@ -488,64 +676,63 @@ impl ConsentTable {
         Ok(deleted)
     }
 }
-fn remove_sources<T: TableSpec>(
-    tx: &mut Write<'_>,
-    source: &'static str,
-    matches: impl Fn(&T::Record) -> bool,
-) -> Result<(), Error> {
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let rows = tx.scan::<T>(
-            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-            128,
-        )?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        after = rows.last().map(T::primary_key);
-        for row in rows.into_iter().filter(&matches) {
-            delete_source::<T>(tx, source, &T::primary_key(&row))?;
-        }
-    }
-}
 pub(crate) fn remove_session_children(
     tx: &mut Write<'_>,
     id: &LosslessString,
 ) -> Result<(), Error> {
     tx.delete::<SequenceTable>(&key(&request_sequence(id)?))?;
-    release_state_links(tx, id, |_| true)?;
     tx.delete::<ContinuationGenerationTable>(&key(id))?;
     tx.delete::<ContinuationTable>(&key(id))?;
     remove_kv(tx, &claude_binding_key(id))?;
-    let prefix = key(id);
-    loop {
-        let requests = tx.index_range::<RequestTable>(
-            "session_provider_request_session_request_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: None,
-                limit: 128,
-            },
-        )?;
-        if requests.is_empty() {
-            break;
-        }
-        for request in requests {
-            delete_source::<RequestTable>(
-                tx,
-                "session_provider_request",
-                &RequestTable::primary_key(&request.record),
-            )?;
-        }
-    }
-    visit_session_rows::<UsageTable>(tx, id, |tx, usage| {
-        delete_source::<UsageTable>(tx, "session_usage", &UsageTable::primary_key(&usage)).map(drop)
-    })?;
     super::source_changed(tx, "session", key(id), true)
+}
+pub(crate) fn purge_session_rows(tx: &mut Write<'_>, prefix: &[u8]) -> Result<bool, Error> {
+    Ok(purge_requests(tx, prefix)?
+        && session::purge_primary::<UsageTable>(tx, prefix, |tx, usage| {
+            delete_source::<UsageTable>(tx, "session_usage", &UsageTable::primary_key(&usage))
+                .map(drop)
+        })?
+        && session::purge_primary::<StateLinkTable>(tx, prefix, |tx, row| {
+            tx.delete::<StateLinkTable>(&StateLinkTable::primary_key(&row))?;
+            release_blob(tx, &row.blob_digest)
+        })?
+        && (!tx.registered::<session::prepared::AccountTable>()
+            || session::purge_primary::<session::prepared::AccountTable>(
+                tx,
+                prefix,
+                |tx, row| {
+                    tx.delete::<session::prepared::AccountTable>(
+                        &session::prepared::AccountTable::primary_key(&row),
+                    )
+                    .map(drop)
+                },
+            )?))
+}
+fn purge_requests(tx: &mut Write<'_>, prefix: &[u8]) -> Result<bool, Error> {
+    while tx.has_room() {
+        let Some(request) = tx
+            .index_range::<RequestTable>(
+                "session_provider_request_session_request_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(prefix),
+                    order: IndexOrder::Ascending,
+                    after: None,
+                    limit: 1,
+                },
+            )?
+            .pop()
+        else {
+            return Ok(true);
+        };
+        delete_source::<RequestTable>(
+            tx,
+            "session_provider_request",
+            &RequestTable::primary_key(&request.record),
+        )?;
+    }
+    Ok(false)
 }
 pub(crate) fn remove_revision_children(
     tx: &mut Write<'_>,

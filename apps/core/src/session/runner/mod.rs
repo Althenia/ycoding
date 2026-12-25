@@ -1,4 +1,6 @@
+mod answer;
 mod antigravity;
+mod failure;
 pub use antigravity::AntigravityHost;
 pub(crate) use antigravity::{
     HostError as AntigravityHostError, launch_context as antigravity_launch_context,
@@ -6,12 +8,14 @@ pub(crate) use antigravity::{
 mod auth_refresh;
 mod compaction;
 mod diagnostics;
+pub(super) mod guidance;
 pub mod harness_hooks;
 mod helper;
 mod ingress;
 mod max_steps;
 pub(crate) mod messages;
 mod notifier;
+pub mod planning;
 pub(super) mod project_context;
 mod publication;
 mod publisher;
@@ -38,7 +42,14 @@ use super::{
 };
 use crate::{
     instructions::Source,
-    resources::{agent, attachment_store, credential, domain_state::DomainState, model},
+    resources::{
+        agent, attachment_store,
+        config::Configuration,
+        credential,
+        decision::{engine::DecisionEngine, workflows},
+        domain_state::DomainState,
+        model,
+    },
     tools::{
         code_mode,
         context::{Context, Progress},
@@ -122,6 +133,7 @@ struct Work {
     fallback_model: Option<ycoding_schema::model::Ref>,
     attribution: Attribution,
     async_shells: Option<react::AsyncShells>,
+    measured: Option<compaction::Measured>,
     assistant: session_message::Id,
     tasks: maitake_sync::Mutex<crate::exec::JoinSet<Outcome>>,
     cancellation: code_mode::Cancellation,
@@ -164,6 +176,7 @@ impl Work {
             fallback_model: None,
             attribution,
             async_shells: None,
+            measured: None,
             assistant,
             tasks: maitake_sync::Mutex::new(crate::exec::JoinSet::new()),
             cancellation: code_mode::Cancellation::default(),
@@ -238,6 +251,14 @@ struct Reroute<'a> {
     failure: &'a Error,
     abandoned: Option<(&'a Tracked, &'a Work)>,
 }
+struct OverLimit<'a> {
+    session: &'a session::Id,
+    agent: &'a ycoding_schema::agent::Id,
+    primary: &'a ycoding_schema::model::Ref,
+    selection: &'a ycoding_schema::model::Ref,
+    next: Option<&'a ycoding_schema::model::Ref>,
+    failure: Error,
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Overflow {
     Pending,
@@ -302,10 +323,10 @@ struct Inner {
     providers: Result<Option<model::ProviderContext>, model::Error>,
     standalone: Option<Arc<super::standalone::State>>,
     shell_jobs: Option<crate::job::Jobs>,
-    advisory: Option<Arc<crate::tools::builtin::conversation_compact::Advisor>>,
     active: Mutex<BTreeMap<session::Id, Arc<Work>>>,
     active_acp: Mutex<BTreeMap<session::Id, AcpSlot>>,
     ingress: super::step_boundary::Registry<maitake_sync::Mutex<()>>,
+    settling: super::step_boundary::Registry<()>,
 }
 type ActiveHarnessRun = Arc<maitake_sync::Mutex<HarnessRun>>;
 type ActiveAcpRun = Arc<maitake_sync::Mutex<antigravity::Run>>;
@@ -321,8 +342,11 @@ struct AcpSlot {
 const ACP_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const ACP_PARKED: usize = 32;
 const MAX_COMPACTION_RESTARTS: usize = 8;
+/// What is read at once for a model that does not state its window.
+const UNKNOWN_WINDOW_HISTORY_TOKENS: i64 = 4_000_000;
 const MAX_PROJECT_REPREPARES: usize = 4;
 const SPACE_NOTICE_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+const AGENT_NOT_FOUND: &str = "agent.not-found";
 const WAITING_FOR_SPACE: &str =
     "Waiting: less than 256 MB free on this disk. Free some space to continue.";
 const LOW_SPACE_RESULT_BYTES: usize = 4 * 1024 * 1024;
@@ -818,10 +842,10 @@ impl Local {
             providers: providers.map(Some),
             standalone: None,
             shell_jobs: None,
-            advisory: None,
             active: Mutex::new(BTreeMap::new()),
             active_acp: Mutex::new(BTreeMap::new()),
             ingress: Default::default(),
+            settling: Default::default(),
         }))
     }
 
@@ -831,12 +855,6 @@ impl Local {
     }
 
     pub fn standalone(services: Services, state: Arc<super::standalone::State>) -> Self {
-        let advisory = services.session_tools.is_none().then(|| {
-            Arc::new(crate::tools::builtin::conversation_compact::Advisor::new(
-                services.store.clone(),
-                services.compaction,
-            ))
-        });
         Self(Arc::new(Inner {
             services,
             antigravity: None,
@@ -851,10 +869,10 @@ impl Local {
             providers: Ok(None),
             standalone: Some(state),
             shell_jobs: None,
-            advisory,
             active: Mutex::new(BTreeMap::new()),
             active_acp: Mutex::new(BTreeMap::new()),
             ingress: Default::default(),
+            settling: Default::default(),
         }))
     }
 
@@ -1720,12 +1738,15 @@ impl Local {
         let mut recovery_attempts = 0u8;
         let mut recovery_problem: Option<unfinished_ending::Problem> = None;
         let mut recovery_delay_ms: Option<u64> = None;
+        let mut answer_correction: Option<answer::Correction> = None;
+        let mut answer_corrected = false;
         let mut continuation = false;
         let mut overflow = None;
         let mut reloading_compaction = false;
         let mut auth_refreshed = false;
         let mut restart: Option<Restart> = None;
         let mut compaction_restarts = 0usize;
+        let mut read_whole = false;
         let mut project_reprepare: Option<project_context::Fence> = None;
         let mut project_reprepares = 0usize;
         let mut prior_route_usage = AttemptUsage::default();
@@ -1740,6 +1761,11 @@ impl Local {
         let mut skill_traces = Vec::new();
         let mut active_acp = None;
         let mut step_guard = None;
+        self.0
+            .services
+            .store
+            .fork_ready(&request.session_id, super::fork::Need::Context)
+            .await?;
         loop {
             if !force
                 && !self
@@ -1799,7 +1825,16 @@ impl Local {
             let agents = services.agents.snapshot();
             let agent = agents
                 .resolve(session.agent.as_ref())
-                .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
+                .ok_or_else(|| {
+                    let name = session.agent.as_ref().and_then(|agent| agent.as_str());
+                    error(
+                        AGENT_NOT_FOUND,
+                        &format!(
+                            "Agent \"{}\" no longer exists. Choose another agent; your message starts then.",
+                            name.unwrap_or("unknown")
+                        ),
+                    )
+                })?;
             let owner = session.clone();
             let (saved, model_override, entry_sources, ceiling) = local
                 .off_reactor(move |local| {
@@ -2254,6 +2289,8 @@ impl Local {
                     recovery_attempts = 0;
                     recovery_problem = None;
                     recovery_delay_ms = None;
+                    answer_correction = None;
+                    answer_corrected = false;
                 }
                 if local
                     .read_session(&session.id, |store, id| {
@@ -2500,10 +2537,25 @@ impl Local {
             let restart_assistant = restart.as_ref().map(|active| active.assistant.clone());
             let resolve_skills = services.skill_resolver.is_some();
             let recall_enabled = local.0.recall.is_some();
-            let (after, sequences, mut loaded, skill_origins, mut recall_selections, covered) = local
+            let unread_cap =
+                context_pressure::hard_input_cap_tokens(&context_pressure::capabilities(
+                    &resolved.info,
+                    services.compaction.context_safety_margin_tokens,
+                    services.compaction.output_reserve_tokens(None),
+                ));
+            let most_unread = match (read_whole, unread_cap) {
+                (true, _) => i64::MAX,
+                (false, cap) if cap <= 0 || cap == i64::MAX => UNKNOWN_WINDOW_HISTORY_TOKENS,
+                (false, cap) => cap.saturating_mul(2),
+            };
+            let history = local
                 .read_session(&session.id, move |store, id| {
                     let snapshot = store.client.snapshot()?;
-                    let mut entries = super::model_history::select(&snapshot, id)?;
+                    let mut entries =
+                        match super::model_history::select_within(&snapshot, id, most_unread)? {
+                            Ok(entries) => entries,
+                            Err(over) => return Ok(Err(over)),
+                        };
                     entries.extend(updates);
                     entries.sort_by_key(|entry| entry.seq);
                     if let Some(active) = &restart_assistant {
@@ -2630,16 +2682,83 @@ impl Local {
                             _ => {}
                         }
                     }
-                    Ok((
+                    let mut notes = guidance::read(&snapshot, id)?;
+                    notes.retain(|anchor, _| sequences.values().any(|seq| seq == anchor));
+                    Ok(Ok((
                         after,
                         sequences,
                         loaded,
                         skill_origins,
                         recall_selections,
                         covered,
-                    ))
+                        notes,
+                    )))
                 })
                 .await?;
+            let over = history.as_ref().err().copied();
+            let Ok((
+                after,
+                sequences,
+                mut loaded,
+                skill_origins,
+                mut recall_selections,
+                covered,
+                mut notes,
+            )) = history
+            else {
+                let whole = over == Some(super::model_history::Over::Size) || read_whole;
+                let route_id = prepared.model.route.id.clone();
+                let cap = match unread_cap {
+                    cap if cap <= 0 || cap == i64::MAX => UNKNOWN_WINDOW_HISTORY_TOKENS,
+                    cap => cap,
+                };
+                if compaction_restarts < MAX_COMPACTION_RESTARTS
+                    && Box::pin(local.compact_unread(
+                        &session,
+                        &selection,
+                        &route_id,
+                        cap,
+                        step_guard.as_ref(),
+                    ))
+                    .await?
+                {
+                    compaction_restarts += 1;
+                    reloading_compaction = true;
+                    if overflow == Some(Overflow::Pending) {
+                        overflow = Some(Overflow::Used);
+                    }
+                    force = true;
+                    continue;
+                }
+                if !whole
+                    && (route_id.contains("responses")
+                        || context_pressure::Window::of(&route_id)
+                            == context_pressure::Window::Downstream)
+                {
+                    read_whole = true;
+                    force = true;
+                    continue;
+                }
+                self.over_limit(
+                    local,
+                    OverLimit {
+                        session: &session.id,
+                        agent: &agent.id,
+                        primary: &primary,
+                        selection: &selection,
+                        next: next.as_ref(),
+                        failure: match whole {
+                            true => compaction::history_size_error(),
+                            false => compaction::budget_error(most_unread, cap),
+                        },
+                    },
+                    &mut route,
+                    &mut restart,
+                )
+                .await?;
+                force = true;
+                continue;
+            };
             let history_had_skills = loaded
                 .iter()
                 .any(|message| matches!(message, session_message::Info::Skill(_)));
@@ -2862,6 +2981,7 @@ impl Local {
             let project_session = session.clone();
             let project_agent = agent.clone();
             let project_expected = project_reprepare.clone();
+            let assistants = super::provider_request::assistants(&loaded);
             let read = local
                 .read_session(&session.id, move |store, id| {
                     let project = match project_scope {
@@ -2877,10 +2997,10 @@ impl Local {
                         None => None,
                     };
                     let accounts = match &account {
-                        Some(digest) => store.provider_accounts(id, digest)?,
+                        Some(digest) => store.provider_accounts(id, digest, &assistants)?,
                         None => Default::default(),
                     };
-                    let states = if replay_state && project.is_none() {
+                    let states = if replay_state {
                         store.provider_states(id, &provider, &model, &accounts)?
                     } else {
                         Default::default()
@@ -3171,17 +3291,24 @@ impl Local {
                     recovery_attempts = 0;
                     recovery_problem = None;
                     recovery_delay_ms = None;
+                    answer_correction = None;
+                    answer_corrected = false;
                     drop(step_guard.take());
                     continue;
                 }
             }
-            let text_only = (recovery
-                && recovery_attempts >= unfinished_ending::MAX_RECOVERY_ATTEMPTS)
+            let text_only = answer_correction
+                .as_ref()
+                .is_some_and(|correction| !correction.tools)
+                || (recovery && recovery_attempts >= unfinished_ending::MAX_RECOVERY_ATTEMPTS)
                 || agent
                     .steps
                     .as_ref()
                     .is_some_and(|maximum| step >= maximum.get() as u64);
-            prepared.tools = if text_only && !retains_disabled_tool_definitions(&prepared.model) {
+            let omit_tools = text_only
+                && recovery
+                && recovery_problem == Some(unfinished_ending::Problem::ToolCallDuringRecovery);
+            prepared.tools = if omit_tools {
                 Vec::new()
             } else {
                 materialized.definitions.clone()
@@ -3260,31 +3387,86 @@ impl Local {
                 analysis.restrict(&session.id, &mut prepared)?;
             }
             if text_only {
-                if !retains_disabled_tool_definitions(&prepared.model) {
+                if omit_tools {
                     prepared.tools.clear();
                 }
                 prepared.tool_choice = Some(llm::ToolChoice::None);
             }
-            if recovery {
-                let instruction =
-                    unfinished_ending::recovery_instruction(recovery_attempts, recovery_problem);
-                let mut request = if prepared.model.route.protocol.id() == "anthropic-messages" {
+            if !recovery
+                && !text_only
+                && local.0.standalone.is_none()
+                && !services
+                    .analysis
+                    .as_ref()
+                    .is_some_and(|analysis| analysis.contains(&session.id))
+                && let Some(after) = after
+                && !notes.contains_key(&after)
+                && let Some(instruction) =
+                    match failure::instruction(&loaded, &session.id, local.decisions()).await {
+                        Some(instruction) => Some(instruction.to_owned()),
+                        None => {
+                            planning::instruction(
+                                &loaded,
+                                &session.id,
+                                local.decisions(),
+                                descriptions
+                                    .as_ref()
+                                    .map(|descriptions| &descriptions.attachments),
+                            )
+                            .await
+                        }
+                    }
+            {
+                notes.insert(after, instruction);
+                guidance::write(&services.store, &session.id, &notes, services.clock.now()).await?;
+            }
+            let instructed = |instruction: &str| {
+                let mut message = if prepared.model.route.protocol.id() == "anthropic-messages" {
                     llm::Message::system(instruction)
                 } else {
                     llm::Message::context(instruction)
                 };
-                request.volatile = true;
-                prepared.messages.push(request);
+                message.volatile = true;
+                message
+            };
+            let placed = notes
+                .iter()
+                .map(|(anchor, text)| {
+                    let index = guidance::position(&prepared.messages, *anchor, &sequences, |id| {
+                        recall_slots.get(id).map(|(selection, _)| selection.after)
+                    });
+                    (index, instructed(text))
+                })
+                .collect::<Vec<_>>();
+            let recovering = recovery.then(|| {
+                instructed(match &answer_correction {
+                    Some(correction) => correction.text.as_ref(),
+                    None => {
+                        unfinished_ending::recovery_instruction(recovery_attempts, recovery_problem)
+                    }
+                })
+            });
+            for (index, message) in placed.into_iter().rev() {
+                prepared.messages.insert(index, message);
             }
+            let reserved_output =
+                services
+                    .compaction
+                    .output_reserve_tokens(prepared.generation.max_tokens.filter(|_| {
+                        !cache_diagnostics::subscription_context(&prepared.model.route.id)
+                    }));
+            let limited_output = prepared.generation.max_tokens.is_none();
             prepared.generation.max_tokens = prepared
                 .generation
                 .max_tokens
-                .or(prepared.model.defaults.output_limit);
-            let context_window = context_pressure::effective_input_window(&resolved.info);
+                .or(prepared.model.unset_output_tokens());
+            let context_window =
+                context_pressure::effective_input_window(&resolved.info, reserved_output);
             let input_limit =
                 context_pressure::hard_input_cap_tokens(&context_pressure::capabilities(
                     &resolved.info,
                     services.compaction.context_safety_margin_tokens,
+                    reserved_output,
                 ));
             if let Some(package) = &mut project {
                 package.insert(
@@ -3296,6 +3478,7 @@ impl Local {
                     input_limit,
                 );
             }
+            prepared.messages.extend(recovering);
             let mut local_skills = std::collections::BTreeSet::new();
             if session.parent_id.is_some() && (!recall_slots.is_empty() || new_recall.is_some()) {
                 let visible = prepared
@@ -3773,6 +3956,7 @@ impl Local {
                         })
                     });
             }
+            let measured;
             {
                 let downstream = match &active_acp {
                     Some(run) => {
@@ -3806,10 +3990,16 @@ impl Local {
                     force: overflow == Some(Overflow::Pending),
                     fallback: route.current.is_some(),
                     downstream,
+                    guard: step_guard.as_ref(),
                 }))
                 .await?;
-                match gate {
-                    compaction::Gate::Proceed => (),
+                measured = match gate {
+                    compaction::Gate::Proceed(measured) => {
+                        if limited_output && let Ok(limit) = measured.output_limit(&prepared) {
+                            prepared.generation.max_tokens = limit;
+                        }
+                        measured
+                    }
                     compaction::Gate::Restart if compaction_restarts < MAX_COMPACTION_RESTARTS => {
                         compaction_restarts += 1;
                         reloading_compaction = true;
@@ -3827,57 +4017,24 @@ impl Local {
                                 "Session context exceeds the model input limit after repeated compaction restarts",
                             ),
                         };
-                        if route.current.is_some()
-                            && let Some(next) = &next
-                        {
-                            let assistant = match restart.take() {
-                                Some(restart) => restart.assistant,
-                                None => {
-                                    self.start_step(local, &session.id, &agent.id, &selection)
-                                        .await?
-                                }
-                            };
-                            route.fallback_metric = local
-                                .reroute(Reroute {
-                                    session: &session.id,
-                                    agent: &agent.id,
-                                    assistant: &assistant,
-                                    from: &selection,
-                                    to: next,
-                                    failure: &failure,
-                                    abandoned: None,
-                                })
-                                .await?;
-                            route.tried.push(selection.clone());
-                            route.current = Some(next.clone());
-                            route.primary = Some(primary.clone());
-                            restart = Some(Restart {
-                                assistant,
-                                attempts: 0,
-                                pending: None,
-                                usage: AttemptUsage::default(),
-                            });
-                            force = true;
-                            continue;
-                        }
-                        if restart.take().is_none() {
-                            self.start_step(local, &session.id, &agent.id, &selection)
-                                .await?;
-                        }
-                        let work = self
-                            .0
-                            .active
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .get(&session.id)
-                            .cloned();
-                        if let Some(work) = work {
-                            local.fail(&session.id, &work, &failure).await?;
-                        }
-                        self.remove(&session.id);
-                        return Err(failure);
+                        self.over_limit(
+                            local,
+                            OverLimit {
+                                session: &session.id,
+                                agent: &agent.id,
+                                primary: &primary,
+                                selection: &selection,
+                                next: next.as_ref(),
+                                failure,
+                            },
+                            &mut route,
+                            &mut restart,
+                        )
+                        .await?;
+                        force = true;
+                        continue;
                     }
-                }
+                };
             }
             if overflow == Some(Overflow::Pending) {
                 overflow = Some(Overflow::Used);
@@ -3963,9 +4120,6 @@ impl Local {
                     provider_id: text(&selection.provider_id),
                     model_id: text(&selection.id),
                     account_identity_digest: account_identity.as_deref(),
-                    permissions: &permissions,
-                    system: &prepared.system,
-                    tools: &prepared.tools,
                 }),
                 system_digest: prompt_cache::system_digest(&prepared.system),
                 tool_digest: prompt_cache::tool_digest(&prepared.tools),
@@ -4174,23 +4328,12 @@ impl Local {
                 prepared.model.route.id.as_str(),
                 "openai-codex-websocket-responses" | "openai-responses-websocket"
             ) {
-                let ws_fingerprint = prompt_cache::sha256(&prompt_cache::canonical_json(
-                    &ObjectEncoder::new()
-                        .field(
-                            "connectionIdentityDigest",
-                            fingerprint.connection_identity_digest.as_str(),
-                        )
-                        .field(
-                            "instructionsDigest",
-                            fingerprint.instructions_digest.as_str(),
-                        )
-                        .field("toolsDigest", fingerprint.tools_digest.as_str())
-                        .field("optionsDigest", fingerprint.options_digest.as_str())
-                        .finish(),
-                ));
                 let ws_meta = ObjectEncoder::new()
                     .field("sessionKey", cache.wire_key.as_str())
-                    .field("fingerprint", ws_fingerprint.as_str())
+                    .field(
+                        "fingerprint",
+                        fingerprint.connection_identity_digest.as_str(),
+                    )
                     .field("messageBoundary", &(prepared.messages.len() as f64))
                     .field("fullReplay", &(recovery || recalled || project.is_some()))
                     .finish();
@@ -4290,6 +4433,7 @@ impl Local {
                 },
             );
             work.async_shells = async_shells;
+            work.measured = Some(measured);
             work.fallback_model = route.current.clone();
             work.prior_route_usage = prior_route_usage;
             work.model_fallback = Mutex::new(route.fallback_metric.map(|metric| (metric, false)));
@@ -4885,7 +5029,7 @@ impl Local {
             step += 1;
             overflow = None;
             auth_refreshed = false;
-            let verdict = react::evaluate(&react::Observation {
+            let mut verdict = react::evaluate(&react::Observation {
                 finish: observed_finish,
                 assistant_text: publisher.assistant_text,
                 turn_open: publisher
@@ -4896,6 +5040,30 @@ impl Local {
                 continuation: publisher.continuation,
                 recovery_attempts,
             });
+            answer_correction = None;
+            if verdict.basis == react::Basis::Answered
+                && !text_only
+                && !answer_corrected
+                && local.0.standalone.is_none()
+            {
+                let directory = std::path::PathBuf::from(
+                    session
+                        .location
+                        .directory
+                        .as_lossless()
+                        .to_utf8()
+                        .unwrap_or_default(),
+                );
+                answer_correction = local
+                    .read_session(&session.id, move |store, id| {
+                        Ok(answer::correction(&store.recent(id, 100)?, &directory))
+                    })
+                    .await?;
+                if answer_correction.is_some() {
+                    answer_corrected = true;
+                    verdict.decision = react::Decision::Recover;
+                }
+            }
             let decision = verdict.decision;
             if local.0.standalone.is_none() {
                 react::record(
@@ -4919,7 +5087,7 @@ impl Local {
                 || (unknown_tool && !known_tool_call);
             force = decision != react::Decision::Complete;
             recovery = decision == react::Decision::Recover;
-            if recovery {
+            if recovery && answer_correction.is_none() {
                 recovery_attempts = recovery_attempts.saturating_add(1);
                 recovery_problem = step_problem;
                 recovery_delay_ms = Some(unfinished_ending::backoff_ms(recovery_attempts));
@@ -4951,6 +5119,23 @@ impl Local {
             continuation = force;
             if !continuation {
                 super::voice::finish_turn(&request).await;
+                let used = publisher
+                    .settlement
+                    .as_ref()
+                    .and_then(|settlement| diagnostics::context(&prepared, settlement).0)
+                    .map(|used| used.get());
+                if route.current.is_none() && measured.due_after(used) {
+                    local.compact_after_response(
+                        compaction::Answered {
+                            agent: agent.id.clone(),
+                            session: session.clone(),
+                            selection: selection.clone(),
+                            request: prepared,
+                        },
+                        measured,
+                        used,
+                    );
+                }
             }
             work_promoted = false;
             drop(step_guard.take());
@@ -5106,7 +5291,10 @@ impl Local {
                             .is_some_and(|delay| delay > 120_000.0)
                     {
                         work.overflow.store(
-                            failure.context_overflow && !observed_output,
+                            failure.context_overflow
+                                && !observed_output
+                                && failure.transport_kind.is_none()
+                                && rejected_before_effects(&current, publisher, stream),
                             std::sync::atomic::Ordering::Relaxed,
                         );
                         work.spend_limited.store(
@@ -5322,6 +5510,19 @@ impl Local {
             outcome: super::generation_meter::Outcome::Cancelled,
         };
         let result = async {
+            let limit = match &work.measured {
+                Some(measured) => measured.output_limit(request).map_err(AttemptError::opening)?,
+                None => request.generation.max_tokens,
+            };
+            let fitted;
+            let request = if limit == request.generation.max_tokens {
+                request
+            } else {
+                let mut changed = request.clone();
+                changed.generation.max_tokens = limit;
+                fitted = changed;
+                &fitted
+            };
             if let Some((_, dispatched)) = work
                 .model_fallback
                 .lock()
@@ -5464,6 +5665,7 @@ impl Local {
                         ..
                     }
                 ) && !publisher.evidence
+                    && rejected_before_effects(request, publisher, true)
                 {
                     work.overflow
                         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -5922,6 +6124,7 @@ impl Local {
                 },
                 attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
                 cache_read_reported: reported.as_ref().map(|reported| reported.read),
+                cache_write_reported: reported.as_ref().map(|reported| reported.write),
                 timing,
                 usage_reported: totals.usage_reported,
                 cost: totals.cost,
@@ -6018,24 +6221,9 @@ impl Local {
         if self.0.standalone.is_some() {
             return None;
         }
-        let JsonValue::Object(chains) = self
-            .0
-            .services
-            .configuration
-            .as_ref()?
-            .latest("model_fallbacks")?
-        else {
-            return None;
-        };
-        let JsonValue::Array(entries) = chains.get(&crate::instructions::join(
-            &[primary.provider_id.0.clone(), primary.id.clone()],
-            "/",
-        ))?
-        else {
-            return None;
-        };
+        let chain = fallback_chain(self.0.services.configuration.as_ref()?, primary);
         let primary_subscription = self.is_subscription_selection(primary, saved);
-        entries.iter().filter_map(fallback_entry).find(|candidate| {
+        chain.into_iter().find(|candidate| {
             candidate != attempted
                 && !tried.contains(candidate)
                 && (!primary_subscription || self.is_subscription_selection(candidate, saved))
@@ -6080,8 +6268,78 @@ impl Local {
         Ok(assistant)
     }
 
+    /// Moves a request that does not fit on to the next fallback model, or ends its step with the
+    /// reason. The input stays in the Session either way.
+    async fn over_limit(
+        &self,
+        local: &Local,
+        input: OverLimit<'_>,
+        route: &mut Route,
+        restart: &mut Option<Restart>,
+    ) -> Result<(), Error> {
+        if route.current.is_some()
+            && let Some(next) = input.next
+        {
+            let assistant = match restart.take() {
+                Some(restart) => restart.assistant,
+                None => {
+                    self.start_step(local, input.session, input.agent, input.selection)
+                        .await?
+                }
+            };
+            route.fallback_metric = local
+                .reroute(Reroute {
+                    session: input.session,
+                    agent: input.agent,
+                    assistant: &assistant,
+                    from: input.selection,
+                    to: next,
+                    failure: &input.failure,
+                    abandoned: None,
+                })
+                .await?;
+            route.tried.push(input.selection.clone());
+            route.current = Some(next.clone());
+            route.primary = Some(input.primary.clone());
+            *restart = Some(Restart {
+                assistant,
+                attempts: 0,
+                pending: None,
+                usage: AttemptUsage::default(),
+            });
+            return Ok(());
+        }
+        if restart.take().is_none() {
+            self.start_step(local, input.session, input.agent, input.selection)
+                .await?;
+        }
+        let work = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(input.session)
+            .cloned();
+        if let Some(work) = work {
+            local.fail(input.session, &work, &input.failure).await?;
+        }
+        self.remove(input.session);
+        Err(input.failure)
+    }
+
+    pub fn decisions(&self) -> Option<&DecisionEngine> {
+        self.0.recall.as_ref()?.ranking.as_ref()
+    }
+
     async fn reroute(&self, input: Reroute<'_>) -> Result<Option<Metric>, Error> {
         let services = &self.0.services;
+        if let Some(engine) = self.decisions() {
+            engine.needed(
+                input.session,
+                workflows::CHILD_MODEL,
+                &workflows::model_name(input.to),
+            );
+        }
         let now = services.clock.now();
         let failure = match input.failure {
             Error::Runner(error) => error.clone(),
@@ -6119,6 +6377,7 @@ impl Local {
                             continuation: "fallback",
                             attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
                             cache_read_reported: None,
+                            cache_write_reported: None,
                             timing: None,
                             usage_reported: totals.usage_reported,
                             cost: totals.cost,
@@ -6309,7 +6568,7 @@ impl Local {
         }
     }
 
-    async fn record_disk_full_ending(
+    async fn record_unstarted_ending(
         &self,
         id: &session::Id,
         failure: &ycoding_schema::session_error::Error,
@@ -6326,10 +6585,7 @@ impl Local {
             })
             .await?;
         if let Some(session_message::Info::Assistant(last)) = &last
-            && last
-                .error
-                .as_ref()
-                .is_some_and(|said| said.r#type == failure.r#type)
+            && last.error.as_ref().is_some_and(|said| said == failure)
         {
             return Ok(());
         }
@@ -6351,18 +6607,20 @@ impl Local {
                     return Ok(());
                 };
                 let agents = services.agents.snapshot();
-                let Some(agent) = agents.resolve(info.agent.as_ref()) else {
+                let agent = agents.resolve(info.agent.as_ref());
+                let Some(chosen) = agent.map(|agent| agent.id.clone()).or(info.agent.clone())
+                else {
                     return Ok(());
                 };
                 let Some(model) = info
                     .model
                     .clone()
-                    .or_else(|| agent.model.clone())
+                    .or_else(|| agent.and_then(|agent| agent.model.clone()))
                     .or_else(|| services.models.catalog().default_selection(&saved))
                 else {
                     return Ok(());
                 };
-                (agent.id.clone(), model)
+                (chosen, model)
             }
         };
         let assistant = session_message::Id::from_event(&projector::random_event_id()?);
@@ -6872,19 +7130,25 @@ impl execution::Runner for Local {
             let id = request.session_id.clone();
             let turn = async {
                 let outcome = local.run(request).await;
-                let disk_full = match &outcome {
+                let unstarted = match &outcome {
                     Err(Error::Runner(failure))
-                        if failure.r#type.as_str()
-                            == Some(crate::session::run_coordinator::DISK_FULL) =>
+                        if matches!(
+                            failure.r#type.as_str(),
+                            Some(
+                                crate::session::run_coordinator::DISK_FULL
+                                    | crate::session::run_coordinator::FORK_COPYING
+                                    | AGENT_NOT_FOUND
+                            )
+                        ) =>
                     {
                         Some(failure.clone())
                     }
                     _ => None,
                 };
-                if let Some(failure) = disk_full
-                    && let Err(cause) = local.record_disk_full_ending(&id, &failure).await
+                if let Some(failure) = unstarted
+                    && let Err(cause) = local.record_unstarted_ending(&id, &failure).await
                 {
-                    tracing::error!(error = %cause, "Failed to record why a full disk ended the turn");
+                    tracing::error!(error = %cause, "Failed to record why the turn ended");
                 }
                 outcome
             };
@@ -7278,17 +7542,6 @@ fn account_identity_digest(
             .finish(),
     )))
 }
-fn retains_disabled_tool_definitions(model: &llm::Model) -> bool {
-    matches!(
-        model.route.protocol.id(),
-        "openai-responses"
-            | "openrouter-responses"
-            | "anthropic-messages"
-            | "gemini"
-            | "google-interactions"
-    ) || ["ai-sdk:@ai-sdk/google", "ai-sdk:@ai-sdk/openai"].contains(&model.route.id.as_str())
-}
-
 fn message_id(message: &session_message::Info) -> Option<ycoding_schema::LosslessString> {
     Some(message.id().as_lossless().clone())
 }
@@ -7303,7 +7556,7 @@ fn stateless(request: &llm::Request) -> bool {
     )
 }
 
-fn with_provider_field(
+pub(crate) fn with_provider_field(
     target: &mut Option<JsonValue>,
     namespace: &str,
     key: &str,
@@ -7443,6 +7696,20 @@ fn reroutable(failure: &ycoding_ai::Error, attempt: u32) -> bool {
         }
 }
 
+pub(crate) fn fallback_chain(
+    configuration: &Configuration,
+    primary: &ycoding_schema::model::Ref,
+) -> Vec<ycoding_schema::model::Ref> {
+    let Some(JsonValue::Object(chains)) = configuration.latest("model_fallbacks") else {
+        return Vec::new();
+    };
+    let name = crate::instructions::join(&[primary.provider_id.0.clone(), primary.id.clone()], "/");
+    match chains.get(&name) {
+        Some(JsonValue::Array(entries)) => entries.iter().filter_map(fallback_entry).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn fallback_entry(value: &JsonValue) -> Option<ycoding_schema::model::Ref> {
     let JsonValue::Object(entry) = value else {
         return None;
@@ -7456,6 +7723,20 @@ fn fallback_entry(value: &JsonValue) -> Option<ycoding_schema::model::Ref> {
             .finish(),
     )
     .ok()
+}
+
+fn rejected_before_effects(
+    request: &llm::Request,
+    publisher: &publisher::Publisher,
+    stream: bool,
+) -> bool {
+    let downstream = matches!(
+        request.model.route.transport,
+        ycoding_ai::route::Transport::Language(_)
+    ) || cache_diagnostics::subscription_context(&request.model.route.id);
+    !(stream && downstream)
+        && !publisher.has_tool_call()
+        && !publisher.has_unsettled_provider_tool()
 }
 
 fn stale_continuation(failure: &ycoding_ai::Error) -> bool {
@@ -7580,7 +7861,7 @@ fn resolve_provider_current_input_ids(
 
 #[cfg(test)]
 mod tests {
-    use super::{ai_error, retains_disabled_tool_definitions};
+    use super::ai_error;
     use ycoding_ai::provider_error::{Error, Reason};
 
     #[test]
@@ -7615,38 +7896,6 @@ mod tests {
             finish.provider_metadata = None;
             assert_eq!(counts(&finish), (None, Some(100)));
         }
-    }
-
-    #[test]
-    fn disabled_tool_definitions_are_retained_only_on_listed_routes() {
-        let model = |route: ycoding_ai::route::Route| route.model("model");
-        assert!(retains_disabled_tool_definitions(&model(
-            ycoding_ai::route::Route::openai_responses()
-        )));
-        assert!(retains_disabled_tool_definitions(&model(
-            ycoding_ai::google::route(ycoding_ai::google::Config::default())
-        )));
-        assert!(!retains_disabled_tool_definitions(&model(
-            ycoding_ai::route::Route::openai_chat()
-        )));
-        let google = |provider: &str, route_id: &str| {
-            let mut route = ycoding_ai::route::Route::openai_chat();
-            route.id = route_id.into();
-            route.provider = ycoding_schema::provider::Id(provider.into());
-            route.model("model")
-        };
-        assert!(retains_disabled_tool_definitions(&google(
-            "google",
-            "ai-sdk:@ai-sdk/google"
-        )));
-        assert!(retains_disabled_tool_definitions(&google(
-            "openai",
-            "ai-sdk:@ai-sdk/openai"
-        )));
-        let mut route = ycoding_ai::route::Route::openai_responses();
-        route.id = "openrouter-responses".into();
-        route.protocol = std::sync::Arc::new(ycoding_ai::providers::OpenRouterResponses);
-        assert!(retains_disabled_tool_definitions(&route.model("model")));
     }
 
     #[test]
@@ -7763,20 +8012,7 @@ mod tests {
     }
 
     #[test]
-    fn google_interactions_retains_disabled_tool_definitions_and_ws_excluded_from_options_digest() {
-        let route =
-            ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
-                access_token: ycoding_ai::auth::Credential::value("fixture"),
-                identity: ycoding_ai::google_interactions::Identity {
-                    user_agent: "fixture".into(),
-                    google_api_client: "fixture".into(),
-                },
-                defaults: Default::default(),
-            });
-        assert!(retains_disabled_tool_definitions(
-            &route.model("gemini-4-neon")
-        ));
-
+    fn websocket_fields_are_excluded_from_the_options_digest() {
         let mut base = ycoding_ai::llm::Request::new(
             ycoding_ai::route::Route::openai_responses().model("gpt-5.6"),
         );

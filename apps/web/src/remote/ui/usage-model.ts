@@ -66,7 +66,7 @@ export function unsupportedReportMessage(input: UsageReportInput) {
 export const reportKey = (input: UsageReportInput) => JSON.stringify({ group: input.group, providerID: input.providerID, profile: input.profile, modelID: input.modelID, selectedEffort: input.selectedEffort, timeZone: input.timeZone, from: input.from, to: input.to, offset: input.offset, limit: input.limit, sort: input.sort, order: input.order })
 
 const number = (value: number) => new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)
-export const money = (value: number) => new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: value > 0 && value < 0.01 ? 4 : 2 }).format(value)
+export const money = (value: number, digits = value > 0 && value < 0.01 ? 4 : 2) => new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: digits }).format(value)
 export function compactUsageTotal(value: number, metric: "spend" | "tokens") {
   if (Math.abs(value) < 1_000) return metric === "spend" ? money(value) : new Intl.NumberFormat().format(value)
   const suffixes = ["k", "m", "b"]
@@ -148,7 +148,22 @@ export function taskDurationText(row: Pick<UsageReportRow, "duration">) {
   return `${formatElapsed(row.duration.milliseconds)}${row.duration.running ? " so far, running" : ""}${row.duration.resumed ? ", resumed, includes idle time" : ""}`
 }
 
-export function reportLabel(row: Pick<UsageReportRow, "key" | "label">, group: UsageReportInput["group"]) {
+const hourDay = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
+
+function hourName(label: string, now: number) {
+  const parts = /^(\d{4}-\d\d-\d\d)T(\d\d:\d\d) (?:UTC|([+-])(\d\d):(\d\d))$/.exec(label)
+  if (parts === null) return label
+  const day = parts[1]!
+  const time = parts[2]!
+  const date = new Date(day)
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== day) return label
+  const offset = (parts[3] === "-" ? -1 : 1) * (Number(parts[4] ?? 0) * 60 + Number(parts[5] ?? 0))
+  if (new Date(now + offset * 60_000).toISOString().slice(0, 10) === day) return time
+  return `${hourDay.format(date)} ${time}`
+}
+
+export function reportLabel(row: Pick<UsageReportRow, "key" | "label">, group: UsageReportInput["group"], now = Date.now()) {
+  if (group === "hour") return hourName(row.label, now)
   return group === "session" && (!row.label.trim() || row.label === row.key) ? `Session ${row.key}` : row.label
 }
 
@@ -351,6 +366,30 @@ export function tokenFigure(coverage: RequestUsageCoverage, tokens: number) {
   return `${partial ? "≥" : ""}${tokens.toLocaleString("en-US")}`
 }
 
+type CacheTotal = RequestUsageCoverage & {
+  readonly tokens: UsageTokens
+  readonly cacheReadReported?: boolean
+  readonly cacheWriteReported?: boolean
+  readonly cacheReportedInput?: number
+}
+
+function cacheCount(total: CacheTotal, tokens: number, reported: boolean | undefined) {
+  const figure = tokenFigure(total, tokens)
+  if (figure === undefined || reported === true) return figure
+  return tokens > 0 ? `≥${figure.replace("≥", "")}` : undefined
+}
+
+export const cacheReadFigure = (total: CacheTotal) => cacheCount(total, total.tokens.cache.read, total.cacheReadReported)
+export const cacheWriteFigure = (total: CacheTotal) => cacheCount(total, total.tokens.cache.write, total.cacheWriteReported)
+
+export function cacheHitFigure(total: CacheTotal) {
+  const reported = total.cacheReportedInput
+  if (total.logical > 0 && total.usageReportedRequests === 0) return undefined
+  if (reported === undefined || reported <= 0) return undefined
+  const input = total.tokens.input + total.tokens.cache.read + total.tokens.cache.write
+  return `${Math.round(total.tokens.cache.read / reported * 100)}%${reported < input ? " · incomplete" : ""}`
+}
+
 export function reportCost(value: Pick<UsageReportRow, "cost" | "costCoverage" | "costProvenance">): CostPresentation | undefined {
   if (!value.costCoverage) return undefined
   return { ...value.costCoverage, known: value.cost, provenance: value.costProvenance,
@@ -364,15 +403,25 @@ export function reportCostText(value: Pick<UsageReportRow, "cost" | "costCoverag
 }
 
 
-export function reportIdentity(row: UsageReportRow, providers: readonly Pick<UsageProvider, "providerID" | "label">[]) {
+export function reportIdentity(row: UsageReportRow, providers: readonly Pick<UsageProvider, "providerID" | "label">[], promptName?: string) {
   if (row.dimensions === undefined) return modelIdentity(row.key, providers, row.model)
   const dimension = row.dimensions
-  if (dimension.group === "prompt") return { providerID: "", provider: dimension.attribution, model: dimension.anchor ? `${dimension.anchor.sessionID} · ${dimension.anchor.inputID}` : "Unattributed" }
+  if (dimension.group === "prompt") return { providerID: "", provider: dimension.attribution, model: dimension.anchor ? promptName ?? "Prompt" : "Unattributed" }
   if (dimension.group === "task") return { providerID: "", provider: `${dimension.attribution} · inclusive`, model: dimension.sessionID ?? "Unattributed" }
   const providerID = "providerID" in dimension ? dimension.providerID : ""
   const provider = providers.find((item) => item.providerID === providerID)?.label ?? providerID
   return { providerID, provider, model: ["modelID" in dimension ? dimension.modelID : undefined,
     "profileState" in dimension ? dimension.profileState === "provider-default" ? "provider default at request time" : `profile ${dimension.profile}` : undefined].filter(Boolean).join(" · ") || provider }
+}
+
+export function promptRowName(row: Pick<UsageReportRow, "dimensions">, position: number,
+  sessions: readonly { readonly id: string; readonly title: string }[],
+  view?: { readonly id: string; readonly messages: readonly { readonly id: string; readonly kind: string; readonly text?: string }[] }) {
+  if (row.dimensions?.group !== "prompt" || !row.dimensions.anchor) return undefined
+  const anchor = row.dimensions.anchor
+  const held = view?.id === anchor.sessionID ? view.messages.find((message) => message.id === anchor.inputID && message.kind === "user") : undefined
+  const line = held?.text?.split("\n").map((text) => text.trim()).find(Boolean)
+  return [line?.slice(0, 60) ?? `Prompt ${position}`, sessions.find((session) => session.id === anchor.sessionID)?.title].filter(Boolean).join(" · ")
 }
 
 export function dailySpend(report: UsageReport | undefined, now: number, timeZone?: string): SpendDay[] {

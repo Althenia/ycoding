@@ -2,11 +2,14 @@ use super::*;
 use crate::{
     ui::DisplayValue,
     workspace::{
-        INVALID_DATA, Lease, Workspace, WorkspaceError, array, check_location, field, integer,
-        location_request, machine, sanitize, session_params, session_scope, shell_owner, text,
+        COMPACTIONS_MOVED, INVALID_DATA, Lease, Workspace, WorkspaceError, array, check_location,
+        field, integer, location_request, machine, sanitize, session_params, session_scope,
+        shell_owner, text,
     },
 };
 use serde_json::{Value, json};
+
+const COMPACTION_PAGE: usize = 100;
 
 type Result<T> = std::result::Result<T, WorkspaceError>;
 
@@ -16,6 +19,7 @@ pub(crate) enum Output {
     Shell(Result<ShellOutput>),
     Changes(Result<Changes>),
     Context(Result<Context>),
+    Compactions(Vec<String>, Result<Compactions>),
     ChildContext(String, Result<ChildContext>),
     DockProjects(
         crate::usage::LedgerRange,
@@ -33,7 +37,8 @@ impl Query {
     const ACCOUNT_START: usize = 5;
     const CHILD_SLOT: usize = Self::ACCOUNT_START + Account::ALL.len();
     const PROJECT_SLOT: usize = Self::CHILD_SLOT + 1;
-    pub(crate) const SLOTS: usize = Self::PROJECT_SLOT + 1;
+    const COMPACTION_SLOT: usize = Self::PROJECT_SLOT + 1;
+    pub(crate) const SLOTS: usize = Self::COMPACTION_SLOT + 1;
 
     pub(crate) fn slot(&self) -> usize {
         match self {
@@ -45,6 +50,7 @@ impl Query {
             Self::Accounting(account) => Self::ACCOUNT_START + *account as usize,
             Self::ChildContext(_) => Self::CHILD_SLOT,
             Self::DockProjects(_) => Self::PROJECT_SLOT,
+            Self::Compactions(_) => Self::COMPACTION_SLOT,
         }
     }
 }
@@ -85,6 +91,15 @@ impl Snapshot {
                 if !matches!(self.context, Read::Ready(_)) {
                     self.context = Read::Loading;
                 }
+            }
+            Query::Compactions(places) => {
+                if !matches!(self.context, Read::Ready(_))
+                    || self.compactions.asked.is_some() && self.compactions.error.is_none()
+                {
+                    return false;
+                }
+                self.compactions.asked = Some(places.clone());
+                self.compactions.error = None;
             }
             Query::ChildContext(id) => {
                 if !self.has_child(id) {
@@ -189,6 +204,28 @@ impl Snapshot {
                     context
                 }));
             }
+            Output::Compactions(places, result) => {
+                if self.compactions.asked.is_none() {
+                    return;
+                }
+                match (result, &mut self.context) {
+                    (Err(error), _) => {
+                        self.compactions.asked = Some(places);
+                        self.compactions.error = Some(error.to_string());
+                    }
+                    (Ok(page), Read::Ready(context)) if places.is_empty() => {
+                        context.compactions = Ok(page);
+                        self.compactions = CompactionPages::default();
+                    }
+                    (Ok(page), _) => {
+                        self.compactions = CompactionPages {
+                            places,
+                            page: Some(page),
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
             Output::Bridges(result) => self.bridges = into_read(result),
             Output::Accounting(account, result, _) => {
                 self.accounting[account as usize].update(result)
@@ -259,6 +296,17 @@ pub(crate) async fn read(
             .await,
         ),
         Query::Context => Output::Context(async { context(workspace, &lease?, id).await }.await),
+        Query::Compactions(places) => match lease {
+            Err(error) => Output::Compactions(places.clone(), Err(error)),
+            Ok(lease) => {
+                let page = compaction_page(workspace, &lease, id, places.last()).await;
+                if !places.is_empty() && page == Err(COMPACTIONS_MOVED) {
+                    Output::Compactions(vec![], compaction_page(workspace, &lease, id, None).await)
+                } else {
+                    Output::Compactions(places.clone(), page)
+                }
+            }
+        },
         Query::ChildContext(child) => Output::ChildContext(
             child.clone(),
             async {
@@ -424,8 +472,28 @@ pub(super) fn todos(value: &Value) -> Result<Vec<Todo>> {
         .collect()
 }
 
-pub(super) fn compactions(value: &Value) -> Result<Vec<Compaction>> {
-    array(field(value, "data")?)?
+async fn compaction_page(
+    workspace: &Workspace,
+    lease: &Lease,
+    id: &str,
+    before: Option<&String>,
+) -> Result<Compactions> {
+    let mut query = Value::Null;
+    if lease.client.has_matching_contract() {
+        query = json!({"limit":COMPACTION_PAGE});
+        if let Some(before) = before {
+            query["before"] = json!(before);
+        } else {
+            query["original"] = json!(true);
+        }
+    }
+    let data = session_data(workspace, lease, id, "session.compaction.list", query).await?;
+    compactions(&data)
+}
+
+pub(super) fn compactions(value: &Value) -> Result<Compactions> {
+    let count = |key: &str| value[key].as_u64().unwrap_or_default();
+    let jobs = array(field(value, "data")?)?
         .iter()
         .map(|job| {
             Ok(Compaction {
@@ -437,7 +505,14 @@ pub(super) fn compactions(value: &Value) -> Result<Vec<Compaction>> {
                     .map(str::to_owned),
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Compactions {
+        jobs,
+        older: value["older"].as_str().map(str::to_owned),
+        completed: count("completedCount"),
+        completed_elsewhere: count("completedBefore"),
+        original: ycoding_client::wording::original_history(&value["original"]),
+    })
 }
 
 pub(super) fn usage_label(usage: &Result<Value>) -> &'static str {
@@ -533,18 +608,17 @@ async fn context(workspace: &Workspace, lease: &Lease, id: &str) -> Result<Conte
     let load = |op| session_data(workspace, lease, id, op, Value::Null);
     let (todo_list, compaction_list, guardrails, policy, defaults) = futures_util::join!(
         load("session.todo.list"),
-        load("session.compaction.list"),
+        compaction_page(workspace, lease, id, None),
         load("session.guardrail.status"),
         load("session.autonomy.get"),
         crate::application::autonomy_defaults(workspace, lease),
     );
     Ok(Context {
+        completes_goal: lease.client.has_matching_contract(),
         tasks: todo_list
             .and_then(|value| todos(&value))
             .map_err(|error| error.to_string()),
-        compactions: compaction_list
-            .and_then(|value| compactions(&value))
-            .map_err(|error| error.to_string()),
+        compactions: compaction_list.map_err(|error| error.to_string()),
         defaults: defaults.map_err(|error| error.to_string()),
         policy: policy
             .and_then(|value| SessionPolicy::reported(&value))
@@ -811,6 +885,7 @@ fn captured(data: &Value) -> Result<Changes> {
                     if let Some(path) = path {
                         let hunks = patch.lines().skip_while(|line| !line.starts_with("@@"));
                         turn.files.push(FileChange {
+                            latest_only: false,
                             path: path.into(),
                             patch: patch.into(),
                             additions: hunks.clone().filter(|line| line.starts_with('+')).count()

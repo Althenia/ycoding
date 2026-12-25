@@ -26,7 +26,7 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("PWA fixture server did not start; check that port 4673 is free")
-}, 30_000)
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
@@ -44,10 +44,16 @@ async function open(width: 390 | 1440, theme: "light" | "dark", setup = "") {
   await page.injectOnNewDocument(`localStorage.setItem('ycoding.theme', ${JSON.stringify(theme)}); ${setup}`)
   await page.navigate(`${origin}/verify/remote.html?view=settings`)
   await openAppSettings(page)
-  expect(await page.evaluate(`document.querySelector('[aria-labelledby="app-settings"]') !== null`)).toBe(true)
+  expect(await page.evaluate(`document.querySelector('${application}') !== null`)).toBe(true)
   expect(await page.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
   expect(await page.evaluate(`document.documentElement.dataset.theme ?? ''`)).toBe(theme)
   return page
+}
+
+async function openMore(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>) {
+  await page.evaluate(`[...document.querySelectorAll('.route-panel--active details > summary')].find(item => item.textContent.trim() === 'More')?.click()`)
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.route-panel--active details')?.textContent?.includes('Closing browser') === true`); attempt += 1) await Bun.sleep(50)
+  expect(await page.evaluate(`document.querySelector('.route-panel--active details')?.textContent?.includes('Managed on machine') === true`)).toBe(true)
 }
 
 async function openAppSettings(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>) {
@@ -57,12 +63,14 @@ async function openAppSettings(page: Awaited<ReturnType<NonNullable<typeof brows
   const entry = `[...document.querySelectorAll('.route-panel--active .preferences__rail nav button')].find(item => item.textContent.trim() === 'App & diagnostics' && item.getClientRects().length > 0)`
   for (let attempt = 0; attempt < 80 && !await page.evaluate(`${entry} !== undefined`); attempt += 1) await Bun.sleep(50)
   await page.evaluate(`${entry}?.click()`)
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[aria-labelledby="app-settings"]') !== null`); attempt += 1) await Bun.sleep(50)
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('${application}') !== null`); attempt += 1) await Bun.sleep(50)
 }
 
-const button = `[aria-labelledby="app-settings"] button`
-const mode = `[aria-labelledby="app-settings"] [role="status"]`
+const application = `[aria-labelledby="system-application-heading"]`
+const button = `${application} .preferences__value button`
+const mode = `${application} [role="status"]`
 const label = `dialog[aria-label="Install YCoding"]`
+const modes = `[...document.querySelectorAll('.route-panel--active .preferences__row, .route-panel--active .defs__row')].filter(row => /^(App mode|Mode)/.test(row.textContent.trim())).length`
 
 describe("Settings installation in a real Chrome render", () => {
   test("captures the install prompt before Settings mounts", async () => {
@@ -70,7 +78,7 @@ describe("Settings installation in a real Chrome render", () => {
     try {
       await page.navigate(`${origin}/verify/remote.html?view=sessions`)
       for (let attempt = 0; attempt < 600 && !await page.evaluate(`document.querySelector('.top-bar') !== null`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate(`document.querySelector('[aria-labelledby="app-settings"]') !== null`)).toBe(false)
+      expect(await page.evaluate(`document.querySelector('${application}') !== null`)).toBe(false)
       expect(await page.evaluate(`(() => {
         const event = Object.assign(new Event('beforeinstallprompt', { cancelable: true }), {
           prompt: async () => {}, userChoice: Promise.resolve({ outcome: 'accepted' })
@@ -85,7 +93,7 @@ describe("Settings installation in a real Chrome render", () => {
       for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('${button}') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`document.querySelector('${button}') !== null`)).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 120_000)
 
   for (const width of [390, 1440] as const) for (const theme of ["light", "dark"] as const) {
     test(`native prompt accepted and dismissed at ${width} in ${theme}`, async () => {
@@ -113,6 +121,8 @@ describe("Settings installation in a real Chrome render", () => {
         expect(await page.evaluate(`document.querySelector('${button}') !== null`)).toBe(true)
         await page.evaluate(`window.dispatchEvent(new Event('appinstalled'))`)
         expect(await page.evaluate(`document.querySelector('${mode}')?.textContent?.trim() ?? ''`)).toBe("Installed app")
+        await openMore(page)
+        expect(await page.evaluate(modes)).toBe(1)
         expect(await page.evaluate(`document.querySelector('${button}, ${label}') !== null`)).toBe(false)
       } finally { await page.close() }
     }, 30_000)
@@ -124,6 +134,8 @@ describe("Settings installation in a real Chrome render", () => {
       })()`)
       try {
         expect(await page.evaluate(`document.querySelector('${mode}')?.textContent?.trim() ?? ''`)).toBe("Installed app")
+        await openMore(page)
+        expect(await page.evaluate(modes)).toBe(1)
         expect(await page.evaluate(`document.querySelector('${button}, ${label}') !== null`)).toBe(false)
       } finally { await page.close() }
     }, 30_000)

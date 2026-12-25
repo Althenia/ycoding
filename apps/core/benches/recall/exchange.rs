@@ -1,4 +1,4 @@
-use super::{digest, metrics, ranked_calibration, sync};
+use super::{digest, eligibility, metrics, ranked_calibration, sync};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path, time::Instant};
 use ycoding_core::resources::recall::{
@@ -139,7 +139,7 @@ fn evaluate(root: &Path, exchange: bool) -> Value {
         "queries": QUERIES.len(), "recovered_evidence": recovered, "total_evidence": relevant,
         "complete_queries": complete, "context_bytes": context_bytes,
         "index_build_us": build_us, "index_disk_bytes": metrics::directory_bytes(&index),
-        "query_p50_us": metrics::percentile(&samples, 50), "query_p95_us": metrics::percentile(&samples, 95)})
+        "query_p50_us": eligibility::percentile(&samples, 50), "query_p95_us": eligibility::percentile(&samples, 95)})
 }
 
 pub(crate) fn run(root: &Path) -> Value {

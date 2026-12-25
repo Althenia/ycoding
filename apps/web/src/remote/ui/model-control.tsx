@@ -157,11 +157,13 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
     if (nested()) returnToSettings()
     else close(true)
   }
+  const composer = () => trigger?.closest("[data-composer-frame]")
   const reposition = () => {
     if (!open() || compact() || !trigger || !surface) return
     const rect = trigger.getBoundingClientRect()
+    const clear = (composer() ?? trigger).getBoundingClientRect().top
     const width = Math.min(380, window.innerWidth - 16)
-    setPosition({ left: Math.min(Math.max(8, rect.left), window.innerWidth - width - 8), top: rect.top - surface.offsetHeight >= 8 ? rect.top - surface.offsetHeight - 8 : Math.min(rect.bottom + 8, window.innerHeight - surface.offsetHeight - 8), width })
+    setPosition({ left: Math.min(Math.max(8, rect.left), window.innerWidth - width - 8), top: clear - surface.offsetHeight >= 16 ? clear - surface.offsetHeight - 8 : Math.min(rect.bottom + 8, window.innerHeight - surface.offsetHeight - 8), width })
   }
   const pointerFraction = (event: PointerEvent & { currentTarget: HTMLDivElement }) => {
     const track = event.currentTarget.querySelector(".model-control__track")!
@@ -204,8 +206,13 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   createEffect(() => {
     const page = view()
     if (!page) return
+    const frame = composer()
+    const observer = frame && !compact() ? new ResizeObserver(reposition) : undefined
+    if (frame) observer?.observe(frame)
+    onCleanup(() => observer?.disconnect())
     queueMicrotask(() => {
       if (view() !== page) return
+      if (surface) observer?.observe(surface)
       reposition()
       const target = page === "custom" ? surface?.querySelector<HTMLElement>('input[name="provider"]') : listing() ? search : nested() ? surface?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]:not([disabled])') ?? surface?.querySelector<HTMLElement>('[role="option"]:not([disabled])') : settingsInvoker ?? modelSwitch
       target?.focus({ preventScroll: true })

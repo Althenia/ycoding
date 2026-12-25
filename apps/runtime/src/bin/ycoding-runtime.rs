@@ -247,22 +247,52 @@ fn harness_lessons(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         if restore {
-            let restored = ledger.restore()?;
+            let ycoding_core::harness::Restored {
+                restored,
+                kept,
+                missed,
+            } = ledger.restore()?;
             if restored > 0 {
                 sections.push(format!(
                     "{repository}: {restored} earlier lesson files restored"
+                ));
+            }
+            if !kept.is_empty() {
+                sections.push(format!(
+                    "{repository}: {} paths already there were left as they are:\n{}",
+                    kept.len(),
+                    kept.iter()
+                        .map(|file| format!("  {}", file.display()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ));
+            }
+            if !missed.is_empty() {
+                sections.push(format!(
+                    "{repository}: {} files were not restored:\n{}",
+                    missed.len(),
+                    missed
+                        .iter()
+                        .map(|(file, reason)| format!("  {}: {reason}", file.display()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 ));
             }
         } else {
             sections.push(format!("{repository}\n{}", ledger.status()?.report(now)));
         }
     }
-    Ok(if sections.is_empty() {
-        if restore {
-            "there are no archived lesson files".into()
-        } else {
-            "no harness lessons are stored".into()
+    if !restore {
+        if sections.is_empty() {
+            sections.push("no harness lessons are stored".into());
         }
+        sections.push(format!(
+            "helper decisions\n{}",
+            ycoding_core::resources::decision::feedback::Feedback::open(&roots.data)?.report()
+        ));
+    }
+    Ok(if sections.is_empty() {
+        "there are no archived lesson files".into()
     } else {
         sections.join("\n\n")
     })

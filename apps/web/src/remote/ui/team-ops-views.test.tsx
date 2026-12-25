@@ -217,7 +217,7 @@ test("Screen 12 Shell output distinguishes empty stream from unavailable error a
   const emptyHtml = renderToString(() => (
     <ShellOutputView
       shell={shells[1]!}
-      ownerLabel="Main session"
+      ownerLabel="Main session" sessionName="Ship the release"
       projectName="ycoding"
       machineName="MacBook Pro"
       output={{ loading: false, hasLoaded: true, text: "", truncated: false }}
@@ -241,7 +241,7 @@ test("Screen 12 Shell output distinguishes empty stream from unavailable error a
   const errHtml = renderToString(() => (
     <ShellOutputView
       shell={shells[0]!}
-      ownerLabel="explorer · Audit runtime boundaries"
+      ownerLabel="explorer · Audit runtime boundaries" sessionName="Ship the release"
       projectName="ycoding"
       machineName="MacBook Pro"
       output={{ loading: false, hasLoaded: false, text: "", error: "Device disconnected", truncated: false }}
@@ -263,7 +263,7 @@ test("Screen 12 Shell output distinguishes empty stream from unavailable error a
   const unloadedHtml = renderToString(() => (
     <ShellOutputView
       shell={shells[0]!}
-      ownerLabel="explorer · Audit runtime boundaries"
+      ownerLabel="explorer · Audit runtime boundaries" sessionName="Ship the release"
       projectName="ycoding"
       machineName="MacBook Pro"
       output={{ loading: false, hasLoaded: false, text: "", truncated: false }}
@@ -492,13 +492,13 @@ test("an active device is not a machine filter, and incomplete inventory stays p
 })
 
 test("a shell read failure preserves the last confirmed output and names its owner and execution", () => {
-  const html = renderToString(() => <ShellOutputView shell={shells[0]!} ownerLabel="explorer" now={() => 10_000}
+  const html = renderToString(() => <ShellOutputView shell={shells[0]!} ownerLabel="explorer" sessionName="Audit runtime boundaries" now={() => 10_000}
     output={{ loading: false, hasLoaded: true, text: "committed bytes", error: "Machine disconnected", truncated: false }}
     onBack={() => {}} onOpenOwner={() => {}} onLoadMore={() => {}} onRetry={() => {}} onStop={() => {}} onRemove={() => {}} />)
   expect(html).toContain("committed bytes")
   expect(html).toContain("Retry output")
   expect(html).toContain("Machine disconnected")
-  expect(html).toContain("ses_arch")
+  expect(html).toContain("Audit runtime boundaries")
   expect(html).toContain("sh_arch")
 })
 
@@ -544,7 +544,7 @@ test("team shows the unfiltered authoritative active count and the selected agen
 })
 
 test("a disappeared shell cannot claim a stale running state from a previous output page", () => {
-  const html = renderToString(() => <ShellOutputView shell={shells[0]!} ownerLabel="explorer" now={() => 10_000} missing
+  const html = renderToString(() => <ShellOutputView shell={shells[0]!} ownerLabel="explorer" sessionName="Audit runtime boundaries" now={() => 10_000} missing
     output={{ loading: false, hasLoaded: true, status: "running", text: "last capture", truncated: false }}
     onBack={() => {}} onOpenOwner={() => {}} onLoadMore={() => {}} onRetry={() => {}} onStop={() => {}} onRemove={() => {}} />)
   expect(html).toContain("last capture")
@@ -696,7 +696,7 @@ test("Screen 12 ShellOutputView aligns avatar state, tone, and heading with effe
   const html = renderToString(() => (
     <ShellOutputView
       shell={shells[0]!}
-      ownerLabel="explorer"
+      ownerLabel="explorer" sessionName="Audit runtime boundaries"
       now={() => 10_000}
       missing
       output={{ loading: false, hasLoaded: true, command: "cargo test --locked", status: "timeout", text: "timed out", truncated: false }}
@@ -755,4 +755,35 @@ test("Agent detail says Starting and holds Restart while the restart is in fligh
   const button = html.match(/<button[^>]*aria-busy="true"[^>]*>.*?<\/button>/)?.[0] ?? ""
   expect(button).toContain("Starting…")
   expect(button).toContain("disabled")
+})
+
+test("an agent detail keeps its Location, Branch and Model rows when the machine reports none", () => {
+  const bare = { ...tasks[0]!, branch: undefined, modelLabel: undefined, directory: undefined, projectID: undefined }
+  const html = renderToString(() => <TeamOpsWorkspace mode="subagents" initialDetail={{ kind: "agent", id: "ses_arch" }}
+    data={() => ({ ...data, tasks: [bare], shells: [] })} currentSessionID="ses_root" now={() => 10_000}
+    projects={[]} machines={[]} onOpen={() => {}} onCancel={noopOutcome} onKillShell={noopOutcome} onBackToWorkspace={() => {}}
+    onViewShell={async () => { throw new Error("Rendering must not read") }} />)
+  for (const label of ["Location", "Directory", "Branch", "Model"]) expect(html).toMatch(new RegExp(`<dt[^>]*>${label}</dt><dd[^>]*>Not reported by this machine</dd>`))
+})
+
+const renderShellDetail = (shell: TeamShell) => {
+  const html = renderToString(() =>
+    <TeamOpsWorkspace mode="team" initialDetail={{ kind: "shell", id: shell.id }}
+      data={() => ({ ...data, shells: [shell] })} currentSessionID="ses_root" connected now={() => 10_000}
+      projects={projects} machines={machines} onOpen={() => {}} onBackToWorkspace={() => {}} onCancel={noopOutcome}
+      onKillShell={noopOutcome} onViewShell={async () => { throw new Error("Rendering must not fetch") }} />)
+  return html.slice(html.indexOf('data-detail="shell"')).replace(/<!--[^>]*-->/g, "")
+}
+
+test("a shell detail names its Session and never shows its ID or an unnamed Session's timestamp", () => {
+  const unnamed = renderShellDetail({ ...shells[1]!, ownerTitle: "New session - 2026-12-26T00:36:25.441Z" })
+  expect(unnamed).toMatch(/team-ops__detail-desc[^>]*>New session</)
+  expect(unnamed).toMatch(/Session<\/dt><dd[^>]*><button[^>]*>New session</)
+  expect(unnamed).not.toContain("2026-12-26T00:36:25")
+  expect(unnamed).not.toContain(">ses_root<")
+  const named = renderShellDetail({ ...shells[1]!, ownerTitle: "Ship the release" })
+  expect(named).toMatch(/Session<\/dt><dd[^>]*><button[^>]*>Ship the release</)
+  const owned = renderShellDetail(shells[0]!)
+  expect(owned).toMatch(/Session<\/dt><dd[^>]*><button[^>]*>Audit runtime boundaries</)
+  expect(owned).not.toContain(">ses_arch<")
 })

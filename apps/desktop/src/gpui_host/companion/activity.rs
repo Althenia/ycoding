@@ -26,7 +26,7 @@ fn events(messages: &[ui::Message]) -> Vec<Event> {
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
     for (index, message) in messages.iter().enumerate().rev() {
-        if message.delivery == ui::DeliveryStatus::Sending || message.compaction().is_some() {
+        if message.delivery == ui::DeliveryStatus::Sending {
             continue;
         }
         let failure = message.parts.last().and_then(|part| match part {

@@ -5,6 +5,7 @@ use std::{
 };
 
 use super::{INVALID_DATA, WorkspaceError, array, field, text};
+use ycoding_client::transcript::{FOLLOWING, Limit, READING, near, stored, weight};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Page {
@@ -15,7 +16,15 @@ pub(crate) struct Page {
     pub watermark: Option<u64>,
     pub before: Option<String>,
     pub messages: Arc<Vec<Value>>,
+    /// The last message above rows that are not loaded; the newest rows follow it.
+    pub gap: Option<String>,
     pub head: Option<Head>,
+    /// Whether the service reads on from any message, not only from its own page cursors.
+    pub paged: bool,
+    /// The rows above the gap were kept across a break and have to be read again.
+    pub unverified: bool,
+    /// Messages that arrived shortened because one row would be too large.
+    pub large: HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +71,10 @@ impl Coverage {
         &self.origin == origin && self.session == session && self.epoch == epoch
     }
 
+    pub fn within_limits(&self) -> bool {
+        self.rows <= FOLLOWING.rows
+    }
+
     pub async fn recover<Fut>(
         &self,
         head: &mut Value,
@@ -80,7 +93,7 @@ impl Coverage {
         let Some(oldest) = self.oldest.as_deref() else {
             return Ok(());
         };
-        if head["headUnchanged"] == true || floor(array(field(head, "messages")?)?).is_some() {
+        if head["headUnchanged"] == true {
             return Ok(());
         }
         ycoding_client::transcript::Coverage {
@@ -101,42 +114,6 @@ fn check_watermark(current: Option<u64>, next: Option<u64>) -> Result<(), Worksp
         ));
     }
     Ok(())
-}
-
-fn completed_boundary(message: &Value) -> Option<&str> {
-    if message["type"] == "compaction" && message["status"] == "completed" {
-        return message["boundary"]["messageID"].as_str();
-    }
-    None
-}
-
-fn checkpoint(message: &Value) -> bool {
-    (message["type"] == "synthetic" && message["metadata"]["compactionCheckpoint"].is_object())
-        || (message["type"] == "compaction"
-            && message["status"] == "completed"
-            && message["reason"].is_string()
-            && message["summary"].is_string())
-}
-
-fn floor(messages: &[Value]) -> Option<usize> {
-    let boundaries = messages
-        .iter()
-        .filter_map(completed_boundary)
-        .collect::<HashSet<_>>();
-    messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, message)| {
-            if message["id"]
-                .as_str()
-                .is_some_and(|id| boundaries.contains(id))
-            {
-                Some(index + 1)
-            } else {
-                checkpoint(message).then_some(index)
-            }
-        })
 }
 
 impl Page {
@@ -197,8 +174,243 @@ impl Page {
             watermark,
             before,
             messages: Arc::new(messages),
+            gap: None,
             head,
+            paged: false,
+            unverified: false,
+            large: value["oversized"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect(),
         })
+    }
+
+    pub fn holds(&self, id: &str) -> bool {
+        self.index(id).is_some()
+    }
+
+    /// The messages above the gap.
+    pub fn above_gap(&self) -> HashSet<&str> {
+        self.messages[..self.live()]
+            .iter()
+            .filter_map(|message| message["id"].as_str())
+            .collect()
+    }
+
+    pub fn first(&self) -> Option<&str> {
+        self.messages.first()?["id"].as_str()
+    }
+
+    pub fn follows_within_limits(&self) -> bool {
+        self.gap.is_none() && fits(&self.messages, FOLLOWING)
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        self.messages.iter().position(|message| message["id"] == id)
+    }
+
+    /// Where the newest rows start.
+    fn live(&self) -> usize {
+        self.gap
+            .as_deref()
+            .and_then(|id| self.index(id))
+            .map_or(0, |index| index + 1)
+    }
+
+    /// Keeps the rows around `reader` and the newest ones. Without a reader only the newest stay.
+    pub fn bound(&mut self, reader: Option<&str>) {
+        let live = self.live();
+        let reader = reader.and_then(|id| self.index(id));
+        if self.messages.len() == live {
+            return;
+        }
+        if !self.paged {
+            self.bound_by_cursor(live, reader);
+            return;
+        }
+        let newest = near(
+            &self.messages[live..],
+            self.messages.len() - live - 1,
+            FOLLOWING,
+        )
+        .start
+            + live;
+        let run = match reader {
+            Some(index) if index < live => 0..live,
+            _ => live..self.messages.len(),
+        };
+        let kept = reader.map(|index| {
+            let kept = near(&self.messages[run.clone()], index - run.start, READING);
+            kept.start + run.start..kept.end + run.start
+        });
+        let (start, hole) = match kept {
+            Some(kept) if kept.end < newest || kept.end <= live => {
+                (kept.start, Some(kept.end..newest))
+            }
+            Some(kept) => (kept.start, None),
+            None => (newest, None),
+        };
+        if start == 0 && hole.as_ref().is_some_and(|hole| hole.is_empty()) {
+            return;
+        }
+        if start == 0 && hole.is_none() && self.gap.is_none() {
+            return;
+        }
+        let messages = Arc::make_mut(&mut self.messages);
+        self.gap = hole.and_then(|hole| {
+            let gap = messages[hole.start - 1]["id"].as_str().map(str::to_owned);
+            messages.drain(hole);
+            gap
+        });
+        if start > 0 {
+            messages.drain(..start);
+            self.before = messages
+                .iter()
+                .find(|message| stored(message))
+                .and_then(|message| message["id"].as_str())
+                .map(str::to_owned);
+        }
+        self.unverified &= self.gap.is_some();
+        self.forget_large();
+    }
+
+    /// An older service only reads on from the oldest row, so the rows below the reader leave.
+    fn bound_by_cursor(&mut self, live: usize, reader: Option<usize>) {
+        let Some(reader) = reader else {
+            return;
+        };
+        let run = if reader < live {
+            live
+        } else {
+            self.messages.len()
+        };
+        if fits(&self.messages[..run], READING) {
+            return;
+        }
+        let kept = near(&self.messages[..run], 0, READING).end;
+        if kept <= reader {
+            return;
+        }
+        let newest = near(
+            &self.messages[live..],
+            self.messages.len() - live - 1,
+            FOLLOWING,
+        )
+        .start
+            + live;
+        if kept >= newest {
+            return;
+        }
+        self.gap = self.messages[kept - 1]["id"].as_str().map(str::to_owned);
+        Arc::make_mut(&mut self.messages).drain(kept..newest);
+        self.forget_large();
+    }
+
+    fn forget_large(&mut self) {
+        let resident: HashSet<_> = self
+            .messages
+            .iter()
+            .filter_map(|message| message["id"].as_str())
+            .collect();
+        self.large.retain(|id| resident.contains(id.as_str()));
+    }
+
+    /// Shows the page read at another place in the history, above the newest rows.
+    pub fn place(&self, mut page: Self) -> Result<Self, WorkspaceError> {
+        if self.session != page.session
+            || self.epoch != page.epoch
+            || self.origin != page.origin
+            || (self.origin.is_some() && page.watermark < self.watermark)
+            || page.is_unchanged()
+            || page.messages.is_empty()
+        {
+            return Err(WorkspaceError::Read(
+                "This place in the history could not be read. Refresh history.",
+            ));
+        }
+        let live = &self.messages[self.live()..];
+        let meets = page
+            .messages
+            .iter()
+            .position(|message| live.iter().any(|row| row["id"] == message["id"]));
+        let kept = match meets {
+            Some(at) => {
+                let id = page.messages[at]["id"].clone();
+                Arc::make_mut(&mut page.messages).truncate(at);
+                let from = live.iter().position(|row| row["id"] == id).unwrap_or(0);
+                &live[from..]
+            }
+            None => live,
+        };
+        page.gap = page
+            .messages
+            .last()
+            .filter(|_| meets.is_none())
+            .and_then(|message| message["id"].as_str())
+            .map(str::to_owned);
+        Arc::make_mut(&mut page.messages).extend(kept.iter().cloned());
+        page.large.extend(self.large.iter().cloned());
+        page.head = (page.watermark == self.watermark && page.revert == self.revert)
+            .then(|| self.head.clone())
+            .flatten();
+        page.watermark = self.watermark;
+        page.paged = self.paged;
+        page.forget_large();
+        Ok(page)
+    }
+
+    /// Adds the page below the gap and closes it once that page reaches the newest rows.
+    pub fn newer(&self, newer: Self) -> Result<Self, WorkspaceError> {
+        if self.session != newer.session
+            || self.epoch != newer.epoch
+            || self.origin != newer.origin
+            || self.revert != newer.revert
+            || (self.origin.is_some() && newer.watermark < self.watermark)
+            || self.gap.is_none()
+            || newer.is_unchanged()
+        {
+            return Err(WorkspaceError::Read(
+                "The next history page does not belong to the resident Session. Refresh history.",
+            ));
+        }
+        let live = self.live();
+        let resident: HashSet<_> = self
+            .messages
+            .iter()
+            .filter_map(|message| message["id"].as_str())
+            .collect();
+        let meets = newer.messages.iter().any(|message| {
+            self.messages[live..]
+                .iter()
+                .any(|row| row["id"] == message["id"])
+        });
+        let added: Vec<_> = newer
+            .messages
+            .iter()
+            .filter(|message| {
+                message["id"]
+                    .as_str()
+                    .is_some_and(|id| !resident.contains(id))
+            })
+            .cloned()
+            .collect();
+        let last = added
+            .iter()
+            .rfind(|message| stored(message))
+            .and_then(|message| message["id"].as_str())
+            .map(str::to_owned);
+        if last.is_none() && !meets {
+            return Err(WorkspaceError::Read(
+                "The next history page did not advance. Refresh history.",
+            ));
+        }
+        let mut next = self.clone();
+        next.large.extend(newer.large);
+        Arc::make_mut(&mut next.messages).splice(live..live, added);
+        next.gap = if meets { None } else { last };
+        Ok(next)
     }
 
     pub fn coverage(&self) -> Option<Coverage> {
@@ -209,11 +421,11 @@ impl Page {
             watermark: self.watermark,
             oldest: self
                 .messages
-                .first()
+                .get(self.live())
                 .and_then(|row| row["id"].as_str())
                 .map(str::to_owned),
-            before: self.before.clone(),
-            rows: self.messages.len(),
+            before: self.before.clone().filter(|_| self.gap.is_none()),
+            rows: self.messages.len() - self.live(),
         })
     }
 
@@ -252,23 +464,12 @@ impl Page {
         Ok(())
     }
 
-    fn settle(&mut self) {
-        if let Some(floor) = floor(&self.messages) {
-            self.before = None;
-            if floor == 0 {
-                return;
-            }
-            self.head = None;
-            let mut index = 0;
-            Arc::make_mut(&mut self.messages).retain(|message| {
-                let keep = index >= floor || message["type"] == "compaction";
-                index += 1;
-                keep
-            });
-        }
-    }
-
-    pub fn refresh(current: Option<&Self>, mut next: Self) -> Result<Self, WorkspaceError> {
+    /// Puts the newest rows below the resident ones that `reader` still needs.
+    pub fn refresh(
+        current: Option<&Self>,
+        mut next: Self,
+        reader: Option<&str>,
+    ) -> Result<Self, WorkspaceError> {
         if next.is_unchanged() {
             return Err(INVALID_DATA);
         }
@@ -278,13 +479,13 @@ impl Page {
                 && current.origin == next.origin
         }) {
             check_watermark(current.watermark, next.watermark)?;
+            if current.origin.is_some() && current.revert == next.revert {
+                next.keep_above(current, reader);
+                return Ok(next);
+            }
             if next.origin.is_none()
                 && next.before.is_some()
                 && current.revert == next.revert
-                && !next
-                    .messages
-                    .iter()
-                    .any(|message| checkpoint(message) || completed_boundary(message).is_some())
                 && let Some(first) = next.messages.first()
                 && let Some(index) = current
                     .messages
@@ -312,8 +513,65 @@ impl Page {
                 next.before = current.before.clone();
             }
         }
-        next.settle();
         Ok(next)
+    }
+
+    fn keep_above(&mut self, current: &Self, reader: Option<&str>) {
+        let live = current.live();
+        let reader = reader.and_then(|id| current.index(id));
+        let meets = self
+            .messages
+            .iter()
+            .filter(|_| current.paged)
+            .enumerate()
+            .find_map(|(at, message)| {
+                let index = current.messages[live..]
+                    .iter()
+                    .position(|row| row["id"] == message["id"])?;
+                Some((at, index + live))
+            });
+        let upper = reader.is_some_and(|index| index < live);
+        let (kept, gap) = match (meets, reader) {
+            (Some((0, index)), _) if upper || current.gap.is_none() => {
+                (0..index, current.gap.clone())
+            }
+            (Some((0, index)), _) => (live..index, None),
+            (_, Some(_)) if upper => (0..live, current.gap.clone()),
+            (None, Some(_)) if current.paged && self.before.is_some() => {
+                let run = live..current.messages.len();
+                let end = current.messages[run.clone()]
+                    .iter()
+                    .rposition(stored)
+                    .map(|index| run.start + index + 1);
+                let Some(end) = end else {
+                    return;
+                };
+                self.unverified = true;
+                (
+                    run.start..end,
+                    current.messages[end - 1]["id"].as_str().map(str::to_owned),
+                )
+            }
+            _ => return,
+        };
+        if kept.is_empty() {
+            return;
+        }
+        self.before = if kept.start == 0 {
+            current.before.clone()
+        } else {
+            current.messages[kept.clone()]
+                .iter()
+                .find(|message| stored(message))
+                .and_then(|message| message["id"].as_str())
+                .map(str::to_owned)
+        };
+        self.gap = gap;
+        self.large.extend(current.large.iter().cloned());
+        let mut messages = current.messages[kept].to_vec();
+        messages.append(Arc::make_mut(&mut self.messages));
+        self.messages = Arc::new(messages);
+        self.forget_large();
     }
 
     pub fn older(&self, mut older: Self) -> Result<Self, WorkspaceError> {
@@ -355,13 +613,20 @@ impl Page {
                 .filter(|message| message["id"].as_str().is_some_and(|id| !ids.contains(id)))
                 .cloned(),
         );
+        older.gap = self.gap.clone();
+        older.paged = self.paged;
+        older.unverified = self.unverified;
+        older.large.extend(self.large.iter().cloned());
         older.head = (older.watermark == self.watermark)
             .then(|| self.head.clone())
             .flatten();
         older.watermark = self.watermark;
-        older.settle();
         Ok(older)
     }
+}
+
+fn fits(messages: &[Value], limit: Limit) -> bool {
+    messages.len() <= limit.rows && messages.iter().map(weight).sum::<usize>() <= limit.bytes
 }
 
 #[cfg(test)]
@@ -380,9 +645,13 @@ mod tests {
                     .map(|id| json!({"id":id,"type":"user","text":id}))
                     .collect(),
             ),
+            gap: None,
             head: None,
             origin: None,
             revert: None,
+            paged: true,
+            unverified: false,
+            large: HashSet::new(),
         }
     }
 
@@ -392,8 +661,12 @@ mod tests {
         let loaded = current
             .older(page(&["m1", "m2", "m3"], Some("c1"), 4))
             .unwrap();
-        let refreshed =
-            Page::refresh(Some(&loaded), page(&["m3", "m4", "m5"], Some("c3b"), 12)).unwrap();
+        let refreshed = Page::refresh(
+            Some(&loaded),
+            page(&["m3", "m4", "m5"], Some("c3b"), 12),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             refreshed
                 .messages
@@ -403,11 +676,78 @@ mod tests {
             ["m1", "m2", "m3", "m4", "m5"]
         );
         assert_eq!(refreshed.before.as_deref(), Some("c1"));
-        assert!(Page::refresh(Some(&loaded), page(&["m3"], None, 9)).is_err());
+        assert!(Page::refresh(Some(&loaded), page(&["m3"], None, 9), None).is_err());
         assert!(current.older(page(&["m1"], Some("c3"), 4)).is_err());
         let mut foreign = page(&["m1"], None, 4);
         foreign.epoch = "other".into();
         assert!(current.older(foreign).is_err());
+    }
+
+    fn long(range: std::ops::Range<usize>, before: Option<&str>) -> Page {
+        let ids: Vec<_> = range.map(|index| format!("msg_{index:05}")).collect();
+        page(
+            &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+            before,
+            10,
+        )
+    }
+
+    #[test]
+    fn reading_far_up_and_down_shows_every_message_within_the_row_limits() {
+        let total = 2_000;
+        let mut shown = long(total - 100..total, Some("msg_01900"));
+        let mut seen = HashSet::new();
+        let mut first = total - 100;
+        while first > 0 {
+            let reader = shown.messages[0]["id"].as_str().unwrap().to_owned();
+            assert_eq!(shown.before.as_deref(), Some(reader.as_str()));
+            let from = first.saturating_sub(100);
+            let before = (from > 0).then(|| format!("msg_{from:05}"));
+            shown = shown.older(long(from..first, before.as_deref())).unwrap();
+            shown.bound(Some(&reader));
+            first = shown.messages[0]["id"].as_str().unwrap()[4..]
+                .parse()
+                .unwrap();
+            seen.extend(shown.messages.iter().map(|row| row["id"].to_string()));
+            assert!(shown.messages.len() <= READING.rows + FOLLOWING.rows);
+            assert_eq!(shown.messages.last().unwrap()["id"], "msg_01999");
+        }
+        assert_eq!(seen.len(), total);
+        seen.clear();
+        while let Some(gap) = shown.gap.clone() {
+            seen.extend(shown.messages.iter().map(|row| row["id"].to_string()));
+            let from: usize = gap[4..].parse::<usize>().unwrap() + 1;
+            shown = shown
+                .newer(long(from..(from + 100).min(total), None))
+                .unwrap();
+            shown.bound(Some(&gap));
+            assert!(shown.index(&gap).is_some());
+            assert!(shown.messages.len() <= READING.rows + FOLLOWING.rows);
+        }
+        seen.extend(shown.messages.iter().map(|row| row["id"].to_string()));
+        assert_eq!(seen.len(), total);
+        shown.bound(None);
+        assert!(shown.messages.len() <= FOLLOWING.rows);
+        assert_eq!(shown.before.as_deref(), shown.messages[0]["id"].as_str());
+    }
+
+    #[test]
+    fn large_rows_leave_by_size_and_following_drops_the_rows_above_the_gap() {
+        let mut large = long(0..60, Some("older"));
+        for message in Arc::make_mut(&mut large.messages) {
+            message["text"] = json!("x".repeat(1024 * 1024));
+        }
+        large.bound(Some("msg_00010"));
+        assert!(large.gap.is_some() && large.index("msg_00010").is_some());
+        let bytes: usize = large
+            .messages
+            .iter()
+            .map(ycoding_client::transcript::weight)
+            .sum();
+        assert!(bytes <= READING.bytes + FOLLOWING.bytes);
+        large.bound(None);
+        assert!(large.gap.is_none() && large.index("msg_00010").is_none());
+        assert_eq!(large.messages.last().unwrap()["id"], "msg_00059");
     }
 
     #[test]
@@ -416,15 +756,17 @@ mod tests {
         let mut loaded = current
             .older(page(&["removed", "m2"], Some("c1"), 10))
             .unwrap();
+        loaded.paged = false;
         loaded.origin = Some(url::Url::parse("https://example.test").unwrap());
         assert_eq!(
             loaded.coverage().unwrap().oldest.as_deref(),
             Some("removed")
         );
         let mut recovered = page(&["m2", "m3", "m4"], Some("c1"), 11);
+        recovered.paged = false;
         recovered.origin.clone_from(&loaded.origin);
         Arc::make_mut(&mut recovered.messages)[0]["text"] = json!("new content");
-        let refreshed = Page::refresh(Some(&loaded), recovered).unwrap();
+        let refreshed = Page::refresh(Some(&loaded), recovered, None).unwrap();
         assert_eq!(refreshed.messages.len(), 3);
         assert_eq!(refreshed.messages[0]["text"], "new content");
         assert_eq!(refreshed.coverage().unwrap().oldest.as_deref(), Some("m2"));
@@ -435,7 +777,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn shrinking_tool_windows_revalidate_all_loaded_pages_to_the_checkpoint() {
+    async fn shrinking_tool_windows_revalidate_all_loaded_pages_past_a_checkpoint() {
         let tools = |range: std::ops::Range<usize>| {
             range.map(|i| json!({
             "id":format!("m{i}"), "type":"assistant",
@@ -450,26 +792,28 @@ mod tests {
             ("c201", snapshot(json!(tools(101..201)), "c101")),
             ("c101", snapshot(json!(tools(1..101)), "c1")),
             ("c1", snapshot(json!([
-                {"id":"floor","type":"synthetic","metadata":{"compactionCheckpoint":{"through":7}}},
-                {"id":"prompt","type":"user"}, tools(0..1)[0]
-            ]), "ineligible")),
+                {"id":"summary","type":"compaction","status":"completed","reason":"auto","summary":"Earlier work"},
+                {"id":"checkpoint","type":"synthetic","metadata":{"compactionCheckpoint":{"through":7}}},
+                tools(0..1)[0]
+            ]), "c0b")),
+            ("c0b", snapshot(json!([{"id":"prompt","type":"user"}]), "c0")),
         ].into_iter();
         resident
             .coverage()
             .unwrap()
             .recover(&mut head, |cursor| {
-                let (expected, reply) = pages.next().expect("Read past checkpoint");
+                let (expected, reply) = pages.next().expect("Read past the loaded history");
                 assert_eq!(cursor, expected);
                 std::future::ready(Ok(reply))
             })
             .await
             .unwrap();
         assert!(pages.next().is_none());
-        let active = Page::refresh(None, Page::parse(&head, "session").unwrap()).unwrap();
-        assert_eq!(active.messages.len(), 204);
-        assert_eq!(active.messages[1]["id"], "prompt");
-        assert_eq!(active.messages[203]["id"], "m201");
-        assert!(active.before.is_none());
+        let active = Page::refresh(None, Page::parse(&head, "session").unwrap(), None).unwrap();
+        assert_eq!(active.messages.len(), 205);
+        assert_eq!(active.messages[0]["id"], "prompt");
+        assert_eq!(active.messages[204]["id"], "m201");
+        assert_eq!(active.before.as_deref(), Some("c0"));
     }
 
     #[compio::test]
@@ -517,7 +861,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn compaction_replay_preserves_post_boundary_rows_and_valid_older_access() {
+    async fn compaction_replay_keeps_every_loaded_row_and_older_access() {
         let mut resident = page(&["prompt", "m1"], Some("c1"), 10);
         resident.origin = Some(url::Url::parse("https://example.test").unwrap());
         for status in ["pending", "running", "failed", "completed", "completed"] {
@@ -542,7 +886,7 @@ mod tests {
                 .unwrap();
             let mut next = Page::parse(&head, "session").unwrap();
             next.origin.clone_from(&resident.origin);
-            resident = Page::refresh(Some(&resident), next).unwrap();
+            resident = Page::refresh(Some(&resident), next, None).unwrap();
             assert_eq!(resident.messages.len(), 4);
             assert_eq!(resident.messages[0]["id"], "prompt");
             assert_eq!(resident.before.as_deref(), Some("c1"));
@@ -550,9 +894,15 @@ mod tests {
         let mut previous = page(&["covered", "old", "retained"], Some("earlier"), 11);
         previous.origin.clone_from(&resident.origin);
         let active = resident.older(previous).unwrap();
-        assert_eq!(active.messages[0]["id"], "retained");
-        assert_eq!(active.messages.len(), 5);
-        assert!(active.before.is_none());
+        assert_eq!(
+            active
+                .messages
+                .iter()
+                .map(|message| message["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["covered", "old", "retained", "prompt", "m1", "cmp", "m2"]
+        );
+        assert_eq!(active.before.as_deref(), Some("earlier"));
     }
 
     #[test]
@@ -589,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_messages_keep_the_resident_version_and_compaction_stops_paging() {
+    fn duplicate_messages_keep_the_resident_version_and_a_compaction_removes_nothing() {
         let current = page(&["m3", "m4"], Some("c3"), 10);
         let mut prior = page(&["m1", "m3"], Some("c1"), 4);
         Arc::make_mut(&mut prior.messages)[1]["text"] = json!("stale");
@@ -598,16 +948,18 @@ mod tests {
         assert_eq!(loaded.watermark, Some(10));
         let mut next = page(&["m3", "m4", "m5"], Some("ignored"), 12);
         Arc::make_mut(&mut next.messages).insert(2, json!({"id":"cmp","type":"compaction","status":"completed","boundary":{"messageID":"m3"}}));
-        let compacted = Page::refresh(Some(&loaded), next).unwrap();
+        let compacted = Page::refresh(Some(&loaded), next, None).unwrap();
         assert_eq!(
             compacted
                 .messages
                 .iter()
                 .map(|message| message["id"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["m4", "cmp", "m5"]
+            ["m1", "m3", "m4", "cmp", "m5"]
         );
-        assert!(compacted.before.is_none());
-        assert!(compacted.older(page(&["m0"], None, 1)).is_err());
+        assert_eq!(compacted.before.as_deref(), Some("c1"));
+        let oldest = compacted.older(page(&["m0"], None, 1)).unwrap();
+        assert_eq!(oldest.messages.len(), 6);
+        assert!(oldest.before.is_none());
     }
 }

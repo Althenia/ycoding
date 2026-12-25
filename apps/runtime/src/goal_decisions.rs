@@ -85,6 +85,7 @@ impl Synthesize for GoalAgent {
                 location: session.location.clone(),
                 agents: services.agents.clone(),
                 generate: Arc::new(composed.runner.clone()),
+                decisions: None,
             };
             let goals = goal_agent::Service::new(
                 self.sessions.clone(),

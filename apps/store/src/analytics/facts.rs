@@ -9,6 +9,7 @@ use std::ops::Bound;
 use ycoding_schema::LosslessString;
 
 pub const EVENT: &str = "usage.fact";
+const WITHDRAWN: &str = "usage.withdrawn";
 const MAX_IDENTITY_BYTES: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -327,6 +328,31 @@ fn cursor_key(name: &str) -> Vec<u8> {
 
 fn high_water_key() -> Vec<u8> {
     tuple_key(&[KeyPart::String(&LosslessString::from(EVENT))])
+}
+
+pub(super) fn withdraw(tx: &mut Write<'_>) -> Result<(), Error> {
+    let count = tx
+        .get::<SequenceTable>(&withdrawal_key())?
+        .map_or(0, |row| row.high_water)
+        .checked_add(1)
+        .ok_or(Error::Rejected("usage withdrawal count exhausted"))?;
+    SequenceTable::put(
+        tx,
+        &Sequence {
+            name: LosslessString::from(WITHDRAWN),
+            high_water: count,
+        },
+    )
+}
+
+pub(super) fn withdrawn(snapshot: &Snapshot) -> Result<u64, Error> {
+    Ok(snapshot
+        .get::<SequenceTable>(&withdrawal_key())?
+        .map_or(0, |row| row.high_water.unsigned_abs()))
+}
+
+fn withdrawal_key() -> Vec<u8> {
+    tuple_key(&[KeyPart::String(&LosslessString::from(WITHDRAWN))])
 }
 
 pub fn position(snapshot: &Snapshot, name: &str) -> Result<Position, Error> {

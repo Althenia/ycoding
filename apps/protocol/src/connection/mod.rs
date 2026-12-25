@@ -13,7 +13,7 @@ pub trait EventCapacity {
     fn release(&self, bytes: u64);
 }
 pub const PONG_TIMEOUT_MS: u64 = 5_000;
-pub const RELAY_PONG_TIMEOUT_MS: u64 = 1_500;
+pub const RELAY_PONG_TIMEOUT_MS: u64 = 15_000;
 
 pub use state::{
     Close, Config, Connection, Decision, Direction, EventMetadata, Incoming, Outcome,

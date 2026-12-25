@@ -26,7 +26,7 @@ test("labels every reported subagent fact once, in a stable order", () => {
 
 test("names an unreported cache side or context limit instead of showing zero", () => {
   expect(read(subagentMetrics(undefined, { cacheHitRatio: 1, contextTotal: 10 }))).toEqual([
-    "Step cache: 100% hit · no read count · no write count",
+    "Step cache: 100% hit · read not reported · write not reported",
     "Context: 10 / no limit received",
   ])
 })

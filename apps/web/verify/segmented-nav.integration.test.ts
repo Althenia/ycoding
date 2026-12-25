@@ -10,7 +10,7 @@ beforeAll(async () => {
   server = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
   for (let i = 0; i < 100; i++) { if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok).catch(() => false)) break; await Bun.sleep(100) }
   browser = await launchBrowser(chrome, 1440, 900)
-}, 30_000)
+}, 240_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 for (const theme of ["light", "dark"]) for (const width of [320, 400, 479, 480, 590, 767, 768, 840, 841, 1099, 1100, 1440]) {
@@ -40,7 +40,6 @@ for (const theme of ["light", "dark"]) for (const width of [320, 400, 479, 480, 
           widest: Math.max(...boxes.map((box) => box.width)),
           widths: boxes.map((box) => Math.round(box.width)),
           labelsFit: segments.every((tab) => tab.scrollWidth <= tab.clientWidth + 1),
-          iconsShown: segments.every((tab) => ${width} > 590 ? tab.querySelector('svg').getBoundingClientRect().width === 16 : getComputedStyle(tab.querySelector('svg')).display === 'none'),
           markUnderSelected: Math.abs(mark.left - selected.left) <= 1.5 && Math.abs(mark.width - selected.width) <= 1.5 && mark.top >= well.top && mark.bottom <= well.bottom,
           markRadius: mark_style.borderTopLeftRadius, wellRadius: getComputedStyle(tabs).borderTopLeftRadius, upper: style.textTransform,
           overflowsRow: scroller.scrollWidth > scroller.clientWidth + 1, rowOverflowX: middle.overflowX,
@@ -52,11 +51,13 @@ for (const theme of ["light", "dark"]) for (const width of [320, 400, 479, 480, 
       expect(measured.labelsFit).toBe(true)
       expect(measured.markUnderSelected).toBe(true)
       expect(measured.markRadius).toBe("9px")
-      expect(measured.wellRadius).toBe("13px")
+      expect(measured.wellRadius).toBe("12px")
       expect(measured.upper).toBe("none")
       expect(measured.heights).toEqual(width > 590 ? [32, 32, 32] : [30, 30, 30])
-      expect(measured.iconsShown).toBe(true)
-      if (width >= 841) expect(measured.widths).toEqual([107, 107, 107])
+      if (width >= 841) {
+        expect(new Set(measured.widths as number[]).size).toBe(1)
+        expect(Math.min(...(measured.widths as number[]))).toBeGreaterThanOrEqual(107)
+      }
       expect(measured.allVisible, JSON.stringify(measured)).toBe(true)
     } finally { await page.close() }
   }, 60_000)

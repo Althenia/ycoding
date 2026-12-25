@@ -32,3 +32,10 @@
 .swarm-board__lane-summary:focus-visible { outline:2px solid var(--yc-focus); outline-offset:2px; border-radius:var(--yc-radius-control); }
 .swarm-board__lane[open] > .swarm-board__lane-summary { margin-block-end:var(--yc-space-2); }
 .swarm-board__actions { display:flex; flex-wrap:wrap; gap:var(--yc-space-2); margin-block-start:var(--yc-space-1); }
+.swarm-board__card { display:grid; gap:var(--yc-space-1); inline-size:100%; min-block-size:var(--yc-hit-min); padding:var(--yc-space-3); border:0; border-radius:var(--yc-radius-control); background:var(--yc-plane-selected); color:var(--yc-ink); font:inherit; text-align:start; overflow-wrap:anywhere; }
+.swarm-board__card span, .swarm-board__owner small { color:var(--yc-ink-secondary); font-size:var(--yc-size-xs); }
+.swarm-board__owners { margin:0; padding:0; list-style:none; }
+.swarm-board__owners li + li { border-block-start:var(--yc-border-width) solid var(--yc-line-divider); }
+.swarm-board__owner { display:grid; grid-template-columns:auto minmax(0, 1fr) auto; align-items:center; gap:var(--yc-space-3); inline-size:100%; min-block-size:var(--yc-hit-min); padding-block:var(--yc-space-3); border:0; background:transparent; color:var(--yc-ink); font:inherit; text-align:start; overflow-wrap:anywhere; }
+.swarm-board__owner > span { display:grid; }
+:is(.swarm-board__card, .swarm-board__owner):focus-visible { outline:2px solid var(--yc-focus); outline-offset:-2px; }

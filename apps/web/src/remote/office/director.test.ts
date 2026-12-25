@@ -137,7 +137,7 @@ test("work categories use distinct poses and generic activity stays neutral", ()
   const verificationFrames = verificationDirector.tick(0, false)
   expect(verificationFrames[0]!.pose).toBe("type")
   expect(verificationFrames[4]!.pose).toBe("check")
-  for (const status of ["thinking", "compacting", "attention"] as const) {
+  for (const status of ["thinking", "attention"] as const) {
     const neutral = new OfficeDirector(officeLayout)
     neutral.sync(snapshot([{ ...worker, status, activity: "hold" }]))
     expect(neutral.tick(0, false)[0]!.pose, status).toBe(status === "attention" ? "wave" : "stand")

@@ -30,7 +30,7 @@ export type UnitShell = {
 export type PromptUnit = {
   /** First resident message of the unit; stable across live updates. */
   readonly id: string
-  /** The prompt that opened the unit. A unit cut by the resident window or a compaction has none. */
+  /** The prompt that opened the unit. A unit cut by the resident window has none. */
   readonly promptID?: string
   readonly prompt?: string
   /** The reported attachments of the prompt; images render through the transcript's image boundary. */
@@ -52,7 +52,6 @@ export type PromptUnit = {
   /** The last few outcome tool calls (never exploration), newest last. */
   readonly recent: readonly UnitTool[]
   readonly activity?: string
-  readonly compaction?: "running" | "completed"
   readonly lastAssistantID?: string
 }
 
@@ -165,7 +164,6 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
     const incomplete = status === "failed" || status === "interrupted" || lastAssistant?.error !== undefined
     const times = group.flatMap((message) => "created" in message && typeof message.created === "number" ? [message.created] : [])
     const ended = running ? undefined : Math.max(...assistants.map((message) => message.completed ?? message.created), ...(times.length ? [times.at(-1)!] : []))
-    const compaction = group.findLast((message) => message.kind === "compaction")
     return {
       id: head.id,
       ...(prompt ? { promptID: prompt.id, prompt: prompt.kind === "user" ? recordedPrompt(prompt.text).text : dotSteerDisplay(prompt)?.text ?? "" } : {}),
@@ -191,7 +189,6 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
         ...(part.started !== undefined && part.completed !== undefined && part.completed >= part.started ? { duration: part.completed - part.started } : {}),
       })),
       ...(activity !== undefined ? { activity } : {}),
-      ...(compaction?.kind === "compaction" && (compaction.status === "running" || compaction.status === "completed") ? { compaction: compaction.status } : {}),
     }
   })
 }

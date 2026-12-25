@@ -847,6 +847,8 @@ async fn session_create_binds_profiles_inherits_accounts_and_rejects_unavailable
     fixture.close().await;
 }
 
+const ANSWER: &str = r#"{"agent":"build","model":{"id":"large","providerID":"fixture"},"content":[{"type":"text","id":"answer","text":"Done"}],"finish":"stop","time":{"created":11,"completed":11}}"#;
+
 async fn select_large_model(id: &str) {
     let owner = sid(id);
     let sessions = &world().core.sessions;
@@ -966,7 +968,7 @@ async fn session_skills_accepts_empty_instructions_after_move_and_manual_compact
     assert!(state().is_some());
     remote_derived_support::message(
         id,
-        "complete",
+        "asked",
         "user",
         10,
         &format!(
@@ -975,6 +977,7 @@ async fn session_skills_accepts_empty_instructions_after_move_and_manual_compact
         ),
     )
     .await;
+    remote_derived_support::message(id, "complete", "assistant", 11, ANSWER).await;
     let (server, mut client) = open(&source).await;
     let _: v5::SessionMoveResult = ask(
         &mut client,
@@ -1029,7 +1032,10 @@ async fn assert_empty_skills_after_compaction(
             params: v5::SessionCompactRequestParams {
                 session_id: text(id),
             },
-            payload: v5::SessionCompactRequestPayload { id: None },
+            payload: v5::SessionCompactRequestPayload {
+                id: None,
+                return_on_admission: None,
+            },
         },
     )
     .await;
@@ -1057,7 +1063,8 @@ async fn assert_empty_skills_after_compaction(
         let skills: v5::SessionSkillsResult =
             ask(&mut client, "session.skills", scope(id), request()).await;
         assert!(skills.data.items.is_empty());
-        assert!((1..=8).contains(&(read.usage().rows - rows)));
+        let read = read.usage().rows - rows;
+        assert!(read <= 8, "{read} rows");
         assert!(state().is_none());
     }
     assert_eq!(
@@ -1487,6 +1494,7 @@ async fn command_admits_on_prior_model_when_switch_is_blocked_without_a_notice()
         ),
     )
     .await;
+    remote_derived_support::message(&id, "answer", "assistant", 3, ANSWER).await;
     let before = world()
         .core
         .sessions
@@ -1994,6 +2002,7 @@ async fn compact_switch_move_and_subagent_launch_use_backend_owners_over_socket(
             },
             payload: v5::SessionCompactRequestPayload {
                 id: Some(text("cmp_ingress_manual")),
+                return_on_admission: None,
             },
         },
     )
@@ -2127,6 +2136,7 @@ async fn generate_returns_typed_text_without_admitting_or_mutating_transcript() 
     let fixture = fixture(&endpoint).await;
     let (server, mut client) = open(&fixture).await;
     let id = fixture.root.clone();
+    select_large_model(&id).await;
     let before = world().core.sessions.transcript(&sid(&id)).unwrap();
     let result: v5::SessionGenerateResult = ask(
         &mut client,

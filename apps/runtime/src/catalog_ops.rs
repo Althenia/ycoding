@@ -291,6 +291,14 @@ async fn model_list(
     }
     Ok(v5::ModelListResult {
         location: convert::location_info(&location),
+        configured: catalog
+            .configured_models()
+            .filter(|_| invocation.additions(request.additions))
+            .map(|(provider, id)| v5::ModelConfigured {
+                provider_id: convert::wire(&provider.0),
+                id: convert::wire(id),
+            })
+            .collect(),
         data: v5::ModelListResultData {
             items: models
                 .iter()
@@ -852,6 +860,7 @@ mod tests {
             mcp: None,
             external: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            older_peer: false,
         };
         let result = command_list(
             invocation,

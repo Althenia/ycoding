@@ -224,6 +224,7 @@ async fn world(first: First, decision_reply: bool) -> World {
             models,
             executor,
             flights: Default::default(),
+            feedback: Default::default(),
         },
         store,
         sessions,
@@ -483,6 +484,7 @@ fn a_goal_request_is_attributed_at_entry() {
                     f.sessions.clone(),
                     Arc::new(move |location| {
                         (location == &serving).then(|| goal::Environment {
+                            decisions: None,
                             location: serving.clone(),
                             agents: agents.clone(),
                             generate: generate.clone(),

@@ -15,6 +15,8 @@ test("running execution separates live tasks and shells from waiting and complet
   expect(runningExecution({ ...data, tasks: [task("ses_live", "cancelled", 4)], shells: [{ ...shell, status: "killed" }] })).toEqual({ tasks: [], shells: [], taskNotice: undefined, shellNotice: undefined })
   expect(runningExecution({ ...data, status: "loading", shellStatus: "error", next: "more", shellTruncated: true })).toMatchObject({ taskNotice: "Subagents are loading.", shellNotice: "Running shells are unavailable." })
   expect(runningExecution({ ...data, next: "more", shellTruncated: true })).toMatchObject({ taskNotice: "More subagents may be available.", shellNotice: "More shells may be available." })
+  expect(runningExecution({ ...data, shellTruncated: true, shellRunningTruncated: false }).shellNotice).toBeUndefined()
+  expect(runningExecution({ ...data, shellTruncated: true, shellRunningTruncated: true }).shellNotice).toBe("More shells may be available.")
   for (const state of ["starting", "waiting", "supervising", "cancelling", "completed", "cancelled", "failed", "lost"] as const) {
     expect(runningExecution({ ...data, tasks: [task("ses_live", state, 4)] }).tasks).toEqual([])
   }

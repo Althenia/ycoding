@@ -310,11 +310,14 @@ fn discover(
                 }
                 match path.try_exists() {
                     Ok(true) => discovered.push(path),
-                    Ok(false) if target.starts_with("ycoding.") && path.is_symlink() => {
+                    Ok(false) | Err(_) if target.starts_with("ycoding.") && path.is_symlink() => {
                         discovered.push(path)
                     }
                     Ok(false) => {}
-                    Err(cause) if cause.kind() == std::io::ErrorKind::PermissionDenied => {
+                    Err(cause)
+                        if cause.kind() == std::io::ErrorKind::PermissionDenied
+                            || path.is_symlink() =>
+                    {
                         diagnostics.push(left_out(&path, &format!("It cannot be read: {cause}")));
                     }
                     Err(cause) => return Err(roots::io_error(&path, cause)),

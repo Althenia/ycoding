@@ -1286,9 +1286,11 @@ async fn recovery_default_connector_detects_a_silent_leg_while_local_reads_conti
         Client::connect(Endpoint::explicit(&format!("http://{}", server.address()), None).unwrap())
             .await
             .unwrap();
+    let mut settings = Settings::new(access.clone());
+    settings.link_silence = Duration::from_millis(1_500);
     let connector = Connector::start(
         control.clone(),
-        Settings::new(access.clone()),
+        settings,
         environment,
         Arc::new(standard().unwrap()),
     )
@@ -1342,6 +1344,134 @@ async fn recovery_default_connector_detects_a_silent_leg_while_local_reads_conti
         recovered <= Duration::from_secs(3),
         "silent QMux leg: detected after {detected:?}, first correct read after {recovered:?}"
     );
+}
+
+async fn forward(from: &compio::net::TcpStream, to: &compio::net::TcpStream, held: &AtomicBool) {
+    use compio::io::{AsyncRead, AsyncWriteExt};
+    let (mut from, mut to) = (from, to);
+    let mut buffer = Vec::with_capacity(64 * 1024);
+    loop {
+        let compio::BufResult(read, filled) = from.read(buffer).await;
+        if !matches!(read, Ok(count) if count > 0) {
+            return;
+        }
+        while held.load(Ordering::Acquire) {
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        }
+        let compio::BufResult(written, mut back) = to.write_all(filled).await;
+        if written.is_err() {
+            return;
+        }
+        back.clear();
+        buffer = back;
+    }
+}
+
+#[compio::test]
+async fn recovery_a_short_stall_keeps_the_leg_and_delivers_what_was_asked_meanwhile() {
+    use compio::net::{TcpListener, TcpStream};
+
+    let mut relay = Relay::start(5, false, Budgets::default()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let target = relay.address;
+    let held = Arc::new(AtomicBool::new(false));
+    let gate = held.clone();
+    let mut proxy = ycoding_core::exec::spawn_local(async move {
+        let (agent, _) = listener.accept().await.unwrap();
+        let upstream = TcpStream::connect(target).await.unwrap();
+        futures_util::future::join(
+            forward(&agent, &upstream, &gate),
+            forward(&upstream, &agent, &gate),
+        )
+        .await;
+    });
+    let mut access = minted(&relay, &origin, "device-a", None);
+    Arc::get_mut(&mut access).unwrap().enrolled = origin;
+    let saved = Arc::new(AtomicBool::new(false));
+    let control = Control::load(Arc::new(Saved(saved)), unenrolled()).await;
+    let connector = Connector::start(
+        control.clone(),
+        Settings::new(access),
+        environment(Some(control.clone())),
+        Arc::new(standard().unwrap()),
+    )
+    .unwrap();
+    control.set(true).await.unwrap();
+    let opening = relay.opening().await;
+    wait_state(&control, State::On).await;
+
+    held.store(true, Ordering::Release);
+    let asked = opening
+        .request(
+            operation("workspace.list").operation_id,
+            machine(),
+            v5::WorkspaceListRequest {
+                payload: Default::default(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    ycoding_core::exec::sleep(Duration::from_secs(4)).await;
+    held.store(false, Ordering::Release);
+    let released = Instant::now();
+    relay
+        .matching(opening.generation, |frame| {
+            matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == asked)
+        })
+        .await;
+
+    assert!(released.elapsed() < Duration::from_secs(5));
+    assert_eq!(relay.upgrades(), 1);
+    assert_eq!(control.status().state, State::On);
+    connector.shutdown().await.unwrap();
+    proxy.abort();
+    relay.shutdown().await;
+}
+
+async fn unhurried_connector(relay: &Relay) -> (Control, Connector) {
+    let saved = Arc::new(AtomicBool::new(false));
+    let control = Control::load(Arc::new(Saved(saved)), unenrolled()).await;
+    let mut settings = Settings::new(access(relay, None));
+    settings.reconnect_initial = Duration::from_millis(30);
+    let connector = Connector::start(
+        control.clone(),
+        settings,
+        environment(Some(control.clone())),
+        Arc::new(test_dispatcher()),
+    )
+    .unwrap();
+    control.set(true).await.unwrap();
+    (control, connector)
+}
+
+#[compio::test]
+async fn a_connector_refused_while_the_relay_still_holds_its_lost_leg_is_back_within_seconds() {
+    let mut relay = Relay::start(5, false, Budgets::default()).await;
+    let (control, connector) = unhurried_connector(&relay).await;
+    let first = relay.opening().await;
+    wait_state(&control, State::On).await;
+    first.commands.send(Command::Close(1012)).await.unwrap();
+    for _ in 0..2 {
+        let refused = relay.opening().await;
+        refused.commands.send(Command::Close(4409)).await.unwrap();
+    }
+    relay.opening().await;
+    wait_state(&control, State::On).await;
+    connector.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[compio::test]
+async fn a_second_computer_refused_by_the_relay_stays_held_off() {
+    let mut relay = Relay::start(5, false, Budgets::default()).await;
+    let (_control, connector) = unhurried_connector(&relay).await;
+    let refused = relay.opening().await;
+    refused.commands.send(Command::Close(4409)).await.unwrap();
+    ycoding_core::exec::sleep(Duration::from_secs(5)).await;
+    assert!(relay.openings.try_recv().is_err());
+    connector.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[compio::test]
@@ -2105,6 +2235,7 @@ async fn managed_child_admission_rejects_input_but_preserves_btw_and_owning_scop
                 },
                 payload: v5::SessionCompactRequestPayload {
                     id: Some(text("cmp_connector")),
+                    return_on_admission: None,
                 },
             }
             .encode_to_vec(),

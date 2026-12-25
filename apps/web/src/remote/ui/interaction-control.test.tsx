@@ -185,6 +185,8 @@ test("without a control grant the idle pill asks YCoding in this Session and off
   const html = renderToString(() => <IdleControlPill onSend={async () => true} onClose={() => {}} />)
   expect(html).toContain('placeholder="Ask YCoding…"')
   expect(button(html, "Send to this Session")).toContain("disabled")
+  expect(html).toContain('aria-label="Draw on this page"')
+  expect(html).toContain('aria-label="Talk to YCoding"')
   expect(html).toContain('aria-label="Close Live Control"')
   expect(html).not.toContain("Stop control")
 })

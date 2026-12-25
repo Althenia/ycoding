@@ -97,7 +97,14 @@ fn invalid_input(input: &JsonValue) -> String {
             let JsonValue::Object(question) = question else {
                 continue;
             };
-            if question.get(&"type".into()).is_some_and(|value| !matches!(value, JsonValue::String(value) if matches!(value.as_str(), Some("predicate" | "choice" | "score")))) {return format!("questions[{index}].type: expected \"predicate\", \"choice\", or \"score\"; received an unsupported value (redacted). Minimal valid request: {example}");}
+            if question.get(&"type".into()).is_some_and(|value| {
+                !matches!(value, JsonValue::String(value) if value.as_str().is_some_and(|value| judgment::KINDS.contains(&value)))
+            }) {
+                return format!(
+                    "questions[{index}].type: expected one of {}; received an unsupported value (redacted). Minimal valid request: {example}",
+                    judgment::KINDS.join(", ")
+                );
+            }
             if question
                 .get(&"grade".into())
                 .is_some_and(|grade| !matches!(grade, JsonValue::Bool(_)))

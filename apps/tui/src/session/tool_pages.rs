@@ -6,7 +6,72 @@ use crate::{
 };
 
 impl App {
+    pub(super) fn more_key(&mut self, key: &Key, size: (usize, usize)) -> Option<Action> {
+        if self.more_tools.is_none() && self.id.is_none() {
+            return None;
+        }
+        let leader = self
+            .leader
+            .is_some_and(|at| at.elapsed() <= self.settings.leader_timeout());
+        let toggle = (leader || !matches!(key, Key::Char(_)))
+            && self.keymap.commands(leader, key).as_slice() == ["more_tools"];
+        if let Some(mut page) = self.more_tools.take() {
+            if self.keymap.leader(key) && self.keymap.uses_leader("more_tools") {
+                self.leader = Some(std::time::Instant::now());
+                self.more_tools = Some(page);
+                return Some(Action::None);
+            }
+            self.leader = None;
+            if toggle || matches!(key, Key::Ctrl('c') | Key::CtrlCPress) {
+                return Some(Action::None);
+            }
+            match page.key(self, key, size) {
+                Some(Act::Run(command)) => {
+                    if crate::tool_page::current_tool(self) == Some(command) {
+                        return Some(Action::None);
+                    }
+                    if !crate::palette::route_enabled(self, command) {
+                        self.status("This tool is disabled", true);
+                        return Some(Action::None);
+                    }
+                    crate::history::close_diff(self);
+                    self.modal = Modal::None;
+                    return Some(self.run(command));
+                }
+                Some(Act::Close) => {}
+                _ => self.more_tools = Some(page),
+            }
+            return Some(Action::None);
+        }
+        if !toggle
+            || self
+                .reconnect_overlay_age(std::time::Instant::now())
+                .is_some()
+        {
+            return None;
+        }
+        let eligible = match self.modal {
+            Modal::None => {
+                self.history.diff.is_some()
+                    || (!self.pointer_overlays()
+                        && !crate::find::engaged(self)
+                        && crate::composer::visible(self).is_none())
+            }
+            _ => crate::tool_page::current_tool(self).is_some(),
+        };
+        if !eligible {
+            return None;
+        }
+        self.leader = None;
+        Some(self.open_tool_page(Kind::More))
+    }
+
     pub(super) fn open_tool_page(&mut self, kind: Kind) -> Action {
+        if kind == Kind::More {
+            self.more_tools = Some(Box::new(Page::open(kind)));
+            return Action::None;
+        }
+        self.more_tools = None;
         self.modal = Modal::Tool(Box::new(Page::open(kind)));
         if kind == Kind::Location {
             Action::List
@@ -76,6 +141,10 @@ impl App {
                 self.modal = Modal::Tool(page);
                 Action::Manage(op)
             }
+            Some(Act::VoiceSettings) => {
+                let next = crate::controls::open_page(self, crate::pages::PageId::Voice);
+                self.service(next)
+            }
             Some(Act::EditGoal) => {
                 let next = crate::actions::run(self, Command::GoalSet);
                 self.act(next)
@@ -86,6 +155,12 @@ impl App {
             }
             Some(Act::Tab(tab)) => {
                 page.cursor.tab = tab;
+                self.modal = Modal::Tool(page);
+                Action::None
+            }
+            Some(Act::Turn(turn)) => {
+                page.cursor.turn = turn;
+                page.cursor.expanded = None;
                 self.modal = Modal::Tool(page);
                 Action::None
             }
@@ -139,6 +214,162 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn more_marks_each_open_destination_and_escape_returns_to_it() {
+        let size = (140, 42);
+        for view in [
+            crate::sheet::View::Board,
+            crate::sheet::View::Focus,
+            crate::sheet::View::Timeline,
+        ] {
+            for (index, name) in [
+                "Sessions",
+                "Projects",
+                "Activity",
+                "Running",
+                "Review",
+                "Changes",
+                "Context",
+                "Usage",
+                "Settings",
+                "Artifacts",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut app = app();
+                app.online = true;
+                app.fresh = true;
+                app.presentation_time = Some(123_000);
+                app.sheets.view = view;
+                app.transcript.info = serde_json::json!({"id":"ses_test","title":"Working"});
+                app.draft.insert("keep this draft");
+                app.edit(Key::Function(10, false), size);
+                assert!(shown(&app).contains("Artifacts"));
+                for _ in 0..index {
+                    app.edit(Key::Down, size);
+                }
+                app.edit(Key::Enter, size);
+                let entered = shown(&app);
+                app.edit(Key::Function(10, false), size);
+                let reopened = shown(&app);
+                assert!(
+                    reopened.contains(&format!("{name} ✓")),
+                    "{view:?}: {name}\n{reopened}"
+                );
+                app.edit(Key::Escape, size);
+                assert_eq!(shown(&app), entered, "{view:?}: {name}");
+                assert_eq!(app.draft.text(), "keep this draft");
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_more_above_a_page_switches_to_another_destination_without_editing_the_draft() {
+        let mut app = app();
+        let size = (140, 42);
+        app.online = true;
+        app.fresh = true;
+        app.draft.insert("keep this draft");
+        app.run(Command::Sessions);
+        app.edit(Key::Function(10, false), size);
+        let menu = shown(&app);
+        assert!(menu.contains("Sessions ✓"), "{menu}");
+        let (row, line) = menu
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("Artifacts"))
+            .unwrap();
+        let col = crate::terminal::cell_width(&line[..line.find("Artifacts").unwrap()]);
+        app.edit(Key::MouseDown { row, col }, size);
+        app.edit(Key::Click { row, col }, size);
+        assert!(shown(&app).contains("Conversation artifacts"));
+        assert_eq!(app.draft.text(), "keep this draft");
+    }
+
+    #[test]
+    fn voice_popup_shows_the_selected_voice_and_persona_and_opens_audio_settings() {
+        let mut app = app();
+        app.online = true;
+        app.capabilities = crate::meeting::Capabilities::from_value(serde_json::json!({
+            "voice_enabled":true, "voice_configured":true, "voice_provider":"openai"
+        }));
+        app.voice.sync_capabilities(&app.capabilities);
+        app.voice.set_preferences(crate::voice::VoicePreferences {
+            persona: crate::voice::VoicePreferences::default().persona.cycle(),
+            voice: Some("meridian".into()),
+            ..crate::voice::VoicePreferences::default()
+        });
+        app.open_tool_page(Kind::VoiceMenu);
+        let menu = shown(&app);
+        for word in [
+            "Voice meridian",
+            "Persona Guide",
+            "Start voice conversation",
+            "Voice & audio",
+        ] {
+            assert!(menu.contains(word), "{word}: {menu}");
+        }
+        assert!(!menu.contains("Start a meeting"));
+        let (row, line) = menu
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("Voice & audio"))
+            .unwrap();
+        let col = crate::terminal::cell_width(&line[..line.find("Voice & audio").unwrap()]);
+        app.edit(Key::Click { row, col }, (140, 42));
+        let audio = shown(&app);
+        assert!(
+            audio.contains("Voice route and preview") && audio.contains("Current voice"),
+            "{audio}"
+        );
+        assert!(!app.voice.is_active());
+    }
+
+    #[test]
+    fn waveform_opens_current_voice_without_changing_meeting_defaults_or_the_session() {
+        let size = (140, 42);
+        for (loaded, ready) in [(false, false), (true, false), (true, true)] {
+            let mut app = app();
+            app.online = true;
+            app.fresh = true;
+            app.draft.insert("keep this draft");
+            app.capabilities.loaded = loaded;
+            app.capabilities.meeting_enabled = ready;
+            app.capabilities.meeting_configured = ready;
+            app.open_tool_page(Kind::MeetingMenu);
+            let menu = shown(&app);
+            assert_eq!(menu.matches("Voice & audio").count(), 1, "{menu}");
+            assert_eq!(menu.contains("Start a meeting"), ready, "{menu}");
+            assert!(menu.contains("Live Control"), "{menu}");
+            let (row, line) = menu
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.contains("Voice & audio"))
+                .unwrap();
+            let col = crate::terminal::cell_width(&line[..line.find("Voice & audio").unwrap()]);
+            app.edit(Key::MouseDown { row, col }, size);
+            app.edit(Key::Click { row, col }, size);
+            let audio = shown(&app);
+            assert!(
+                audio.contains("Current voice") && audio.contains("Voice route and preview"),
+                "{audio}"
+            );
+            assert!(!audio.contains("Recording defaults"));
+            assert!(!app.voice.is_active());
+            app.edit(Key::Escape, size);
+            app.run(Command::MeetingDefaults);
+            let defaults = shown(&app);
+            assert!(
+                defaults.contains("Recording defaults") && defaults.contains("Audio source"),
+                "{defaults}"
+            );
+            assert!(!defaults.contains("Current voice"));
+            assert_eq!(app.id.as_deref(), Some("ses_test"));
+            assert_eq!(app.draft.text(), "keep this draft");
+        }
     }
 
     #[test]
@@ -269,11 +500,113 @@ mod tests {
         assert!(page.contains("Recalls could not be read"), "{page}");
         assert!(!page.contains("0 recalls"), "{page}");
 
+        let mut chat = recall_page();
+        chat.modal = crate::session::Modal::None;
+        chat.recall_read(Err(std::io::Error::other("page refused")));
+        let page = shown(&chat);
+        assert!(!page.contains("page refused"), "{page}");
+        chat.open_tool_page(Kind::Recall);
+        let page = shown(&chat);
+        assert!(page.contains("Recalls could not be read"), "{page}");
+
         let mut partial = recall_page();
         partial.recall_read(Ok(crate::recall::Recall::with_gaps(false, true)));
         let page = shown(&partial);
         assert!(page.contains("Recalls could not be read"), "{page}");
         assert!(!page.contains("0 recalls"), "{page}");
+    }
+
+    fn page_keys(app: &App) -> Vec<String> {
+        let Modal::Tool(page) = &app.modal else {
+            panic!("expected the recall page");
+        };
+        crate::recall::listing(app, &page.cursor.turn)
+            .entries
+            .iter()
+            .map(|(entry, _)| entry["data"]["key"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn press(app: &mut App, button: usize) {
+        app.edit(Key::Home, (140, 42));
+        for _ in 0..button {
+            app.edit(Key::Right, (140, 42));
+        }
+        app.edit(Key::Enter, (140, 42));
+    }
+
+    #[test]
+    fn the_recall_page_of_a_long_session_reaches_every_entry_from_either_end() {
+        const OLDEST: usize = 0;
+        const OLDER: usize = 1;
+        const NEWER: usize = 2;
+        const NEWEST: usize = 3;
+        let long = |count: usize| {
+            (0..count).map(|index| {
+                let mut row = receipt();
+                row["id"] = serde_json::json!(format!("evt_{index:04}"));
+                row["created"] = serde_json::json!(index + 2);
+                row["data"]["key"] = serde_json::json!(format!("k{index}"));
+                row["data"]["items"][0]["id"] = serde_json::json!(format!("facts/{index}"));
+                row
+            })
+        };
+        let keys = |range: std::ops::Range<usize>| {
+            range.map(|index| format!("k{index}")).collect::<Vec<_>>()
+        };
+        let mut app = recall_page();
+        for row in long(650) {
+            app.recall.event(&row);
+        }
+        app.recall.finished = true;
+        assert_eq!(page_keys(&app), keys(450..650));
+        let page = shown(&app);
+        assert!(page.contains("200 recalls on this page · newest"), "{page}");
+        assert!(
+            !page.contains("Older recalls are not listed here."),
+            "{page}"
+        );
+
+        press(&mut app, OLDEST);
+        assert_eq!(page_keys(&app), keys(0..200));
+        let page = shown(&app);
+        assert!(
+            page.contains("oldest") && page.contains("facts/0"),
+            "{page}"
+        );
+        let mut walked = page_keys(&app);
+        for _ in 0..3 {
+            press(&mut app, NEWER);
+            walked.extend(page_keys(&app));
+        }
+        assert_eq!(walked, keys(0..650));
+
+        press(&mut app, NEWEST);
+        let mut walked = page_keys(&app);
+        for _ in 0..3 {
+            press(&mut app, OLDER);
+            walked.splice(0..0, page_keys(&app));
+        }
+        assert_eq!(walked, keys(0..650));
+        assert_eq!(page_keys(&app), keys(0..50));
+
+        press(&mut app, NEWEST);
+        press(&mut app, OLDER);
+        assert_eq!(page_keys(&app), keys(250..450));
+        app.recall = crate::recall::Recall::with_gaps(false, false);
+        for row in long(650) {
+            app.recall.event(&row);
+        }
+        assert_eq!(page_keys(&app), keys(250..450));
+        app.recall.event(&long(651).next_back().unwrap());
+        assert_eq!(page_keys(&app), keys(250..450));
+
+        app.recall.older_left_out = true;
+        let page = shown(&app);
+        assert!(
+            page.contains("Older recalls are not listed here."),
+            "{page}"
+        );
     }
 
     #[test]

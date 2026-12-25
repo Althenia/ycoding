@@ -25,9 +25,10 @@ const EAGER_PARENT: &str = "ses_eager_parent";
 const QUIET_CHILD: &str = "ses_quiet_child";
 const QUIET_PARENT: &str = "ses_quiet_parent";
 const EAGER_CHILD: &str = "ses_eager_child";
+const WAITING_CHILD: &str = "ses_waiting_child";
 
 #[test]
-fn subagent_report_auto_answers_by_the_asking_childs_own_toggle_not_its_parents() {
+fn subagent_report_auto_answers_by_the_childs_own_or_an_inherited_toggle() {
     production_owner::run(|host| {
         Box::pin(async move {
             timeout(Duration::from_secs(60), flow(host)).await.unwrap();
@@ -70,6 +71,7 @@ async fn flow(host: &production_owner::Host) {
         (QUIET_CHILD, &quiet, Some(EAGER_PARENT)),
         (QUIET_PARENT, &quiet, None),
         (EAGER_CHILD, &eager, Some(QUIET_PARENT)),
+        (WAITING_CHILD, &quiet, Some(QUIET_PARENT)),
     ]
     .map(|(id, directory, parent)| (id, text(directory), parent));
     let projects = [("prj_eager", text(&eager)), ("prj_quiet", text(&quiet))];
@@ -181,7 +183,7 @@ async fn flow(host: &production_owner::Host) {
     core.execution
         .jobs()
         .start(StartInput {
-            id: Some(QUIET_CHILD.into()),
+            id: Some(WAITING_CHILD.into()),
             kind: "subagent".into(),
             title: None,
             metadata: None,
@@ -191,16 +193,28 @@ async fn flow(host: &production_owner::Host) {
 
     report(
         &core,
+        WAITING_CHILD,
+        "Which branch should the waiting child use?",
+    )
+    .await;
+    assert!(
+        question_pending(&store, WAITING_CHILD),
+        "a child without auto-answer on itself or an ancestor must ask its parent"
+    );
+    assert!(!parent_answer_admitted(&store, WAITING_CHILD));
+    assert!(core.execution.jobs().cancel(WAITING_CHILD).await.is_some());
+
+    report(
+        &core,
         QUIET_CHILD,
         "Which branch should the quiet child use?",
     )
     .await;
     assert!(
-        question_pending(&store, QUIET_CHILD),
-        "a child without its own auto-answer toggle must ask its parent even when the parent enables auto-answer"
+        !question_pending(&store, QUIET_CHILD),
+        "a child inherits its parent's auto-answer toggle"
     );
-    assert!(!parent_answer_admitted(&store, QUIET_CHILD));
-    assert!(core.execution.jobs().cancel(QUIET_CHILD).await.is_some());
+    assert!(parent_answer_admitted(&store, QUIET_CHILD));
 
     report(
         &core,

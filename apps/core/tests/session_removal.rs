@@ -290,3 +290,58 @@ async fn a_retention_purge_that_drops_the_event_history_still_rejects_late_event
     assert!(is_tombstoned(&late), "{late:?}");
     assert!(sessions.get(&id("ses_one")).unwrap().is_none());
 }
+
+#[compio::test]
+async fn a_message_of_a_removed_session_is_refused_while_its_row_still_waits_to_be_purged() {
+    use ycoding_schema::session_message;
+    use ycoding_store::session::{Message, MessageTable};
+    let store = support::store();
+    let sessions = Service::new(store.client());
+    let last = session_message::Id::new("msg_purge_11").unwrap();
+    for seq in 1..=11 {
+        store
+            .submit(move |tx| {
+                MessageTable::insert(
+                    tx,
+                    &Message {
+                        id: format!("msg_purge_{seq}").as_str().into(),
+                        session_id: "ses_one".into(),
+                        type_: "user".into(),
+                        seq: 1_000 + seq,
+                        time_created: seq,
+                        time_updated: seq,
+                        data: parse_json(&format!(
+                            r#"{{"text":"{}","time":{{"created":{seq}}}}}"#,
+                            "x".repeat(1024 * 1024)
+                        ))
+                        .unwrap(),
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    assert!(sessions.get(&id("ses_one")).unwrap().is_some());
+    assert!(
+        sessions
+            .read_message(&id("ses_one"), &last, |row, _| row.into_info())
+            .unwrap()
+            .is_some()
+    );
+
+    sessions.remove(&id("ses_one")).await.unwrap();
+
+    assert!(sessions.message(&last).unwrap().is_some());
+    assert!(matches!(
+        sessions.read_message(&id("ses_one"), &last, |row, _| row.into_info()),
+        Err(ycoding_store::Error::Domain {
+            kind: "not_found",
+            ..
+        })
+    ));
+    assert!(matches!(
+        sessions.read_message(&id("ses_two"), &last, |row, _| row.into_info()),
+        Ok(None)
+    ));
+}

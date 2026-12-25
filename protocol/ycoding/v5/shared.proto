@@ -304,6 +304,8 @@ message ProviderRequest_Summary {
   optional ProviderRequest_Timing latestTiming = 12;
   optional ProviderRequest_Summary_scope scope = 13;
   optional ProviderRequest_CostCoverage costCoverage = 14;
+  optional bool cacheWriteReported = 15;
+  optional double cacheReportedInput = 16;
 }
 
 message ProviderRequest_Summary_models {
@@ -317,6 +319,8 @@ message ProviderRequest_ModelSpend {
   optional bool cacheReadReported = 4;
   optional double cost = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.ModelSpend" }];
   optional ProviderRequest_ModelSpend_costProvenance costProvenance = 6;
+  optional bool cacheWriteReported = 7;
+  optional double cacheReportedInput = 8;
 }
 
 message TokenUsage_Info {
@@ -385,6 +389,9 @@ message ProviderRequest_ReportRow {
   optional double concurrency = 17 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.ReportRow" }];
   optional ProviderRequest_TaskDuration duration = 19;
   optional ProviderRequest_TaskOwner owner = 20;
+  optional ProviderRequest_ReportMetrics inclusive = 21;
+  optional bool cacheWriteReported = 22;
+  optional double cacheReportedInput = 23;
 }
 
 message ProviderRequest_TaskDuration {
@@ -495,6 +502,8 @@ message ProviderRequest_ReportMetrics {
   optional ProviderRequest_ReportMetrics_costProvenance costProvenance = 8;
   optional bool cacheReadReported = 9;
   optional ProviderRequest_Outcomes outcomes = 11;
+  optional bool cacheWriteReported = 13;
+  optional double cacheReportedInput = 14;
 }
 
 message SessionUsageReportQuery {

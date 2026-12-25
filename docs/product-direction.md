@@ -115,7 +115,7 @@ The hidden decision agent serves explicit agent-invoked advisory judgments and t
 
 ### 8. Documentation and distribution
 
-YCoding packages the CLI and Desktop app for Apple Silicon (`darwin-arm64`) and, from 0.4.6, the terminal, runtime and Chrome host for Linux x64 (`linux-x64`), [built on the Mac](./releases/README.md) and added to the same release. The [release workflow](./releases/README.md) publishes both archives with the same signed runtime and one checksum manifest in a single GitHub release. Desktop, the CLI and the web client share one version and changelog. The combined release verifies the web build and deploys it only when the repository opts in.
+YCoding packages the CLI and Desktop app for Apple Silicon (`darwin-arm64`). The separate [Ubuntu pre-release](./ubuntu.md) `0.4.3-alpha.2` contains the terminal, runtime and Chrome host for Linux x64 (`linux-x64`), built locally. It does not deploy the hosted web app. The [release workflow](./releases/README.md) publishes both archives with the same signed runtime and one checksum manifest in a single GitHub release. Desktop, the CLI and the web client share one version and changelog. The combined release verifies the web build and deploys it only when the repository opts in.
 
 The public web build publishes a landing page, curated user documentation, a changelog, the generated configuration JSON Schema, an example `ycoding.jsonc`, and the shell installer. Public content contains usage, configuration, and troubleshooting guidance, not engineering architecture, internal infrastructure, database schemas, or implementation plans.
 

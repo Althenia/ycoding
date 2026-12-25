@@ -428,7 +428,8 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let root = app.transcript.info["parentID"].is_null();
     let closing = (!app.transcript.running)
         .then(|| {
-            resident
+            app.transcript
+                .newest()
                 .iter()
                 .rev()
                 .find(|message| message["type"] == "assistant")
@@ -471,7 +472,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let mut measured_bytes = 0;
     let mut result = TranscriptLayout {
         first: start,
-        at_end: end == count,
+        at_end: end == count && !app.transcript.away(),
         len: 0,
         blocks: Vec::with_capacity(messages.len() + 1),
         needs_prompt_gap: false,
@@ -492,7 +493,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         Some("Earlier loaded history available")
     } else if app.transcript.before.is_some() {
         Some("Load older history")
-    } else if app.transcript.checkpoint || !app.transcript.loaded_older() {
+    } else if !app.transcript.loaded_older() {
         None
     } else {
         Some("Beginning of history")
@@ -544,8 +545,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             )
         });
         let cached = cache.messages.get(id).filter(|entry| {
-            message["type"] != "compaction"
-                && entry.message.as_ref() == message
+            entry.message.as_ref() == message
                 && entry.closing == closing
                 && entry.time == time
                 && entry.receipt == receipt
@@ -1024,11 +1024,14 @@ fn spaced(left: &str, right: &str, width: usize) -> String {
     format!("{left}{}{right}", " ".repeat(gap))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shell_frame(
     shell: &crate::shell::Shell,
+    project: &str,
     text: &str,
     notice: &str,
     back: usize,
+    keys: &crate::keymap::Keymap,
     size: (usize, usize),
     now: u64,
 ) -> Frame {
@@ -1042,12 +1045,15 @@ fn shell_frame(
         pid.as_ref()
             .map_or(String::new(), |pid| format!(" · {pid}"))
     );
+    let state = shell.state();
+    let status = if state == shell.status() || elapsed.is_empty() {
+        format!("{state} {elapsed}").trim_end().to_owned()
+    } else {
+        format!("{state} · {elapsed}")
+    };
     let mut lines = vec![
         Line::new("", Ink::Normal),
-        Line::new(
-            spaced(&title, &format!("{} {elapsed}", shell.status()), width),
-            Ink::Mint,
-        ),
+        Line::new(spaced(&title, &status, width), Ink::Mint),
         Line::new("", Ink::Normal),
         Line::new(shell.command(), Ink::Primary),
     ];
@@ -1105,12 +1111,23 @@ fn shell_frame(
         lines.push(Line::new(
             cells([
                 &shell.label,
-                shell.status(),
+                &state,
                 &format!("{elapsed} ago"),
                 field(&shell.info, "file").unwrap_or_default(),
             ]),
             Ink::Composer,
         ));
+        if let Some(directory) = field(&shell.info, "cwd") {
+            lines.push(Line::new("", Ink::Composer));
+            lines.push(Line::new(
+                cells(["Session", "Directory", "Project", "Machine"]),
+                Ink::Composer,
+            ));
+            lines.push(Line::new(
+                cells([&shell.session, directory, project, "This machine"]),
+                Ink::Composer,
+            ));
+        }
         lines.resize_with(footer, || Line::new("", Ink::Composer));
     }
     lines.push(Line::new("", Ink::Normal));
@@ -1119,18 +1136,23 @@ fn shell_frame(
         .flatten()
         .collect::<Vec<_>>()
         .join("  ");
-    lines.push(Line::new(
-        spaced(
-            &left,
-            if shell.status() == "running" {
-                "⌃x k kill · Esc back"
-            } else {
-                "End latest · Esc back"
-            },
-            width,
-        ),
-        Ink::Subdued,
-    ));
+    let leading = if shell.status() == "running" {
+        Some(keys.shell_kill_hint())
+            .filter(|key| !key.is_empty())
+            .map(|key| format!("{key} kill"))
+    } else {
+        Some("x remove · End latest".into())
+    };
+    let back_key = keys.shell_back_hint();
+    let right = [
+        leading,
+        (!back_key.is_empty()).then(|| format!("{back_key} back")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    lines.push(Line::new(spaced(&left, &right, width), Ink::Subdued));
     lines.push(Line::new("", Ink::Normal));
     lines.truncate(height);
     for line in &mut lines {
@@ -1138,6 +1160,16 @@ fn shell_frame(
             "{pad}{}",
             terminal::trim_cells(&terminal::safe(&line.text), width)
         );
+    }
+    if shell.tone() != crate::chrome::SUCCESS
+        && let Some(row) = lines.get_mut(1)
+        && let Some(head) = row.text.strip_suffix(&status)
+    {
+        let style = |color| crate::dialog::style(color, crate::chrome::BACKGROUND, false);
+        row.spans = vec![
+            (style(crate::chrome::SUCCESS), head.to_owned()),
+            (style(shell.tone()), status),
+        ];
     }
     Frame {
         width: size.0,
@@ -1659,6 +1691,11 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
             hint,
         );
     }
+    if reconnect.is_none()
+        && let Some(page) = &app.more_tools
+    {
+        crate::tool_page::popup(app, page, &mut frame);
+    }
     if crate::system::mode(app) == "light" {
         crate::theme::apply_light(&mut frame, crate::history::theme(app));
     } else {
@@ -1698,7 +1735,14 @@ fn steering_notice(app: &App) -> Option<String> {
         .find_map(|item| field(&item["data"], "text"))
         .map(|text| {
             let line = terminal::safe(text).replace('\n', " ");
-            format!("Steering the running turn · {line}")
+            let state = if app.transcript.waiting_for_space() {
+                "Waiting: the disk is full"
+            } else if app.transcript.running {
+                "Steering the running turn"
+            } else {
+                "Waiting to be sent"
+            };
+            format!("{state} · {line}")
         })
 }
 
@@ -2001,18 +2045,37 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
             "↑↓ select · Enter inspect · r refresh · Esc back",
         ),
         Modal::Shells(selected) => (
-            "Shells",
+            match (app.shell_filter, app.shell_coverage) {
+                (crate::shell::Filter::Running, _) => "Shells · running",
+                (crate::shell::Filter::Ended, _) => "Shells · ended",
+                (_, crate::shell::Coverage::Partial) => "Shells · list is partial",
+                (_, crate::shell::Coverage::History) => "Shells · older commands not shown",
+                (_, crate::shell::Coverage::Unread) => "Shells · not reported",
+                (_, crate::shell::Coverage::Complete) => "Shells",
+            },
             app.shells
                 .iter()
-                .map(|s| format!("{} · {} · {}", s.owner, s.command(), s.status()))
+                .filter(|shell| app.shell_filter.shows(shell))
+                .map(|s| {
+                    s.row(
+                        app.presentation_time(),
+                        crate::dialog::compact_geometry(size)
+                            .2
+                            .saturating_sub(crate::dialog::INSET_RIGHT + 7),
+                    )
+                })
                 .collect(),
             selected,
             if app.shell_notice.is_empty() {
-                "No shell commands"
+                if app.shell_coverage == crate::shell::Coverage::Complete {
+                    "No shell commands"
+                } else {
+                    "Commands not reported"
+                }
             } else {
                 &app.shell_notice
             },
-            "↑↓ select · Enter view output · r retry · Esc back",
+            "↑↓ select · Enter view output · Esc back",
         ),
         Modal::Changes {
             selected,
@@ -2167,8 +2230,18 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
         .into_iter()
         .map(crate::dialog::CompactOption::from)
         .collect();
-    let mut compact =
-        crate::dialog::compact_panel(title, &options, selected, empty, &[footer.into()], size);
+    let mut footer = vec![footer.to_owned()];
+    if matches!(app.modal, Modal::Shells(_)) {
+        footer.push(format!(
+            "f show {} · x stop or remove · u undo · r retry",
+            app.shell_filter.next().word()
+        ));
+    }
+    if matches!(app.modal, Modal::Shells(_)) && !options.is_empty() && !app.shell_notice.is_empty()
+    {
+        footer.splice(0..0, crate::dialog::compact_notice(&app.shell_notice, size));
+    }
+    let mut compact = crate::dialog::compact_panel(title, &options, selected, empty, &footer, size);
     if matches!(app.modal, Modal::Pending(_)) {
         compact.panel = compact.panel.paged(size);
     }
@@ -2432,11 +2505,13 @@ fn pending_edit_panel(app: &App, size: (usize, usize)) -> Option<crate::dialog::
 fn page_name(app: &App) -> Option<&'static str> {
     use crate::services::Dialog;
     Some(match &app.modal {
+        Modal::Meeting if app.meeting.home() => "Meetings",
         Modal::Mcp(_) => "MCP",
         Modal::SessionMemory(_) => "Memory",
         Modal::Service(dialog) => match dialog.as_ref() {
             Dialog::Settings { .. } => "Settings",
-            Dialog::Status(_) | Dialog::Monitor(_) | Dialog::Debug { .. } => "System",
+            Dialog::Status(_) | Dialog::Debug { .. } => "System",
+            Dialog::Monitor(_) => return None,
             Dialog::States(_) | Dialog::Examples(_) => "Component states",
             Dialog::Plugins(_) => "Plugins",
             Dialog::Dots(_) => "Dots",
@@ -2844,7 +2919,12 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 } else {
                     &Value::Null
                 };
-                rows.push(format!("{label:23} {}", number(value)));
+                let value = if reported.is_some() && value.as_u64().is_none() {
+                    "not reported".to_owned()
+                } else {
+                    number(value)
+                };
+                rows.push(format!("{label:23} {value}"));
             }
             for kind in ["user", "assistant"] {
                 let count = app
@@ -2880,12 +2960,42 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 );
                 rows.push(format!("{label:23} {age}"));
             }
-            let lines = crate::context_page::lines(app, page, rows, width, height);
-            return Frame {
-                width,
-                lines,
-                cursor: None,
-            };
+            if size.0 < crate::context_page::SIDE_FROM {
+                let lines = crate::context_page::lines(app, page, rows, size.0, height);
+                return Frame {
+                    width: size.0,
+                    lines,
+                    cursor: None,
+                };
+            }
+            let side = crate::context_page::SIDE_WIDTH;
+            let body = crate::context_page::side_rows(size.1);
+            let top = crate::atelier::bar_rows(size.1);
+            let mut frame = frame_for(app, &Modal::None, size);
+            let left = frame_for(app, &Modal::None, (size.0 - side, size.1));
+            let panel = crate::context_page::lines(app, page, rows, side, body);
+            for at in 0..body {
+                let row = top + at;
+                let (Some(target), Some(beside)) = (frame.lines.get_mut(row), left.lines.get(row))
+                else {
+                    break;
+                };
+                let mut cells = terminal::cells(beside, size.0 - side);
+                cells.extend(panel.get(at).map_or_else(
+                    || terminal::cells(&crate::chrome::empty(side), side),
+                    |line| terminal::cells(line, side),
+                ));
+                *target = crate::chrome::line(
+                    cells
+                        .into_iter()
+                        .filter(|(_, text)| !text.is_empty())
+                        .collect(),
+                    size.0,
+                    crate::chrome::BACKGROUND,
+                );
+            }
+            frame.cursor = None;
+            return frame;
         }
         Modal::None => {
             let composer_rows = ((height.saturating_sub(3)) / 3).clamp(1, 5).min(body);
@@ -3065,7 +3175,16 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         Modal::ShellOutput {
             shell, text, back, ..
         } => {
-            return shell_frame(shell, text, &app.shell_notice, *back, size, now);
+            return shell_frame(
+                shell,
+                &shell.project(&app.transcript.info),
+                text,
+                &app.shell_notice,
+                *back,
+                &app.keymap,
+                size,
+                now,
+            );
         }
         Modal::Changes { selected, detail } => {
             if let Some(group) =
@@ -3137,12 +3256,6 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 }
             }
             Modal::Models { .. } => "Type to filter · ↑↓ select · Enter choose · Esc close",
-            Modal::ShellOutput { shell, .. } if shell.status() == "running" => {
-                "↑↓ scroll · Ctrl+X k kill · r retry · Esc back"
-            }
-            Modal::ShellOutput { .. } => {
-                "↑↓ scroll · PgUp/PgDn page · End latest · r retry · Esc back"
-            }
             Modal::Changes {
                 detail: Some(_), ..
             } => "↑↓ scroll · Home/End jump · Ctrl+R retry · Esc back",
@@ -3174,6 +3287,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Undo(_)
             | Modal::Answer(_)
             | Modal::Shells(_)
+            | Modal::ShellOutput { .. }
             | Modal::Changes { .. }
             | Modal::Decisions(_)
             | Modal::Pending(_)
@@ -3186,13 +3300,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             Modal::Context(_) => "↑↓ select · Enter expand · ←→ turn · Esc back",
             Modal::DecisionHistory(_) => crate::decision_history::FOOTER,
         };
-        let history = if app.transcript.checkpoint {
-            Some("History checkpoint")
-        } else if normal_history_start(app) {
-            Some("Beginning of history")
-        } else {
-            None
-        };
+        let history = normal_history_start(app).then_some("Beginning of history");
         let footer = if width >= 84 && matches!(modal, Modal::None) {
             history.map_or_else(|| footer.into(), |state| format!("{footer} · {state}"))
         } else {
@@ -3688,7 +3796,12 @@ impl SessionGeometry {
         };
         let panel_rows = picker.len();
         let live_rows = if dock.is_none() && app.sheets.view == crate::sheet::View::Focus {
-            let rows = crate::live::rows(app, main);
+            let mut rows = if height >= 24 {
+                crate::live::summary_rows(app, main)
+            } else {
+                Vec::new()
+            };
+            rows.extend(crate::live::rows(app, main));
             let count = if panel_rows == 0 { rows.len() } else { 0 };
             picker.extend(rows);
             count
@@ -4977,7 +5090,7 @@ mod tests {
             actual
                 .lines
                 .iter()
-                .any(|line| line.text.contains("Press Ctrl+C again to exit"))
+                .any(|line| line.text.contains("Press Ctrl+C again to quit"))
         );
         assert!(
             actual
@@ -4990,7 +5103,7 @@ mod tests {
             frame(&app, size)
                 .lines
                 .iter()
-                .all(|line| !line.text.contains("Press Ctrl+C again to exit"))
+                .all(|line| !line.text.contains("Press Ctrl+C again to quit"))
         );
     }
 
@@ -5519,12 +5632,12 @@ mod tests {
             json!({"id":"prompt","type":"user","text":"hello","time":{"created":1,"consumed":1}}),
             json!({"id":"tool","type":"assistant","time":{"created":3},"content":[{"type":"tool","id":"t","name":"skill","state":{"status":"completed","input":{"id":"rust-developer"}}}]}),
         ];
-        app.recall.event(&json!({"id":"recall","type":"session.recall.recorded","created":2,"data":{"key":"recall","trigger":"prompt","methods":["bm25"],"outcome":"restored","items":[{"kind":"memory","id":"guide","stage":"restored","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
+        app.recall.event(&json!({"id":"recall","type":"session.recall.recorded","created":2,"data":{"key":"recall","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
         let layout = transcript(&app, 90);
         let lines = layout.visible(0, layout.len).collect::<Vec<_>>();
         let row = lines
             .iter()
-            .position(|line| line.text.contains("Restored 1 memory"))
+            .position(|line| line.text.contains("Recalled 1 memory"))
             .unwrap();
         assert!(lines[row - 2].text.trim().is_empty());
         assert!(lines[row - 1].text.contains('─'));
@@ -5838,7 +5951,7 @@ mod tests {
     }
 
     #[test]
-    fn scrolled_snapshot_window_moves_to_loaded_history_when_anchor_ages_out() {
+    fn a_newer_snapshot_window_leaves_the_reader_on_the_row_they_scrolled_to() {
         let mut app = App::new(
             ycoding_client::Location {
                 directory: "/synthetic".into(),
@@ -5864,12 +5977,12 @@ mod tests {
         app.transcript
             .latest("ses_test", "epoch", page(120, 20))
             .unwrap();
-        assert!(app.transcript.find("msg_0").is_none());
+        assert_eq!(app.transcript.anchor.as_ref().unwrap().id, "msg_0");
         assert!(
             frame(&app, size)
                 .lines
                 .iter()
-                .any(|line| line.text.contains("User message 20"))
+                .any(|line| line.text.contains("User message 0"))
         );
         assert!(scroll(&mut app, size, true, Some(3)));
     }
@@ -6046,7 +6159,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn docked_rail_draws_aligned_through_recall_and_compaction_rows() {
+    fn docked_rail_draws_aligned_through_recall_rows() {
         let mut app = App::new(
             ycoding_client::Location {
                 directory: "/synthetic".into(),
@@ -6062,7 +6175,6 @@ mod tests {
         app.transcript.info = json!({"id":"ses_test","title":"Synthetic session"});
         app.transcript.messages = vec![
             json!({"id":"msg_user","type":"user","text":"Inspect the transcript","time":{"created":1,"consumed":1}}),
-            json!({"id":"msg_compaction","type":"compaction","jobID":"cmp_1","trigger":"manual","status":"completed","metrics":{"excludedMessages":12,"inputTokens":1200,"retainedTokens":300},"time":{"created":5,"completed":6}}),
         ];
         for (id, created, outcome, item) in [
             ("first", 2, "injected", "parser".to_owned()),
@@ -6075,10 +6187,15 @@ mod tests {
             .map(|i| json!({"content":format!("Task {i}"),"status":"pending"}))
             .collect();
         let frame = frame(&app, size);
-        for text in ["Recalled", "Restored", "long-notice", "compacted"] {
-            assert!(
+        for (text, shown) in [
+            ("Recalled", true),
+            ("long-notice", true),
+            ("Restored", false),
+        ] {
+            assert_eq!(
                 frame.lines.iter().any(|line| line.text.contains(text)),
-                "missing {text}"
+                shown,
+                "{text}"
             );
         }
         let header = session_header_rows(&app, size.1);
@@ -6092,10 +6209,11 @@ mod tests {
         output.extend(crate::ui::ansi(&frame));
         let mut screen = vt100::Parser::new(size.1 as u16, size.0 as u16, 0);
         screen.process(&output);
-        for (row, _) in
-            frame.lines.iter().enumerate().filter(|(_, line)| {
-                line.text.contains("Recalled") || line.text.contains("Restored")
-            })
+        for (row, _) in frame
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.text.contains("Recalled"))
         {
             let left = screen.screen().cell(row as u16, (main - 1) as u16).unwrap();
             let previous = screen.screen().cell(row as u16, (main - 2) as u16).unwrap();
@@ -7141,6 +7259,7 @@ mod tests {
     fn an_ended_shell_names_the_key_that_returns_to_the_latest_line() {
         let shell = crate::shell::Shell {
             owner: "ses_lead".into(),
+            session: "Release plan".into(),
             label: "Main chat".into(),
             id: "sh_ended".into(),
             location: Some(ycoding_client::Location {
@@ -7149,7 +7268,16 @@ mod tests {
             }),
             info: json!({"command":"seq 3","status":"killed","pid":7,"time":{"started":0,"completed":1000}}),
         };
-        let frame = shell_frame(&shell, "1\n2\n3", "", 0, (140, 42), 2000);
+        let frame = shell_frame(
+            &shell,
+            "",
+            "1\n2\n3",
+            "",
+            0,
+            &Default::default(),
+            (140, 42),
+            2000,
+        );
         assert!(
             frame
                 .lines
@@ -7159,9 +7287,78 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_page_names_its_session_and_directory() {
+        let shell = crate::shell::Shell {
+            id: "sh_one".into(),
+            owner: "ses_owner".into(),
+            session: "Release plan".into(),
+            label: "Main chat".into(),
+            location: None,
+            info: json!({"command":"cargo test","status":"running","cwd":"/srv/app"}),
+        };
+        let text = shell_frame(&shell, "", "", "", 0, &Default::default(), (189, 69), 1000)
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in ["Directory", "Release plan", "/srv/app"] {
+            assert!(text.contains(expected), "{expected}:\n{text}");
+        }
+        assert!(!text.contains("ses_owner"), "{text}");
+    }
+
+    #[test]
+    fn an_ended_shell_page_shows_how_the_command_ended() {
+        for (status, exit, shown, color) in [
+            ("running", None, "running 12s", crate::chrome::SUCCESS),
+            ("exited", Some(0), "exited 0 · 12s", crate::chrome::SUCCESS),
+            ("exited", Some(2), "exited 2 · 12s", crate::chrome::ERROR),
+            ("killed", None, "killed 12s", crate::chrome::ERROR),
+            (
+                "killed",
+                Some(137),
+                "killed 137 · 12s",
+                crate::chrome::ERROR,
+            ),
+            ("timeout", None, "timeout 12s", crate::chrome::WARNING),
+        ] {
+            let shell = crate::shell::Shell {
+                id: "sh_one".into(),
+                owner: "ses_owner".into(),
+                session: "Release plan".into(),
+                label: "Main chat".into(),
+                location: None,
+                info: json!({"command":"cargo test","status":status,"exit":exit,"cwd":"/srv/app","time":{"started":1000,"completed":13000}}),
+            };
+            let frame = shell_frame(&shell, "", "", "", 0, &Default::default(), (189, 69), 13000);
+            let title = &frame.lines[1];
+            assert!(title.text.trim_end().ends_with(shown), "{}", title.text);
+            let cells = crate::terminal::cells(title, 189);
+            let end = crate::terminal::cell_width(title.text.trim_end());
+            assert_eq!(
+                cells[end - 1].0.foreground_color,
+                Some(color),
+                "{status} {exit:?}"
+            );
+            let state = shown.split(" · ").next().unwrap().trim_end_matches(" 12s");
+            assert!(
+                frame
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("Main chat")
+                        && line.text.contains(state)
+                        && line.text.contains("12s ago")),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
     fn shell_output_matches_mock_rendered_bun_frames() {
         let shell = crate::shell::Shell {
             owner: "ses_shell_capture".into(),
+            session: "Release plan".into(),
             label: "Main chat".into(),
             id: "sh_0f21…".into(),
             location: Some(ycoding_client::Location {
@@ -7183,7 +7380,16 @@ mod tests {
                 crate::testing::fixture("shell-output-220x69.txt"),
             ),
         ] {
-            let frame = shell_frame(&shell, output, "", 0, (width, 69), now);
+            let frame = shell_frame(
+                &shell,
+                "",
+                output,
+                "",
+                0,
+                &Default::default(),
+                (width, 69),
+                now,
+            );
             let rows = frame
                 .lines
                 .iter()

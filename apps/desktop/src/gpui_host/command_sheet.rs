@@ -548,6 +548,7 @@ mod tests {
             variant: variant.map(str::to_owned),
         };
         let mut catalog = ui::ModelCatalog {
+            configured: Vec::new(),
             source: ui::ModelSource::Session("ses_a".into()),
             items: vec![ui::ModelItem {
                 identity: identity("sol"),

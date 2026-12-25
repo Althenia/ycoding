@@ -15,6 +15,9 @@ import { savedResult } from "./intelligent/intelligent-block"
 import { savedList } from "./intelligent/scenario-saved"
 import { responseReason, type PromptUnit, type UnitStatus } from "./prompt-units"
 import { liveStatusLine, stepsLabel } from "./unit-status"
+import { sessionProjectLabel } from "../view-model"
+import { landingActiveRows } from "./landing-model"
+import { WorkspaceOverview } from "./workspace-overview"
 import "./session-board-lanes.css"
 
 const statusWord: Readonly<Record<UnitStatus, string>> = {
@@ -57,6 +60,17 @@ export function SessionBoardLanes(props: {
   const detail = createMemo(() => boardDetail(props.zoom))
   const latest = createMemo(() => props.units.at(-1))
   const prompts = createMemo(() => new Map(props.units.map(unit => [unit.id, unit])))
+  const working = createMemo(() => {
+    const state = remote.state()
+    return landingActiveRows({
+      tasks: state.team?.tasks,
+      shells: state.team?.shells,
+      sessions: state.sessions,
+      activeRunningSessionID: state.view?.status === "running" ? state.view.id : undefined,
+      activeRunningStartedAt: state.view?.status === "running" ? state.view.executionStarted : undefined,
+      workspaceLabel: sessionProjectLabel,
+    }).length > 0
+  })
 
   const latestFiles = createMemo((): readonly ChangedFile[] => {
     const unit = latest()
@@ -190,6 +204,7 @@ export function SessionBoardLanes(props: {
 
         <section class="session-board__lane session-board__lane--result" data-board-lane="result" aria-label="Working result">
           <h3 class="session-board__lane-title">Working result</h3>
+          <Show when={working()}><WorkspaceOverview selected onOpenSession={props.onOpenSession} /></Show>
           <Show when={latest()}>
             {(unit) => (
               <>
@@ -400,7 +415,7 @@ export function SessionBoardLanes(props: {
           </Show>
         </section>
       </div>
-      <button type="button" class="button button--ghost button--small session-board__workflow" data-action="board-workflow" onClick={props.onJumpWorkflow}>Workflow</button>
+      <button type="button" class="button button--ghost button--small session-board__jump" data-action="board-workflow" onClick={props.onJumpWorkflow}>Workflow</button>
     </section>
   )
 }

@@ -152,6 +152,23 @@ fn tool_result<'a>(request: &'a JsonValue, id: &str) -> &'a str {
     value
 }
 
+fn assert_keeps_sent(before: &JsonValue, after: &JsonValue) {
+    let (JsonValue::Object(before), JsonValue::Object(after)) = (before, after) else {
+        panic!("expected chat requests")
+    };
+    for key in ["tools", "prompt_cache_key"] {
+        assert_eq!(before.get(&key.into()), after.get(&key.into()), "{key}");
+    }
+    let (Some(JsonValue::Array(sent)), Some(JsonValue::Array(next))) = (
+        before.get(&"messages".into()),
+        after.get(&"messages".into()),
+    ) else {
+        panic!("expected chat messages")
+    };
+    assert!(next.len() > sent.len());
+    assert_eq!(&next[..sent.len()], sent.as_slice());
+}
+
 async fn flow(host: &production_owner::Host) {
     let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -483,7 +500,8 @@ async fn flow(host: &production_owner::Host) {
     };
     let _: v5::MeetingSnapshot =
         invoke(&env, "meeting.prompt", remote.clone(), prompt.clone()).await;
-    let JsonValue::Object(first) = requests.recv().await.unwrap() else {
+    let opening = requests.recv().await.unwrap();
+    let JsonValue::Object(first) = &opening else {
         panic!("expected chat request")
     };
     let first = stringify_json(first.get(&"tools".into()).unwrap());
@@ -510,6 +528,8 @@ async fn flow(host: &production_owner::Host) {
     let second = requests.recv().await.unwrap();
     assert!(tool_result(&second, "read1").contains("permitted-evidence-2026"));
     let third = requests.recv().await.unwrap();
+    assert_keeps_sent(&opening, &second);
+    assert_keeps_sent(&second, &third);
     assert_eq!(
         parse_json(tool_result(&third, "deny1")).unwrap(),
         parse_json(r#"{"error":{"type":"tool.unknown","message":"Unknown tool: write"},"structured":{},"content":[]}"#).unwrap()
@@ -919,6 +939,73 @@ async fn lazy_flow(host: &production_owner::Host) {
         "meeting_history on an unused Location must not create meetings.redb"
     );
 
+    std::fs::create_dir_all(&meeting_dir).unwrap();
+    let database =
+        ycoding_core::meeting::store::MeetingDatabase::open(&meeting_dir.join("meetings.redb"))
+            .unwrap();
+    database
+        .create_meeting("capture-running", "Tool meeting", "ses_capture")
+        .await
+        .unwrap();
+    database.write(|tx| {
+        use ycoding_core::ycoding_store::meeting;
+        meeting::put_segment(tx, &parse_json(r#"{"id":"saved","meetingID":"capture-running","sequence":1,"source":"remote","speakerID":"remote","startMs":0,"endMs":900,"rawText":"Before loss","text":"Before loss","state":"final","model":"test","createdAt":"2026-01-01T00:00:00.000Z"}"#).unwrap())?;
+        meeting::put_checkpoint(tx, &parse_json(r#"{"id":"recap","meetingID":"capture-running","throughSequence":1,"summary":"Saved recap","final":false,"createdAt":"2026-01-01T00:00:00.000Z","latencyMs":1}"#).unwrap())?;
+        Ok(())
+    }).await.unwrap();
+    database.close().await.unwrap();
+    let rename = v5::MeetingRenameRequest {
+        query: query.clone(),
+        meeting_id: text("capture-running"),
+        request_id: text("rename-capture"),
+        title: text("Renamed capture"),
+    };
+    let saved: v5::MeetingSummary =
+        invoke(&env, "meeting.rename", scope.clone(), rename.clone()).await;
+    let replay: v5::MeetingSummary = invoke(&env, "meeting.rename", scope.clone(), rename).await;
+    assert_eq!(saved, replay);
+    assert_eq!(units(&saved.title), "Renamed capture");
+    assert!(saved.session_id.is_none());
+    assert_eq!(saved.elapsed_ms, Some(900));
+    let search = || {
+        invoke::<_, v5::MeetingList>(
+            &env,
+            "meeting.list",
+            scope.clone(),
+            v5::MeetingListRequest {
+                query: query.clone(),
+                search: Some(text("renamed")),
+                limit: Some(1),
+            },
+        )
+    };
+    let (first, second) = futures_util::join!(search(), search());
+    assert_eq!(first, second);
+    assert_eq!(first.meetings, vec![saved]);
+    let snapshot_of = |meeting_id: Option<&str>| {
+        invoke::<_, v5::MeetingSnapshot>(
+            &env,
+            "meeting.snapshot",
+            scope.clone(),
+            v5::MeetingSnapshotRequest {
+                query: query.clone(),
+                meeting_id: meeting_id.map(text),
+                include_transcript_channels: None,
+            },
+        )
+    };
+    for wanted in [None, Some("capture-running")] {
+        let running = snapshot_of(wanted).await;
+        assert_eq!(
+            units(running.meeting_id.as_ref().unwrap()),
+            "capture-running"
+        );
+        assert_eq!(units(&running.phase), "reconnecting");
+        assert_eq!(running.title, Some(text("Renamed capture")));
+        assert!(running.live_provider.is_none());
+    }
+    assert!(!meeting_dir.join("bridge.json").exists());
+
     let write_config = |meeting: &str| {
         std::fs::write(
             roots.config.join("ycoding.json"),
@@ -1020,6 +1107,66 @@ async fn lazy_flow(host: &production_owner::Host) {
         .await
         .unwrap();
 
+    let heard: v5::MeetingIntelligence = invoke(
+        &env,
+        "meeting.intelligence",
+        scope.clone(),
+        v5::MeetingIntelligenceRequest {
+            query: query.clone(),
+            meeting_id: text("capture-running"),
+            include_transcript_channels: None,
+        },
+    )
+    .await;
+    assert_eq!(units(&heard.meeting_id), "capture-running");
+    assert_eq!(heard.segments.len(), 1);
+    assert_eq!(units(&heard.segments[0].text), "Before loss");
+    assert_eq!(heard.summary, Some(text("Saved recap")));
+
+    for request_id in ["stop-capture", "stop-capture"] {
+        let stopped: v5::MeetingSnapshot = invoke(
+            &env,
+            "meeting.leave",
+            scope.clone(),
+            v5::MeetingLeaveRequest {
+                query: query.clone(),
+                meeting_id: text("capture-running"),
+                request_id: text(request_id),
+            },
+        )
+        .await;
+        assert_eq!(units(&stopped.phase), "left");
+    }
+    let none: v5::MeetingSnapshot = invoke(
+        &env,
+        "meeting.snapshot",
+        scope.clone(),
+        v5::MeetingSnapshotRequest {
+            query: query.clone(),
+            meeting_id: None,
+            include_transcript_channels: None,
+        },
+    )
+    .await;
+    assert_eq!(units(&none.phase), "idle");
+
+    let recent = search().await.meetings;
+    assert_eq!(recent.len(), 1);
+    assert_eq!(units(&recent[0].status), "stopped");
+    let reopened: v5::MeetingIntelligence = invoke(
+        &env,
+        "meeting.intelligence",
+        scope.clone(),
+        v5::MeetingIntelligenceRequest {
+            query: query.clone(),
+            meeting_id: recent[0].meeting_id.clone(),
+            include_transcript_channels: None,
+        },
+    )
+    .await;
+    assert_eq!(reopened, heard);
+    assert_eq!(units(&snapshot_of(None).await.phase), "idle");
+
     let started: v5::MeetingSnapshot = invoke(
         &env,
         "meeting.start",
@@ -1036,6 +1183,72 @@ async fn lazy_flow(host: &production_owner::Host) {
     assert!(meeting_dir.join("bridge.json").is_file());
     assert!(meeting_dir.join("meetings.redb").is_file());
     assert!(meeting_dir.join("runtime.lock").is_file());
+
+    let unrelated = support::session_scope(&units(started.session_id.as_ref().unwrap()));
+    let read_capture = v5::MeetingIntelligenceRequest {
+        query: query.clone(),
+        meeting_id: text("capture-running"),
+        include_transcript_channels: Some(true),
+    };
+    let rename_capture = v5::MeetingRenameRequest {
+        query: query.clone(),
+        meeting_id: text("capture-running"),
+        request_id: text("rename-after-stop"),
+        title: text("Renamed after Stop"),
+    };
+    let denied: [v5::InvalidRequestError; 3] = [
+        invoke(
+            &env,
+            "meeting.list",
+            unrelated.clone(),
+            v5::MeetingListRequest {
+                query: query.clone(),
+                search: Some(text("renamed")),
+                limit: Some(1),
+            },
+        )
+        .await,
+        invoke(
+            &env,
+            "meeting.intelligence",
+            unrelated.clone(),
+            read_capture.clone(),
+        )
+        .await,
+        invoke(
+            &env,
+            "meeting.rename",
+            unrelated,
+            v5::MeetingRenameRequest {
+                title: text("Unauthorized change"),
+                ..rename_capture.clone()
+            },
+        )
+        .await,
+    ];
+    for refusal in denied {
+        assert_eq!(units(&refusal.message), "request has no Location scope");
+    }
+    assert_eq!(search().await.meetings, recent);
+    let renamed: v5::MeetingSummary = invoke(
+        &env,
+        "meeting.rename",
+        scope.clone(),
+        rename_capture.clone(),
+    )
+    .await;
+    let replayed: v5::MeetingSummary =
+        invoke(&env, "meeting.rename", scope.clone(), rename_capture).await;
+    assert_eq!(renamed, replayed);
+    assert_eq!(units(&renamed.title), "Renamed after Stop");
+    assert_eq!(units(&renamed.status), "stopped");
+    assert_eq!(search().await.meetings, vec![renamed]);
+    let notes: v5::MeetingIntelligence =
+        invoke(&env, "meeting.intelligence", scope.clone(), read_capture).await;
+    assert_eq!(notes.summary, heard.summary);
+    assert_eq!(notes.segments.len(), 1);
+    assert_eq!(notes.segments[0].text, heard.segments[0].text);
+    assert_eq!(snapshot_of(None).await.meeting_id, started.meeting_id);
 
     let listed_history = location_services
         .production

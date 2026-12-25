@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 #[path = "../../runtime/tests/support/production_owner.rs"]
 mod production_owner;
 #[path = "../../runtime/tests/support/mod.rs"]
@@ -458,13 +465,13 @@ fn direct_mcp_returns_the_session_catalog_and_invokes_the_exact_permitted_tool()
     const ISOLATED: &str = "YCODING_TEST_NATIVE_MCP_FIXTURE";
     if std::env::var_os(ISOLATED).is_none() {
         assert!(
-            std::process::Command::new(std::env::current_exe().unwrap())
+            child_output::status(std::process::Command::new(std::env::current_exe().unwrap())
                 .env(ISOLATED, "1")
                 .args([
                     "--exact",
                     "direct_mcp_returns_the_session_catalog_and_invokes_the_exact_permitted_tool"
                 ])
-                .status()
+                , None)
                 .unwrap()
                 .success()
         );

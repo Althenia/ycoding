@@ -644,3 +644,174 @@ describe("Web meetings #23–27, 113–114 lifecycle, reconnect, errors and isol
     expect(trHtml).not.toContain("Translation unavailable (Thai)")
   })
 })
+
+describe("a meeting this window did not start", () => {
+  const running = (id: string, session: string, phase: string, revision = 2) => ({ ...rawLiveA, meeting_id: id, session_id: session, phase, revision })
+  const spoken = (id: string, ...words: string[]) => ({ meeting_id: id, segments: words.map((text, index) => ({ id: `seg_${index}`, source: "remote", text, start_ms: index * 1000 })), findings: [], proposals: [] })
+  const desk = () => {
+    const here: { current: Record<string, unknown>, notes: unknown, offline: boolean, scope: typeof scopeA } = { current: { phase: "idle" }, notes: undefined, offline: false, scope: scopeA }
+    const seen: string[] = []
+    const workspace = createMeetingWorkspace({ hasMatchingContract: () => false, request: async (_, operation, request) => {
+      seen.push(`${operation}:${request?.workspaceID}`)
+      if (here.offline) return { status: "failed", message: "Connection lost" } as never
+      if (operation === "meeting.snapshot") return { status: "ok", value: request?.workspaceID === workspaceA ? here.current : { ...rawLiveA, meeting_id: "", session_id: "", phase: "idle" } } as never
+      if (operation === "meeting.intelligence") return { status: "ok", value: here.notes } as never
+      if (operation === "meeting.control" && request?.input?.meeting_id === "8b1c" && ["retry", "pause", "resume"].includes(String(request.input.action))) return { status: "ok", value: here.current } as never
+      if (operation === "meeting.leave" && request?.input?.meeting_id === "8b1c") return { status: "ok", value: { ...here.current, phase: "left" } } as never
+      throw new Error(`Unexpected operation ${operation}`)
+    } }, () => here.scope)
+    const heard = () => workspace.room()?.notes?.segments.map(item => textOf(item.text))
+    return { workspace, seen, here, heard }
+  }
+  const nothing = { ...rawLiveA, meeting_id: "", session_id: "", phase: "idle" }
+
+  test("the running meeting shows with its private Session and the transcript so far, and keeps up", async () => {
+    const { workspace, here, heard } = desk()
+    here.current = running("meet_agent", "ses_agent", "listening")
+    here.notes = spoken("meet_agent", "ship on Friday")
+    await workspace.follow(scopeA, workspaceA)
+    expect(workspace.room()?.meetingID).toBe("meet_agent")
+    expect(workspace.room()?.sessionID).toBe("ses_agent")
+    expect(workspace.verified()).toBe(true)
+    expect(heard()).toEqual(["ship on Friday"])
+    here.current = running("meet_agent", "ses_agent", "listening", 3)
+    here.notes = spoken("meet_agent", "ship on Friday", "who writes the notes")
+    await workspace.follow(scopeA, workspaceA)
+    expect(heard()).toEqual(["ship on Friday", "who writes the notes"])
+  })
+
+  test("a meeting that starts after the page opened appears, and nothing shows before it", async () => {
+    const { workspace, here } = desk()
+    here.current = nothing
+    await workspace.follow(scopeA, workspaceA)
+    expect(workspace.room()).toBeUndefined()
+    here.current = running("meet_late", "ses_late", "listening")
+    here.notes = spoken("meet_late")
+    await workspace.follow(scopeA, workspaceA)
+    expect(workspace.room()?.meetingID).toBe("meet_late")
+  })
+
+  test("a finished meeting stops showing as running and the next one takes its place", async () => {
+    const { workspace, here } = desk()
+    here.current = running("meet_first", "ses_first", "listening")
+    here.notes = spoken("meet_first", "bye")
+    await workspace.follow(scopeA, workspaceA)
+    here.current = running("meet_first", "ses_first", "left", 3)
+    await workspace.follow(scopeA, workspaceA)
+    expect(textOf(workspace.room()!.snapshot.phase)).toBe("left")
+    here.current = running("meet_next", "ses_next", "listening")
+    here.notes = spoken("meet_next")
+    await workspace.follow(scopeA, workspaceA)
+    expect(workspace.room()?.meetingID).toBe("meet_next")
+    here.current = nothing
+    await workspace.follow(scopeA, workspaceA)
+    expect(textOf(workspace.room()!.snapshot.phase)).toBe("left")
+  })
+
+  test("a new connection shows the meeting again, and a failed read keeps what is shown without an error", async () => {
+    const { workspace, here, heard } = desk()
+    here.current = running("meet_a", "ses_a", "listening")
+    here.notes = spoken("meet_a", "one")
+    await workspace.follow(scopeA, workspaceA)
+    here.offline = true
+    await workspace.follow(scopeA, workspaceA)
+    expect(workspace.room()?.meetingID).toBe("meet_a")
+    expect(workspace.error()).toBeFalsy()
+    here.offline = false
+    here.scope = scopeB
+    here.current = running("meet_a", "ses_a", "listening", 4)
+    here.notes = spoken("meet_a", "one", "two")
+    await workspace.follow(scopeB, workspaceA)
+    expect(workspace.room()?.scope).toEqual(scopeB)
+    expect(heard()).toEqual(["one", "two"])
+    expect(workspace.verified()).toBe(true)
+  })
+
+  test("a meeting running in another workspace stays when this one has none", async () => {
+    const { workspace, here } = desk()
+    here.current = running("meet_a", "ses_a", "listening")
+    here.notes = spoken("meet_a")
+    await workspace.follow(scopeA, workspaceA)
+    await workspace.follow(scopeA, "wsp_other")
+    expect(workspace.room()?.meetingID).toBe("meet_a")
+    expect(workspace.room()?.workspaceID).toBe(workspaceA)
+  })
+
+  const capture = (phase: string, revision: number) => ({ meeting_id: "8b1c", session_id: "ses_analysis", title: "Made-up release meeting", phase, mode: "listen", muted: false, speaking_enabled: false, speaking: false, dropped_audio_ms: 0, revision })
+
+  const controls = async (phase: string, reason?: string, muted = false) => {
+    const { workspace, here, heard } = desk()
+    here.current = { ...capture(phase, 1798274000000), muted, ...(reason === undefined ? {} : { reason }) }
+    here.notes = spoken("8b1c", "ship on Friday")
+    await workspace.follow(scopeA, workspaceA)
+    const html = renderToString(() => <MeetingSurface meeting={workspace} connected generation={1} workspaceID={workspaceA} initialScreen="live" />)
+    expect(html).not.toMatch(/<button[^>]*\sdisabled[^>]*>(?:<[^>]*>|\s|<!--[^>]*-->)*(Pause|Resume|Retry)\s*</)
+    return { heard: heard(), buttons: ["Pause", "Resume", "Retry", "Stop", "Mute", "Interrupt speech"].filter(name => new RegExp(`>(?:<[^>]*>|\\s|<!--[^>]*-->)*${name}\\s*<`).test(html)) }
+  }
+
+  test("a meeting the agent started offers Pause and Stop with its transcript", async () => {
+    expect(await controls("listening")).toEqual({ heard: ["ship on Friday"], buttons: ["Pause", "Stop"] })
+  })
+
+  test("an armed or paused meeting the agent started can be paused or resumed and stopped", async () => {
+    expect(await controls("ready")).toEqual({ heard: ["ship on Friday"], buttons: ["Pause", "Stop"] })
+    expect(await controls("listening", "Paused", true)).toEqual({ heard: ["ship on Friday"], buttons: ["Resume", "Stop"] })
+  })
+
+  test("a paused or armed meeting the agent started accepts pause and resume", async () => {
+    const { workspace, here } = desk()
+    here.current = capture("ready", 1798274000000)
+    here.notes = spoken("8b1c", "ship on Friday")
+    await workspace.follow(scopeA, workspaceA)
+    here.current = { ...capture("ready", 1798274000001), muted: true, reason: "Paused" }
+    expect(await workspace.act({ operation: "meeting.control", input: { action: "pause" } })).toBe(true)
+    expect(textOf(workspace.room()!.snapshot.reason)).toBe("Paused")
+    here.current = capture("ready", 1798274000002)
+    expect(await workspace.act({ operation: "meeting.control", input: { action: "resume" } })).toBe(true)
+    expect(textOf(workspace.room()!.snapshot.reason)).toBeUndefined()
+  })
+
+  test("Retry re-arms the same meeting, and Stop gets the final recap without a stale snapshot lookup", async () => {
+    const { workspace, here, heard, seen } = desk()
+    here.current = capture("reconnecting", 1798274000000)
+    here.notes = spoken("8b1c", "prior words")
+    await workspace.follow(scopeA, workspaceA)
+    expect(seen).toEqual([`meeting.snapshot:${workspaceA}`, `meeting.intelligence:${workspaceA}`])
+    expect(await workspace.act({ operation: "meeting.control", input: { action: "pause" } })).toBe(false)
+    here.current = capture("ready", 1798274000001)
+    expect(await workspace.act({ operation: "meeting.control", input: { action: "retry" } })).toBe(true)
+    expect(workspace.room()?.meetingID).toBe("8b1c")
+    expect(heard()).toEqual(["prior words"])
+    expect(await workspace.act({ operation: "meeting.leave" })).toBe(true)
+    here.current = nothing
+    here.notes = spoken("8b1c", "prior words", "last words")
+    await workspace.refresh(true)
+    expect(heard()).toEqual(["prior words", "last words"])
+    expect(seen.slice(-2)).toEqual([`meeting.leave:${workspaceA}`, `meeting.intelligence:${workspaceA}`])
+  })
+
+  test("an armed meeting the agent started offers the way back to it, not a second recording", async () => {
+    const { workspace, here } = desk()
+    here.current = capture("ready", 1798274000000)
+    here.notes = spoken("8b1c", "ship on Friday")
+    await workspace.follow(scopeA, workspaceA)
+    const html = renderToString(() => <MeetingSurface meeting={workspace} connected generation={1} workspaceID={workspaceA} initialScreen="sources" />)
+    expect(html).toContain("Return to meeting")
+    expect(html).not.toContain("Start recording")
+  })
+
+  test("a meeting the agent started whose audio source was lost offers Retry and Stop, keeping what was heard", async () => {
+    expect(await controls("reconnecting", "Capture was interrupted")).toEqual({ heard: ["ship on Friday"], buttons: ["Retry", "Stop"] })
+  })
+
+  test("a meeting the agent started that ends elsewhere stops showing as running and keeps its transcript", async () => {
+    const { workspace, here, heard } = desk()
+    here.current = capture("listening", 1798274000000)
+    here.notes = spoken("8b1c", "ship on Friday")
+    await workspace.follow(scopeA, workspaceA)
+    here.current = nothing
+    await workspace.follow(scopeA, workspaceA)
+    expect(textOf(workspace.room()!.snapshot.phase)).toBe("left")
+    expect(heard()).toEqual(["ship on Friday"])
+  })
+})

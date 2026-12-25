@@ -663,12 +663,13 @@ message session_team_economics_Result_dataItem {
 }
 
 message session_team_shell_list_Request {
-
+  optional bool additions = 1;
 }
 
 message session_team_shell_list_Result {
   required session_team_shell_list_Result_data data = 1;
   required bool truncated = 2;
+  optional bool running_truncated = 3;
 }
 
 message session_team_shell_list_Result_data {

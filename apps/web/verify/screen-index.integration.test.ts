@@ -744,7 +744,7 @@ test("workspace file navigation opens search and returning to Changes restores t
     await until(page, `document.querySelector('#session-companion-panel #companion-changes:not([hidden])')?.getClientRects().length > 0`, "changes panel")
     await page.evaluate(`location.hash = '#screen/21'`)
     await until(page, `document.querySelector('#checkBar')?.textContent?.includes('21 / 135')`, "changes")
-    expect(await page.evaluate(`document.querySelector('#companion-changes').innerText.includes('Entire Session')`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('#companion-changes .focus-changes__more').textContent.includes('Entire Session')`)).toBe(true)
     expect(await page.evaluate(`Boolean(document.querySelector('#companion-changes [aria-label="Search workspace files"]')?.getClientRects().length)`)).toBe(false)
   } finally {
     await page.close()

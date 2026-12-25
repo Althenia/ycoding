@@ -193,13 +193,52 @@ fn summary(device: &Device, this_machine: Option<&str>) -> String {
     if this_machine == Some(device.id.as_str()) {
         parts.push("This machine".into());
     }
-    if let Some(seen) = device.last_seen_at {
-        parts.push(format!(
-            "Last seen {}",
-            crate::usage::utc_timestamp(seen / 1000)
-        ));
+    match device.last_seen_at.filter(|seen| *seen > 0) {
+        Some(seen) => parts.push(format!("Last seen {}", crate::usage::utc_timestamp(seen))),
+        None if device.state != DeviceState::Online => parts.push("Never seen".into()),
+        None => {}
     }
     parts.join(" · ")
+}
+
+struct MachineChoice {
+    id: String,
+    name: String,
+    detail: &'static str,
+    here: bool,
+}
+
+fn machine_choices(devices: &[Device], this_machine: Option<&str>) -> Vec<MachineChoice> {
+    let mut choices: Vec<_> = devices
+        .iter()
+        .filter(|device| device.state != DeviceState::Revoked)
+        .map(|device| {
+            let here = this_machine == Some(device.id.as_str());
+            MachineChoice {
+                id: device.id.clone(),
+                name: device.display_name().to_owned(),
+                detail: if here {
+                    "This Mac"
+                } else {
+                    state_label(device.state)
+                },
+                here,
+            }
+        })
+        .collect();
+    choices.sort_by_key(|choice| !choice.here);
+    if !choices.first().is_some_and(|choice| choice.here) {
+        choices.insert(
+            0,
+            MachineChoice {
+                id: "this-mac".into(),
+                name: "This Mac".into(),
+                detail: "Desktop runs here",
+                here: true,
+            },
+        );
+    }
+    choices
 }
 
 fn matching<'a>(devices: &'a [Device], query: &str) -> Vec<&'a Device> {
@@ -444,6 +483,76 @@ impl Desktop {
         )
     }
 
+    pub(super) fn machine_picker(&mut self, compact: bool, palette: ShellPalette) -> Div {
+        let unavailable = match self.account_identity() {
+            Identity::SignedIn => None,
+            Identity::Loading => Some("Loading\u{2026}".to_owned()),
+            Identity::SignedOut | Identity::SigningIn => {
+                Some("Sign in to choose another machine.".to_owned())
+            }
+            Identity::Failed(reason) | Identity::Unreadable(reason) => Some(reason),
+        };
+        let section = column().w_full();
+        if let Some(detail) = unavailable {
+            return section.child(settings_pages::pref_row(
+                "Other machines",
+                detail,
+                compact,
+                palette,
+                self.account_button_to_devices(palette),
+            ));
+        }
+        let Load::Ready(overview) = &self.account.load else {
+            return section;
+        };
+        let this_machine = self
+            .account
+            .endpoint
+            .as_ref()
+            .and_then(|endpoint| endpoint.this_machine.as_deref());
+        let url = format!("{}/remote/", self.account.relay);
+        machine_choices(&overview.devices, this_machine)
+            .into_iter()
+            .fold(section, |section, choice| {
+                let control = if choice.here {
+                    settings_pages::pref_value_badge(
+                        "settings-machine-here",
+                        "Selected",
+                        palette.current_ink,
+                        palette,
+                    )
+                    .into_any_element()
+                } else {
+                    self.account_button(
+                        format!("settings-machine-open-{}", choice.id),
+                        "Open in browser",
+                        Action::OpenBrowser(url.clone()),
+                        palette,
+                    )
+                    .into_any_element()
+                };
+                section.child(settings_pages::pref_row(
+                    choice.name,
+                    choice.detail,
+                    compact,
+                    palette,
+                    control,
+                ))
+            })
+    }
+
+    fn account_button_to_devices(&self, palette: ShellPalette) -> gpui::Stateful<Div> {
+        settings_pages::pref_option_button(
+            self.button(
+                "settings-machine-account",
+                "Account & devices",
+                None,
+                HostAction::SettingsPage(63),
+            ),
+            palette,
+        )
+    }
+
     pub(super) fn account_devices(
         &mut self,
         manage: bool,
@@ -514,7 +623,11 @@ impl Desktop {
             .and_then(|endpoint| endpoint.this_machine.clone());
         let mut section = column()
             .w_full()
-            .child(settings_pages::pref_heading("Account", true, palette))
+            .child(settings_pages::pref_heading(
+                if manage { "Account" } else { "Personal" },
+                true,
+                palette,
+            ))
             .child(settings_pages::pref_row(
                 "Profile",
                 format!("Relay {relay}"),
@@ -589,7 +702,7 @@ impl Desktop {
                 ));
             }
         };
-        section = section.child(settings_pages::pref_row(
+        let mut signed_in = Some(settings_pages::pref_row(
             "Signed in",
             format!("Account {}", overview.account),
             compact,
@@ -605,7 +718,9 @@ impl Desktop {
                     palette,
                 )),
         ));
-        if !manage {
+        if manage {
+            section = section.children(signed_in.take());
+        } else {
             section = section.child(registered_devices_row(
                 Some(overview.devices.len()),
                 compact,
@@ -682,7 +797,7 @@ impl Desktop {
             ));
         }
         if !manage {
-            section = section.child(settings_pages::pref_row(
+            let manage_devices = settings_pages::pref_row(
                 "Manage devices",
                 "Search, rename and revoke devices.",
                 compact,
@@ -696,6 +811,14 @@ impl Desktop {
                     ),
                     palette,
                 ),
+            );
+            section = section.child(settings_pages::PrefMore::new(
+                "settings-account-signed-in",
+                std::iter::once(manage_devices)
+                    .chain(signed_in.take())
+                    .map(IntoElement::into_any_element)
+                    .collect(),
+                palette,
             ));
         }
         section
@@ -919,6 +1042,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_machine_is_dated_from_its_millisecond_sighting_or_called_never_seen() {
+        let mut seen = device("dev_seen", DeviceState::Offline);
+        seen.last_seen_at = Some(1_798_230_000_000);
+        assert_eq!(
+            summary(&seen, None),
+            "Offline · Last seen 2026-12-25 20:20:00 UTC"
+        );
+        let never = device("dev_never", DeviceState::Offline);
+        assert_eq!(summary(&never, None), "Offline · Never seen");
+    }
+
     fn overview(account: &str) -> Overview {
         Overview {
             account: account.into(),
@@ -1011,13 +1146,40 @@ mod tests {
     }
 
     #[test]
+    fn this_mac_stays_here_and_every_other_usable_machine_opens_in_the_browser() {
+        let mut devices = overview("one").devices;
+        devices.push(device("dev_here", DeviceState::Online));
+        let listed = |this: Option<&str>| {
+            machine_choices(&devices, this)
+                .into_iter()
+                .map(|choice| (choice.name, choice.here))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed(Some("dev_here")),
+            [
+                ("dev_here.local".to_owned(), true),
+                ("dev_offline.local".to_owned(), false)
+            ]
+        );
+        assert_eq!(
+            listed(None),
+            [
+                ("This Mac".to_owned(), true),
+                ("dev_offline.local".to_owned(), false),
+                ("dev_here.local".to_owned(), false)
+            ]
+        );
+    }
+
+    #[test]
     fn offline_and_revoked_devices_are_named_and_searchable() {
         let devices = overview("one").devices;
         assert_eq!(
             summary(&devices[0], Some("dev_offline")),
-            "Offline · This machine"
+            "Offline · This machine · Never seen"
         );
-        assert_eq!(summary(&devices[1], None), "Revoked");
+        assert_eq!(summary(&devices[1], None), "Revoked · Never seen");
         assert_eq!(matching(&devices, "revoked"), vec![&devices[1]]);
         assert!(matching(&devices, "studio").is_empty());
     }

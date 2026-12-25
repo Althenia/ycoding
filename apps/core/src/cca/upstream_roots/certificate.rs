@@ -21,6 +21,7 @@ pub(super) fn encode_pem(der: &[u8]) -> Result<String, RootError> {
         .map_err(|error| RootError::NativeCertificate(error.to_string()))
 }
 
+#[cfg(target_os = "macos")]
 pub(super) struct MacCertificate {
     pub(super) pem: String,
     pub(super) identity: Vec<u8>,
@@ -28,6 +29,7 @@ pub(super) struct MacCertificate {
     not_after: Option<i64>,
 }
 
+#[cfg(target_os = "macos")]
 impl MacCertificate {
     pub(super) fn expired_at(&self, now: std::time::Duration) -> bool {
         self.not_after
@@ -36,11 +38,14 @@ impl MacCertificate {
 }
 
 struct CertificateFields<'a> {
+    #[cfg(target_os = "macos")]
     tbs: &'a [u8],
+    #[cfg(target_os = "macos")]
     issuer: &'a [u8],
     subject: &'a [u8],
     spki: &'a [u8],
     name_constraints: Option<&'a [u8]>,
+    #[cfg(any(target_os = "macos", test))]
     not_after: Option<i64>,
 }
 
@@ -69,7 +74,7 @@ fn tbs_fields(input: &[u8]) -> Result<CertificateFields<'_>, RootError> {
     let validity = der::expect(&mut fields, 0x30)?;
     let mut times = validity.contents;
     time_field(&mut times)?;
-    let not_after = time_field(&mut times)?;
+    let _not_after = time_field(&mut times)?;
     der::finished(times)?;
     let subject = der::expect(&mut fields, 0x30)?.encoded;
     canonical_name(subject)?;
@@ -90,12 +95,15 @@ fn tbs_fields(input: &[u8]) -> Result<CertificateFields<'_>, RootError> {
     };
     der::finished(fields)?;
     Ok(CertificateFields {
+        #[cfg(target_os = "macos")]
         tbs: tbs.encoded,
+        #[cfg(target_os = "macos")]
         issuer,
         subject,
         spki: spki.contents,
         name_constraints,
-        not_after,
+        #[cfg(any(target_os = "macos", test))]
+        not_after: _not_after,
     })
 }
 
@@ -248,6 +256,7 @@ pub(super) fn decode_system_der(input: &[u8]) -> Result<Option<String>, RootErro
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn decode_mac(input: &[u8]) -> Result<Option<MacCertificate>, RootError> {
     let (certificate, fields) = match certificate_fields(input) {
         Ok(parsed) => parsed,

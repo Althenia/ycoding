@@ -9,6 +9,7 @@ import { NativeCard } from "./native-composition"
 import { isProcessPart } from "./prompt-units"
 import { catalogKey, modelDisplayLabel } from "../catalog"
 import { useRemote } from "../context"
+import { messagePart } from "../history-window"
 import {
   formatPartDuration,
   toolElapsed,
@@ -65,10 +66,10 @@ import type { PreviewTarget } from "./artifact-preview"
 import { matchesCapturedFile, previewImageMime, type ResolvedFileReference } from "./transcript-links"
 import { copyText as copyToClipboard } from "./clipboard"
 import { DotTrail } from "./dot-trail"
-import { SharedCompactionDivider, SharedDeliveryStatus, SharedMessageTurn, SharedTurnHead } from "./shared-workspace"
+import { SharedDeliveryStatus, SharedMessageTurn, SharedTurnHead } from "./shared-workspace"
 import { FileChangeCard } from "./file-change-card"
 import { MessageDelete } from "./message-delete"
-import { ReplyReactions, isOutputResponse } from "./reply-reactions"
+import { ReplyReactions, isOutputResponse, showsReactions } from "./reply-reactions"
 import { LifecycleEntryView, RecallEntryView } from "./recall-entry"
 import { ImagePreview, UserImage } from "./image"
 import { AttachmentDownload } from "./attachment-download"
@@ -114,6 +115,30 @@ function SubagentNotice(props: { readonly class: string; readonly label: string;
  * published; text and reasoning keep their ordinal. A projection update replaces the
  * part object, so the key is what lets the row survive that update with its state.
  */
+type Oversized = Extract<RemoteMessageView, { kind: "oversized" }>
+
+const oversizedNotice = (message: Oversized | undefined) => {
+  if (message === undefined || message.state === "parts") return undefined
+  if (message.state === "error") return message.part === undefined ? "Content too large or unavailable" : "This part could not be loaded"
+  return message.state === "pending" ? "Waiting for content" : message.part === undefined ? "Loading content" : "Loading part"
+}
+
+/** A message too large to show at once, read one part at a time. */
+function MessageParts(props: { readonly message: Oversized }) {
+  const remote = useRemote()
+  const read = (offset?: number) => void remote.store.loadOversizedMessage(props.message.id, offset)
+  createEffect(() => { if (props.message.state === "parts" && props.message.part === undefined) read() })
+  const share = (at: number, total: number) => total === 0 ? 100 : Math.floor(at * 100 / total)
+  return <Show when={props.message.part}>{(part) => <section class="message-parts" aria-label="Very large message, shown in parts">
+    <p class="message-parts__place">Very large message · {share(part().offset, part().total)}–{share(part().next ?? part().total, part().total)}%</p>
+    <pre class="message-parts__text" tabindex="0">{part().text === "" ? "This message has no text." : part().text}</pre>
+    <Show when={part().offset > 0 || part().next !== undefined}><div class="message-parts__actions">
+      <button type="button" class="button button--ghost button--small" disabled={part().offset === 0 || props.message.state === "loading"} onClick={() => read(part().offset - messagePart)}>Previous part</button>
+      <button type="button" class="button button--ghost button--small" disabled={part().next === undefined || props.message.state === "loading"} onClick={() => read(part().next)}>Next part</button>
+    </div></Show>
+  </section>}</Show>
+}
+
 export function partKey(part: AssistantPart): string {
   return part.kind === "tool" ? `tool:${part.callID}` : `${part.kind}:${part.ordinal}`
 }
@@ -738,7 +763,7 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
   }
   const copyText = () => messageCopyText(props.message())
   const outputResponse = () => kind() === "assistant" && isOutputResponse(selectedView()?.messages ?? [], props.message().id)
-  const settledReply = () => outputResponse() ? assistantOf(props.message()) : undefined
+  const settledReply = () => outputResponse() && showsReactions(selectedView()?.messages ?? [], props.message().id, selectedView()?.status === "running") ? assistantOf(props.message()) : undefined
   const shownCopyText = () => kind() === "assistant" && !outputResponse() ? undefined : copyText()
   const regenerateState = (id: string) => {
     const view = remote.state().view
@@ -798,7 +823,7 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
           }>{(provenance) => <details class="transcript-notice transcript-notice--waiting"><summary><Icon name="chevron-right" size={16} />{fallbackText()}</summary><DecisionProvenance provenance={provenance()} /></details>}</Show>
         </Show>
 
-      </>} unavailable={oversized()?.state === "error" ? "Content too large or unavailable" : oversized()?.state === "pending" ? "Waiting for content" : "Loading content"} onRetry={oversized()?.state === "error" ? () => void remote.store.loadOversizedMessage(props.message().id) : undefined} peerLabel={peer()} peerText={systemText(props.message())} compaction={<CompactionDivider message={props.message} />} recall={<Show when={recallOf(props.message())}>{(entry) => <RecallEntryView entry={entry()} />}</Show>} lifecycle={<Show when={lifecycleOf(props.message())}>{(entry) => <LifecycleEntryView entry={entry()} />}</Show>} />
+      </>} parts={<Show when={oversized()}>{(message) => <MessageParts message={message()} />}</Show>} unavailable={oversizedNotice(oversized())} onRetry={oversized()?.state === "error" ? () => void remote.store.loadOversizedMessage(props.message().id) : undefined} peerLabel={peer()} peerText={systemText(props.message())} recall={<Show when={recallOf(props.message())}>{(entry) => <RecallEntryView entry={entry()} />}</Show>} lifecycle={<Show when={lifecycleOf(props.message())}>{(entry) => <LifecycleEntryView entry={entry()} />}</Show>} />
       <Show when={linkNotice()}>{(text) => <p class="transcript-link-toast" role="status" aria-live="polite">{text()}</p>}</Show>
       <Show when={htmlOpenRequest()}>{(reference) => <div class="transcript-file-preview" role="status"><span>Open {reference().display} with the default application on the Session machine. It may be a different machine. Interactive content can access the network and local resources under that application's permissions.</span><button type="button" class="button button--ghost" disabled={htmlOpening()} onClick={openHtmlOnSessionMachine}>Open on Session machine</button><button type="button" class="button button--ghost" disabled={htmlOpening()} onClick={clearFilePreview}>Cancel</button></div>}</Show>
       <Show when={localFileRequest()}><div class="transcript-file-preview" role="status"><span>The Session file could not be read. You can choose a file on this browser device; it may be a different machine.</span><button type="button" class="button button--ghost" onClick={() => filePicker?.click()}>Choose file on this device</button><input ref={filePicker} type="file" class="visually-hidden" tabindex="-1" onChange={selectLocalFile} /></div></Show>
@@ -936,46 +961,6 @@ const shellOf = (message: RemoteMessageView) => (message.kind === "shell" ? mess
 const shellStatus = (message: RemoteMessageView) => {
   const shell = shellOf(message)
   return shell === undefined ? "" : `${shell.status}${shell.exit === undefined ? "" : ` (exit ${shell.exit})`}`
-}
-function compactTokenCount(tokens: number) {
-  return tokens < 1_000 ? new Intl.NumberFormat().format(tokens) : `${Math.round(tokens / 1_000)}k`
-}
-
-function CompactionDivider(props: { readonly message: () => RemoteMessageView }): JSX.Element {
-  const remote = useRemote()
-  const current = () => { const message = props.message(); return message.kind === "compaction" ? message : undefined }
-  const history = () => remote.state().view?.compactionHistory
-  const entry = () => history()?.data.find((item) => item.jobID === current()?.jobID)
-  const metrics = () => current()?.metrics ?? entry()?.metrics
-  const saved = () => metrics() ? metrics()!.inputTokens - metrics()!.retainedTokens : 0
-  const reduction = () => metrics()?.inputTokens ? Math.round(saved() / metrics()!.inputTokens * 100) : 0
-  const ordinal = () => {
-    const found = history()?.data.findIndex((item) => item.jobID === current()?.jobID) ?? -1
-    if (found < 0) return undefined
-    return history()!.completedBefore + history()!.data.slice(0, found + 1).filter((item) => item.status === "completed" && item.metrics !== undefined).length
-  }
-  const trigger = () => current()?.trigger ?? entry()?.trigger
-  const timestamp = () => {
-    const date = new Date(current()?.created ?? entry()?.created ?? 0)
-    const now = new Date()
-    const time = date.toLocaleTimeString(undefined, { timeStyle: "short" })
-    return date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate()
-      ? time : `${time} · ${date.toLocaleDateString()}`
-  }
-  const label = () => {
-    const message = current()
-    if (!message) return ""
-    if (message.status === "pending") return "~ compaction pending"
-    if (message.status === "running") return `~ compacting${trigger() ? ` · ${trigger()}` : ""}`
-    if (message.status === "completed") return metrics()
-      ? `~ compacted · ${metrics()!.excludedMessages} items excluded · ${compactTokenCount(metrics()!.inputTokens)} → ${compactTokenCount(metrics()!.retainedTokens)} tokens`
-      : "~ compacted"
-    if (message.failureCode === "cancelled") return "~ compaction cancelled"
-    if (message.failureCode === "superseded") return "~ compaction superseded"
-    return ""
-  }
-  const completed = () => current()?.status === "completed" && metrics() !== undefined
-  return <SharedCompactionDivider completed={completed()} status={current()?.status} label={label()} total={completed() && history() ? `~${compactTokenCount(history()!.totalSavedTokens)} tokens saved total` : ""} reduction={reduction()} number={completed() ? `${ordinal() === undefined ? "" : `Compression #${ordinal()} (`}~${compactTokenCount(saved())} tokens removed, ${reduction()}% reduction${ordinal() === undefined ? "" : ")"}` : ""} items={completed() ? `Items: ${metrics()!.excludedMessages} messages compressed · ${timestamp()}` : ""} />
 }
 const guardrailAction = (request: PendingRequestView) => (request.kind === "guardrail" ? request.action : "")
 const guardrailReason = (request: PendingRequestView) => (request.kind === "guardrail" ? request.reason : "")

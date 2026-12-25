@@ -414,6 +414,10 @@ impl Work {
 }
 
 impl super::ReadPipeline {
+    pub(in crate::session) fn maintain_transcripts(&self) {
+        self.state.schedule_transcript_maintenance();
+    }
+
     #[cfg(test)]
     pub(in crate::session) fn directory_probes(&self) -> &super::super::project::DirectoryProbes {
         &self.state.probes

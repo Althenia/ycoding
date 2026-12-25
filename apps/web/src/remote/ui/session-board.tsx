@@ -70,6 +70,7 @@ export function SessionBoard(props: {
   })))
   const changes = createMemo(() => sessionChanges((state().view?.capturedChanges ?? []).map((change) => ({ placementMessageID: change.placementMessageID, files: change.files.length > 0 ? change.files : [change] })), state().selectedSessionInfo?.directory))
   const olderHistory = () => state().history?.before !== undefined
+  const unloaded = () => state().history?.gap !== undefined
   const live = createMemo(() => {
     const status = state().interaction?.status
     const device = state().devices.find((entry) => entry.id === state().activeDeviceID)
@@ -106,7 +107,7 @@ export function SessionBoard(props: {
   const empty = () => <section class="landing landing__body session-overview" data-transcript-state="empty" aria-label="No messages yet">
     <WorkspaceOverview selected view={props.mode} onOpenSession={props.onOpenSession} />
   </section>
-  return <Show when={props.mode === "board"} fallback={<TimelineView empty={empty} title={state().selectedSessionInfo?.title}
+  return <><Show when={unloaded()}><p class="canvas__older">Some messages between the older and the newest ones are not loaded. <button type="button" class="button button--ghost button--small" onClick={() => void remote.store.loadNewerMessages()}>Load them</button></p></Show><Show when={props.mode === "board"} fallback={<TimelineView empty={empty} title={state().selectedSessionInfo?.title}
     onOpenFocus={props.reader.open} history={props.reader.history} onHistory={node => { if (props.reader.changes()) props.reader.close("changes"); desk.open(node.id, node.messageID) }}
     onLive={() => { props.reader.select(undefined); desk.clear() }} inspection={!!selected() && !props.reader.changes()}
     selectedKey={inspected() && historyKey(inspected()!)}
@@ -135,5 +136,5 @@ export function SessionBoard(props: {
         <CanvasView autoReveal={false} board={board()} sessionID={props.sessionID} position={() => props.scrollTop("board")} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} />
       </div>
     </Show>
-  </Show>
+  </Show></>
 }

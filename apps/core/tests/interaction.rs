@@ -88,6 +88,26 @@ async fn activate(authority: &Arc<Authority>, native: &Native) -> String {
     pending["generation"].as_str().unwrap().to_owned()
 }
 #[compio::test]
+async fn interaction_detail_names_the_target_kind_only_after_attach_and_keeps_it_through_a_stop() {
+    {
+        let (authority, _native, _) = fixture();
+        assert_eq!(authority.detail("ses_fixture"), json!({}));
+        let pending = authority
+            .request("ses_fixture", json!({"platform":"chrome"}))
+            .unwrap();
+        assert_eq!(
+            authority.detail("ses_fixture"),
+            json!({"generation":pending["generation"]})
+        );
+    }
+    let (authority, native, _) = fixture();
+    let generation = activate(&authority, &native).await;
+    let attached = json!({"generation":generation,"target":"chrome-tab"});
+    assert_eq!(authority.detail("ses_fixture"), attached);
+    assert!(authority.stop("ses_fixture", &generation));
+    assert_eq!(authority.detail("ses_fixture"), attached);
+}
+#[compio::test]
 async fn mounted_platforms_never_fall_back_to_a_temporary_browser() {
     let authority = Authority::new(Options::default());
     authority

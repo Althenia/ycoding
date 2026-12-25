@@ -146,6 +146,14 @@ pub trait ToolHost: Send + Sync {
         path: &LosslessString,
         output: Option<JsonValue>,
     ) -> Result<Option<JsonValue>, ToolFailure>;
+    fn rank_tools<'a>(
+        &'a self,
+        _query: &'a str,
+        _tied: &'a [ToolDescription],
+        _places: usize,
+    ) -> Pin<Box<dyn Future<Output = Option<Vec<usize>>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
     fn on_tool_call_start(&self, _: ToolCallStarted) -> ToolHookFuture<'_> {
         Box::pin(async {})
     }

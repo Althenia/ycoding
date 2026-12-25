@@ -19,6 +19,32 @@ export const mcpStatusWord: Readonly<Record<McpServerState, string>> = {
   needs_client_registration: "Client registration needed",
 }
 
+export type McpTemplate = { readonly server: string; readonly name: string; readonly uriTemplate: string; readonly description?: string }
+
+export function readMcpTemplates(value: unknown): readonly McpTemplate[] | undefined {
+  const data: unknown = typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined
+  const templates: unknown = typeof data === "object" && data !== null ? Reflect.get(data, "templates") : undefined
+  if (!Array.isArray(templates)) return undefined
+  return templates.flatMap((item: unknown) => {
+    if (typeof item !== "object" || item === null) return []
+    const server: unknown = Reflect.get(item, "server")
+    const name: unknown = Reflect.get(item, "name")
+    const uriTemplate: unknown = Reflect.get(item, "uriTemplate")
+    const description: unknown = Reflect.get(item, "description")
+    if (typeof server !== "string" || typeof name !== "string" || typeof uriTemplate !== "string") return []
+    return [{ server, name, uriTemplate, ...(typeof description === "string" ? { description } : {}) }]
+  })
+}
+
+export function mcpTemplateLine(row: McpServerRow, templates: readonly McpTemplate[] | "unread" | undefined) {
+  if (row.status !== "connected") return "Resource templates are listed once it is connected"
+  if (templates === undefined) return "Reading resource templates…"
+  if (templates === "unread") return "Resource templates could not be read"
+  const count = templates.filter((template) => template.server === row.name).length
+  if (count === 0) return "No resource templates"
+  return count === 1 ? "1 resource template" : `${count} resource templates`
+}
+
 export function mcpRequest(target: RemoteTransportRequest, input?: Readonly<Record<string, unknown>>): RemoteTransportRequest {
   return { ...target, input: input ?? {} }
 }
@@ -49,7 +75,11 @@ export function mcpAddition(draft: McpServerDraft): McpServerAddition | string {
   })
   if (pairs.some((pair) => !pair)) return "Write each entry as name: value."
   const secrets = pairs.length ? Object.fromEntries(pairs.filter((pair) => pair !== undefined)) : undefined
-  const url = URL.canParse(draft.url.trim()) ? new URL(draft.url.trim()) : undefined
-  if (!url || url.protocol !== "https:" || url.username || url.password) return "Use an HTTPS address without a user name or password."
-  return { server, config: { type: "remote", url: draft.url.trim(), ...(secrets ? { headers: secrets } : {}) } }
+  const address = draft.url.trim()
+  if (!address.includes("://") && /\s|^[./~]/.test(address)) return "A server that runs a command must be added on the machine itself. Nothing was sent."
+  const url = URL.canParse(address) ? new URL(address) : undefined
+  if (!url) return "Enter a complete HTTPS address."
+  if (url.protocol !== "https:") return "Use an HTTPS address."
+  if (url.username || url.password) return "Remove the user name and password from the address."
+  return { server, config: { type: "remote", url: address, ...(secrets ? { headers: secrets } : {}) } }
 }

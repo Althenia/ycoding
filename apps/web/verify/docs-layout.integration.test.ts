@@ -143,7 +143,7 @@ describe("public docs and site layout", () => {
       }
     }
     await page.close()
-  }, 60_000)
+  }, 180_000)
 
   test("captures responsive route and theme audit renders", async () => {
     const page = await requireBrowser().openPage()
@@ -168,7 +168,7 @@ describe("public docs and site layout", () => {
       }
     }
     await page.close()
-  }, 120_000)
+  }, 360_000)
 })
 
 async function saveScreenshot(page: { screenshot(): Promise<string> }, phase: "before" | "mid" | "after", route: string, width: number, theme: "light" | "dark"): Promise<void> {

@@ -297,7 +297,7 @@ function WorkspaceSettings(props: {
   }
   return <>
     <section class="preferences__group" aria-labelledby="workspace-defaults-heading">
-      <h2 id="workspace-defaults-heading">Session defaults</h2>
+      <h2 id="workspace-defaults-heading">Workspace defaults</h2>
       <SessionDefaultSwitches />
       <Show when={autonomy()}>{(modes) =>
         <div class="preferences__goal">
@@ -798,7 +798,7 @@ export function SettingsPage(props: SettingsProps) {
           <Show when={management() || pairingScreen()}><span class="mg-kicker">{management() ? "Management" : "Access & navigation"}</span></Show>
           <h1 ref={title} tabIndex={-1}>{pairingScreen() ? "Pair a device" : current().title}</h1>
         </div>
-        <Show when={!pairingScreen() && ([49, 50, 51, 52, 54, 57, 58, 59, 60, 61, 62, 63].includes(current().id) || voiceOverview())}>
+        <Show when={!pairingScreen() && ([49, 50, 51, 52, 53, 54, 57, 58, 59, 60, 61, 62, 63].includes(current().id) || voiceOverview())}>
           <button type="button" class="preferences__reset" aria-label={current().id === 49 ? "Reset Appearance settings" : current().id === 50 ? "Reset local tool grouping and paste preferences" : `Reset ${current().title}`} disabled={!pageReset()} title={pageReset() ? undefined : "Nothing on this page is stored in this browser."} onClick={() => pageReset()?.()}>
             <Icon name="reset" size={15} />Reset
           </button>
@@ -810,7 +810,7 @@ export function SettingsPage(props: SettingsProps) {
         <Match when={current().id === 50}><WorkspaceSettings goalDrafts={goalDrafts} setGoalDraft={setGoalDraft} registerReset={registerReset} onOpenModels={(source) => drillTo(settingsPages[5]!, source)} /></Match>
         <Match when={current().id === 51}><NotificationSettings registerReset={registerReset} onOpenVoice={(source) => drillTo(settingsPages.find((page) => page.id === 56)!, source)}><ExternalNotificationSettings /></NotificationSettings></Match>
         <Match when={current().id === 52}><KeyboardSettings registerReset={registerReset} /></Match>
-        <Match when={current().id === 53}><OfficeSettings office={props.office} /><Show when={props.phoneLayout}><p class="preferences__notice">Phones use the simplified Office floor; the detailed interactive map is available on wider screens.</p></Show></Match>
+        <Match when={current().id === 53}><OfficeSettings office={props.office} registerReset={registerReset} /><Show when={props.phoneLayout}><p class="preferences__notice">Phones use the simplified Office floor; the detailed interactive map is available on wider screens.</p></Show></Match>
         <Match when={current().id === 54}><ModelsPage target={props.target} binding={props.binding} connect={props.connect} /></Match>
         <Match when={current().id === 60}><IntegrationsPage target={props.target} dots={props.dots} openPrivacy={(source) => drillTo(settingsPages.find((page) => page.id === 61)!, source)} /></Match>
         <Match when={current().id === 55}><AgentsSkillsSettings {...props} registerReset={registerReset} onOpenWorkspace={(source) => drillTo(settingsPages[1]!, source)} onOpenSkillsManager={(source) => drillTo(managementPages[4]!, source)} /></Match>

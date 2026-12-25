@@ -987,7 +987,7 @@ export function MiniComposer(props: {
       <Show when={props.interruptPending}><p class="field__hint" role="status">Interrupting…</p></Show>
       <Show when={props.stopping}><p class="field__hint" role="status">Stopping the prompt you just sent…</p></Show>
       <Show when={pendingSend()}>{item => <p class="field__hint" role="status">{item().requestedModel && item().phase === "preparing" ? `Preparing ${footerModelName(item().requestedModel, undefined)}${item().requestedModel?.variant ? ` · ${item().requestedModel?.variant}` : ""} · ` : ""}Sending {item().label}…</p>}</Show>
-      <Show when={!pendingSend() && modelPending()}><p class="field__hint" role="status">Next send: {modelText()}</p></Show>
+      <Show when={!pendingSend() && modelPending()}><p class="field__hint composer__next-send" role="status">Next send: {modelText()}</p></Show>
       <Show when={unresolved() === props.text}><p class="field__hint" role="status">{targetCatalog()?.status === "ready" || targetCatalog()?.commandStatus === "ready" && targetCatalog()?.commands.some(item => props.text.trim().split(/\s/, 1)[0] === `/${item.name}`) ? "Catalog updated. Send again to continue." : catalog()?.status === "loading" && catalog()?.commandStatus !== "error" ? "Checking slash commands… Draft not sent." : "Command not verified. Draft not sent."}</p></Show>
       <Show when={heldSends().length > 0}><div class="composer__held-switches">
         <For each={heldSends()}>{(item) => <div class="composer__held-switch">

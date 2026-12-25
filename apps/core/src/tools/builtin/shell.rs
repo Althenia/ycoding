@@ -282,7 +282,9 @@ impl Drop for Abandoned {
         };
         let shell = self.shell.clone();
         crate::exec::spawn(async move {
-            let _ = shell.remove(&id).await;
+            let _ = shell
+                .remove_for(&id, "owner", "the tool call that ran it was dropped")
+                .await;
         })
         .detach();
     }
@@ -544,7 +546,10 @@ impl ShellTool {
             .retain_until_exit(&id, reservation)
             .map_err(|_| generic())?;
         let Ok(file) = info.file.to_utf8() else {
-            let _ = self.shell.remove(&id).await;
+            let _ = self
+                .shell
+                .remove_for(&id, "owner", "its output file has no readable name")
+                .await;
             return Err(generic());
         };
         let memory_limit_mb = prepared.memory_limit_mb;
@@ -622,7 +627,12 @@ impl ShellTool {
         }
         match exit {
             Exit::Cancelled => {
-                if self.shell.remove(&id).await.is_err() {
+                if self
+                    .shell
+                    .remove_for(&id, "owner", "the run that started it was stopped")
+                    .await
+                    .is_err()
+                {
                     let _ = self.shell.retain_until_exit(&id, lease);
                 }
                 abandoned.id = None;
@@ -678,13 +688,22 @@ impl ShellTool {
             .notice_owed(&watch.id, job.session_id.clone())
             .await
         {
-            let _ = self.shell.remove(&watch.id).await;
+            let _ = self
+                .shell
+                .remove_for(
+                    &watch.id,
+                    "owner",
+                    "its completion notice could not be recorded",
+                )
+                .await;
             return Err(error);
         }
         let lease = self.jobs.background(&job);
         let shell = self.shell.clone();
         let jobs = self.jobs.clone();
+        let held = self.shell.hold();
         crate::exec::spawn(async move {
+            let _held = held;
             let settled = settle_shell(&shell, &watch).await;
             let outcome = settled.as_ref().ok().filter(|outcome| !outcome.killed);
             let exit = outcome.and_then(|outcome| outcome.exit);

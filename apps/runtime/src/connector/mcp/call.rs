@@ -845,6 +845,7 @@ async fn directory_with(
         },
         request_id,
         remote: false,
+        older_peer: false,
         mcp: None,
         external,
         cancelled,

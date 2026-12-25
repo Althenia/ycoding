@@ -3,7 +3,7 @@ use std::rc::Rc;
 use gpui::{AnyElement, Context, Div, Role, Window, div, prelude::*, px, rgb};
 
 use super::{
-    Action as HostAction, Desktop, Root, column, screen_index, scroll_panel, settings_pages,
+    Action as HostAction, Desktop, Root, column, screen_index, scroll_panel, settings_pages, shell,
 };
 use crate::{
     gpui_view,
@@ -81,6 +81,7 @@ pub(super) enum Action {
     Continue,
     Cancel,
     Delete,
+    Undo,
     Dialog,
     Work,
     Density,
@@ -101,6 +102,7 @@ pub(super) struct Gallery {
     pub(super) screen: Option<usize>,
     feedback: &'static str,
     working: bool,
+    undoable: bool,
     density: usize,
     autosave: bool,
     view: usize,
@@ -118,6 +120,7 @@ impl Default for Gallery {
             screen: None,
             feedback: "Select an action to see feedback.",
             working: false,
+            undoable: false,
             density: 0,
             autosave: true,
             view: 0,
@@ -133,10 +136,23 @@ impl Default for Gallery {
 
 impl Gallery {
     pub(super) fn apply(&mut self, action: Action) {
+        if matches!(
+            action,
+            Action::Continue
+                | Action::Cancel
+                | Action::Delete
+                | Action::Undo
+                | Action::Dialog
+                | Action::Work
+                | Action::Notice
+        ) {
+            self.undoable = action == Action::Delete;
+        }
         match action {
             Action::Continue => self.feedback = "Continue pressed. Nothing was sent.",
             Action::Cancel => self.feedback = "Cancelled. Nothing changed.",
             Action::Delete => self.feedback = "Delete pressed. This example removes nothing.",
+            Action::Undo => self.feedback = "Delete undone. The example is as it was.",
             Action::Dialog => self.feedback = "Dialog opened.",
             Action::Work => {
                 self.working = !self.working;
@@ -347,11 +363,24 @@ impl Desktop {
                             )),
                     ),
             )
-            .child(gpui_view::spoken(
-                Role::Status,
-                self.gallery.feedback,
-                self.gallery.feedback,
-            ))
+            .child(
+                row()
+                    .child(gpui_view::spoken(
+                        Role::Status,
+                        self.gallery.feedback,
+                        self.gallery.feedback,
+                    ))
+                    .children(self.gallery.undoable.then(|| {
+                        self.filled_button(
+                            "gallery-undo",
+                            "Undo",
+                            Action::Undo,
+                            palette.sheet,
+                            palette.ink,
+                            palette,
+                        )
+                    })),
+            )
             .into_any_element()
     }
 
@@ -653,12 +682,18 @@ impl Desktop {
                             ),
                     ),
             )
-            .child(self.button(
-                "gallery-open-workspace",
-                "Open workspace",
-                None,
-                HostAction::Intent(Intent::Show(Page::Chat)),
-            ))
+            .child(
+                shell::text_action(
+                    self.button(
+                        "gallery-open-workspace",
+                        "Open workspace",
+                        None,
+                        HostAction::Intent(Intent::Show(Page::Chat)),
+                    ),
+                    palette,
+                )
+                .font_weight(gpui::FontWeight::BOLD),
+            )
             .into_any_element()
     }
 
@@ -774,12 +809,20 @@ impl Desktop {
                     .when(
                         matches!(data, Data::Loading | Data::Offline | Data::Error),
                         |panel| {
-                            panel.child(row().child(self.gallery_button(
-                                "gallery-retry",
-                                "Retry",
-                                None,
-                                Action::Retry,
-                            )))
+                            panel.child(
+                                row().child(
+                                    shell::text_action(
+                                        self.gallery_button(
+                                            "gallery-retry",
+                                            "Retry",
+                                            None,
+                                            Action::Retry,
+                                        ),
+                                        palette,
+                                    )
+                                    .font_weight(gpui::FontWeight::BOLD),
+                                ),
+                            )
                         },
                     ),
             )
@@ -790,6 +833,28 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_destructive_example_can_be_undone_until_the_next_action() {
+        let mut gallery = Gallery::default();
+        assert!(!gallery.undoable);
+        gallery.apply(Action::Delete);
+        assert!(gallery.undoable);
+        gallery.apply(Action::Undo);
+        assert!(!gallery.undoable);
+        assert_eq!(gallery.feedback, "Delete undone. The example is as it was.");
+        for later in [
+            Action::Continue,
+            Action::Cancel,
+            Action::Dialog,
+            Action::Work,
+            Action::Notice,
+        ] {
+            gallery.apply(Action::Delete);
+            gallery.apply(later);
+            assert!(!gallery.undoable);
+        }
+    }
 
     #[test]
     fn the_component_state_controls_change_only_what_they_name() {

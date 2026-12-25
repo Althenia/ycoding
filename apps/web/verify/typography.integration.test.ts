@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import { afterAll, beforeAll, expect, test, setDefaultTimeout } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeRecord, decodeString } from "./cdp"
 
 const port = 4492
@@ -6,6 +6,8 @@ const chrome = process.env.YCODING_WEB_CHROME
 if (!chrome) throw new Error("Set YCODING_WEB_CHROME")
 let server: ReturnType<typeof Bun.spawn>
 let browser: Awaited<ReturnType<typeof launchBrowser>>
+setDefaultTimeout(60_000)
+
 beforeAll(async () => {
   server = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
   for (let i = 0; i < 60; i++) { if (await fetch(`http://127.0.0.1:${port}/verify/typography-fixture.html`).then((response) => response.ok).catch(() => false)) break; await Bun.sleep(100) }
@@ -15,7 +17,7 @@ beforeAll(async () => {
     await warm.navigate(`http://127.0.0.1:${port}/`)
     await warm.evaluate(`new Promise((resolve) => { const done = () => document.querySelector('.marketing') !== null && (observer.disconnect(), resolve(true)); const observer = new MutationObserver(done); observer.observe(document, { childList: true, subtree: true }); done() })`)
   } finally { await warm.close() }
-}, 30_000)
+}, 90_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 async function wait(page: Awaited<ReturnType<typeof browser.openPage>>, expression: string) {
   for (let i = 0; i < 100; i++) { if (await page.evaluate(expression)) return; await Bun.sleep(30) }
@@ -114,13 +116,13 @@ for (const width of [320, 1280]) for (const theme of ["light", "dark"]) test(`Pu
     await wait(page, `document.querySelector('.composer__input') !== null && document.querySelector('.transcript-md p') !== null`)
     await page.evaluate(`document.fonts.ready`)
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
-    expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer__input')).fontFamily`)).toStartWith('"Geist Pixel Square",')
-    expect((await page.platformFonts(".transcript-md p")).some(font => font.isCustomFont && font.glyphCount > 0 && font.familyName.includes("Geist Pixel"))).toBe(true)
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer__input')).fontFamily`)).toStartWith("Geist,")
+    expect((await page.platformFonts(".transcript-md p")).some(font => font.isCustomFont && font.glyphCount > 0 && /^Geist(?! Pixel| Mono)/.test(font.familyName))).toBe(true)
     expect((await page.platformFonts(width < 768 ? ".composer__mobile-trigger" : ".top-bar__repository")).some((font) => font.isCustomFont && font.familyName.includes("JetBrains Mono"))).toBe(true)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=${theme}&noSelection=1`)
-    await wait(page, `document.querySelector('.landing__ask') !== null`)
+    await wait(page, `document.querySelector('.new-session-composer__headline') !== null`)
     await page.evaluate(`document.fonts.ready`)
-    expect((await page.platformFonts(".landing__ask")).some(font => font.isCustomFont && font.glyphCount > 0 && font.familyName.includes("Geist Pixel"))).toBe(true)
+    expect((await page.platformFonts(".new-session-composer__headline")).some(font => font.isCustomFont && font.glyphCount > 0 && font.familyName.includes("Geist Pixel"))).toBe(true)
   } finally { await page.close() }
 })
 

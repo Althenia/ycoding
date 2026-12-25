@@ -158,6 +158,7 @@ fn fact(
         prompt_cache_key: "forecast-private-namespace".into(),
         usage_reported: Some(1),
         cache_read_reported: None,
+        cache_write_reported: None,
         tokens: Document::new(
             parse_json(r#"{"input":600,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#)
                 .unwrap(),

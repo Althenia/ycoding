@@ -3,12 +3,14 @@ import type { InteractionControlMode, InteractionFrame, InteractionLive, Interac
 export type { InteractionPauseReason }
 export type InteractionStatus = NativeInteractionStatus
 export type InteractionPlatform = "chrome" | "macos"
+export type InteractionTargetKind = "chrome-tab" | "chrome-owned" | "chrome-isolated" | "macos-window"
 export type InteractionControlAction = "steer" | "pause" | "stop_action"
 type Frame = Omit<InteractionFrame, "base64"> & { readonly bytes: Uint8Array<ArrayBuffer> }
 type Request = SessionInteractionRequestInput["payload"]
 type ReadStatus = InteractionStatus | "unsupported" | "error"
 type Source = {
   status: (signal: AbortSignal) => Promise<ReadStatus>
+  detail?: (signal: AbortSignal) => Promise<unknown>
   preview: (generation: string, signal: AbortSignal) => Promise<unknown>
   stop: (generation: string) => Promise<unknown>
   resume?: (generation: string) => Promise<unknown>
@@ -19,6 +21,7 @@ type Source = {
 export type InteractionView = {
   readonly status: ReadStatus | "checking"
   readonly revealed: boolean
+  readonly target?: InteractionTargetKind
   readonly frame?: Frame
   readonly readingFrame?: boolean
   readonly busy?: "stop" | "request" | "resume" | InteractionControlAction
@@ -332,6 +335,7 @@ export function createInteractionControl(publish: (view: InteractionView | undef
   let owner: { readonly source: Source; readonly signal: AbortController } | undefined
   let view = idle
   let statusFlight: typeof owner
+  let detailKey: string | undefined
   let previewFlight: AbortController | undefined
   let statusAgain = false
   let previewAgain = false
@@ -382,6 +386,18 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     }
   }
 
+  const loadDetail = async (scope: NonNullable<typeof owner>, key: string, generation: string) => {
+    const reply = record(await scope.source.detail?.(scope.signal.signal).catch(() => undefined))
+    if (scope !== owner || key !== detailKey) return
+    if (!reply) {
+      detailKey = undefined
+      return
+    }
+    const target = reply.target
+    if (reply.generation === generation && (target === "chrome-tab" || target === "chrome-owned" || target === "chrome-isolated" || target === "macos-window"))
+      update({ target })
+  }
+
   const refresh = async () => {
     const scope = owner
     if (!scope) return
@@ -403,7 +419,13 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     if (status !== "error") point(stoppableGeneration(status))
     if (!next || next.generation !== active(view.status)?.generation) clearPreview()
     if (steerPending && typeof status !== "string" && !((status.state === "active" || status.state === "paused") && status.generation === steerPending.generation)) steerPending = undefined
-    update({ status, revealed: !!next && view.revealed })
+    const generation = typeof status !== "string" && status.state !== "unavailable" ? status.generation : undefined
+    const key = generation && typeof status !== "string" ? `${generation}:${status.state}` : undefined
+    const changed = key !== detailKey
+    const kept = generation !== undefined && view.status !== "checking" && typeof view.status !== "string" && "generation" in view.status && view.status.generation === generation
+    detailKey = key
+    update({ status, revealed: !!next && view.revealed, ...(generation === undefined || (changed && !kept) ? { target: undefined } : {}) })
+    if (changed && key && generation) void loadDetail(scope, key, generation)
     void loadPreview()
   }
 
@@ -412,6 +434,7 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     previewFlight?.abort()
     statusFlight = undefined
     previewFlight = undefined
+    detailKey = undefined
     statusAgain = false
     previewAgain = false
     owner = source ? { source, signal: new AbortController() } : undefined

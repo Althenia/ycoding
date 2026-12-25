@@ -15,7 +15,10 @@ use ycoding_schema::{
 };
 use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
-    session::{Message, MessageTable, SessionTable},
+    session::{
+        Message, MessageTable, SessionTable,
+        captured::{self, Unproven, unstored_write},
+    },
     tuple_key,
 };
 
@@ -26,14 +29,7 @@ const FILE_TOOLS: [&str; 4] = ["edit", "write", "patch", "apply_patch"];
 const SUBAGENT: &str = "subagent";
 const SUBAGENT_CONTROL: &str = "subagent_control";
 const CAPTURED_INDEX: &str = "session_message_captured_idx";
-const STORED_CAPTURED_TOOLS: [&str; 6] = [
-    "edit",
-    "patch",
-    "apply_patch",
-    SUBAGENT,
-    SUBAGENT_CONTROL,
-    "execute",
-];
+const SEQUENCE_INDEX: &str = "session_message_session_seq_idx";
 
 #[derive(Debug)]
 pub struct MessageDecodeError {
@@ -101,6 +97,21 @@ impl Attribution {
         Ok(())
     }
 
+    fn absorb(
+        &mut self,
+        snapshot: &Snapshot,
+        id: &session::Id,
+        row: &Message,
+        next_user: &mut Option<i64>,
+        budget: usize,
+    ) -> Result<(), Error> {
+        let record = decode(row)?;
+        if record.kind == InputType::Assistant && next_user.is_some_and(|next| row.seq >= next) {
+            *next_user = self.position(snapshot, id, row.seq, budget)?;
+        }
+        self.put(row.seq, record, budget)
+    }
+
     fn position(
         &mut self,
         snapshot: &Snapshot,
@@ -123,6 +134,69 @@ impl Attribution {
             self.put(end, placement, budget)?;
         }
         Ok(next)
+    }
+
+    fn scan_writes(
+        &mut self,
+        snapshot: &Snapshot,
+        id: &session::Id,
+        budget: usize,
+    ) -> Result<Option<Vec<i64>>, Error> {
+        let prefix = tuple_key(&[
+            KeyPart::String(id.as_lossless()),
+            KeyPart::String(&LosslessString::from("assistant")),
+        ]);
+        let mut writes = Vec::new();
+        let mut complete = true;
+        let mut next_user = Some(i64::MIN);
+        let mut after = None;
+        loop {
+            let page = crate::skip::index_page::<MessageTable>(
+                snapshot,
+                "session_message_session_type_seq_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: after.as_ref(),
+                    limit: PAGE,
+                },
+                STAGE,
+            )?;
+            complete &= page.skipped == 0;
+            for row in page.records.iter().filter(|row| unstored_write(row)) {
+                writes.push(row.seq);
+                self.absorb(snapshot, id, row, &mut next_user, budget)?;
+            }
+            after = page.next;
+            if after.is_none() {
+                return Ok(complete.then_some(writes));
+            }
+        }
+    }
+
+    fn recorded_writes(
+        &mut self,
+        snapshot: &Snapshot,
+        id: &session::Id,
+        budget: usize,
+    ) -> Result<(), Error> {
+        let mut next_user = Some(i64::MIN);
+        let mut after = None;
+        loop {
+            let page = captured::writes(snapshot, id.as_lossless(), after, PAGE)?;
+            let Some(&last) = page.last() else {
+                return Ok(());
+            };
+            for seq in page {
+                if let Some(row) = exact(snapshot, id, SEQUENCE_INDEX, seq)?.filter(unstored_write)
+                {
+                    self.absorb(snapshot, id, &row, &mut next_user, budget)?;
+                }
+            }
+            after = Some(last);
+        }
     }
 
     fn refresh(
@@ -164,26 +238,9 @@ impl Attribution {
             }
         }
         for &seq in dirty {
-            let exact = tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::I64(seq)]);
-            let at = |index: &'static str| {
-                crate::skip::index_page::<MessageTable>(
-                    snapshot,
-                    index,
-                    IndexQuery {
-                        lower: Bound::Included(&exact),
-                        upper: Bound::Included(&exact),
-                        prefix: None,
-                        order: IndexOrder::Ascending,
-                        after: None,
-                        limit: 1,
-                    },
-                    STAGE,
-                )
-                .map(|mut page| page.records.pop())
-            };
-            let row = match at(CAPTURED_INDEX)? {
+            let row = match exact(snapshot, id, CAPTURED_INDEX, seq)? {
                 Some(row) => Some(row),
-                None => at("session_message_session_seq_idx")?.filter(unstored_write),
+                None => exact(snapshot, id, SEQUENCE_INDEX, seq)?.filter(unstored_write),
             };
             if let Some(row) = row {
                 self.put(seq, decode(&row)?, budget)?;
@@ -252,64 +309,48 @@ impl Service {
     ) -> Result<Attribution, Error> {
         let snapshot = self.client.snapshot()?;
         let prefix = key(id.as_lossless());
-        if snapshot.get::<SessionTable>(&prefix)?.is_none() {
+        let Some(session) = snapshot.get::<SessionTable>(&prefix)? else {
             return Err(Error::Domain {
                 kind: "not_found",
                 message: "Session not found",
             });
-        }
+        };
         let mut result = Attribution::default();
         if let Some((prior, dirty)) = previous {
             result = prior.clone();
             result.refresh(&snapshot, id, dirty, budget)?;
         } else {
-            let assistant = LosslessString::from("assistant");
-            let sources = [
-                (CAPTURED_INDEX, prefix.clone()),
-                (
-                    "session_message_session_type_seq_idx",
-                    tuple_key(&[
-                        KeyPart::String(id.as_lossless()),
-                        KeyPart::String(&assistant),
-                    ]),
-                ),
-            ];
-            for (index, prefix) in sources {
-                let mut after = None;
-                let mut next_user = Some(i64::MIN);
-                loop {
-                    let page = crate::skip::index_page::<MessageTable>(
-                        &snapshot,
-                        index,
-                        IndexQuery {
-                            lower: Bound::Unbounded,
-                            upper: Bound::Unbounded,
-                            prefix: Some(&prefix),
-                            order: IndexOrder::Ascending,
-                            after: after.as_ref(),
-                            limit: PAGE,
-                        },
-                        STAGE,
-                    )?;
-                    let done = page.next.is_none();
-                    after = page.next;
-                    for row in page.records {
-                        if index != CAPTURED_INDEX && !unstored_write(&row) {
-                            continue;
-                        }
-                        let seq = row.seq;
-                        let record = decode(&row)?;
-                        if record.kind == InputType::Assistant
-                            && next_user.is_some_and(|next| seq >= next)
-                        {
-                            next_user = result.position(&snapshot, id, seq, budget)?;
-                        }
-                        result.put(seq, record, budget)?;
-                    }
-                    if done {
-                        break;
+            let mut next_user = Some(i64::MIN);
+            let mut after = None;
+            loop {
+                let page = crate::skip::index_page::<MessageTable>(
+                    &snapshot,
+                    CAPTURED_INDEX,
+                    IndexQuery {
+                        lower: Bound::Unbounded,
+                        upper: Bound::Unbounded,
+                        prefix: Some(&prefix),
+                        order: IndexOrder::Ascending,
+                        after: after.as_ref(),
+                        limit: PAGE,
+                    },
+                    STAGE,
+                )?;
+                for row in page.records {
+                    result.absorb(&snapshot, id, &row, &mut next_user, budget)?;
+                }
+                after = page.next;
+                if after.is_none() {
+                    break;
+                }
+            }
+            match captured::unproven(&snapshot, id.as_lossless(), session.time_created)? {
+                Some(unproven) => {
+                    if let Some(writes) = result.scan_writes(&snapshot, id, budget)? {
+                        self.fill(unproven, writes);
                     }
                 }
+                None => result.recorded_writes(&snapshot, id, budget)?,
             }
         }
         if let Some((seq, user)) = boundary(&snapshot, id, "user", IndexOrder::Ascending, None)? {
@@ -317,6 +358,25 @@ impl Service {
         }
         result.position = snapshot.projection_position();
         Ok(result)
+    }
+
+    fn fill(&self, unproven: Unproven, writes: Vec<i64>) {
+        let client = self.client.clone();
+        crate::exec::spawn_blocking(move || {
+            let filled = (|| -> Result<(), Error> {
+                for batch in writes.chunks(PAGE) {
+                    if !unproven.record(&client, batch)? {
+                        return Ok(());
+                    }
+                }
+                unproven.prove(&client)?;
+                Ok(())
+            })();
+            if let Err(error) = filled {
+                tracing::warn!(%error, "captured write rows could not be recorded");
+            }
+        })
+        .detach();
     }
 
     pub fn captured_inputs(
@@ -380,6 +440,29 @@ impl Service {
                 .map_err(record_error)?,
         })
     }
+}
+
+fn exact(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    index: &'static str,
+    seq: i64,
+) -> Result<Option<Message>, Error> {
+    let exact = tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::I64(seq)]);
+    crate::skip::index_page::<MessageTable>(
+        snapshot,
+        index,
+        IndexQuery {
+            lower: Bound::Included(&exact),
+            upper: Bound::Included(&exact),
+            prefix: None,
+            order: IndexOrder::Ascending,
+            after: None,
+            limit: 1,
+        },
+        STAGE,
+    )
+    .map(|mut page| page.records.pop())
 }
 
 pub fn changed_message(key: &[u8]) -> Option<(LosslessString, i64)> {
@@ -466,26 +549,6 @@ const STAGE: &str = "captured changes";
 
 fn report(primary: &[u8], reason: &'static str) {
     crate::skip::report(STAGE, &crate::skip::item(primary), reason);
-}
-
-fn unstored_write(row: &Message) -> bool {
-    let Some(JsonValue::Array(parts)) = field(&row.data, &["content"]) else {
-        return false;
-    };
-    let names = || {
-        parts
-            .iter()
-            .filter(|part| {
-                string(part, &["type"]).is_some_and(|kind| kind.as_str() == Some("tool"))
-            })
-            .filter_map(|part| string(part, &["name"]))
-    };
-    row.type_.as_str() == Some("assistant")
-        && names().any(|name| name.as_str() == Some("write"))
-        && !names().any(|name| {
-            name.as_str()
-                .is_some_and(|name| STORED_CAPTURED_TOOLS.contains(&name))
-        })
 }
 
 fn input(row: &Message) -> JsonValue {
@@ -615,4 +678,281 @@ fn file(entry: &JsonValue) -> Option<JsonValue> {
 
 fn string(value: &JsonValue, path: &[&str]) -> Option<LosslessString> {
     field(value, path).and_then(text).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ycoding_schema::parse_json;
+    use ycoding_store::{
+        Client, Metadata, Options, Store, native,
+        project::{Project, ProjectTable},
+        resources::{Kv, KvTable},
+        session::{Session, reserve_sequence},
+    };
+
+    const WRITE: &str = r#"{"content":[{"type":"tool","id":"call","name":"write","state":{"status":"completed","input":{},"structured":{},"content":[]}}],"time":{"created":1,"completed":1},"agent":"build","model":{"providerID":"p","id":"m"}}"#;
+    const PLAIN: &str = r#"{"content":[],"time":{"created":1,"completed":1},"agent":"build","model":{"providerID":"p","id":"m"}}"#;
+    const USER: &str = r#"{"text":"ask","time":{"created":1}}"#;
+    const BUDGET: usize = 1 << 20;
+
+    fn id() -> session::Id {
+        session::Id::new("ses_captured").unwrap()
+    }
+
+    fn commit<R: Send + 'static>(
+        client: &Client,
+        operation: impl FnOnce(&mut ycoding_store::Write<'_>) -> Result<R, Error> + Send + 'static,
+    ) -> R {
+        client.submit(operation).unwrap().wait().unwrap()
+    }
+
+    fn row(seq: i64, type_: &str, data: &str) -> Message {
+        Message {
+            id: format!("msg_{seq:04}").into(),
+            session_id: id().as_lossless().clone(),
+            type_: type_.into(),
+            seq,
+            time_created: seq,
+            time_updated: seq,
+            data: parse_json(data).unwrap(),
+        }
+    }
+
+    fn put(store: &Store, seq: i64, type_: &'static str, data: &'static str) {
+        commit(&store.client(), move |tx| {
+            MessageTable::put(tx, &row(seq, type_, data))?;
+            reserve_sequence(tx, id().as_lossless(), seq)
+        });
+    }
+
+    fn store() -> Store {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([47; 16], 1),
+        )
+        .unwrap();
+        commit(&store.client(), |tx| {
+            ProjectTable::insert(
+                tx,
+                &Project {
+                    id: "prj".into(),
+                    worktree: "/synthetic".into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            SessionTable::insert(
+                tx,
+                &Session {
+                    id: id().as_lossless().clone(),
+                    project_id: "prj".into(),
+                    workspace_id: None,
+                    parent_id: None,
+                    fork_session_id: None,
+                    fork_message_id: None,
+                    fork_seq: None,
+                    directory: "/synthetic".into(),
+                    path: None,
+                    title: "captured".into(),
+                    cost: 0.0,
+                    tokens_input: 0,
+                    tokens_output: 0,
+                    tokens_reasoning: 0,
+                    tokens_cache_read: 0,
+                    tokens_cache_write: 0,
+                    revert: None,
+                    permission: None,
+                    autonomy: None,
+                    autonomy_revision: 0,
+                    orchestration_revision: 0,
+                    agent: None,
+                    model: None,
+                    profile_binding: None,
+                    daybreak: None,
+                    time_created: 7,
+                    time_updated: 7,
+                    time_archived: None,
+                    time_removed: None,
+                    time_active: None,
+                    time_pinned: None,
+                    time_suspended: None,
+                    usage_pruned_through: None,
+                    origin: None,
+                    scope: "bound".into(),
+                },
+            )
+        });
+        store
+    }
+
+    fn listed(client: &Client) -> Vec<String> {
+        Service::new(client.clone())
+            .captured_attribution(&id(), BUDGET, None)
+            .unwrap()
+            .items()
+            .map(|input| input.id.as_lossless().to_utf8().unwrap())
+            .collect()
+    }
+
+    fn kv(store: &Store) -> Vec<Kv> {
+        store
+            .client()
+            .snapshot()
+            .unwrap()
+            .scan::<KvTable>(Bound::Unbounded, Bound::Unbounded, 1_000)
+            .unwrap()
+    }
+
+    fn replace_kv(store: &Store, rows: Vec<Kv>) {
+        let current = kv(store);
+        commit(&store.client(), move |tx| {
+            for row in current {
+                tx.delete::<KvTable>(&tuple_key(&[KeyPart::String(&row.key)]))?;
+            }
+            for row in rows {
+                KvTable::put(tx, &row)?;
+            }
+            Ok(())
+        });
+    }
+
+    fn unproven(store: &Store) -> Option<Unproven> {
+        let snapshot = store.client().snapshot().unwrap();
+        captured::unproven(&snapshot, id().as_lossless(), 7).unwrap()
+    }
+
+    fn recorded(store: &Store) -> Vec<i64> {
+        let snapshot = store.client().snapshot().unwrap();
+        captured::writes(&snapshot, id().as_lossless(), None, 1_000).unwrap()
+    }
+
+    fn until_proven(store: &Store) {
+        let started = std::time::Instant::now();
+        while unproven(store).is_some() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the background fill never proved the rows"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn turns(store: &Store) {
+        put(store, 1, "user", USER);
+        put(store, 2, "assistant", WRITE);
+        put(store, 3, "user", USER);
+        for seq in 4..68 {
+            put(store, seq, "assistant", PLAIN);
+        }
+    }
+
+    #[test]
+    fn a_new_session_lists_a_write_under_its_turn_from_few_stored_rows() {
+        let store = store();
+        turns(&store);
+        assert!(unproven(&store).is_none());
+        assert_eq!(recorded(&store), [2]);
+        let reads = store.client().read_statement(usize::MAX);
+        assert_eq!(listed(reads.client()), ["msg_0001", "msg_0002"]);
+        assert!(reads.usage().rows < 32, "{}", reads.usage().rows);
+    }
+
+    #[test]
+    fn a_write_that_leaves_and_returns_at_the_same_sequence_follows_the_message() {
+        let store = store();
+        put(&store, 1, "user", USER);
+        put(&store, 2, "assistant", WRITE);
+        let first = Service::new(store.client())
+            .captured_attribution(&id(), BUDGET, None)
+            .unwrap();
+        put(&store, 2, "assistant", PLAIN);
+        assert!(recorded(&store).is_empty());
+        assert_eq!(listed(&store.client()), ["msg_0001"]);
+        let dirty = BTreeSet::from([2]);
+        let edited = Service::new(store.client())
+            .captured_attribution(&id(), BUDGET, Some((&first, &dirty)))
+            .unwrap();
+        assert!(!edited.same_inputs(&first));
+        put(&store, 2, "assistant", WRITE);
+        assert_eq!(recorded(&store), [2]);
+        assert_eq!(listed(&store.client()), ["msg_0001", "msg_0002"]);
+    }
+
+    #[test]
+    fn deleting_messages_and_the_session_leaves_no_rows() {
+        let store = store();
+        turns(&store);
+        commit(&store.client(), |tx| {
+            tx.delete::<MessageTable>(&tuple_key(&[KeyPart::String(&"msg_0002".into())]))
+                .map(|_| ())
+        });
+        assert!(recorded(&store).is_empty());
+        put(&store, 2, "assistant", WRITE);
+        commit(&store.client(), |tx| {
+            for seq in 1..68 {
+                let name = LosslessString::from(format!("msg_{seq:04}").as_str());
+                tx.delete::<MessageTable>(&tuple_key(&[KeyPart::String(&name)]))?;
+            }
+            tx.delete::<SessionTable>(&key(id().as_lossless()))
+                .map(|_| ())
+        });
+        assert!(kv(&store).is_empty());
+    }
+
+    #[test]
+    fn a_store_without_rows_answers_completely_and_then_reads_few_rows() {
+        let store = store();
+        turns(&store);
+        replace_kv(&store, Vec::new());
+        assert_eq!(listed(&store.client()), ["msg_0001", "msg_0002"]);
+        until_proven(&store);
+        assert_eq!(recorded(&store), [2]);
+        let reads = store.client().read_statement(usize::MAX);
+        assert_eq!(listed(reads.client()), ["msg_0001", "msg_0002"]);
+        assert!(reads.usage().rows < 32, "{}", reads.usage().rows);
+    }
+
+    #[test]
+    fn an_edit_by_a_release_without_rows_invalidates_the_proof() {
+        let store = store();
+        turns(&store);
+        let before = kv(&store);
+        put(&store, 4, "assistant", WRITE);
+        commit(&store.client(), |tx| {
+            reserve_sequence(tx, id().as_lossless(), 68)
+        });
+        replace_kv(&store, before);
+        assert!(unproven(&store).is_some());
+        assert_eq!(
+            listed(&store.client()),
+            ["msg_0001", "msg_0002", "msg_0003", "msg_0004", "msg_0067"]
+        );
+        until_proven(&store);
+        assert_eq!(recorded(&store), [2, 4]);
+    }
+
+    #[test]
+    fn an_interrupted_fill_proves_nothing_and_a_late_one_is_refused() {
+        let store = store();
+        turns(&store);
+        replace_kv(&store, Vec::new());
+        let fill = unproven(&store).unwrap();
+        assert!(fill.record(&store.client(), &[2]).unwrap());
+        assert!(unproven(&store).is_some());
+        put(&store, 68, "assistant", PLAIN);
+        assert!(!fill.prove(&store.client()).unwrap());
+        assert!(!fill.record(&store.client(), &[2]).unwrap());
+        assert!(unproven(&store).is_some());
+        assert_eq!(listed(&store.client()), ["msg_0001", "msg_0002"]);
+    }
 }

@@ -416,7 +416,20 @@ fn project_card(
         .collect();
 
     let process_section: AnyElement = if let Some(work) = work {
-        let rows = render_process_rows(ctx, project, work);
+        let mut rows = render_process_rows(ctx, project, work);
+        if work.shortened {
+            let selector = format!("project-commands-shortened-{}", project.id);
+            rows.push(
+                div()
+                    .id(selector.clone())
+                    .debug_selector(move || selector)
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child("Not all commands are listed")
+                    .into_any_element(),
+            );
+        }
         if rows.is_empty() {
             div()
                 .font_family(MONO)
@@ -590,12 +603,27 @@ fn project_card(
             div()
                 .mt_2()
                 .mb(px(20.))
-                .truncate()
+                .flex()
+                .min_w_0()
                 .font_family(MONO)
                 .text_size(px(11.5))
                 .line_height(px(16.))
                 .text_color(rgb(palette.secondary_ink))
-                .child(safe_text(&project.master.directory)),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(safe_text(&project.master.directory)),
+                )
+                .child(div().flex_none().child(format!(
+                    " \u{b7} {}",
+                    super::super::branch_text(
+                        ctx.state,
+                        &project.master.session_id,
+                        ctx.revision,
+                        ctx.submit,
+                    )
+                ))),
         )
         .child(
             div()

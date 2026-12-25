@@ -269,12 +269,17 @@ pub(crate) fn localize(frame: &mut Frame) {
 pub(crate) struct Peer {
     socket: ycoding_moq::Carrier,
     connection: ycoding_protocol::connection::Connection,
+    older: bool,
 }
 
 const PEER_SOURCE: &str = "epoch_fixture";
 const PEER_CONNECTION: &str = "conn_fixture";
 
 pub(crate) async fn accept_peer(listener: &mut ycoding_moq::Listener, source: &str) -> Peer {
+    accept(listener, source, false).await
+}
+
+async fn accept(listener: &mut ycoding_moq::Listener, source: &str, older: bool) -> Peer {
     use std::collections::BTreeSet;
     use ycoding_moq::{Incoming, Mapping, Options};
     use ycoding_protocol::{
@@ -306,7 +311,11 @@ pub(crate) async fn accept_peer(listener: &mut ycoding_moq::Listener, source: &s
         0,
     )
     .unwrap();
-    let mut peer = Peer { socket, connection };
+    let mut peer = Peer {
+        socket,
+        connection,
+        older,
+    };
     let Incoming::Frame(bytes) = peer.socket.recv().await else {
         panic!("expected open frame");
     };
@@ -323,6 +332,14 @@ pub(crate) async fn accept_peer(listener: &mut ycoding_moq::Listener, source: &s
 }
 
 pub(crate) async fn peer() -> (ycoding_client::Client, Peer) {
+    connected(false).await
+}
+
+pub(crate) async fn older_peer() -> (ycoding_client::Client, Peer) {
+    connected(true).await
+}
+
+async fn connected(older: bool) -> (ycoding_client::Client, Peer) {
     use compio::{
         BufResult,
         io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -358,7 +375,7 @@ pub(crate) async fn peer() -> (ycoding_client::Client, Peer) {
     });
     let (client, peer) = futures_util::join!(
         Client::connect(Endpoint::explicit(&origin, None).unwrap()),
-        accept_peer(&mut listener, PEER_SOURCE)
+        accept(&mut listener, PEER_SOURCE, older)
     );
     health_task.await.unwrap();
     (client.unwrap(), peer)
@@ -369,7 +386,13 @@ impl Peer {
         use prost::Message as _;
         use ycoding_protocol::connection::Decision;
         while let Some(prepared) = self.connection.prepare_handoff(0) {
-            let bytes = prepared.frame().encode_to_vec();
+            let mut frame = prepared.frame().clone();
+            if self.older
+                && let Some(ycoding_protocol::v5::frame::Body::Ready(ready)) = &mut frame.body
+            {
+                ready.contract_digest.fill(0xa9);
+            }
+            let bytes = frame.encode_to_vec();
             assert!(matches!(
                 self.connection
                     .handoff(prepared, bytes.len() as u64, 0)

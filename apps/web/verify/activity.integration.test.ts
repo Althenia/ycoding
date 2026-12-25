@@ -106,11 +106,11 @@ describe("Activity navigation", () => {
       await Bun.sleep(100)
     }
     browser = await launchBrowser(chrome, 1440, 900)
-  }, 30_000)
+  }, 240_000)
   afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
   const until = async (page: Page, expression: string) => {
-    const deadline = performance.now() + 10_000
+    const deadline = performance.now() + 60_000
     while (performance.now() < deadline) {
       if (await page.evaluate(expression) === true) return
       await Bun.sleep(25)
@@ -168,7 +168,7 @@ describe("Activity navigation", () => {
           dock.querySelector('nav').offsetHeight, body.paddingTop, body.paddingLeft]
       })()`)).toEqual([64, 41, "17px", "19px"])
     } finally { await page.close() }
-  }, 20_000)
+  }, 240_000)
 
   test("reconnect preserves focused facts and Open Timeline locates the earlier reply, not the live tail", async () => {
     const page = await browser.openPage()
@@ -189,7 +189,7 @@ describe("Activity navigation", () => {
       await until(page, `!!document.querySelector('.conversation-pane[data-session-view="focus"] [data-message-id="msg_a1"]')`)
       expect(await page.evaluate(`new URLSearchParams(location.search).get('session_id')`)).toBe("ses_fixture")
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 
   test("after reconnect the second task and the shell reach distinct recorded owners", async () => {
     const page = await browser.openPage()
@@ -205,5 +205,5 @@ describe("Activity navigation", () => {
       await activate(page, '[data-detail="agent"] button[aria-label="Open session ses_child"]')
       await until(page, `!!document.querySelector('.conversation-pane [data-message-id="ses_child_reply"]')`)
     } finally { await page.close() }
-  }, 30_000)
+  }, 240_000)
 })

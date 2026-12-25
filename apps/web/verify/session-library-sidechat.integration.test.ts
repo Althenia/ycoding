@@ -131,7 +131,7 @@ async function libraryRelay() {
 }
 
 async function waitForSelector(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>, selector: string) {
-  for (let attempt = 0; attempt < 160; attempt += 1) {
+  for (let attempt = 0; attempt < 800; attempt += 1) {
     if (await page.evaluate(`document.querySelector(${JSON.stringify(selector)}) !== null`)) return
     await Bun.sleep(25)
   }
@@ -143,7 +143,7 @@ async function waitForExpression(
   expression: string,
   description: string,
 ) {
-  for (let attempt = 0; attempt < 160; attempt += 1) {
+  for (let attempt = 0; attempt < 800; attempt += 1) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(25)
   }

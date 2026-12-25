@@ -112,13 +112,13 @@ impl Service {
                     {
                         Err(_) => local,
                         Ok(resolved) => {
-                            let request = helper::request(
+                            let mut request = helper::request(
                                 session,
                                 &resolved,
-                                &agent.permissions,
                                 agent.system.iter().cloned().map(Into::into).collect(),
                                 vec![llm::Message::user(user.text.clone())],
                             );
+                            crate::session::prompt_cache::without_writes(&mut request);
                             let result = helper::stream(
                                 &self.store,
                                 &self.executor,

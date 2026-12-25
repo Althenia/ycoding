@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdirSync } from "node:fs"
 import { launchBrowser, decodeArray, decodeBoolean, decodeDictionary, decodeNullable, decodeNumber, decodeOptional, decodeRecord, decodeString, type Page } from "./cdp"
-import { chooseWorkspace } from "./workspace-controls"
+import { chooseWorkspace, OPEN_SESSIONS_MORE } from "./workspace-controls"
 import { freePort } from "./free-port"
 
 let port = 0
@@ -44,6 +44,7 @@ describe("remote navigation", () => {
       await openSheet(page)
       expect(await page.evaluate(`!!document.querySelector('.overlay--sessions-sheet [aria-label="Search sessions"]')`)).toBe(true)
       await closeSheet(page)
+      await page.evaluate(OPEN_SESSIONS_MORE)
       expect(await page.evaluate(`!!document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]')?.getClientRects().length`)).toBe(true)
       expect(await page.evaluate(`[...document.querySelectorAll('.sessions-table__name')].map(e=>e.textContent.trim())`)).toContain("Stream remote output safely")
       expect(await page.evaluate(`[...document.querySelectorAll('.sessions-table__name')].map(e=>e.textContent.trim())`)).not.toContain("Child: fix flaky suite")

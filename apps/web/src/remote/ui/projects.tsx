@@ -699,7 +699,7 @@ export function ProjectsPage(props: {
   }
 
   const overview = () => !inspectingDetail() && !data.creating() && pendingTab() === undefined && data.groups().length > 0
-  const focused = () => inspectingDetail() && !data.creating() && activeTab() !== "execution"
+  const focused = () => inspectingDetail() && !data.creating()
   createEffect(on(overview, (shown) => {
     const back = data.overviewReturn.current
     if (!shown || !back?.leaving) return
@@ -710,6 +710,9 @@ export function ProjectsPage(props: {
       page?.querySelector<HTMLElement>(`[data-project-id="${CSS.escape(back.id)}"] .project-box__link--accent`)?.focus({ preventScroll: true })
     })
   }, { defer: true }))
+  const searchButton = () => <button ref={searchToggle} type="button" class="button button--ghost button--icon" aria-label="Search projects" aria-expanded={filterOpen()} onClick={() => { setFilterOpen(!filterOpen()); if (!filterOpen()) setFilter(""); if (filterOpen()) filterField?.focus() }}><Icon name="search" size={16} /></button>
+  const refreshButton = () => <button class="button button--ghost button--icon" aria-label="Refresh" data-tooltip="Refresh" disabled={!data.connected() || data.query().isFetching} onClick={data.refresh}><Icon name="refresh" size={16} /></button>
+  const newButton = () => <button type="button" class={overview() ? "button button--ghost button--icon" : "button button--primary button--small"} disabled={!data.ready() || data.pending()} aria-label="New project" data-tooltip="New project" onClick={() => data.setCreating(true)}><Icon name="plus" size={16} /><Show when={!overview()}>New project</Show></button>
   return <div ref={page} class="projects" classList={{ "projects--overview": overview(), "projects--focused": focused() }}><Show when={!data.creating()} fallback={<CreateProject data={data} active={() => props.active !== false} onCreated={openCreatedProject} />}>
     <header class="project-pagehead">
       <div class="project-pagehead__copy">
@@ -719,9 +722,7 @@ export function ProjectsPage(props: {
       </div>
       <div class="project-actions">
         <Show when={(!overview() && !focused()) || data.freshness().stale}><ProjectFreshness data={data} /></Show>
-        <Show when={overview()}><button ref={searchToggle} type="button" class="button button--ghost button--icon" aria-label="Search projects" aria-expanded={filterOpen()} onClick={() => { setFilterOpen(!filterOpen()); if (!filterOpen()) setFilter(""); if (filterOpen()) filterField?.focus() }}><Icon name="search" size={16} /></button></Show>
-        <button class="button button--ghost button--icon" aria-label="Refresh" data-tooltip="Refresh" disabled={!data.connected() || data.query().isFetching} onClick={data.refresh}><Icon name="refresh" size={16} /></button>
-        <Show when={!focused()}><button type="button" class={overview() ? "button button--ghost button--icon" : "button button--primary button--small"} disabled={!data.ready() || data.pending()} aria-label="New project" data-tooltip="New project" onClick={() => data.setCreating(true)}><Icon name="plus" size={16} /><Show when={!overview()}>New project</Show></button></Show>
+        <Show when={!overview()}>{refreshButton()}<Show when={!focused()}>{newButton()}</Show></Show>
         <Show when={overview() && props.onFocus}>{focus => <button type="button" class="button button--ghost project-pagehead__focus" onClick={() => focus()()}><Icon name="arrow-left" size={16} />Focus</button>}</Show>
       </div>
     </header>
@@ -837,11 +838,10 @@ export function ProjectsPage(props: {
               }}</For>
             </div>
           </Show>
-          <Show when={archivedProjects().length > 0}>
-            <div class="project-box__restore">
+          <div class="project-box__restore project-overview__actions">
+              {searchButton()}{refreshButton()}{newButton()}
               <For each={archivedProjects()}>{(project) => <button type="button" class="button button--ghost button--small" onClick={() => setArchive((current) => restoreProjectToList(current, project.id))}><Icon name="undo" size={14} />Restore {project.name}</button>}</For>
-            </div>
-          </Show>
+          </div>
         </div>
       }>
       <div class="projects-shell">
@@ -995,6 +995,64 @@ function ProjectDetails(props: {
           <Show when={restartable() && props.onRestartProjectTasks}>{(restart) => <button type="button" class="button button--secondary button--small" disabled={data.pending() || taskCommand() !== undefined} onClick={() => void runProjectTaskAction("Restarting…", restart())}>{taskCommand() ?? "Restart tasks"}</button>}</Show>
         </div>
   </>
+  const ExecutionDetails = () => <>
+        <ProjectRecipients data={data} groupID={project().id} />
+        <div class="projects-detail__pane">
+          <div class="projects-metrics">
+            <For each={["running", "waiting", "idle", "failed"] as const}>{(state) => (
+              <div class="projects-metric" data-state={state}>
+                <span class="projects-metric__label">{state}</span>
+                <strong class="projects-metric__value">{counts()[state]}</strong>
+              </div>
+            )}</For>
+          </div>
+          <section class="projects-section">
+            <h3 class="projects-section__title">Capacity & activity</h3>
+            <div class="projects-capacity">
+              <Meter project={project()} />
+              <Sparkline project={project()} now={data.now()} />
+            </div>
+          </section>
+          <section class="projects-section" aria-label="Project pending requests">
+            <h3 class="projects-section__title">Pending requests</h3>
+            <Show when={[...participants().values()].some((entry) => entry.pending.length > 0)} fallback={<p class="field__hint">No pending requests reported.</p>}>
+              <For each={[...participants().keys()]}>{(id) => (
+                <For each={participants().get(id)!.pending}>{(request) => (
+                  <article class="project-coordination__request">
+                    <header><Icon name="shield" size={16} /><strong>{participants().get(id)!.title}</strong><span class="project-meta">{request.kind}</span></header>
+                    <p>{request.summary}</p>
+                    <button type="button" class="button button--secondary button--small" onClick={() => data.open(id)}>Open session to review<Icon name="external" size={16} /></button>
+                  </article>
+                )}</For>
+              )}</For>
+            </Show>
+          </section>
+          <section class="projects-section" aria-label="Member topology">
+            <h3 class="projects-section__title">Member topology</h3>
+            <ul class="project-coordination__list">
+              <For each={[...participants().keys()]}>{(id) => {
+                const entry = () => participants().get(id)!
+                return <li data-selected={selectedCoordMember() === id}>
+                  <button type="button" aria-pressed={selectedCoordMember() === id} onClick={() => setSelectedCoordMember((cur) => cur === id ? undefined : id)}>
+                    <RosterIdentity entry={entry()} master={id === project().master.sessionID} data={data} />
+                    <code>{entry().directory}</code>
+                  </button>
+                </li>
+              }}</For>
+            </ul>
+            <Show when={inspectedMember()}>{(entry) => (
+              <div class="projects-detail__member-bar">
+                <div>
+                  <strong>{entry().title}</strong>
+                  <p class="project-meta">{entry().directory}</p>
+                  <Show when={entry().drivenBy}>{(driver) => <p class="project-meta">Driven by {driver().title} · master subagent</p>}</Show>
+                </div>
+                <button type="button" class="button button--primary button--small" onClick={() => data.open(entry().sessionID)}>Open session<Icon name="external" size={14} /></button>
+              </div>
+            )}</Show>
+          </section>
+        </div>
+  </>
   return <article class="projects-detail" aria-label={`Project ${project().name}`}>
     <Show when={!props.focused}><header class="projects-detail__header">
       <div class="projects-detail__identity">
@@ -1063,66 +1121,21 @@ function ProjectDetails(props: {
       </Show>
 
       <Show when={activeTab() === "execution"}>
-        <ProjectRecipients data={data} groupID={project().id} />
-        <div class="projects-detail__pane">
-          <div class="projects-metrics">
-            <For each={["running", "waiting", "idle", "failed"] as const}>{(state) => (
-              <div class="projects-metric" data-state={state}>
-                <span class="projects-metric__label">{state}</span>
-                <strong class="projects-metric__value">{counts()[state]}</strong>
-              </div>
-            )}</For>
-          </div>
-          <section class="projects-section">
-            <h3 class="projects-section__title">Capacity & activity</h3>
-            <div class="projects-capacity">
-              <Meter project={project()} />
-              <Sparkline project={project()} now={data.now()} />
-            </div>
-          </section>
+        <Show when={props.focused} fallback={<>
           <section class="projects-section" aria-label="Swarm Board">
-            <h3 class="projects-section__title">Swarm Board</h3>
+            <Show when={!props.focused}><h3 class="projects-section__title">Swarm Board</h3></Show>
             <ProjectBoard data={data} project={project()} onOpenSession={(id) => data.open(id)} />
           </section>
-          <section class="projects-section" aria-label="Project pending requests">
-            <h3 class="projects-section__title">Pending requests</h3>
-            <Show when={[...participants().values()].some((entry) => entry.pending.length > 0)} fallback={<p class="field__hint">No pending requests reported.</p>}>
-              <For each={[...participants().keys()]}>{(id) => (
-                <For each={participants().get(id)!.pending}>{(request) => (
-                  <article class="project-coordination__request">
-                    <header><Icon name="shield" size={16} /><strong>{participants().get(id)!.title}</strong><span class="project-meta">{request.kind}</span></header>
-                    <p>{request.summary}</p>
-                    <button type="button" class="button button--secondary button--small" onClick={() => data.open(id)}>Open session to review<Icon name="external" size={16} /></button>
-                  </article>
-                )}</For>
-              )}</For>
-            </Show>
+          <ExecutionDetails />
+        </>}>
+          <section class="projects-section" aria-label="Swarm Board">
+            <Show when={!props.focused}><h3 class="projects-section__title">Swarm Board</h3></Show>
+            <ProjectBoard data={data} project={project()} onOpenSession={(id) => data.open(id)} />
           </section>
-          <section class="projects-section" aria-label="Member topology">
-            <h3 class="projects-section__title">Member topology</h3>
-            <ul class="project-coordination__list">
-              <For each={[...participants().keys()]}>{(id) => {
-                const entry = () => participants().get(id)!
-                return <li data-selected={selectedCoordMember() === id}>
-                  <button type="button" aria-pressed={selectedCoordMember() === id} onClick={() => setSelectedCoordMember((cur) => cur === id ? undefined : id)}>
-                    <RosterIdentity entry={entry()} master={id === project().master.sessionID} data={data} />
-                    <code>{entry().directory}</code>
-                  </button>
-                </li>
-              }}</For>
-            </ul>
-            <Show when={inspectedMember()}>{(entry) => (
-              <div class="projects-detail__member-bar">
-                <div>
-                  <strong>{entry().title}</strong>
-                  <p class="project-meta">{entry().directory}</p>
-                  <Show when={entry().drivenBy}>{(driver) => <p class="project-meta">Driven by {driver().title} · master subagent</p>}</Show>
-                </div>
-                <button type="button" class="button button--primary button--small" onClick={() => data.open(entry().sessionID)}>Open session<Icon name="external" size={14} /></button>
-              </div>
-            )}</Show>
-          </section>
-        </div>
+          <details class="preferences__more project-execution__more"><summary>More</summary>
+            <ExecutionDetails />
+          </details>
+        </Show>
       </Show>
 
       <Show when={activeTab() === "settings"}>
@@ -1313,7 +1326,9 @@ function ProjectMember(props: { readonly entry: ParticipantView; readonly master
   const id = createUniqueId()
   return <li class="project-member" data-master={props.master} data-state={props.entry.state}>
     <Show when={props.focused}><Icon class="project-member__icon" name={props.master ? "user" : "messages-square"} size={18} /></Show>
-    <RosterIdentity entry={props.entry} master={props.master} data={props.data} />
+    <Show when={props.focused} fallback={<RosterIdentity entry={props.entry} master={props.master} data={props.data} />}>
+      <span class="project-member__head" aria-current={props.entry.sessionID === props.data.currentSessionID() ? "true" : undefined}><strong class="project-member__title">{props.entry.title}</strong><span class="project-member__role">{props.master ? "Master" : "Member"}</span></span>
+    </Show>
     <For each={props.entry.pending}>{(request) => <p class="project-member__ask">{request.summary}</p>}</For>
     <div class="project-actions"><button class={`button button--${props.entry.state === "waiting" ? "primary" : "secondary"} button--small`} aria-label={`Open session ${props.entry.title}`} onClick={props.onOpen}>{props.focused ? "Open" : "Open session"}<Show when={!props.focused}><Icon name="chevron-right" size={16} /></Show></button><Show when={props.focused && !props.master}><button type="button" class="button button--secondary button--small" disabled={props.data.pending()} aria-label={`Detach ${props.entry.title}`} onClick={props.onRemove}>Detach</button></Show><button type="button" class="button button--ghost button--small" aria-label={`Details for ${props.entry.title}`} aria-expanded={expanded()} aria-controls={id} onClick={() => setExpanded((value) => !value)}><Show when={props.focused} fallback={<>Details<Icon name={expanded() ? "chevron-up" : "chevron-down"} size={16} /></>}><Icon name="more" size={16} /></Show></button></div>
     <Collapsible id={id} open={expanded()}><div class="project-member__details"><p class="project-meta">{props.entry.directory}</p><Show when={props.entry.drivenBy}>{(driver) => <p class="project-meta">driven by <b>{driver().title}</b> · master subagent</p>}</Show><Show when={!props.master}><div class="project-member__actions"><button class="button button--ghost button--small" disabled={props.data.pending()} aria-label={`Remove ${props.entry.title} from project`} onClick={props.onRemove}>Remove</button><button class="button button--danger button--small" disabled={props.data.pending()} aria-label={`Delete session ${props.entry.title}`} onClick={(event) => props.onDelete(event.currentTarget)}>Delete…</button></div></Show></div></Collapsible>

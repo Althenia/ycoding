@@ -2201,12 +2201,15 @@ fn a_slow_pong_keeps_the_connection_and_a_missing_pong_ends_it() {
                 .iter()
                 .any(|d| matches!(d, Decision::Closed(_)))
         );
-        assert!(
-            client
-                .advance(4_000 + timeout)
-                .iter()
-                .any(|d| matches!(d, Decision::Closed(_)))
-        );
+        let closed = client
+            .advance(4_000 + timeout)
+            .into_iter()
+            .find_map(|decision| match decision {
+                Decision::Closed(close) => Some(close),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((closed.code, closed.reason().as_ref()), (1002, "timeout"));
         assert_eq!(client.close_cause(), Some("ping_timeout"));
         assert!(client.ping_timeout_backlog().unwrap().unacknowledged_bytes > 0);
     }

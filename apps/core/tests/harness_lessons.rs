@@ -266,8 +266,14 @@ fn every_earlier_lesson_is_archived_unchanged_starts_as_a_candidate_and_restores
         );
         assert_eq!(std::fs::read_to_string(archived).unwrap(), content);
     }
-    assert_eq!(ledger.restore().unwrap(), 1_329);
-    for number in 0..1_329 {
+    let (changed, _) = earlier(&directory, 7);
+    std::fs::create_dir_all(changed.parent().unwrap()).unwrap();
+    std::fs::write(&changed, "edited since").unwrap();
+    let restored = ledger.restore().unwrap();
+    assert_eq!(restored.restored, 1_328);
+    assert_eq!(restored.kept, vec![changed.clone()]);
+    assert_eq!(std::fs::read_to_string(&changed).unwrap(), "edited since");
+    for number in (0..1_329).filter(|number| *number != 7) {
         let (file, content) = earlier(&directory, number);
         assert_eq!(std::fs::read_to_string(file).unwrap(), content);
     }
@@ -398,6 +404,7 @@ impl Rig {
         let publisher: Publisher = Arc::new(|_| Ok(()));
         let recall = ycoding_core::session::recall::Context {
             memory: memory.clone(),
+            ranking: None,
             permissions: Permissions::new(
                 Authority {
                     store: client.clone(),

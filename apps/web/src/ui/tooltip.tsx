@@ -54,7 +54,8 @@ export function Tooltips(): JSX.Element {
       const opening = event.type === "focusin" ? event.target.closest("dialog[data-modal-opening]") : null
       if (event.type === "pointerover") {
         hovered = owner
-        if (owner === dismissed) dismissed = undefined
+        const within = event instanceof PointerEvent && event.relatedTarget instanceof Node && owner?.contains(event.relatedTarget)
+        if (owner === dismissed && !within) dismissed = undefined
       } else {
         focused = owner
         if (opening && hovered && !opening.contains(hovered)) hovered = undefined

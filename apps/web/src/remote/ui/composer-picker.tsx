@@ -145,7 +145,7 @@ export function ComposerPicker(props: {
           <Show when={!filtered().length}><p class="mini-picker__empty">Nothing matches that.</p></Show>
         </div>
       </div>
-      return compact() ? <Modal class="overlay--sheet overlay--composer-picker" label={props.label} returnFocus={trigger!} requestClose={(close) => { dismissSheet = close }} onClose={() => { dismissSheet = undefined; setOpen(false); settle() }}>{content}</Modal> : content
+      return compact() ? <Modal class="overlay--sheet overlay--composer-picker" label={props.label} returnFocus={trigger!} requestClose={(close) => { dismissSheet = close }} onDismiss={() => { dismissSheet = undefined; close() }} onClose={() => { dismissSheet = undefined; setOpen(false); settle() }}>{content}</Modal> : content
     })()}</Portal></Show>
   </div>
 }

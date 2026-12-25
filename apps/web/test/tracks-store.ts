@@ -52,6 +52,8 @@ export type TracksStoreOptions = {
   readonly tasks?: TracksTask[]
   readonly deviceID?: string
   readonly onHandlers?: (handlers: RemoteTransportHandlers) => void
+  /** A device that runs an earlier contract. */
+  readonly olderDevice?: boolean
 }
 
 export type TracksTask = { readonly at: number; readonly callback: () => void; cancelled: boolean }
@@ -184,7 +186,7 @@ export function storeTracksFixture(options: TracksStoreOptions = {}) {
     window: net,
     createTransport: (_deviceID, handlers, fence) =>
       (options.onHandlers?.(handlers),
-      createRemoteTransport({
+      ((transport) => options.olderDevice === true ? { ...transport, hasMatchingContract: () => false } : transport)(createRemoteTransport({
         url: "wss://fixture.invalid/moq/v5/client",
         ...fence,
         handlers,
@@ -208,7 +210,7 @@ export function storeTracksFixture(options: TracksStoreOptions = {}) {
           sockets.push(socket)
           return socket as unknown as WebSocket
         },
-      })),
+      }))),
   })
   store.connect(options.deviceID ?? "dev_tracks")
   sockets[0]!.open()

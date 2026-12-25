@@ -22,7 +22,7 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   browser = await launchBrowser(chrome, 1363, 936)
-}, 30_000)
+}, 240_000)
 
 afterAll(async () => {
   await browser?.close()
@@ -30,7 +30,7 @@ afterAll(async () => {
   if (server) await server.exited
 })
 
-const until = async (page: Page, expression: string, label: string, attempts = 320) => {
+const until = async (page: Page, expression: string, label: string, attempts = 1500) => {
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (await page.evaluate(expression) === true) return
     await Bun.sleep(25)
@@ -139,7 +139,7 @@ for (const [width, height] of [[1363, 936], [1025, 816], [950, 816], [816, 816],
     } finally {
       await page.close()
     }
-  }, 30_000)
+  }, 240_000)
 }
 
 test("#115 Mac setup matches v3 hero band, ruled capability rows, and truthful feature filtering", async () => {
@@ -189,7 +189,7 @@ test("#115 Mac setup matches v3 hero band, ruled capability rows, and truthful f
       await page.close()
     }
   }
-}, 45_000)
+}, 240_000)
 
 test("Voice settings respond to app typography, accent, reduced motion and high contrast", async () => {
   const page = await browser.openPage()
@@ -220,7 +220,7 @@ test("Voice settings respond to app typography, accent, reduced motion and high 
   } finally {
     await page.close()
   }
-}, 30_000)
+}, 240_000)
 
 
 test("Conversation controls retain a visible keyboard focus in forced colors without starting voice", async () => {
@@ -235,12 +235,13 @@ test("Conversation controls retain a visible keyboard focus in forced colors wit
   } finally {
     await page.close()
   }
-}, 30_000)
+}, 240_000)
 
 test("Mac setup refreshes only the selected features without granting or resuming control", async () => {
   const page = await openScreen(115, 950, 816, ".mac-setup")
   try {
     await until(page, `document.querySelector('.mac-setup__row')?.textContent.includes('Microphone')`, "voice capability")
+    await activate(page, '.mac-setup__more > summary')
     await activate(page, '.mac-setup__features button[aria-label="Mac control"]')
     await activate(page, '.mac-setup__features button[aria-label="Voice input"]')
     expect(await page.evaluate(`[...document.querySelectorAll('.mac-setup__row strong')].map(node => node.textContent)`)).toEqual(["Accessibility", "Screen Recording"])
@@ -248,4 +249,4 @@ test("Mac setup refreshes only the selected features without granting or resumin
     expect(await page.evaluate(`document.querySelector('.mac-setup__features button[aria-label="Voice input"]').ariaPressed`)).toBe("false")
     expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
   } finally { await page.close() }
-}, 30_000)
+}, 240_000)

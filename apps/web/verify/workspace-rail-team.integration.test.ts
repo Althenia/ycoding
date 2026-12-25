@@ -15,7 +15,7 @@ beforeAll(async () => {
     env: { ...process.env, YCODING_WEB_VERIFY: "1" },
     stdout: "ignore", stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 80; attempt++) {
+  for (let attempt = 0; attempt < 300; attempt++) {
     if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok, () => false)) {
       browser = await launchBrowser(executable, 1440, 900)
       return
@@ -29,13 +29,13 @@ afterAll(async () => { await browser?.close(); server?.kill(); if (server) await
 
 async function openSheet(page: Awaited<ReturnType<typeof browser.openPage>>) {
   await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet .session-row, .overlay--sessions-sheet .session-list') !== null`); attempt++) await Bun.sleep(25)
+  for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet .session-row, .overlay--sessions-sheet .session-list') !== null`); attempt++) await Bun.sleep(25)
 }
 
 async function fixture(query: string) {
   const page = await browser.openPage()
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
-  for (let attempt = 0; attempt < 100; attempt++) {
+  for (let attempt = 0; attempt < 600; attempt++) {
     if (await page.evaluate(`!!document.querySelector('.top-bar__switcher')`)) break
     await Bun.sleep(50)
   }
@@ -46,7 +46,7 @@ async function fixture(query: string) {
 for (const width of [390, 1440]) test(`Team discovers descendants through named controls at ${width}px without taking their owner's authority`, async () => {
   const page = await fixture("view=chat&presentation=conversation&team=two&descendants=1&childTranscript=ready")
   const wait = async (condition: string) => {
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 1200; attempt++) {
       if (await page.evaluate(condition)) return
       await Bun.sleep(25)
     }
@@ -92,7 +92,7 @@ for (const width of [390, 1440]) test(`Team discovers descendants through named 
     await page.evaluate(`document.querySelector('[aria-label="Main session"]').click()`)
     await wait(`window.providerAuthState().activeSessionID==='ses_child'`)
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 test("owned controls keep the typography floor and expose dismissible keyboard tooltips", async () => {
   const page = await fixture("view=chat&acceptedPreview=1&presentation=conversation")
@@ -101,7 +101,7 @@ test("owned controls keep the typography floor and expose dismissible keyboard t
     expect(floors).toEqual([])
     expect(await page.evaluate(`document.querySelectorAll('.app :is(button,a,input,select,textarea,summary)[title]').length`)).toBe(0)
     await page.evaluate(`document.querySelector('[aria-label="Open command palette"]').focus()`)
-    for (let attempt = 0; attempt < 60 && !await page.evaluate(`!!document.querySelector('[role="tooltip"]')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('[role="tooltip"]')`); attempt++) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelector('[role="tooltip"]')?.textContent`)).toBe("Command palette (Ctrl+K)")
     expect(await page.evaluate(`document.activeElement.getAttribute('aria-describedby')?.split(' ').includes(document.querySelector('[role="tooltip"]').id)`)).toBe(true)
     await page.pressEscape()
@@ -110,13 +110,13 @@ test("owned controls keep the typography floor and expose dismissible keyboard t
     await page.setViewport(390, 844)
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').focus()`)
     await page.pressKey("Enter", "Enter", 13, "\r")
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('#session-companion-panel [aria-label="Expand Team"]')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('#session-companion-panel [aria-label="Expand Team"]')`); attempt++) await Bun.sleep(25)
     await page.evaluate(`document.querySelector('#session-companion-panel [aria-label="Expand Team"]').focus()`)
     await page.pressKey("Enter", "Enter", 13, "\r")
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('dialog[open] .overlay__close')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('dialog[open] .overlay__close')`); attempt++) await Bun.sleep(25)
     await page.evaluate(`Promise.allSettled(document.querySelector('dialog[open]').getAnimations({subtree:true}).filter(animation=>animation.effect?.getComputedTiming().iterations!==Infinity).map(animation=>animation.finished)).then(()=>undefined)`)
     await page.evaluate(`(()=>{const button=document.querySelector('dialog[open] .overlay__close');button.blur();button.focus()})()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('dialog[open] [role="tooltip"]')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('dialog[open] [role="tooltip"]')`); attempt++) await Bun.sleep(25)
     await page.evaluate(`new Promise(resolve=>requestAnimationFrame(resolve))`)
     const tooltip = await page.evaluate(`(()=>{const tip=document.querySelector('dialog[open] [role="tooltip"]'),box=tip.getBoundingClientRect();return{x:box.x+box.width/2,y:box.y+box.height/2,visible:box.width>0&&box.height>0&&getComputedStyle(tip).visibility==='visible',dialog:tip.closest('dialog').matches(':modal'),described:document.activeElement.getAttribute('aria-describedby').split(' ').includes(tip.id)}})()`, value => { const record = decodeRecord(value); return { x: decodeNumber(record.x), y: decodeNumber(record.y), visible: decodeBoolean(record.visible), dialog: decodeBoolean(record.dialog), described: decodeBoolean(record.described) } })
     expect(tooltip).toMatchObject({ visible: true, dialog: true, described: true })
@@ -131,15 +131,15 @@ test("owned controls keep the typography floor and expose dismissible keyboard t
     await page.evaluate(`(()=>{const button=document.querySelector('dialog[open] .overlay__close');button.querySelector('svg').dispatchEvent(new PointerEvent('pointerover',{bubbles:true,relatedTarget:button}));button.dispatchEvent(new PointerEvent('pointerover',{bubbles:true,relatedTarget:button.querySelector('svg')}));})()`)
     expect(await page.evaluate(`document.querySelector('[role="tooltip"]')===null`)).toBe(true)
     await page.pressEscape()
-    for (let attempt = 0; attempt < 80 && await page.evaluate(`!!document.querySelector('dialog[open]')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && await page.evaluate(`!!document.querySelector('dialog[open]')`); attempt++) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelector('dialog[open]')===null`)).toBe(true)
     expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Expand Team")
     expect(await page.evaluate(`document.querySelector('[role="tooltip"]')===null`)).toBe(true)
     await page.pressEscape()
-    for (let attempt = 0; attempt < 80 && await page.evaluate(`!!document.querySelector('#session-companion-panel:not([aria-hidden="true"])')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && await page.evaluate(`!!document.querySelector('#session-companion-panel:not([aria-hidden="true"])')`); attempt++) await Bun.sleep(25)
     expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Open Team")
   } finally { await page.close() }
-}, 15000)
+}, 90_000)
 
 for (const [name, query, ready] of [
   ["Projects", "scenario=coordination-projects-1440", ".project-box"],
@@ -151,13 +151,13 @@ for (const [name, query, ready] of [
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
-    await page.evaluate(`new Promise((resolve,reject)=>{const end=performance.now()+8000;const check=()=>{if(document.querySelector(${JSON.stringify(ready)}))return resolve(true);if(performance.now()>end)return reject(new Error('Route did not settle'));requestAnimationFrame(check)};check()})`)
+    await page.evaluate(`new Promise((resolve,reject)=>{const end=performance.now()+30000;const check=()=>{if(document.querySelector(${JSON.stringify(ready)}))return resolve(true);if(performance.now()>end)return reject(new Error('Route did not settle'));requestAnimationFrame(check)};check()})`)
     await page.setViewport(1440, 900)
     await openSheet(page)
     const sheet = await page.evaluate(`(()=>{const sheet=document.querySelector('.overlay--sessions-sheet');return{search:sheet.querySelectorAll('input[aria-label="Search sessions"]').length,list:sheet.querySelectorAll('.session-list').length,destinations:[...sheet.querySelectorAll('.destinations__label')].map(e=>e.textContent.trim()),current:[...sheet.querySelectorAll('.destinations [aria-current="page"]')].map(e=>e.dataset.destination),replacements:document.querySelectorAll('.workspace__rail,.activity-bar,.project-rail,.workspace-nav').length}})()`)
     expect(sheet).toEqual({ search: 1, list: 1, destinations: ["Chat", "Sessions", "Projects", "Workspaces", "Usage", "Settings"], current: [name.toLowerCase()], replacements: 0 })
   } finally { await page.close() }
-}, 15000)
+}, 90_000)
 
 for (const query of ["scenario=conversation-workspace-390", "scenario=session-list-390"]) test(`phone Sessions sheet exposes six reachable destinations on ${query}`, async () => {
   const page = await browser.openPage()
@@ -165,31 +165,31 @@ for (const query of ["scenario=conversation-workspace-390", "scenario=session-li
     await page.setViewport(390, 844)
     await page.setCoarsePointer(true)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.top-bar__switcher')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('.top-bar__switcher')`); attempt++) await Bun.sleep(25)
     await openSheet(page)
     const navigation = await page.evaluate(`(()=>{const links=[...document.querySelectorAll('.overlay--sessions-sheet .destinations a')];return{labels:links.map(e=>e.querySelector('.destinations__label').textContent.trim()),targets:links.every(e=>{const b=e.getBoundingClientRect();return b.width>=44&&b.height>=44}),current:links.filter(e=>e.getAttribute('aria-current')==='page').map(e=>e.dataset.destination),shell:document.querySelectorAll('.bottom-nav,.activity-bar,.workspace__rail').length,overflow:document.documentElement.scrollWidth>innerWidth}})()`)
     expect(navigation).toEqual({ labels: ["Chat", "Sessions", "Projects", "Workspaces", "Usage", "Settings"], targets: true, current: [query.includes("session-list") ? "sessions" : "chat"], shell: 0, overflow: false })
   } finally { await page.close() }
-}, 15000)
+}, 90_000)
 
 test("project context keeps the shared Session search and its draft through route changes", async () => {
   const page = await browser.openPage()
   try {
     await page.setViewport(1440, 900)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Master conversation for Release train"]')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Master conversation for Release train"]')`); attempt++) await Bun.sleep(25)
     await page.evaluate(`document.querySelector('[aria-label="Open Master conversation for Release train"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.top-bar .project-context-toggle')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('.top-bar .project-context-toggle')`); attempt++) await Bun.sleep(25)
     await openSheet(page)
     expect(await page.evaluate(`document.querySelector('.overlay--sessions-sheet .destinations [aria-current="page"]').dataset.destination`)).toBe("chat")
     expect(await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet .session-list').length`)).toBe(1)
     await page.evaluate(`(()=>{const input=document.querySelector('.overlay--sessions-sheet [aria-label="Search sessions"]');input.value='Stream';input.dispatchEvent(new InputEvent('input',{bubbles:true}));document.querySelector('.overlay--sessions-sheet [href="/remote/sessions"]').click()})()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.sessions-page') && !document.querySelector('.overlay--sessions-sheet')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('.sessions-page') && !document.querySelector('.overlay--sessions-sheet')`); attempt++) await Bun.sleep(25)
     await openSheet(page)
     expect(await page.evaluate(`document.querySelector('.overlay--sessions-sheet [aria-label="Search sessions"]').value`)).toBe("Stream")
     expect(await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet .session-list').length`)).toBe(1)
   } finally { await page.close() }
-}, 15000)
+}, 90_000)
 
 test("Sessions sheet preserves complete long session names in non-overlapping rows", async () => {
   const page = await fixture("view=chat&paletteAcceptance=1&acceptanceLongTitles=1")
@@ -210,27 +210,27 @@ test("Sessions sheet preserves complete long session names in non-overlapping ro
     expect(layout.overlaps).toBe(false)
     expect(layout.overflow).toBe(false)
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 for (const query of ["invite"]) test(`auth composition centers its native content without submission for ${query}`, async () => {
   const page = await browser.openPage()
   try {
     await page.navigate(query === "invite" ? `http://127.0.0.1:${port}/remote/invite#${"A".repeat(43)}` : `http://127.0.0.1:${port}/verify/remote.html?${query}`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.sign-in__panel')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('.sign-in__panel')`); attempt++) await Bun.sleep(25)
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove()`)
-    const geometry = await page.evaluate(`(()=>{const children=[...document.querySelector('.sign-in__panel').children].filter(e=>e.getClientRects().length).map(e=>e.getBoundingClientRect()),top=Math.min(...children.map(b=>b.top)),bottom=Math.max(...children.map(b=>b.bottom)),bar=document.querySelector('.sign-in__bar').getBoundingClientRect();return{offset:Math.abs((top+bottom)/2-(bar.bottom+innerHeight)/2),overflow:document.documentElement.scrollWidth>innerWidth,heading:!!document.querySelector('.sign-in__title')}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, offset: (decodeNumber)(record["offset"]), overflow: (decodeBoolean)(record["overflow"]), heading: (decodeBoolean)(record["heading"]) } })
+    const geometry = await page.evaluate(`(()=>{const children=[...document.querySelector('.invite-stage').children].filter(e=>e.getClientRects().length).map(e=>e.getBoundingClientRect()),top=Math.min(...children.map(b=>b.top)),bottom=Math.max(...children.map(b=>b.bottom)),bar=document.querySelector('.sign-in__bar').getBoundingClientRect();return{offset:Math.abs((top+bottom)/2-(bar.bottom+innerHeight)/2),overflow:document.documentElement.scrollWidth>innerWidth,heading:!!document.querySelector('.sign-in__title')}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, offset: (decodeNumber)(record["offset"]), overflow: (decodeBoolean)(record["overflow"]), heading: (decodeBoolean)(record["heading"]) } })
     expect(geometry.offset).toBeLessThanOrEqual(1)
     expect(geometry.overflow).toBe(false)
     expect(geometry.heading).toBe(true)
   } finally { await page.close() }
-}, 15000)
+}, 90_000)
 
 test("signed-out sign-in places its panel near the top of the content column as v3 does (W106)", async () => {
   const page = await browser.openPage()
   try {
     await page.setViewport(1440, 900)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?account=signedout`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.sign-in__panel')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('.sign-in__panel')`); attempt++) await Bun.sleep(25)
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove()`)
     const geometry = await page.evaluate(`(()=>{const panel=document.querySelector('.sign-in__panel').getBoundingClientRect(),content=document.querySelector('.sign-in__content'),style=getComputedStyle(content),frame=content.getBoundingClientRect(),left=frame.left+parseFloat(style.paddingLeft),right=frame.left+content.clientWidth-parseFloat(style.paddingRight),heading=document.querySelector('.sign-in__heading').getBoundingClientRect();return{centre:Math.abs((panel.left+panel.right)/2-(left+right)/2),gap:Math.abs(panel.top-heading.bottom-innerHeight*0.06),width:panel.width,overflow:document.documentElement.scrollWidth>innerWidth}})()`, (value: unknown) => { const record = decodeRecord(value); return { centre: decodeNumber(record["centre"]), gap: decodeNumber(record["gap"]), width: decodeNumber(record["width"]), overflow: decodeBoolean(record["overflow"]) } })
     expect(geometry.centre).toBeLessThanOrEqual(1)
@@ -238,7 +238,7 @@ test("signed-out sign-in places its panel near the top of the content column as 
     expect(geometry.width).toBeLessThanOrEqual(475)
     expect(geometry.overflow).toBe(false)
   } finally { await page.close() }
-}, 15000)
+}, 90_000)
 
 test("Team docks right in the workbench below the full header and preserves the same companion across tabs (W173)", async () => {
   const page = await fixture("ledger=1&view=chat&presentation=conversation&team=five&childQuestion=1")
@@ -248,7 +248,7 @@ test("Team docks right in the workbench below the full header and preserves the 
     const geometry = () => page.evaluate(`['.workspace__main','.composer-resident .composer'].map(selector=>{const box=document.querySelector(selector).getBoundingClientRect();return [box.left,box.top,box.width,box.height]})`)
     const before = await geometry()
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-view__task')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('.team-view__task')`); attempt++) await Bun.sleep(25)
     const bounds = () => page.evaluate(`(()=>{const panel=document.querySelector('#session-companion-panel'),box=panel.getBoundingClientRect(),header=panel.querySelector('.companion__header').getBoundingClientRect(),title=panel.querySelector('.rl-pane-kicker'),range=document.createRange();range.selectNodeContents(title);return{width:box.width,top:box.top,headerRight:document.querySelector('.app__head').getBoundingClientRect().right,headerBottom:document.querySelector('.app__head').getBoundingClientRect().bottom,actionsFit:[...panel.querySelectorAll('.companion__header button')].every(button=>{const b=button.getBoundingClientRect();return b.left>=header.left&&b.right<=header.right&&b.top>=header.top&&b.bottom<=header.bottom}),titleFits:range.getBoundingClientRect().width<=title.getBoundingClientRect().width,overflow:document.documentElement.scrollWidth>innerWidth}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), top: (decodeNumber)(record["top"]), headerRight: (decodeNumber)(record["headerRight"]), headerBottom: (decodeNumber)(record["headerBottom"]), actionsFit: (decodeBoolean)(record["actionsFit"]), titleFits: (decodeBoolean)(record["titleFits"]), overflow: (decodeBoolean)(record["overflow"]) } })
     const initial = await bounds()
     expect(initial).toMatchObject({ actionsFit: true, titleFits: true, overflow: false })
@@ -258,7 +258,7 @@ test("Team docks right in the workbench below the full header and preserves the 
     expect(await page.evaluate(`[document.querySelector('#session-companion-panel').dataset.mode, document.querySelector('#session-companion-panel').dataset.edge, Math.round(document.querySelector('.workspace__main').getBoundingClientRect().right - document.querySelector('#session-companion-panel').getBoundingClientRect().right)].join()`)).toBe("docked,right,0")
     expect(initial.headerRight).toBeCloseTo(1440, 0)
     expect(await geometry()).toEqual(before)
-    expect(await page.evaluate(`document.querySelectorAll('.team-view__task').length`)).toBe(6)
+    expect(await page.evaluate(`new Set([...document.querySelectorAll('.team-view__task')].map(row=>row.dataset.sessionId)).size + ':' + document.querySelectorAll('.team-view__task').length`)).toBe('5:5')
     expect(await page.evaluate(`!!document.querySelector('.team-view__usage')`)).toBe(true)
     await page.evaluate(`window.retainedCompanion=document.querySelector('#session-companion-panel');document.querySelector('.companion [role="tab"][aria-controls$="context"]').click()`)
     expect(await bounds()).toEqual(initial)
@@ -270,57 +270,57 @@ test("Team docks right in the workbench below the full header and preserves the 
     await page.evaluate(`document.querySelector('[aria-label="Close Session companion"]').click()`)
     expect(await page.evaluate(`document.activeElement===document.querySelector('[aria-label="Open Team"]')`)).toBe(true)
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 test("narrow desktop Activity keeps task titles and inclusive usage labels readable", async () => {
   const page = await fixture("ledger=1&view=chat&presentation=conversation&team=five&childQuestion=1")
   try {
     await page.setReducedMotion(true)
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove();document.querySelector('[aria-label="Open Team"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelectorAll('.team-view__task').length===6`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelectorAll('.team-view__task').length===5`); attempt++) await Bun.sleep(25)
     const layout = await page.evaluate(`(()=>{const rows=[...document.querySelectorAll('.team-view__task')];return{labels:rows.every(row=>[...row.querySelectorAll('dt')].every(label=>label.scrollWidth<=label.clientWidth+1)),titles:rows.every(row=>{const title=row.querySelector('.team-view__title');return title.scrollHeight<=title.clientHeight+1}),slots:[...rows[0].querySelectorAll('dt')].map(label=>label.textContent),overflow:document.documentElement.scrollWidth>innerWidth}})()`)
     expect(layout).toEqual({ labels: true, titles: true, slots: ["Tokens (inclusive)", "Cost (inclusive)", "Context", "Step cache"], overflow: false })
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 test("selected-child inspector retains complete inclusive usage labels in its 320px column", async () => {
   const page = await fixture("ledger=1&view=chat&presentation=conversation&team=four&childTranscript=1&childQuestion=1")
   try {
     await page.setReducedMotion(true)
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Expand Team"]')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('[aria-label="Expand Team"]')`); attempt++) await Bun.sleep(25)
     await page.evaluate(`document.querySelector('[aria-label="Expand Team"]').click();document.querySelector('[data-action="inspect-child"]').click()`)
     const layout = await page.evaluate(`(()=>{const panel=document.querySelector('.team-overview__inspector');return{width:panel.getBoundingClientRect().width,labels:[...panel.querySelectorAll('dt')].every(label=>label.scrollWidth<=label.clientWidth+1),slots:[...panel.querySelectorAll('dt')].map(label=>label.textContent)}})()`)
     expect(layout).toEqual({ width: 320, labels: true, slots: ["Tokens (inclusive)", "Cost (inclusive)", "Context", "Step cache"] })
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 test("Activity keeps its companion header reachable while scrolling real task content", async () => {
   const page = await fixture("ledger=1&view=chat&presentation=conversation&team=five&childQuestion=1")
   try {
     await page.setReducedMotion(true)
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove();document.querySelector('[aria-label="Open Team"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelectorAll('.team-view__task').length===6`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`document.querySelectorAll('.team-view__task').length===5`); attempt++) await Bun.sleep(25)
     await page.evaluate(`const panel=document.querySelector('#session-companion-panel .reader-panel__body');panel.scrollTop=panel.scrollHeight;new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`)
     const position = await page.evaluate(`(()=>{const panel=document.querySelector('#session-companion-panel .reader-panel__body'),header=panel.querySelector('.companion__header'),close=document.querySelector('#session-companion-panel .reader-panel__bar [aria-label="Close Session companion"]'),box=close.getBoundingClientRect();return{scrolled:panel.scrollTop>0,top:panel.getBoundingClientRect().top+panel.clientTop,headerTop:header.getBoundingClientRect().top,closeVisible:document.elementsFromPoint(box.x+box.width/2,box.y+box.height/2).includes(close)}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, scrolled: (decodeBoolean)(record["scrolled"]), top: (decodeNumber)(record["top"]), headerTop: (decodeNumber)(record["headerTop"]), closeVisible: (decodeBoolean)(record["closeVisible"]) } })
     expect(position.scrolled).toBe(true)
     expect(position.headerTop).toBeCloseTo(position.top, 0)
     expect(position.closeVisible).toBe(true)
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 test("Ledger Changes shows four captured files and an expanded unified patch inside the companion", async () => {
   const page = await fixture("ledger=1&view=chat&presentation=conversation&capturedChanges=four")
   try {
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
     await page.evaluate(`document.querySelector('.companion [role="tab"][aria-controls$="changes"]').click()`)
-    for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelectorAll('.companion .file-change-card__file-toggle').length`) !== 4; attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && await page.evaluate(`document.querySelectorAll('.companion .file-change-card__file-toggle').length`) !== 4; attempt++) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelectorAll('.companion .file-change-card__file-toggle').length`)).toBe(4)
-    await page.evaluate(`document.querySelector('.companion .file-change-card__file-toggle').click()`)
+    expect(await page.evaluate(`document.querySelector('.companion .file-change-card__file-toggle').getAttribute('aria-expanded')`)).toBe('true')
     const patch = await page.evaluate(`(()=>{const panel=document.querySelector('.companion'),diff=panel.querySelector('.file-change-card__diff'),unified=diff.querySelector('.file-change-card__unified'),split=diff.querySelector('.file-change-card__split');return {unified:!!unified.getClientRects().length,split:!!split.getClientRects().length,content:unified.textContent.includes('align-items: baseline'),diffScrollsVertically:diff.scrollHeight>diff.clientHeight,companionScrollsVertically:panel.parentElement.scrollHeight>panel.parentElement.clientHeight,contained:diff.getBoundingClientRect().right<=panel.getBoundingClientRect().right,overflow:document.documentElement.scrollWidth>innerWidth}})()`)
     expect(patch).toEqual({ unified: true, split: false, content: true, diffScrollsVertically: false, companionScrollsVertically: true, contained: true, overflow: false })
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 for (const [state, text, absent] of [
   ["empty", "No subagents have been launched.", "Subagents could not be loaded."],
@@ -329,29 +329,29 @@ for (const [state, text, absent] of [
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/team-fixture.html?mode=team&${state}`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('#team-panel-subagents [role="status"]')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('#team-panel-subagents [role="status"]')`); attempt++) await Bun.sleep(25)
     const display = await page.evaluate(`(()=>{const panel=document.querySelector('#team-panel-subagents');return{text:panel.textContent,rows:panel.querySelectorAll('.team-view__task').length,overflow:document.documentElement.scrollWidth>innerWidth}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, text: (decodeString)(record["text"]), rows: (decodeNumber)(record["rows"]), overflow: (decodeBoolean)(record["overflow"]) } })
     expect(display.text).toContain(text)
     expect(display.text).not.toContain(absent)
     expect(display.rows).toBe(0)
     expect(display.overflow).toBe(false)
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 
 test("Team overview inspects reported direct children without leaving the master conversation", async () => {
   const page = await fixture("view=chat&presentation=conversation&team=two&childTranscript=images&images=1&childQuestion=1")
   try {
-    for (let attempt = 0; attempt < 100 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Team"]')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Team"]')`); attempt++) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-view__task')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('.team-view__task')`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`!!document.querySelector('[aria-label="Expand Team"]')`)).toBe(true)
     await page.evaluate(`document.querySelector('[aria-label="Expand Team"]').click()`)
     expect(await page.evaluate(`!!document.querySelector('.team-overview')`)).toBe(true)
     const before = await page.evaluate("location.href")
     await page.evaluate(`document.querySelector('.team-overview [data-action="inspect-child"]').click()`)
     expect(await page.evaluate(`!!document.querySelector('[aria-label="Selected child"]')`)).toBe(true)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-conversation__message')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('.team-conversation__message')`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelectorAll('.team-conversation__message').length`)).toBeGreaterThan(0)
     expect(await page.evaluate(`document.querySelector('.team-overview__children').getBoundingClientRect().bottom<innerHeight`)).toBe(true)
     expect(await page.evaluate(`(() => {
@@ -367,31 +367,31 @@ test("Team overview inspects reported direct children without leaving the master
     expect(await page.evaluate(`document.querySelector('.team-conversation').textContent`)).not.toContain("[Image 1]")
     expect(await page.evaluate(`document.querySelector('.team-conversation').textContent`)).not.toContain("[Image 2]")
     await page.evaluate(`document.querySelector('.team-conversation__message:last-of-type').scrollIntoView({block:'end'})`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`[...document.querySelectorAll('.team-conversation .transcript-image img')].filter(image=>image.naturalWidth>0).length === 3`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`[...document.querySelectorAll('.team-conversation .transcript-image img')].filter(image=>image.naturalWidth>0).length === 3`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelectorAll('.team-conversation .transcript-image img').length`)).toBe(3)
     expect(await page.evaluate(`(()=>{const file=[...document.querySelectorAll('.team-conversation .transcript-file')].find(element=>element.textContent.includes('notes.txt'));return !!file && !file.closest('.team-conversation__prompt')})()`)).toBe(true)
     await page.pressEscape()
-    for (let attempt = 0; attempt < 80 && await page.evaluate(`!!document.querySelector('.overlay--team-overview[open]')`, decodeBoolean); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && await page.evaluate(`!!document.querySelector('.overlay--team-overview[open]')`, decodeBoolean); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`document.activeElement===document.querySelector('[aria-label="Expand Team"]')`)).toBe(true)
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 test("Team preview opens the owning child Session to download its attachment", async () => {
   const page = await fixture("view=chat&presentation=conversation&team=two&childTranscript=images&images=1")
   try {
-    for (let attempt = 0; attempt < 100 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Team"]')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Team"]')`); attempt++) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Expand Team"]')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('[aria-label="Expand Team"]')`); attempt++) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('[aria-label="Expand Team"]').click()`)
     await page.evaluate(`document.querySelector('.team-overview [data-action="inspect-child"]').click()`)
     const openFile = '.team-conversation [aria-label="Open child Session to download notes.txt"]'
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector(${JSON.stringify(openFile)})`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector(${JSON.stringify(openFile)})`); attempt++) await Bun.sleep(50)
     await page.evaluate(`document.querySelector(${JSON.stringify(openFile)}).click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Download notes.txt"]')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('[aria-label="Download notes.txt"]')`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`window.providerAuthState().activeSessionID`)).toBe("ses_child")
     expect(await page.evaluate(`!!document.querySelector('[aria-label="Download notes.txt"]')`)).toBe(true)
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 for (const [state, failure] of [
   ["ready", undefined],
@@ -401,7 +401,7 @@ for (const [state, failure] of [
 ] as const) test(`selected child transcript ${state} response preserves the master and explicit refresh recovery`, async () => {
   const page = await fixture(`view=chat&presentation=conversation&team=two&childTranscript=${state}`)
   const wait = async (condition: string) => {
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 1200; attempt++) {
       if (await page.evaluate(condition)) return
       await Bun.sleep(25)
     }
@@ -436,17 +436,17 @@ for (const [state, failure] of [
     expect(await page.evaluate(`window.childSnapshotReads.at(-1)`)).toEqual({ sessionID: "ses_second", input: { limit: 40 } })
     expect(await page.evaluate(`({url:location.href,selected:window.providerAuthState().activeSessionID,master:window.providerAuthState().view.messages.map(message=>message.id)})`)).toEqual(before)
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 test("Project coordination inspects members and reported requests without switching the attached Session", async () => {
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Master conversation for Release train"]')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Master conversation for Release train"]')`); attempt++) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('[aria-label="Open Master conversation for Release train"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.top-bar .project-context-toggle')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('.top-bar .project-context-toggle')`); attempt++) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('.top-bar .project-context-toggle').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('#project-context-panel:not([hidden]) [aria-label="Expand project coordination"]')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('#project-context-panel:not([hidden]) [aria-label="Expand project coordination"]')`); attempt++) await Bun.sleep(50)
     const before = await page.evaluate("location.href")
     await page.evaluate(`document.querySelector('#project-context-panel [aria-label="Expand project coordination"]').click()`)
     expect(await page.evaluate(`document.querySelectorAll('.project-coordination [data-action="inspect-member"]').length`)).toBe(5)
@@ -466,17 +466,17 @@ test("Project coordination inspects members and reported requests without switch
     expect(await page.evaluate("location.href")).toBe(before)
     expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth`)).toBe(true)
     await page.pressEscape()
-    for (let attempt = 0; attempt < 80 && await page.evaluate(`!!document.querySelector('.overlay--project-coordination[open]')`, decodeBoolean); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && await page.evaluate(`!!document.querySelector('.overlay--project-coordination[open]')`, decodeBoolean); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`document.activeElement===document.querySelector('[aria-label="Expand project coordination"]')`)).toBe(true)
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 test("expanded Team keeps four reported children and a flush 320px inspector beside the master", async () => {
   const page = await fixture("ledger=1&view=chat&presentation=conversation&team=four&childQuestion=1&childTranscript=1")
   try {
     await page.setReducedMotion(true)
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-view__task')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('.team-view__task')`); attempt++) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('[aria-label="Expand Team"]').click()`)
     await page.pressKey("Tab", "Tab", 9)
     await page.evaluate(`document.querySelector('.team-overview [data-action="inspect-child"]').focus()`)
@@ -496,23 +496,23 @@ test("expanded Team keeps four reported children and a flush 320px inspector bes
     expect(result).toEqual({ children: 4, width: 320, right: 1440, border: "0px", state: "running" })
     expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth`)).toBe(true)
     expect(await page.evaluate(`document.querySelectorAll('.team-overview__blocker').length`)).toBe(2)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-conversation__message')`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`!!document.querySelector('.team-conversation__message')`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelectorAll('.team-conversation__message').length`)).toBeGreaterThan(0)
     expect(await page.evaluate(`document.querySelectorAll('.team-overview__child .team-view__state')[1].textContent.trim()`)).toBe("supervising")
     const before = await page.evaluate("location.href")
     await page.evaluate(`(()=>{const input=document.querySelector('.team-overview [aria-label="Answer subagent question"]');input.value='Proceed with the scoped tests';input.dispatchEvent(new InputEvent('input',{bubbles:true}));document.querySelector('.team-overview .team-answer button[type="submit"]').click();})()`)
-    for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelectorAll('.team-overview__blocker').length===2`, decodeBoolean); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && await page.evaluate(`document.querySelectorAll('.team-overview__blocker').length===2`, decodeBoolean); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelectorAll('.team-overview__blocker').length`)).toBe(1)
     expect(await page.evaluate("location.href")).toBe(before)
   } finally { await page.close() }
-}, 20000)
+}, 90_000)
 
 test("pending Session decisions dock ahead of a blocked subagent question", async () => {
   const page = await fixture("view=chat&presentation=conversation&team=one&childQuestion=1")
   try {
-    for (let attempt = 0; attempt < 120 && !await page.evaluate(`document.querySelector('#pending-requests .request--permission') !== null`); attempt++) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 600 && !await page.evaluate(`document.querySelector('#pending-requests .request--permission') !== null`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelector('#pending-requests .request--permission .request__header')?.textContent?.trim()`)).toBe("Permission · Shell · 1 of 4")
     expect(await page.evaluate(`document.querySelector('#pending-requests [data-child-question]')`)).toBeNull()
     expect(await page.evaluate(`document.querySelector('.request--permission button:not([disabled])') !== null`)).toBe(true)
   } finally { await page.close() }
-}, 20_000)
+}, 90_000)

@@ -278,7 +278,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
         const raw = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
         const data = input.read(raw)
         if (data !== undefined) return { status: "ready", data }
-        const error = new Error(outcome.status === "ok" ? input.unreadable : describeOutcome(outcome, input.label))
+        const error = new Error(outcome.status === "ok" ? input.unreadable : outcome.status === "failed" && outcome.error.code === "service_unavailable" && input.operation === "providerUsage.list" ? "Provider quotas are not available on this machine right now." : describeOutcome(outcome, input.label))
         const failed = client.getQueryCache().find({ queryKey, exact: true })
         if (retried && failed !== undefined) exhausted.set(failed, error)
         throw error
@@ -482,7 +482,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     const unavailable = outcome.status === "failed" && outcome.error.code === "unknown_operation"
     const data = usageRecord(raw) && raw.status === "ready" && count(raw.asOf) && typeof raw.revision === "string" ? { value: raw, asOf: raw.asOf, revision: raw.revision } : undefined
     const common = unavailable ? { phase: "unsupported" } as const
-      : usageRecord(raw) && raw.status === "preparing" ? { phase: "preparing" } as const
+      : usageRecord(raw) && raw.status === "preparing" ? { phase: "preparing", message: typeof raw.notice === "string" ? raw.notice : undefined } as const
       : usageRecord(raw) && raw.status === "error" && typeof raw.message === "string" ? { phase: "error", message: raw.message } as const
       : failure
     const pending = owner.state.data!
@@ -1269,6 +1269,13 @@ function readModelRef(value: unknown) {
   return { id, providerID, ...(variant === undefined ? {} : { variant }), ...(profile === undefined ? {} : { profile }) }
 }
 
+function readIncidentRetry(value: unknown) {
+  if (typeof value !== "object" || value === null) return undefined
+  const sessionID = Reflect.get(value, "sessionID")
+  const requestID = Reflect.get(value, "requestID")
+  return name(sessionID) && name(requestID) ? { sessionID, requestID } : undefined
+}
+
 export function readIncidentRecent(value: unknown): RemoteIncidentRecent["data"] | undefined {
   const items = typeof value === "object" && value !== null ? Reflect.get(value, "items") : undefined
   if (!Array.isArray(items)) return undefined
@@ -1289,9 +1296,11 @@ export function readIncidentRecent(value: unknown): RemoteIncidentRecent["data"]
       (variant !== undefined && !name(variant)) || (profile !== undefined && !name(profile)) ||
       (decidedBy !== undefined && decidedBy !== "decision-model" && decidedBy !== "client") ||
       (Reflect.get(item, "target") !== undefined && target === undefined)) return []
+    const retry = readIncidentRetry(Reflect.get(item, "retry"))
     return [{ id, time, kind, category, ruleIDs: [...ruleIDs], agent,
       ...(variant === undefined ? {} : { variant }), ...(profile === undefined ? {} : { profile }),
-      ...(target === undefined ? {} : { target }), ...(decidedBy === undefined ? {} : { decidedBy }) }]
+      ...(target === undefined ? {} : { target }), ...(decidedBy === undefined ? {} : { decidedBy }),
+      ...(retry === undefined ? {} : { retry }) }]
   })
   return read.length === items.length ? { items: read } : undefined
 }
@@ -1353,7 +1362,7 @@ function validUsageMetrics(value: unknown): value is RemoteUsageMetrics & Record
   return usageRecord(value) && [value.logical, value.physical, value.helpers, value.continued, value.fallback].every(usageAmount) &&
     validUsageTokens(value.tokens) && (value.cost === undefined || usageAmount(value.cost)) &&
     (value.costProvenance === undefined || usageLiteral(value.costProvenance, ["recorded", "current_catalog"])) &&
-    (value.cacheReadReported === undefined || typeof value.cacheReadReported === "boolean") && validOutcomes(value.outcomes) &&
+    (value.cacheReadReported === undefined || typeof value.cacheReadReported === "boolean") && (value.cacheWriteReported === undefined || typeof value.cacheWriteReported === "boolean") && (value.cacheReportedInput === undefined || usageNumber(value.cacheReportedInput)) && validOutcomes(value.outcomes) &&
     (value.costCoverage === undefined || usageRecord(value.costCoverage) && count(value.costCoverage.pricedRequests) && count(value.costCoverage.unpricedRequests))
 }
 
@@ -1370,7 +1379,7 @@ function validUsageSummary(value: unknown): value is UsageSummary {
       [value.latestTiming.promptEvalDurationNs, value.latestTiming.generationDurationNs, value.latestTiming.loadDurationNs].every((amount) => amount === undefined || usageNumber(amount))) &&
     (value.models === undefined || Array.isArray(value.models) && value.models.every((model: unknown) => usageRecord(model) &&
       validUsageModel(model.model) && count(model.requests) && validUsageTokens(model.tokens) &&
-      (model.cacheReadReported === undefined || typeof model.cacheReadReported === "boolean") &&
+      (model.cacheReadReported === undefined || typeof model.cacheReadReported === "boolean") && (model.cacheWriteReported === undefined || typeof model.cacheWriteReported === "boolean") && (model.cacheReportedInput === undefined || usageNumber(model.cacheReportedInput)) &&
       (model.cost === undefined || usageAmount(model.cost)) &&
       (model.costProvenance === undefined || usageLiteral(model.costProvenance, ["recorded", "current_catalog"])) &&
       (model.cost === undefined) === (model.costProvenance === undefined)))

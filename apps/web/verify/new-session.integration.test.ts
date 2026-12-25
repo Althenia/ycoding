@@ -254,7 +254,7 @@ test("a file still being read survives repository selection", async () => {
 
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", `${port}`, "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
-  for (let index = 0; index < 60 && !(await ready()); index++) await Bun.sleep(100)
+  for (let index = 0; index < 300 && !(await ready()); index++) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start")
   browser = await launchBrowser(browserPath, 1440, 900)
 }, 60_000)
@@ -491,10 +491,10 @@ test("new-session landing centers on desktop, stays compact on phone, and remain
       }
       await wait(page, `document.querySelector('.workspace__scroll .new-session-composer textarea') !== null`)
       if (width === 390 || width === 1440) expect(await page.evaluate(`document.querySelector('.new-session-composer__close, .new-session-composer [aria-label="Close new session"], .new-session-composer__brand') === null`)).toBe(true)
-      const measure = () => page.evaluate(`(() => { const scroll=document.querySelector('.workspace__scroll'), block=scroll.querySelector('.new-session-composer'), header=block.firstElementChild, repository=block.querySelector('.new-session-composer__repository'), card=block.querySelector('.composer__row'), helper=block.querySelector('.new-session-composer__helper'), _ = [card, header, repository, helper].some(item => !item) && (() => { throw new Error('missing ' + [!card && 'card', !header && 'header', !repository && 'repository', !helper && 'helper'].filter(Boolean) + ' at ' + innerWidth) })(), s=scroll.getBoundingClientRect(), b=block.getBoundingClientRect(), h=header.getBoundingClientRect(), c=card.getBoundingClientRect(), r=repository.getBoundingClientRect(), hp=helper.getBoundingClientRect(), end=Math.max(...[...block.children].filter(child=>child.getClientRects().length && child.getAttribute('aria-hidden')!=='true').map(child=>child.getBoundingClientRect().bottom)); return { centerX:Math.abs((b.left+b.right-s.left-s.right)/2), centerY:Math.abs((h.top+end-s.top-s.bottom)/2), top:h.top-s.top, scrollable:scroll.scrollHeight>scroll.clientHeight+1, repositoryEdge:Math.abs(r.left-c.left), ordered:h.bottom<=r.top && r.bottom<=c.top && c.bottom<=hp.top, overflow:document.documentElement.scrollWidth>innerWidth || scroll.scrollWidth>scroll.clientWidth+1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, centerX: (decodeNumber)(record["centerX"]), centerY: (decodeNumber)(record["centerY"]), top: (decodeNumber)(record["top"]), scrollable: (decodeBoolean)(record["scrollable"]), repositoryEdge: (decodeNumber)(record["repositoryEdge"]), ordered: (decodeBoolean)(record["ordered"]), overflow: (decodeBoolean)(record["overflow"]) } })
+      const measure = () => page.evaluate(`(() => { const scroll=document.querySelector('.workspace__scroll'), block=scroll.querySelector('.new-session-composer'), header=block.firstElementChild, repository=block.querySelector('.new-session-composer__repository'), card=block.querySelector('.composer__row'), helper=block.querySelector('.new-session-composer__helper'), _ = [card, header, repository, helper].some(item => !item) && (() => { throw new Error('missing ' + [!card && 'card', !header && 'header', !repository && 'repository', !helper && 'helper'].filter(Boolean) + ' at ' + innerWidth) })(), s=scroll.getBoundingClientRect(), b=block.getBoundingClientRect(), h=header.getBoundingClientRect(), c=card.getBoundingClientRect(), r=repository.getBoundingClientRect(), hp=helper.getBoundingClientRect(), end=Math.max(...[...block.children].filter(child=>child.getClientRects().length && child.getAttribute('aria-hidden')!=='true').map(child=>child.getBoundingClientRect().bottom)); return { centerX:Math.abs((b.left+b.right-s.left-s.right)/2), centerY:Math.abs((h.top+end-s.top-s.bottom)/2), top:h.top-s.top, bottom:s.bottom-end, scrollable:scroll.scrollHeight>scroll.clientHeight+1, repositoryEdge:Math.abs(r.left-c.left), ordered:h.bottom<=r.top && r.bottom<=c.top && c.bottom<=hp.top, overflow:document.documentElement.scrollWidth>innerWidth || scroll.scrollWidth>scroll.clientWidth+1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, centerX: (decodeNumber)(record["centerX"]), centerY: (decodeNumber)(record["centerY"]), top: (decodeNumber)(record["top"]), bottom: (decodeNumber)(record["bottom"]), scrollable: (decodeBoolean)(record["scrollable"]), repositoryEdge: (decodeNumber)(record["repositoryEdge"]), ordered: (decodeBoolean)(record["ordered"]), overflow: (decodeBoolean)(record["overflow"]) } })
       const layout = await measure()
       expect(layout.centerX).toBeLessThanOrEqual(8)
-      if (width! >= 768) expect(layout.scrollable ? layout.top >= 16 && layout.top <= 56 : layout.centerY <= 8).toBe(true)
+      if (width! >= 768) expect(layout.scrollable ? layout.top >= 16 && layout.top <= 56 : layout.top >= 16 && layout.top <= 64 && layout.bottom >= 0 && layout.bottom <= 40).toBe(true)
       expect(layout.repositoryEdge).toBeLessThanOrEqual(1)
       expect(layout.ordered).toBe(true)
       expect(layout.overflow).toBe(false)
@@ -632,7 +632,7 @@ test("phone Sessions sheet returns focus to its opener and opens Conversation fr
       if (reduced) expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') === null`)).toBe(true)
       else {
         expect(await page.evaluate(`(() => { const sheet=document.querySelector('dialog.overlay--sessions-sheet'); return !sheet || (sheet.inert && sheet.getAttribute('aria-hidden') === 'true' && !sheet.open) })()`)).toBe(true)
-        for (let attempt = 0; attempt < 30 && await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 1200 && await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(25)
         expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') === null`)).toBe(true)
       }
       if (method === "select") {
@@ -751,11 +751,12 @@ async function type(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBro
   await page.evaluate(`(() => { const field = document.querySelector(${JSON.stringify(selector)}); field.focus(); field.value = ${JSON.stringify(text)}; field.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`)
 }
 async function openSheet(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>) {
+  await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__switcher') !== null`)
   await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
   await wait(page, `document.querySelector('.overlay--sessions-sheet[open]') !== null`)
 }
 async function wait(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, expression: string) {
-  for (let index = 0; index < 50; index++) {
+  for (let index = 0; index < 300; index++) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(100)
   }

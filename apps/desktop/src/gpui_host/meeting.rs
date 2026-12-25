@@ -68,6 +68,18 @@ pub(super) enum Screen {
     Empty,
 }
 
+fn next_read(room: Option<&Room>) -> Command {
+    if room.is_some_and(|room| room.active() && !room.capture()) {
+        Command::Refresh
+    } else {
+        Command::Reload
+    }
+}
+
+fn read_interval(room: Option<&Room>) -> Duration {
+    Duration::from_secs(if room.is_some_and(Room::active) { 1 } else { 3 })
+}
+
 impl Screen {
     pub(super) fn from_id(id: usize) -> Option<Self> {
         match id {
@@ -343,6 +355,11 @@ fn status(
         Some(r) if r.paused() => ("Paused", palette.warning_ink, false),
         Some(r) if r.phase == "listening" && r.speaking => ("Speaking", palette.current_ink, true),
         Some(r) => match r.phase.as_str() {
+            "ready" if r.capture() => (
+                "Press Start on the capture page",
+                palette.warning_ink,
+                false,
+            ),
             "ready" => ("Ready to join", palette.secondary_ink, false),
             "joining" => ("Joining", palette.current_ink, false),
             "waiting" => ("Waiting for admission", palette.warning_ink, false),
@@ -601,7 +618,9 @@ impl Desktop {
         if view.busy
             || view.reading
             || self.state.connection.revision().is_none()
-            || !(panel.refresh_recap || view.room.as_ref().is_some_and(Room::active))
+            || !(panel.refresh_recap
+                || panel.loaded.is_some()
+                || view.room.as_ref().is_some_and(Room::active))
         {
             return None;
         }
@@ -628,7 +647,11 @@ impl Desktop {
         let key = (directory.clone(), revision);
         let command = if panel.loaded.as_ref() != Some(&key) {
             panel.loaded = Some(key);
-            Command::Load
+            if view.room.as_ref().is_some_and(Room::capture) {
+                Command::Reload
+            } else {
+                Command::Load
+            }
         } else if view.directory == directory
             && view.current(Some(revision))
             && let Some(item) = panel.pending_recent.take()
@@ -636,13 +659,13 @@ impl Desktop {
             Command::OpenRecent(item)
         } else if panel.refresh_recap && view.room.as_ref().is_some_and(Room::terminal) {
             panel.refresh_recap = false;
-            Command::Refresh
-        } else if view.room.as_ref().is_some_and(Room::active) && Instant::now() >= panel.poll {
-            Command::Refresh
+            next_read(view.room.as_ref())
+        } else if Instant::now() >= panel.poll {
+            next_read(view.room.as_ref())
         } else {
             return;
         };
-        panel.poll = Instant::now() + Duration::from_secs(1);
+        panel.poll = Instant::now() + read_interval(view.room.as_ref());
         self.write(Intent::Meeting(Box::new(request(
             &self.state,
             &directory,
@@ -913,7 +936,11 @@ impl Desktop {
                 panel.review = None;
             }
             Action::Voice => {
-                if view.room.as_ref().is_some_and(Room::active) {
+                if view
+                    .room
+                    .as_ref()
+                    .is_some_and(|room| room.active() && !room.capture())
+                {
                     panel.tab = Tab::Voice;
                 }
             }
@@ -975,7 +1002,12 @@ impl Desktop {
                 panel.selected_segment = None;
             }
             Action::StartRecording => {
-                if view.room.as_ref().is_some_and(Room::active) || view.busy {
+                if view
+                    .room
+                    .as_ref()
+                    .is_some_and(|room| room.active() || (room.capture() && room.phase == "ready"))
+                    || view.busy
+                {
                     self.meeting = Some(panel);
                     return;
                 }
@@ -1380,8 +1412,15 @@ impl Desktop {
                         .child(super::icons::icon(glyph, 16., p.tertiary_ink))
                 }
             };
-        if let Some(room) = room.filter(|r| r.active()) {
-            if !room.disconnected() {
+        if let Some(room) = room.filter(|r| r.active() || (r.capture() && r.phase == "ready")) {
+            if room.capture() && room.disconnected() {
+                header = header.child(controls.submit(
+                    "retry",
+                    "Retry",
+                    req(Command::Control(Control::Retry)),
+                    current,
+                ));
+            } else if !room.disconnected() {
                 let paused = room.paused();
                 header = header.child(controls.submit(
                     if paused { "resume" } else { "pause" },
@@ -1399,7 +1438,9 @@ impl Desktop {
             let can_mute = current && !room.paused() && room.phase != "leaving";
             let interrupt = Command::Control(Control::Interrupt);
             let can_interrupt = current && room.phase == "listening";
-            header = if tight {
+            header = if room.capture() {
+                header
+            } else if tight {
                 header
                     .child(compact(
                         "mute",
@@ -1434,7 +1475,11 @@ impl Desktop {
                 controls
                     .submit(
                         "leave",
-                        "Leave",
+                        if room.is_some_and(Room::capture) {
+                            "Stop"
+                        } else {
+                            "Leave"
+                        },
                         req(Command::Leave),
                         current && !room.is_some_and(|r| r.phase == "leaving"),
                     )
@@ -1597,7 +1642,7 @@ impl Desktop {
                 "Participant status and audio health",
                 p,
             ));
-        if room.phase == "ready" {
+        if room.phase == "ready" && !room.capture() {
             side = side.child(self.join_panel(window, cx, p));
         } else {
             let latest = view
@@ -1681,7 +1726,7 @@ impl Desktop {
                 && !view.busy
                 && !view.directory.is_empty();
             let req = |command| request(&state, &view.directory, command);
-            if room.active() {
+            if room.active() || (room.capture() && room.phase == "ready") {
                 let dot_color = if lost || paused {
                     p.warning_graphic
                 } else if audio {
@@ -1706,6 +1751,7 @@ impl Desktop {
                         "joining" => "Joining…",
                         "waiting" => "Waiting for admission",
                         "leaving" => "Stopping…",
+                        "ready" => "Press Start on the capture page",
                         _ => "Waiting for audio…",
                     }
                 };
@@ -1848,7 +1894,7 @@ impl Desktop {
                         true,
                         Some(panel.tab == Tab::Settings),
                     ))
-                    .when(room.active(), |tabs| {
+                    .when(room.active() && !room.capture(), |tabs| {
                         tabs.child(controls.button(
                             "voice-tab",
                             "Voice",
@@ -1858,7 +1904,11 @@ impl Desktop {
                         ))
                     }),
             );
-            side = match panel.tab {
+            side = match if room.capture() && panel.tab == Tab::Voice {
+                Tab::Transcript
+            } else {
+                panel.tab
+            } {
                 Tab::Transcript => {
                     let footer = if lost {
                         div()
@@ -1948,7 +1998,7 @@ impl Desktop {
                     p,
                 )),
             };
-            if room.active() {
+            if room.active() && !room.capture() {
                 side = side.child(
                     row()
                         .child(controls_label(room, p))
@@ -1963,7 +2013,7 @@ impl Desktop {
                             p,
                         )),
                 );
-            } else {
+            } else if !room.capture() {
                 side = side.child("Private Session work can continue.");
             }
         }
@@ -2177,15 +2227,6 @@ impl Desktop {
                         &sender,
                         p,
                     ))
-                    .child(settings_pages::pref_option_button(
-                        self.button(
-                            "meeting-open-transcript",
-                            "Open transcript",
-                            None,
-                            super::Action::Meeting(Action::Transcript),
-                        ),
-                        p,
-                    ))
             }
             Screen::Disconnected => idle::render_disconnected_idle(&controls),
             Screen::Empty => idle::render_empty_idle(&data, &controls),
@@ -2194,13 +2235,18 @@ impl Desktop {
         let page = scroll_panel("meeting-empty", content)
             .role(Role::Group)
             .aria_label(screen.label());
-        if screen == Screen::Translation {
+        let listed = match screen {
+            Screen::Translation => Some(113),
+            Screen::Empty => Some(114),
+            _ => None,
+        };
+        if let Some(listed) = listed {
             return div()
                 .flex()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
-                .child(self.access_nav(113, true, p))
+                .child(self.access_nav(listed, true, p))
                 .child(page.flex_1().min_w_0())
                 .into_any_element();
         }
@@ -2914,10 +2960,10 @@ fn translation_panel(
                 card = card.child(caption(route, p));
             }
             if mode != TranslationMode::Translation {
-                card = card.child(match original {
-                    Some(text) => div().min_w_0().whitespace_normal().child(text.to_owned()),
-                    None => caption("Separate original speech was not recorded.", p),
-                });
+                card = match original {
+                    Some(text) => card.child(idle::meeting_words(text.to_owned())),
+                    None => card.child(caption("Separate original speech was not recorded.", p)),
+                };
             }
             if mode != TranslationMode::Original {
                 if let Some(text) = translation {
@@ -2937,7 +2983,7 @@ fn translation_panel(
                             },
                             p,
                         ))
-                        .child(div().min_w_0().whitespace_normal().child(text.to_owned()));
+                        .child(idle::meeting_words(text.to_owned()));
                 } else if segment.speech() {
                     card = card.child(caption(format!("Translation unavailable ({}) — runtime has not supplied translated text.", language.label()), p));
                 } else {
@@ -2948,17 +2994,21 @@ fn translation_panel(
         }
     }
     body = body.child(
-        controls
-            .button(
+        settings_pages::pref_option_button(
+            controls.button(
                 "tr-open-transcript",
                 "Open transcript",
                 Action::Transcript,
                 true,
                 None,
-            )
-            .w_full()
-            .min_h(px(39.))
-            .rounded(px(10.)),
+            ),
+            p,
+        )
+        .w_full()
+        .justify_center()
+        .text_color(rgb(p.ink))
+        .min_h(px(39.))
+        .rounded(px(10.)),
     );
     reading_region(
         scroll_panel("meeting-translation-scroll", body),
@@ -3380,7 +3430,9 @@ fn notes_with_ask(
             }
         }
         if let Some(plan) = &notes.plan {
-            body = body.child(caption("PLAN", p)).child(plan.clone());
+            body = body
+                .child(caption("PLAN", p))
+                .child(idle::meeting_words(plan.clone()));
         }
     } else {
         body = body.child("No meeting notes available.");
@@ -3487,6 +3539,7 @@ pub(super) fn verify_stopped_recap_sync(
             super::visual_fixture::scene_window(bounds),
             move |window, cx| {
                 cx.new(|cx| {
+                    crate::fonts::register(cx.text_system()).expect("fixture fonts");
                     let mut desktop = Desktop::new_window(
                         app,
                         layout,
@@ -5135,5 +5188,26 @@ mod tests {
             cx.debug_bounds("meeting-empty-band").is_some(),
             "Meeting without speech must render v3 hero band"
         );
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn a_view_without_a_running_meeting_reads_the_current_one_again() {
+        assert!(next_read(None) == Command::Reload);
+        assert!(next_read(Some(&Room::default())) == Command::Reload);
+        assert_eq!(read_interval(None), Duration::from_secs(3));
+        let mut room = Room {
+            meeting_id: Some("captured".into()),
+            mode: "listen".into(),
+            phase: "reconnecting".into(),
+            ..Room::default()
+        };
+        assert!(next_read(Some(&room)) == Command::Reload);
+        room.live_provider = Some("google".into());
+        assert!(next_read(Some(&room)) == Command::Refresh);
     }
 }

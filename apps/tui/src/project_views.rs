@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub(crate) const SECTIONS: [&str; 4] = ["General", "Members", "Delegation", "Notifications"];
 const NOTIFICATIONS: &str = "all Sessions";
+const CHOICES_SHOWN: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum View {
@@ -146,12 +147,29 @@ impl Projects {
                 "optional; defaults to the Project name",
             ));
         } else {
-            rows.extend(picker_rows(
-                &self.choices,
-                &draft.search,
-                false,
-                draft.master.as_deref(),
-            ));
+            let mut choices =
+                picker_rows(&self.choices, &draft.search, false, draft.master.as_deref());
+            let found = choices.split_off(1);
+            rows.extend(choices);
+            let anchor = [self.form.at(), draft.master.as_deref()]
+                .into_iter()
+                .flatten()
+                .find_map(|key| found.iter().position(|row| row.key == key))
+                .unwrap_or(0);
+            let start = anchor
+                .saturating_sub(1)
+                .min(found.len().saturating_sub(CHOICES_SHOWN));
+            let after = found.len().saturating_sub(start + CHOICES_SHOWN);
+            if start > 0 {
+                rows.push(Row::info("choices:before", format!("↑ {start} more")));
+            }
+            rows.extend(found.into_iter().skip(start).take(CHOICES_SHOWN));
+            if after > 0 {
+                rows.push(Row::info(
+                    "choices:after",
+                    format!("↓ {after} more · Find narrows the list"),
+                ));
+            }
         }
         rows.push(
             Row::item("outcome", "Outcome")
@@ -290,10 +308,6 @@ impl Projects {
                     );
                 }
                 rows.push(Row::info("waiting", "Waiting decisions still notify here"));
-                rows.push(Row::info(
-                    "push",
-                    "Browser push may ignore these until the web update",
-                ));
                 rows
             }
             _ => Vec::new(),

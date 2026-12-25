@@ -33,7 +33,7 @@ async function wait(page: Page, expression: string) {
 async function openCards(page: Page, theme: "light" | "dark") {
   await page.setColorScheme(theme)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440&projectCards=1&theme=${theme}`)
-  await wait(page, `!!document.querySelector('.project-card')`)
+  await wait(page, `!!document.querySelector('.project-box')`)
   await page.evaluate(`document.querySelectorAll('.fixture__banner,.fixture__controls').forEach(element => element.remove())`)
   expect(await page.evaluate(`document.documentElement.dataset.theme`)).toBe(theme)
   if (!await page.evaluate(`[...document.querySelectorAll('button')].some(e => e.getAttribute('aria-label') === 'Open Master conversation for Release train' && e.getClientRects().length > 0)`)) {

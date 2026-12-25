@@ -20,6 +20,7 @@ use ycoding_core::ycoding_store::{
 };
 
 const IDLE: Duration = Duration::from_secs(30);
+const RETIREMENT_BOUND: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(1);
 const REBUILD_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -170,8 +171,12 @@ impl ViewConsumers {
     }
 
     pub(super) fn stop(&mut self) -> bool {
+        self.stop_within(RETIREMENT_BOUND)
+    }
+
+    fn stop_within(&mut self, bound: Duration) -> bool {
         self.signal();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + bound;
         let mut drained = true;
         for lane in self.workers.drain(..) {
             let worker = lane.worker;
@@ -479,8 +484,42 @@ mod tests {
     }
 
     #[test]
-    fn worker_lifecycle_view_shutdown_is_bounded_while_validation_stalls() {
-        let dir = TempDir::new("stalled-view");
+    fn worker_lifecycle_view_shutdown_waits_for_a_worker_still_finishing_its_step() {
+        let dir = std::mem::ManuallyDrop::new(TempDir::new("busy-view"));
+        eprintln!("kept case folder: {}", dir.0.display());
+        let file = dir.0.join("core.redb");
+        let catalog = native::catalog(native::DatabaseKind::Core);
+        Store::initialize(&file, Options::core(), catalog, Metadata::new([20; 16], 1))
+            .unwrap()
+            .shutdown()
+            .unwrap();
+        let store = Store::open(&file, Options::core(), catalog).unwrap();
+        let (entered, parked) = std::sync::mpsc::sync_channel(1);
+        let (release, gate) = std::sync::mpsc::sync_channel::<()>(1);
+        let subscription = usage_cells::on_validated(&store, move || {
+            entered.send(()).unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(3));
+        });
+        let mut consumers = ViewConsumers::start(store.client(), None);
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        let drained = consumers.stop();
+        let elapsed = start.elapsed();
+        drop(release);
+        drop(subscription);
+        drop(consumers);
+        store.shutdown().unwrap();
+        assert!(drained, "a working view worker was reported as stuck");
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(10),
+            "shutdown took {elapsed:?} for a three second step"
+        );
+    }
+
+    #[test]
+    fn worker_lifecycle_view_shutdown_reports_a_worker_that_never_retires() {
+        let dir = std::mem::ManuallyDrop::new(TempDir::new("stalled-view"));
+        eprintln!("kept case folder: {}", dir.0.display());
         let file = dir.0.join("core.redb");
         let catalog = native::catalog(native::DatabaseKind::Core);
         Store::initialize(&file, Options::core(), catalog, Metadata::new([19; 16], 1))
@@ -499,7 +538,7 @@ mod tests {
         let mut consumers = ViewConsumers::start(store.client(), None);
         parked.recv_timeout(Duration::from_secs(5)).unwrap();
         let start = Instant::now();
-        let drained = consumers.stop();
+        let drained = consumers.stop_within(Duration::from_secs(2));
         let elapsed = start.elapsed();
         let _ = release.send(());
         done.recv_timeout(Duration::from_secs(3)).unwrap();

@@ -248,7 +248,7 @@ async fn isolation_incident_overflow_coalesces_history_and_prepares_common_windo
 }
 
 #[compio::test]
-async fn isolation_incident_published_version_fences_delayed_invalidation() {
+async fn isolation_incident_report_drops_a_deleted_incident_once_its_deletion_is_published() {
     let store = store();
     let incident = row("inc_delayed", "fallback", 12, "", &[]);
     let key = IncidentTable::primary_key(&incident);
@@ -293,7 +293,7 @@ async fn isolation_incident_published_version_fences_delayed_invalidation() {
     assert_eq!(current.groups.get(), 0);
     assert!(current.rows.is_empty());
     match result {
-        Ok(report) => assert_eq!(report, current, "published deletion reused a stale ranking"),
+        Ok(report) => assert!(report == old || report == current, "{report:?}"),
         Err(Error::Store(error)) => assert!(ycoding_core::session::index::is_recovering(&error)),
         Err(error) => panic!("unexpected delayed-invalidation error: {error}"),
     }

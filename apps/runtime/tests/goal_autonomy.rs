@@ -61,6 +61,30 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
 }
 
 #[test]
+fn restored_standalone_goal_extends_the_previous_request_without_a_stored_response() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "goals_from_the_socket_use_the_provider_and_preserve_state_on_failure_or_interruption",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", std::env::temp_dir())
+        .env("TMPDIR", std::env::temp_dir())
+        .env("YCODING_TEST_GOAL_SCOPE", "standalone")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+}
+
+#[test]
 fn goals_from_the_socket_use_the_provider_and_preserve_state_on_failure_or_interruption() {
     production_owner::run(|host| {
         Box::pin(async move {
@@ -481,6 +505,7 @@ async fn flow(host: &production_owner::Host, settlement: bool, binary: Option<st
     }
     let scripted = replies.clone();
     let (requests, received) = async_channel::unbounded();
+    let (steps, stepped) = async_channel::unbounded::<JsonValue>();
     let hold = Arc::new(maitake_sync::Mutex::new(None::<oneshot::Receiver<()>>));
     let held = hold.clone();
     let (stop_provider, stopped_provider) = see::sync::channel(false);
@@ -490,6 +515,7 @@ async fn flow(host: &production_owner::Host, settlement: bool, binary: Option<st
         let scripted = scripted.clone();
         let first_turn = first_turn.clone();
         let requests = requests.clone();
+        let steps = steps.clone();
         let held = held.clone();
         let mut stopped = stopped_requests.clone();
         let turn_count = turn_count.clone();
@@ -514,6 +540,12 @@ async fn flow(host: &production_owner::Host, settlement: bool, binary: Option<st
                     field(&input, "intent"),
                     &JsonValue::String("Draft a migration check".into())
                 );
+            }
+            if standalone
+                && !helper
+                && matches!(&body, JsonValue::Object(fields) if matches!(fields.get(&"tools".into()), Some(JsonValue::Array(tools)) if !tools.is_empty()))
+            {
+                steps.try_send(body.clone()).unwrap();
             }
             if helper {
                 requests.try_send(body).unwrap();
@@ -578,7 +610,7 @@ async fn flow(host: &production_owner::Host, settlement: bool, binary: Option<st
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(roots.config.join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"session-model"}},"efficiency":{{"helper_models":{{"goal":{{"providerID":"openai","model":"goal-role"}}}}}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}}}}"#)).unwrap();
     if standalone {
-        std::fs::write(roots.config.join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"session-model","profile":"fixture"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai","settings":{{"baseURL":"{endpoint}"}}}}}}}}"#)).unwrap();
+        std::fs::write(roots.config.join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"session-model","profile":"fixture"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai","settings":{{"baseURL":"{endpoint}"}}}}}},"efficiency":{{"openai_responses_state":"stateless"}}}}"#)).unwrap();
     }
     if settlement {
         std::fs::write(
@@ -599,7 +631,7 @@ async fn flow(host: &production_owner::Host, settlement: bool, binary: Option<st
             Metadata::new([4; 16], 1),
         )
         .unwrap(),
-        Some(&root),
+        (!standalone).then_some(root.as_path()),
     );
     let path = directory.to_str().unwrap().to_owned();
     store
@@ -971,6 +1003,36 @@ async fn flow(host: &production_owner::Host, settlement: bool, binary: Option<st
                 core.sessions.log(&id, None, 100)
             )
         });
+        let first = timeout(Duration::from_secs(12), stepped.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = timeout(Duration::from_secs(12), stepped.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (JsonValue::Object(before), JsonValue::Object(after)) = (&first, &second) else {
+            panic!("standalone requests")
+        };
+        assert!(matches!(
+            before.get(&"prompt_cache_key".into()),
+            Some(JsonValue::String(_))
+        ));
+        assert!(after.get(&"previous_response_id".into()).is_none());
+        for key in ["instructions", "tools", "prompt_cache_key"] {
+            assert_eq!(
+                before.get(&key.into()),
+                after.get(&key.into()),
+                "standalone {key}"
+            );
+        }
+        let (JsonValue::Array(before), JsonValue::Array(after)) =
+            (field(&first, "input"), field(&second, "input"))
+        else {
+            panic!("standalone input")
+        };
+        assert!(after.len() > before.len());
+        assert_eq!(&after[..before.len()], before.as_slice());
         drop(client);
         let mut observer = support::Client::open(server.address(), &owner)
             .await

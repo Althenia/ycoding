@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 4000 last: 4133 };
+option (ycoding.v5.operation_range) = { first: 4000 last: 4134 };
 
 enum Decision_Item_kind {
   DECISION_ITEM_KIND_PERMISSION = 1 [(ycoding.v5.domain_label) = "permission"];
@@ -220,6 +220,8 @@ enum SessionCompaction_Result_trigger {
 enum SessionCompaction_Result_status {
   SESSIONCOMPACTION_RESULT_STATUS_ENDED = 1 [(ycoding.v5.domain_label) = "ended"];
   SESSIONCOMPACTION_RESULT_STATUS_FAILED = 2 [(ycoding.v5.domain_label) = "failed"];
+  SESSIONCOMPACTION_RESULT_STATUS_PENDING = 3 [(ycoding.v5.domain_label) = "pending"];
+  SESSIONCOMPACTION_RESULT_STATUS_RUNNING = 4 [(ycoding.v5.domain_label) = "running"];
 }
 
 enum SessionCompaction_Result_failure {
@@ -1099,6 +1101,8 @@ enum SessionLogItemValue61_data_answersItem_type {
   SESSIONLOGITEMVALUE61_DATA_ANSWERSITEM_TYPE_SCORE = 3 [(ycoding.v5.domain_label) = "score"];
   SESSIONLOGITEMVALUE61_DATA_ANSWERSITEM_TYPE_TEXT = 4 [(ycoding.v5.domain_label) = "text"];
   SESSIONLOGITEMVALUE61_DATA_ANSWERSITEM_TYPE_REFUSAL = 5 [(ycoding.v5.domain_label) = "refusal"];
+  SESSIONLOGITEMVALUE61_DATA_ANSWERSITEM_TYPE_MULTISELECT = 6 [(ycoding.v5.domain_label) = "multiselect"];
+  SESSIONLOGITEMVALUE61_DATA_ANSWERSITEM_TYPE_RANKING = 7 [(ycoding.v5.domain_label) = "ranking"];
 }
 
 enum SessionLogItemValue62_type {
@@ -2667,6 +2671,7 @@ message SessionAutonomySet {
     SessionAutonomySetValue7 value_7 = 7;
     SessionAutonomySetValue8 value_8 = 8;
     SessionAutonomySetValue9 value_9 = 9;
+    SessionAutonomySetValue10 value_10 = 10;
   }
   reserved 4, 5, 6;
 }
@@ -2712,6 +2717,11 @@ message SessionAutonomySetValue8 {
 
 message SessionAutonomySetValue9 {
   required SessionAutonomy_ExecutionMode execution = 1;
+}
+
+message SessionAutonomySetValue10 {
+  required bool completeGoal = 1 [(ycoding.v5.domain_literal) = "true"];
+  optional uint64 expectedRevision = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message session_autonomy_set_Request {
@@ -2960,6 +2970,7 @@ message session_compact_Request_params {
 
 message session_compact_Request_payload {
   optional LosslessString id = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional bool returnOnAdmission = 2;
 }
 
 message session_compact_Request {
@@ -2979,6 +2990,7 @@ message SessionCompaction_Result {
   required SessionCompaction_Boundary requestedThrough = 5;
   required double timeCreated = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/schema.ts#DateTimeUtcFromMillis" }];
   optional SessionCompaction_Result_failure failure = 7;
+  optional LosslessString requestID = 8 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-compaction.ts#SessionCompaction.Result" }];
 }
 
 message SessionCompaction_Boundary {
@@ -2990,8 +3002,15 @@ message session_compaction_list_Request_params {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
 }
 
+message session_compaction_list_Request_query {
+  optional LosslessString before = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional uint64 limit = 2 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "100" }];
+  optional bool original = 3;
+}
+
 message session_compaction_list_Request {
   required session_compaction_list_Request_params params = 1;
+  optional session_compaction_list_Request_query query = 2;
 }
 
 message SessionCompaction_History {
@@ -3000,6 +3019,16 @@ message SessionCompaction_History {
   required uint64 completedBefore = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-compaction.ts#SessionCompaction.History" integer_min: "0" integer_max: "9007199254740991" }];
   required uint64 completedCount = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-compaction.ts#SessionCompaction.History" integer_min: "0" integer_max: "9007199254740991" }];
   required int64 totalSavedTokens = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-compaction.ts#SessionCompaction.History" integer_min: "-9007199254740991" integer_max: "9007199254740991" }];
+  optional LosslessString older = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional SessionCompaction_Original original = 7;
+}
+
+message SessionCompaction_Original {
+  required uint64 messages = 1 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 estimatedTokens = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional LosslessString earliestMessageID = 3;
+  optional uint64 earliestCreated = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required bool complete = 5;
 }
 
 message SessionCompaction_History_data {
@@ -4719,6 +4748,31 @@ message session_interaction_resume_Result {
   required Interaction_Status data = 1;
 }
 
+enum Interaction_TargetKind {
+  INTERACTION_TARGETKIND_CHROME_TAB = 1 [(ycoding.v5.domain_label) = "chrome-tab"];
+  INTERACTION_TARGETKIND_CHROME_OWNED = 2 [(ycoding.v5.domain_label) = "chrome-owned"];
+  INTERACTION_TARGETKIND_CHROME_ISOLATED = 3 [(ycoding.v5.domain_label) = "chrome-isolated"];
+  INTERACTION_TARGETKIND_MACOS_WINDOW = 4 [(ycoding.v5.domain_label) = "macos-window"];
+}
+
+message Interaction_Detail {
+  optional LosslessString generation = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Status" }];
+  optional Interaction_TargetKind target = 2;
+  optional LosslessString revealed = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/interaction.ts#Interaction.Status" }];
+}
+
+message session_interaction_detail_Request_params {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/interaction.ts#InteractionGroup" }];
+}
+
+message session_interaction_detail_Request {
+  required session_interaction_detail_Request_params params = 1;
+}
+
+message session_interaction_detail_Result {
+  required Interaction_Detail data = 1;
+}
+
 message session_interaction_status_Request_params {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/interaction.ts#InteractionGroup" }];
 }
@@ -4948,12 +5002,35 @@ message session_message_Request_params {
   required LosslessString messageID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
 }
 
+message session_message_Request_query {
+  optional uint64 maxBytes = 1 [(ycoding.v5.constraints) = { integer_min: "65536" integer_max: "67108864" }];
+  optional uint64 offset = 2 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  optional uint64 limit = 3 [(ycoding.v5.constraints) = { integer_min: "1024" integer_max: "4194304" }];
+  // Moves the part to the next place at or after the offset that holds this text.
+  optional LosslessString search = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  // Reads the whole message as JSON instead of its readable text.
+  optional bool record = 5;
+}
+
 message session_message_Request {
   required session_message_Request_params params = 1;
+  optional session_message_Request_query query = 2;
 }
 
 message session_message_Result {
   required Session_Message_Info data = 1;
+  optional session_message_Result_slice slice = 2;
+}
+
+message session_message_Result_slice {
+  required LosslessString text = 1;
+  required uint64 offset = 2 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  optional uint64 next = 3 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  required uint64 total = 4 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  // Parts with different revisions belong to different versions of the message.
+  required string revision = 5 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 64 }];
+  optional uint64 found = 6 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  optional uint64 foundEnd = 7 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
 }
 
 message session_messages_Request_params {
@@ -6020,6 +6097,16 @@ message SessionSnapshotQuery {
   optional LosslessString before = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 utf16_max: 256 }];
   optional LosslessString knownHead = 3 [(ycoding.v5.constraints) = { utf16_max: 256 }];
   optional SnapshotTranscriptKnown transcript = 4;
+  optional LosslessString after = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional LosslessString around = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional bool oldest = 7;
+  optional LosslessString search = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional uint64 maxBytes = 9 [(ycoding.v5.constraints) = { integer_min: "65536" integer_max: "67108864" }];
+  optional uint64 maxRowBytes = 10 [(ycoding.v5.constraints) = { integer_min: "65536" integer_max: "67108864" }];
+  // Lists the revision of every message of the page.
+  optional bool outline = 11;
+  // False leaves the messages themselves out of an outlined page.
+  optional bool bodies = 12;
 }
 
 message SnapshotTranscriptKnown {
@@ -6069,6 +6156,19 @@ message SessionProjection {
   optional LosslessString headToken = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
   optional bool headUnchanged = 9;
   optional SnapshotTranscriptPage transcript = 10;
+  optional LosslessString after = 11 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional LosslessString found = 12 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  repeated LosslessString oversized = 13 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 count_max: 200 }];
+  // Every message of a search page that holds the text, also where the page only has its beginning.
+  repeated LosslessString matches = 14 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 count_max: 200 }];
+  repeated SnapshotOutlineRow outline = 15 [(ycoding.v5.constraints) = { count_max: 200 }];
+}
+
+message SnapshotOutlineRow {
+  required LosslessString messageID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required string revision = 2 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 64 }];
+  // The page holds a shorter form of this message.
+  required bool shortened = 3;
 }
 
 message SessionProjection_prediction {
@@ -6498,6 +6598,7 @@ message session_usageReport_Request_params {
 message session_usageReport_Request {
   required session_usageReport_Request_params params = 1;
   required SessionUsageReportQuery query = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional bool additions = 3;
 }
 
 message session_usageReport_Result {
@@ -6960,6 +7061,18 @@ message SessionLogItemValue61_data_answersItem {
   optional SessionLogItemValue61_data_answersItem_choice choice = 5;
   optional uint64 score = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
   optional uint64 length = 7 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
+  optional double numericScore = 8 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional SessionLogItemValue61_data_answersItem_choices choices = 9 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional SessionLogItemValue61_data_answersItem_grades grades = 10 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional uint64 count = 11 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "255" }];
+}
+
+message SessionLogItemValue61_data_answersItem_choices {
+  repeated SessionLogItemValue61_data_answersItem_choice items = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" count_max: 32 }];
+}
+
+message SessionLogItemValue61_data_answersItem_grades {
+  repeated double items = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" count_max: 32 }];
 }
 
 message SessionLogItemValue61_data_answersItem_choice {
@@ -12147,6 +12260,25 @@ service server_interaction {
     option (ycoding.v5.operation) = {
       operation_id: 4107
       diagnostic_name: "session.interaction.status"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.ForbiddenError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc session_interaction_detail(session_interaction_detail_Request) returns (session_interaction_detail_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4134
+      diagnostic_name: "session.interaction.detail"
       error_types: "ycoding.v5.SessionNotFoundError"
       error_types: "ycoding.v5.ForbiddenError"
       error_types: "ycoding.v5.UnauthorizedError"

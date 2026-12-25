@@ -10,28 +10,10 @@ use ui::TranscriptNotice;
 use ycoding_client::recall;
 
 pub(super) fn window_floor(messages: &[ui::Message], has_older_history: bool) -> Option<f64> {
-    if let Some((index, compaction)) = messages.iter().enumerate().rev().find(|(_, message)| {
-        message
-            .compaction()
-            .is_some_and(|item| item.status == "completed")
-    }) {
-        if compaction.created > 0 {
-            return Some(compaction.created as f64);
-        }
-        if let Some(first_after) = messages[index + 1..]
-            .iter()
-            .find(|message| message.compaction().is_none() && message.created > 0)
-        {
-            return Some(first_after.created as f64);
-        }
-    }
-    if has_older_history {
-        return messages
-            .iter()
-            .find(|message| message.compaction().is_none() && message.created > 0)
-            .map(|message| message.created as f64);
-    }
-    None
+    messages
+        .iter()
+        .find(|message| has_older_history && message.created > 0)
+        .map(|message| message.created as f64)
 }
 
 pub(super) type Slot = Rc<Group>;
@@ -152,8 +134,9 @@ pub(super) fn placements_with_floor<'a>(
                 .filter_map(|record| {
                     let (created, id) = match record {
                         TranscriptNotice::Recall(record)
-                            if record["data"]["outcome"] != "abstained"
-                                || record["cue"].is_object() =>
+                            if record["data"]["outcome"] != "restored"
+                                && (record["data"]["outcome"] != "abstained"
+                                    || record["cue"].is_object()) =>
                         {
                             (record["created"].as_f64()?, record["id"].as_str()?)
                         }
@@ -189,6 +172,7 @@ struct Kept {
 struct Anchor {
     session: String,
     key: SharedString,
+    message: Option<SharedString>,
     y: Pixels,
     list: u64,
     at_end: bool,
@@ -210,9 +194,33 @@ fn scroll_by(scroll: &ScrollHandle, delta: Pixels) {
     scroll.set_offset(gpui::point(offset.x, offset.y - delta));
 }
 
-/// Keeps the first row on screen where it is when the receipt list changes. Returns whether it scrolled.
+/// Where the reader of `session` is: `Some(None)` at the newest rows, `None` when it is unknown.
+pub(crate) fn reading(session: &str) -> Option<Option<String>> {
+    ANCHOR.with_borrow(|anchor| {
+        let held = anchor.as_ref().filter(|held| held.session == session)?;
+        if held.at_end {
+            return Some(None);
+        }
+        held.message
+            .as_ref()
+            .map(|message| Some(message.to_string()))
+    })
+}
+
+/// Tells one set of loaded rows and receipts from the next.
+pub(super) fn window(state: &ui::State, list: u64) -> u64 {
+    let changes = state
+        .chat
+        .transcript_pages
+        .as_ref()
+        .map_or(0, |history| history.prepend);
+    list ^ changes.rotate_left(32)
+}
+
+/// Keeps the first row on screen where it is when rows or receipts around it come or go. Returns whether it scrolled.
 fn anchor_row(
     key: &SharedString,
+    message: Option<&SharedString>,
     bounds: gpui::Bounds<Pixels>,
     mask: gpui::Bounds<Pixels>,
     list: u64,
@@ -240,6 +248,7 @@ fn anchor_row(
             *anchor = Some(Anchor {
                 session: SHOWN.with_borrow(Clone::clone),
                 key: key.clone(),
+                message: message.cloned(),
                 y: bounds.top() - mask.top(),
                 list,
                 at_end: -scroll.offset().y >= scroll.max_offset().y - px(1.),
@@ -251,11 +260,24 @@ fn anchor_row(
 }
 
 /// Lets a message row hold the reading position; it covers a positioned parent.
-pub(super) fn anchor_probe(key: String, list: u64, scroll: &ScrollHandle) -> impl IntoElement {
+pub(super) fn anchor_probe(
+    key: String,
+    message: Option<&str>,
+    list: u64,
+    scroll: &ScrollHandle,
+) -> impl IntoElement {
     let (key, scroll) = (SharedString::from(key), scroll.clone());
+    let message = message.map(|message| SharedString::from(message.to_owned()));
     gpui::canvas(
         move |bounds, window, cx| {
-            if anchor_row(&key, bounds, window.content_mask().bounds, list, &scroll) {
+            if anchor_row(
+                &key,
+                message.as_ref(),
+                bounds,
+                window.content_mask().bounds,
+                list,
+                &scroll,
+            ) {
                 let view = window.current_view();
                 cx.defer(move |cx| cx.notify(view));
             }
@@ -444,6 +466,7 @@ impl gpui::Element for Stack {
             }
             changed |= anchor_row(
                 &key,
+                None,
                 gpui::Bounds::new(
                     gpui::point(bounds.left(), at),
                     gpui::size(bounds.size.width, height),
@@ -1102,24 +1125,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_compaction_and_unpaged_notices_are_excluded_by_window_floor() {
-        let compaction = ui::Message {
-            id: "msg_cmp".into(),
-            created: 500,
-            streaming: false,
-            author: String::new(),
-            text: String::new(),
-            from_user: false,
-            delivery: ui::DeliveryStatus::Sent,
-            parts: vec![ui::MessagePart::Compaction(ui::Compaction {
-                status: "completed".into(),
-                job_id: Some("cmp_8".into()),
-                failure_code: None,
-                trigger: Some("auto".into()),
-                metrics: None,
-            })],
-            rating: None,
-        };
+    fn only_notices_of_history_that_is_not_loaded_are_left_out() {
         let step = ui::Message {
             id: "msg_step".into(),
             created: 600,
@@ -1132,25 +1138,18 @@ mod tests {
             rating: None,
         };
         let rows = [
-            TranscriptNotice::Recall(std::sync::Arc::new(json!({"id": "pre", "created": 100}))),
-            TranscriptNotice::Recall(std::sync::Arc::new(json!({"id": "post", "created": 550}))),
+            TranscriptNotice::Recall(std::sync::Arc::new(json!({"id": "early", "created": 100}))),
+            TranscriptNotice::Recall(std::sync::Arc::new(json!({"id": "late", "created": 650}))),
         ];
-        let messages = [compaction, step.clone()];
-        let floor = window_floor(&messages, false);
-        assert_eq!(floor, Some(500.0));
-        let groups: Vec<Vec<&str>> = placements_with_floor(&messages, &rows, floor)
-            .into_iter()
-            .map(|slot| {
-                slot.into_iter()
-                    .map(|notice| match notice {
-                        TranscriptNotice::Recall(record) => record["id"].as_str().unwrap(),
-                        _ => panic!("expected recall"),
-                    })
-                    .collect()
-            })
-            .collect();
-        assert_eq!(groups, [vec![], vec!["post"], vec![]]);
-        assert_eq!(window_floor(&[step], true), Some(600.0));
+        let messages = [step];
+        for (older, expected) in [(false, [1, 1]), (true, [0, 1])] {
+            let floor = window_floor(&messages, older);
+            let groups = placements_with_floor(&messages, &rows, floor)
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>();
+            assert_eq!(groups, expected);
+        }
     }
 
     #[gpui::test]
@@ -1205,6 +1204,7 @@ mod tests {
                 json!({"type":"session.cue.detected","id":"evt_cue","created":1,"data":{"cueID":"cue","kind":kind,"subject":subject}}),
                 json!({"type":"session.recall.recorded","id":id,"created":2,"data":{"key":id,"trigger":"cue","cueID":"cue","methods":["exact"],"outcome":"injected","items":[{"kind":"memory","id":"facts/writer","stage":"injected","method":"exact","reason":reason,"source":{"id":"facts/writer","revision":"r1"}}],"elapsedMs":3,"injectedTokens":12}}),
                 json!({"type":"session.recall.recorded","id":"recall_none","created":3,"data":{"key":"none","trigger":"prompt","methods":[],"outcome":"abstained","abstention":"no_match","items":[],"elapsedMs":2,"injectedTokens":0}}),
+                json!({"type":"session.recall.recorded","id":"recall_restored","created":4,"data":{"key":"restored","trigger":"prompt","methods":["exact"],"outcome":"restored","items":[{"kind":"memory","id":"facts/writer","stage":"restored","method":"exact","source":{"id":"facts/writer","revision":"r1"}}],"elapsedMs":2,"injectedTokens":12}}),
             ];
             let notices = crate::workspace::transcript_notices(&records);
             let titles = placements_with_floor(&[], &notices, None)

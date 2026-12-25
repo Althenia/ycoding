@@ -4491,7 +4491,7 @@ appendSamples(
     type: "compaction",
     status: "pending",
     jobID: "cmp_x",
-    trigger: "consider",
+    trigger: "mandatory",
     pressure: { estimatedInputTokens: 1, safeInputTokens: 2 },
     summary: "s",
     recent: "r",

@@ -287,3 +287,9 @@ fn first_send_keeps_each_selected_surface_until_confirmation() {
 fn model_apply_returns_to_the_composer_in_the_same_view() {
     run_journey("--model-apply");
 }
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn a_typed_custom_model_reaches_the_session_and_a_refusal_says_why() {
+    run_journey("--custom-model");
+}

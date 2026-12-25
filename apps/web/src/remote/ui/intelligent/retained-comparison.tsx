@@ -3,6 +3,7 @@ import { Icon } from "../../../ui/icon"
 import type { Saved, Values } from "./block-state"
 import type { Spec } from "./engine"
 import { compareRows, type CompareRow } from "./history"
+import { recomputed } from "./intelligent-block"
 
 export function SnapshotTable(props: {
   readonly spec: Spec
@@ -44,6 +45,7 @@ export function RetainedComparison(props: {
   const rows = createMemo(() => compareRows(props.spec, props.entry.values, props.liveValues))
   const changedCount = createMemo(() => rows().filter(row => row.changed).length)
   const crossRevision = () => props.entry.revision !== props.liveRevision
+  const next = createMemo(() => crossRevision() ? recomputed(props.spec, props.entry) : undefined)
   let expandButton: HTMLButtonElement | undefined
 
   return <section
@@ -68,6 +70,7 @@ export function RetainedComparison(props: {
             ? "Matches live values."
             : `${changedCount()} ${changedCount() === 1 ? "difference" : "differences"} · saved from revision ${props.entry.revision}`}
         </span>
+        <Show when={next()}>{value => <span>Same inputs under revision {props.liveRevision}: {value().reading.label} {value().reading.value}{value().delta ? ` (${value().delta})` : ""}</span>}</Show>
       </div>
       <div class="retained-comparison__actions">
         <button
@@ -102,7 +105,7 @@ export function RetainedComparison(props: {
       <SnapshotTable
         spec={props.spec}
         rows={rows()}
-        left={props.entry.label}
+        left={crossRevision() ? `${props.entry.label} inputs (r${props.liveRevision})` : props.entry.label}
         right={crossRevision() ? `Live (r${props.liveRevision})` : "Live"}
         ratio
       />

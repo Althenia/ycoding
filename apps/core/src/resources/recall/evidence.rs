@@ -1,4 +1,4 @@
-use super::{analysis, document::Document};
+use super::{analysis, candidate::Reason, document::Document};
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, HashMap},
@@ -32,6 +32,10 @@ pub fn common(word: &str) -> bool {
                 .strip_suffix('s')
                 .is_some_and(|stem| stem == word && entry.len() > 3 && !entry.ends_with("ss"))
     })
+}
+
+pub fn whole_tag(reason: Reason, prompt: &[String]) -> bool {
+    reason == Reason::ExactTag && !prompt.iter().all(|word| common(word))
 }
 
 struct Terms {

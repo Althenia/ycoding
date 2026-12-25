@@ -500,7 +500,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
   const connection = browser && typeof browser === "object" && "connection" in browser ? browser.connection : undefined
   const networkChanges = connection instanceof EventTarget ? connection : undefined
   const offline = () => browser && typeof browser === "object" && "onLine" in browser && browser.onLine === false
-  const pingInterval = () => options.pingIntervalMs ?? (visibility?.hidden ? 20_000 : 1_000)
+  const pingInterval = () => options.pingIntervalMs ?? (visibility?.hidden ? 20_000 : 5_000)
   const pongTimeout = options.pongTimeoutMs ?? 1_000
   let current: RemoteTransportStatus = { kind: "idle" }
   let owner: Owner | undefined
@@ -1340,6 +1340,16 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }, Math.max(0, Math.min(pongTimeout, deadline - now())))
     value.cancelProbe = cancel
   }
+  const probeQuietLink = (value: Owner) => {
+    if (!currentOwner(value) || visibility?.hidden || value.ping) return false
+    const threshold = Math.min(1_000, Math.floor(pingInterval() / 4))
+    const at = now()
+    if (at - value.lastInboundAt < threshold) return false
+    if (value.lastWakeProbeAt !== undefined && at - value.lastWakeProbeAt < threshold) return false
+    value.lastWakeProbeAt = at
+    process(value, value.connection.probeNow(at))
+    return true
+  }
   const followVisibility = () => {
     const value = owner
     if (value && currentOwner(value)) value.connection.setIdlePingInterval(pingInterval())
@@ -1371,19 +1381,11 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       advance(value)
       if (!currentOwner(value)) return
       if (!value.ping) {
-        const wakeThresholdMs = Math.min(1_000, Math.floor(pingInterval() / 4))
-        const at = now()
-        if (
-          at - value.lastInboundAt >= wakeThresholdMs &&
-          (value.lastWakeProbeAt === undefined || at - value.lastWakeProbeAt >= wakeThresholdMs)
-        ) {
-          value.lastWakeProbeAt = at
-          process(value, value.connection.probeNow(at))
-          pump(value)
-          if (!currentOwner(value)) return
-          const refreshed: Owner = value
-          if (refreshed.ping && event) refreshed.ping.restored = true
-        }
+        if (!probeQuietLink(value)) return
+        pump(value)
+        if (!currentOwner(value)) return
+        const refreshed: Owner = value
+        if (refreshed.ping && event) refreshed.ping.restored = true
         return
       }
       if (value.cancelProbe && (!event || value.ping.restored)) return
@@ -2293,6 +2295,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           }
         }
       }
+      probeQuietLink(value)
       if (!deferPump) pump(value)
     })
   }

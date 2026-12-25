@@ -275,6 +275,7 @@ async fn all_six_operations_report_unknown_sessions_with_the_ts_error_shape() {
                 params: v5::SessionCompactionListRequestParams {
                     session_id: text(id),
                 },
+                query: None,
             }
             .encode_to_vec(),
         ),

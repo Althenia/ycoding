@@ -18,7 +18,7 @@ use std::{
     collections::HashSet,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use url::Url;
 use ycoding_moq::{
@@ -374,6 +374,67 @@ async fn responder_frames_queued_before_the_peer_subscribes_arrive_in_order() {
     }
     let mut initiator = timeout(WAIT, dial).await.unwrap().unwrap().unwrap();
     expect_frames(&mut initiator, 0..8, 64).await;
+}
+
+async fn arrivals(
+    carrier: &mut Carrier,
+    ordinals: std::ops::Range<u64>,
+    size: usize,
+) -> Vec<Instant> {
+    let mut seen = Vec::new();
+    for ordinal in ordinals {
+        expect_frames(carrier, ordinal..ordinal + 1, size).await;
+        seen.push(Instant::now());
+    }
+    seen
+}
+
+#[compio::test]
+async fn qmux_spaced_sender_sends_a_burst_in_few_messages_and_the_first_at_once() {
+    let (initiator, mut responder) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;
+    compio::time::sleep(Duration::from_millis(100)).await;
+    initiator.set_record_interval(Duration::from_millis(200));
+    let started = Instant::now();
+    let (_, seen) = join(
+        async {
+            for ordinal in 0..20 {
+                assert!(initiator.send(frame(ordinal, 64)));
+                compio::time::sleep(Duration::from_millis(30)).await;
+            }
+        },
+        arrivals(&mut responder, 0..20, 64),
+    )
+    .await;
+    assert!(seen[0] - started < Duration::from_millis(150));
+    let messages = 1 + seen
+        .windows(2)
+        .filter(|pair| pair[1] - pair[0] > Duration::from_millis(15))
+        .count();
+    assert!(messages <= 7, "20 frames arrived in {messages} bursts");
+}
+
+#[compio::test]
+async fn qmux_spaced_sender_does_not_hold_back_full_messages() {
+    let (initiator, mut responder) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;
+    initiator.set_record_interval(Duration::from_secs(5));
+    for ordinal in 0..12 {
+        assert!(initiator.send(frame(ordinal, 40_000)));
+    }
+    timeout(
+        Duration::from_secs(8),
+        expect_frames(&mut responder, 0..12, 40_000),
+    )
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn qmux_keepalive_keeps_an_idle_answering_link_open() {
+    let (initiator, mut responder) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;
+    initiator.set_keepalive(Duration::from_millis(100), Duration::from_millis(300));
+    compio::time::sleep(Duration::from_secs(1)).await;
+    assert!(initiator.send(frame(0, 64)));
+    expect_frames(&mut responder, 0..1, 64).await;
 }
 
 #[compio::test]

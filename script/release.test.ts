@@ -22,6 +22,7 @@ const jobStep = (job: string, name: string) => {
   expect(steps, `${job}: ${name}`).toHaveLength(1)
   return steps[0]!
 }
+const localReleaseTags = ["v*", "web-v*", "!v0.4.3-alpha.2"]
 const fullSuites = ["types", "web", "cli", "tui-project", "tui-runtime"]
 const webOptIn = "needs.release-tui.outputs.web-deploy == 'true'"
 const targetIs = (target: string) => `needs.release-target.outputs.target == '${target}'`
@@ -298,7 +299,7 @@ test("one v tag verifies a shared note and publishes one combined GitHub release
   const verify = workflowJob(workflow, "verify-source")
   const tui = workflowJob(workflow, "release-tui")
   expect(workflow).toContain("      - v*")
-  expect(Bun.YAML.parse(workflow)).toHaveProperty("on.push.tags", ["v*", "web-v*"])
+  expect(Bun.YAML.parse(workflow)).toHaveProperty("on.push.tags", localReleaseTags)
   expect(workflow).not.toContain("      - tui-v*")
   expect(verify).toContain("run: bash script/release-version.sh")
   expect(verify).toContain("bun test --cwd apps/web ./src/content/changelog.test.ts")
@@ -788,13 +789,48 @@ test("source verification legs start in parallel with the native builds", () => 
   expect(build).not.toMatch(/smoke:|service-smoke|isolated-browser-smoke|test:integration:/)
 })
 
+test("the Ubuntu alpha push and main branch push do not invoke another workflow", async () => {
+  const directory = path.join(import.meta.dir, "../.github/workflows")
+  for (const file of fs.readdirSync(directory).filter((name) => /\.ya?ml$/.test(name))) {
+    const triggers = Bun.YAML.parse(await Bun.file(path.join(directory, file)).text()).on
+    expect(Object.keys(triggers), file).not.toContain("create")
+    expect(Object.keys(triggers), file).not.toContain("delete")
+    expect(Object.keys(triggers), file).not.toContain("release")
+    if (file !== "release.yml") expect(Object.keys(triggers), file).not.toContain("push")
+  }
+})
+
+test.each([
+  ["v0.4.3-alpha.1", true],
+  ["v0.4.3", true],
+  ["v0.4.4", true],
+  ["v0.4.5", true],
+  ["v0.4.6", true],
+  ["v0.4.3-alpha.2", false],
+  ["v0.4.3-alpha.20", true],
+  ["v0.4.3-alpha.3", true],
+  ["v0.4.7", true],
+  ["web-v0.4.3-alpha.2", true],
+  ["v0.4.8", true],
+  ["v0.4.70", true],
+  ["v0.4.7-rc.1", true],
+  ["v1.0.4.7", true],
+  ["v0.5.0", true],
+  ["web-v0.4.7", true],
+  ["tui-v0.4.7", false],
+])("pushing the tag %s starts the release workflow: %p", (tag, starts) => {
+  const parsed = Bun.YAML.parse(workflow) as { on: { push: { tags: string[] } } }
+  const last = parsed.on.push.tags.findLast((pattern) => new Bun.Glob(pattern.replace(/^!/, "")).match(tag))
+  expect(last !== undefined && !last.startsWith("!")).toBe(starts)
+})
+
 test("one release run gates publication and deployment on its own verification and archives", () => {
   const parsed: unknown = Bun.YAML.parse(workflow)
   expect(parsed).toHaveProperty("on.workflow_dispatch.inputs", {
     version: { description: expect.any(String), required: false, default: "" },
     target: { description: expect.any(String), required: false, type: "choice", options: ["full", "web"], default: "full" },
   })
-  expect(parsed).toHaveProperty("on.push", { tags: ["v*", "web-v*"] })
+  expect(parsed).toHaveProperty("on.push", { tags: localReleaseTags })
   expect(parsed).toHaveProperty("concurrency", { group: "release", "cancel-in-progress": false })
   expect(parsed).toHaveProperty("permissions", { contents: "read" })
   const jobs = workflow.split("\njobs:\n")[1]!.split(/(?:^|\n)  ([\w-]+):\n/).slice(1)

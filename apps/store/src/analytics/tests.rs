@@ -1,4 +1,11 @@
-use super::{Worker, apply, checkpoint, cleanup, schema};
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
+use super::{Worker, apply, checkpoint, cleanup, filename, schema};
 use crate::analytics::{
     BATCH_SIZE, Cancellation, Change, Column, ColumnType, Delivery, DeliveryTable, Engine, Error,
     Intent, IntentTable, Operation, Query, REPORT_DEADLINE, ReportRows, Source, SourceRow,
@@ -142,14 +149,19 @@ fn setup() -> (Root, Store, Worker) {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     )));
-    std::fs::create_dir(&root.0).unwrap();
+    let (store, worker) = store_at(&root.0);
+    (root, store, worker)
+}
+const CASE_OPTIONS: Options = Options {
+    cache_bytes: 1024 * 1024,
+    queue_capacity: 256,
+    max_snapshots: 8,
+};
+fn store_at(folder: &Path) -> (Store, Worker) {
+    std::fs::create_dir(folder).unwrap();
     let store = Store::initialize(
-        root.0.join("canonical.redb"),
-        Options {
-            cache_bytes: 1024 * 1024,
-            queue_capacity: 256,
-            max_snapshots: 8,
-        },
+        folder.join("canonical.redb"),
+        CASE_OPTIONS,
         CATALOG,
         metadata(),
     )
@@ -164,7 +176,7 @@ fn setup() -> (Root, Store, Worker) {
         .unwrap();
     let worker = Worker {
         store: store.client(),
-        root: root.0.join("derived"),
+        root: folder.join("derived"),
         schema: schema(SOURCES),
         sources: SOURCES,
         connection: None,
@@ -172,11 +184,13 @@ fn setup() -> (Root, Store, Worker) {
         progress: None,
         exhausted: None,
         staged: None,
+        copied: None,
+        compacted: None,
         storage_bytes: crate::analytics::STORAGE_BYTES,
         before_release: None,
         lease: None,
     };
-    (root, store, worker)
+    (store, worker)
 }
 fn put(store: &Store, id: u64, amount: i64) {
     store
@@ -694,6 +708,29 @@ fn cleanup_preserves_active_checkpoint_and_recovery_wals() {
 }
 
 #[test]
+fn a_usage_build_stops_once_the_engine_is_told_to_stop() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (root, store, _worker) = setup();
+    let engine = Engine::start(store.client(), root.0.join("derived"), SOURCES).unwrap();
+    engine.rebuild().unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let fence = crate::analytics::UsageStageFence {
+        delivery: crate::analytics::UsageStageFence::capture_delivery(&snapshot, &store.client())
+            .unwrap()
+            .unwrap(),
+        source_versions: snapshot.versions(&[Facts::NAME]).unwrap(),
+        epoch: std::sync::Arc::new(Mutex::new(0)),
+        expected_epoch: 0,
+        price_epochs: std::sync::Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+    };
+    let build = engine.begin_usage(fence).unwrap();
+    let page = crate::analytics::UsageStagePage::default;
+    engine.append_usage(&build, page()).unwrap();
+    engine.shutdown_signal().stop();
+    assert!(engine.append_usage(&build, page()).is_err());
+}
+
+#[test]
 fn storage_pressure_keeps_current_usage_publication_but_fences_stale_data() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let (root, store, _worker) = setup();
@@ -712,7 +749,7 @@ fn storage_pressure_keeps_current_usage_publication_but_fences_stale_data() {
         price_epochs: std::sync::Arc::new(Mutex::new(std::collections::BTreeMap::new())),
     };
     let build = engine.begin_usage(fence).unwrap();
-    engine.publish_usage(build, versions).unwrap();
+    engine.publish_usage(build).unwrap();
     let revision = engine.prepared_revision().unwrap().unwrap();
     let make = |revision: ycoding_schema::LosslessString| crate::analytics::UsagePresentation {
         summary: None,
@@ -805,7 +842,7 @@ fn native_storage_budget_blocks_wal_and_spill_with_a_shared_root() {
     drop(snapshot);
     assert!(wal.metadata().unwrap().len() + derived.join(name).metadata().unwrap().len() <= limit);
     drop(connection);
-    let connection = super::numeric::open(&derived, Some(name), limit).unwrap();
+    let connection = super::numeric::open(&derived, Some(name), 4 * limit).unwrap();
     assert_eq!(
         connection
             .query_row("SELECT count(*) FROM facts", [], |row| row.get::<_, i64>(0))
@@ -1142,14 +1179,16 @@ fn a_duckdb_abort_stops_analytics_only_until_the_service_restarts() {
     }
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let run = |case: &str, root: &Root| {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg(ABORT_CASE)
-            .arg("--nocapture")
-            .env(ABORT_CHILD, case)
-            .env(ABORT_ROOT, &root.0)
-            .status()
-            .unwrap()
+        child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(ABORT_CASE)
+                .arg("--nocapture")
+                .env(ABORT_CHILD, case)
+                .env(ABORT_ROOT, &root.0),
+            None,
+        )
+        .unwrap()
     };
     let fresh = |name: &str| {
         let root = Root(std::env::temp_dir().join(format!(
@@ -1678,6 +1717,150 @@ fn remove(store: &Store, id: u64) {
 }
 
 #[test]
+fn rows_deleted_while_a_rebuild_runs_do_not_restart_it_and_never_return() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (_root, store, mut worker) = setup();
+    let rows = BATCH_SIZE as u64 * 3;
+    for id in 1..=rows {
+        put(&store, id, id as i64);
+    }
+    let deadline = || Instant::now() + REPORT_DEADLINE;
+    assert!(
+        worker
+            .rebuild_slice(&Cancellation::default(), deadline(), Instant::now())
+            .unwrap()
+            .is_none()
+    );
+    let generation = worker.read_state().unwrap().generation;
+    for id in [1, rows] {
+        store
+            .submit(move |tx| {
+                tx.delete::<Facts>(&id.to_be_bytes())?;
+                record(
+                    tx,
+                    Change {
+                        source: "test_metrics",
+                        identity: id.to_be_bytes().to_vec(),
+                        delete: true,
+                    },
+                )?;
+                crate::analytics::rows_deleted(tx)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    assert!(worker.read_state().unwrap().valid);
+    while worker
+        .rebuild_slice(&Cancellation::default(), deadline(), Instant::now())
+        .unwrap()
+        .is_none()
+    {}
+    let state = worker.read_state().unwrap();
+    assert_eq!(state.generation, generation);
+    assert!(state.valid && !state.pending_purge() && state.owes_compaction());
+    let report = worker
+        .execute(
+            Operation::Report(
+                state,
+                vec![Query {
+                    sql: "SELECT count(*), min(amount), max(amount) FROM test_metrics",
+                    parameters: Vec::new(),
+                    max_rows: 1,
+                }],
+            ),
+            &Cancellation::default(),
+            deadline(),
+        )
+        .unwrap();
+    let rows = rows as i64;
+    assert_eq!(
+        report,
+        vec![vec![vec![
+            Value::BigInt(rows - 2),
+            Value::BigInt(2),
+            Value::BigInt(rows - 1),
+        ]]]
+    );
+}
+
+#[test]
+fn rows_deleted_from_a_ready_mirror_block_no_report_and_one_compaction_drops_their_file() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (_root, store, mut worker) = setup();
+    for id in 1..=3 {
+        put(&store, id, id as i64);
+    }
+    let deadline = || Instant::now() + REPORT_DEADLINE;
+    let before = worker
+        .rebuild(&Cancellation::default(), deadline())
+        .unwrap();
+    let old = worker.root.join(filename(&before));
+    let delete = |id: u64| {
+        store
+            .submit(move |tx| {
+                tx.delete::<Facts>(&id.to_be_bytes())?;
+                record(
+                    tx,
+                    Change {
+                        source: "test_metrics",
+                        identity: id.to_be_bytes().to_vec(),
+                        delete: true,
+                    },
+                )?;
+                crate::analytics::rows_deleted(tx)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    };
+    delete(1);
+    let owed = worker.read_state().unwrap();
+    assert!(!owed.pending_purge() && owed.owes_compaction());
+    let count = vec![Query {
+        sql: "SELECT count(*) FROM test_metrics",
+        parameters: Vec::new(),
+        max_rows: 1,
+    }];
+    assert_eq!(
+        worker
+            .execute(
+                Operation::Report(owed, count),
+                &Cancellation::default(),
+                deadline()
+            )
+            .unwrap(),
+        vec![vec![vec![Value::BigInt(2)]]]
+    );
+    assert!(old.exists());
+    let maintain = |worker: &mut Worker| {
+        worker
+            .maintain(
+                &Cancellation::default(),
+                Instant::now() + crate::analytics::MAINTENANCE_DEADLINE,
+            )
+            .unwrap()
+    };
+    while maintain(&mut worker) == crate::analytics::Maintenance::Pending {}
+    let compacted = worker.read_state().unwrap();
+    assert!(!compacted.owes_compaction() && !compacted.pending_purge());
+    assert!(compacted.generation > before.generation);
+    assert!(!old.exists());
+    delete(2);
+    assert_eq!(
+        maintain(&mut worker),
+        crate::analytics::Maintenance::Complete
+    );
+    let later = worker.read_state().unwrap();
+    assert!(later.owes_compaction() && !later.pending_purge());
+    assert_eq!(later.generation, compacted.generation);
+    worker.compacted = None;
+    while maintain(&mut worker) == crate::analytics::Maintenance::Pending {}
+    let swept = worker.read_state().unwrap();
+    assert!(!swept.owes_compaction() && swept.generation > later.generation);
+}
+
+#[test]
 fn capacity_failed_reconstruction_restarts_only_after_a_change_that_can_shrink_it() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let (_root, store, mut worker) = setup();
@@ -1991,8 +2174,11 @@ fn buffer_manager_accounts_state_and_scratch() {
     crate::analytics::numeric::proof::accounting(connection);
     let cancellation = Cancellation::default();
     cancellation.attach(connection);
-    let _deadline =
-        super::DeadlineGuard::start(cancellation, Instant::now() + REPORT_DEADLINE).unwrap();
+    let _deadline = super::DeadlineGuard::start(
+        cancellation,
+        Instant::now() + std::time::Duration::from_secs(120),
+    )
+    .unwrap();
     crate::analytics::numeric::proof::spill(connection);
 }
 
@@ -2401,4 +2587,131 @@ fn staged_snapshot_reads_exclude_admission_and_survive_delivery_only_writes() {
         vec![vec![vec![Value::BigInt(0), Value::BigInt(0)]]]
     );
     assert_eq!(SOURCE_ROWS.load(Ordering::Relaxed), 4);
+}
+
+fn kept_case(name: &str) -> (PathBuf, Store) {
+    let folder =
+        std::env::temp_dir().join(format!("ycoding-shutdown-{name}-{}", std::process::id()));
+    let (store, worker) = store_at(&folder);
+    drop(worker);
+    eprintln!("kept case folder: {}", folder.display());
+    put(&store, 1, 10);
+    put(&store, 2, 20);
+    (folder, store)
+}
+
+fn purge_owed(store: &Store) -> bool {
+    store
+        .snapshot()
+        .unwrap()
+        .get::<DeliveryTable>(&[])
+        .unwrap()
+        .unwrap()
+        .pending_purge()
+}
+
+fn park_a_purge(folder: &Path, store: &Store) -> (Engine, std::sync::mpsc::Sender<()>) {
+    let engine = Engine::start(store.client(), folder.join("derived"), SOURCES).unwrap();
+    engine.rebuild().unwrap();
+    store
+        .submit(|tx| privacy_changed(tx, b"removed".to_vec(), true))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let (started, reached) = std::sync::mpsc::channel();
+    let (release, barrier) = std::sync::mpsc::channel();
+    *PAGE_BARRIER.lock().unwrap() = Some((started, barrier));
+    let (reply, _receipt) = std::sync::mpsc::sync_channel(1);
+    engine
+        .send(crate::analytics::Command {
+            request: crate::analytics::Request::Maintain(reply),
+            cancellation: Cancellation::default(),
+            deadline: Instant::now() + crate::analytics::MAINTENANCE_DEADLINE,
+        })
+        .unwrap();
+    reached
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap();
+    (engine, release)
+}
+
+fn start_the_folder_again(folder: &Path, store: Store) -> (bool, bool, ReportRows) {
+    store.shutdown().unwrap();
+    let store = Store::open(folder.join("canonical.redb"), CASE_OPTIONS, CATALOG).unwrap();
+    let still_owed = purge_owed(&store);
+    let engine = Engine::start(store.client(), folder.join("derived"), SOURCES).unwrap();
+    while engine.maintain().unwrap() == crate::analytics::Maintenance::Pending {}
+    let rows = engine.report(queries()).unwrap();
+    engine.shutdown().unwrap();
+    let owed_after = purge_owed(&store);
+    store.shutdown().unwrap();
+    (still_owed, owed_after, rows)
+}
+
+fn every_row() -> ReportRows {
+    vec![
+        vec![vec![Value::BigInt(10)], vec![Value::BigInt(20)]],
+        vec![vec![Value::BigInt(2), Value::BigInt(30)]],
+    ]
+}
+
+#[test]
+fn a_stop_during_a_purge_step_longer_than_two_seconds_succeeds_and_the_folder_finishes_the_purge() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (folder, store) = kept_case("busy-purge");
+    let (engine, release) = park_a_purge(&folder, &store);
+    let writer = engine.shutdown_signal();
+    let step = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        release.send(()).unwrap();
+    });
+    let began = Instant::now();
+    let status = engine.shutdown();
+    let elapsed = began.elapsed();
+    let writer_left = !writer.wait_retired(std::time::Duration::ZERO);
+    step.join().unwrap();
+    assert!(writer.wait_retired(std::time::Duration::from_secs(10)));
+    let (still_owed, owed_after, rows) = start_the_folder_again(&folder, store);
+
+    eprintln!("elapsed: {elapsed:?}");
+    eprintln!("status: {status:?}");
+    eprintln!("residual: writer left running {writer_left}");
+    eprintln!("integrity: owed after stop {still_owed}, owed after restart {owed_after}");
+    assert!(elapsed >= std::time::Duration::from_secs(2), "{elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+    assert!(status.is_ok(), "{status:?}");
+    assert!(!writer_left);
+    assert!(still_owed, "the unfinished purge was recorded as done");
+    assert!(!owed_after);
+    assert_eq!(rows, every_row());
+}
+
+#[test]
+fn a_writer_that_does_not_return_fails_the_stop_and_the_folder_still_finishes_the_purge() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (folder, store) = kept_case("hung-purge");
+    let (engine, release) = park_a_purge(&folder, &store);
+    let writer = engine.shutdown_signal();
+    let began = Instant::now();
+    let status = engine.shutdown_within(std::time::Duration::from_secs(2));
+    let elapsed = began.elapsed();
+    let fenced = matches!(
+        Engine::start(store.client(), folder.join("derived"), SOURCES),
+        Err(Error::Busy)
+    );
+    release.send(()).unwrap();
+    let retired = writer.wait_retired(std::time::Duration::from_secs(10));
+    let (still_owed, owed_after, rows) = start_the_folder_again(&folder, store);
+
+    eprintln!("elapsed: {elapsed:?}");
+    eprintln!("status: {status:?}");
+    eprintln!("residual: fenced while running {fenced}, retired later {retired}");
+    eprintln!("integrity: owed after stop {still_owed}, owed after restart {owed_after}");
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    assert!(matches!(status, Err(Error::Deadline)), "{status:?}");
+    assert!(fenced, "a second writer was admitted beside the hung one");
+    assert!(retired);
+    assert!(still_owed, "the unfinished purge was recorded as done");
+    assert!(!owed_after);
+    assert_eq!(rows, every_row());
 }

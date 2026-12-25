@@ -143,6 +143,24 @@ async fn session_operations_require_consent_and_exact_generation_without_network
         candidate["candidateID"]
     );
     assert!(native.approve(value(&proof)).await);
+    let detail = invoke(
+        &dispatcher,
+        environment.clone(),
+        "session.interaction.detail",
+        r#"{"params":{"sessionID":"ses_get"}}"#,
+    )
+    .await;
+    assert_eq!(
+        detail.type_name,
+        v5::SessionInteractionDetailResult::full_name()
+    );
+    let detail = v5::SessionInteractionDetailResult::decode(detail.payload.as_slice()).unwrap();
+    assert_eq!(
+        detail.data.target,
+        Some(v5::InteractionTargetKind::InteractionTargetkindChromeTab as i32)
+    );
+    assert!(detail.data.generation.is_some());
+    assert!(detail.data.revealed.is_none());
     let wrong = "10000000-0000-4000-8000-000000000099";
     let input = |generation: &str| {
         format!(

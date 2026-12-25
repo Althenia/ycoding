@@ -546,9 +546,9 @@ mod unix {
     pub(crate) mod service;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) mod update;
-    use super::{
-        CONNECT_TIMEOUT, Fault, Target, VERSION, client_error, connect, random_hex, repair_hint,
-    };
+    #[cfg(target_os = "macos")]
+    use super::CONNECT_TIMEOUT;
+    use super::{Fault, Target, VERSION, client_error, connect, random_hex, repair_hint};
     use crate::wire;
     use compio::{
         runtime::fd::PollFd,

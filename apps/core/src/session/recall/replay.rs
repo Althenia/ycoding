@@ -479,7 +479,7 @@ fn decode(value: &ycoding_schema::JsonValue) -> Result<Selection, Error> {
     selection().ok_or(malformed)
 }
 
-fn prefix(session: &LosslessString) -> String {
+pub(crate) fn prefix(session: &LosslessString) -> String {
     format!("session-recall:{}:", stringify_json(&session.encode()))
 }
 
@@ -494,6 +494,32 @@ pub(crate) fn remove_prompt(
 ) -> Result<(), Error> {
     resources::remove_kv(tx, &selection_key(session, prompt))?;
     Ok(())
+}
+
+pub(crate) fn remove_next(
+    tx: &mut Write<'_>,
+    session: &LosslessString,
+    after: Option<&LosslessString>,
+    from: i64,
+) -> Result<Option<(LosslessString, ycoding_schema::JsonValue)>, Error> {
+    let prefix = prefix(session);
+    let upper = key(&LosslessString::from(format!(
+        "{};",
+        &prefix[..prefix.len() - 1]
+    )));
+    let lower = key(&after.cloned().unwrap_or_else(|| prefix.as_str().into()));
+    let Some(row) = tx
+        .scan::<resources::KvTable>(Bound::Excluded(&lower), Bound::Excluded(&upper), 1)?
+        .pop()
+    else {
+        return Ok(None);
+    };
+    match decode(row.value.value()) {
+        Ok(selection) if selection.after < from => {}
+        Ok(_) => drop(resources::remove_kv(tx, &row.key)?),
+        Err(_) => crate::skip::report("undo", "", crate::skip::UNREADABLE),
+    }
+    Ok(Some((row.key, row.value.value().clone())))
 }
 
 pub(crate) fn remove(

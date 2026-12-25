@@ -97,6 +97,7 @@ pub struct Composed {
     chatgpt_tools: maitake_sync::Mutex<
         Option<ycoding_core::resources::account_connectors::chatgpt::ChatGptTools>,
     >,
+    pub(crate) chatgpt_listing: ycoding_core::resources::account_connectors::chatgpt::Listing,
     mcp_owner: Arc<mcp_owner::Owner>,
     lsp: Arc<ycoding_core::lsp::service::Service>,
     lsp_location: std::path::PathBuf,
@@ -505,6 +506,22 @@ impl Core {
                 .reconcile_interrupted(crate::ids::now_millis())
                 .await
                 .map_err(|error| stage_failed("interrupted steps", error))?;
+            sessions
+                .cancel_interrupted_compactions(crate::ids::now_millis())
+                .await
+                .map_err(|error| stage_failed("interrupted compactions", error))?;
+            match sessions
+                .protect_covered_history(crate::ids::now_millis())
+                .await
+            {
+                Err(error) if error.stops_start() => {
+                    return Err(stage_failed("compaction history protection", error));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "compaction history protection is incomplete");
+                }
+                Ok(_) => {}
+            }
             crate::launch::startup_stage("interrupted_steps", started);
             Ok::<(), Failure>(())
         };
@@ -1544,9 +1561,10 @@ impl Factory {
             })
             .flat_map(|directory| [directory.join("plugin"), directory.join("plugins")])
             .collect::<Vec<_>>();
-        let preferences = [
+        let unloaded = [
             roots.config.join("cli.json").to_string_lossy().into_owned(),
             ".cli.json.*.tmp".to_owned(),
+            ".git".to_owned(),
         ];
         let subscriptions = directories
             .into_iter()
@@ -1559,7 +1577,7 @@ impl Factory {
                             .iter()
                             .filter(|directory| directory.starts_with(&path))
                             .map(|directory| directory.to_string_lossy().into_owned())
-                            .chain(preferences.iter().cloned())
+                            .chain(unloaded.iter().cloned())
                             .collect(),
                         path,
                         kind,
@@ -2207,6 +2225,7 @@ impl Factory {
                             notifier: runner::mcp_notifier(orchestration.clone()),
                         }
                     }),
+                Some(services.forms.clone()),
             );
             let chatgpt_service =
                 ycoding_core::resources::account_connectors::chatgpt::build_service(
@@ -2463,18 +2482,22 @@ impl Factory {
                 models: helper_models.clone(),
                 executor: self.executor.clone(),
                 flights: Default::default(),
+                feedback: self.globals.decision_feedback.clone(),
             });
             services.permissions.set_reviewer(decisions.clone());
             services.guardrails.set_reviewer(decisions.clone());
             services.questions.set_reviewer(decisions.clone());
             services.forms.set_reviewer(decisions.clone());
+            let recall_ranking =
+                ycoding_core::resources::decision::engine::DecisionEngine::new(decisions.clone());
+            registry.set_search_ranking(recall_ranking.clone());
             let session_tools = self.session_tools(
                 services,
                 &prepared,
-                &compaction,
                 attachments.clone(),
                 antigravity.clone(),
                 decisions,
+                compaction_policy::resolve(&compaction),
             );
             let session_registration = session_tools
                 .as_ref()
@@ -2561,6 +2584,7 @@ impl Factory {
             .with_recall(ycoding_core::session::recall::Context {
                 memory: memory.clone(),
                 permissions: services.permissions.clone(),
+                ranking: Some(recall_ranking),
             })
             .with_title(title);
             let runner = match execution::Execution::global() {
@@ -2645,6 +2669,7 @@ impl Factory {
                 tasks: Mutex::new(reload_tasks),
                 watch_stop,
                 mcp_tools: maitake_sync::Mutex::new(Some(mcp_tools)),
+                chatgpt_listing: chatgpt_tools.listing(),
                 chatgpt_tools: maitake_sync::Mutex::new(Some(chatgpt_tools)),
                 mcp_owner,
                 lsp: self.globals.lsp.clone(),
@@ -3318,10 +3343,10 @@ impl Factory {
         &self,
         services: &crate::locations::ServiceSet,
         prepared: &Prepared,
-        compaction: &[compaction_policy::Info],
         attachments: Arc<attachment_store::Store>,
         antigravity: Option<Arc<runner::AntigravityHost>>,
         decisions: Arc<ycoding_core::resources::decision::Service>,
+        compaction: compaction_policy::Resolved,
     ) -> Option<ycoding_core::tools::context::consumers::SessionTools> {
         use ycoding_core::tools::{
             builtin::subagent::Subagent,
@@ -3341,6 +3366,7 @@ impl Factory {
             workspace_id: services.info.workspace_id.clone(),
         };
         Some(SessionTools::new(SessionDependencies {
+            compaction,
             subagent: Subagent {
                 store: Service::new(self.client.clone()),
                 orchestration: Arc::new(orchestration),
@@ -3360,6 +3386,11 @@ impl Factory {
                 agents: agents.clone(),
                 config: prepared.disk.clone(),
                 collator: Arc::new(ycoding_core::platform::filesystem::collation::compare),
+                decisions: Some(
+                    ycoding_core::resources::decision::engine::DecisionEngine::new(
+                        decisions.clone(),
+                    ),
+                ),
             },
             forms: services.forms.clone(),
             decisions,
@@ -3369,7 +3400,6 @@ impl Factory {
                 feed.publish(publication);
                 Ok(())
             }),
-            compaction: compaction_policy::resolve(compaction),
             attachments,
         }))
     }
@@ -4769,6 +4799,9 @@ impl Composed {
         failure.map_or(Ok(()), Err)
     }
     pub(crate) fn in_use(&self) -> bool {
+        self.held() || self.platform.shell.busy() || self.platform.pty.busy()
+    }
+    pub(crate) fn held(&self) -> bool {
         Arc::strong_count(&self.platform) > 1
             || self.pending.in_use()
             || (self

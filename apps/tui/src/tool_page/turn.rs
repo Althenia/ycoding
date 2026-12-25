@@ -157,30 +157,45 @@ pub(super) fn tool_details(app: &App, cursor: &Cursor) -> Vec<Block> {
 }
 
 pub(super) fn recall(app: &App, cursor: &Cursor) -> Vec<Block> {
-    const LISTED: usize = 200;
-    let (entries, left_out) = crate::recall::newest(app, LISTED);
-    let head = match (app.recall.finished, entries.len()) {
-        (false, 0) => "Recalls are still loading".to_owned(),
-        (false, held) => format!("Still loading recalls · {held} so far"),
-        (true, 0) if app.recall.incomplete => "Recalls could not be read".to_owned(),
-        (true, 1) => "1 recall in the loaded history".to_owned(),
-        (true, held) => format!("{held} recalls in the loaded history"),
+    let page = crate::recall::listing(app, &cursor.turn);
+    let place = match (&page.older, &page.newer) {
+        (None, None) => None,
+        (Some(_), None) => Some("newest"),
+        (None, Some(_)) => Some("oldest"),
+        (Some(_), Some(_)) => Some("between"),
+    };
+    let head = match (app.recall.finished, page.entries.len(), place) {
+        (false, 0, _) => "Recalls are still loading".to_owned(),
+        (false, held, None) => format!("Still loading recalls · {held} so far"),
+        (false, held, Some(place)) => {
+            format!("Still loading recalls · {held} on this page · {place}")
+        }
+        (true, 0, _) if app.recall.incomplete => "Recalls could not be read".to_owned(),
+        (true, held, Some(place)) => format!("{held} recalls on this page · {place}"),
+        (true, 1, None) => "1 recall in the loaded history".to_owned(),
+        (true, held, None) => format!("{held} recalls in the loaded history"),
     };
     let mut blocks = vec![
         Block::Head(head),
         Block::Soft(safe(crate::switcher::title(&app.transcript.info))),
     ];
-    if left_out {
+    if app.recall.older_left_out {
         blocks.push(Block::Soft("Older recalls are not listed here.".into()));
     }
     if app.recall.incomplete {
         blocks.push(Block::Soft("Some recalls could not be read.".into()));
     }
+    if place.is_some() {
+        let stay = || cursor.turn.clone();
+        blocks.push(buttons([
+            ("Oldest", Act::Turn(crate::recall::Turn::Oldest)),
+            ("Older", Act::Turn(page.older.unwrap_or_else(stay))),
+            ("Newer", Act::Turn(page.newer.unwrap_or_else(stay))),
+            ("Newest", Act::Turn(crate::recall::Turn::Newest)),
+        ]));
+    }
     blocks.push(Block::Gap);
-    for (index, entry) in entries.iter().enumerate() {
-        let Some(summary) = ycoding_client::recall::listed(entry) else {
-            continue;
-        };
+    for (index, (entry, summary)) in page.entries.iter().enumerate() {
         let open = cursor.expanded == Some(index);
         blocks.push(item(
             format!("{} {}", if open { "▼" } else { "▶" }, safe(&summary.title)),

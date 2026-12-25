@@ -347,7 +347,7 @@ pub enum SuggestionKind {
     Agent,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum MentionPick {
     File { display: String, uri: String },
     Agent { display: String, name: String },

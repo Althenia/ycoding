@@ -46,7 +46,12 @@ impl Service {
             .dashboard_isolated(&inputs, input.refresh.unwrap_or(false))
         {
             Ok(Some(prepared)) => prepared,
-            Ok(None) => return domain::Info::Preparing { quota: Some(quota) },
+            Ok(None) => {
+                return domain::Info::Preparing {
+                    quota: Some(quota),
+                    notice: self.views.rebuilding_notice(),
+                };
+            }
             Err(error) => return failure(Some(&error), Some(quota)),
         };
         let live = match domain::Live::decode(&self.activity.snapshot((self.clock)().1)) {

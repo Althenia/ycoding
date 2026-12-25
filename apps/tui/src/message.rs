@@ -1797,11 +1797,13 @@ fn layout_markdown(
                 .issues
                 .get(*index)
                 .map(|issue| {
-                    vec![vec![(
-                        format!("⚠ {}", issue.code.message()),
-                        WARNING,
-                        false,
-                    )]]
+                    let message = if issue.code == ycoding_client::atelier::spec::IssueCode::Partial
+                    {
+                        ycoding_client::wording::INTERRUPTED_VIEW
+                    } else {
+                        issue.code.message()
+                    };
+                    vec![vec![(format!("⚠ {message}"), WARNING, false)]]
                 })
                 .unwrap_or_default(),
             Segment::Pending => vec![vec![(
@@ -4932,7 +4934,6 @@ pub(crate) fn clock_sample(
         Some("shell") => {
             return (field(message, "status").unwrap_or("running") == "running").then_some(now);
         }
-        Some("compaction") => return Some(now),
         Some("assistant") => message["content"].as_array().is_some_and(|parts| {
             let mut motion = false;
             for part in parts {
@@ -5334,163 +5335,6 @@ pub(crate) fn internal(message: &Value) -> bool {
         || guardrail
 }
 
-fn number(value: u64) -> String {
-    let digits = value.to_string();
-    let mut result = String::new();
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(ch);
-    }
-    result
-}
-
-fn compaction_visible(message: &Value) -> bool {
-    if message["jobID"].is_string() {
-        return message["status"] != "failed"
-            || matches!(field(message, "code"), Some("cancelled" | "superseded"));
-    }
-    message["status"] != "failed" || message["error"]["type"] == "aborted"
-}
-
-fn shown_compaction(messages: &[Value]) -> Option<&str> {
-    let latest = |current: bool| {
-        messages.iter().rev().find(|message| {
-            message["type"] == "compaction"
-                && message["jobID"].is_string() == current
-                && compaction_visible(message)
-        })
-    };
-    let created = |message: &Value| message["time"]["created"].as_u64().unwrap_or(0);
-    match (latest(true), latest(false)) {
-        (Some(lifecycle), Some(legacy)) if created(lifecycle) < created(legacy) => {
-            field(legacy, "id")
-        }
-        (Some(lifecycle), _) => field(lifecycle, "id"),
-        (None, legacy) => legacy.and_then(|legacy| field(legacy, "id")),
-    }
-}
-
-fn rule_label(frame: &mut Frame, label: &str) {
-    let rest = frame.span().saturating_sub(terminal::cell_width(label) + 2);
-    let left = rest.div_ceil(2);
-    let mut row = glyphs(&"─".repeat(left), HINT, false);
-    row.extend(glyphs(&format!(" {label} "), HINT, false));
-    row.extend(glyphs(&"─".repeat(rest - left), HINT, false));
-    frame.row(0, &row);
-}
-
-fn tokens(value: u64) -> String {
-    if value < 1_000 {
-        return value.to_string();
-    }
-    format!("{}k", (value + 500) / 1_000)
-}
-
-fn compaction_lifecycle(frame: &mut Frame, message: &Value, zone: Option<i64>) {
-    let metrics = &message["metrics"];
-    let measured = (|| {
-        Some((
-            metrics["excludedMessages"].as_u64()?,
-            metrics["inputTokens"].as_u64()?,
-            metrics["retainedTokens"].as_u64()?,
-        ))
-    })();
-    let status = field(message, "status").unwrap_or_default();
-    let label = match (status, measured) {
-        ("pending", _) => "~ compaction pending".to_owned(),
-        ("running", _) => field(message, "trigger").map_or("~ compacting".into(), |trigger| {
-            format!("~ compacting · {trigger}")
-        }),
-        ("completed", Some((excluded, input, retained))) => format!(
-            "~ compacted · {excluded} items excluded · {} → {} tokens",
-            tokens(input),
-            tokens(retained)
-        ),
-        ("completed", None) => "~ compacted".to_owned(),
-        _ => match field(message, "code") {
-            Some("cancelled") => "~ compaction cancelled".to_owned(),
-            Some("superseded") => "~ compaction superseded".to_owned(),
-            _ => String::new(),
-        },
-    };
-    rule_label(frame, &label);
-    let (Some((excluded, input, retained)), "completed") = (measured, status) else {
-        return;
-    };
-    frame.blank();
-    let (x, right) = (3, frame.span());
-    let inner = right.saturating_sub(x + 2);
-    let kept = if input == 0 {
-        0
-    } else {
-        ((retained * 48 + input) / (2 * input)).min(24) as usize
-    };
-    let (removed_text, kept_text) = if input == 0 {
-        (String::new(), String::new())
-    } else {
-        ("█".repeat(24 - kept), "▓".repeat(kept))
-    };
-    let grow = (input.saturating_sub(retained).max(1), retained.max(1));
-    let free = inner.saturating_sub(if input == 0 { 0 } else { 24 }) as u64;
-    let split = (24 - kept as u64) * u64::from(input > 0)
-        + (2 * free * grow.0 + grow.0 + grow.1) / (2 * (grow.0 + grow.1));
-    let split = (split as usize).min(inner);
-    let edge = |frame: &mut Frame, open: &str, close: &str| {
-        let mut canvas = frame.canvas();
-        canvas.put(
-            x,
-            &format!("{open}{}{close}", "─".repeat(inner)),
-            BORDER,
-            false,
-        );
-        frame.lines.push(canvas.line());
-    };
-    edge(frame, "┌", "┐");
-    let mut bar = frame.canvas();
-    bar.put(x, "│", BORDER, false);
-    bar.fill(x + 1, x + 1 + split, SUBDUED);
-    bar.fill(x + 1 + split, x + 1 + inner, SURFACE);
-    bar.put(x + 1, &removed_text, BACKGROUND, false);
-    bar.put(x + 1 + split, &kept_text, SUBDUED, false);
-    bar.put(x + 1 + inner, "│", BORDER, false);
-    frame.lines.push(bar.line());
-    edge(frame, "└", "┘");
-    let reduction = if input == 0 {
-        0
-    } else {
-        (input.saturating_sub(retained) * 200 + input) / (2 * input)
-    };
-    frame.text(
-        x,
-        &format!(
-            "(~{} tokens removed, {reduction}% reduction)",
-            tokens(input.saturating_sub(retained))
-        ),
-        TEXT,
-    );
-    let created = message["time"]["created"].as_i64().unwrap_or(0);
-    let now = frame.now as i64;
-    let offset = |at: i64| zone.unwrap_or_else(|| crate::fork::local_offset(at));
-    let day = |at: i64| {
-        let (year, month, day, ..) = crate::usage::civil((at + offset(at) * 1_000) as f64);
-        (year, month, day)
-    };
-    let clock = crate::fork::clock(created, offset(created));
-    let when = if day(created) == day(now) {
-        clock
-    } else {
-        let (year, month, date) = day(created);
-        format!("{clock} · {month}/{date}/{year}")
-    };
-    frame.text(
-        x,
-        &format!("Items: {excluded} messages compressed · {when}"),
-        SUBDUED,
-    );
-}
-
 pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<Line> {
     let mut frame = Frame {
         width,
@@ -5753,52 +5597,6 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
                 matches!(status, "timeout" | "memory-limit") || failed,
                 field(message, "id").unwrap_or_default(),
             );
-        }
-        "compaction"
-            if shown_compaction(&context.app.transcript.messages) != field(message, "id") => {}
-        "compaction" if message["jobID"].is_string() => {
-            frame.blank();
-            compaction_lifecycle(&mut frame, message, context.app.transcript.zone);
-        }
-        "compaction" if !message["reason"].is_null() => {
-            let status = field(message, "status").unwrap_or_default();
-            let cancelled = status == "failed" && message["error"]["type"] == "aborted";
-            frame.blank();
-            let mut label = if status == "completed" {
-                "~ compacted"
-            } else {
-                "Compaction"
-            }
-            .to_owned();
-            if status == "completed" {
-                if let Some(messages) = message["messages"].as_u64() {
-                    label.push_str(&format!(" · {messages} messages"));
-                }
-                let tokens = &message["tokens"];
-                if tokens.is_object() {
-                    let total = ["input", "output", "reasoning"]
-                        .into_iter()
-                        .filter_map(|key| tokens[key].as_u64())
-                        .sum::<u64>()
-                        + tokens["cache"]["read"].as_u64().unwrap_or(0)
-                        + tokens["cache"]["write"].as_u64().unwrap_or(0);
-                    label.push_str(&format!(" → {} tokens", number(total)));
-                }
-            }
-            if status == "running" {
-                label = format!(
-                    "{} {label}",
-                    if frame.still {
-                        "⋯"
-                    } else {
-                        SPINNER[crate::ink::step(frame.now) % SPINNER.len()]
-                    }
-                );
-            }
-            if cancelled {
-                label.push_str(" · cancelled");
-            }
-            rule_label(&mut frame, &label);
         }
         _ => {}
     }
@@ -7899,6 +7697,7 @@ width boundary|t14
         let cause = "The provider returned no answer after text-only recovery.";
         let shell = |status: &str| crate::shell::Shell {
             owner: "ses_palette_keyboard".into(),
+            session: "Release plan".into(),
             label: "Main chat".into(),
             id: "sh_wait".into(),
             location: Some(Location {
@@ -8044,37 +7843,6 @@ width boundary|t14
         ])
     }
 
-    fn compaction() -> Value {
-        json!([
-            {"id": "msg_user_1", "type": "user", "text": "Compact it", "time": {"created": 1, "consumed": 2}},
-            {"id": "msg_compaction_1", "type": "compaction", "reason": "manual", "status": "completed", "summary": "Summary", "recent": "", "messages": 12,
-                "tokens": {"input": 1200, "output": 300, "reasoning": 0, "cache": {"read": 40, "write": 0}}, "time": {"created": 10, "completed": 20}},
-            {"id": "msg_compaction_2", "type": "compaction", "reason": "auto", "status": "failed", "error": {"type": "aborted", "message": "Compaction interrupted"}, "time": {"created": 30, "completed": 40}},
-            {"id": "msg_compaction_3", "type": "compaction", "reason": "auto", "status": "failed", "error": {"type": "provider.internal", "message": "boom"}, "time": {"created": 50, "completed": 60}},
-            {"id": "msg_compaction_4", "type": "compaction", "reason": "auto", "status": "running", "summary": "", "recent": "", "time": {"created": 70}},
-            {"id": "msg_user_2", "type": "user", "text": "After", "time": {"created": 90, "consumed": 91}},
-        ])
-    }
-
-    fn compacted() -> Value {
-        json!([
-            {"id": "msg_user_0", "type": "user", "text": "Earlier work", "time": {"created": 1, "consumed": 2}},
-            {"id": "msg_compaction_1", "type": "compaction", "jobID": "cmp_1", "trigger": "manual", "status": "completed", "revision": 1,
-                "boundary": {"messageID": "msg_user_0", "seq": 1},
-                "metrics": {"excludedMessages": 12, "excludedParts": 30, "inputTokens": 48000, "retainedTokens": 12000},
-                "time": {"created": 1_700_000_000_000_u64}},
-            {"id": "msg_user_1", "type": "user", "text": "After compaction", "time": {"created": 1_700_000_100_000_u64, "consumed": 1_700_000_100_001_u64}},
-        ])
-    }
-
-    fn compacting() -> Value {
-        json!([
-            {"id": "msg_user_1", "type": "user", "text": "Long work", "time": {"created": 1, "consumed": 2}},
-            {"id": "msg_compaction_1", "type": "compaction", "jobID": "cmp_2", "trigger": "advised", "status": "running", "time": {"created": 10}},
-            {"id": "msg_user_2", "type": "user", "text": "Queued after", "time": {"created": 20, "consumed": 21}},
-        ])
-    }
-
     fn snapshot(messages: Value) -> App {
         let mut app = app(json!([]));
         let info = app.transcript.info.clone();
@@ -8092,29 +7860,54 @@ width boundary|t14
         app
     }
 
-    fn matches(app: &App, name: &str, failures: &mut Vec<String>) {
-        for size in [(110, 50), (80, 24)] {
-            let frame = view::session_frame(app, size, "local", None, 0);
-            let label = format!("transcript-{name}-{}x{}", size.0, size.1);
-            failures.extend(compare(
-                &label,
-                &fixture(&format!("{label}.panel")),
-                &encode(&frame, (0, 0, size.0, size.1)),
-            ));
-        }
-    }
-
     #[test]
-    fn compaction_rows_match_the_bun_oracle() {
-        let mut failures = Vec::new();
-        for (name, messages) in [
-            ("compaction", compaction()),
-            ("compacted", compacted()),
-            ("compacting", compacting()),
-        ] {
-            matches(&snapshot(messages), name, &mut failures);
+    fn a_compaction_changes_nothing_in_any_view_of_the_chat() {
+        let prompt = json!({"id": "msg_user_1", "type": "user", "text": "Long work", "time": {"created": 1, "consumed": 2}});
+        let reply = json!({"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+            "content": [{"type": "text", "text": "Half way"}], "finish": "stop", "time": {"created": 3, "completed": 4}});
+        let next = json!({"id": "msg_user_2", "type": "user", "text": "Go on", "time": {"created": 20, "consumed": 21}});
+        let records = [
+            json!({"type": "compaction", "jobID": "cmp_1", "trigger": "advised", "status": "pending", "time": {"created": 10}}),
+            json!({"type": "compaction", "jobID": "cmp_1", "trigger": "advised", "status": "running", "time": {"created": 10}}),
+            json!({"type": "compaction", "jobID": "cmp_1", "trigger": "manual", "status": "completed", "boundary": {"messageID": "msg_user_1", "seq": 1},
+                "metrics": {"excludedMessages": 12, "inputTokens": 48000, "retainedTokens": 12000}, "time": {"created": 10}}),
+            json!({"type": "compaction", "jobID": "cmp_1", "status": "failed", "code": "cancelled", "time": {"created": 10}}),
+            json!({"type": "compaction", "reason": "manual", "status": "completed", "summary": "Summary", "messages": 12, "time": {"created": 10, "completed": 11}}),
+            json!({"type": "compaction", "reason": "auto", "status": "failed", "error": {"type": "aborted", "message": "Compaction interrupted"}, "time": {"created": 10}}),
+            json!({"type": "synthetic", "text": "<conversation-checkpoint>Raw checkpoint</conversation-checkpoint>", "metadata": {"compactionCheckpoint": {}}, "time": {"created": 10}}),
+        ];
+        let views = [
+            crate::sheet::View::Focus,
+            crate::sheet::View::Board,
+            crate::sheet::View::Timeline,
+        ];
+        for view in views {
+            for size in [(160, 50), (110, 50), (80, 24)] {
+                let shown = |messages: Value| {
+                    let mut app = snapshot(messages);
+                    app.sheets.view = view;
+                    view::session_frame(&app, size, "local", None, 0)
+                        .lines
+                        .into_iter()
+                        .map(|line| line.text)
+                        .collect::<Vec<_>>()
+                };
+                let plain = shown(json!([prompt, reply, next]));
+                for record in &records {
+                    for at in 0..=3 {
+                        let mut messages = vec![prompt.clone(), reply.clone(), next.clone()];
+                        let mut record = record.clone();
+                        record["id"] = json!("msg_record");
+                        messages.insert(at, record.clone());
+                        assert_eq!(
+                            shown(json!(messages)),
+                            plain,
+                            "{view:?} {size:?} at {at}: {record}"
+                        );
+                    }
+                }
+            }
         }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

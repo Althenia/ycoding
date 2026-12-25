@@ -462,6 +462,7 @@ fn exercise_mcp(
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(File::create(std::env::temp_dir().join("relay.stderr")).unwrap())
         .spawn()
         .unwrap();
     let mut input = relay.stdin.take().unwrap();

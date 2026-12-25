@@ -188,6 +188,12 @@ pub fn format_fallback_block(file: &Image, analysis: &str, model_label: Option<&
     ]);
     lines.join("\n")
 }
+pub fn failed(block: &str) -> bool {
+    block
+        .lines()
+        .next()
+        .is_some_and(|title| title.ends_with("— FAILED]"))
+}
 pub fn failure_block(file: &Image, error: &str) -> String {
     let name = file
         .name
@@ -436,6 +442,7 @@ impl Service {
                         let mut request = llm::Request::new(model);
                         request.system = vec![prompt.into()];
                         request.messages = vec![llm::Message::new(llm::Role::User, vec![llm::Part::Media(llm::Media {mime: input.file.mime.as_str().into(), data: llm::MediaData::Bytes(input.bytes), filename: input.file.name.as_deref().map(Into::into)}), llm::Part::Text("Describe this image per the system instructions. Output ONLY TOON.".into())])];
+                        crate::session::prompt_cache::without_writes(&mut request);
                         let raw = match service.0.executor.generate(&request).await {Ok(response) => response.events.iter().filter_map(|event| if let llm::Event::TextDelta(delta) = event {Some(delta.text.to_utf8().unwrap_or_default())} else {None}).collect::<String>(), Err(_) => "[analysis failed]".into()};
                         let raw = crate::session::helper_generation::trim(&raw);
                         let analysis = normalize_analysis(if raw.is_empty() {"[no description returned]"} else {&raw});

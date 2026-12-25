@@ -429,6 +429,51 @@ async fn session_calls_stay_inside_the_hosts_location_and_follow_durable_admissi
                 .any(|message| message["content"] == "Generate only")
         );
     }
+    let coordinator =
+        ycoding_core::session::run_coordinator::Coordinator::new(Arc::new(services.runner.clone()));
+    for (message, text) in [
+        ("msg_first", "First child question"),
+        ("msg_second", "Second child question"),
+    ] {
+        let admitted = value(
+            request(
+                &fixture,
+                &["prompt"],
+                host(),
+                serde_json::json!({"op":"prompt","session":"ses_created_child","message":message,"text":text}),
+            )
+            .await,
+        );
+        assert_eq!(admitted["value"]["id"], message);
+        coordinator.run(&id("ses_created_child")).await.unwrap();
+    }
+    {
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1]["prompt_cache_key"].is_string());
+        for key in ["tools", "prompt_cache_key"] {
+            assert_eq!(requests[1].get(key), requests[2].get(key), "{key}");
+        }
+        let sent = requests[1]["messages"].as_array().unwrap();
+        let next = requests[2]["messages"].as_array().unwrap();
+        assert!(next.len() > sent.len());
+        assert!(next.starts_with(sent));
+        assert!(
+            sent.iter()
+                .any(|item| item["content"] == "First child question")
+        );
+        assert!(
+            next[sent.len()..]
+                .iter()
+                .any(|item| item["content"] == "Second child question")
+        );
+        assert!(
+            !requests[2]["messages"]
+                .to_string()
+                .contains("Generate only")
+        );
+    }
+    coordinator.shutdown().await.unwrap();
     for input in [
         serde_json::json!({"op":"create","session":"ses_invalid","agent":"decision"}),
         serde_json::json!({"op":"create","session":"ses_invalid","parent":"ses_missing"}),

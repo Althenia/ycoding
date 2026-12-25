@@ -1055,49 +1055,8 @@
           ]
         },
         "advisory": {
-          "anyOf": [
-            {
-              "anyOf": [
-                {
-                  "type": "boolean",
-                  "enum": [
-                    false
-                  ]
-                },
-                {
-                  "type": "object",
-                  "properties": {
-                    "consider_percent": {
-                      "type": "integer",
-                      "allOf": [
-                        {
-                          "minimum": 1,
-                          "maximum": 99
-                        }
-                      ]
-                    },
-                    "strongly_advised_percent": {
-                      "type": "integer",
-                      "allOf": [
-                        {
-                          "minimum": 1,
-                          "maximum": 99
-                        }
-                      ]
-                    }
-                  },
-                  "required": [
-                    "consider_percent",
-                    "strongly_advised_percent"
-                  ],
-                  "additionalProperties": false
-                }
-              ]
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "deprecated": true,
+          "description": "Accepted from earlier versions and without effect."
         }
       },
       "additionalProperties": false

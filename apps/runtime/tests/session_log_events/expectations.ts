@@ -1037,6 +1037,33 @@ for (const [index, item] of cases.entries()) {
   })
   item.streamHex = Buffer.from(encodeStrict(SessionLogItemSchema, encoded)).toString("hex")
 }
+add(61, "every-answer-kind", {
+  ...base,
+  purpose: "advisory",
+  agent: "decision",
+  outcome: "succeeded",
+  fingerprint,
+  attempts: 1,
+  answers: [
+    {
+      name: "sha256:0123456789abcdef",
+      type: "choice",
+      confidence: 0,
+      choices: ["sha256:fedcba9876543210", true],
+      grades: [0.94, 0.06],
+      count: 2,
+    },
+    { name: "sha256:1111111111111111", type: "multiselect", confidence: 0.9, choices: [], count: 0 },
+    { name: "sha256:2222222222222222", type: "score", confidence: 0.88, numericScore: -0.175 },
+    {
+      name: "sha256:3333333333333333",
+      type: "ranking",
+      confidence: 0.87,
+      choices: ["sha256:4444444444444444", "sha256:5555555555555555"],
+      count: 2,
+    },
+  ],
+})
 const synced = [undefined, 0, 9007199254740991].map((seq) => {
   const schema = schemas.find((schema) => schema.typeName === "ycoding.v5.SessionLogItemValue52")!
   const domain = {

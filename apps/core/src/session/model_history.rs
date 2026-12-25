@@ -7,7 +7,7 @@ use super::{
     store::Service,
 };
 use crate::skip;
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 use ycoding_schema::{DomainEncode, JsonObject, JsonValue, session, session_message};
 use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
@@ -130,6 +130,209 @@ pub fn select(snapshot: &Snapshot, id: &session::Id) -> Result<Vec<Entry>, Error
     plan.apply(history::entries_after(snapshot, id, plan.floor())?)
 }
 
+/// The most memory and messages the history of one request may take. A request is never built from
+/// a part of its history, so more than this needs a summary first.
+pub(crate) const MOST_HISTORY_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MOST_HISTORY_ENTRIES: usize = 65_536;
+
+/// Why a history was not loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Over {
+    /// Its visible text alone needs too many tokens.
+    Tokens,
+    /// It takes too much memory or has too many messages.
+    Size,
+}
+
+/// What `select` returns, unless its visible text needs more than `most` tokens or it is larger than
+/// any request may load. Everything a message holds counts for the size, also what the text leaves
+/// out: files, reasoning and errors.
+pub(crate) fn select_within(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    most: i64,
+) -> Result<Result<Vec<Entry>, Over>, Error> {
+    select_limited(snapshot, id, most, MOST_HISTORY_BYTES, MOST_HISTORY_ENTRIES)
+}
+
+fn select_limited(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    most: i64,
+    most_bytes: usize,
+    most_entries: usize,
+) -> Result<Result<Vec<Entry>, Over>, Error> {
+    let mut entries = Vec::new();
+    let mut units = 0usize;
+    let mut bytes = 0usize;
+    let mut over = None;
+    each_stored(snapshot, id, Bound::Unbounded, |entry, stored| {
+        units = units.saturating_add(visible_units(&entry.message));
+        bytes = bytes.saturating_add(match stored {
+            Some(stored) => held_bytes(stored),
+            None => held_bytes(&entry.message.encode()),
+        });
+        over = if bytes > most_bytes || entries.len() == most_entries {
+            Some(Over::Size)
+        } else {
+            ((units / 4) as i64 > most).then_some(Over::Tokens)
+        };
+        if over.is_some() {
+            return Ok(ControlFlow::Break(()));
+        }
+        entries.push(entry);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(over.map_or(Ok(entries), Err))
+}
+
+/// The memory a decoded value takes.
+fn held_bytes(value: &JsonValue) -> usize {
+    let text = |text: &ycoding_schema::LosslessString| {
+        text.as_str().map_or_else(|| text.len() * 2, str::len)
+    };
+    let mut bytes = 0;
+    let mut open = vec![value];
+    while let Some(value) = open.pop() {
+        bytes += size_of::<JsonValue>();
+        match value {
+            JsonValue::String(value) => bytes += text(value),
+            JsonValue::Array(items) => open.extend(items),
+            JsonValue::Object(fields) => {
+                for (name, value) in fields.iter() {
+                    bytes += size_of::<ycoding_schema::LosslessString>() + text(name);
+                    open.push(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    bytes
+}
+
+fn value_units(value: &JsonValue) -> usize {
+    let mut units = 0;
+    let mut open = vec![value];
+    while let Some(value) = open.pop() {
+        match value {
+            JsonValue::String(text) => units += text.len(),
+            JsonValue::Array(items) => open.extend(items),
+            JsonValue::Object(fields) => {
+                for (name, value) in fields.iter() {
+                    units += name.len();
+                    open.push(value);
+                }
+            }
+            _ => units += 1,
+        }
+    }
+    units
+}
+
+fn fields_units(fields: &JsonObject) -> usize {
+    fields
+        .iter()
+        .map(|(name, value)| name.len() + value_units(value))
+        .sum()
+}
+
+/// The text every model gets of a message; never more than a request holds of it.
+fn visible_units(message: &session_message::Info) -> usize {
+    use session_message::{AssistantContent, Info, ToolState};
+    match message {
+        Info::User(message) => message.text.len(),
+        Info::Synthetic(message) => message.text.len(),
+        Info::System(message) => message.text.len(),
+        Info::Skill(message) => message.text.len(),
+        Info::Shell(message) => {
+            message.command.len()
+                + message
+                    .output
+                    .as_ref()
+                    .map_or(0, |output| output.output.len())
+        }
+        Info::Assistant(message) => message
+            .content
+            .iter()
+            .map(|part| match part {
+                AssistantContent::Text(part) if message.error.is_none() => part.text.len(),
+                AssistantContent::Tool(tool) => match &tool.state {
+                    ToolState::Completed(state) => {
+                        let text = state
+                            .content
+                            .iter()
+                            .map(|item| match item {
+                                ycoding_schema::llm::ToolContent::Text(item) => item.text.len(),
+                                ycoding_schema::llm::ToolContent::File(_) => 0,
+                            })
+                            .sum::<usize>();
+                        let result = match state.content.is_empty() {
+                            true => fields_units(&state.structured),
+                            false => text,
+                        };
+                        fields_units(&state.input) + result
+                    }
+                    _ => 0,
+                },
+                _ => 0,
+            })
+            .sum(),
+        Info::AgentSelected(_) | Info::ModelSelected(_) | Info::Compaction(_) => 0,
+    }
+}
+
+/// Visits what `select` returns up to `upper`, one entry at a time, until `visit` breaks.
+pub(crate) fn each(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    upper: std::ops::Bound<i64>,
+    mut visit: impl FnMut(Entry) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
+    each_stored(snapshot, id, upper, |entry, _| visit(entry))
+}
+
+/// `each`, with the stored data of every entry that is its whole row.
+fn each_stored(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    upper: std::ops::Bound<i64>,
+    mut visit: impl FnMut(Entry, Option<&JsonValue>) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
+    let plan = Plan::read(snapshot, id)?;
+    if let Some(checkpoint) = plan.checkpoint()?
+        && visit(checkpoint, None)?.is_break()
+    {
+        return Ok(());
+    }
+    let newest = plan.newest_team_view(snapshot, id)?;
+    let through = plan
+        .exclusions
+        .as_ref()
+        .map(|exclusions| exclusions.through);
+    history::visit(
+        snapshot,
+        id.as_lossless(),
+        history::lower_bound(snapshot, id, plan.floor())?,
+        upper,
+        IndexOrder::Ascending,
+        |row, message| {
+            let superseded = through.is_some_and(|through| row.seq <= through)
+                && newest.is_some_and(|newest| row.seq != newest)
+                && is_team_view(&message);
+            if !superseded
+                && let Some(entry) = plan.trimmed(Entry {
+                    seq: row.seq,
+                    message,
+                })
+            {
+                let whole = !plan.shortens(&row.id);
+                return visit(entry, whole.then_some(&row.data));
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )
+}
+
 pub(crate) fn is_team_view(message: &session_message::Info) -> bool {
     matches!(
         message,
@@ -170,6 +373,14 @@ pub(crate) fn is_checkpoint(message: &session_message::Info) -> bool {
     }))
 }
 
+/// Whether a stored manifest still has the content its own digest and `named` stand for.
+pub(crate) fn authentic(
+    blob: &ycoding_store::session::Manifest,
+    named: &ycoding_schema::LosslessString,
+) -> bool {
+    blob.digest == *named && named.as_str() == Some(payload_digest(blob.content.value()).as_str())
+}
+
 pub(crate) fn checkpoint_source(
     snapshot: &Snapshot,
     id: &session::Id,
@@ -189,7 +400,7 @@ pub(crate) fn checkpoint_anchor(
     ) -> Result<Option<ycoding_store::session::Manifest>, Error>,
 ) -> Result<Option<RollingSummary>, Error> {
     Ok(load(&checkpoint.manifest_digest)?.and_then(|blob| {
-        if checkpoint.manifest_digest.as_str()? != payload_digest(blob.content.value()) {
+        if !authentic(&blob, &checkpoint.manifest_digest) {
             return None;
         }
         let manifest = parse_manifest(blob.content.value()).ok()?;
@@ -307,6 +518,12 @@ impl Plan {
         })
     }
 
+    fn shortens(&self, message: &ycoding_schema::LosslessString) -> bool {
+        self.exclusions
+            .as_ref()
+            .is_some_and(|exclusions| exclusions.by_message.contains_key(message))
+    }
+
     pub(crate) fn floor(&self) -> Option<i64> {
         self.summary.as_ref().map(|summary| summary.sequence)
     }
@@ -319,74 +536,76 @@ impl Plan {
             return entries;
         };
         let entries = drop_superseded_team_views(entries, exclusions.through);
-        if exclusions.by_message.is_empty() {
-            return entries;
-        }
-        let mut filtered = Vec::with_capacity(entries.len());
-        for mut entry in entries {
-            if entry.seq > exclusions.through {
-                filtered.push(entry);
-                continue;
-            }
-            let Some(targets) = exclusions.by_message.get(entry.message.id().as_lossless()) else {
-                filtered.push(entry);
-                continue;
-            };
-            let message_targets = targets
-                .iter()
-                .filter(|row| row.target_kind.as_str() == Some("message"))
-                .collect::<Vec<_>>();
-            if !message_targets.is_empty() {
-                let message_digest = hash(&data(&entry.message));
-                if message_targets.iter().any(|row| {
-                    field(row.target_selector.value(), "digest") == Some(&message_digest)
-                }) {
-                    continue;
-                }
-            }
-            if let session_message::Info::Assistant(assistant) = &mut entry.message {
-                let part_targets = targets
-                    .iter()
-                    .filter(|row| row.target_kind.as_str() == Some("part"))
-                    .collect::<Vec<_>>();
-                if !part_targets.is_empty() {
-                    assistant.content = assistant
-                        .content
-                        .iter()
-                        .enumerate()
-                        .filter(|(ordinal, part)| {
-                            let matching_ordinal = part_targets
-                                .iter()
-                                .filter(|row| {
-                                    field(row.target_selector.value(), "ordinal")
-                                        == Some(&JsonValue::Number(*ordinal as f64))
-                                })
-                                .collect::<Vec<_>>();
-                            if matching_ordinal.is_empty() {
-                                return true;
-                            }
-                            let encoded = part.encode();
-                            let kind = field(&encoded, "type");
-                            let digest = hash(&encoded);
-                            !matching_ordinal.iter().any(|row| {
-                                field(row.target_selector.value(), "partKind") == kind
-                                    && field(row.target_selector.value(), "digest") == Some(&digest)
-                            })
-                        })
-                        .map(|(_, part)| part.clone())
-                        .collect();
-                }
-            }
-            filtered.push(entry);
-        }
-        filtered
+        entries
+            .into_iter()
+            .filter_map(|entry| self.trimmed(entry))
+            .collect()
     }
 
-    fn apply(&self, entries: Vec<Entry>) -> Result<Vec<Entry>, Error> {
-        let mut filtered = self.visible(entries);
-        if let Some(summary) = &self.summary {
-            filtered.insert(
-                0,
+    fn trimmed(&self, mut entry: Entry) -> Option<Entry> {
+        let Some(exclusions) = self
+            .exclusions
+            .as_ref()
+            .filter(|exclusions| entry.seq <= exclusions.through)
+        else {
+            return Some(entry);
+        };
+        let Some(targets) = exclusions.by_message.get(entry.message.id().as_lossless()) else {
+            return Some(entry);
+        };
+        let message_targets = targets
+            .iter()
+            .filter(|row| row.target_kind.as_str() == Some("message"))
+            .collect::<Vec<_>>();
+        if !message_targets.is_empty() {
+            let message_digest = hash(&data(&entry.message));
+            if message_targets
+                .iter()
+                .any(|row| field(row.target_selector.value(), "digest") == Some(&message_digest))
+            {
+                return None;
+            }
+        }
+        if let session_message::Info::Assistant(assistant) = &mut entry.message {
+            let part_targets = targets
+                .iter()
+                .filter(|row| row.target_kind.as_str() == Some("part"))
+                .collect::<Vec<_>>();
+            if !part_targets.is_empty() {
+                assistant.content = assistant
+                    .content
+                    .iter()
+                    .enumerate()
+                    .filter(|(ordinal, part)| {
+                        let matching_ordinal = part_targets
+                            .iter()
+                            .filter(|row| {
+                                field(row.target_selector.value(), "ordinal")
+                                    == Some(&JsonValue::Number(*ordinal as f64))
+                            })
+                            .collect::<Vec<_>>();
+                        if matching_ordinal.is_empty() {
+                            return true;
+                        }
+                        let encoded = part.encode();
+                        let kind = field(&encoded, "type");
+                        let digest = hash(&encoded);
+                        !matching_ordinal.iter().any(|row| {
+                            field(row.target_selector.value(), "partKind") == kind
+                                && field(row.target_selector.value(), "digest") == Some(&digest)
+                        })
+                    })
+                    .map(|(_, part)| part.clone())
+                    .collect();
+            }
+        }
+        Some(entry)
+    }
+
+    fn checkpoint(&self) -> Result<Option<Entry>, Error> {
+        self.summary
+            .as_ref()
+            .map(|summary| {
                 prepared_entry(
                     summary.sequence,
                     summary.text.clone(),
@@ -395,8 +614,41 @@ impl Plan {
                         .as_str()
                         .expect("validated manifest digest is ASCII"),
                     summary.activated,
-                )?,
-            );
+                )
+            })
+            .transpose()
+    }
+
+    fn newest_team_view(
+        &self,
+        snapshot: &Snapshot,
+        id: &session::Id,
+    ) -> Result<Option<i64>, Error> {
+        let Some(exclusions) = &self.exclusions else {
+            return Ok(None);
+        };
+        let mut newest = None;
+        history::visit(
+            snapshot,
+            id.as_lossless(),
+            history::lower_bound(snapshot, id, self.floor())?,
+            Bound::Included(exclusions.through),
+            IndexOrder::Descending,
+            |row, message| {
+                if is_team_view(&message) {
+                    newest = Some(row.seq);
+                    return Ok(ControlFlow::Break(()));
+                }
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        Ok(newest)
+    }
+
+    fn apply(&self, entries: Vec<Entry>) -> Result<Vec<Entry>, Error> {
+        let mut filtered = self.visible(entries);
+        if let Some(checkpoint) = self.checkpoint()? {
+            filtered.insert(0, checkpoint);
         }
         Ok(filtered)
     }
@@ -429,9 +681,12 @@ pub(crate) fn prepared_summary_from(
     let (Some(digest), Some(activated)) = (&state.manifest_digest, state.time_activated) else {
         return Ok(None);
     };
-    let Some(manifest) = blob.and_then(|blob| {
-        crate::session::context_manifest::parse_manifest(blob.content.value()).ok()
-    }) else {
+    let Some(manifest) = blob
+        .filter(|blob| authentic(blob, digest))
+        .and_then(|blob| {
+            crate::session::context_manifest::parse_manifest(blob.content.value()).ok()
+        })
+    else {
         return Ok(None);
     };
     let Some(summary) = manifest.summary else {
@@ -480,7 +735,10 @@ pub(crate) fn summary_from(
     let (Some(digest), Some(activated)) = (&state.manifest_digest, state.time_activated) else {
         return Ok(None);
     };
-    let Some(summary) = blob.and_then(|blob| field(blob.content.value(), "summary")) else {
+    let Some(summary) = blob
+        .filter(|blob| authentic(blob, digest))
+        .and_then(|blob| field(blob.content.value(), "summary"))
+    else {
         return Ok(None);
     };
     let anchor = field(summary, "coveredThrough");
@@ -526,15 +784,11 @@ fn exclusions(
     id: &session::Id,
     revision: i64,
 ) -> Result<Vec<ycoding_store::session::Exclusion>, Error> {
-    Ok(skip::index_all::<ExclusionTable>(
+    skip::primary_all::<ExclusionTable>(
         snapshot,
-        "session_context_exclusion_current_target_idx",
-        &key(id.as_lossless()),
+        &tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::I64(revision)]),
         "model history",
-    )?
-    .into_iter()
-    .filter(|row| row.context_revision == revision)
-    .collect())
+    )
 }
 
 pub fn checkpoint_entry(
@@ -563,4 +817,92 @@ pub fn checkpoint_entry(
             },
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support;
+
+    #[test]
+    fn files_reasoning_and_errors_count_for_the_size_and_many_small_messages_for_the_number() {
+        const LARGE: usize = 1024 * 1024;
+        let id = session::Id::new("ses_one").unwrap();
+        let load = |rows: Vec<(&'static str, String)>, most, bytes, entries| {
+            let store = test_support::store();
+            store
+                .submit(move |tx| {
+                    rows.iter()
+                        .enumerate()
+                        .try_for_each(|(index, (kind, data))| {
+                            let seq = index as i64 + 1;
+                            MessageTable::insert(
+                                tx,
+                                &ycoding_store::session::Message {
+                                    id: format!("msg_{seq}").into(),
+                                    session_id: "ses_one".into(),
+                                    type_: (*kind).into(),
+                                    seq,
+                                    time_created: seq,
+                                    time_updated: seq,
+                                    data: ycoding_schema::parse_json(data).unwrap(),
+                                },
+                            )
+                        })
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+            select_limited(&store.snapshot().unwrap(), &id, most, bytes, entries)
+                .unwrap()
+                .map(|entries| entries.len())
+        };
+        let large = "A".repeat(LARGE);
+        let answer = |rest: String| {
+            format!(
+                r#"{{"agent":"build","model":{{"providerID":"openai","id":"gpt"}},{rest},"time":{{"created":1,"completed":1}}}}"#
+            )
+        };
+        let hidden = [
+            (
+                "assistant",
+                answer(format!(
+                    r#""content":[{{"type":"tool","id":"call","name":"read","time":{{"created":1,"completed":1}},"state":{{"status":"completed","input":{{}},"structured":{{}},"content":[{{"type":"file","uri":"data:image/png;base64,{large}","mime":"image/png"}}]}}}}]"#
+                )),
+            ),
+            (
+                "assistant",
+                answer(format!(
+                    r#""content":[{{"type":"reasoning","text":"{large}"}}]"#
+                )),
+            ),
+            (
+                "assistant",
+                answer(format!(
+                    r#""content":[],"error":{{"type":"unknown","message":"{large}"}}"#
+                )),
+            ),
+        ];
+        for row in &hidden {
+            let rows = || vec![row.clone(), row.clone()];
+            assert_eq!(load(rows(), 100, LARGE * 3, 10), Ok(2));
+            assert_eq!(load(rows(), 100, LARGE * 3 / 2, 10), Err(Over::Size));
+        }
+        let small = |count| {
+            vec![
+                (
+                    "user",
+                    r#"{"text":"x","time":{"created":1,"consumed":1}}"#.to_owned()
+                );
+                count
+            ]
+        };
+        assert_eq!(load(small(10), 100, LARGE, 10), Ok(10));
+        assert_eq!(load(small(11), 100, LARGE, 10), Err(Over::Size));
+        let text = format!(r#"{{"text":"{large}","time":{{"created":1,"consumed":1}}}}"#);
+        assert_eq!(
+            load(vec![("user", text)], 100, LARGE * 2, 10),
+            Err(Over::Tokens)
+        );
+    }
 }

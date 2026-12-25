@@ -1206,6 +1206,17 @@ pub fn metrics(row: &[Value]) -> Result<ycoding_schema::JsonValue, Error> {
             "cacheReadReported",
             &(value(0)? > 0.0).then(|| matches!(&row[12], Value::Boolean(true))),
         )
+        .optional(
+            "cacheWriteReported",
+            &(value(0)? > 0.0).then(|| matches!(row.get(18), Some(Value::Boolean(true)))),
+        )
+        .optional(
+            "cacheReportedInput",
+            &row.get(19)
+                .filter(|value| !matches!(value, Value::Null))
+                .map(value_number)
+                .transpose()?,
+        )
         .finish())
 }
 

@@ -32,37 +32,29 @@ fn memory_sampling_belongs_to_post_install_server_bootstrap_not_request_or_locat
 #[test]
 fn every_post_start_early_failure_joins_sampling_before_closing_the_private_logger() {
     let source = bootstrap();
-    let startup = source
+    let (startup, started) = source
         .split_once("let mut memory = match")
         .unwrap()
         .1
-        .split_once("let existing_store = match prepare_store(config)")
-        .unwrap()
-        .0;
+        .split_once("let existing_store =")
+        .unwrap();
     assert!(startup.contains("diagnostics.close().map_err(message)"));
     assert!(!startup.contains("memory.close()"));
-    for (start, end) in [
-        (
-            "let existing_store = match prepare_store(config)",
-            "let store = match",
-        ),
-        (
-            "let store = match open_store(config, existing_store)",
-            "let attached =",
-        ),
-    ] {
-        let branch = source
-            .split_once(start)
-            .unwrap()
-            .1
-            .split_once(end)
-            .unwrap()
-            .0;
-        let worker = branch.find("memory.close()").unwrap();
-        let logger = branch.find("diagnostics.close()").unwrap();
+    let early = started
+        .split_once("let attached =")
+        .unwrap()
+        .0
+        .split("return launch_results([")
+        .skip(1)
+        .map(|rest| rest.split_once("]);").unwrap().0)
+        .collect::<Vec<_>>();
+    assert_eq!(early.len(), 5);
+    for results in early {
+        let worker = results.find("memory.close()").unwrap();
+        let logger = results.find("diagnostics.close()").unwrap();
         assert!(worker < logger);
     }
-    assert_eq!(source.matches("memory.close()").count(), 3);
+    assert_eq!(source.matches("memory.close()").count(), 6);
     let (_, results) = source.rsplit_once("launch_results([").unwrap();
     let (results, _) = results.split_once("])").unwrap();
     assert_eq!(

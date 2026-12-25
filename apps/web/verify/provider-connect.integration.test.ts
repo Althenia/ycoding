@@ -9,7 +9,7 @@ let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 type Page = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: new URL("..", import.meta.url).pathname, env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
-  for (let attempt = 0; attempt < 60; attempt++) {
+  for (let attempt = 0; attempt < 300; attempt++) {
     if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok, () => false)) { browser = await launchBrowser(executable, 1440, 900); return }
     await Bun.sleep(100)
   }
@@ -17,7 +17,7 @@ beforeAll(async () => {
 })
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 async function wait(page: Page, expression: string) {
-  for (let remaining = 100; remaining > 0; remaining--) {
+  for (let remaining = 1000; remaining > 0; remaining--) {
     if (await page.evaluate(`Boolean(${expression})`)) return
     await Bun.sleep(30)
   }

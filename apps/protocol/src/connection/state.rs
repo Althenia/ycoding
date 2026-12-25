@@ -23,6 +23,7 @@ pub enum ProtocolError {
     Revision(u32),
     UnsupportedVariant,
     Limit,
+    Timeout,
     Direction,
     Epoch,
     Closed,
@@ -50,6 +51,7 @@ impl Close {
             }
             ProtocolError::UnsupportedVariant => "unsupported variant",
             ProtocolError::Limit => "limit",
+            ProtocolError::Timeout => "timeout",
             ProtocolError::Direction => "direction",
             ProtocolError::Epoch => "epoch",
             ProtocolError::Closed => "closed",
@@ -1944,7 +1946,7 @@ impl Connection {
                 unacknowledged_bytes: (0..4).map(|index| self.total_handed_bytes(index)).sum(),
             });
             self.close_cause = Some("ping_timeout");
-            return Err(ProtocolError::Limit);
+            return Err(ProtocolError::Timeout);
         }
         let decisions = self.collect_stalled_tracks();
         if let Some(id) = self.pending_pong
@@ -3807,6 +3809,15 @@ impl Connection {
                     }))
                 )
             })
+    }
+
+    pub fn set_pacing(&mut self, ping_interval_ms: u64, interactive_coalesce_ms: u64) {
+        self.config.budgets.ping_interval_ms = ping_interval_ms;
+        self.config.budgets.interactive_coalesce_ms = interactive_coalesce_ms;
+    }
+
+    pub fn has_relay_interest(&self) -> bool {
+        !self.relay_clients.is_empty()
     }
 
     pub fn set_pong_timeout_ms(&mut self, timeout: u64) {

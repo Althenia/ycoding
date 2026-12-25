@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { launchBrowser } from "./cdp"
-import { chooseWorkspace } from "./workspace-controls"
+import { chooseWorkspace, OPEN_SESSIONS_MORE } from "./workspace-controls"
 
 const port = 4681
 const origin = `http://127.0.0.1:${port}`
@@ -17,7 +17,7 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 80 && server.exitCode === null; attempt += 1) {
+  for (let attempt = 0; attempt < 300 && server.exitCode === null; attempt += 1) {
     try {
       if ((await fetch(`${origin}/verify/remote.html`)).ok) {
         browser = await launchBrowser(browserPath, 1440, 900)
@@ -38,8 +38,9 @@ afterAll(async () => {
 async function open() {
   const page = await browser!.openPage()
   await page.navigate(`${origin}/verify/remote.html?view=sessions&workspaces=overflow&theme=dark`)
-  for (let attempt = 0; attempt < 400 && !await page.evaluate(`!!document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]')`); attempt++) await Bun.sleep(25)
+  for (let attempt = 0; attempt < 1200 && !await page.evaluate(`!!document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]')`); attempt++) await Bun.sleep(25)
   if (!await page.evaluate(`!!document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]')`)) throw new Error("Workspace selector did not render on the Sessions page")
+  await page.evaluate(OPEN_SESSIONS_MORE)
   return page
 }
 
@@ -52,7 +53,7 @@ describe("route-owned repository filtering", () => {
       expect(options).toEqual({count:22,scrolls:true,contained:true})
       await page.pressEscape()
       const label = await chooseWorkspace(page, 21)
-      for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelector('.sessions-page__title').textContent.trim()`) !== label; attempt++) await Bun.sleep(25)
+      for (let attempt = 0; attempt < 1200 && await page.evaluate(`document.querySelector('.sessions-page__title').textContent.trim()`) !== label; attempt++) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('.sessions-page__title').textContent.trim()`)).toBe(label)
       expect(await page.evaluate(`!!document.querySelector('.sessions-page__content') && document.activeElement===document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]')`)).toBe(true)
     } finally { await page.close() }

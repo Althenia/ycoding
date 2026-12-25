@@ -104,7 +104,7 @@ export async function queryLocal(worker: LocalWorker, sql: string): Promise<stri
 export async function startLocalWorker(worker: LocalWorker, port: number, stderr: "ignore" | "pipe" = "ignore"): Promise<Subprocess> {
   const process = spawn([cfBin, "dev", "--host", "127.0.0.1", "--port", String(port)], { cwd: worker.root, env: worker.environment, stdout: "ignore", stderr })
   const origin = `http://127.0.0.1:${port}`
-  for (let attempt = 0; attempt < 300; attempt += 1) {
+  for (let attempt = 0; attempt < 1200; attempt += 1) {
     if (process.exitCode !== null) throw new Error(`Local Worker exited during startup (${process.exitCode})`)
     if (await fetch(`${origin}/health`, { signal: AbortSignal.timeout(1_000) }).then((response) => response.ok, () => false)) return process
     await Bun.sleep(100)

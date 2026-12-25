@@ -57,7 +57,8 @@ const recall = (message: string, ...ids: string[]) => ({
     items: ids.map((id) => ({ kind: "memory", id, stage: "injected", method: "bm25", reason: "matched", source: { id: `concepts/${id}`, revision: "1" } })),
   },
 })
-const session = (messages: unknown[]) => ({ activeSessionID: "ses_a", mutations: [], drafts: {}, view: { id: "ses_a", title: "Recall", messages } })
+const session = (messages: unknown[]) => ({ activeSessionID: "ses_a", mutations: [], drafts: {}, view: { id: "ses_a", title: "Recall", messages,
+  recall: { cues: {}, whole: true, entries: messages.flatMap((message) => { const row = message as { readonly kind: string; readonly entry?: unknown }; return row.kind === "recall" ? [row.entry] : [] }) } } })
 
 test("an opened recall source stays open and focused while the Session updates", () => {
   const { root, dispose } = mount("CueRecallPage", session([recall("msg_2", "alpha", "beta")]))
@@ -104,5 +105,13 @@ test("a focused prompt stays focused when the next prompt arrives", () => {
   expect(prompts()[0]).toBe(row)
   expect(pages.focusedNode()).toBe(row)
   expect(prompts().map(text)).toEqual(["firstTurn 1", "secondTurn 2"])
+  dispose()
+})
+
+test("the recall list holds every receipt the Session holds, whatever the transcript still shows", () => {
+  const rows = ["first", "middle", "last"].map((name) => recall(`msg_${name}`, name))
+  const state = session(rows)
+  const { root, dispose } = mount("CueRecallPage", { ...state, view: { ...state.view, messages: [rows[0]!, rows[2]!] } })
+  expect(all(root, "summary").map(text)).toEqual(["memory first", "memory middle", "memory last"])
   dispose()
 })

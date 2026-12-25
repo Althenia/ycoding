@@ -4,7 +4,7 @@ use crate::{
     dialog::{PANEL, SUBDUED, style},
     dock::{INSET, RIGHT},
     session::App,
-    shell::{self, Shell},
+    shell::{self, Coverage, Shell},
     terminal::{self, Editor, Key, Line},
     wire::{self, field},
 };
@@ -739,7 +739,7 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
             .and_then(|value| crate::rail::step_cache_count(value, flag, key));
         values.push((
             label.to_owned(),
-            tokens.map_or_else(|| "no counts".to_owned(), |n| count(n.round() as u64)),
+            tokens.map_or_else(|| "not reported".to_owned(), |n| count(n.round() as u64)),
         ));
     }
     if let Some(summary) = app.usage_summary()
@@ -1018,7 +1018,7 @@ fn steer_key(app: &mut App, key: &Key) -> Next {
     Next::None
 }
 
-fn shell_undo(app: &App) -> Option<&Shell> {
+pub(crate) fn shell_undo(app: &App) -> Option<&Shell> {
     app.composer
         .removed_shells
         .iter()
@@ -2440,6 +2440,26 @@ pub(crate) fn running(app: &App) -> usize {
         .count()
 }
 
+pub(crate) fn shell_count_reported(app: &App) -> bool {
+    app.shell_coverage != Coverage::Unread || running(app) > 0 || app.shell_list_error.is_some()
+}
+
+pub(crate) fn running_label(app: &App) -> String {
+    match (app.shell_coverage, running(app)) {
+        (Coverage::Partial | Coverage::Unread, 0) => "not reported".into(),
+        (Coverage::Partial, count) => format!("{count}+"),
+        (Coverage::History | Coverage::Complete | Coverage::Unread, count) => count.to_string(),
+    }
+}
+
+pub(crate) fn active_label(app: &App, subagents: usize) -> String {
+    match (app.shell_coverage, subagents + running(app)) {
+        (Coverage::Partial | Coverage::Unread, 0) => "not reported".into(),
+        (Coverage::Partial, count) => format!("{count}+"),
+        (Coverage::History | Coverage::Complete | Coverage::Unread, count) => count.to_string(),
+    }
+}
+
 fn tabs(app: &App, tab: Tab) -> Spans {
     let mut spans = Vec::new();
     for (index, item) in tab_list(app).iter().enumerate() {
@@ -2468,8 +2488,10 @@ fn tabs(app: &App, tab: Tab) -> Spans {
                 spans.push(text(review_count(app).to_string(), WARNING));
             }
             Tab::Shell => {
-                spans.push(gap(1));
-                spans.push(text(running(app).to_string(), INFO));
+                if shell_count_reported(app) {
+                    spans.push(gap(1));
+                    spans.push(text(running_label(app), INFO));
+                }
             }
             Tab::Projects | Tab::SideChats => {}
         }
@@ -2608,12 +2630,13 @@ fn subagents(app: &App, width: usize, now: u64) -> Dock {
         }
         rows.push(pager);
     }
+    let cancel = app.keymap.led("⌃x k");
     let mut hints = Vec::new();
     if let Some(entry) = entries.get(index) {
         hints.push(("Enter", "attach", 3));
         hints.push(("↑↓", "move", 3));
-        if cancellable(entry.state) {
-            hints.push(("⌃x k", "cancel", 4));
+        if cancellable(entry.state) && !cancel.is_empty() {
+            hints.push((cancel.as_str(), "cancel", 4));
         }
         if !pin.is_empty() {
             hints.push((pin.as_str(), if entry.pinned { "unpin" } else { "pin" }, 3));
@@ -2817,7 +2840,18 @@ fn shells(app: &App, width: usize, now: u64) -> Dock {
                 text(terminal::safe(error), ERROR),
                 vec![("r", "retry"), ("Esc", "close")],
             ),
-            None => (text("No shell commands", SUBDUED), vec![("Esc", "close")]),
+            None => (
+                text(
+                    match app.shell_coverage {
+                        Coverage::Complete => "No shell commands",
+                        Coverage::Partial | Coverage::History | Coverage::Unread => {
+                            "Shell commands not reported"
+                        }
+                    },
+                    SUBDUED,
+                ),
+                vec![("Esc", "close")],
+            ),
         };
         return Dock {
             body: vec![Row::from(vec![message])],
@@ -2849,9 +2883,10 @@ fn shells(app: &App, width: usize, now: u64) -> Dock {
         }
         rows.push(shell_row(shell, index == chosen, width, now));
     }
+    let kill = app.keymap.led("⌃x k");
     let mut hints = vec![("Enter", "view output", 3), ("↑↓", "move", 4)];
-    if shells[chosen].status() == "running" {
-        hints.push(("⌃x k", "kill", 3));
+    if shells[chosen].status() == "running" && !kill.is_empty() {
+        hints.push((kill.as_str(), "kill", 3));
     }
     hints.push(("Esc", "close", 0));
     let mut actions: Vec<(&str, &str)> = Vec::new();
@@ -2889,12 +2924,8 @@ fn shells(app: &App, width: usize, now: u64) -> Dock {
 fn shell_row(shell: &Shell, chosen: bool, width: usize, now: u64) -> Spans {
     let owner_width = (width / 4).clamp(12, 32);
     let elapsed = shell::elapsed(&shell.info, now);
-    let status = shell.status();
-    let status_color = match status {
-        "running" | "exited" => SUCCESS,
-        "timeout" => WARNING,
-        _ => ERROR,
-    };
+    let status = shell.state();
+    let status_color = shell.tone();
     let command = shell
         .command()
         .split_whitespace()
@@ -2910,8 +2941,8 @@ fn shell_row(shell: &Shell, chosen: bool, width: usize, now: u64) -> Spans {
     );
     let command_box = width.saturating_sub(STATUS_WIDTH + owner_width + elapsed.len());
     let spans = vec![
-        text(terminal::trim_cells(status, STATUS_WIDTH), status_color),
-        gap(STATUS_WIDTH.saturating_sub(terminal::cell_width(status).min(STATUS_WIDTH))),
+        text(terminal::trim_cells(&status, STATUS_WIDTH), status_color),
+        gap(STATUS_WIDTH.saturating_sub(terminal::cell_width(&status).min(STATUS_WIDTH))),
         (style(TEXT, PANEL, chosen), command.clone()),
         gap(command_box.saturating_sub(terminal::cell_width(&command))),
         text(owner.clone(), SUBDUED),
@@ -2989,6 +3020,14 @@ pub(crate) fn reply_send(app: &mut App, chat: &str) -> Next {
     })
 }
 
+fn readable(title: &str) -> String {
+    if crate::system::default_title(title) {
+        "Untitled Session".to_owned()
+    } else {
+        terminal::safe(title)
+    }
+}
+
 pub(crate) fn side_view(app: &App) -> SideView {
     let side = &app.composer.side;
     let title = |id: &str| {
@@ -2996,13 +3035,13 @@ pub(crate) fn side_view(app: &App) -> SideView {
             .iter()
             .find(|chat| field(chat, "id") == Some(id))
             .and_then(|chat| field(chat, "title"))
-            .map(terminal::safe)
+            .map(readable)
             .unwrap_or_default()
     };
     SideView {
         parent: parent(app).map(|id| {
             let name = if app.id.as_deref() == Some(&id) {
-                field(app.session_info(), "title").map(terminal::safe)
+                field(app.session_info(), "title").map(readable)
             } else {
                 None
             };
@@ -3609,6 +3648,7 @@ mod tests {
         app.agents =
             vec![json!({"id": "build", "name": "Build", "mode": "primary", "hidden": false})];
         app.branch = Some("main".into());
+        app.shell_coverage = Coverage::Complete;
         app.autonomy = json!({
             "mode": "normal",
             "permissions": "manual",
@@ -3824,6 +3864,7 @@ mod tests {
         let shell = |id: &str, status: &str, started: u64| Shell {
             id: id.into(),
             owner: "ses_palette_keyboard".into(),
+            session: "Release plan".into(),
             label: "Main chat".into(),
             location: Some(location.clone()),
             info: json!({"id": id, "command": format!("echo {id}"), "status": status, "time": {"started": started, "completed": started + 2_000}}),
@@ -3857,6 +3898,37 @@ mod tests {
         app.shells = vec![shell("sh_b", "running", 2_000)];
         assert_eq!(app.react(Key::Char('x'), SIZE), Some(Next::None));
         assert_eq!(app.react(Key::Char('x'), SIZE), Some(Next::None));
+    }
+
+    #[test]
+    fn a_failed_or_killed_command_in_the_shell_tab_does_not_look_like_success() {
+        let mut app = app();
+        app.react(Key::Down, SIZE);
+        let shell = |id: &str, status: &str, exit: Option<i64>| Shell {
+            id: id.into(),
+            owner: "ses_palette_keyboard".into(),
+            session: "Release plan".into(),
+            label: "Main chat".into(),
+            location: None,
+            info: json!({"id": id, "command": format!("echo {id}"), "status": status, "exit": exit, "time": {"started": 1_000, "completed": 3_000}}),
+        };
+        app.composer.tab = Some(Tab::Shell);
+        for (status, exit, word, color) in [
+            ("exited", Some(0), "exited 0", SUCCESS),
+            ("exited", Some(1), "exited 1", ERROR),
+            ("killed", None, "killed ", ERROR),
+        ] {
+            app.shells = vec![shell("sh_a", status, exit)];
+            let found = shells(&app, SIZE.0, 3_000)
+                .body
+                .iter()
+                .flat_map(|row| row.spans.iter())
+                .find(|(_, value)| value.starts_with(status))
+                .map(|(style, value)| (style.foreground_color, format!("{value} ")))
+                .unwrap();
+            assert_eq!(found.0, Some(color), "{status} {exit:?}");
+            assert!(found.1.starts_with(word), "{}", found.1);
+        }
     }
 
     #[test]
@@ -4190,6 +4262,7 @@ mod tests {
         let shell = |id: &str, status: &str, started: u64| Shell {
             id: id.into(),
             owner: "ses_palette_keyboard".into(),
+            session: "Release plan".into(),
             label: "Main chat".into(),
             location: Some(location.clone()),
             info: json!({"id": id, "command": format!("echo {id}"), "status": status, "time": {"started": started, "completed": started + 2_000}}),
@@ -4432,6 +4505,7 @@ mod tests {
         let shell = |id: &str, status: &str, started: u64| Shell {
             id: id.into(),
             owner: "ses_palette_keyboard".into(),
+            session: "Release plan".into(),
             label: "Main chat".into(),
             location: Some(location.clone()),
             info: json!({"id": id, "command": format!("echo {id}"), "status": status, "time": {"started": started, "completed": started + 2_000}}),
@@ -4528,6 +4602,17 @@ mod tests {
             "{screen}"
         );
         assert!(!screen.contains("parent context slice"), "{screen}");
+    }
+
+    #[test]
+    fn a_side_chat_without_a_title_reads_as_untitled_session() {
+        let mut record = side_chat_record();
+        record["title"] = json!("New session - 2026-12-26T00:36:25.441Z");
+        let mut app = side_app(vec![record]);
+        open_thread(&mut app, json!([]));
+        let page = side_page(&app).join("\n");
+        assert!(page.contains("Untitled Session"), "{page}");
+        assert!(!page.contains("New session - "), "{page}");
     }
 
     #[test]

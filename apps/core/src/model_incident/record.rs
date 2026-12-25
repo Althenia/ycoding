@@ -37,7 +37,7 @@ struct Attribution {
     project_id: LosslessString,
 }
 
-const ESCALATED: &str = "guardrail-escalated";
+pub(super) const ESCALATED: &str = "guardrail-escalated";
 const REJECTED: &str = "guardrail-rejected";
 
 pub fn fallback(

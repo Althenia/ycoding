@@ -77,6 +77,44 @@ const richMarkdown = [
 const richRows = [userRow("msg_ask", "Show me the table", 1), assistantRow("probe_reply_4", [textPart(richMarkdown)], 3)]
 const richReady = `document.querySelector('[data-message-id="probe_reply_4"] .transcript-md table') !== null`
 
+const mapRows = [1, 2, 3].flatMap((turn) => [userRow(`msg_map_${turn}`, `map prompt ${turn}`, turn * 10), assistantRow(`probe_map_reply_${turn}`, [textPart(Array.from({ length: 40 }, (_, line) => `reply ${turn} line ${line}`).join("\n\n"))], turn * 10 + 2)])
+const scrollTop = `document.querySelector('.workspace__scroll').scrollTop`
+const shown = (selector: string) => `(() => { const node = document.querySelector(${JSON.stringify(selector)}); if (!node) return false; const box = node.getBoundingClientRect(); return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility === 'visible' })()`
+const returnButton = '.transcript-navigation__controls--visible [aria-label="Return to previous position"]'
+
+describe("a turn opened from the Prompt map page", () => {
+  for (const [width, height] of [[1440, 900], [950, 816], [375, 812]] as const) {
+    test(`at ${width}px the reader can return to where they were${width < 1024 ? ", copy the prompt and fork at it" : ""}`, async () => {
+      const page = await browser!.openPage()
+      try {
+        await open(page, width, height)
+        await inject(page, mapRows, `document.querySelector('[data-message-id="probe_map_reply_3"]') !== null`)
+        await wait(page, `(() => { const root = document.querySelector('.workspace__scroll'); return root.scrollHeight - root.clientHeight - root.scrollTop <= 2 })()`)
+        const before = decodeNumber(await page.evaluate(scrollTop))
+        await page.evaluate(`location.hash = '#screen/78'`)
+        await wait(page, `document.querySelectorAll('.session-tool-page__rows button').length >= 3`)
+        await page.evaluate(`[...document.querySelectorAll('.session-tool-page__rows button')].find((row) => row.textContent.includes('map prompt 1')).click()`)
+        await wait(page, `(() => { const row = document.querySelector('[data-message-id="msg_map_1"]'); if (!row) return false; const root = document.querySelector('.workspace__scroll').getBoundingClientRect(), box = row.getBoundingClientRect(); return box.bottom > root.top && box.top < root.bottom })()`)
+        await wait(page, shown(returnButton))
+        await frames(page, 30)
+        if (width < 1024) {
+          await wait(page, shown('.transcript-navigation__rail [aria-label="Copy prompt"]'))
+          expect(await page.evaluate(shown('.transcript-navigation__rail [aria-label="Fork at prompt"]'))).toBe(true)
+          expect(await page.evaluate(`document.querySelector('.transcript-navigation__rail [aria-label="Fork at prompt"]').disabled`)).toBe(false)
+          expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Go to prompt: map prompt 1")
+        }
+        await click(page, returnButton)
+        await wait(page, `Math.abs(${scrollTop} - ${before}) < 40`)
+        await frames(page, 6)
+        expect(await page.evaluate(shown(returnButton))).toBe(false)
+        expect(Math.abs(decodeNumber(await page.evaluate(scrollTop)) - before)).toBeLessThan(40)
+      } finally {
+        await page.close()
+      }
+    }, 90_000)
+  }
+})
+
 describe("native selection and canonical copy", () => {
   test("a drag selection across virtualized rows keeps every row between its ends mounted while the edge scrolls the transcript", async () => {
     const page = await browser!.openPage()

@@ -21,7 +21,7 @@ pub use client::{
     BatchApp, BatchAppToolSummary, ChatGptBackendClient, RemoteAppTemplate, RemotePlugin,
     RemotePluginListResponse, RemotePluginMcpServer, RemotePluginRelease, RemotePluginSkill,
 };
-pub use tools::ChatGptTools;
+pub use tools::{ChatGptTools, FirstWait, Listing};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoints {
@@ -96,6 +96,8 @@ pub enum Error {
     Configuration(String),
     ProfileChanged,
     ConnectorDenied(String),
+    ConnectorRemoved(String),
+    ConnectorUnconfirmed(String),
     HttpStatus(u16),
     Transport(String),
     InvalidResponse(String),
@@ -112,6 +114,14 @@ impl fmt::Display for Error {
             Self::ConnectorDenied(connector) => write!(
                 formatter,
                 "ChatGPT connector \"{connector}\" is disabled by configuration; do not retry this connector"
+            ),
+            Self::ConnectorRemoved(connector) => write!(
+                formatter,
+                "ChatGPT connector \"{connector}\" is no longer connected to this account; search for the available tools again"
+            ),
+            Self::ConnectorUnconfirmed(connector) => write!(
+                formatter,
+                "Could not confirm that ChatGPT connector \"{connector}\" is still connected, so nothing was sent; try again shortly"
             ),
             Self::HttpStatus(status) => write!(
                 formatter,
@@ -130,9 +140,14 @@ impl Error {
     pub fn unauthorized(&self) -> bool {
         match self {
             Self::HttpStatus(status) => *status == 401,
-            Self::Mcp(message) => ["401", "Auth required", "requires authentication"]
-                .iter()
-                .any(|marker| message.contains(marker)),
+            Self::Mcp(message) => [
+                "Transport send error: unexpected server response: HTTP 401 ",
+                "Transport send error: authorization required: ",
+                "Send message error unexpected server response: HTTP 401 ",
+                "MCP server requires authentication: ",
+            ]
+            .into_iter()
+            .any(|prefix| message.starts_with(prefix)),
             _ => false,
         }
     }
@@ -152,6 +167,15 @@ impl AccountResolver {
         Self {
             configuration,
             integration,
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        match self.configuration.snapshot() {
+            Ok(snapshot) => snapshot
+                .chatgpt_connector()
+                .is_some_and(|settings| settings.enabled),
+            Err(_) => true,
         }
     }
 

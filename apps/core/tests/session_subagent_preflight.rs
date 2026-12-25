@@ -96,6 +96,7 @@ fn catalog() -> Catalog {
 
 struct Fixture {
     store: Store,
+    agents: ycoding_core::resources::domain_state::DomainState<agent::Service>,
     sessions: store::Service,
     credentials: credential::Service,
     preflight: Preflight,
@@ -144,15 +145,17 @@ fn fixture() -> Fixture {
             &[],
         ),
     ]);
+    let agents = ycoding_core::resources::domain_state::DomainState::new(agents);
     let resolver = Arc::new(model::Resolver::new(catalog()));
     Fixture {
         preflight: Preflight::new(
             sessions.clone(),
-            ycoding_core::resources::domain_state::DomainState::new(agents),
+            agents.clone(),
             resolver.clone(),
             credentials.clone(),
         ),
         store,
+        agents,
         sessions,
         credentials,
         resolver,
@@ -526,6 +529,7 @@ mod switch {
             fixture.sessions.clone(),
             fixture.resolver.clone(),
             fixture.credentials.clone(),
+            fixture.agents.clone(),
             compaction,
             Arc::new(
                 attachment_store::Store::new(
@@ -916,7 +920,7 @@ mod switch {
         assert_eq!(blocked.target_safe_input_tokens.get(), 1_000);
         assert_eq!(
             blocked.required_reduction_tokens.get(),
-            blocked.current_context_tokens.get() - 1_000
+            blocked.current_context_tokens.get() - 1_000 + 1
         );
         assert_eq!(f.selected(), old());
     }

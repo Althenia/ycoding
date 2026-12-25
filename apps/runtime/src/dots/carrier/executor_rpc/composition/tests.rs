@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use super::*;
 use crate::{
     dots::{
@@ -273,11 +280,13 @@ fn owned(test: impl FnOnce(Context) -> Pin<Box<dyn Future<Output = ()>>>) {
             .expect("composition test thread must be named")
             .trim_start_matches("ycoding_runtime::")
             .to_owned();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name.as_str(), "--nocapture"])
-            .env(CHILD, "1")
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.as_str(), "--nocapture"])
+                .env(CHILD, "1"),
+            None,
+        )
+        .unwrap();
         assert!(
             status.success(),
             "isolated composition test exited with {status}"

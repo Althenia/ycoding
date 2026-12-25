@@ -390,21 +390,37 @@ pub(crate) fn progression_value(field: &form::Field) -> Option<JsonValue> {
     })
 }
 
-fn automatic_value(field: &form::Field) -> Option<JsonValue> {
-    let candidate = match field {
+pub(crate) fn with_defaults(form: &form::Info, mut answer: form::Answer) -> form::Answer {
+    let from_server = form.metadata.as_ref().is_some_and(|metadata| {
+        metadata.get(&"kind".into()) == Some(&JsonValue::String("mcp".into()))
+    });
+    if !from_server {
+        return answer;
+    }
+    for field in &form.fields.0 {
+        if answer.0.get(key(field)).is_none()
+            && active(field, &answer)
+            && let Some(value) = declared_default(field)
+        {
+            answer.0.insert(key(field).clone(), value);
+        }
+    }
+    answer
+}
+
+fn declared_default(field: &form::Field) -> Option<JsonValue> {
+    Some(match field {
         form::Field::Boolean(field) => JsonValue::Bool(field.default?),
         form::Field::Number(field) => JsonValue::Number(field.default?),
         form::Field::Integer(field) => JsonValue::Number(field.default?),
-        form::Field::Multiselect(data) => match &data.default {
-            Some(default) => default.encode(),
-            None => recommended_value(field)?,
-        },
-        form::Field::String(data) => match &data.default {
-            Some(default) => default.encode(),
-            None => recommended_value(field)?,
-        },
+        form::Field::Multiselect(field) => field.default.as_ref()?.encode(),
+        form::Field::String(field) => field.default.as_ref()?.encode(),
         form::Field::External(_) => return None,
-    };
+    })
+}
+
+fn automatic_value(field: &form::Field) -> Option<JsonValue> {
+    let candidate = declared_default(field).or_else(|| recommended_value(field))?;
     validate_field(field, &candidate).ok().map(|_| candidate)
 }
 

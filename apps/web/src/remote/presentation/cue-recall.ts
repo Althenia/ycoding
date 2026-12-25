@@ -191,6 +191,7 @@ export function foldRecallEvents(events: readonly unknown[], state: RecallState 
     const event = record(value)
     if (event?.type === "session.recall.older_left_out") leftOut = true
     if (event?.type === "session.recall.older_missing") olderMissing = true
+    if (event?.type === "session.recall.older_reading") whole = false
     if (event?.type === "session.recall.older_read") {
       olderMissing = false
       whole = true
@@ -243,12 +244,12 @@ export function foldRecallEvents(events: readonly unknown[], state: RecallState 
 const newestCues = (cues: (RecallCue & { readonly created?: number })[]) =>
   cues.length <= cueLimit ? cues : cues.sort((a, b) => (a.created ?? 0) - (b.created ?? 0)).slice(-cueLimit)
 
-export function recallNotice(state: RecallState, capped: boolean) {
-  return recallReading(state) ?? (capped || state.leftOut ? "Older recalls are not listed here." : undefined)
+export function recallNotice(state: RecallState) {
+  return recallReading(state) ?? (state.leftOut ? "Older recalls are not listed here." : undefined)
 }
 
 export function recallReading(state: RecallState) {
-  const held = state.entries.length
+  const held = state.entries.filter((entry) => entry.outcome !== "abstained" || entry.cue !== undefined).length
   if (state.olderMissing) return held ? "Some recalls could not be read." : "Recalls could not be read"
   if (state.whole) return undefined
   return held ? `Still loading recalls · ${held} so far` : "Recalls are still loading"
@@ -266,7 +267,7 @@ export function recallHint(state: RecallState) {
 export const foldRecallEvent = (state: RecallState, value: unknown) => foldRecallEvents([value], state)
 
 export const recallVisible = (entry: RecallEntry) =>
-  entry.outcome === "abstained" ? entry.cue !== undefined : entry.items.some((item) => delivered.has(item.stage))
+  entry.outcome === "abstained" ? entry.cue !== undefined : entry.outcome !== "restored" && entry.items.some((item) => delivered.has(item.stage))
 
 const plural = (amount: number, singular: string, many: string) => `${amount} ${amount === 1 ? singular : many}`
 

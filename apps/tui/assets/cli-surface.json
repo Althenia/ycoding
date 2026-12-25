@@ -1281,5 +1281,10 @@
     "method": "sessionInteraction.capabilities",
     "operation": "session.interaction.capabilities",
     "operationID": 4128
+  },
+  {
+    "method": "sessionInteraction.detail",
+    "operation": "session.interaction.detail",
+    "operationID": 4134
   }
 ]

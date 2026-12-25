@@ -25,7 +25,8 @@ pub struct GitSnapshots {
     project_directory: PathBuf,
     directory: PathBuf,
     enabled: bool,
-    repositories: OnceLock<Result<Repositories, SnapshotFailure>>,
+    repositories: OnceLock<Repositories>,
+    discovering: Mutex<()>,
     failed: Mutex<Option<String>>,
 }
 
@@ -52,26 +53,36 @@ impl GitSnapshots {
             directory,
             enabled,
             repositories: OnceLock::new(),
+            discovering: Mutex::new(()),
             failed: Mutex::new(None),
         }
     }
 
     fn repositories(&self, operation: &'static str) -> Result<&Repositories, SnapshotFailure> {
-        self.repositories
-            .get_or_init(|| self.discover())
-            .as_ref()
-            .map_err(|cause| SnapshotFailure {
-                operation,
-                message: cause.message.clone(),
-            })
+        let _discovering = self
+            .discovering
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(found) = self.repositories.get() {
+            return Ok(found);
+        }
+        let found = self.discover().map_err(|cause| SnapshotFailure {
+            operation,
+            message: cause.message,
+        })?;
+        Ok(self.repositories.get_or_init(|| found))
     }
 
     fn discover(&self) -> Result<Repositories, SnapshotFailure> {
-        let source = self
-            .git
-            .discover(&self.project_directory)
-            .map_err(|cause| failure("capture", cause))?
-            .ok_or_else(|| failure("capture", NOT_GIT))?;
+        let discover = |directory: &Path| {
+            self.git
+                .discover(directory)
+                .map_err(|cause| failure("capture", cause))
+        };
+        let source = match discover(&self.project_directory)? {
+            Some(source) => source,
+            None => discover(&self.directory)?.ok_or_else(|| failure("capture", NOT_GIT))?,
+        };
         let worktree =
             fs::canonicalize(&source.worktree).map_err(|cause| failure("capture", cause))?;
         let git_directory = snapshot_directory(&self.data, &self.project_id, &worktree);

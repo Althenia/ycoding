@@ -96,6 +96,7 @@ fn staged_history(client: &ycoding_store::Client) {
                         prompt_cache_key: "stagekey".into(),
                         usage_reported: Some(1),
                         cache_read_reported: Some(1),
+                        cache_write_reported: None,
                         tokens: Document::new(
                             parse_json(r#"{"input":5,"output":2,"reasoning":0,"cache":{"read":3,"write":0}}"#)
                                 .unwrap(),
@@ -636,6 +637,7 @@ fn publication_racing_commits_retries_later_instead_of_failing() {
                     prompt_cache_key: "stagekey".into(),
                     usage_reported: Some(1),
                     cache_read_reported: Some(1),
+                    cache_write_reported: None,
                     tokens: Document::new(
                         parse_json(
                             r#"{"input":5,"output":2,"reasoning":0,"cache":{"read":3,"write":0}}"#,
@@ -772,6 +774,7 @@ fn dashboard_task_rows_report_current_duration_and_owner() {
                         prompt_cache_key: "taskkey".into(),
                         usage_reported: Some(1),
                         cache_read_reported: Some(1),
+                        cache_write_reported: None,
                         tokens: Document::new(
                             parse_json(r#"{"input":5,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}"#)
                                 .unwrap(),

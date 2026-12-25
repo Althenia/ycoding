@@ -94,6 +94,14 @@ async fn response(package: &str) -> ycoding_ai::llm::Response {
         .unwrap()
 }
 
+async fn received_body(request: &Request) -> serde_json::Value {
+    let response = Executor::new(Executor::http_client().unwrap())
+        .generate(request)
+        .await
+        .unwrap();
+    serde_json::from_str(response.text().as_str().unwrap()).unwrap()
+}
+
 fn assert_fake_output(response: &ycoding_ai::llm::Response) {
     assert_eq!(response.text().as_str(), Some("Hello"));
     let call = response
@@ -140,6 +148,41 @@ async fn process_provider_round_trips_text_tool_call_and_usage() {
     .unwrap();
     assert_fake_output(&response(package).await);
     assert_fake_output(&response(package).await);
+    let mut growing = request(package, "ses_tool");
+    growing.messages = vec![ycoding_ai::llm::Message::user("Echo the received body")];
+    growing.system = vec!["Extension procedure".into()];
+    growing.provider_options =
+        Some(parse_json(r#"{"openai":{"promptCacheKey":"extension-fixture"}}"#).unwrap());
+    growing.tools = vec![ycoding_ai::llm::ToolDefinition {
+        name: "lookup".into(),
+        description: "Look up a value".into(),
+        input_schema: parse_json(r#"{"type":"object","properties":{}}"#).unwrap(),
+        output_schema: None,
+        cache: None,
+        metadata: None,
+        native: None,
+    }];
+    let sent = received_body(&growing).await;
+    assert_eq!(sent["prompt_cache_key"], "extension-fixture");
+    assert_eq!(sent["tools"][0]["function"]["name"], "lookup");
+    assert!(sent["messages"].to_string().contains("Extension procedure"));
+    growing
+        .messages
+        .push(ycoding_ai::llm::Message::assistant(vec![
+            ycoding_ai::llm::Part::Text("Noted".into()),
+        ]));
+    growing
+        .messages
+        .push(ycoding_ai::llm::Message::user("Echo the received body"));
+    let next = received_body(&growing).await;
+    for key in ["tools", "prompt_cache_key"] {
+        assert_eq!(sent.get(key), next.get(key), "{key}");
+    }
+    let sent = sent["messages"].as_array().unwrap();
+    let next = next["messages"].as_array().unwrap();
+    assert!(next.len() > sent.len());
+    assert!(next.starts_with(sent));
+    assert_eq!(next[sent.len()]["content"], "Noted");
     assert!(
         provider::find("aisdk:@ai-sdk/openai").is_none(),
         "packages outside the grant stay on their built-in route"

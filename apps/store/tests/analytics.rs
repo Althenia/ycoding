@@ -849,6 +849,8 @@ const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<DeliveryTable>(),
         TableDeclaration::of::<IntentTable>(),
         TableDeclaration::of::<Consent>(),
+        TableDeclaration::of::<ycoding_store::resources::ConsentTable>(),
+        TableDeclaration::of::<ycoding_store::resources::KvTable>(),
     ],
 );
 struct Root(PathBuf);
@@ -1851,7 +1853,7 @@ fn worker_lifecycle_shutdown_fences_a_stalled_rebuild_until_retired() {
         let _ = release.send(());
         bounded
     });
-    let outcome = engine.shutdown();
+    let outcome = engine.shutdown_within(Duration::from_secs(2));
     let busy = matches!(
         Engine::start(store.client(), root.0.join("derived"), SOURCES),
         Err(analytics::Error::Busy)
@@ -3022,7 +3024,7 @@ fn same_revision_republication_recovers_invalidated_custom_presentations() {
         page.projects
             .push(("project".into(), Some(name.into()), "fixture".into()));
         engine.append_usage(&build, page).unwrap();
-        engine.publish_usage(build, versions).unwrap();
+        engine.publish_usage(build).unwrap();
         engine.usage_data().unwrap().unwrap().revision.clone()
     };
     let (events, changes) = mpsc::channel();
@@ -3120,6 +3122,109 @@ fn same_revision_republication_recovers_invalidated_custom_presentations() {
     queued();
     settled();
     assert!(changes.try_recv().is_err());
+}
+
+#[test]
+fn a_prepared_report_stays_readable_after_a_delete_and_not_after_revocation() {
+    use ycoding_store::analytics::{UsageStageFence, UsageStagePage};
+    use ycoding_store::resources::{Consent as Choice, ConsentTable};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = root.store();
+    let engine = root.engine(&store);
+    allow(&store);
+    put(&store, 7, 20);
+    let client = store.client();
+    let snapshot = client.snapshot().unwrap();
+    let versions = UsageStageFence::versions(&snapshot, &[Facts::NAME]).unwrap();
+    let fence = UsageStageFence {
+        delivery: UsageStageFence::capture_delivery(&snapshot, &client)
+            .unwrap()
+            .unwrap(),
+        source_versions: versions.clone(),
+        epoch: std::sync::Arc::new(Mutex::new(0)),
+        expected_epoch: 0,
+        price_epochs: Default::default(),
+    };
+    drop(snapshot);
+    let build = engine.begin_usage(fence).unwrap();
+    engine
+        .append_usage(&build, UsageStagePage::default())
+        .unwrap();
+    engine.publish_usage(build).unwrap();
+    store
+        .submit(|tx| {
+            tx.delete::<Facts>(&7_u64.to_be_bytes())?;
+            analytics::record(
+                tx,
+                Change {
+                    source: Facts::NAME,
+                    identity: 7_u64.to_be_bytes().to_vec(),
+                    delete: true,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(engine.usage_data().unwrap().is_none());
+    let snapshot = client.snapshot().unwrap();
+    assert!(engine.usage_data_latest_in(&snapshot).unwrap().is_some());
+    store
+        .submit(|tx| {
+            ConsentTable::put(
+                tx,
+                &Choice {
+                    id: 1,
+                    enabled: 0,
+                    notice_version: 1,
+                    decided_at: 0,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let snapshot = client.snapshot().unwrap();
+    assert!(engine.usage_data_latest_in(&snapshot).unwrap().is_none());
+}
+
+#[test]
+fn a_mirror_is_not_rebuilt_while_a_telemetry_erasure_is_owed() {
+    use ycoding_store::resources;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = root.store();
+    let engine = root.engine(&store);
+    allow(&store);
+    put(&store, 7, 20);
+    engine.rebuild().unwrap();
+    let pending = || {
+        let state = store
+            .client()
+            .snapshot()
+            .unwrap()
+            .get::<DeliveryTable>(&[])
+            .unwrap()
+            .unwrap();
+        state.purge_all || !state.purges.is_empty()
+    };
+    store
+        .submit(|tx| resources::begin_telemetry_erasure(tx, 0))
+        .unwrap()
+        .wait()
+        .unwrap();
+    engine.purge().unwrap();
+    assert!(pending());
+    store
+        .submit(|tx| resources::remove_kv(tx, &"telemetry.erasure".into()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    engine.purge().unwrap();
+    assert!(!pending());
 }
 
 #[test]

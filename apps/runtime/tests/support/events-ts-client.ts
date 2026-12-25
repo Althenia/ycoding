@@ -49,6 +49,10 @@ let sourceEpoch = ""
 let ready = false
 let failure: Error | undefined
 const wake = () => {
+  if (failure) {
+    for (const entry of pending.values()) entry.reject(failure)
+    pending.clear()
+  }
   for (const listener of listeners) listener()
 }
 const wait = (condition: () => boolean, label: string) =>
@@ -138,6 +142,7 @@ socket.addEventListener("close", () => {
   wake()
 })
 function call(operation: string, requestScope: typeof scope, payload: Uint8Array, subscriptionScope = requestScope) {
+  if (failure) throw failure
   const descriptor = operations.find((item) => item.diagnosticName === operation)!
   const admitted = connection.request(descriptor.operationId, requestScope, payload, payload.byteLength + 512, now())
   handle(admitted.decisions)
@@ -169,7 +174,7 @@ try {
   const cursor = seen(a, "msg_tsgap_1")[0]!.seq!
   emit({ phase: "cursor", cursor })
   emit({ phase: "stalling" })
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8_000)
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000)
   await wait(() => ended.has(a) && ended.has(b), "overflow")
   if (connection.state !== "established" || connection.connectionEpoch !== epoch)
     throw new Error("Overflow closed the connection")

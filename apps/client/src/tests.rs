@@ -1,4 +1,4 @@
-use crate::{Client, Domain, Error, Location, Scope, from_json, to_json, wire};
+use crate::{Client, Domain, Error, Location, Scope, from_json, peer_additions, to_json, wire};
 use compio::time::timeout;
 use compio_ws::tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response};
 use futures_util::{FutureExt, pin_mut};
@@ -3304,4 +3304,62 @@ async fn subscribe_session_log_uses_dedicated_track_and_falls_back_on_legacy_pee
             .unwrap()
             .is_none()
     );
+}
+
+const RELEASED_REQUESTS: &[(&str, &[&str])] = &[
+    ("model.list", &["query"]),
+    ("session.team.shell.list", &[]),
+    ("incident.recent", &["query"]),
+    ("usage.report", &["query"]),
+    ("session.usageReport", &["params", "query"]),
+];
+
+fn request_fields(names: &[&str]) -> Domain {
+    Domain::Object(
+        names
+            .iter()
+            .map(|name| (name.encode_utf16().collect(), wire::object([])))
+            .collect(),
+    )
+}
+
+fn field_names(request: &Domain) -> Vec<String> {
+    let Domain::Object(fields) = request else {
+        panic!("request object")
+    };
+    fields
+        .iter()
+        .map(|(name, _)| String::from_utf16(name).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_peer_on_another_contract_is_sent_only_the_fields_0_4_6_accepts() {
+    for (operation, released) in RELEASED_REQUESTS {
+        for asked in [false, true] {
+            let mut names = released.to_vec();
+            names.extend(asked.then_some("additions"));
+            let mut request = request_fields(&names);
+            peer_additions(operation, &mut request, false);
+            assert_eq!(field_names(&request), *released, "{operation}");
+        }
+    }
+}
+
+#[test]
+fn a_peer_on_this_contract_is_asked_for_the_additions_once() {
+    for (operation, released) in RELEASED_REQUESTS {
+        for asked in [false, true] {
+            let mut names = released.to_vec();
+            names.extend(asked.then_some("additions"));
+            let mut request = request_fields(&names);
+            peer_additions(operation, &mut request, true);
+            let mut expected = released.to_vec();
+            expected.push("additions");
+            assert_eq!(field_names(&request), expected, "{operation}");
+        }
+    }
+    let mut request = request_fields(&["query"]);
+    peer_additions("session.list", &mut request, true);
+    assert_eq!(field_names(&request), ["query"]);
 }

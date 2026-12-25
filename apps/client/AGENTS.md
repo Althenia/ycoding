@@ -19,7 +19,8 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 | `src/endpoint.rs` | Endpoint kinds, registration identity checks, health parsing, digest pinning, MoQ dial |
 | `src/driver.rs` | The connection task: sends, settles, per-subscription/per-track event budgets, dynamic MoQ tracks, and resynchronization |
 | `src/voice.rs` | `Client::start_voice`, `VoiceStream`, paired voice tracks, packet sequencing and playback interruption |
-| `src/interaction.rs` | `Client::subscribe_interaction`, `InteractionTrack`, `InteractionUpdate`: the local `session/<id>/interaction/<generation>` status and preview-frame track; holds no state |
+| `src/interaction.rs` | `Client::subscribe_interaction`, `InteractionTrack`, `InteractionUpdate`: the local `session/<id>/interaction/<generation>` status and preview-frame track; `pill_claims`, `claim_pill`, `pill_claim` name the local client that last opened the floating control |
+| `src/invitation.rs` | Workspace invitation link parsing and the single `/api/auth/invite` request for the terminal and Desktop; link, token and key are never stored or printed |
 | `src/wire.rs` | Operation lookup by descriptor name, request encoding, log, index and event stream plans |
 | `src/executor.rs`, `src/executor/native.rs`, `src/executor/codex.rs` | `Backend`, `NativeExecutor`, and the decoder for the Codex app-server subset |
 | `src/terminal.rs` | PTY info, ticket and control requests |
@@ -32,6 +33,7 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 | `src/atelier.rs` | Bounded tool-result components, local calculation and revision checks for prompt evidence; re-exports Schema's assistant composition decoder |
 | `src/lifecycle.rs`, `src/live_deltas.rs`, `src/recall.rs` | Folds of lifecycle and recall events and the subgroup-independent live delta overlay for rendering |
 | `src/transcript.rs` | Bounded conditional snapshot cache, whole-row/segment validation and cursor-chain revalidation for native clients |
+| `src/history.rs` | `history::read` retrieves a whole conversation for the terminal and Desktop in bounded pages, including shortened messages; a failed read must not produce a partial copy or export |
 | `src/draft_editor.rs`, `src/editor.rs`, `src/editor_socket.rs` | Composer draft files and editor selection (`editor` and `editor_socket` build on Unix only) |
 | `src/tests.rs`, `src/terminal/tests.rs` | In-crate unit tests with a fake peer |
 | `tests/executor_contract.rs`, `tests/executor_native.rs`, `examples/executor_reference.rs` | Executor contract and a reference client |

@@ -260,7 +260,7 @@ describe("TeamView and team-ops views integration", () => {
     const shellHtml = renderToString(() => (
       <ShellOutputView
         shell={shells[0]!}
-        ownerLabel="researcher · Inspect protocol bindings"
+        ownerLabel="researcher · Inspect protocol bindings" sessionName="Ship the release"
         projectName="ycoding"
         machineName="MacBook Pro"
         output={{ loading: false, hasLoaded: true, text: "4 pass", truncated: false }}

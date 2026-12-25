@@ -54,6 +54,8 @@ pub struct FamilyWork {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProjectWork {
     pub families: Vec<FamilyWork>,
+    pub shortened: bool,
+    pub running_partial: bool,
 }
 
 impl ProjectWork {
@@ -75,6 +77,13 @@ impl ProjectWork {
 
     pub fn running_count(&self) -> usize {
         self.running_tasks() + self.running_shells()
+    }
+
+    pub fn running_label(&self) -> String {
+        format!(
+            "{} running",
+            crate::team::count_label(self.running_count(), self.running_partial)
+        )
     }
 
     pub fn total_tasks(&self) -> usize {

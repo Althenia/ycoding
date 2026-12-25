@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
+import os from "node:os"
 import path from "node:path"
 import { firstLinuxVersion, includesLinuxArchive, predatesLinuxRelease, interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, includesDesktopArchive, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout, usesSplitLayout } from "./release-layout"
 
@@ -69,6 +70,7 @@ function desktopFilename(version: string) {
 }
 
 function releaseTargets(version: string): readonly Target[] {
+  if (version === firstLinuxVersion) return ["linux-x64"]
   return usesNativeReleaseLayout(version) ? ["darwin-arm64"] : targets
 }
 
@@ -298,23 +300,182 @@ async function create(target: Target, version: string, directory: string, output
   console.log(`Prepared ${filename(target, version)}`)
 }
 
-async function finalize(version: string, directory: string, output: string) {
-  const expected = releaseArchives(version)
+async function fileDigest(file: string) {
+  const info = await fs.lstat(file)
+  if (!info.isFile()) throw new Error("Invalid release archive file")
+  const hash = createHash("sha256")
+  for await (const chunk of Bun.file(file).stream()) hash.update(chunk)
+  return hash.digest("hex")
+}
+
+export async function publishRelease(
+  version: string,
+  inputs: readonly { name: string; source: string; digest: string }[],
+  output: string,
+  copy: (source: string, target: string) => Promise<void> = fs.copyFile,
+) {
+  await fs.mkdir(output, { recursive: true })
+  if ((await fs.readdir(output)).length !== 0) throw new Error("Release output must be empty")
+  const staging = await fs.mkdtemp(path.join(path.dirname(output), ".release-"))
+  try {
+    for (const input of inputs) {
+      await copy(input.source, path.join(staging, input.name))
+      if (await fileDigest(path.join(staging, input.name)) !== input.digest)
+        throw new Error(`Release input changed while it was published: ${input.name}`)
+    }
+    await Bun.write(path.join(staging, `ycoding-${version}-checksums.txt`), inputs.map((input) => `${input.digest}  ${input.name}\n`).join(""))
+    await fs.chmod(staging, 0o755)
+    await fs.rmdir(output)
+    await fs.rename(staging, output)
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true })
+  }
+}
+
+function onlyKeys(value: object, allowed: readonly string[], name: string) {
+  const unknown = Object.keys(value).find((key) => !allowed.includes(key))
+  if (unknown) throw new Error(`Invalid Linux proof: unknown key ${unknown} in ${name}`)
+}
+
+async function proofFileDigest(folder: string, name: string) {
+  const file = path.join(folder, name)
+  if (!(await Bun.file(file).exists())) throw new Error(`Invalid Linux proof: ${name} is missing beside the proof`)
+  return fileDigest(file)
+}
+
+type RecordedFile = { name?: string; size?: number; sha256?: string }
+type RecordedCheck = { check: string; system: string; mode: string; step?: string; statement?: string; log?: string; result: string }
+type RequiredCheck = { check: string; system: string; mode: string; step: string; journey?: string; journeyProves?: boolean; statement?: string; requires: string[]; readings?: string[]; floor?: string }
+
+const unprovenUnderRosetta = "UNPROVEN full: this bubblewrap cannot run under Rosetta emulation; the command did not run"
+
+async function validateProof(proofFile: string, sourceList: string, version: string, archive: { name: string; size: number; digest: string }) {
+  if (!(await Bun.file(proofFile).exists())) throw new Error("Invalid Linux proof: the proof file is missing")
+  const proof = await Bun.file(proofFile).json() as {
+    version?: string
+    source?: string
+    versions?: string[]
+    archive?: RecordedFile
+    checksums?: RecordedFile
+    fixture?: RecordedFile
+    fixtureChecksums?: RecordedFile
+    checks?: RecordedCheck[]
+  }
+  if (proof.version !== version || JSON.stringify(proof.versions) !== JSON.stringify([`ycoding-tui ${version}`, `ycoding-runtime ${version}`]))
+    throw new Error(`Invalid Linux proof: it is not for version ${version}`)
+  if (proof.source !== await fileDigest(sourceList)) throw new Error("Invalid Linux proof: it is for another source list")
+  if (proof.archive?.name !== archive.name || proof.archive.size !== archive.size || proof.archive.sha256 !== archive.digest)
+    throw new Error("Invalid Linux proof: it is for another Linux archive")
+  onlyKeys(proof, ["version", "source", "versions", "archive", "checksums", "fixture", "fixtureChecksums", "checks"], "the proof")
+  const folder = path.dirname(proofFile)
+  const next = version === firstLinuxVersion ? "0.4.8" : version.replace(/[0-9]+$/, (patch) => String(Number(patch) + 1))
+  const sets = [
+    { packaged: proof.archive, checksums: proof.checksums, directory: `package-${version}`, release: version },
+    { packaged: proof.fixture, checksums: proof.fixtureChecksums, directory: `fixture-${next}`, release: next },
+  ]
+  for (const set of sets) {
+    const files = [
+      { recorded: set.packaged, name: filename("linux-x64", set.release) },
+      { recorded: set.checksums, name: `ycoding-${set.release}-checksums.txt` },
+    ]
+    for (const file of files) {
+      const relative = path.join(set.directory, file.name)
+      const digest = await proofFileDigest(folder, relative)
+      if (!file.recorded || file.recorded.name !== file.name || file.recorded.sha256 !== digest || file.recorded.size !== (await fs.stat(path.join(folder, relative))).size)
+        throw new Error(`Invalid Linux proof: ${file.name} does not match the file beside the proof`)
+      onlyKeys(file.recorded, ["name", "size", "sha256"], file.name)
+    }
+    if (await Bun.file(path.join(folder, set.directory, files[1]!.name)).text() !== `${set.packaged!.sha256}  ${files[0]!.name}\n`)
+      throw new Error(`Invalid Linux proof: ${files[1]!.name} does not list ${files[0]!.name}`)
+  }
+  const required = await Bun.file(path.join(import.meta.dir, "linux/checks.json")).json() as RequiredCheck[]
+  const matched = await Promise.all((proof.checks ?? []).map(async (entry) => {
+    const needed = required.find((item) => item.check === entry.check && item.system === entry.system &&
+      (entry.mode === item.mode || entry.mode === "journey" && item.journeyProves === true))
+    const label = `${entry.check} on ${entry.system} (${entry.mode})`
+    if (!needed) throw new Error(`Invalid Linux proof: unknown check ${label}`)
+    onlyKeys(entry, ["check", "system", "mode", "statement", "step", "log", "result"], label)
+    if (entry.result !== "passed") throw new Error(`Invalid Linux proof: ${label} did not pass`)
+    const step = (entry.mode === "journey" ? needed.journey! : needed.step).replace("{version}", version)
+    if (entry.step !== step || entry.statement !== needed.statement) throw new Error(`Invalid Linux proof: ${label} does not name its own step and statement`)
+    if (entry.log !== await proofFileDigest(folder, `${step}.log`)) throw new Error(`Invalid Linux proof: the log of ${step} is not the one the proof names`)
+    const lines = (await Bun.file(path.join(folder, `${step}.log`)).text()).split("\n")
+    if (needed.check === "suite") await (await import("./linux/suite-proof")).validateSuite(folder, sourceList, proof.source!, step, needed)
+    const failed = needed.check === "suite" ? undefined : lines.find((line) => line.includes("FAILED"))
+    if (failed) throw new Error(`Invalid Linux proof: the log of ${step} contains "${failed}"`)
+    const emulated = required.some((item) => item.journey?.replace("{version}", version) === step &&
+      proof.checks!.some((other) => other.check === item.check && other.system === item.system && other.mode === "qemu"))
+    const open = lines.find((line) => line.startsWith("UNPROVEN ") && !(emulated && line === unprovenUnderRosetta))
+    if (open) throw new Error(`Invalid Linux proof: the log of ${step} leaves "${open}" open`)
+    for (const program of needed.readings ?? []) {
+      const prefix = `${program} needs glibc `
+      const found = lines.filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length))
+      if (found.length !== 1 || !/^[0-9]+(\.[0-9]+)+$/.test(found[0]!))
+        throw new Error(`Invalid Linux proof: the log of ${step} needs one readable glibc reading of ${program}, found ${found.length}`)
+      if (found[0]!.localeCompare(needed.floor!, "en", { numeric: true }) > 0)
+        throw new Error(`Invalid Linux proof: ${program} needs glibc ${found[0]}, newer than ${needed.floor}`)
+    }
+    const absent = needed.requires.map((line) => line.replaceAll("{version}", version)).find((line) => !lines.includes(line))
+    if (absent) throw new Error(`Invalid Linux proof: the log of ${step} has no line "${absent}"`)
+    if (entry.mode === "qemu") {
+      const receipt = Bun.file(path.join(folder, "done", `${step}.json`))
+      const current = { step, system: needed.system, mode: needed.mode, source: proof.source, version, next, log: entry.log, archive: proof.archive!.sha256, fixture: proof.fixture!.sha256 }
+      if (!(await receipt.exists()) || !Bun.deepEquals(await receipt.json(), current))
+        throw new Error(`Invalid Linux proof: ${label} has no current receipt`)
+    }
+    return needed
+  }))
+  const missing = required.find((needed) => !matched.includes(needed))
+  if (missing) throw new Error(`Invalid Linux proof: ${missing.check} on ${missing.system} (${missing.mode}) did not pass`)
+  if (new Set(matched).size !== matched.length) throw new Error("Invalid Linux proof: a check is listed twice")
+}
+
+async function validateLinuxPrograms(archive: string, version: string) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-linux-programs-"))
+  try {
+    run(["tar", "-xzf", archive, "-C", directory, "ycoding-native", runtimeExecutable, interactionChromeHostExecutable])
+    for (const name of ["ycoding-native", runtimeExecutable, interactionChromeHostExecutable]) {
+      const bytes = Buffer.from(await Bun.file(path.join(directory, name)).arrayBuffer())
+      if (bytes.length < 20 || bytes.toString("latin1", 0, 6) !== "\x7fELF\x02\x01" || bytes.readUInt16LE(18) !== 0x3e)
+        throw new Error(`Invalid Linux release program: ${name} is not an x86-64 ELF`)
+      if (bytes.includes(`${version}-local`)) throw new Error(`Invalid Linux release program: ${name} is a local build`)
+      const exact = new RegExp(`(?<![0-9])(?<![0-9]\\.)${version.replace(/[.+]/g, "\\$&")}(?![0-9])(?!\\.[0-9])(?![-+][0-9A-Za-z])`)
+      if (name !== interactionChromeHostExecutable && !exact.test(bytes.toString("latin1")))
+        throw new Error(`Invalid Linux release program: ${name} does not carry version ${version}`)
+    }
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+}
+
+async function finalize(version: string, directory: string, output: string, linux?: { proof: string; sourceList: string }) {
+  const linuxArchive = filename("linux-x64", version)
+  const expected = [...releaseArchives(version), ...(linux && version !== firstLinuxVersion ? [linuxArchive] : [])]
   if (JSON.stringify((await fs.readdir(directory)).sort()) !== JSON.stringify([...expected].sort()))
     throw new Error(`Expected exactly ${expected.length} release archives for ${version}`)
   await fs.mkdir(output, { recursive: true })
   if ((await fs.readdir(output)).length !== 0) throw new Error("Release output must be empty")
+  const inputs = await Promise.all([
+    ...expected.map((name) => ({ name, source: path.join(directory, name) })),
+    ...["LICENSE", "NOTICE"].map((name) => ({ name, source: path.join(import.meta.dir, "..", name) })),
+  ].map(async (input) => ({ ...input, digest: await fileDigest(input.source) })))
   for (const target of releaseTargets(version)) await validateArchive(path.join(directory, filename(target, version)), target, version)
   if (includesDesktopArchive(version)) {
     const desktopDigest = await validateDesktopArchive(path.join(directory, desktopFilename(version)), version)
     if (usesSplitLayout(version) && await archiveDigest(["tar", "-xOzf", path.join(directory, filename("darwin-arm64", version)), runtimeExecutable]) !== desktopDigest)
       throw new Error("CLI and Desktop runtime digests do not match")
   }
-  for (const name of expected) await fs.copyFile(path.join(directory, name), path.join(output, name))
-  for (const name of ["LICENSE", "NOTICE"]) await fs.copyFile(path.join(import.meta.dir, "..", name), path.join(output, name))
-  const checksums = await Promise.all([...expected, "LICENSE", "NOTICE"].map(async (name) => `${createHash("sha256").update(new Uint8Array(await Bun.file(path.join(output, name)).arrayBuffer())).digest("hex")}  ${name}\n`))
-  await Bun.write(path.join(output, `ycoding-${version}-checksums.txt`), checksums.join(""))
-  console.log(`Validated ${expected.length} release archives and all ${checksums.length} asset checksums`)
+  if (linux && version !== firstLinuxVersion) await validateArchive(path.join(directory, linuxArchive), "linux-x64", version)
+  if (linux || version === firstLinuxVersion) await validateLinuxPrograms(path.join(directory, linuxArchive), version)
+  if (linux) {
+    await validateProof(linux.proof, linux.sourceList, version, {
+      name: linuxArchive,
+      size: (await fs.stat(path.join(directory, linuxArchive))).size,
+      digest: inputs.find((input) => input.name === linuxArchive)!.digest,
+    })
+  }
+  await publishRelease(version, inputs, output)
+  console.log(`Validated ${expected.length} release archives and all ${inputs.length} asset checksums`)
 }
 
 if (import.meta.main) await main()
@@ -329,12 +490,13 @@ async function main() {
     if (target === "linux-x64" && predatesLinuxRelease(version))
       throw new Error(`YCoding ${version} has no Linux build. Linux x64 releases start at ${firstLinuxVersion}`)
     if (!releaseTargets(version).includes(target) && !(target === "linux-x64" && includesLinuxArchive(version)))
-      throw new Error(`YCoding ${version} release archives are Apple Silicon only`)
+      throw new Error(version === firstLinuxVersion ? `YCoding ${version} release archives are Linux x64 only` : `YCoding ${version} release archives are Apple Silicon only`)
     if (args[0] === "executable") console.log(archiveExecutable(target, version))
     else await create(target, version, path.resolve(args[3]!), path.resolve(args[4]!))
     return
   }
   if (args[0] === "create-desktop" && args.length === 4) {
+    if (version === firstLinuxVersion) throw new Error(`YCoding ${version} release archives are Linux x64 only`)
     await createDesktop(version, path.resolve(args[2]!), path.resolve(args[3]!))
     return
   }
@@ -342,5 +504,10 @@ async function main() {
     await finalize(version, path.resolve(args[2]!), path.resolve(args[3]!))
     return
   }
-  throw new Error("Use executable <target> <version>, create <target> <version> <source> <output>, create-desktop <version> <application> <output> or finalize <version> <source> <output>")
+  if (args[0] === "finalize-joint" && args.length === 6) {
+    if (!includesLinuxArchive(version)) throw new Error(`YCoding ${version} has no joint release. Linux x64 releases start at ${firstLinuxVersion}`)
+    await finalize(version, path.resolve(args[2]!), path.resolve(args[3]!), { proof: path.resolve(args[4]!), sourceList: path.resolve(args[5]!) })
+    return
+  }
+  throw new Error("Use executable <target> <version>, create <target> <version> <source> <output>, create-desktop <version> <application> <output>, finalize <version> <source> <output> or finalize-joint <version> <source> <output> <proof file> <source list>")
 }

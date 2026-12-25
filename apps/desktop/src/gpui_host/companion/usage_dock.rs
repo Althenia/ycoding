@@ -227,6 +227,14 @@ fn quota_details(quota: &QuotaProvider, lines: &[String]) -> String {
     details.join(" · ")
 }
 
+fn quota_status_label(percent: Option<f64>, status: Option<&str>) -> String {
+    match (percent, status) {
+        (Some(used), _) => format!("{:.0}% left", (100.0 - used).clamp(0.0, 100.0)),
+        (None, None | Some("unsupported")) => "Provider sent no percentage".to_owned(),
+        (None, Some(status)) => status.to_owned(),
+    }
+}
+
 fn quota_provider_key(label: &str, quota: &QuotaProvider) -> String {
     match quota.account.as_deref() {
         Some(account) => format!("{label}::{account}"),
@@ -766,6 +774,9 @@ pub(super) fn render(
                             )
                             .debug_selector(|| "usage-dock-quotas-toggle".into())
                             .aria_expanded(dock.quotas_open)
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .h(px(24.))
                             .px_2()
                             .py_0()
@@ -787,6 +798,9 @@ pub(super) fn render(
                                     Rc::new(move || on_action(DockAction::Refresh))
                                 },
                             )
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .h(px(24.))
                             .px_2()
                             .py_0()
@@ -813,16 +827,7 @@ pub(super) fn render(
             let open = dock.provider_open(&key);
             let primary = quota.windows.first();
             let percent = primary.and_then(|window| window.percent);
-            let status_label = percent.map_or_else(
-                || {
-                    quota
-                        .status
-                        .as_deref()
-                        .unwrap_or("No quota status")
-                        .to_owned()
-                },
-                |used| format!("{:.0}% left", (100.0 - used).clamp(0.0, 100.0)),
-            );
+            let status_label = quota_status_label(percent, quota.status.as_deref());
             let fill_color = match percent.map(QuotaSeverity::for_percent) {
                 Some(QuotaSeverity::Danger) => palette.danger_graphic,
                 Some(QuotaSeverity::Warning) => palette.warning_graphic,
@@ -888,7 +893,7 @@ pub(super) fn render(
                             id.clone(),
                             summary,
                             format!("{} quota details", safe_text(&row.label)),
-                            Some(open),
+                            None,
                             Rc::new(move || {
                                 on_toggle(DockAction::ToggleQuotaProvider(toggle_key.clone()))
                             }),
@@ -1170,6 +1175,9 @@ pub(super) fn render(
                                 Rc::new(move || on_action(DockAction::Refresh)),
                             )
                             .debug_selector(|| "usage-dock-refresh".into())
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .h(px(24.))
                             .px_2()
                             .py_0()
@@ -1598,6 +1606,28 @@ mod tests {
             gap <= px(10.),
             "compact v3 density between total and chart frame should be <= 10px, got {:?}",
             gap
+        );
+    }
+}
+
+#[cfg(test)]
+mod quota_status_tests {
+    use super::quota_status_label;
+
+    #[test]
+    fn a_provider_without_a_quota_window_names_the_missing_percentage() {
+        assert_eq!(
+            quota_status_label(None, Some("unsupported")),
+            "Provider sent no percentage"
+        );
+        assert_eq!(
+            quota_status_label(None, None),
+            "Provider sent no percentage"
+        );
+        assert_eq!(quota_status_label(None, Some("error")), "error");
+        assert_eq!(
+            quota_status_label(Some(27.0), Some("unsupported")),
+            "73% left"
         );
     }
 }

@@ -731,6 +731,7 @@ mod tests {
             mcp: None,
             external: None,
             cancelled: Arc::new(AtomicBool::new(true)),
+            older_peer: false,
         };
 
         let cold = resolve(

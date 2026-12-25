@@ -18,6 +18,8 @@ fn id(value: &str) -> session::Id {
 }
 fn tool(f: &ToolFixture) -> Goal {
     Goal {
+        jobs: Default::default(),
+        active: std::sync::Arc::new(Vec::new),
         autonomy: autonomy::Service::new(f.authority.store.client()),
         sessions: store::Service::new(f.authority.store.client()),
         policy: f.policy.clone(),
@@ -1341,5 +1343,40 @@ async fn current_controls_recheck_metadata_and_goal_after_authorization() {
         value["archivedAt"].as_f64(),
         Some(archived.time.archived.unwrap().epoch_millis() as f64)
     );
+    f.cleanup();
+}
+
+#[compio::test]
+async fn completing_while_a_family_shell_runs_is_refused_without_a_charge() {
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    tool.autonomy
+        .set_goal(&id("ses_tool"), autonomy::Goal::new("Ship it", None, None))
+        .await
+        .unwrap();
+    let (finish, finished) = futures_channel::oneshot::channel::<()>();
+    tool.jobs
+        .start(ycoding_core::job::StartInput {
+            id: None,
+            kind: "shell".into(),
+            title: None,
+            metadata: serde_json::json!({"sessionID": "ses_tool"})
+                .as_object()
+                .cloned(),
+            run: Box::pin(async move {
+                let _ = finished.await;
+                Ok(String::new())
+            }),
+        })
+        .unwrap();
+    for _ in 0..2 {
+        let message =
+            error(call(&tool, "ses_tool", serde_json::json!({"action":"complete"})).await);
+        assert!(message.contains("background shell in this Session family is still running"));
+    }
+    let goal = tool.autonomy.get(&id("ses_tool")).unwrap().goal.unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(goal.no_progress, 0);
+    drop(finish);
     f.cleanup();
 }

@@ -589,3 +589,10 @@ describe("screen index components", () => {
     ])
   })
 })
+
+test("the MCP app opens as a Files & results page, not as a dialog", async () => {
+  const source = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
+  expect(source).toContain('if (screen === 100) return { screen: 100, group: "Files & results" }')
+  expect(source).toContain("<Show when={spec().screen === 100}>")
+  expect(source).not.toContain('<Modal label="MCP app"')
+})

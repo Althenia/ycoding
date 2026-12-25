@@ -95,32 +95,44 @@ export function SwarmBoard(props: { readonly view: () => SwarmBoardView; readonl
     for (const task of props.view().tasks) grouped[swarmTaskLane(task.state)].push(task)
     return grouped
   })
+  const owned = (id: string) => props.view().tasks.find((task) => task.ownerID === id)?.title
   return <div class="swarm-board">
-    <BoardSection label="Hierarchy" count={participants().length}><SwarmHierarchy members={participants} blocked={() => props.view().blocked ?? []} onOpenSession={props.onOpenSession} /></BoardSection>
-    <BoardSection label="Tasks" count={props.view().tasks.length}><Show when={props.view().tasks.length > 0} fallback={<p>No tasks reported.</p>}><div class="swarm-board__lanes"><For each={swarmLaneDefs}>{(lane) => {
+    <div class="swarm-board__lanes"><For each={swarmLaneDefs}>{(lane) => {
       const laneTasks = () => tasksByLane()[lane.id]
       return <details class="swarm-board__lane" data-lane={lane.id} open>
         <summary class="swarm-board__lane-summary">{lane.label} · {laneTasks().length}</summary>
         <Show when={laneTasks().length > 0} fallback={<p class="swarm-board__meta">No tasks in this lane.</p>}>
           <ul class="swarm-board__list"><For each={laneTasks().map((task) => task.id)}>{(id) => {
             const task = () => laneTasks().find((entry) => entry.id === id)!
-            return <li class="swarm-board__item" data-task-id={id} data-owner-id={task().ownerID} data-task-session-id={task().sessionID}>
-              <div class="swarm-board__row"><strong>{task().title}</strong><span class="swarm-board__state">{task().state}</span></div>
-              <p>Owner: {label(task().ownerID)} · Session {task().ownerID}</p>
-              <p>Task Session: {label(task().sessionID)} · {task().sessionID}</p>
-              <p>Dependencies: {task().dependencies.length ? task().dependencies.map((dependency) => props.view().tasks.find((entry) => entry.id === dependency)?.title ?? dependency).join(", ") : "Independent"}</p>
-              <Show when={task().result}>{(result) => <p>Result: {result().summary ?? "No summary reported"}<Show when={result().messageID}> · Message {result().messageID}</Show></p>}</Show>
-              <div class="swarm-board__actions">
-                <button type="button" class="button button--ghost button--small" aria-label={`Open owner ${label(task().ownerID)}`} onClick={() => props.onOpenSession(task().ownerID)}>Open owner</button>
-                <button type="button" class="button button--secondary button--small" aria-label={`Open session ${label(task().sessionID)}`} onClick={() => props.onOpenSession(task().sessionID)}>Open session</button>
-              </div>
+            return <li data-task-id={id} data-owner-id={task().ownerID} data-task-session-id={task().sessionID}>
+              <button type="button" class="swarm-board__card" aria-label={`Open session ${label(task().sessionID)}`} onClick={() => props.onOpenSession(task().sessionID)}>
+                <strong>{task().title}</strong><span>{label(task().ownerID)}</span>
+              </button>
             </li>
           }}</For></ul>
         </Show>
       </details>
-    }}</For></div></Show></BoardSection>
-    <BoardSection label="Owners" count={participants().length}><Show when={participants().length > 0} fallback={<p>No owners reported.</p>}><ul class="swarm-board__list"><For each={participants()}>{(member) => <li class="swarm-board__item" data-owner-session-id={member.id}><div class="swarm-board__row"><strong>{member.title}</strong><span class="swarm-board__state">{swarmStateLabel(member)}</span></div><p>{member.role === "master" ? "Master" : member.role} · Session {member.id}</p><Show when={member.state !== "blocked"}><div class="swarm-board__actions"><button type="button" class="button button--ghost button--small" aria-label={`Open owner ${member.title}`} onClick={() => props.onOpenSession(member.id)}>Open</button></div></Show></li>}</For></ul></Show></BoardSection>
+    }}</For></div>
+    <h3>Owners</h3>
+    <Show when={participants().length > 0} fallback={<p>No owners reported.</p>}><ul class="swarm-board__owners"><For each={participants().filter((member) => member.role !== "master" || participants().length === 1)}>{(member) =>
+      <li data-owner-session-id={member.id}>
+        <button type="button" class="swarm-board__owner" disabled={member.state === "blocked"} aria-label={`Open owner ${member.title}`} onClick={() => props.onOpenSession(member.id)}>
+          <Icon name="cpu" size={16} /><span><strong>{member.title}</strong><small>{owned(member.id) ?? swarmStateLabel(member)}</small></span><Icon name="chevron-right" size={16} />
+        </button>
+      </li>
+    }</For></ul></Show>
+    <details class="preferences__more swarm-board__more"><summary>More<Show when={props.view().reviews.length > 0}> · {props.view().reviews.length} waiting</Show></summary>
+    <BoardSection label="Hierarchy" count={participants().length}><SwarmHierarchy members={participants} blocked={() => props.view().blocked ?? []} onOpenSession={props.onOpenSession} /></BoardSection>
+    <BoardSection label="Task details" count={props.view().tasks.length}><ul class="swarm-board__list"><For each={props.view().tasks}>{(task) => <li class="swarm-board__item">
+      <div class="swarm-board__row"><strong>{task.title}</strong><span class="swarm-board__state">{task.state}</span></div>
+      <p>Owner: {label(task.ownerID)} · Session {task.ownerID}</p>
+      <p>Task Session: {label(task.sessionID)} · {task.sessionID}</p>
+      <p>Dependencies: {task.dependencies.length ? task.dependencies.map((dependency) => props.view().tasks.find((entry) => entry.id === dependency)?.title ?? dependency).join(", ") : "Independent"}</p>
+      <Show when={task.result}>{(result) => <p>Result: {result().summary ?? "No summary reported"}<Show when={result().messageID}> · Message {result().messageID}</Show></p>}</Show>
+      <div class="swarm-board__actions"><button type="button" class="button button--ghost button--small" aria-label={`Open owner ${label(task.ownerID)}`} onClick={() => props.onOpenSession(task.ownerID)}>Open owner</button></div>
+    </li>}</For></ul></BoardSection>
     <BoardSection label="Handoffs" count={props.view().handoffs.length}><Show when={props.view().handoffs.length > 0} fallback={<p>No handoffs reported.</p>}><ul class="swarm-board__list"><For each={props.view().handoffs}>{(handoff) => <li class="swarm-board__item"><strong>{label(handoff.sessionID)}</strong><p>From: {handoff.fromID ? label(handoff.fromID) : "Not recorded"} · To: {handoff.toID ? label(handoff.toID) : "Not recorded"}</p><p>{handoff.time}</p></li>}</For></ul></Show></BoardSection>
     <BoardSection label="Reviews" count={props.view().reviews.length}><Show when={props.view().reviews.length > 0} fallback={<p>Nothing waiting on you.</p>}><ul class="swarm-board__list"><For each={props.view().reviews}>{(review) => <li class="swarm-board__item"><div class="swarm-board__row"><strong>{review.request.kind}</strong><span class="swarm-board__state">Pending</span></div><p>{review.request.summary}</p><p>Reported by: {label(review.sessionID)} · {review.sessionID}</p><Show when={review.request.requestSessionID} fallback={<p>The requesting Session was not recorded.</p>}>{(target) => <button type="button" class="button button--ghost button--icon" aria-label="Open request Session" data-tooltip="Open request Session" onClick={() => props.onOpenSession(target())}><Icon name="external" size={16} /></button>}</Show></li>}</For></ul></Show></BoardSection>
+    </details>
   </div>
 }

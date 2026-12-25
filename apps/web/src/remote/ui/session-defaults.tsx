@@ -34,12 +34,12 @@ export function SessionDefaultSwitches() {
   }
   return <div class="session-defaults">
     <div class="session-defaults__row">
-      <span><strong>Autonomy</strong><Show when={defaults() !== undefined}><small>Continue working between steps.</small></Show><small id={autonomyID} classList={{ "visually-hidden": defaults() !== undefined }}>{autonomyWord()}</small></span>
+      <span><strong>Autonomy</strong><Show when={defaults() !== undefined}><small>Continue working between steps.</small></Show><small id={autonomyID} class="session-defaults__mode">{autonomyWord()}</small></span>
       <SwitchControl label="Autonomy" describedBy={autonomyID} checked={defaults() !== undefined && autonomyDefaultOn(shown())} disabled={locked()}
         onToggle={() => change.mutate(autonomyDefaultsChange(!autonomyDefaultOn(shown())))} />
     </div>
     <div class="session-defaults__row">
-      <span><strong>Sandbox</strong><Show when={defaults()?.execution !== undefined}><small>Isolate commands from the host.</small></Show><small id={sandboxID} classList={{ "visually-hidden": defaults()?.execution !== undefined }}>{sandboxWord()}</small></span>
+      <span><strong>Sandbox</strong><Show when={defaults()?.execution !== undefined}><small>Isolate commands from the host.</small></Show><small id={sandboxID} class="session-defaults__mode">{sandboxWord()}</small></span>
       <SwitchControl label="Sandbox" describedBy={sandboxID} checked={defaults() !== undefined && shown().execution === "sandboxed"} disabled={locked() || !defaults()?.execution}
         onToggle={() => change.mutate({ execution: shown().execution === "sandboxed" ? "full_access" : "sandboxed" })} />
     </div>

@@ -94,9 +94,11 @@ impl Examples {
         let mut lines = vec![row(width, chips), row(width, Vec::new())];
         if let Some(demo) = &self.demo {
             let rows = height.saturating_sub(8).clamp(4, DEMO_ROWS);
-            let frame = crate::view::frame(demo, (width, DEMO_ROWS));
-            let skip = frame.lines.len().saturating_sub(rows);
-            lines.extend(frame.lines.into_iter().skip(skip));
+            let mut body = crate::view::frame(demo, (width, DEMO_ROWS)).lines;
+            let chrome = crate::atelier::bar_rows(DEMO_ROWS);
+            body.truncate(body.len().saturating_sub(chrome));
+            let skip = body.len().saturating_sub(rows).max(chrome.min(body.len()));
+            lines.extend(body.into_iter().skip(skip));
         }
         lines
     }
@@ -186,6 +188,21 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn the_composer_example_draws_no_header_or_status_bar_of_its_own() {
+        let text = shown(&Examples::new(Kind::Composer), &app());
+        assert!(text.contains("Message YCoding"), "{text}");
+        for chrome in ["commands", "Sandboxed", "BOARD"] {
+            assert!(!text.contains(chrome), "{chrome}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_composer_example_leaves_out_the_session_header() {
+        let text = shown(&Examples::new(Kind::Composer), &app());
+        assert!(!text.contains("Loading session"), "{text}");
     }
 
     #[test]

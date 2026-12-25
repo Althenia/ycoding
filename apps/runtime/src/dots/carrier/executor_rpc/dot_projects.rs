@@ -1005,6 +1005,7 @@ pub(super) async fn create_root_session(
         },
         request_id: request_id.to_owned(),
         remote: false,
+        older_peer: false,
         mcp: None,
         external: external.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),

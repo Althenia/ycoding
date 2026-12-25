@@ -184,7 +184,8 @@ impl RenderOnce for Page {
                     .filter(|_| state.project_home.catalog_error.is_none())
                     .is_some_and(|rev| {
                         state.project_board.as_ref().is_some_and(|board| {
-                            board.target.revision == rev
+                            board.open
+                                && board.target.revision == rev
                                 && board.target.group_id == selected.id
                                 && board.target.group_revision == selected.revision
                         })
@@ -426,6 +427,30 @@ impl RenderOnce for Page {
                             .connection
                             .revision()
                             .filter(|current| *current == revision && !state.project_busy);
+                        if screen == ProjectScreenTarget::Home && change.is_some() {
+                            let target = ProjectBoardTarget {
+                                revision,
+                                group_id: project.id.clone(),
+                                group_revision: project.revision,
+                            };
+                            let asked = window.use_keyed_state(
+                                SharedString::from(format!(
+                                    "project-home-board-{}-{revision}-{}",
+                                    project.id, project.revision
+                                )),
+                                cx,
+                                |_, _| false,
+                            );
+                            if !*asked.read(cx)
+                                && state
+                                    .project_board
+                                    .as_ref()
+                                    .is_none_or(|board| board.target != target)
+                            {
+                                asked.update(cx, |asked, _| *asked = true);
+                                submit(Intent::ReadProjectBoard(target));
+                            }
+                        }
                         let adding = window.use_keyed_state(
                             SharedString::from(format!("project-v3-adding-{}", project.id)),
                             cx,
@@ -1093,7 +1118,7 @@ fn detail(
         state
             .project_board
             .as_ref()
-            .filter(|board| &board.target == target)
+            .filter(|board| board.open && &board.target == target)
     });
     let name = crate::view::safe_text(&project.name);
     let roster =
@@ -1337,7 +1362,7 @@ fn detail(
     let running_badge = work_read.and_then(|read| {
         let selector = format!("project-running-count-{}", project.id);
         if let Some(work) = &read.work.value {
-            let label = format!("{} running", work.running_count());
+            let label = work.running_label();
             Some(
                 div()
                     .id(selector.clone())

@@ -241,11 +241,6 @@ fn source_versions(snapshot: &Snapshot) -> Result<ycoding_store::Versions, Error
 }
 
 impl Index {
-    pub(super) fn current(&self, client: &Client) -> bool {
-        self.versions
-            .as_ref()
-            .is_none_or(|versions| client.versions_current(versions))
-    }
     fn rank(
         &self,
         client: &ycoding_store::WeakClient,

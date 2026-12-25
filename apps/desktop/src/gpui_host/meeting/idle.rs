@@ -228,7 +228,7 @@ pub(super) fn render_segment_row(
                         .text_size(px(15.))
                         .line_height(px(23.))
                         .text_color(rgb(p.ink))
-                        .child(segment.text.clone()),
+                        .child(meeting_words(segment.text.clone())),
                 ),
         )
 }
@@ -311,8 +311,12 @@ pub(super) fn render_note_card(
                 .text_size(px(14.))
                 .line_height(px(21.))
                 .text_color(rgb(p.ink))
-                .child(item.text.clone()),
+                .child(meeting_words(item.text.clone())),
         )
+}
+
+pub(super) fn meeting_words(text: String) -> Stateful<Div> {
+    crate::gpui_view::says(div().min_w_0().whitespace_normal(), Role::Label, text)
 }
 
 fn page_head(heading: impl Into<gpui::SharedString>, right: Div, p: ShellPalette) -> Stateful<Div> {
@@ -1202,7 +1206,7 @@ pub(super) fn answer_excerpt(seg: &Segment, controls: &Controls<'_>) -> Div {
                 .text_size(px(14.))
                 .line_height(px(20.))
                 .text_color(rgb(p.ink))
-                .child(seg.text.clone()),
+                .child(meeting_words(seg.text.clone())),
         )
 }
 
@@ -1930,7 +1934,7 @@ pub(super) fn render_empty_idle(data: &IdleData<'_>, controls: &Controls<'_>) ->
                         .text_size(px(14.))
                         .line_height(px(21.))
                         .text_color(rgb(p.ink))
-                        .child(summary.to_owned()),
+                        .child(meeting_words(summary.to_owned())),
                 );
             }
             if let Some(plan) = notes.plan.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1947,7 +1951,7 @@ pub(super) fn render_empty_idle(data: &IdleData<'_>, controls: &Controls<'_>) ->
                         format!("{} · {}", segment.source_label(), segment.stamp()),
                         p,
                     ))
-                    .child(segment.text.clone());
+                    .child(meeting_words(segment.text.clone()));
             }
             box_div
         });
@@ -1979,43 +1983,44 @@ pub(super) fn render_empty_idle(data: &IdleData<'_>, controls: &Controls<'_>) ->
                 ),
         )
         .child(
-            div()
-                .id("meeting-empty-band")
-                .debug_selector(|| "meeting-empty-band".into())
-                .scene_probe("meeting-empty-band")
-                .flex()
-                .flex_col()
-                .items_start()
-                .justify_center()
-                .min_h(px(154.))
-                .gap(px(10.))
-                .p(px(24.))
-                .rounded(px(18.))
-                .border_1()
-                .border_color(rgb(p.divider))
-                .bg(rgb(p.sheet))
-                .child(visuals::section_kicker(band_kicker, p).text_color(rgb(p.accent_graphic)))
-                .child(
-                    div()
-                        .text_size(px(30.))
-                        .line_height(px(35.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.ink))
-                        .child(if speech {
-                            "Speech captured"
-                        } else if unavailable {
-                            "Transcript unavailable"
-                        } else {
-                            "No speech detected"
-                        }),
-                )
-                .child(
-                    div()
-                        .id("meeting-empty-capture-meta")
-                        .debug_selector(|| "meeting-empty-capture-meta".into())
-                        .scene_probe("meeting-empty-capture-meta")
-                        .child(caption(capture_meta, p)),
-                ),
+            crate::gpui_host::atelier::empty::scenery_frame(
+                div()
+                    .id("meeting-empty-band")
+                    .debug_selector(|| "meeting-empty-band".into())
+                    .scene_probe("meeting-empty-band"),
+                776.,
+                p,
+            )
+            .flex()
+            .flex_col()
+            .items_start()
+            .justify_center()
+            .min_h(px(154.))
+            .gap(px(10.))
+            .p(px(24.))
+            .rounded(px(18.))
+            .child(visuals::section_kicker(band_kicker, p).text_color(rgb(p.accent_graphic)))
+            .child(
+                div()
+                    .text_size(px(30.))
+                    .line_height(px(35.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.ink))
+                    .child(if speech {
+                        "Speech captured"
+                    } else if unavailable {
+                        "Transcript unavailable"
+                    } else {
+                        "No speech detected"
+                    }),
+            )
+            .child(
+                div()
+                    .id("meeting-empty-capture-meta")
+                    .debug_selector(|| "meeting-empty-capture-meta".into())
+                    .scene_probe("meeting-empty-capture-meta")
+                    .child(caption(capture_meta, p)),
+            ),
         )
         .child(
             div()
@@ -2133,5 +2138,22 @@ mod rename_tests {
             )))
         ));
         assert!(rx.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+    use crate::gpui_view::spoken_log;
+
+    #[test]
+    fn meeting_text_is_heard_as_shown() {
+        spoken_log::take();
+        let _line = meeting_words("We decided to ship on Friday".into());
+        let _translation = meeting_words("สวัสดี".into());
+        assert_eq!(
+            spoken_log::names(),
+            ["We decided to ship on Friday", "สวัสดี"]
+        );
     }
 }

@@ -1078,13 +1078,18 @@ impl ReviewStore {
 
     fn request_workspace(&mut self, id: usize) {
         self.pending_workspace =
-            matches!(id, 7..=12 | 39 | 73..=76 | 78..=80 | 82..=86).then_some(id);
+            matches!(id, 7..=12 | 34..=39 | 44 | 73..=76 | 78..=80 | 82..=86 | 94).then_some(id);
     }
 
     pub(super) fn take_workspace(&mut self, state: &crate::ui::State) -> Option<usize> {
         use crate::ui::Read;
         match (self.pending_workspace?, state.page) {
-            (73..=76 | 78..=80, Page::Chat) => self.pending_workspace.take(),
+            (34..=38 | 44 | 73..=76 | 78..=80, Page::Chat) => self.pending_workspace.take(),
+            (super::decision_history::SCREEN_ID, Page::Chat)
+                if crate::companion::Owner::current(state).is_some() =>
+            {
+                self.pending_workspace.take()
+            }
             (7 | 82, Page::Projects) => self.pending_workspace.take(),
             (83..=86, Page::Projects) if !matches!(state.projects, Read::Loading) => {
                 self.pending_workspace.take()
@@ -1262,6 +1267,19 @@ impl Desktop {
             self.reset_service_form();
             self.system_opener = None;
         }
+        if page_without_session(id, self.state.chat.selected_session.as_deref()).is_some() {
+            self.companion.page = None;
+            self.files_panel.active = None;
+            if self.state.page != Page::Chat {
+                self.dispatch(Intent::Show(Page::Chat));
+            }
+            self.decision_history = None;
+            self.pane = Pane::Transcript;
+            self.screen_index.decision = Some(id);
+            self.screen_index.sidebar = None;
+            cx.notify();
+            return;
+        }
         if id == 116 && self.taken_over() {
             self.access_card = None;
             self.open_screen(id, window, cx);
@@ -1292,6 +1310,7 @@ impl Desktop {
         }
         if let Some(screen) = file_destination(id) {
             self.open_files_screen(screen, id == 22, window, cx);
+            self.screen_index.sidebar = (96..=100).contains(&id).then_some(id);
             cx.notify();
             return;
         }
@@ -1355,18 +1374,16 @@ impl Desktop {
             }
             34..=38 | 44 => {
                 if self.state.page != Page::Chat {
+                    self.screen_index.request_workspace(id);
                     self.dispatch(Intent::Show(Page::Chat));
+                    self.set_atelier_view(crate::atelier::View::Focus);
+                } else {
+                    self.set_atelier_view(crate::atelier::View::Focus);
+                    self.open_composer_screen(id, window, cx);
                 }
-                self.set_atelier_view(crate::atelier::View::Focus);
-                self.open_composer_screen(id, window, cx);
             }
             49..=63 => {
                 self.open_settings_page(id, window, cx);
-            }
-            69 => {
-                if !self.palette.is_open() {
-                    self.toggle_palette(window, cx);
-                }
             }
             71 => {
                 self.dispatch(Intent::Show(Page::Sessions));
@@ -1425,7 +1442,11 @@ impl Desktop {
                 if self.state.page != Page::Chat {
                     self.dispatch(Intent::Show(Page::Chat));
                 }
-                self.open_decision_history();
+                if crate::companion::Owner::current(&self.state).is_some() {
+                    self.open_decision_history();
+                } else {
+                    self.screen_index.request_workspace(id);
+                }
             }
             95 => {
                 self.open_settings_page(55, window, cx);
@@ -1835,14 +1856,90 @@ impl Desktop {
             .into_any_element()
     }
 
+    pub(super) fn index_page(&self) -> Option<usize> {
+        if let Some(page) = self.voice_index_page() {
+            return Some(page);
+        }
+        let session = self.state.chat.selected_session.as_deref();
+        index_page_for(
+            self.tools
+                .as_ref()
+                .and_then(|editor| editor.tab.screen())
+                .map(|(screen, _)| screen),
+            self.screen_index.decision.filter(|id| {
+                self.state.page == Page::Chat
+                    && (needs_session_line(*id).is_none()
+                        || page_without_session(*id, session).is_some())
+            }),
+            self.decision_history_visible(),
+            self.gallery.screen,
+            self.sidebar_screen()
+                .filter(|_| self.state.page != Page::Usage),
+        )
+    }
+
+    pub(super) fn close_index_page(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        if self.voice_index_page().is_some() {
+            self.close_voice_lab(window, cx);
+            return;
+        }
+        if self.tools.is_some() && !self.leave_tool_page(window, cx) {
+            return;
+        }
+        self.companion.page = None;
+        self.dispatch(Intent::Show(Page::Chat));
+        cx.notify();
+    }
+
     pub(super) fn sidebar_screen(&self) -> Option<usize> {
         if self.state.page == Page::Usage {
-            return Some(usage_screen(self.state.usage_query.view));
+            let covered = self.gallery.screen.is_some()
+                || self.management_console.open.is_some()
+                || self.system.is_some()
+                || self.tools.is_some()
+                || self.chrome_proposal.is_some()
+                || self.decision_history_visible();
+            return usage_sidebar(self.state.usage_query.view, covered);
         }
         self.screen_index.sidebar.filter(|id| match id {
             82..=86 => self.state.page == Page::Projects,
             _ => self.state.page == Page::Chat && self.companion_page(),
         })
+    }
+
+    pub(super) fn session_page(
+        &mut self,
+        id: usize,
+        line: &'static str,
+        window: &mut Window,
+        cx: &mut App,
+        palette: ShellPalette,
+    ) -> gpui::Div {
+        let (group, title) =
+            entry(id).map_or(("", "Open a Session"), |entry| (entry.group, entry.label));
+        let rail = self.pages_rail(id, window, cx, palette);
+        let body = column()
+            .w_full()
+            .max_w(px(760.))
+            .mx_auto()
+            .px(px(40.))
+            .py(px(36.))
+            .gap(px(20.))
+            .child(v3_head(group, title, palette))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(crate::gpui_view::spoken(Role::Status, line, line)),
+            );
+        div()
+            .debug_selector(|| "session-page".into())
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .children(rail)
+            .child(div().flex_1().min_w_0().child(body))
     }
 
     pub(super) fn decision_page(
@@ -1876,6 +1973,7 @@ impl Desktop {
                                 } else {
                                     request_glyph(&item.kind)
                                 },
+                                item.created,
                             )
                         })
                         .collect::<Vec<_>>()
@@ -1891,6 +1989,45 @@ impl Desktop {
             .py(px(36.))
             .gap(px(20.))
             .child(v3_head("Decisions & recovery", title, palette));
+        let mut actions = div().flex().flex_wrap().gap(px(8.));
+        let links: &[(&'static str, &'static str, usize)] = if id == 88 {
+            &[
+                ("decision-history", "Decision history", 94),
+                ("decision-changes", "Changes", 97),
+            ]
+        } else {
+            &[
+                ("decision-all", "All requests", 88),
+                ("decision-history", "Decision history", 94),
+            ]
+        };
+        for &(key, label, target) in links {
+            if target == id {
+                continue;
+            }
+            let sender = self.sender.clone();
+            actions = actions.child(
+                crate::gpui_view::action_button_with_body(
+                    key.into(),
+                    div().child(label),
+                    label.into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = sender.try_send(HostAction::OpenScreen(target));
+                    }),
+                )
+                .px(px(12.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(rgb(palette.sheet))
+                .border_1()
+                .border_color(rgb(palette.divider)),
+            );
+        }
+        let mut below = Some(actions);
+        if id == 88 {
+            body = body.children(below.take());
+        }
         if open {
             if let Some(item) = self.request.as_ref().map(|editor| editor.item.clone()) {
                 body = body.child(
@@ -1942,13 +2079,16 @@ impl Desktop {
             }
             body = body.child(self.request_panel(window, cx));
         } else if id == 88 && !items.is_empty() {
-            for (index, (key, header, detail, asker, glyph)) in items.into_iter().enumerate() {
+            let now = super::shell::now_ms();
+            for (index, (key, header, detail, asker, glyph, created)) in
+                items.into_iter().enumerate()
+            {
                 let question = if detail.is_empty() {
                     crate::view::safe_text(&header)
                 } else {
                     crate::view::safe_text(&detail)
                 };
-                let origin = format!("{asker} \u{b7} {}", crate::view::safe_text(&header));
+                let origin = pending_origin(&asker, &header, now, created);
                 let sender = self.sender.clone();
                 body = body.child(
                     crate::gpui_view::action_button_with_body(
@@ -1997,34 +2137,7 @@ impl Desktop {
             };
             body = body.child(div().text_color(rgb(palette.secondary_ink)).child(empty));
         }
-        let mut actions = div().flex().flex_wrap().gap(px(8.));
-        for (key, label, target) in [
-            ("decision-all", "All requests", 88),
-            ("decision-history", "Decision history", 94),
-        ] {
-            if target == id {
-                continue;
-            }
-            let sender = self.sender.clone();
-            actions = actions.child(
-                crate::gpui_view::action_button_with_body(
-                    key.into(),
-                    div().child(label),
-                    label.into(),
-                    None,
-                    Rc::new(move || {
-                        let _ = sender.try_send(HostAction::OpenScreen(target));
-                    }),
-                )
-                .px(px(12.))
-                .py(px(6.))
-                .rounded(px(8.))
-                .bg(rgb(palette.sheet))
-                .border_1()
-                .border_color(rgb(palette.divider)),
-            );
-        }
-        body = body.child(actions);
+        body = body.children(below);
         div()
             .id(format!("decision-page-{id}"))
             .flex()
@@ -2200,6 +2313,40 @@ pub(super) fn v3_head(
         )
 }
 
+fn index_page_for(
+    tool: Option<usize>,
+    decision: Option<usize>,
+    history: bool,
+    gallery: Option<usize>,
+    sidebar: Option<usize>,
+) -> Option<usize> {
+    tool.or_else(|| {
+        decision.filter(|id| matches!(id, 88..=93) || needs_session_line(*id).is_some())
+    })
+    .or_else(|| history.then_some(super::decision_history::SCREEN_ID))
+    .or_else(|| gallery.filter(|id| super::component_states::SCREENS.contains(id)))
+    .or(sidebar)
+}
+
+fn needs_session_line(id: usize) -> Option<&'static str> {
+    Some(match id {
+        94 => "Open a Session to see its decision history.",
+        96 => "Open a Session to browse its workspace files.",
+        97 => "Open a Session to compare revisions.",
+        98 => "Open a Session to restore changes.",
+        100 => "Open a Session to open its MCP apps.",
+        _ => return None,
+    })
+}
+
+pub(super) fn page_without_session(id: usize, session: Option<&str>) -> Option<&'static str> {
+    needs_session_line(id).filter(|_| session.is_none())
+}
+
+fn usage_sidebar(view: crate::usage::View, covered: bool) -> Option<usize> {
+    (!covered).then(|| usage_screen(view))
+}
+
 fn usage_screen(view: crate::usage::View) -> usize {
     use crate::usage::View;
     match view {
@@ -2244,6 +2391,14 @@ fn asker(state: &crate::ui::State, session: &str) -> String {
         )
 }
 
+fn pending_origin(asker: &str, header: &str, now: u64, created: Option<u64>) -> String {
+    format!(
+        "{asker} \u{b7} {} \u{b7} {}",
+        crate::view::safe_text(header),
+        waiting_for(now, created)
+    )
+}
+
 fn waiting_for(now: u64, created: Option<u64>) -> String {
     const EPOCH_FLOOR: u64 = 1_000_000_000_000;
     let Some(created) = created.filter(|at| *at >= EPOCH_FLOOR && *at <= now) else {
@@ -2274,7 +2429,7 @@ fn request_glyph(kind: &crate::ui::RequestKind) -> super::icons::Icon {
 
 fn companion_page_for_screen(id: usize) -> Option<crate::companion::Tab> {
     match id {
-        97..=99 => Some(crate::companion::Tab::Changes),
+        96..=100 => Some(crate::companion::Tab::Changes),
         _ => None,
     }
 }
@@ -2295,6 +2450,107 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pending_team_review_row_names_requester_scope_and_age() {
+        let now = 1_700_000_100_000;
+        assert_eq!(
+            pending_origin("API worker", "Permission", now, Some(now - 90_000)),
+            "API worker \u{b7} Permission \u{b7} Waiting \u{b7} 1m 30s"
+        );
+        assert_eq!(
+            pending_origin("API worker", "Permission", now, None),
+            "API worker \u{b7} Permission \u{b7} Waiting \u{b7} time not reported"
+        );
+    }
+
+    #[test]
+    fn decision_history_chosen_elsewhere_waits_for_the_chat_session() {
+        let mut index = ReviewStore::load(Default::default(), String::new());
+        index.request_workspace(super::super::decision_history::SCREEN_ID);
+        let mut state = crate::ui::State {
+            page: crate::ui::Page::Projects,
+            ..Default::default()
+        };
+        assert_eq!(index.take_workspace(&state), None);
+        state.page = crate::ui::Page::Chat;
+        assert_eq!(index.take_workspace(&state), None);
+        state.connection = crate::ui::Connection {
+            phase: crate::ui::ConnectionPhase::Ready {
+                revision: 1,
+                version: "1".into(),
+                pid: 1,
+            },
+            ..Default::default()
+        };
+        state.chat.session = Some(crate::ui::SessionRow {
+            id: "ses_a".into(),
+            title: "Changelog".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: false,
+            waiting: false,
+        });
+        assert_eq!(
+            index.take_workspace(&state),
+            Some(super::super::decision_history::SCREEN_ID)
+        );
+        assert_eq!(index.take_workspace(&state), None);
+    }
+
+    #[test]
+    fn a_page_opened_over_usage_keeps_one_page_list() {
+        assert_eq!(
+            usage_sidebar(crate::usage::View::Overview, false),
+            Some(117)
+        );
+        assert_eq!(usage_sidebar(crate::usage::View::Overview, true), None);
+    }
+
+    #[test]
+    fn a_composer_screen_chosen_elsewhere_opens_once_the_chat_page_shows() {
+        for id in [34, 35, 36, 37, 38, 44] {
+            let mut index = ReviewStore::load(PathBuf::new(), "own".into());
+            index.request_workspace(id);
+            let mut state = crate::ui::State {
+                page: crate::ui::Page::Sessions,
+                ..Default::default()
+            };
+            assert_eq!(index.take_workspace(&state), None);
+            state.page = crate::ui::Page::Chat;
+            assert_eq!(index.take_workspace(&state), Some(id));
+            assert_eq!(index.take_workspace(&state), None);
+        }
+    }
+
+    #[test]
+    fn pages_opened_from_the_index_own_the_window_header() {
+        assert_eq!(index_page_for(Some(73), None, false, None, None), Some(73));
+        assert_eq!(index_page_for(None, Some(89), false, None, None), Some(89));
+        assert_eq!(
+            index_page_for(None, None, true, None, None),
+            Some(super::super::decision_history::SCREEN_ID)
+        );
+        assert_eq!(
+            index_page_for(None, None, false, Some(130), None),
+            Some(130)
+        );
+        assert_eq!(index_page_for(None, None, false, None, Some(84)), Some(84));
+        assert_eq!(index_page_for(None, None, false, None, None), None);
+        assert_eq!(index_page_for(None, Some(95), false, None, None), None);
+        assert_eq!(entry(73).map(|entry| entry.group), Some("Session tools"));
+        assert_eq!(
+            entry(84).map(|entry| entry.group),
+            Some("Project coordination")
+        );
+    }
+
+    #[test]
     fn each_usage_view_selects_its_own_sidebar_entry() {
         for view in crate::usage::View::ALL {
             let label = entry(usage_screen(view)).expect("usage screen");
@@ -2313,7 +2569,7 @@ mod tests {
         for id in 88..=93 {
             assert_eq!(companion_page_for_screen(id), None);
         }
-        for id in 97..=99 {
+        for id in 96..=100 {
             assert_eq!(companion_page_for_screen(id), Some(Tab::Changes));
         }
         assert_eq!(companion_page_for_screen(21), None);
@@ -2692,5 +2948,18 @@ mod tests {
             asker(&crate::ui::State::default(), "ses_test"),
             "Requester not reported"
         );
+    }
+
+    #[test]
+    fn without_a_session_a_session_screen_keeps_its_own_page_and_header() {
+        for id in [94, 96, 97, 98, 100] {
+            let line = page_without_session(id, None).unwrap();
+            assert!(line.starts_with("Open a Session to "), "{line}");
+            assert_eq!(page_without_session(id, Some("ses_a")), None);
+            assert_eq!(index_page_for(None, Some(id), false, None, None), Some(id));
+        }
+        for id in [91, 92, 93, 95, 99] {
+            assert_eq!(page_without_session(id, None), None);
+        }
     }
 }

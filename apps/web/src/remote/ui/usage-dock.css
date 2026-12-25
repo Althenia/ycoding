@@ -320,7 +320,8 @@
 }
 
 .usage-dock__project-btn,
-.usage-dock__context-link {
+.usage-dock__context-link,
+.usage-dock__project-outside {
   display: flex;
   min-inline-size: 0;
   overflow-wrap: anywhere;
@@ -356,5 +357,6 @@
   }
 }
 
+.usage-dock__project-outside { margin: 0; }
 .usage-dock__project-path { flex: 1 1 auto; min-inline-size: 0; }
 .usage-dock__project-value { flex: none; white-space: nowrap; }

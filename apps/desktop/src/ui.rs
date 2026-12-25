@@ -1,4 +1,5 @@
 use std::{collections::BTreeMap, sync::Arc};
+use ycoding_client::transcript::{Place, READING};
 
 pub use crate::dot_thread::{
     DotOutboxMessage, DotPendingRequest, DotQuestionOption, DotRequestQuestion, DotSendOutcome,
@@ -15,6 +16,9 @@ pub trait Application {
     fn snapshot(&self) -> Arc<State>;
     fn watch(&self, _wake: async_channel::Sender<()>) -> bool {
         false
+    }
+    fn take_transcript_copy(&self) -> Option<String> {
+        None
     }
     fn drain_attention(&self) -> (Connection, Vec<serde_json::Value>);
     #[cfg(target_os = "macos")]
@@ -298,6 +302,13 @@ mod project_reply_tests {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Branch {
+    Reading,
+    Known(String),
+    Unknown,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub meeting: crate::meeting::View,
@@ -325,6 +336,7 @@ pub struct State {
     pub usage_error: Option<String>,
     pub usage_clear_confirm: Option<crate::usage::GuidanceClear>,
     pub usage_clear_pending: bool,
+    pub usage_retries: std::collections::BTreeMap<String, Option<String>>,
     pub usage: Read<AtRevision<crate::usage::Report>>,
     pub usage_dock: bool,
     pub model_changes: std::collections::BTreeMap<String, ModelChange>,
@@ -336,6 +348,7 @@ pub struct State {
     pub send: Option<SendResult>,
     pub just_sent: BTreeMap<String, JustSent>,
     pub stale_sends: Vec<StaleSend>,
+    pub unsent: Vec<crate::unsent::Unsent>,
     pub notice: Option<String>,
     pub composer_source: Option<ModelSource>,
     pub composer_generation: u64,
@@ -352,6 +365,7 @@ pub struct State {
     pub meshes: std::collections::BTreeMap<String, crate::mesh_artifact::State>,
     pub meshes_session: String,
     pub meshes_connection: u64,
+    pub branches: std::collections::BTreeMap<String, Branch>,
     pub preferences_error: Option<String>,
     pub team: Read<AtRevision<Team>>,
     pub team_controls: crate::team_control::TeamControls,
@@ -422,6 +436,7 @@ pub struct ProjectBoardTarget {
 pub struct ProjectBoardRead {
     pub target: ProjectBoardTarget,
     pub read: Read<ProjectBoard>,
+    pub open: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -471,6 +486,7 @@ pub struct Team {
     pub paging: Read<()>,
     pub costs_error: Option<String>,
     pub unattributed_shells: usize,
+    pub shells_partial: bool,
     pub children: Vec<TeamChild>,
     pub shells: Vec<TeamShell>,
 }
@@ -1352,6 +1368,10 @@ pub enum SessionManage {
         previous: AutonomyModes,
         modes: AutonomyModes,
     },
+    CompleteGoal {
+        text: String,
+        status: String,
+    },
     SetGoal {
         text: String,
         previous: Option<(String, String)>,
@@ -1439,6 +1459,7 @@ impl SessionManage {
             Self::SetApproval(Autonomy::Auto) => "auto",
             Self::StopGoal { .. } => "stop goal",
             Self::SetGoal { .. } => "set goal",
+            Self::CompleteGoal { .. } => "complete goal",
             Self::ApplyAutonomy { .. } => "apply autonomy",
             Self::SaveAutonomyDefault { .. } => "save autonomy default",
             Self::Delete => "delete",
@@ -1461,6 +1482,7 @@ impl SessionManage {
                 | Self::SetApproval(_)
                 | Self::StopGoal { .. }
                 | Self::SetGoal { .. }
+                | Self::CompleteGoal { .. }
                 | Self::ApplyAutonomy { .. }
                 | Self::SaveAutonomyDefault { .. }
         )
@@ -1470,6 +1492,7 @@ impl SessionManage {
         match self {
             Self::StopGoal { .. } => "Stop the Session goal? Its text will be retained.".into(),
             Self::SetGoal { .. } => "Replace the Session goal with this text?".into(),
+            Self::CompleteGoal { .. } => "Mark the Session goal complete?".into(),
             Self::ApplyAutonomy { modes, .. } => modes.confirmation(),
             Self::SetDeferral { expected: true } => "Disable deferral of unresolved decisions?".into(),
             Self::SetDeferral { expected: false } => "Enable persistent deferral of unresolved decisions?".into(),
@@ -1491,7 +1514,21 @@ impl SessionManage {
             Self::Redo | Self::RedoAt(_) => "Cancel the staged revert? Restoring the original files may overwrite changes made since staging.".into(),
             Self::Rename(title) => format!("Rename this Session to {title}?"),
             Self::Move(directory) => format!("Move this Session to {directory}?"),
-            _ => format!("{}?", self.name()),
+            Self::Archive => "Archive this Session? You find it under Archived and can restore it any time.".into(),
+            Self::Unarchive => "Restore this Session? It returns to your recent Sessions and you can archive it again.".into(),
+            Self::Background => "Continue this Session in the background? It keeps running while you work elsewhere.".into(),
+            Self::Defer => "Turn deferral of unresolved decisions on or off for this Session?".into(),
+            Self::Daybreak(Some(Daybreak::Blue)) => "Turn on Daybreak Blue for this Session?".into(),
+            Self::Daybreak(Some(Daybreak::Red)) => "Turn on Daybreak Red for this Session?".into(),
+            Self::Daybreak(None) => "Turn Daybreak off for this Session?".into(),
+            Self::SaveAutonomyDefault { category, mode, .. } => {
+                let mode = match mode {
+                    Autonomy::Manual => "Manual",
+                    Autonomy::ApproveForMe => "Approve for me",
+                    Autonomy::Auto => "Auto",
+                };
+                format!("Save {mode} as the default {} mode for new Sessions?", category.key())
+            }
         }
     }
 }
@@ -1831,13 +1868,51 @@ pub(crate) struct TranscriptPages {
     pub page: crate::workspace::transcript_paging::Page,
     pub loading: bool,
     pub error: Option<String>,
+    /// Counts the changes of the loaded rows that the reading position has to survive.
     pub prepend: u64,
+    pub reading: Reading,
 }
 
-pub(crate) fn find_transcript_page(state: &State, query: &str) -> Option<Intent> {
-    if state.page != Page::Chat || query.trim().is_empty() {
-        return None;
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Reading {
+    pub pending: Option<Place>,
+    pub part: Option<LargePart>,
+    pub search: Option<TranscriptSearch>,
+}
+
+/// One readable part of a message that is too large to load whole.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LargePart {
+    pub message: String,
+    pub slice: Read<MessageSlice>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MessageSlice {
+    pub text: String,
+    pub offset: u64,
+    pub next: Option<u64>,
+    pub total: u64,
+}
+
+pub(crate) const SLICE_BYTES: u64 = 64 * 1024;
+
+/// The matches found outside the loaded newest rows, oldest first.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TranscriptSearch {
+    pub query: String,
+    pub found: Vec<Message>,
+    pub bytes: usize,
+    pub next: Option<Place>,
+}
+
+impl TranscriptSearch {
+    pub fn full(&self) -> bool {
+        self.found.len() >= READING.rows || self.bytes >= READING.bytes
     }
+}
+
+fn current_history(state: &State) -> Option<&TranscriptPages> {
     let history = state.chat.transcript_pages.as_ref()?;
     if state.connection.revision() != Some(history.revision)
         || state.connection.generation != history.generation
@@ -1848,11 +1923,84 @@ pub(crate) fn find_transcript_page(state: &State, query: &str) -> Option<Intent>
     {
         return None;
     }
-    Some(Intent::MoreTranscript {
-        revision: history.revision,
-        session_id: history.page.session.clone(),
-        cursor: history.page.before.clone()?,
+    Some(history)
+}
+
+impl TranscriptPages {
+    pub fn read(&self, place: Place) -> Intent {
+        Intent::MoreTranscript {
+            revision: self.revision,
+            session_id: self.page.session.clone(),
+            place,
+        }
+    }
+
+    /// Reads on from the matches found so far.
+    pub fn search_on(&self, query: &str) -> Option<Intent> {
+        let text = query.trim();
+        let from = match &self.reading.search {
+            Some(search) if search.query == text => search.next.clone()?,
+            _ if self.page.gap.is_some() => Place::Newest,
+            _ => Place::Before(self.page.before.clone()?),
+        };
+        Some(self.read(Place::Search {
+            text: text.into(),
+            from: Box::new(from),
+        }))
+    }
+
+    /// The loaded newest rows and everything found above them, for one search.
+    pub fn matches(&self, loaded: &[Message], query: &str) -> Vec<Message> {
+        let text = query.trim();
+        let above = self.page.above_gap();
+        let mut newest: Vec<_> = loaded
+            .iter()
+            .filter(|message| !above.contains(message.id.as_str()))
+            .cloned()
+            .collect();
+        crate::view::filter_transcript(&mut newest, text);
+        let Some(search) = self
+            .reading
+            .search
+            .as_ref()
+            .filter(|search| search.query == text)
+        else {
+            return newest;
+        };
+        let known: std::collections::HashSet<_> =
+            newest.iter().map(|message| message.id.clone()).collect();
+        let mut found: Vec<_> = search
+            .found
+            .iter()
+            .filter(|message| !known.contains(&message.id))
+            .cloned()
+            .collect();
+        found.append(&mut newest);
+        found
+    }
+}
+
+pub(crate) fn find_transcript_page(state: &State, query: &str) -> Option<Intent> {
+    if state.page != Page::Chat || query.trim().is_empty() {
+        return None;
+    }
+    current_history(state)?.search_on(query).filter(|_| {
+        state
+            .chat
+            .transcript_pages
+            .as_ref()
+            .and_then(|history| history.reading.search.as_ref())
+            .is_none_or(|search| search.query != query.trim() || !search.full())
     })
+}
+
+/// Reads the place around `reader` again when it is not loaded or was kept across a break.
+pub(crate) fn reader_page(state: &State, reader: &str) -> Option<Intent> {
+    let history = current_history(state)?;
+    (state.page == Page::Chat
+        && history.page.paged
+        && (history.page.unverified || !history.page.holds(reader)))
+    .then(|| history.read(Place::Around(reader.into())))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1965,6 +2113,7 @@ pub enum SpeedTier {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelCatalog {
+    pub configured: Vec<ModelIdentity>,
     pub source: ModelSource,
     pub items: Vec<ModelItem>,
     pub current: Option<ModelChoice>,
@@ -2051,31 +2200,6 @@ pub struct ReactionNote {
     pub text: String,
 }
 
-impl Message {
-    pub fn compaction(&self) -> Option<&Compaction> {
-        self.parts.iter().find_map(|part| match part {
-            MessagePart::Compaction(compaction) => Some(compaction),
-            _ => None,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CompactionMetrics {
-    pub excluded_messages: u64,
-    pub input_tokens: u64,
-    pub retained_tokens: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Compaction {
-    pub status: String,
-    pub job_id: Option<String>,
-    pub failure_code: Option<String>,
-    pub trigger: Option<String>,
-    pub metrics: Option<CompactionMetrics>,
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ToolTime {
     pub created: Option<u64>,
@@ -2120,7 +2244,6 @@ pub enum MessagePart {
         digest: String,
         bytes: u64,
     },
-    Compaction(Compaction),
     Unanswered,
 }
 
@@ -2375,7 +2498,9 @@ impl ExecutionMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
 pub enum Autonomy {
     Manual,
     ApproveForMe,
@@ -2479,6 +2604,10 @@ impl std::fmt::Debug for DraftImage {
     }
 }
 
+pub(crate) fn blank_message(text: &str, pictures: usize) -> bool {
+    text.trim().is_empty() && pictures == 0
+}
+
 impl DraftImage {
     pub(crate) const MAX_BYTES: usize = 20 * 1024 * 1024;
     pub(crate) const MAX_TOTAL_BYTES: usize = Self::MAX_BYTES;
@@ -2524,6 +2653,8 @@ pub enum SendOutcome {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaleSend {
+    /// How often this message was refused before.
+    pub earlier: u64,
     pub ids: DraftIds,
     pub targets: Vec<AnswerTarget>,
     pub reason: String,
@@ -2542,6 +2673,10 @@ pub enum Intent {
         session: String,
         artifacts: std::collections::BTreeSet<String>,
     },
+    ReadBranch {
+        connection: u64,
+        session: String,
+    },
     MeetingWindow(bool),
     Meeting(Box<crate::meeting::Request>),
     WatchEditor(Option<crate::editor_context::Owner>),
@@ -2555,6 +2690,10 @@ pub enum Intent {
     CloseSessionTool(u64),
     Inspect(crate::inspector::Request),
     TerminalCommand(u64, u64, crate::inspector::Command),
+    CopyTranscript {
+        revision: u64,
+        session_id: String,
+    },
     ExportAttachment {
         revision: u64,
         session_id: String,
@@ -2584,7 +2723,19 @@ pub enum Intent {
     MoreTranscript {
         revision: u64,
         session_id: String,
-        cursor: String,
+        place: Place,
+    },
+    /// The message at the top of the view; none while the view follows the newest rows.
+    ReadTranscript {
+        revision: u64,
+        session_id: String,
+        message: Option<String>,
+    },
+    ReadMessagePart {
+        revision: u64,
+        session_id: String,
+        message: String,
+        offset: u64,
     },
     MoreTeam {
         revision: u64,
@@ -2766,6 +2917,7 @@ pub enum Intent {
     OpenProjectConversation(crate::project_home::Target),
     RefreshProjectHome,
     ToggleProjectBoard(ProjectBoardTarget),
+    ReadProjectBoard(ProjectBoardTarget),
     RetryProjectBoard(ProjectBoardTarget),
     ChangeMember {
         revision: u64,
@@ -2862,6 +3014,31 @@ mod removal_tests {
         assert_ne!(
             SessionManage::RemoveFromWorkspace.prompt(),
             SessionManage::Archive.prompt()
+        );
+    }
+
+    #[test]
+    fn every_session_confirmation_says_what_happens() {
+        for change in [
+            SessionManage::Archive,
+            SessionManage::Unarchive,
+            SessionManage::Background,
+            SessionManage::Defer,
+            SessionManage::Daybreak(Some(Daybreak::Blue)),
+            SessionManage::Daybreak(None),
+            SessionManage::SaveAutonomyDefault {
+                category: AutonomyCategory::Guardrails,
+                mode: Autonomy::Auto,
+                previous: Autonomy::Manual,
+            },
+        ] {
+            let prompt = change.prompt();
+            assert_ne!(prompt, format!("{}?", change.name()));
+            assert!(prompt.contains("Session"), "{prompt}");
+        }
+        assert_eq!(
+            SessionManage::Archive.prompt(),
+            "Archive this Session? You find it under Archived and can restore it any time."
         );
     }
 }

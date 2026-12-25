@@ -44,6 +44,9 @@ const idleBarLevel = (index: number) => {
   return 0.06 + 0.54 * Math.sqrt(Math.sin(t)) * (0.35 + 0.65 * Math.sin(t * 2.7) ** 2) * (0.3 + 0.7 * Math.sin(13 * index) ** 2)
 }
 const providerNames = { geminiLive: "Gemini Live", openaiRealtime: "OpenAI Realtime" } as const
+
+export const savedVoiceHeading = (label: string, saved: VoiceSource, shown: VoiceSource) =>
+  saved === shown ? `${label} selected` : `${label} · ${saved === "device" ? "On this device" : providerNames[saved]} selected`
 const moments: readonly { readonly id: CueMoment; readonly label: string; readonly caption: string }[] = [
   { id: "listen", label: "Listen", caption: "Listening starts." },
   { id: "pause", label: "Pause", caption: "Live Control pauses." },
@@ -322,8 +325,9 @@ export function VoiceAudioPage(props: {
   }
   const errorMessage = () => {
     const state = audition()
-    return (setupFailed() ? setupIssue() : undefined) ?? (state.kind === "error" ? state.message : "")
+    return state.kind === "error" && !(setupFailed() && state.message === setupIssue()) ? state.message : ""
   }
+  const pageNotice = () => setupFailed() ? setupIssue() : mismatchNotice()
   const errorKind = () => {
     const message = errorMessage()
     return message ? classifyAuditionError(message) : undefined
@@ -336,7 +340,7 @@ export function VoiceAudioPage(props: {
     if (state.kind === "error") return "Preview stopped"
     if (voiceBusy()) return "Voice chat active"
     if (!cueMode() && cloudSource() !== undefined && !serverReadiness()) return "Checking…"
-    if (!cueMode() && cloudSource() !== undefined && setupFailed()) return "Preview unavailable"
+    if (setupFailed()) return "Preview unavailable"
     if (!cueMode() && cloudSource() !== undefined && !hasPreviewTransport()) return "Disconnected"
     if (!speaks()) return "No voice"
     return "Ready"
@@ -386,11 +390,11 @@ export function VoiceAudioPage(props: {
         <p>For voice chat and Live Control</p>
         <span class="voice-page__selected" data-empty={saved().source === "device" && !saved().voices.device ? "true" : "false"}>
           <Icon name="check" size={14} />
-          {saved().source === "device" && !saved().voices.device ? "No device voice selected" : `${savedVoiceLabel()} selected`}
+          {saved().source === "device" && !saved().voices.device ? "No device voice selected" : savedVoiceHeading(savedVoiceLabel(), saved().source, draft().source)}
         </span>
       </div>
 
-      <Show when={mismatchNotice()}>
+      <Show when={pageNotice()}>
         {(text) => <p class="voice-page__notice" role="status">{text()}</p>}
       </Show>
 
@@ -586,7 +590,7 @@ export function VoiceAudioPage(props: {
             </div>
           )}</Show>
 
-          <Show when={activeFocus() === "recovery" || errorMessage() || voiceBusy()}>
+          <Show when={errorMessage() || voiceBusy() || activeFocus() === "recovery" && !setupFailed()}>
             <div
               id="voice-page-recovery"
               ref={recoveryRef}

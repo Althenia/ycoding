@@ -8,6 +8,7 @@ use gpui::{
 use super::members_v3::Adding;
 use super::{ProjectScreenTarget, SwarmLane, entries_section, swarm_lane_for_state};
 use crate::gpui_host::atelier::empty::paint_mountains;
+use crate::gpui_host::icons::{self, Icon};
 use crate::gpui_view::desk::{self, Tone};
 use crate::presentation::ShellPalette;
 use crate::ui::{self, Intent, Read};
@@ -338,7 +339,7 @@ impl Subpage<'_> {
                         .rounded(px(10.))
                         .bg(rgb(palette.canvas))
                         .child(line(crate::view::safe_text(&task.title), palette))
-                        .child(note(crate::view::safe_text(&task.owner_id), palette))
+                        .child(note(owner_name(self.project, &task.owner_id), palette))
                 }))
         });
         page.child(
@@ -490,6 +491,16 @@ fn note(text: String, palette: ShellPalette) -> Div {
         .child(text)
 }
 
+fn owner_name(project: &ui::ProjectGroup, owner: &str) -> String {
+    std::iter::once(&project.master)
+        .chain(&project.members)
+        .find(|member| member.session_id == owner && !member.title.trim().is_empty())
+        .map_or_else(
+            || crate::view::safe_text(owner),
+            |member| crate::view::safe_text(&member.title),
+        )
+}
+
 fn person(member: &ui::Participant, role: &'static str, palette: ShellPalette) -> Div {
     let name = if member.title.trim().is_empty() {
         crate::view::safe_text(&member.session_id)
@@ -503,6 +514,15 @@ fn person(member: &ui::Participant, role: &'static str, palette: ShellPalette) -
         .py(px(10.))
         .border_b_1()
         .border_color(rgb(palette.divider))
+        .child(icons::icon(
+            if role == "Master" {
+                Icon::UsersRound
+            } else {
+                Icon::MessagesSquare
+            },
+            18.,
+            palette.accent_graphic,
+        ))
         .child(
             div()
                 .flex_1()

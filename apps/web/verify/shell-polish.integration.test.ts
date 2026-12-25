@@ -147,7 +147,7 @@ for (const theme of ["light", "dark"] as const) {
               column: box(panel).width,
               centers: parts.map((part) => box(part).top + box(part).height / 2),
               titleLeft: box(pills[0]).left,
-              tabsLeft: box(panel.querySelector('.companion__tabs')).left,
+              tabRowShown: panel.querySelector('.companion__tabs').getClientRects().length > 0,
               contentLeft: box(panel.querySelector('#companion-context')).left,
               pillGap: box(pills[1]).left - box(pills[0]).right, policyGap: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-space-1')),
               totalBaseline: baseline(total), unitBaseline: baseline(unit), totalTop: box(total).top, unitTop: box(unit).top,
@@ -160,10 +160,10 @@ for (const theme of ["light", "dark"] as const) {
               actionRadii: actions.map((action) => getComputedStyle(action).borderRadius),
               actionPadding: actions.map((action) => getComputedStyle(action).paddingInline),
             }
-          })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, column: (decodeNumber)(record["column"]), centers: (decodeArray(decodeNumber))(record["centers"]), titleLeft: (decodeNumber)(record["titleLeft"]), tabsLeft: (decodeNumber)(record["tabsLeft"]), contentLeft: (decodeNumber)(record["contentLeft"]), pillGap: (decodeNumber)(record["pillGap"]), policyGap: (decodeNumber)(record["policyGap"]), totalBaseline: (decodeNumber)(record["totalBaseline"]), unitBaseline: (decodeNumber)(record["unitBaseline"]), unitTop: (decodeNumber)(record["unitTop"]), totalTop: (decodeNumber)(record["totalTop"]), eyebrow: (decodeString)(record["eyebrow"]), label: (decodeString)(record["label"]), capacity: (decodeString)(record["capacity"]), noteFont: (decodeString)(record["noteFont"]), labelFont: (decodeString)(record["labelFont"]), noteLines: (decodeNumber)(record["noteLines"]), countRights: (decodeArray(decodeNumber))(record["countRights"]), percentRights: (decodeArray(decodeNumber))(record["percentRights"]), valueFont: (decodeString)(record["valueFont"]), numeric: (decodeString)(record["numeric"]), actionHeights: (decodeArray(decodeNumber))(record["actionHeights"]), actionRadii: (decodeArray(decodeString))(record["actionRadii"]), actionPadding: (decodeArray(decodeString))(record["actionPadding"]) } })
+          })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, column: (decodeNumber)(record["column"]), centers: (decodeArray(decodeNumber))(record["centers"]), titleLeft: (decodeNumber)(record["titleLeft"]), tabRowShown: (decodeBoolean)(record["tabRowShown"]), contentLeft: (decodeNumber)(record["contentLeft"]), pillGap: (decodeNumber)(record["pillGap"]), policyGap: (decodeNumber)(record["policyGap"]), totalBaseline: (decodeNumber)(record["totalBaseline"]), unitBaseline: (decodeNumber)(record["unitBaseline"]), unitTop: (decodeNumber)(record["unitTop"]), totalTop: (decodeNumber)(record["totalTop"]), eyebrow: (decodeString)(record["eyebrow"]), label: (decodeString)(record["label"]), capacity: (decodeString)(record["capacity"]), noteFont: (decodeString)(record["noteFont"]), labelFont: (decodeString)(record["labelFont"]), noteLines: (decodeNumber)(record["noteLines"]), countRights: (decodeArray(decodeNumber))(record["countRights"]), percentRights: (decodeArray(decodeNumber))(record["percentRights"]), valueFont: (decodeString)(record["valueFont"]), numeric: (decodeString)(record["numeric"]), actionHeights: (decodeArray(decodeNumber))(record["actionHeights"]), actionRadii: (decodeArray(decodeString))(record["actionRadii"]), actionPadding: (decodeArray(decodeString))(record["actionPadding"]) } })
           expect(layout.column).toBeCloseTo(Math.min(358, Math.floor(width * 0.45)), 0)
           expect(Math.max(...layout.centers) - Math.min(...layout.centers)).toBeLessThanOrEqual(1)
-          expect(Math.abs(layout.titleLeft - layout.tabsLeft)).toBeLessThanOrEqual(0.5)
+          expect(layout.tabRowShown).toBe(false)
           expect(Math.abs(layout.titleLeft - layout.contentLeft)).toBeLessThanOrEqual(0.5)
           expect(layout.pillGap).toBe(layout.policyGap)
           expect(Math.abs(layout.totalBaseline - layout.unitBaseline)).toBeLessThanOrEqual(1)

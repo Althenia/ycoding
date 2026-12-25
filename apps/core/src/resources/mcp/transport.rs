@@ -659,6 +659,7 @@ struct SsePump<C> {
     sse_tx: async_channel::Sender<ServerJsonRpcMessage>,
     close_on_response: bool,
     reconnect_only_with_event_id: bool,
+    related: Option<RequestId>,
 }
 
 async fn pump_sse_stream<C: StreamableHttpClient>(
@@ -700,9 +701,12 @@ async fn pump_sse_stream<C: StreamableHttpClient>(
                     if data.trim().is_empty() {
                         continue;
                     }
-                    let Ok(message) = server_message(data.as_bytes()) else {
+                    let Ok(mut message) = server_message(data.as_bytes()) else {
                         continue;
                     };
+                    if let JsonRpcMessage::Request(request) = &mut message {
+                        request.related = pump.related.clone();
+                    }
                     let is_response = matches!(
                         message,
                         JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_)
@@ -809,6 +813,7 @@ fn spawn_common_stream<C: StreamableHttpClient>(
                         sse_tx,
                         close_on_response: false,
                         reconnect_only_with_event_id: false,
+                        related: None,
                     },
                     ct,
                 )
@@ -1691,6 +1696,7 @@ async fn handle_post_outcome<C: StreamableHttpClient>(
                 sse_tx: sse_tx.clone(),
                 close_on_response: true,
                 reconnect_only_with_event_id: true,
+                related: req_id.clone(),
             };
             let stream_req_id = req_id.clone();
             let combined_ct = if uses_modern_http {

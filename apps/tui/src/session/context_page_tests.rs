@@ -21,10 +21,15 @@ fn step(id: &str, used: u64, calls: u64) -> Value {
 }
 
 fn text(app: &App, size: (usize, usize)) -> String {
+    let skip = if size.0 < crate::context_page::SIDE_FROM {
+        0
+    } else {
+        size.0 - crate::context_page::SIDE_WIDTH
+    };
     view::frame(app, size)
         .lines
         .iter()
-        .map(|line| line.text.as_str())
+        .map(|line| line.text.chars().skip(skip).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -80,15 +85,27 @@ fn measured_session_shows_ring_five_categories_history_and_expands_tool_results(
 #[test]
 fn compacted_history_marks_the_boundary_with_its_reported_counts() {
     let mut app = app();
-    app.transcript.messages.push(
-        json!({"id":"msg_c","type":"compaction","status":"completed",
-        "metrics":{"inputTokens":900,"retainedTokens":120}}),
-    );
+    app.transcript
+        .compactions
+        .push(crate::transcript::Compaction {
+            after: app
+                .transcript
+                .messages
+                .last()
+                .map(|message| message["id"].as_str().unwrap().into()),
+            message: json!({"id":"msg_c","type":"compaction","status":"completed",
+            "metrics":{"inputTokens":900,"retainedTokens":120}}),
+        });
     app.transcript.messages.push(step("msg_3", 150, 0));
     app.run(Command::Context);
     let page = text(&app, (80, 24));
     assert!(
         page.contains("┊ compaction before this turn: 900 → 120 tokens"),
+        "{page}"
+    );
+    let page = text(&app, (110, 50));
+    assert!(
+        page.contains("completed · 900 → 120 tokens · 780 fewer (87% less) · 1 completed"),
         "{page}"
     );
 }
@@ -138,7 +155,7 @@ fn the_context_source_switches_to_a_subagent_and_back_when_it_ends_or_disappears
         "ses_child",
         Ok(Box::new(crate::context_page::Child {
             messages: vec![step("msg_child", 150, 0)],
-            older: false,
+            before: None,
             diagnostics: None,
         })),
     );
@@ -174,31 +191,108 @@ fn turns_before_a_compaction_are_read_only_when_an_earlier_turn_is_opened() {
     app.id = Some("ses_test".into());
     let compaction = json!({"id":"msg_c","type":"compaction","status":"completed",
         "metrics":{"inputTokens":900}});
-    app.transcript.messages.push(compaction.clone());
+    app.transcript.before = Some("older".into());
+    app.transcript
+        .compactions
+        .push(crate::transcript::Compaction {
+            after: None,
+            message: compaction.clone(),
+        });
     app.transcript.messages.push(step("msg_3", 150, 0));
     app.run(Command::Context);
     assert!(text(&app, size).contains("turn 1 of 1 · older turns not loaded"));
-    assert!(matches!(app.edit(Key::Left, size), Action::ContextHistory(id) if id == "ses_test"));
+    let asked = |action| matches!(action, Action::ContextHistory(id, place) if id == "ses_test" && place == "older");
+    assert!(asked(app.edit(Key::Left, size)));
+    assert!(text(&app, size).contains("Reading earlier turns…"));
     assert!(matches!(app.edit(Key::Left, size), Action::None));
+    app.context_history("ses_test", "older", Err("busy".into()));
+    assert!(text(&app, size).contains("Earlier turns could not be read · ← tries again"));
+    assert!(asked(app.edit(Key::Left, size)));
     app.context_history(
         "ses_test",
-        Ok(vec![
-            step("msg_1", 200, 0),
-            step("msg_2", 400, 0),
-            compaction,
-        ]),
+        "older",
+        Ok(crate::context_page::Turns {
+            rows: vec![step("msg_1", 200, 0), step("msg_2", 400, 0)],
+            older: None,
+        }),
     );
     let page = text(&app, size);
     assert!(
         page.contains("turn 2 of 3") && page.contains("Used       400"),
         "{page}"
     );
+    assert_eq!(app.transcript.messages.len(), 1, "the chat stays as it was");
     app.edit(Key::Right, size);
     let page = text(&app, size);
     assert!(
         page.contains("compaction before this turn: 900 → not reported tokens"),
         "{page}"
     );
+}
+
+#[test]
+fn every_one_of_2600_turns_is_reached_and_left_again_with_a_few_pages_held() {
+    use crate::context_page::{Child, Page, Side, Turns, earlier};
+    const TOTAL: usize = 2_600;
+    const PAGE: usize = 100;
+    let message = |at: usize| step(&format!("msg_{at}"), at as u64 + 1, 0);
+    let prompt = json!({"id":"msg_u","type":"user","text":"x"});
+    let read = |place: &str| {
+        let end = place.parse::<usize>().unwrap();
+        let start = end.saturating_sub(PAGE);
+        let mut page = (start..end).map(message).collect::<Vec<_>>();
+        page.push(prompt.clone());
+        let mut rows = Vec::new();
+        earlier(&page, &mut rows);
+        assert_eq!(rows.len(), end - start);
+        Ok(Turns {
+            rows,
+            older: (start > 0).then(|| start.to_string()),
+        })
+    };
+    let newest = || (TOTAL - PAGE..TOTAL).map(message).collect::<Vec<_>>();
+    let before = Some((TOTAL - PAGE).to_string());
+    for child in [false, true] {
+        let mut app = app();
+        app.id = Some("ses_test".into());
+        let mut page = Page::default();
+        if child {
+            app.composer.page = Some(crate::composer::Page::listing(
+                "ses_test",
+                vec![
+                    json!({"sessionID":"ses_child","parentID":"ses_test","agent":"explore","state":"running"}),
+                ],
+            ));
+            assert_eq!(page.next_source(&app).as_deref(), Some("ses_child"));
+            page.source.as_mut().unwrap().data = Some(Ok(Box::new(Child {
+                messages: newest(),
+                before: before.clone(),
+                diagnostics: None,
+            })));
+        } else {
+            app.transcript.messages = newest();
+            app.transcript.before = before.clone();
+        }
+        let walk = |page: &mut Page, side| {
+            if let Some((session, place)) = page.turn(&app, side) {
+                assert_eq!(session, if child { "ses_child" } else { "ses_test" });
+                page.read(&app, &session, &place, read(&place));
+            }
+            assert!(page.held() <= 4 * PAGE, "{} rows held", page.held());
+            page.selected(&app)
+        };
+        for at in (0..TOTAL - 1).rev() {
+            let expected = format!("msg_{at}");
+            assert_eq!(walk(&mut page, Side::Older), Some(expected));
+        }
+        assert_eq!(walk(&mut page, Side::Older).as_deref(), Some("msg_0"));
+        for at in 1..TOTAL {
+            let expected = format!("msg_{at}");
+            assert_eq!(walk(&mut page, Side::Newer), Some(expected));
+        }
+        assert_eq!(page.held(), 0, "back at the newest turns");
+        assert_eq!(app.transcript.before, before.clone().filter(|_| !child));
+    }
 }
 
 #[test]

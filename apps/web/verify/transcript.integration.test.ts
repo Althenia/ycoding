@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeOptional, decodeRecord, decodeString } from "./cdp"
+import { OPEN_SESSIONS_MORE } from "./workspace-controls"
 
 const port = 4397
 const executable = process.env.YCODING_WEB_CHROME
@@ -152,63 +153,26 @@ describe("transcript rendering", () => {
     } finally { await page.close() }
   }, 30_000)
 
-  test("keeps a compaction divider stationary and preserves neighbours across completion at phone and desktop sizes in both themes", async () => {
+  test("a compaction that runs, completes or fails moves nothing in the conversation at phone and desktop sizes in both themes", async () => {
     const page = await browser!.openPage()
     try {
-      for (const theme of ["light", "dark"] as const) for (const [width, height] of [[390, 844], [1440, 900]]) {
+      for (const theme of ["light", "dark"] as const) for (const [width, height] of [[390, 844], [1440, 900]]) for (const change of ["compactionUpdate", "compactionFail"]) {
         await page.setViewport(width!, height!)
-        await page.setReducedMotion(theme === "dark")
         await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?compaction=history&theme=${theme}`)
-        for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('.transcript-compaction__label')`); i++) await Bun.sleep(50)
-        expect(await page.evaluate(`document.querySelector('.transcript-compaction__label')?.textContent ?? ''`)).toBe("~ compacting · manual")
-        const before = await page.evaluate(`(() => { window.neighbour = document.querySelector('[data-message-id="msg_after"]'); window.divider = document.querySelector('[data-message-id="cmp_live"]'); return { top: window.neighbour.getBoundingClientRect().top, height: window.divider.getBoundingClientRect().height } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), height: (decodeNumber)(record["height"]) } })
-        await page.evaluate(`window.compactionUpdate()`)
-        for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('.transcript-compaction__label')?.textContent?.includes('compacted')`); i++) await Bun.sleep(25)
-        const after = await page.evaluate(`(() => { const row = document.querySelector('[data-message-id="cmp_live"]') ?? document.querySelector('[data-message-id="msg_compact"]'); return { top: document.querySelector('[data-message-id="msg_after"]').getBoundingClientRect().top, height: row.getBoundingClientRect().height, same: window.neighbour === document.querySelector('[data-message-id="msg_after"]'), sameDivider: window.divider === row, text: row.textContent, overflow: document.documentElement.scrollWidth > innerWidth } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), height: (decodeNumber)(record["height"]), same: (decodeBoolean)(record["same"]), sameDivider: (decodeBoolean)(record["sameDivider"]), text: (decodeString)(record["text"]), overflow: (decodeBoolean)(record["overflow"]) } })
-        expect(after.same).toBe(true)
-        expect(after.sameDivider).toBe(true)
-        expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(2)
-        expect(Math.abs(after.height - before.height)).toBeLessThanOrEqual(2)
-        expect(after.text).toContain("~ compacted · 11 items excluded · 1k → 400 tokens")
-        expect(after.text).toContain("~900 tokens saved total")
-        expect(after.text).toContain("Compression #2 (~600 tokens removed, 60% reduction)")
-        expect(after.overflow).toBe(false)
-        if (theme === "dark") expect(await page.evaluate(`getComputedStyle(document.querySelector('.transcript-compaction__details')).transitionDuration`)).toBe("0s")
+        for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('[data-message-id="msg_after"]')`); i++) await Bun.sleep(50)
+        const shown = () => page.evaluate(`JSON.stringify([...document.querySelectorAll('.transcript-navigation__item')].map((row) => [row.dataset.messageId, Math.round(row.getBoundingClientRect().top), Math.round(row.getBoundingClientRect().height), row.textContent]))`, decodeString)
+        await page.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+        const before = await shown()
+        expect(before).toContain("msg_before")
+        expect(before).toContain("msg_after")
+        expect(before).not.toMatch(/cmp_|compact/i)
+        await page.evaluate(`window.${change}()`)
+        await page.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+        expect(await shown()).toBe(before)
+        expect(await page.evaluate(`document.documentElement.scrollWidth > innerWidth`)).toBe(false)
       }
     } finally { await page.close() }
   }, 30_000)
-
-  test("shows per-compaction numbers without total or numbering on an older connector", async () => {
-    const page = await browser!.openPage()
-    try {
-      for (const theme of ["light", "dark"] as const) for (const [width, height] of [[390, 844], [1440, 900]]) {
-        await page.setViewport(width!, height!)
-        await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?compaction=old&theme=${theme}`)
-        for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('.transcript-compaction__label')`); i++) await Bun.sleep(50)
-        await page.evaluate(`window.compactionUpdate()`)
-        const text = await page.evaluate(`document.querySelector('[data-message-id="cmp_live"]')?.textContent ?? document.querySelector('[data-message-id="msg_compact"]')?.textContent ?? ''`)
-        expect(text).toContain("~ compacted · 11 items excluded · 1k → 400 tokens")
-        expect(text).toContain("~600 tokens removed, 60% reduction")
-        expect(text).not.toContain("tokens saved total")
-        expect(text).not.toContain("Compression #")
-      }
-    } finally { await page.close() }
-  }, 30_000)
-
-  test("keeps exact numbering after a truncated history and shows a cancelled job without a completed summary", async () => {
-    const page = await browser!.openPage()
-    try {
-      await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?compaction=truncated`)
-      for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('.transcript-compaction__label')`); i++) await Bun.sleep(50)
-      await page.evaluate(`window.compactionUpdate()`)
-      const text = await page.evaluate(`document.querySelector('[data-message-id="cmp_live"]')?.textContent ?? ''`)
-      expect(text).toContain("Compression #4 (~600 tokens removed, 60% reduction)")
-      expect(text).toContain("~2k tokens saved total")
-      await page.evaluate(`window.compactionFail()`)
-      expect(await page.evaluate(`document.querySelector('.transcript-compaction__label')?.textContent ?? ''`)).toBe("~ compaction cancelled")
-      expect(await page.evaluate(`document.querySelector('[data-message-id="cmp_live"]')?.textContent ?? ''`)).not.toContain("tokens saved total")
-    } finally { await page.close() }
-  })
 
   test("keeps an oversized message in place while loading and offers retry after failure", async () => {
     const page = await browser!.openPage()
@@ -496,6 +460,7 @@ describe("transcript rendering", () => {
         await page.setViewport(width, 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&theme=light`)
         for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.sessions-page__toolbar') && document.querySelector('.sessions-table__row')`); i++) await Bun.sleep(50)
+        await page.evaluate(OPEN_SESSIONS_MORE)
         const result = await page.evaluate(`(() => { const content = document.querySelector('.sessions-page__content').getBoundingClientRect(); const page = document.querySelector('.sessions-page').getBoundingClientRect(); return { rows: document.querySelectorAll('.sessions-table__row').length, left: content.left, right: content.right, pageLeft: page.left, pageRight: page.right, headTop: document.querySelector('.sessions-page .page-head').getBoundingClientRect().top, headingTop: document.querySelector('.sessions-page__title').getBoundingClientRect().top, toolbarTop: document.querySelector('.sessions-page__content .sessions-page__toolbar').getBoundingClientRect().top, filterTop: document.querySelector('.filter-bar').getBoundingClientRect().top } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rows: (decodeNumber)(record["rows"]), left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]), pageLeft: (decodeNumber)(record["pageLeft"]), pageRight: (decodeNumber)(record["pageRight"]), headTop: (decodeNumber)(record["headTop"]), headingTop: (decodeNumber)(record["headingTop"]), toolbarTop: (decodeNumber)(record["toolbarTop"]), filterTop: (decodeNumber)(record["filterTop"]) } })
         expect(result.rows).toBeGreaterThan(0)
         expect(Math.abs(result.left - result.pageLeft)).toBeLessThanOrEqual(1)
@@ -782,9 +747,9 @@ describe("transcript rendering", () => {
     } finally { await page.close() }
   })
 
-  test("large synthetic transcripts mount a bounded window and a completed boundary keeps its divider reachable", async () => {
+  test("large synthetic transcripts mount a bounded window and stay complete across a compaction", async () => {
     if (!browser) throw new Error("Browser not started")
-    const counts: { readonly messages: number; readonly nodes: number; readonly reasoningBodies: number; readonly compactions: number; readonly height: number }[] = []
+    const counts: { readonly messages: number; readonly nodes: number; readonly reasoningBodies: number; readonly first: boolean; readonly height: number }[] = []
     for (const synthetic of ["full", "compacted"]) {
       const page = await browser.openPage()
       try {
@@ -793,8 +758,8 @@ describe("transcript rendering", () => {
         for (let i = 0; i < 80 && !await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); return root.scrollHeight - root.clientHeight - root.scrollTop <= 2 })()`); i++) await Bun.sleep(50)
         const mounted = await page.evaluate(`({ messages: document.querySelectorAll('.transcript-message').length, nodes: document.querySelectorAll('*').length, reasoningBodies: document.querySelectorAll('.transcript-reasoning__content').length, height: document.querySelector('.transcript').getBoundingClientRect().height })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, messages: (decodeNumber)(record["messages"]), nodes: (decodeNumber)(record["nodes"]), reasoningBodies: (decodeNumber)(record["reasoningBodies"]), height: (decodeNumber)(record["height"]) } })
         await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -300 })); root.scrollTop = 0 })()`)
-        for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('[data-message-id="msg_0"], .transcript-compaction') !== null`); i++) await Bun.sleep(25)
-        counts.push({ ...mounted, compactions: await page.evaluate(`document.querySelectorAll('.transcript-compaction').length`, decodeNumber) })
+        for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('[data-message-id="msg_0"]') !== null`); i++) await Bun.sleep(25)
+        counts.push({ ...mounted, first: await page.evaluate(`document.querySelector('[data-message-id="msg_0"]') !== null`, decodeBoolean) })
       } finally { await page.close() }
     }
     for (const count of counts) {
@@ -802,8 +767,8 @@ describe("transcript rendering", () => {
       expect(count.messages).toBeLessThanOrEqual(60)
       expect(count.nodes).toBeLessThan(6_000)
     }
-    expect(counts[0]!.height).toBeGreaterThan(counts[1]!.height)
-    expect(counts.map((count) => count.compactions)).toEqual([0, 1])
+    expect(counts[1]!.height).toBe(counts[0]!.height)
+    expect(counts.map((count) => count.first)).toEqual([true, true])
     console.log(`Synthetic transcript DOM: full ${counts[0]!.nodes} nodes, compacted ${counts[1]!.nodes} nodes`)
     expect(counts.map((count) => count.reasoningBodies)).toEqual([0, 0])
   })

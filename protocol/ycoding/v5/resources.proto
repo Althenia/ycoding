@@ -1125,6 +1125,7 @@ message ModelIncidentRecentQuery {
 
 message incident_recent_Request {
   required ModelIncidentRecentQuery query = 1;
+  optional bool additions = 2;
 }
 
 message incident_recent_Result {
@@ -1150,6 +1151,12 @@ message ModelIncident_Item {
   optional LosslessString profile = 8 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/model-incident.ts#ModelIncident.Item" utf16_min: 1 }];
   optional Model_Ref target = 9;
   optional ModelIncident_DecidedBy decidedBy = 10;
+  optional ModelIncident_Item_retry retry = 11;
+}
+
+message ModelIncident_Item_retry {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/model-incident.ts#ModelIncident.Item" }];
+  required LosslessString requestID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/model-incident.ts#ModelIncident.Item" }];
 }
 
 message ModelIncident_Item_ruleIDs {
@@ -2177,11 +2184,18 @@ message Model_Default_limit {
 
 message model_list_Request {
   required LocationQuery query = 1;
+  optional bool additions = 2;
 }
 
 message model_list_Result {
   required Location_Info location = 1;
   required model_list_Result_data data = 2;
+  repeated Model_Configured configured = 3;
+}
+
+message Model_Configured {
+  required LosslessString providerID = 1;
+  required LosslessString id = 2;
 }
 
 message model_list_Result_data {
@@ -2806,6 +2820,7 @@ message UsageDashboard_Info {
 message UsageDashboard_Preparing {
   required UsageDashboard_Preparing_status status = 1;
   optional UsageDashboard_Quota quota = 2;
+  optional LosslessString notice = 3;
 }
 
 message UsageDashboard_Error {
@@ -2894,6 +2909,7 @@ message usage_get_Result {
 
 message usage_report_Request {
   required SessionUsageReportQuery query = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#SessionUsageReportQuery" }];
+  optional bool additions = 2;
 }
 
 message usage_report_Result {
@@ -3727,6 +3743,10 @@ service server_mcp {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: SESSION scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: SESSION scopes: WORKSPACE }
       scope: LOCATION
       mutation: READ
       settlement: COMPLETED

@@ -122,19 +122,7 @@ impl Service {
                 }
                 append(tx, &event)?;
                 if let Some(binding) = binding {
-                    append(
-                        tx,
-                        &NewEvent {
-                            id: random_event_id()?.as_lossless().clone(),
-                            aggregate_id: event.aggregate_id.clone(),
-                            created: event.created,
-                            type_: "session.profile.bound.1".into(),
-                            data: ObjectEncoder::new()
-                                .field("sessionID", &event.aggregate_id)
-                                .field("binding", &binding)
-                                .finish(),
-                        },
-                    )?;
+                    bind_profile(tx, &event, &binding)?;
                 }
                 tx.get::<SessionTable>(&key(&event.aggregate_id))?
                     .ok_or(Error::Rejected("created Session missing"))
@@ -142,6 +130,26 @@ impl Service {
             .await?;
         super::info::from_row(&row)
     }
+}
+
+pub(super) fn bind_profile(
+    tx: &mut Write<'_>,
+    created: &NewEvent,
+    binding: &session_event::ProfileBinding,
+) -> Result<Event, Error> {
+    append(
+        tx,
+        &NewEvent {
+            id: random_event_id()?.as_lossless().clone(),
+            aggregate_id: created.aggregate_id.clone(),
+            created: created.created,
+            type_: "session.profile.bound.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", &created.aggregate_id)
+                .field("binding", binding)
+                .finish(),
+        },
+    )
 }
 
 pub(crate) async fn closing_write<R, F>(client: &Client, operation: F) -> Result<R, Error>
@@ -292,10 +300,13 @@ fn fold_decoded(
         event.type_.as_str(),
         Some("session.moved.1" | "session.revert.committed.1" | "session.deleted.2")
     ) {
-        ycoding_store::resources::remove_kv(
-            tx,
-            &super::runner::project_context::layout_key(&event.aggregate_id),
-        )?;
+        for key in [
+            super::runner::project_context::layout_key(&event.aggregate_id),
+            super::runner::project_context::released_layout_key(&event.aggregate_id),
+            super::runner::guidance::notes_key(&event.aggregate_id),
+        ] {
+            ycoding_store::resources::remove_kv(tx, &key)?;
+        }
     }
     match event.type_.as_str() {
         Some("session.autonomy.updated.1") => {
@@ -541,6 +552,7 @@ fn fold_decoded(
                     &event.aggregate_id,
                     input_id.as_lossless(),
                 )?;
+                ycoding_store::session::source_changed(tx, &event.aggregate_id, 0)?;
                 tx.delete::<MessageTable>(&key)?;
             }
         }
@@ -581,6 +593,12 @@ fn fold_decoded(
             let mut row = tx
                 .get::<SessionTable>(&key(&event.aggregate_id))?
                 .ok_or(Error::Rejected("Session not found"))?;
+            if matches!(
+                event.type_.as_str(),
+                Some("session.revert.staged.1" | "session.revert.cleared.1")
+            ) {
+                super::revert::reject_while_finishing(tx, &event.aggregate_id)?;
+            }
             match event.type_.as_str() {
                 Some("session.daybreak.set.1") => {
                     row.daybreak = object
@@ -661,12 +679,7 @@ fn fold_decoded(
             super::transcript::epoch(tx, &event.aggregate_id, event.seq)?;
         }
         Some("session.revert.committed.1") => {
-            super::revert::apply_committed(
-                tx,
-                &event.aggregate_id,
-                &object.field("to").map_err(record_error)?,
-                event.created,
-            )?;
+            super::revert::apply_committed(tx, event, &object.field("to").map_err(record_error)?)?;
             super::draft::retire_session(tx, &event.aggregate_id)?;
             super::transcript::epoch(tx, &event.aggregate_id, event.seq)?;
         }
@@ -681,6 +694,8 @@ fn fold_decoded(
         Some("session.deleted.2") => {
             let id = ycoding_schema::session::Id::new(event.aggregate_id.clone())
                 .map_err(record_error)?;
+            super::fork::forget(tx, &id)?;
+            super::revert::forget(tx, id.as_lossless())?;
             ycoding_store::resources::remove_kv(tx, &super::model_switch::intent_key(&id))?;
             ycoding_store::resources::remove_kv(
                 tx,
@@ -689,10 +704,18 @@ fn fold_decoded(
             tx.delete::<ycoding_store::resources::KvTable>(&key(
                 &super::question_settlement::pending_key(&id),
             ))?;
-            super::draft::retire_session(tx, &event.aggregate_id)?;
-            super::scenario::retire_session(tx, &event.aggregate_id)?;
-            super::recall::replay::remove(tx, &event.aggregate_id, |_| true)?;
-            super::skill::remove_automatic(tx, &id)?;
+            tables::retire_values(
+                tx,
+                &event.aggregate_id,
+                [
+                    super::draft::session_prefix(&event.aggregate_id),
+                    super::compaction_job::request_prefix(&event.aggregate_id),
+                    ycoding_store::session::source_key(&event.aggregate_id),
+                    super::scenario::session_prefix(&event.aggregate_id),
+                    super::recall::replay::prefix(&event.aggregate_id).into(),
+                    super::skill::automatic_prefix(&id).into(),
+                ],
+            )?;
             super::orchestration::delete_session(tx, &event.aggregate_id)?
         }
         Some("session.text.ended.1") => {

@@ -10,7 +10,7 @@ use ycoding_schema::{
 };
 use ycoding_store::{
     Error, Write,
-    resources::{KvTable, remove_kv_prefix, set_kv},
+    resources::{KvTable, set_kv},
     session::{Document, Event, MessageTable, NewEvent, SessionTable},
 };
 
@@ -88,7 +88,7 @@ fn quoted(value: &LosslessString) -> String {
     stringify_json(&JsonValue::String(value.clone()))
 }
 
-fn session_prefix(session: &LosslessString) -> LosslessString {
+pub(crate) fn session_prefix(session: &LosslessString) -> LosslessString {
     format!("{PREFIX}{}:", quoted(session)).into()
 }
 
@@ -109,10 +109,6 @@ fn block_key(
         quoted(block)
     )
     .into()
-}
-
-pub(crate) fn retire_session(tx: &mut Write<'_>, session: &LosslessString) -> Result<(), Error> {
-    remove_kv_prefix(tx, &session_prefix(session))
 }
 
 fn text(object: &JsonObject, name: &str) -> Option<LosslessString> {

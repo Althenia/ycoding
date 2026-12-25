@@ -901,6 +901,24 @@ body:has(.app) {
   50% { border-color: color-mix(in srgb, var(--yc-warning-graphic) 72%, var(--yc-plane-sheet)); box-shadow: var(--yc-elevation-raised), var(--yc-elevation-gate-glow-low); }
 }
 
+.requests[data-suite-surface="request-page"] .request {
+  padding-block: var(--yc-space-4);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  background-image: none;
+  box-shadow: none;
+  animation: none;
+}
+
+.requests[data-suite-surface="request-page"] .request__header {
+  color: var(--yc-ink);
+  font-family: var(--yc-font-sans);
+  font-size: var(--yc-size-sm);
+  line-height: var(--yc-leading-sm);
+  letter-spacing: 0;
+}
+
+.requests[data-suite-surface="request-page"] [data-detail] { display: none; }
+
 .request > form {
   display: grid;
   gap: var(--yc-space-3);
@@ -2322,7 +2340,7 @@ form .request__actions .button--secondary {
    composer, while full-width bands still reach the window edge. */
 @supports (scrollbar-gutter: stable) and selector(::-webkit-scrollbar) {
   @media (min-width: 768px) and (pointer: fine) and (forced-colors: none) {
-    .workspace__scroll, .command-palette__list {
+    .workspace__scroll, .command-palette__list, .app--settings .preferences:not(.suite-page) > .preferences__body {
       scrollbar-gutter: stable;
     }
 
@@ -2330,18 +2348,9 @@ form .request__actions .button--secondary {
       scrollbar-gutter: auto;
     }
 
-    .app--conversation.app--selected .workspace__main {
-      grid-template-columns: minmax(0, 1fr) var(--yc-scrollbar-size);
+    .app--conversation.app--selected .workspace__main > :not(.reader-panel, .workspace__scroll) {
+      margin-inline-end: var(--yc-scrollbar-size);
     }
-
-    .app--conversation.app--selected .workspace__main > :not(.reader-panel) {
-      grid-column: 1;
-    }
-
-    .app--conversation.app--selected .workspace__main > .workspace__scroll {
-      grid-column: 1 / -1;
-    }
-
   }
 }
 .companion [role="tabpanel"]:not([hidden]) { animation: yc-motion-fade var(--yc-motion-effect-dur) var(--yc-motion-ease) both, yc-motion-rise var(--yc-motion-spatial-dur) var(--yc-motion-ease) both; }
@@ -2411,7 +2420,7 @@ form .request__actions .button--secondary {
 .audio-access .preferences__body { padding: clamp(26px,4vw,55px) clamp(22px,5.1vw,100px) 72px; scrollbar-gutter: auto; }
 .audio-access .preferences__inner { max-inline-size: 945px; }
 .audio-access .preferences__heading { margin-block-end: 25px; }
-.audio-access .preferences__heading h1 { margin-block-start: 8px; }
+.preferences__heading .audio-access__group + h1 { margin-block-start: 8px; }
 .audio-access__group { color: var(--yc-ink-tertiary); text-transform: uppercase; font: 12px/16px var(--yc-font-mono); letter-spacing: .015em; }
 .audio-access .preferences__rail h3 { font-size: 11px; letter-spacing: .065em; }
 .audio-access .preferences__rail nav button { font-size: 14.5px; }
@@ -2466,3 +2475,5 @@ form .request__actions .button--secondary {
   .audio-bar button, .audio-bar button:active { transform: none; }
 }
 .overlay--sessions-sheet .overlay__body, .overlay--workspace-details .overlay__body { padding: 0; }
+.request--review .request__fields { align-items: baseline; }
+.request--review .request__fields dd > .button { justify-content: flex-start; padding-inline: 0; text-align: start; }

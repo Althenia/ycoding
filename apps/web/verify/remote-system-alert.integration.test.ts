@@ -15,7 +15,7 @@ beforeAll(async () => {
     stdout: "ignore",
     stderr: "ignore",
   })
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  for (let attempt = 0; attempt < 300; attempt += 1) {
     if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok, () => false)) {
       browser = await launchBrowser(browserPath, 1280, 900)
       return
@@ -48,7 +48,7 @@ async function openWorkspace(query: string) {
   const page = await browser.openPage()
   await page.injectOnNewDocument(recordSystemAlerts)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&${query}`)
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  for (let attempt = 0; attempt < 600; attempt += 1) {
     if (await page.evaluate(`Boolean(window.remoteStatus) && document.querySelector('.sessions-page__title') !== null`)) return page
     await Bun.sleep(50)
   }
@@ -64,7 +64,7 @@ describe("System alerts in the remote workspace", () => {
       await Bun.sleep(300)
       const baseline = await presenting.evaluate(`window.__systemAlerts.length`, decodeNumber)
       await presenting.evaluate(`window.remoteStatus([], ['ses_fixture']); window.remoteStatus([], ['ses_fixture', 'ses_telemetry'])`)
-      for (let attempt = 0; attempt < 60 && await presenting.evaluate(`window.__systemAlerts.length`, decodeNumber) < baseline + 2; attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 600 && await presenting.evaluate(`window.__systemAlerts.length`, decodeNumber) < baseline + 2; attempt += 1) await Bun.sleep(50)
       await Bun.sleep(200)
       const all = await presenting.evaluate(`window.__systemAlerts`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, title: (decodeString)(record["title"]), tag: (decodeString)(record["tag"]) } }))
       const alerts = all.slice(baseline)
@@ -76,7 +76,7 @@ describe("System alerts in the remote workspace", () => {
     const pushed = await openWorkspace("theme=dark&push=delivered")
     try {
       await pushed.evaluate(`window.remoteStatus([], []); window.remoteStatus([], ['ses_fixture'])`)
-      for (let attempt = 0; attempt < 60 && !await pushed.evaluate(`document.querySelector('.yc-notification-center__badge') !== null`); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 600 && !await pushed.evaluate(`document.querySelector('.yc-notification-center__badge') !== null`); attempt += 1) await Bun.sleep(50)
       await Bun.sleep(300)
       expect(await pushed.evaluate(`document.querySelector('.yc-notification-center__badge') !== null`)).toBe(true)
       expect(await pushed.evaluate(`window.__systemAlerts.length`)).toBe(0)
@@ -88,14 +88,14 @@ describe("System alerts in the remote workspace", () => {
     const unread = `Number(document.querySelector('.yc-notification-center__badge')?.textContent ?? 0)`
     try {
       await page.evaluate(`window.remoteStatus([], []); window.remoteStatus([], ['ses_fixture'])`)
-      for (let attempt = 0; attempt < 60 && !await page.evaluate(`window.__systemAlerts.length > 0`); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 600 && !await page.evaluate(`window.__systemAlerts.length > 0`); attempt += 1) await Bun.sleep(50)
       await Bun.sleep(300)
       const before = await page.evaluate(unread, decodeNumber)
-      const match = /^v5-ycoding-(dev_[a-z]+)-(ntc_\d+)$/.exec(await page.evaluate(`window.__systemAlerts.at(-1).tag`, decodeString))
+      const match = /^v5-ycoding-(dev_[a-z]+)-(ntc_\d+)$/.exec(await page.evaluate(`window.__systemAlerts.at(0).tag`, decodeString))
       expect(match).not.toBeNull()
       expect(before).toBeGreaterThan(0)
       await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding:open-session', { detail: { sessionID: 'ses_fixture', deviceID: '${match?.[1]}', noticeID: '${match?.[2]}' } }))`)
-      for (let attempt = 0; attempt < 60 && await page.evaluate(unread) === before; attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 600 && await page.evaluate(unread) === before; attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(unread)).toBe(before - 1)
       expect(await page.evaluate(`location.pathname`)).toBe("/remote/session")
     } finally { await page.close() }

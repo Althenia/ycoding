@@ -11,9 +11,8 @@ use ycoding_store::{
     coordination::{self, GroupTable, MemberTable},
     resources,
     session::{
-        ContextStateTable, EventTable, ExclusionTable, InstructionBlobTable, InstructionStateTable,
-        JobTable, ManifestTable, PendingTable, RevisionTable, SequenceTable, SessionTable,
-        delete_aggregate, manifest_references,
+        EventTable, InstructionBlobTable, InstructionStateTable, PendingTable, SequenceTable,
+        SessionTable, delete_aggregate,
     },
     tuple_key,
 };
@@ -290,26 +289,15 @@ impl Service {
                 else {
                     return Ok((Vec::new(), BTreeSet::new()));
                 };
-                let manifests = manifests(tx, &writer, &family)?;
-                let states = provider_states(tx, &family)?;
                 let instructions = instruction_hashes(tx, &family)?;
                 removal::delete(tx, &family, now)?;
                 for member in &family {
                     delete_aggregate(tx, member)?;
                 }
-                for digest in manifests {
-                    if manifest_references(tx, &digest)? == 0 {
-                        tx.delete::<ManifestTable>(&key(&digest))?;
-                    }
-                }
-                for digest in states {
-                    if resources::state_blob_references(tx, &digest)? == 0 {
-                        resources::delete_state_blob(tx, &digest)?;
-                    }
-                }
                 Ok((family, instructions))
             })?
             .await?;
+        removal::finish(&self.client).await;
         Ok(Removal {
             members: family
                 .into_iter()
@@ -572,60 +560,6 @@ fn goal_active(autonomy: Option<&JsonValue>) -> bool {
     goal.get(&"status".into()) == Some(&JsonValue::String("active".into()))
 }
 
-fn manifests(
-    tx: &mut Write<'_>,
-    client: &Client,
-    family: &[LosslessString],
-) -> Result<BTreeSet<LosslessString>, Error> {
-    let members: BTreeSet<&LosslessString> = family.iter().collect();
-    let mut digests = BTreeSet::new();
-    for member in family {
-        let prefix = key(member);
-        digests.extend(
-            under::<RevisionTable>(tx, &prefix)?
-                .into_iter()
-                .filter_map(|row| row.manifest_digest),
-        );
-        digests.extend(
-            under::<ExclusionTable>(tx, &prefix)?
-                .into_iter()
-                .map(|row| row.manifest_digest),
-        );
-        digests.extend(
-            tx.get::<ContextStateTable>(&prefix)?
-                .and_then(|row| row.manifest_digest),
-        );
-    }
-    let snapshot = client.snapshot()?;
-    let null_manifest = tuple_key(&[KeyPart::Null]);
-    let mut after = None;
-    loop {
-        let page = skip::index_page::<JobTable>(
-            &snapshot,
-            "session_compaction_job_manifest_idx",
-            IndexQuery {
-                lower: Bound::Excluded(&null_manifest),
-                upper: Bound::Unbounded,
-                prefix: None,
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: PAGE,
-            },
-            STAGE,
-        )?;
-        digests.extend(
-            page.records
-                .into_iter()
-                .filter(|row| members.contains(&row.session_id))
-                .filter_map(|row| row.manifest_digest),
-        );
-        let Some(next) = page.next else {
-            return Ok(digests);
-        };
-        after = Some(next);
-    }
-}
-
 fn has_external_fork(
     root: &LosslessString,
     children: &BTreeMap<LosslessString, Vec<LosslessString>>,
@@ -647,21 +581,6 @@ fn has_external_fork(
                 .any(|fork_child| !members.contains(fork_child))
         })
     })
-}
-
-fn provider_states(
-    tx: &mut Write<'_>,
-    family: &[LosslessString],
-) -> Result<BTreeSet<LosslessString>, Error> {
-    let mut digests = BTreeSet::new();
-    for member in family {
-        digests.extend(
-            under::<resources::StateLinkTable>(tx, &key(member))?
-                .into_iter()
-                .map(|row| row.blob_digest),
-        );
-    }
-    Ok(digests)
 }
 
 fn instruction_hashes(
@@ -767,18 +686,6 @@ fn values(value: &JsonValue) -> impl Iterator<Item = LosslessString> + '_ {
             JsonValue::String(hash) => Some(hash.clone()),
             _ => None,
         })
-}
-
-fn under<T: TableSpec>(tx: &mut Write<'_>, prefix: &[u8]) -> Result<Vec<T::Record>, Error> {
-    let mut upper = prefix.to_vec();
-    while upper.last() == Some(&u8::MAX) {
-        upper.pop();
-    }
-    let Some(last) = upper.last_mut() else {
-        return Err(Error::Rejected("cascade requires a bounded tuple prefix"));
-    };
-    *last += 1;
-    tx.scan::<T>(Bound::Included(prefix), Bound::Excluded(&upper), usize::MAX)
 }
 
 fn prefixed(prefix: &[u8], limit: usize) -> IndexQuery<'_> {

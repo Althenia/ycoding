@@ -5,7 +5,12 @@ use super::{
 };
 use crate::{
     job::{self, Jobs},
-    resources::{agent, config::Configuration, domain_state::DomainState},
+    resources::{
+        agent,
+        config::Configuration,
+        decision::{engine::DecisionEngine, workflows},
+        domain_state::DomainState,
+    },
     session::{
         execution,
         orchestration::{self, Preflight},
@@ -33,6 +38,7 @@ pub trait Execution: Send + Sync {
     fn resume(&self, id: session::Id) -> RunFuture;
     fn interrupt(&self, id: session::Id) -> RunFuture;
     fn request_interrupt(&self, id: &session::Id) -> Outcome;
+    fn active(&self) -> Vec<session::Id>;
 }
 impl Execution for &'static execution::Execution {
     fn resume(&self, id: session::Id) -> RunFuture {
@@ -46,6 +52,9 @@ impl Execution for &'static execution::Execution {
     fn request_interrupt(&self, id: &session::Id) -> Outcome {
         execution::Execution::request_interrupt(self, id)
     }
+    fn active(&self) -> Vec<session::Id> {
+        execution::Execution::active(self)
+    }
 }
 pub struct Subagent {
     pub store: store::Service,
@@ -57,8 +66,37 @@ pub struct Subagent {
     pub agents: DomainState<agent::Service>,
     pub config: Arc<Configuration>,
     pub collator: Arc<crate::tools::code_mode::Collation>,
+    pub decisions: Option<DecisionEngine>,
 }
 impl Subagent {
+    fn watch_model(&self, child: &ycoding_schema::session::Id, task: &str, model: &model::Ref) {
+        let Some(engine) = self.decisions.clone() else {
+            return;
+        };
+        let mut models = vec![model.clone()];
+        for candidate in crate::session::runner::fallback_chain(&self.config, model) {
+            if !models.contains(&candidate) {
+                models.push(candidate);
+            }
+        }
+        let models = models
+            .iter()
+            .filter_map(|model| {
+                Some(workflows::ModelCandidate {
+                    name: workflows::model_name(model),
+                    facts: self.preflight.model_facts(model)?,
+                })
+            })
+            .collect::<Vec<_>>();
+        if models.len() < 2 || models[0].name != workflows::model_name(model) {
+            return;
+        }
+        let (child, task) = (child.clone(), task.chars().take(2_000).collect::<String>());
+        crate::exec::spawn(async move {
+            workflows::watch_child_model(&engine, &child, &task, &models).await;
+        })
+        .detach();
+    }
     pub fn available_agents(
         &self,
         context: &Context,
@@ -183,7 +221,7 @@ impl Tool for Subagent {
             let description: LosslessString = fields.field("description").map_err(invalid)?;
             let prompt: LosslessString = fields.field("prompt").map_err(invalid)?;
             let _: Option<bool> = fields.optional("background").map_err(invalid)?;
-            let selected: Option<model::Ref> = fields.optional("model").map_err(invalid)?;
+            let selected_model: Option<model::Ref> = fields.optional("model").map_err(invalid)?;
             let shared_context = raw
                 .get(&"shared_context".into())
                 .map(crate::session::shared_context::Selection::decode)
@@ -256,7 +294,7 @@ impl Tool for Subagent {
                     &context.session_id,
                     &orchestration::PreflightRequest {
                         agent: agent.clone(),
-                        model: selected,
+                        model: selected_model.clone(),
                         caller: Some(context.agent.clone()),
                     },
                 )
@@ -287,6 +325,14 @@ impl Tool for Subagent {
             if context.cancellation.is_cancelled() {
                 return Err(Failure::Cancelled);
             }
+            let open_model = (selected_model.is_none()
+                && self
+                    .agents
+                    .snapshot()
+                    .resolve(Some(&prepared.agent))
+                    .is_some_and(|agent| agent.model.is_none()))
+            .then(|| prepared.model.clone());
+            let task = prompt.to_utf8().unwrap_or_default();
             let launched = self
                 .orchestration
                 .launch_attributed_with_context(
@@ -295,7 +341,7 @@ impl Tool for Subagent {
                         source: context.source.clone(),
                         invocation_id: context.invocation_id().clone(),
                         description: description.to_utf8().unwrap_or_default(),
-                        prompt: prompt.to_utf8().unwrap_or_default(),
+                        prompt: task.clone(),
                         depth_limit: limit,
                         prepared,
                         guardrails: self.policy.guardrails.clone(),
@@ -315,6 +361,9 @@ impl Tool for Subagent {
                     .await
                     .map_err(failure)?;
                 return Err(Failure::Cancelled);
+            }
+            if let Some(model) = &open_model {
+                self.watch_model(&child.session_id, &task, model);
             }
             let JsonValue::Object(structured) = ObjectEncoder::new()
                 .field("sessionID", &child.session_id)

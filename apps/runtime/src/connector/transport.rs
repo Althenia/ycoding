@@ -44,6 +44,7 @@ pub struct Settings {
     pub reconnect_max: Duration,
     pub reconnect_reset_after: Duration,
     pub conflict_delay: Duration,
+    pub link_silence: Duration,
     pub read_bound: Duration,
     renewal_backoff_initial: Duration,
     renewal_backoff_max: Duration,
@@ -58,6 +59,9 @@ impl Settings {
             reconnect_max: Duration::from_secs(2),
             reconnect_reset_after: Duration::from_secs(60),
             conflict_delay: Duration::from_secs(60),
+            link_silence: Duration::from_millis(
+                ycoding_protocol::connection::RELAY_PONG_TIMEOUT_MS,
+            ),
             read_bound: crate::liveness::STALL_BOUND,
             renewal_backoff_initial: Duration::from_secs(2),
             renewal_backoff_max: Duration::from_secs(30),
@@ -156,6 +160,7 @@ async fn supervise(
     let mut attempt = 0u32;
     let mut starts = 0u64;
     let mut lost = None;
+    let mut own_leg_ended: Option<Instant> = None;
     let mut lease = None;
     let mut monitor = None;
     let mut tasks = DispatchTasks {
@@ -368,6 +373,11 @@ async fn supervise(
             continue;
         }
         let is_conflict = result == Err(Error::Conflict);
+        if established_ms.is_some() && !is_conflict {
+            own_leg_ended = Some(Instant::now());
+        }
+        let held_by_own_leg =
+            is_conflict && own_leg_ended.is_some_and(|ended| ended.elapsed() < OWN_LEG_HELD);
         let cooldown = settings.credentials.cooldown();
         let is_rate_limited = cooldown.is_some_and(|c| c.rate_limited)
             || matches!(
@@ -406,7 +416,12 @@ async fn supervise(
         if sleep_jumped {
             attempt = 0;
         }
-        let (base_delay, message) = if is_conflict {
+        let (base_delay, message) = if held_by_own_leg {
+            (
+                OWN_LEG_RETRY.min(settings.conflict_delay),
+                "Waiting for the relay to release the previous connection; retrying.",
+            )
+        } else if is_conflict {
             (
                 settings.conflict_delay,
                 "Another connector is online for this device. Close that connection or wait for it to expire; retrying.",
@@ -571,7 +586,13 @@ async fn reap(jobs: &mut Vec<TaskHandle<()>>) -> Result<(), Error> {
     Ok(())
 }
 
-const INVALIDATION_WINDOW: Duration = Duration::from_millis(250);
+const INVALIDATION_WINDOW: Duration = Duration::from_secs(1);
+const UNOBSERVED_INVALIDATION_WINDOW: Duration = Duration::from_secs(30);
+const APP_PING_INTERVAL_MS: u64 = 10_000;
+const LINK_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+const OWN_LEG_HELD: Duration = Duration::from_secs(45);
+const OWN_LEG_RETRY: Duration = Duration::from_secs(3);
+const RELAY_COALESCE_MS: u64 = 100;
 
 const QUOTA_REFRESH: Duration = Duration::from_secs(60);
 
@@ -660,6 +681,10 @@ struct Driver {
     track_stop: watch::Sender<bool>,
     dynamic_tracks: crate::tracks::DynamicTracks,
     bound_tracks: BTreeMap<String, TrackPublisher>,
+    presence_reported: bool,
+    hidden: bool,
+    index_watchers: std::sync::Arc<()>,
+    watched_budgets: ycoding_protocol::connection::Budgets,
 }
 
 type ConnectionEnd = (&'static str, Option<u16>, String);
@@ -953,6 +978,7 @@ async fn connect(
             }
         })
         .inspect_err(|error| startup_failure(*error, StartupStage::Socket))?;
+    carrier.set_keepalive(LINK_KEEPALIVE_INTERVAL, settings.link_silence);
     if !control.current(intent.generation) {
         return Err(local_fault("intent_changed"));
     }
@@ -962,16 +988,26 @@ async fn connect(
     } else {
         None
     };
+    let watched_budgets = ycoding_protocol::connection::Budgets {
+        ping_interval_ms: environment
+            .services
+            .budgets
+            .ping_interval_ms
+            .min(APP_PING_INTERVAL_MS),
+        interactive_coalesce_ms: environment
+            .services
+            .budgets
+            .interactive_coalesce_ms
+            .max(RELAY_COALESCE_MS),
+        ..environment.services.budgets.clone()
+    };
     let mut machine = Connection::new(
         Config {
             local_role: v5::PeerRole::Agent,
             peer_role: v5::PeerRole::Relay,
             source_epoch: environment.services.identity.source_epoch.clone(),
             connection_epoch: String::new(),
-            budgets: ycoding_protocol::connection::Budgets {
-                ping_interval_ms: environment.services.budgets.ping_interval_ms.min(1_000),
-                ..environment.services.budgets.clone()
-            },
+            budgets: watched_budgets.clone(),
             authorized_sessions: BTreeSet::new(),
             authorized_workspaces: BTreeSet::new(),
             reservation: None,
@@ -986,7 +1022,7 @@ async fn connect(
         0,
     )
     .map_err(|_| Error::Setup)?;
-    machine.set_pong_timeout_ms(ycoding_protocol::connection::RELAY_PONG_TIMEOUT_MS);
+    machine.set_pong_timeout_ms(settings.link_silence.as_millis() as u64);
     let (track_stop, _) = watch::channel(false);
     let dynamic_tracks = crate::tracks::DynamicTracks::new(tasks.pacing.wake.clone());
     dynamic_tracks.bind(&mut machine);
@@ -1006,6 +1042,10 @@ async fn connect(
         notifications: notifications::Notifications::new(),
         track_stop,
         dynamic_tracks,
+        presence_reported: tracks,
+        hidden: false,
+        index_watchers: Default::default(),
+        watched_budgets,
         bound_tracks: BTreeMap::new(),
     };
     let wake = tasks.pacing.wake.clone();
@@ -1070,6 +1110,12 @@ async fn connect(
             .pong_overdue(driver.now())
             .then(|| carrier.try_recv())
             .flatten();
+        let spacing = driver.pace();
+        carrier.set_record_interval(if driver.established && !core.voice_media.active() {
+            spacing
+        } else {
+            Duration::ZERO
+        });
         let event = 'event: {
             if let Some(incoming) = queued {
                 break 'event Event::Incoming(incoming);
@@ -1131,7 +1177,7 @@ async fn connect(
                     invalidation_pending = false;
                     due_invalidation.get_or_insert_with(Instant::now);
                 }
-                let spaced = invalidated_at.map(|at| at + INVALIDATION_WINDOW);
+                let spaced = invalidated_at.map(|at| at + driver.invalidation_window());
                 if due_invalidation
                     .is_some_and(|due| spaced.map_or(due, |next| due.max(next)) <= Instant::now())
                 {
@@ -1213,7 +1259,8 @@ async fn connect(
                 Some(ready_by)
             };
             if let Some(due) = due_invalidation {
-                let due = invalidated_at.map_or(due, |at| due.max(at + INVALIDATION_WINDOW));
+                let due =
+                    invalidated_at.map_or(due, |at| due.max(at + driver.invalidation_window()));
                 deadline = Some(deadline.map_or(due, |value| value.min(due)));
             }
             for due in [
@@ -1773,7 +1820,9 @@ async fn connect(
                             }
                             Decision::Control(received) => {
                                 match received.kind {
-                                    Some(v5::control::Kind::Priority(_)) => {}
+                                    Some(v5::control::Kind::Priority(priority)) => {
+                                        driver.relay_priority(priority.mode)
+                                    }
                                     Some(v5::control::Kind::SubscriptionSnapshot(snapshot)) => {
                                         let operation_id = dispatcher
                                             .operation_id("event.subscribe")
@@ -2107,6 +2156,7 @@ fn protocol_error(error: ProtocolError) -> Error {
         ProtocolError::Limit
         | ProtocolError::Closed
         | ProtocolError::Clock
+        | ProtocolError::Timeout
         | ProtocolError::Unknown => Error::Transport,
         _ => Error::Incompatible,
     }
@@ -2399,6 +2449,39 @@ impl Driver {
         Ok(())
     }
 
+    pub(super) fn observed(&self) -> bool {
+        !self.hidden
+            && (!self.presence_reported
+                || std::sync::Arc::strong_count(&self.index_watchers) > 1
+                || self.machine.has_relay_interest())
+    }
+
+    fn relay_priority(&mut self, mode: i32) {
+        self.hidden = mode == v5::PriorityMode::Background as i32;
+        if !self.hidden {
+            self.notification_watched();
+        }
+    }
+
+    fn pace(&mut self) -> Duration {
+        let coalesce = if self.observed() {
+            self.watched_budgets.interactive_coalesce_ms
+        } else {
+            self.watched_budgets.background_coalesce_ms
+        };
+        self.machine
+            .set_pacing(self.watched_budgets.ping_interval_ms, coalesce);
+        Duration::from_millis(coalesce)
+    }
+
+    fn invalidation_window(&self) -> Duration {
+        if self.observed() {
+            INVALIDATION_WINDOW
+        } else {
+            UNOBSERVED_INVALIDATION_WINDOW
+        }
+    }
+
     fn handle_track_request(&mut self, request: TrackRequest, core: &crate::Core) {
         if !self.established {
             request.reject(REQUEST_ERROR_UNAUTHORIZED, "connection not established");
@@ -2422,14 +2505,20 @@ impl Driver {
         match track {
             crate::tracks::TrackName::Index => {
                 let publisher = request.accept(1);
-                spawn_read_stream(crate::tracks::run_index_track(
-                    publisher,
-                    core,
-                    epoch,
-                    source_epoch,
-                    true,
-                    stop,
-                ))
+                self.notification_watched();
+                let watcher = self.index_watchers.clone();
+                spawn_read_stream(async move {
+                    crate::tracks::run_index_track(
+                        publisher,
+                        core,
+                        epoch,
+                        source_epoch,
+                        true,
+                        stop,
+                    )
+                    .await;
+                    drop(watcher);
+                })
                 .detach();
             }
             crate::tracks::TrackName::SessionLive(session_id) => {
@@ -2653,6 +2742,7 @@ mod tests {
             ProtocolError::Limit,
             ProtocolError::Closed,
             ProtocolError::Clock,
+            ProtocolError::Timeout,
             ProtocolError::Unknown,
         ] {
             assert_eq!(protocol_error(local), Error::Transport, "{local:?}");
@@ -2869,6 +2959,10 @@ mod tests {
                 track_stop: watch::channel(false).0,
                 dynamic_tracks: crate::tracks::DynamicTracks::default(),
                 bound_tracks: BTreeMap::new(),
+                presence_reported: false,
+                hidden: false,
+                index_watchers: Default::default(),
+                watched_budgets: Default::default(),
             };
             let mut carrier = crate::wire_trace::departed_peer::carrier().await;
             progress.send(()).unwrap();

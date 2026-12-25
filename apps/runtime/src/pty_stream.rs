@@ -65,6 +65,7 @@ pub async fn upgrade(
         },
         request_id: String::new(),
         remote: false,
+        older_peer: false,
         mcp: None,
         external: None,
         cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

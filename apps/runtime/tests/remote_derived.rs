@@ -236,7 +236,7 @@ fn requests(fixture: &Fixture) -> Vec<(&'static str, v5::Scope, Vec<u8>)> {
         (
             NAMES[14],
             scope.clone(),
-            v5::SessionTeamShellListRequest {}.encode_to_vec(),
+            v5::SessionTeamShellListRequest { additions: None }.encode_to_vec(),
         ),
         (
             NAMES[15],
@@ -714,7 +714,7 @@ async fn all_16_successes_cross_real_connector_and_reject_expired_owner_authorit
         .ask(
             NAMES[14],
             session_scope(&fixture.root),
-            v5::SessionTeamShellListRequest {},
+            v5::SessionTeamShellListRequest { additions: None },
         )
         .await;
     assert!(!list.truncated);
@@ -1297,7 +1297,7 @@ async fn family_shells_use_recorded_locations_filter_foreign_owners_and_fail_clo
         .ask(
             NAMES[14],
             session_scope(&fixture.root),
-            v5::SessionTeamShellListRequest {},
+            v5::SessionTeamShellListRequest { additions: None },
         )
         .await;
     assert_eq!(list.data.items.len(), 1);
@@ -1324,7 +1324,7 @@ async fn family_shells_use_recorded_locations_filter_foreign_owners_and_fail_clo
         .refuse(
             NAMES[14],
             session_scope(&fixture.child),
-            v5::SessionTeamShellListRequest {},
+            v5::SessionTeamShellListRequest { additions: None },
             12,
         )
         .await;
@@ -1414,7 +1414,7 @@ async fn family_shell_stop_retains_output_and_undo_does_not_launch_another_proce
             .ask(
                 NAMES[14],
                 session_scope(&fixture.root),
-                v5::SessionTeamShellListRequest {},
+                v5::SessionTeamShellListRequest { additions: None },
             )
             .await;
         assert_eq!(list.data.items.len(), count);
@@ -1458,7 +1458,7 @@ async fn family_shell_list_keeps_completed_output_scoped_to_each_parallel_owner(
         .ask(
             NAMES[14],
             session_scope(&fixture.root),
-            v5::SessionTeamShellListRequest {},
+            v5::SessionTeamShellListRequest { additions: None },
         )
         .await;
     assert!(!list.truncated);
@@ -1502,10 +1502,13 @@ async fn family_shell_list_keeps_completed_output_scoped_to_each_parallel_owner(
         .ask(
             NAMES[14],
             session_scope(&fixture.root),
-            v5::SessionTeamShellListRequest {},
+            v5::SessionTeamShellListRequest {
+                additions: Some(true),
+            },
         )
         .await;
     assert!(!completed.truncated);
+    assert_eq!(completed.running_truncated, Some(false));
     assert_eq!(completed.data.items.len(), 2);
     for (job, owner) in [(&first, &fixture.root), (&second, &fixture.child)] {
         let JsonValue::String(id) = job.id.encode() else {
@@ -3344,7 +3347,7 @@ async fn family_shell_list_rechecks_live_owners_after_platform_resolution() {
         .ask(
             NAMES[14],
             session_scope(&fixture.root),
-            v5::SessionTeamShellListRequest {},
+            v5::SessionTeamShellListRequest { additions: None },
         )
         .await;
     assert!(list.data.items.is_empty() && !list.truncated);
@@ -3357,6 +3360,484 @@ async fn family_shell_list_rechecks_live_owners_after_platform_resolution() {
             .unwrap()
             .status,
         shell::Status::Running
+    );
+    harness.close().await;
+    fixture.close().await;
+}
+
+fn raw_shell_id(shell: &shell::Info) -> String {
+    let JsonValue::String(id) = shell.id.encode() else {
+        unreachable!()
+    };
+    id.as_str().unwrap().to_owned()
+}
+
+fn shell_kill(shell: &shell::Info) -> v5::SessionTeamShellKillRequest {
+    v5::SessionTeamShellKillRequest {
+        payload: v5::SessionTeamShellKillRequestPayload {
+            shell_id: text(&raw_shell_id(shell)),
+        },
+    }
+}
+
+async fn listed_owners(harness: &mut Harness, root: &str) -> (BTreeSet<String>, bool) {
+    let list: v5::SessionTeamShellListResult = harness
+        .ask(
+            NAMES[14],
+            session_scope(root),
+            v5::SessionTeamShellListRequest { additions: None },
+        )
+        .await;
+    (
+        list.data
+            .items
+            .iter()
+            .map(|item| units(&item.owner_id))
+            .collect(),
+        list.truncated,
+    )
+}
+
+struct Listed {
+    running: BTreeSet<String>,
+    rows: usize,
+    truncated: bool,
+    running_truncated: Option<bool>,
+}
+
+async fn listed_commands(harness: &mut Harness, root: &str, additions: Option<bool>) -> Listed {
+    let list: v5::SessionTeamShellListResult = harness
+        .ask(
+            NAMES[14],
+            session_scope(root),
+            v5::SessionTeamShellListRequest { additions },
+        )
+        .await;
+    Listed {
+        running: list
+            .data
+            .items
+            .iter()
+            .filter(|item| units(&item.status) == "running")
+            .map(|item| units(&item.id))
+            .collect(),
+        rows: list.data.items.len(),
+        truncated: list.truncated,
+        running_truncated: list.running_truncated,
+    }
+}
+
+#[compio::test]
+async fn fifty_running_commands_are_all_listed_whatever_finished_ones_surround_them() {
+    #[derive(Clone, Copy)]
+    enum Order {
+        FinishedFirst,
+        FinishedLast,
+        Alternating,
+    }
+    for order in [
+        Order::FinishedFirst,
+        Order::FinishedLast,
+        Order::Alternating,
+    ] {
+        let finished = |index: usize| match order {
+            Order::FinishedFirst => index < 25,
+            Order::FinishedLast => index >= 50,
+            Order::Alternating => index % 3 == 1,
+        };
+        let fixture = Fixture::new().await;
+        let mut harness = Harness::new(fixture.environment(true)).await;
+        let mut running = BTreeSet::new();
+        for index in 0..75 {
+            let done = finished(index);
+            let job = remote_derived_support::owned_shell(
+                &fixture.child_platform,
+                Some(&fixture.child),
+                if done { "true" } else { "sleep 60" },
+            )
+            .await;
+            if done {
+                ycoding_core::exec::timeout(
+                    connector_support::WAIT,
+                    fixture.child_platform.shell.wait(&job.id),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            } else {
+                running.insert(raw_shell_id(&job));
+            }
+        }
+        let listed = listed_commands(&mut harness, &fixture.root, Some(true)).await;
+        assert_eq!(listed.running, running);
+        assert_eq!(listed.running.len(), 50);
+        assert_eq!(listed.rows, 50);
+        assert!(listed.truncated);
+        assert_eq!(listed.running_truncated, Some(false));
+        remote_derived_support::owned_shell(
+            &fixture.child_platform,
+            Some(&fixture.child),
+            "sleep 60",
+        )
+        .await;
+        let over = listed_commands(&mut harness, &fixture.root, Some(true)).await;
+        assert_eq!((over.running.len(), over.rows), (50, 50));
+        assert!(over.truncated);
+        assert_eq!(over.running_truncated, Some(true));
+        let unasked = listed_commands(&mut harness, &fixture.root, None).await;
+        assert_eq!(unasked.running_truncated, None);
+        assert!(unasked.truncated);
+        harness.close().await;
+        fixture.close().await;
+    }
+}
+
+#[compio::test]
+async fn a_member_whose_commands_cannot_be_read_leaves_the_running_list_incomplete() {
+    let fixture = Fixture::new().await;
+    remote_derived_support::owned_shell(&fixture.platform, Some(&fixture.root), "sleep 60").await;
+    let mut environment = fixture.environment(true);
+    let core = Arc::get_mut(&mut environment)
+        .unwrap()
+        .services
+        .core
+        .as_mut()
+        .unwrap();
+    let resolve = core.platform.take().unwrap();
+    let directory = fixture.child_directory.clone();
+    core.platform = Some(Arc::new(move |location| {
+        if location.directory.as_lossless().as_str() == Some(directory.as_str()) {
+            return Err("unreadable".into());
+        }
+        resolve(location)
+    }));
+    let mut harness = Harness::new(environment).await;
+    let listed = listed_commands(&mut harness, &fixture.root, Some(true)).await;
+    assert_eq!(listed.rows, 1);
+    assert!(listed.truncated);
+    assert_eq!(listed.running_truncated, Some(true));
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn nested_subagent_commands_are_listed_and_stopped_from_the_root_only_within_its_family() {
+    let fixture = Fixture::new().await;
+    let grandchild = format!("{}_grandchild", fixture.child);
+    let great = format!("{}_great", fixture.child);
+    let stranger = format!("{}_stranger", fixture.other);
+    for (id, parent, agent) in [
+        (&grandchild, &fixture.child, "explore"),
+        (&great, &grandchild, "build"),
+        (&stranger, &fixture.other, "build"),
+    ] {
+        create(
+            id,
+            &fixture.project,
+            &fixture.child_directory,
+            Some(parent),
+            agent,
+        )
+        .await;
+    }
+    let mut shells = Vec::new();
+    for owner in [&grandchild, &great, &stranger] {
+        shells.push(
+            remote_derived_support::owned_shell(&fixture.child_platform, Some(owner), "sleep 30")
+                .await,
+        );
+    }
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let list: v5::SessionTeamShellListResult = harness
+        .ask(
+            NAMES[14],
+            session_scope(&fixture.root),
+            v5::SessionTeamShellListRequest { additions: None },
+        )
+        .await;
+    assert!(!list.truncated);
+    assert_eq!(list.data.items.len(), 2);
+    for (owner, agent) in [(&grandchild, "explore"), (&great, "build")] {
+        let item = list
+            .data
+            .items
+            .iter()
+            .find(|item| units(&item.owner_id) == *owner)
+            .unwrap();
+        assert_eq!(item.owner_title.as_ref().map(units), Some(owner.clone()));
+        assert_eq!(item.owner_agent.as_ref().map(units), Some(agent.into()));
+    }
+    harness
+        .refuse(
+            NAMES[14],
+            session_scope(&fixture.child),
+            v5::SessionTeamShellListRequest { additions: None },
+            12,
+        )
+        .await;
+    harness
+        .refuse(
+            NAMES[15],
+            session_scope(&fixture.child),
+            shell_kill(&shells[0]),
+            12,
+        )
+        .await;
+    harness
+        .refuse(
+            NAMES[15],
+            session_scope(&fixture.root),
+            shell_kill(&shells[2]),
+            12,
+        )
+        .await;
+    for shell in &shells {
+        assert!(fixture.child_platform.shell.get(&shell.id).await.is_ok());
+    }
+    let _: v5::SessionTeamShellKillResult = harness
+        .ask(
+            NAMES[15],
+            session_scope(&fixture.root),
+            shell_kill(&shells[0]),
+        )
+        .await;
+    assert!(
+        fixture
+            .child_platform
+            .shell
+            .get(&shells[0].id)
+            .await
+            .is_err()
+    );
+    let _: v5::SessionTeamShellControlResult = harness
+        .ask(
+            "session.team.shell.control",
+            session_scope(&fixture.root),
+            v5::SessionTeamShellControlRequest {
+                payload: v5::SessionTeamShellControlRequestPayload {
+                    shell_id: text(&raw_shell_id(&shells[1])),
+                    action: text("stop"),
+                },
+            },
+        )
+        .await;
+    assert_eq!(
+        fixture
+            .child_platform
+            .shell
+            .get(&shells[1].id)
+            .await
+            .unwrap()
+            .status,
+        shell::Status::Killed
+    );
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn commands_below_a_deleted_member_or_in_another_project_are_neither_listed_nor_stopped() {
+    let fixture = Fixture::new().await;
+    let middle = format!("{}_middle", fixture.child);
+    let orphan = format!("{}_orphan", fixture.child);
+    let foreign = format!("{}_foreign", fixture.child);
+    let foreign_project = format!("{}_foreign", fixture.project);
+    let p = foreign_project.clone();
+    let d = fixture.child_directory.clone();
+    world()
+        .store
+        .submit(move |tx| {
+            ycoding_core::ycoding_store::project::ProjectTable::insert(
+                tx,
+                &ycoding_core::ycoding_store::project::Project {
+                    id: p.into(),
+                    worktree: d.into(),
+                    vcs: None,
+                    name: Some("Other project".into()),
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    for (id, project, parent) in [
+        (&middle, &fixture.project, &fixture.child),
+        (&orphan, &fixture.project, &middle),
+        (&foreign, &foreign_project, &fixture.root),
+    ] {
+        create(id, project, &fixture.child_directory, Some(parent), "build").await;
+    }
+    world()
+        .core
+        .sessions
+        .publish(ycoding_core::ycoding_store::session::NewEvent {
+            id: format!("evt_delete_{middle}").into(),
+            aggregate_id: middle.as_str().into(),
+            created: remote_derived_support::now(),
+            type_: "session.deleted.2".into(),
+            data: parse_json(&format!(r#"{{"sessionID":"{middle}"}}"#)).unwrap(),
+        })
+        .await
+        .unwrap();
+    let mut shells = Vec::new();
+    for owner in [&orphan, &foreign] {
+        shells.push(
+            remote_derived_support::owned_shell(&fixture.child_platform, Some(owner), "sleep 30")
+                .await,
+        );
+    }
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    assert_eq!(
+        listed_owners(&mut harness, &fixture.root).await,
+        (BTreeSet::new(), false)
+    );
+    for shell in &shells {
+        harness
+            .refuse(
+                NAMES[15],
+                session_scope(&fixture.root),
+                shell_kill(shell),
+                12,
+            )
+            .await;
+        assert!(fixture.child_platform.shell.get(&shell.id).await.is_ok());
+    }
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn a_missing_or_unopenable_folder_leaves_the_other_commands_listed() {
+    let fixture = Fixture::new().await;
+    for name in ["gone", "closed"] {
+        let directory = fixture.path.join(name);
+        std::fs::create_dir(&directory).unwrap();
+        create(
+            &format!("{}_{name}", fixture.child),
+            &fixture.project,
+            directory.to_str().unwrap(),
+            Some(&fixture.root),
+            "build",
+        )
+        .await;
+    }
+    std::fs::remove_dir(fixture.path.join("gone")).unwrap();
+    remote_derived_support::owned_shell(&fixture.platform, Some(&fixture.root), "sleep 30").await;
+    remote_derived_support::owned_shell(&fixture.child_platform, Some(&fixture.child), "sleep 30")
+        .await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    assert_eq!(
+        listed_owners(&mut harness, &fixture.root).await,
+        (
+            BTreeSet::from([fixture.root.clone(), fixture.child.clone()]),
+            true
+        )
+    );
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn a_family_in_sixteen_locations_lists_all_of_them_as_complete() {
+    let mut fixture = Fixture::new().await;
+    for n in 0..14 {
+        let directory = fixture.add_platform(&format!("place{n}")).await;
+        create(
+            &format!("{}_place{n}", fixture.child),
+            &fixture.project,
+            &directory,
+            Some(&fixture.child),
+            "build",
+        )
+        .await;
+    }
+    remote_derived_support::owned_shell(&fixture.platform, Some(&fixture.root), "sleep 30").await;
+    remote_derived_support::owned_shell(&fixture.child_platform, Some(&fixture.child), "sleep 30")
+        .await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    assert_eq!(
+        listed_owners(&mut harness, &fixture.root).await,
+        (
+            BTreeSet::from([fixture.root.clone(), fixture.child.clone()]),
+            false
+        )
+    );
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn with_every_folder_but_the_root_missing_the_list_is_partial_and_not_a_zero() {
+    let fixture = Fixture::new().await;
+    let directory = fixture.path.join("gone");
+    std::fs::create_dir(&directory).unwrap();
+    create(
+        &format!("{}_gone", fixture.child),
+        &fixture.project,
+        directory.to_str().unwrap(),
+        Some(&fixture.root),
+        "build",
+    )
+    .await;
+    std::fs::remove_dir(&directory).unwrap();
+    std::fs::remove_dir_all(&fixture.child_directory).unwrap();
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    assert_eq!(
+        listed_owners(&mut harness, &fixture.root).await,
+        (BTreeSet::new(), true)
+    );
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn a_family_in_seventeen_locations_lists_the_most_recent_and_reports_truncation() {
+    let fixture = Fixture::new().await;
+    let pause = || ycoding_core::exec::sleep(std::time::Duration::from_millis(5));
+    pause().await;
+    for n in 0..15 {
+        let directory = fixture.path.join(format!("place{n}"));
+        std::fs::create_dir(&directory).unwrap();
+        create(
+            &format!("{}_place{n}", fixture.child),
+            &fixture.project,
+            directory.to_str().unwrap(),
+            Some(&fixture.child),
+            "build",
+        )
+        .await;
+    }
+    remote_derived_support::owned_shell(&fixture.platform, Some(&fixture.root), "sleep 30").await;
+    remote_derived_support::owned_shell(&fixture.child_platform, Some(&fixture.child), "sleep 30")
+        .await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    assert_eq!(
+        listed_owners(&mut harness, &fixture.root).await,
+        (BTreeSet::from([fixture.root.clone()]), true)
+    );
+    pause().await;
+    create(
+        &format!("{}_recent", fixture.child),
+        &fixture.project,
+        &fixture.child_directory,
+        Some(&fixture.root),
+        "build",
+    )
+    .await;
+    assert_eq!(
+        listed_owners(&mut harness, &fixture.root).await,
+        (
+            BTreeSet::from([fixture.root.clone(), fixture.child.clone()]),
+            true
+        )
     );
     harness.close().await;
     fixture.close().await;
@@ -3408,7 +3889,7 @@ async fn family_shell_dispatch_work_scales_with_locations_not_siblings() {
                 request_id: "list".into(),
                 operation_id: operation(NAMES[14]).operation_id,
                 scope: session_scope(&fixture.root),
-                payload: v5::SessionTeamShellListRequest {}.encode_to_vec(),
+                payload: v5::SessionTeamShellListRequest { additions: None }.encode_to_vec(),
             }
         ));
         let mut allocations = 0;
@@ -3485,7 +3966,7 @@ async fn family_shell_list_resolves_independent_locations_concurrently() {
         .ask(
             NAMES[14],
             session_scope(&fixture.root),
-            v5::SessionTeamShellListRequest {},
+            v5::SessionTeamShellListRequest { additions: None },
         )
         .await;
     harness.close().await;
@@ -4087,6 +4568,44 @@ async fn owner_adds_one_mcp_server_twice_and_no_secret_comes_back() {
         .await;
     assert_eq!(listed.type_name, v5::McpListResult::full_name());
     no_private(&listed.payload);
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn a_remote_owner_reads_the_sessions_resource_templates_and_names_no_folder() {
+    let fixture = Fixture::new().await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let scope = session_scope(&fixture.root);
+    let read = harness
+        .payload(
+            "mcp.resource.catalog",
+            scope.clone(),
+            v5::McpResourceCatalogRequest {
+                query: Default::default(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    assert_eq!(read.type_name, v5::McpResourceCatalogResult::full_name());
+    no_private(&read.payload);
+    let refused = harness
+        .payload(
+            "mcp.resource.catalog",
+            scope,
+            v5::McpResourceCatalogRequest {
+                query: v5::LocationQuery {
+                    location: Some(v5::LocationQueryLocation {
+                        directory: Some(text("/synthetic/elsewhere")),
+                        workspace: None,
+                    }),
+                },
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    assert_ne!(refused.type_name, v5::McpResourceCatalogResult::full_name());
+    no_private(&refused.payload);
     harness.close().await;
     fixture.close().await;
 }

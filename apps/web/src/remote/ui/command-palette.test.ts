@@ -37,3 +37,11 @@ test("catalog screen #69 renders full-page across all viewports with visible hea
   expect(base(".command-palette__clear")["min-block-size"]).toBe("var(--yc-hit-min)")
   expect(base(".command-palette__count").font).toContain("var(--yc-font-mono)")
 })
+
+test("the Command palette page lists commands without its own back bar or visible group headings", async () => {
+  const source = await Bun.file(new URL("./command-palette.tsx", import.meta.url)).text()
+  expect(source).toContain('<PaletteBody view={props.view} actions={actions()} catalog page ')
+  expect(source).toContain("<Show when={props.catalog && !props.page}>")
+  const css = await Bun.file(new URL("./command-palette.css", import.meta.url)).text()
+  expect(css).toContain(".command-palette--page :is(.command-palette__heading, .command-palette__categories) { position:absolute;")
+})

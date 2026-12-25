@@ -1,6 +1,7 @@
 import { createEffect, createSignal, onCleanup } from "solid-js"
 import type { ProviderAuthInfo, RemoteDeviceInfo } from "@ycoding-ai/remote"
 import type { CatalogView, PluginKind, SkillScopeKind, SkillSource } from "../catalog"
+import type { McpTemplate } from "../mcp-servers"
 import type { InteractionView } from "../interaction-control"
 import type { SessionSkillsState } from "../projection"
 import type { SessionInfoView, SkillScope } from "../store"
@@ -102,21 +103,29 @@ export function flattenProviderAccounts(integrations: readonly ProviderAuthInfo[
 
 export type McpCatalogItem = {
   readonly key: string
-  readonly kind: "resource" | "template"
+  readonly kind: "resource" | "template" | "reference"
   readonly name: string
   readonly uri: string
+  readonly server?: string
   readonly description?: string
 }
 
-export function filterMcpItems(catalog: CatalogView | undefined, query: string): readonly McpCatalogItem[] {
-  if (!catalog || catalog.status !== "ready") return []
+export const mcpKindWord: Readonly<Record<McpCatalogItem["kind"], string>> = {
+  resource: "Resource",
+  template: "Template",
+  reference: "Reference folder",
+}
+
+export function filterMcpItems(catalog: CatalogView | undefined, templates: readonly McpTemplate[] | undefined, query: string): readonly McpCatalogItem[] {
+  const ready = catalog?.status === "ready" ? catalog : undefined
   const items: McpCatalogItem[] = [
-    ...catalog.resources.map((item) => ({ key: `resource:${item.uri}`, kind: "resource" as const, ...item })),
-    ...catalog.references.map((item) => ({ key: `template:${item.uri}`, kind: "template" as const, ...item })),
+    ...(ready?.resources ?? []).map((item) => ({ key: `resource:${item.uri}`, kind: "resource" as const, ...item })),
+    ...(templates ?? []).map(({ uriTemplate, ...item }) => ({ key: `template:${item.server}:${uriTemplate}`, kind: "template" as const, uri: uriTemplate, ...item })),
+    ...(ready?.references ?? []).map((item) => ({ key: `reference:${item.uri}`, kind: "reference" as const, ...item })),
   ]
   const term = query.trim().toLowerCase()
   if (!term) return items
-  return items.filter((item) => `${item.name} ${item.uri} ${item.description ?? ""} ${item.kind}`.toLowerCase().includes(term))
+  return items.filter((item) => `${item.name} ${item.uri} ${item.server ?? ""} ${item.description ?? ""} ${mcpKindWord[item.kind]}`.toLowerCase().includes(term))
 }
 
 export type SkillCatalogItem = {
@@ -332,7 +341,7 @@ export type BrowserTargetState = "disconnected" | "unavailable" | "unsupported" 
 export function browserTargetSummary(
   interaction: InteractionView | undefined,
   transportKind: string,
-): { readonly state: BrowserTargetState; readonly label: string; readonly detail: string; readonly platform?: string } {
+): { readonly state: BrowserTargetState; readonly label: string; readonly detail: string; readonly platform?: string; readonly entry?: "chrome" | "tab" | "isolated" } {
   if (transportKind !== "open") {
     return { state: "disconnected", label: "Machine disconnected", detail: "Reconnect to the machine to inspect active browser or Live Control targets." }
   }
@@ -346,10 +355,15 @@ export function browserTargetSummary(
     return { state: "checking", label: "Checking target state", detail: "Waiting for the machine to report its current target." }
   }
   if (status.state === "unavailable") return { state: "unavailable", label: "No active target", detail: "No paired Chrome tab or macOS window is currently attached." }
-  if (status.state === "pending") return { state: "pending", label: `Approval pending (${status.platform})`, detail: "Approve the requested target in Live Control before actions proceed.", platform: status.platform }
-  if (status.state === "active") return { state: "active", label: status.label, detail: `Active ${status.platform} target.`, platform: status.platform }
-  if (status.state === "paused") return { state: "paused", label: status.label, detail: `Paused (${status.reason}) on ${status.platform}. Finish takeover in the target before resuming.`, platform: status.platform }
-  return { state: "stopped", label: status.platform, detail: interaction.notice ?? "Target control stopped.", platform: status.platform }
+  const entry = interaction.target === "chrome-owned" ? "tab" : interaction.target === "chrome-isolated" ? "isolated" : "chrome"
+  if (status.platform === "macos") return { state: "unavailable", label: "No active target", detail: "No paired Chrome tab is currently attached." }
+  if (status.state === "pending") return { state: "pending", label: `Approval pending (${status.platform})`, detail: "Approve the requested target in Live Control before actions proceed.", platform: status.platform, entry }
+  if (status.state === "active") return { state: "active", label: status.label, detail: `Active ${status.platform} target.`, platform: status.platform, entry }
+  if (status.state === "paused") return { state: "paused", label: status.label, detail: `Paused (${status.reason}) on ${status.platform}. Finish takeover in the target before resuming.`, platform: status.platform, entry }
+  const stopped = status.reason === "target_lost" ? "Target lost. To connect again, open Live Control."
+    : status.reason === "disconnected" ? "Target lost: the platform disconnected. To connect again, open Live Control."
+    : "Target control stopped."
+  return { state: "stopped", label: status.platform, detail: interaction.notice ?? stopped, platform: status.platform, entry }
 }
 
 export function deviceSummary(devices: readonly RemoteDeviceInfo[]) {
@@ -374,7 +388,7 @@ export type WorkloadReading = {
   readonly at: number
   readonly running: readonly string[]
   readonly waiting: number
-  readonly open?: { readonly shells?: number; readonly subagents?: number }
+  readonly open?: { readonly shells?: number; readonly shellsPartial?: boolean; readonly subagents?: number }
   readonly defaults?: Readonly<Record<string, SessionDefaults | "failed">>
 }
 
@@ -411,7 +425,7 @@ export function workloadRows(input: {
   return {
     workload: [
       { label: "Active workload", value: `${reading.running.length} running · ${reading.waiting} waiting`, note },
-      ...(reading.open === undefined ? [] : [{ label: "This Session", value: `${counted(reading.open.shells)} shells running · ${counted(reading.open.subagents)} subagents`, note }]),
+      ...(reading.open === undefined ? [] : [{ label: "This Session", value: `${counted(reading.open.shells)}${reading.open.shellsPartial ? "+" : ""} shells running · ${counted(reading.open.subagents)} subagents`, note }]),
     ],
     routing: [
       ...reading.running.slice(0, routesShown).map((id) => {

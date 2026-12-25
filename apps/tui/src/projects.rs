@@ -2480,6 +2480,39 @@ mod tests {
     }
 
     #[test]
+    fn a_long_session_list_keeps_outcome_and_create_beside_every_choice() {
+        let mut projects = state(Some(Ok(ready())), "n enter");
+        projects.choices = (0..30)
+            .map(|index| Choice {
+                session: format!("ses_choice{index:02}"),
+                title: format!("Choice {index:02}"),
+                directory: "/srv/app".into(),
+                updated: 100 - index,
+                project: None,
+                dots: false,
+            })
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..40 {
+            let keys = projects
+                .rows()
+                .iter()
+                .map(|row| row.key.clone())
+                .collect::<Vec<_>>();
+            assert!(keys.len() <= 14, "{keys:?}");
+            for expected in ["outcome", "create"] {
+                assert!(
+                    keys.iter().any(|key| key == expected),
+                    "{expected}: {keys:?}"
+                );
+            }
+            seen.extend(keys.into_iter().filter(|key| key.starts_with("ses_choice")));
+            projects.key(&Key::Down);
+        }
+        assert_eq!(seen.len(), 30, "{seen:?}");
+    }
+
+    #[test]
     fn project_settings_send_revisioned_updates() {
         let mut projects = state(Some(Ok(ready())), "");
         let write = written(&mut projects, "s enter ctrl+u type:Docs enter").unwrap();

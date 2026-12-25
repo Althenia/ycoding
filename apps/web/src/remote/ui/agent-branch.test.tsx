@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { renderToString } from "solid-js/web"
-import { latestBranch, readSessionBranch } from "./agent-branch"
+import { latestBranch, readSessionBranch, readSessionDirectory } from "./agent-branch"
 import { AgentDetailView } from "./team-ops-views"
 import type { TeamSubagent } from "./team-model"
 
@@ -44,4 +44,16 @@ test("Agent detail shows the branch read for it", () => {
     onStop={async () => ({ status: "ok" })} onRemove={() => {}} />)
   expect(html).toContain("<dt>Branch</dt>")
   expect(html).toContain("feat/child")
+})
+
+test("an agent's directory is read from its own Session and stays unreported when none is sent", async () => {
+  const asked: unknown[] = []
+  const link = (value: unknown) => ({ request: async (_: unknown, operation: string, input: { sessionID?: string }) => {
+    asked.push([operation, input.sessionID])
+    return { status: "ok", value }
+  } }) as unknown as Parameters<typeof readSessionDirectory>[0]
+  const signal = new AbortController().signal
+  expect(await readSessionDirectory(link({ data: { location: { directory: "/work/api" } } }), {} as never, "ses_child", signal)).toBe("/work/api")
+  expect(await readSessionDirectory(link({ data: {} }), {} as never, "ses_child", signal)).toBeUndefined()
+  expect(asked[0]).toEqual(["session.get", "ses_child"])
 })

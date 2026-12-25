@@ -92,8 +92,10 @@ const fixtureGrades = [
   { choice: "escalate", confidence: 0.61, evidence: "Confirm the remaining scope. " + "x".repeat(471) },
 ]
 let dashboardCalls = 0
+let dashboardPreparingUntil: number | undefined
 const scenarioFault: { mode?: "failed" | "unknown" } = {}
 ;(window as typeof window & { remoteScenarioFault?: (mode: "failed" | "unknown") => void }).remoteScenarioFault = (mode) => { scenarioFault.mode = mode }
+let mcpServers: ReadonlyArray<{ readonly name: string; readonly status: { readonly status: string; readonly error?: string } }> = []
 const requestLog: { readonly at: number; readonly operation: string; readonly input?: unknown }[] = []
 Object.assign(window, { requestLog })
 const childSnapshotReads: { readonly sessionID: string; readonly input?: unknown }[] = []
@@ -134,6 +136,7 @@ const connectionMode = remoteScenarioData?.connection ?? accountParams.get("conn
 let sessionInventoryOffline = false
 /** `?form=all` adds every native field kind for browser verification. */
 const formMode = accountParams.get("form") ?? "question"
+const conflictingSkills = ["1", "wrapped"].includes(accountParams.get("skillConflict") ?? "")
 /** Delays native Form settlement so the browser can observe disabled duplicate controls. */
 const formDelayMs = Number(accountParams.get("formDelay") ?? 0)
 const pushDelivered = accountParams.get("push") === "delivered"
@@ -297,6 +300,7 @@ let sessions: readonly WireSession[] = [...(ledger ? ledgerSessions : remoteScen
 }] : [])]
 const inventoryCount = Math.min(15_000, Math.max(0, Number(accountParams.get("inventoryCount") ?? 0) || 0))
 if (paletteAcceptance && accountParams.get("acceptanceLongTitles") === "1") sessions = sessions.map((session, index) => ({ ...session, title: `Synthetic Session ${index + 1}: ${"long-unbroken-title-".repeat(24)}` }))
+if (accountParams.get("unnamed") === "1") sessions = sessions.map((session) => session.id === sessionID ? { ...session, title: "New session - 2026-12-26T06:20:00.000Z" } : session)
 const inventoryPageRows = Math.min(400, Math.max(0, Number(accountParams.get("pageRows") ?? 0) || 0))
 const sessionListDelayMs = Number(accountParams.get("sessionListDelay") ?? 0)
 let statusRunning = new Set(inventoryCount > 0 ? ["ses_inventory_14000"] : sessions.filter((session) => session.running).map((session) =>
@@ -722,7 +726,7 @@ const catalog = {
   skills: [
     { id: "frontend-workflow", name: "frontend-workflow", description: "Implement or review existing frontend UI", slash: true, source: "project", scope: "project", autoinvoke: true },
     { id: "git-commit-message", name: "git-commit-message", description: "Write commit messages from inspected changes", slash: false, source: "builtin", scope: "global", autoinvoke: false },
-    ...(accountParams.get("skillConflict") === "1" ? [
+    ...(conflictingSkills ? [
       { id: "project:release", name: "Release workflow", description: "Run project release checklist and sign checksums.", slash: true, source: "project", scope: "project", autoinvoke: false },
       { id: "global:release", name: "Release workflow", description: "Run personal release checklist without workspace gates.", slash: true, source: "global", scope: "global", autoinvoke: false },
     ] : []),
@@ -753,7 +757,7 @@ const defaultConflictPair = (): FixtureConflictSkill[] => [
     state: "active",
     id: "project:release",
     name: "Release workflow",
-    content: "Run project release checklist and sign checksums.",
+    content: accountParams.get("skillConflict") === "wrapped" ? "<skill_content name=\"release\">\n# Skill: release\n\nFollow the made-up rule.\n\nBase directory for this skill: /Users/me/.agents/skills/release\nRelative paths in this skill are relative to this base directory.\n</skill_content>" : "Run project release checklist and sign checksums.",
     activationMessageID: "msg_skill_project_release",
     conflicts: [{ type: "skill", id: "global:release" }],
   },
@@ -767,11 +771,11 @@ const defaultConflictPair = (): FixtureConflictSkill[] => [
   },
 ]
 const sessionConflictSkills = new Map<string, FixtureConflictSkill[]>(
-  accountParams.get("skillConflict") === "1" ? [[sessionID, defaultConflictPair()]] : [],
+  conflictingSkills ? [[sessionID, defaultConflictPair()]] : [],
 )
 let holdNextSkillResolve = false
 let releaseSkillResolve: (() => void) | undefined
-if (accountParams.get("skillConflict") === "1") {
+if (conflictingSkills) {
   Object.assign(window, {
     remoteSkillConflictFixture: {
       seed: (target = sessionID) => { sessionConflictSkills.set(target, defaultConflictPair()) },
@@ -1428,7 +1432,10 @@ function createFixtureStore(): Fixture {
       const diff = `@@ -1,${file.deletions} +1,${file.additions} @@\n${[...removed, ...added].join("\n")}`
       return { placementMessageID: "msg_ledger_assistant", ...file, status: "modified", files: [{ ...file, status: "modified", diff }] }
     }) } }
-    if (acceptedPreview && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "msg_assistant", path: "src/remote/store.ts", additions: 2, deletions: 1, status: "modified", files: [{ path: "src/remote/store.ts", diff: "@@ -1 +1,2 @@\n-const old = 1\n+const next = 2\n+export { next }", additions: 2, deletions: 1, status: "modified" }] }] } }
+    if (acceptedPreview && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [
+      { placementMessageID: "msg_assistant", path: "src/remote/store.ts", additions: 2, deletions: 1, status: "modified", files: [{ path: "src/remote/store.ts", diff: "@@ -1 +1,2 @@\n-const old = 1\n+const next = 2\n+export { next }", additions: 2, deletions: 1, status: "modified" }] },
+      ...(Reflect.get(window, "remoteChangedAgain") === true ? [{ placementMessageID: "msg_later_assistant", path: "src/remote/store.ts", additions: 1, deletions: 1, status: "modified", files: [{ path: "src/remote/store.ts", diff: "@@ -1 +1 @@\n-const next = 2\n+const next = 3", additions: 1, deletions: 1, status: "modified" }] }] : []),
+    ] } }
     const meshArtifacts: unknown = Reflect.get(window, "meshArtifacts")
     if ((operation === "session.artifact.resolve" || operation === "session.artifact.read") && typeof input?.artifactID === "string" && input.artifactID.startsWith("mesh:") && meshArtifacts && typeof meshArtifacts === "object") {
       const id = input.artifactID.slice("mesh:".length)
@@ -1709,10 +1716,20 @@ function createFixtureStore(): Fixture {
     if (connectionMode === "offline" || (sessionInventoryOffline && operation === "session.list")) return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
     if (operation.startsWith("coordination.")) return coordinationOutcome(operation, input)
     if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach") return dotsOutcome(operation, input, "dev_studio")
+    if (operation === "mcp.list") return { status: "ok", value: { data: mcpServers } }
+    if (operation === "mcp.add") {
+      const address = (input?.config as { readonly url?: string } | undefined)?.url ?? ""
+      mcpServers = [...mcpServers, { name: String(input?.server), status: address.includes("unreachable") ? { status: "failed", error: "Could not reach the server" } : { status: "connected" } }]
+      return { status: "ok", value: { data: {} } }
+    }
+    if (operation === "mcp.connect" || operation === "mcp.disconnect") {
+      mcpServers = mcpServers.map((server) => server.name === input?.server ? { name: server.name, status: { status: operation === "mcp.connect" ? "connected" : "disabled" } } : server)
+      return { status: "ok", value: { data: {} } }
+    }
     if (operation === "integration.switches.get") return { status: "ok", value: { data: integrationSwitches } }
     if (operation === "integration.switches.set") {
       if (new URLSearchParams(location.search).has("switchesFail")) return { status: "failed", error: { code: "invalid_message", message: "The switch could not be saved." } }
-      integrationSwitches = { ...integrationSwitches, ...(input as { readonly payload: Partial<typeof integrationSwitches> }).payload }
+      integrationSwitches = { ...integrationSwitches, ...(input as Partial<typeof integrationSwitches>) }
       return { status: "ok", value: { data: integrationSwitches } }
     }
     if (operation === "session.interrupt") {
@@ -1778,7 +1795,9 @@ function createFixtureStore(): Fixture {
       if (mode === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
       dashboardCalls += 1
       if (accountParams.get("usageDashboard") === "error") return { status: "ok", value: { data: { status: "error", message: "Synthetic dashboard failure" } } }
-      if (accountParams.get("usageDashboard") === "preparing" && dashboardCalls === 1) return { status: "ok", value: { data: { status: "preparing" } } }
+      dashboardPreparingUntil ??= Date.now() + Number(accountParams.get("preparingMs") ?? 0)
+      if (accountParams.get("usageDashboard") === "preparing" && (dashboardCalls === 1 || Date.now() < dashboardPreparingUntil))
+        return { status: "ok", value: { data: { status: "preparing" } } }
       const forecast = paceFixture ? { asOf: paceFixtureNow, localScope: "backend", localRates: [], quotas: paceWindows.map((window, index) => ({
       providerID: "anthropic", windowID: window.id, unit: "percent", source: "provider_internal_api", stability: "best_effort", updatedAt: paceProviderUpdatedAt,
       state: "estimated", method: "quota-delta-ema", evidence: "medium", ratePerHour: 12,
@@ -2172,6 +2191,7 @@ function createFixtureStore(): Fixture {
       group: "model", rows: [], rowCount: 1, scope: "session",
       total: { logical: 3, physical: 3, helpers: 0, continued: 0, fallback: 0, tokens: { input: 1200, output: 400, reasoning: 0, cache: { read: 0, write: 0 } },
         cost: 0.14, costProvenance: "recorded", costCoverage: { pricedRequests: 3, unpricedRequests: 0 } } } } }
+    if (operation === "autonomyDefaults.get" && accountParams.has("workspaceDefaults") && input?.includeExecution === true) return { status: "ok", value: { data: { permissions: "approve_for_me", guardrails: "approve_for_me", answers: "approve_for_me", execution: "sandboxed" } } }
     if (operation === "session.autonomy.get") {
       if (createdSessions.has(targetSessionID)) return autonomyResponse({ mode: "normal" }, { permissions: "manual", guardrails: "manual", answers: "manual" })
       return autonomyResponse(remoteScenarioData?.autonomy ?? {
@@ -2184,7 +2204,10 @@ function createFixtureStore(): Fixture {
     if (operation === "session.guardrail.request.list") return { status: "ok", value: { data: targetSessionID === sessionID && accountParams.get("team") !== "two" ? unreplied(guardrails).map((item) => withChain(accountParams.get("grades") === "1" ? { ...item, escalation: { choice: "escalate", confidence: 0.61, grades: fixtureGrades } } : item)) : [] } }
     if (operation === "session.guardrail.status") return { status: "ok", value: { data: {
       rootSessionID: sessionID, customRules: 0, approvals: 0, blocked: 0, counters: [], invalidFiles: [],
-      decisions: accountParams.get("grades") === "1" ? [
+      decisions: accountParams.has("decisionHistory") ? [
+        { sessionID, requestID: "grq_test", created: ago(30), reply: "once", decidedBy: "manual", source: { messageID: "msg_assistant", callID: "call_shell" } },
+        { sessionID, requestID: "grq_other", created: ago(29), reply: "always", decidedBy: "decision-model", ruleIDs: ["standard.fixture"], source: { type: "external", invocationID: "ext_123" } },
+      ] : accountParams.get("grades") === "1" ? [
         { sessionID, requestID: "grq_graded", created: ago(30), reply: "reject", choice: "approve_all", confidence: 0.934567, grades: fixtureGrades },
         { sessionID, requestID: "grq_legacy", created: ago(29), reply: "reject", choice: "reject", confidence: 0.71 },
       ] : [],

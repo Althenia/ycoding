@@ -170,6 +170,7 @@ struct Spec {
     anchor: Option<(String, String)>,
     input_id: Option<LosslessString>,
     task_path: Vec<String>,
+    agent: String,
 }
 
 impl Spec {
@@ -190,7 +191,13 @@ impl Spec {
             anchor: None,
             input_id: None,
             task_path: Vec::new(),
+            agent: "build".into(),
         }
+    }
+
+    fn agent(mut self, agent: &str) -> Self {
+        self.agent = agent.into();
+        self
     }
 
     fn input_id(mut self, input: &str) -> Self {
@@ -257,7 +264,7 @@ impl Spec {
             assistant_message_id: None,
             connection_identity_digest: None,
             source: self.source.as_str().into(),
-            agent: "build".into(),
+            agent: self.agent.as_str().into(),
             model: Document::from_domain(&model::Ref {
                 id: self.model.as_str().into(),
                 provider_id: provider::Id(self.provider.as_str().into()),
@@ -278,6 +285,7 @@ impl Spec {
             continuation: "full".into(),
             usage_reported: Some(1),
             cache_read_reported: Some(1),
+            cache_write_reported: None,
             timing: self
                 .timing
                 .as_deref()
@@ -354,6 +362,7 @@ fn insert_raw(store: &Store, specs: Vec<Spec>) {
                         ),
                         usage_reported: Some(1),
                         cache_read_reported: row.cache_read_reported,
+                        cache_write_reported: row.cache_write_reported,
                         tokens: row.tokens.clone(),
                         cost: row.cost,
                         timing: row.timing.clone(),
@@ -851,6 +860,47 @@ fn backend_task_rows_overlap_by_task_path_while_totals_count_each_request_once()
     for index in 0..3 {
         assert!(!has(&report, &format!("rows.{index}.model")));
     }
+}
+
+#[test]
+fn agent_rows_report_their_own_requests_and_those_of_their_descendants() {
+    let (store, service) = setup();
+    store
+        .store
+        .submit(|tx| {
+            let mut lead = support::record("ses_lead");
+            lead.agent = Some("lead".into());
+            SessionTable::insert(tx, &lead)?;
+            let mut kid = support::record("ses_kid");
+            kid.parent_id = Some("ses_lead".into());
+            SessionTable::insert(tx, &kid)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    task(&store.store, "ses_kid", "ses_lead");
+    insert(
+        &store,
+        vec![
+            Spec::new("ses_lead", "prq_lead", 1).agent("lead"),
+            Spec::new("ses_kid", "prq_kid", 2),
+            Spec::new("ses_one", "prq_one", 3),
+        ],
+    );
+    let report = all(&store, &service, r#"{"group":"agent"}"#);
+    assert_eq!(number(&report, "total.logical"), 3.0);
+    for (agent, own, inclusive) in [("lead", 1.0, 2.0), ("build", 2.0, 2.0)] {
+        let row = (0..2)
+            .find(|row| string(&report, &format!("rows.{row}.key")) == agent)
+            .unwrap();
+        assert_eq!(number(&report, &format!("rows.{row}.logical")), own);
+        assert_eq!(
+            number(&report, &format!("rows.{row}.inclusive.logical")),
+            inclusive
+        );
+    }
+    let other = all(&store, &service, r#"{"group":"model"}"#);
+    assert!(!has(&other, "rows.0.inclusive"));
 }
 
 fn timed_task(store: &Store, child: &'static str, state: &'static str, created: i64, updated: i64) {
@@ -2237,16 +2287,20 @@ fn prompt_hints_reject_unrepresentable_input_ids_without_aliasing_replacement_ch
         == ycoding_store::analytics::Maintenance::Pending
     {}
     assert!(
-        store.views.publish().is_err(),
-        "an unrepresentable anchor must fail closed, not alias the replacement character"
+        store.views.publish().is_ok(),
+        "one unrepresentable request is skipped instead of blocking the report"
     );
     let served = service
         .usage_report(&id("ses_one"), None, &report_input(r#"{"group":"prompt"}"#))
         .unwrap()
         .encode();
-    assert!(
-        same(&served, &family),
-        "the read keeps serving the last good revision without the unrepresentable request: {served:?}"
+    assert_eq!(number(&served, "rowCount"), 1.0, "{served:?}");
+    assert_eq!(number(&served, "total.logical"), 1.0, "{served:?}");
+    assert_eq!(number(&served, "rows.0.logical"), 1.0, "{served:?}");
+    assert_eq!(
+        at(&served, "rows.0.dimensions.anchor.inputID"),
+        at(&family, "rows.0.dimensions.anchor.inputID"),
+        "the unrepresentable request never aliases the replacement character"
     );
 }
 

@@ -1913,3 +1913,176 @@ async fn slash_skill_requires_a_verified_command_miss_and_preserves_the_input_id
     assert_eq!(workspace.send(&draft).await.unwrap().value, SESSION);
     assert_eq!(client.calls().len(), 4);
 }
+
+#[compio::test]
+async fn a_session_branch_is_read_from_its_own_folder_and_absent_without_git() {
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    for (git, expected) in [
+        (
+            json!({"current":"feat/child","default":"main"}),
+            Some("feat/child"),
+        ),
+        (json!({}), None),
+    ] {
+        let client = Script::new(move |request| {
+            let git = git.clone();
+            Box::pin(async move {
+                let location = json!({"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}});
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "session.get" => {
+                        json!({"data":{"id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}}})
+                    }
+                    "vcs.branch" => json!({"location":location,"data":git}),
+                    other => panic!("unexpected {other}"),
+                };
+                Ok(success(request, data))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        assert_eq!(
+            ycoding_desktop::files::session_branch(&workspace, 1, SESSION)
+                .await
+                .as_deref(),
+            expected
+        );
+        assert_eq!(
+            client
+                .calls()
+                .iter()
+                .map(|call| operation(call).diagnostic_name.clone())
+                .collect::<Vec<_>>(),
+            ["session.get", "vcs.branch"]
+        );
+        assert_eq!(
+            ycoding_desktop::files::session_branch(&workspace, 2, SESSION).await,
+            None
+        );
+        assert_eq!(client.calls().len(), 2);
+    }
+}
+
+#[compio::test]
+async fn newer_helper_sessions_never_push_a_persons_chats_out_of_the_list() {
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const HELPER: &str = "ses_compaction_000000000000000000000001";
+    let answered = Arc::new(AtomicUsize::new(0));
+    let client = Script::new(move |request| {
+        let answered = answered.clone();
+        Box::pin(async move {
+            assert_eq!(operation(&request).diagnostic_name, "session.list");
+            let info = |id: &str, title: &str| json!({"id":id,"projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":title,"location":{"directory":"/synthetic"}});
+            let page = if answered.fetch_add(1, Ordering::SeqCst) == 0 {
+                let mut helper = info(HELPER, "Compaction");
+                helper["parentID"] = json!(SESSION);
+                json!({"data":{"data":[helper],"cursor":{"next":"helpers"}}})
+            } else {
+                json!({"data":{"data":[info(SESSION, "My chat")],"cursor":{"next":"older"}}})
+            };
+            Ok(success(request, page))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let first = workspace.sessions(PageInput::default()).await.unwrap();
+    assert_eq!(
+        first
+            .value
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        [SESSION, HELPER]
+    );
+    assert_eq!(first.value.next.as_deref(), Some("older"));
+    workspace
+        .sessions(PageInput {
+            search: String::new(),
+            cursor: Some((first.revision, "older".into())),
+        })
+        .await
+        .unwrap();
+    let calls = client.calls();
+    assert_eq!(calls.len(), 3);
+    for request in &calls[1..] {
+        let body = request_data(request);
+        assert_eq!(
+            get(get(&body, "query"), "parentID"),
+            &json_domain(json!(null))
+        );
+    }
+}
+
+#[compio::test]
+async fn a_first_message_with_no_folder_picked_creates_the_chat_in_the_server_folder() {
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const MESSAGE: &str = "msg_22345678-1234-4abc-8def-123456789abc";
+    let mut client = Script::new(move |request| {
+        let result = match operation(&request).diagnostic_name.as_str() {
+            "location.get" => Ok(success(
+                request,
+                json!({"data":{"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}}}),
+            )),
+            "session.create" => Ok(success(
+                request,
+                json!({"data":{"id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Draft","location":{"directory":"/synthetic"}}}),
+            )),
+            "session.prompt" => Ok(success(
+                request,
+                json!({"data":{"admittedSeq":1,"id":MESSAGE,"sessionID":SESSION,"timeCreated":1,"type":"user","delivery":"queue"}}),
+            )),
+            operation => panic!("unexpected {operation}"),
+        };
+        Box::pin(async move { result })
+    });
+    Arc::get_mut(&mut client).unwrap().matching_contract = true;
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let draft = Draft {
+        revision: 1,
+        session_id: SESSION.into(),
+        message_id: MESSAGE.into(),
+        target: DraftTarget::New { directory: None },
+        text: "hello there".into(),
+        picks: Vec::new(),
+    };
+
+    assert_eq!(workspace.send(&draft).await.unwrap().value, SESSION);
+
+    assert_eq!(
+        client
+            .calls()
+            .iter()
+            .map(|request| operation(request).diagnostic_name.as_str())
+            .collect::<Vec<_>>(),
+        ["location.get", "session.create", "session.prompt"]
+    );
+}
+
+#[compio::test]
+async fn commands_with_no_folder_picked_are_read_from_the_server_folder() {
+    let mut client = Script::new(|request| {
+        Box::pin(async move {
+            let location = json!({"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}});
+            let data = match operation(&request).diagnostic_name.as_str() {
+                "location.get" => json!({"data":location}),
+                "command.list" | "skill.list" | "agent.list" => {
+                    json!({"location":location,"data":[]})
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, data))
+        })
+    });
+    Arc::get_mut(&mut client).unwrap().matching_contract = true;
+    let workspace = Workspace::default();
+    workspace.connect(1, client).unwrap();
+
+    let catalog = workspace
+        .composer_catalog(1, ycoding_desktop::workspace::Source::Directory(None))
+        .await
+        .unwrap();
+
+    assert_eq!(catalog.value.directory, "/synthetic");
+    assert_eq!(catalog.value.command_error, None);
+}

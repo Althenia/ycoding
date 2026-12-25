@@ -31,10 +31,9 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T10:37:50Z'
+  at: '2026-12-26T09:23:08Z'
 verified: []
 ---
-
 
 ## Provider Request Lowering
 
@@ -93,7 +92,7 @@ ACP can prompt again when the latest current user input is followed only by unan
 
 ## Stable Prefix and Namespace
 
-The prompt-cache namespace derives from project and Location identity, provider, catalog model, and account identity, cache-policy revision, effective permission rules, hooked system content, and provider-visible tool definitions.[^efficiency-doc]
+The baseline prompt-cache namespace derives from project and Location identity, provider, catalog model, account identity, policy revision and optional compaction scope. Permission checks still apply. The system and tool digests are independent of the key. Neither key equality nor an equal input prefix proves provider reuse.[^efficiency-doc]
 
 The baseline namespace excludes the YCoding Session ID, context revision, ordinary history, variant, and route ID.[^efficiency-doc]
 
@@ -101,13 +100,13 @@ CodeMode keeps one fixed provider-visible `execute` definition, so a tool catalo
 
 YCoding appends changed running-shell observations without rewriting the earlier model input or starting a new Codex HTTP turn.[^efficiency-doc]
 
-The runner assembles eligible Project context from the current role and linked work and rechecks the full scoped revision fence before each provider attempt, including retries. The 32 KiB budget counts escaped UTF-8 bytes including headers: valid overflow does not fail dispatch, keeping whole role-scoped entries with discoverable omissions while leaving full records unaffected. Temporary notes use remaining space only. No tool rights are invented: `project continuity` leaves a receipt and `work` remains Master-only. A layout stores digests and positions, not earlier content or authority.[^efficiency-doc]
+The runner assembles eligible Project context from the current role and linked work and rechecks the full scoped revision fence before each provider attempt, including retries. The 32 KiB budget counts escaped UTF-8 bytes including headers: valid overflow does not fail dispatch, keeping whole role-scoped entries with discoverable omissions while leaving full records unaffected. Temporary notes use remaining space only. No tool rights are invented: `project continuity` leaves a receipt and `work` remains Master-only. Sent Project blocks are kept and stay in place while the scope that allowed them still covers them; changes are appended, and lost authority discards them.[^efficiency-doc]
 
 ## Anthropic and OpenAI Caching
 
-Adaptive Anthropic TTL depends only on the request source: a root Session step uses one hour, while child Session steps and title, goal, and compaction helper requests use five minutes.[^efficiency-doc]
+Adaptive Anthropic TTL requests one hour for eligible root Session steps and five minutes for children and compaction helpers. Title and goal requests omit generated markers. These settings do not establish actual cache writes or charges.[^efficiency-doc]
 
-Direct OpenAI Responses requests on GPT-5.6 and later use hybrid caching under `prompt_cache.openai_mode: "auto"`.[^config-doc]
+Ordinary direct OpenAI Responses requests on GPT-5.6 and later request hybrid caching under `prompt_cache.openai_mode: "auto"`, unless a volatile suffix selects explicit mode.[^config-doc]
 
 ChatGPT Codex requests are key-only for every model and emit no `prompt_cache_breakpoint`, `prompt_cache_options`, or `prompt_cache_retention` field.[^config-doc]
 

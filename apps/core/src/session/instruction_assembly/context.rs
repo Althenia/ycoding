@@ -113,6 +113,7 @@ impl Context {
         let mcp = self.mcp.upgrade().ok_or(Error::ReaderFailed)?;
         let mut skills = Vec::new();
         if available.contains("skill") {
+            let catalog = mcp.skill_catalog().await.map_err(|_| Error::ReaderFailed)?;
             let mut service = self.skills.lock().await;
             let local = service.list().await.map_err(|_| Error::ReaderFailed)?;
             skills = skill::instructions::summaries_by(
@@ -122,7 +123,7 @@ impl Context {
                     .collect::<Vec<_>>(),
                 |a, b| a.cmp(b),
             );
-            let entries = service.mcp(mcp.skill_catalog().await.map_err(|_| Error::ReaderFailed)?);
+            let entries = service.mcp(catalog);
             skills.extend(entries.into_iter().filter_map(|entry| {
                 let id = mcp::skills::id(&entry.server, &entry.uri).into();
                 permitted(&id, &permissions).then_some(skill::instructions::Summary {
@@ -165,11 +166,13 @@ impl Context {
             mcp::instructions::REMOVED,
         ));
         let connectors = self.registry.connectors(&permissions);
-        sources.push(catalog_source(
-            chatgpt::instructions::KEY,
-            (!connectors.is_empty()).then(|| chatgpt::instructions::render(&connectors).into()),
-            chatgpt::instructions::REMOVED,
-        ));
+        if !connectors.is_empty() || !self.registry.connectors_pending() {
+            sources.push(catalog_source(
+                chatgpt::instructions::KEY,
+                (!connectors.is_empty()).then(|| chatgpt::instructions::render(&connectors).into()),
+                chatgpt::instructions::REMOVED,
+            ));
+        }
         let coordination = match ceiling.project {
             Some(project) => {
                 crate::coordination::instructions::source(project.role, project.coordinating)

@@ -82,6 +82,11 @@ impl<T> Tracked<T> {
             .map(wrap)
             .map_err(|poisoned| PoisonError::new(wrap(poisoned.into_inner())))
     }
+
+    /// Reads the state unless it is in use.
+    pub fn try_read<R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        self.value.try_lock().ok().map(|guard| read(&guard))
+    }
 }
 
 pub struct TrackedGuard<'a, T> {

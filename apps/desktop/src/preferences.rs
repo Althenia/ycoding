@@ -73,6 +73,14 @@ pub enum Mode {
 }
 
 impl Selection {
+    pub(crate) fn backend_key(&self) -> String {
+        match self {
+            Self::Own => "own".to_owned(),
+            Self::Shared(Some(origin)) => origin.0.to_string(),
+            Self::Shared(None) => "shared".to_owned(),
+        }
+    }
+
     pub fn mode(&self) -> Mode {
         match self {
             Self::Own => Mode::Own,

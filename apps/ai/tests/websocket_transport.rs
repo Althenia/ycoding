@@ -18,9 +18,10 @@ impl server::Callback for AssertHeaders {
     }
 }
 use ycoding_ai::{
-    auth::{Credential, ProviderAuth},
+    auth::{Auth, Credential, ProviderAuth},
     llm::Request,
-    route::Route,
+    providers::{self, Config, OpenAIConfig, Transport},
+    route::{Executor, Route},
     websocket::{Continuation, JsonTransport, SessionMetadata},
 };
 use ycoding_schema::{parse_json, stringify_json};
@@ -845,4 +846,96 @@ async fn previous_response_not_found_code_and_connection_limit_reset_session() {
         drop(third);
         server.await.unwrap();
     }
+}
+
+async fn answer(socket: &mut compio_ws::WebSocketStream<compio::net::TcpStream>, id: &str) {
+    socket
+        .send(Message::Text(
+            format!(r#"{{"type":"response.completed","response":{{"id":"{id}","status":"completed","output":[{{"type":"message","id":"msg","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"answer"}}]}}]}}}}"#).into(),
+        ))
+        .await
+        .unwrap();
+}
+
+fn step_model(address: std::net::SocketAddr, key: &str) -> ycoding_ai::llm::Model {
+    let mut common = Config::new(Auth::bearer(Credential::value(key)));
+    common.base_url = Some(format!("http://{address}/v1"));
+    providers::openai(
+        "gpt-5.6",
+        OpenAIConfig {
+            common,
+            organization: None,
+            project: None,
+            transport: Transport::WebSocket,
+        },
+    )
+}
+
+fn step_options(boundary: usize) -> Option<ycoding_schema::JsonValue> {
+    Some(parse_json(&format!(r#"{{"openai":{{"store":false,"responsesWebSocket":{{"sessionKey":"step-session","fingerprint":"same","messageBoundary":{boundary}}}}}}}"#)).unwrap())
+}
+
+async fn two_steps(second_key: &str, connections: usize) -> Vec<(usize, String)> {
+    compio::time::timeout(std::time::Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = compio::runtime::spawn(async move {
+            let mut received = Vec::new();
+            for connection in 0..connections {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(socket).await.unwrap();
+                while received.len() < 2 {
+                    let Some(Ok(Message::Text(message))) = socket.next().await else {
+                        break;
+                    };
+                    received.push((connection, message.to_string()));
+                    answer(&mut socket, &format!("resp_{}", received.len())).await;
+                }
+            }
+            received
+        });
+        let executor = Executor::new(Executor::http_client().unwrap());
+        let mut request = Request::new(step_model(address, "fixture-key"));
+        request
+            .messages
+            .push(ycoding_ai::llm::Message::user("hello"));
+        request.provider_options = step_options(1);
+        let response = executor.generate(&request).await.unwrap();
+        request.model = step_model(address, second_key);
+        request.messages.push(response.message);
+        request
+            .messages
+            .push(ycoding_ai::llm::Message::user("next"));
+        request.provider_options = step_options(3);
+        executor.generate(&request).await.unwrap();
+        server.await.unwrap()
+    })
+    .await
+    .expect("the second Step did not reach the provider")
+}
+
+#[compio::test]
+async fn a_model_built_for_the_next_step_continues_on_the_same_connection() {
+    let received = two_steps("fixture-key", 1).await;
+    assert_eq!(received.len(), 2, "the next Step opened another connection");
+    assert_eq!(received[1].0, 0);
+    let body = parse_json(&received[1].1).unwrap();
+    assert!(
+        stringify_json(&body).contains(r#""previous_response_id":"resp_1""#),
+        "{}",
+        received[1].1
+    );
+    assert!(!received[1].1.contains("hello"), "{}", received[1].1);
+}
+
+#[compio::test]
+async fn another_credential_opens_a_new_connection_and_sends_everything() {
+    let received = two_steps("replaced-key", 2).await;
+    assert_eq!(received[1].0, 1);
+    assert!(
+        !received[1].1.contains("previous_response_id"),
+        "{}",
+        received[1].1
+    );
+    assert!(received[1].1.contains("hello"), "{}", received[1].1);
 }

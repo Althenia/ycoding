@@ -1,13 +1,16 @@
 use crate::{
     browser, convert, credential,
     dispatch::{Dispatcher, Failure, Invocation, RegistrationError},
-    event_subscribe, form, guardrail, health, ids, isolated_browser, message, permission, project,
-    provider_usage, question, session_autonomy, session_create, session_helpers, session_list,
-    session_outstanding, session_read_models, session_revert, session_review, session_services,
-    session_state, session_subagent, usage, usage_accounting,
+    event_subscribe, form, guardrail, health, ids, isolated_browser, large, message, permission,
+    project, provider_usage, question, session_autonomy, session_create, session_helpers,
+    session_list, session_outstanding, session_read_models, session_revert, session_review,
+    session_services, session_state, session_subagent, usage, usage_accounting,
 };
 use crate::{integration, mcp};
-use ycoding_core::session::{history::SnapshotHeadRequest, pending, run_coordinator};
+use ycoding_core::session::{
+    history::{Position, SessionSnapshot, SnapshotHeadRequest},
+    pending, run_coordinator,
+};
 use ycoding_core::ycoding_schema::{
     DecodeError, DomainDecode, JsonValue, prompt, session, session_delivery, session_message,
     session_pending,
@@ -416,6 +419,52 @@ async fn session_prompt(
 }
 
 const SNAPSHOT_WINDOW: u64 = 100;
+const MESSAGE_SLICE: u64 = 48 * 1024;
+
+fn snapshot_position(query: &v5::SessionSnapshotQuery) -> Result<Position, Failure> {
+    let cursor = |cursor: &v5::LosslessString| {
+        convert::domain(cursor)?
+            .to_utf8()
+            .map_err(|_| Failure::InvalidCursor("invalid Session history cursor".into()))
+    };
+    match (
+        &query.before,
+        &query.after,
+        &query.around,
+        query.oldest.unwrap_or(false),
+    ) {
+        (None, None, None, false) => Ok(Position::Newest),
+        (None, None, None, true) => Ok(Position::Oldest),
+        (Some(before), None, None, false) => cursor(before).map(Position::Before),
+        (None, Some(after), None, false) => cursor(after).map(Position::After),
+        (None, None, Some(message), false) => session_message::Id::new(convert::domain(message)?)
+            .map(Position::Around)
+            .map_err(|_| Failure::InvalidCursor("invalid Session message".into())),
+        _ => Err(Failure::InvalidCursor(
+            "A snapshot reads one place in the history".into(),
+        )),
+    }
+}
+
+fn search_needle(
+    text: &v5::LosslessString,
+) -> Result<ycoding_core::session::readable::Needle, Failure> {
+    let text = convert::domain(text)?
+        .to_utf8()
+        .map_err(|_| Failure::Invalid("invalid search text".into()))?;
+    ycoding_core::session::readable::Needle::new(&text)
+        .ok_or_else(|| Failure::Invalid("the search text is empty".into()))
+}
+
+/// Version 0.4.6 never sends these fields and refuses an answer with a field it doesn't know.
+fn reads_places(query: &v5::SessionSnapshotQuery) -> bool {
+    query.after.is_some()
+        || query.around.is_some()
+        || query.oldest.is_some()
+        || query.search.is_some()
+        || query.max_bytes.is_some()
+        || query.max_row_bytes.is_some()
+}
 
 async fn session_snapshot(
     invocation: Invocation,
@@ -423,21 +472,26 @@ async fn session_snapshot(
 ) -> Result<crate::dispatch::Encoded<v5::SessionSnapshotResult>, Failure> {
     let core = invocation.core()?.clone();
     let id = invocation.session(&request.params.session_id)?;
-    if request.query.before.is_some() && request.query.limit.is_none() {
+    let position = snapshot_position(&request.query)?;
+    let places = reads_places(&request.query);
+    if (position != Position::Newest || request.query.search.is_some())
+        && request.query.limit.is_none()
+    {
         return Err(Failure::InvalidCursor(
             "A snapshot cursor requires a window limit".into(),
         ));
     }
-    let before = request
+    let search = request
         .query
-        .before
+        .search
         .as_ref()
-        .map(|cursor| {
-            convert::domain(cursor)?
+        .map(|text| {
+            convert::domain(text)?
                 .to_utf8()
-                .map_err(|_| Failure::InvalidCursor("invalid Session history cursor".into()))
+                .map_err(|_| Failure::Invalid("invalid search text".into()))
         })
         .transpose()?;
+    let newest = position == Position::Newest && search.is_none();
     let source_epoch = invocation
         .environment
         .services
@@ -451,26 +505,34 @@ async fn session_snapshot(
         .as_ref()
         .map(convert::domain)
         .transpose()?;
-    let segment_request = request.query.transcript;
+    let outlined = request.query.outline.unwrap_or(false);
+    let bodies = !outlined || request.query.bodies.unwrap_or(true);
+    let segment_request = request.query.transcript.filter(|_| !outlined);
+    let bounds =
+        crate::transcript::Bounds::new(request.query.max_bytes, request.query.max_row_bytes);
+    let replies = core.events.replies(&id);
     let head_request = known_head
         .as_ref()
-        .filter(|_| segment_request.is_none())
+        .filter(|_| segment_request.is_none() && replies.is_empty())
         .map(|known| SnapshotHeadRequest {
             known,
             source_epoch: &source_epoch,
+            bounds: (bounds.page, bounds.row),
         });
-    let cohort = operations::TranscriptSnapshotCohort::new(invocation.remote, before.is_some());
+    let cohort = operations::TranscriptSnapshotCohort::new(invocation.remote, !newest);
     let started = std::time::Instant::now();
-    let snapshot = core
-        .sessions
-        .snapshot_conditional_async(
-            &id,
-            limit,
-            before.as_deref(),
-            &core.generation,
-            head_request,
-        )
-        .await;
+    let snapshot = match &search {
+        Some(text) => core
+            .sessions
+            .search_snapshot_async(&id, limit, text, position, &core.generation)
+            .await
+            .map(|(snapshot, found)| (snapshot, None, found)),
+        None => core
+            .sessions
+            .snapshot_conditional_async(&id, limit, position, &core.generation, head_request)
+            .await
+            .map(|(snapshot, head)| (snapshot, head, None)),
+    };
     cohort.record(
         Metric::TranscriptSnapshotReadMicros,
         started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
@@ -480,11 +542,22 @@ async fn session_snapshot(
             Outcome::Failed
         },
     );
-    let (mut snapshot, head) = snapshot.map_err(|error| store_failure(error, &id))?;
+    let (mut snapshot, head, found) = snapshot.map_err(|error| store_failure(error, &id))?;
+    crate::transcript::add_replies(&mut snapshot, &replies);
+    let needle = search
+        .as_deref()
+        .and_then(ycoding_core::session::readable::Needle::new);
     let result = ycoding_core::exec::spawn_read_blocking(move || {
         let started = std::time::Instant::now();
+        let after = |snapshot: &SessionSnapshot| {
+            snapshot
+                .after
+                .as_deref()
+                .filter(|_| places)
+                .map(convert::text)
+        };
         let result = (|| {
-            let prediction = if before.is_none() {
+            let prediction = if newest {
                 core.locations
                     .cached_prediction(&snapshot.session)
                     .map(|current| v5::SessionProjectionPrediction {
@@ -512,19 +585,60 @@ async fn session_snapshot(
                         .transpose()
                         .map_err(unrepresentable_info)?,
                     before: snapshot.before.as_deref().map(convert::text),
+                    after: after(&snapshot),
                     prediction,
                     head_token: head.as_ref().map(|head| convert::text(&head.token)),
                     head_unchanged: head.as_ref().filter(|head| head.unchanged).map(|_| true),
                     transcript: None,
+                    found: found
+                        .as_ref()
+                        .map(|message| convert::wire(message.as_lossless())),
+                    oversized: Vec::new(),
+                    matches: Vec::new(),
+                    outline: Vec::new(),
                 },
             };
+            let outline = |snapshot: &SessionSnapshot, cuts: &[bool]| -> Vec<_> {
+                snapshot
+                    .messages
+                    .iter()
+                    .zip(&snapshot.revisions)
+                    .zip(cuts)
+                    .filter(|_| outlined)
+                    .map(|((message, revision), shortened)| v5::SnapshotOutlineRow {
+                        message_id: convert::wire(message.id().as_lossless()),
+                        revision: revision.clone(),
+                        shortened: *shortened,
+                    })
+                    .collect()
+            };
+            let matching = |snapshot: &SessionSnapshot| -> Vec<_> {
+                needle.as_ref().map_or_else(Vec::new, |needle| {
+                    snapshot
+                        .messages
+                        .iter()
+                        .filter(|message| needle.find(message, 0).is_some())
+                        .map(|message| convert::wire(message.id().as_lossless()))
+                        .collect()
+                })
+            };
+            result.data.matches = matching(&snapshot);
+            if !bodies {
+                result.data.outline = outline(&snapshot, &vec![false; snapshot.messages.len()]);
+                return crate::dispatch::Encoded::validate(&result).map_err(|_| {
+                    Failure::Unavailable("Session snapshot is not representable on the wire".into())
+                });
+            }
+            let mut cuts = Vec::new();
             if let Some(known) = segment_request.as_ref()
                 && snapshot.revisions.len() == snapshot.messages.len()
             {
                 let conditional = crate::transcript::Conditional::new(known, &source_epoch);
                 loop {
-                    match conditional.page(&snapshot).and_then(|page| {
+                    let page = conditional.page(&snapshot, bounds);
+                    match page.and_then(|(page, oversized)| {
                         result.data.transcript = Some(page);
+                        result.data.oversized = if places { oversized } else { Vec::new() };
                         crate::dispatch::Encoded::validate(&result)
                     }) {
                         Ok(encoded) => {
@@ -544,27 +658,68 @@ async fn session_snapshot(
                         Err("byte limit" | "field count limit" | "count constraint")
                             if snapshot.messages.len() > 1 =>
                         {
-                            snapshot.retain_newest((snapshot.messages.len() / 2).max(1));
+                            snapshot.shrink(snapshot.messages.len() / 2);
+                            result.data.matches = matching(&snapshot);
                             result.data.before = snapshot.before.as_deref().map(convert::text);
+                            result.data.after = after(&snapshot);
                         }
                         Err(_) => {
                             result.data.transcript = None;
+                            result.data.oversized.clear();
                             break;
                         }
                     }
                 }
             }
-            result.data.messages.items = messages(&snapshot.messages)?;
             loop {
+                let mut bytes = 0;
+                for original in &snapshot.messages {
+                    let (row, cut) = large::row(original, bounds.row).map_err(unrepresentable)?;
+                    bytes += encoded_bytes(std::slice::from_ref(&row));
+                    if bytes > bounds.page && snapshot.messages.len() > 1 {
+                        break;
+                    }
+                    result.data.messages.items.push(row);
+                    cuts.push(cut);
+                    if cut && places && large::readable(original) {
+                        result
+                            .data
+                            .oversized
+                            .push(convert::wire(original.id().as_lossless()));
+                    }
+                }
+                if result.data.messages.items.len() == snapshot.messages.len() {
+                    break;
+                }
+                snapshot.shrink(snapshot.messages.len() / 2);
+                result.data.matches = matching(&snapshot);
+                result.data.messages.items.clear();
+                cuts.clear();
+                result.data.oversized.clear();
+                result.data.head_token = None;
+                result.data.before = snapshot.before.as_deref().map(convert::text);
+                result.data.after = after(&snapshot);
+            }
+            loop {
+                result.data.outline = outline(&snapshot, &cuts);
                 match crate::dispatch::Encoded::validate(&result) {
                     Ok(encoded) => return Ok(encoded),
                     Err("byte limit" | "field count limit") if snapshot.messages.len() > 1 => {
                         result.data.head_token = None;
-                        let keep = (snapshot.messages.len() / 2).max(1);
-                        let drop_count = snapshot.messages.len() - keep;
-                        snapshot.retain_newest(keep);
-                        result.data.messages.items.drain(..drop_count);
+                        let kept = snapshot.shrink(snapshot.messages.len() / 2);
+                        result.data.messages.items.truncate(kept.end);
+                        result.data.messages.items.drain(..kept.start);
+                        cuts.truncate(kept.end);
+                        cuts.drain(..kept.start);
+                        let held = snapshot
+                            .messages
+                            .iter()
+                            .map(|message| convert::wire(message.id().as_lossless()))
+                            .collect::<Vec<_>>();
+                        result.data.oversized.retain(|id| held.contains(id));
+                        result.data.matches.retain(|id| held.contains(id));
                         result.data.before = snapshot.before.as_deref().map(convert::text);
+                        result.data.after = after(&snapshot);
                     }
                     Err("byte limit" | "field count limit") => {
                         let Some(original) = snapshot.messages.first() else {
@@ -588,7 +743,12 @@ async fn session_snapshot(
                             .data
                             .messages
                             .items
-                            .push(preview_oversized_message(original));
+                            .push(large::shortened(original, bounds.row).map_err(unrepresentable)?);
+                        result.data.outline = outline(&snapshot, &[true]);
+                        result.data.oversized = (places && large::readable(original))
+                            .then(|| convert::wire(original.id().as_lossless()))
+                            .into_iter()
+                            .collect();
                         return match crate::dispatch::Encoded::validate(&result) {
                             Ok(encoded) => Ok(encoded),
                             Err(_) => Err(Failure::Unavailable(
@@ -627,45 +787,9 @@ async fn session_snapshot(
     result
 }
 
-fn preview_oversized_message(original: &session_message::Info) -> v5::SessionMessageInfo {
-    use session_message::{Compaction, Info};
-    let (kind, created) = match original {
-        Info::AgentSelected(value) => ("agent selection", value.time.created),
-        Info::ModelSelected(value) => ("model selection", value.time.created),
-        Info::User(value) => ("user", value.time.created),
-        Info::Synthetic(value) => ("synthetic", value.time.created),
-        Info::System(value) => ("system", value.time.created),
-        Info::Skill(value) => ("skill", value.time.created),
-        Info::Shell(value) => ("shell", value.time.created),
-        Info::Assistant(value) => ("assistant", value.time.created),
-        Info::Compaction(value) => (
-            "compaction",
-            match value {
-                Compaction::Pending(value) => value.base.time.created,
-                Compaction::RunningV1(value) => value.base.time.created,
-                Compaction::Running(value) => value.base.time.created,
-                Compaction::CompletedV1(value) => value.base.time.created,
-                Compaction::Completed(value) => value.base.time.created,
-                Compaction::FailedV1(value) => value.base.time.created,
-                Compaction::Failed(value) => value.base.time.created,
-            },
-        ),
-    };
-    v5::SessionMessageInfo {
-        kind: Some(v5::session_message_info::Kind::Value5(
-            v5::SessionMessageSystem {
-                id: convert::wire(original.id().as_lossless()),
-                metadata: None,
-                time: v5::SessionMessageSystemTime {
-                    created: created.epoch_millis() as f64,
-                },
-                text: convert::text(&format!(
-                    "[{kind} message omitted from snapshot: exceeds wire limits]"
-                )),
-                r#type: 1,
-            },
-        )),
-    }
+fn encoded_bytes(items: &[v5::SessionMessageInfo]) -> u64 {
+    use prost::Message as _;
+    items.iter().map(|item| item.encoded_len() as u64).sum()
 }
 
 async fn session_messages(
@@ -781,25 +905,57 @@ async fn session_message(
         &request.params.message_id,
     )?))
     .map_err(|_| Failure::Invalid("invalid message ID".into()))?;
+    let query = request.query.unwrap_or_default();
+    let needle = query.search.as_ref().map(search_needle).transpose()?;
     let sessions = core.sessions.clone();
-    let lookup = message_id.clone();
-    let found = ycoding_core::exec::spawn_read_blocking(move || sessions.message(&lookup))
+    let (owner, lookup) = (id.clone(), message_id.clone());
+    let read = move |row: ycoding_core::ycoding_store::session::Message, revision: String| {
+        let offset = query.offset.unwrap_or(0);
+        let length = query.limit.unwrap_or(MESSAGE_SLICE);
+        if query.record.unwrap_or(false) {
+            return Ok(large::named(&row).map_err(unrepresentable).map(|data| {
+                v5::SessionMessageResult {
+                    data,
+                    slice: Some(large::record(&row, &revision, offset, length)),
+                }
+            }));
+        }
+        let info = row.into_info()?;
+        let limit = query.max_bytes.unwrap_or(u64::MAX);
+        Ok((|| {
+            let data = if query.offset.is_none() && needle.is_none() {
+                let (data, cut) = large::row(&info, limit).map_err(unrepresentable)?;
+                if !cut {
+                    return Ok(v5::SessionMessageResult { data, slice: None });
+                }
+                data
+            } else {
+                large::shortened(&info, limit).map_err(unrepresentable)?
+            };
+            Ok(v5::SessionMessageResult {
+                data,
+                slice: Some(large::part(
+                    &info,
+                    &revision,
+                    offset,
+                    length,
+                    needle.as_ref(),
+                )),
+            })
+        })())
+    };
+    ycoding_core::exec::spawn_read_blocking(move || sessions.read_message(&owner, &lookup, read))
         .await
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
-        .map_err(|error| store_failure(error, &id))?;
-    let Some((owner, info)) = found.filter(|(owner, _)| owner.as_lossless() == id.as_lossless())
-    else {
-        return Err(Failure::MessageNotFound {
-            session: name(&id),
-            message: String::from_utf16_lossy(
-                &message_id.as_lossless().code_units().collect::<Vec<_>>(),
-            ),
-        });
-    };
-    let _ = owner;
-    Ok(v5::SessionMessageResult {
-        data: message::message(&info).map_err(unrepresentable)?,
-    })
+        .map_err(|error| store_failure(error, &id))?
+        .unwrap_or_else(|| {
+            Err(Failure::MessageNotFound {
+                session: name(&id),
+                message: String::from_utf16_lossy(
+                    &message_id.as_lossless().code_units().collect::<Vec<_>>(),
+                ),
+            })
+        })
 }
 
 async fn session_delete_message(
@@ -1011,10 +1167,15 @@ const EXECUTION_TYPES: &[&str] = &[
     "session.execution.interrupted.1",
 ];
 
+const LOG_PAGE_BYTES: usize = 8 * 1024 * 1024;
+/// The wire fields of a log page's events; the page itself adds its data, watermark and cursor.
+const LOG_PAGE_FIELDS: usize = ycoding_protocol::limits::TOTAL_FIELDS as usize - 3;
+
 async fn session_log_read(
     invocation: Invocation,
     request: v5::SessionLogReadRequest,
 ) -> Result<v5::SessionLogReadResult, Failure> {
+    use prost::Message as _;
     const MAX_SAFE: u64 = 9_007_199_254_740_991;
     let query = &request.query;
     let types = [
@@ -1026,9 +1187,6 @@ async fn session_log_read(
     .filter(|(selected, _)| *selected == Some(true))
     .flat_map(|(_, types)| types.iter().copied())
     .collect::<Vec<_>>();
-    if types.is_empty() {
-        return Err(Failure::Invalid("select at least one log view".into()));
-    }
     let after = query
         .after
         .map(|after| {
@@ -1055,29 +1213,67 @@ async fn session_log_read(
             .as_str(),
     );
     let sessions = core.sessions.clone();
-    let lookup = id.clone();
-    let selection = ycoding_core::exec::spawn_read_blocking(move || {
-        sessions.log_selected(&lookup, &types, after, limit)
+    let data = ycoding_core::exec::spawn_read_blocking(move || {
+        let mut items = Vec::new();
+        let mut bytes = 0;
+        let mut fields = 0;
+        let mut cursor = after;
+        let mut delivered = None;
+        let mut taken = 0;
+        let (watermark, next) = loop {
+            let (events, watermark, more) = if types.is_empty() {
+                sessions
+                    .log(&id, cursor, 1)
+                    .map(|page| (page.events, page.watermark, true))
+            } else {
+                sessions
+                    .log_selected(&id, &types, cursor, 1)
+                    .map(|page| (page.events, page.watermark, page.next.is_some()))
+            }
+            .map_err(|error| store_failure(error, &id))?;
+            let Some(entry) = events.first() else {
+                break (watermark, None);
+            };
+            let versioned = format!(
+                "{}.{}",
+                entry.event.0.event_type.as_str().unwrap_or(""),
+                entry.version
+            );
+            if !crate::log::excluded(&versioned) {
+                let item = crate::log::record(entry, &id, &source_epoch)
+                    .map_err(unrepresentable)?
+                    .item;
+                let size = prost::encoding::message::encoded_len(1, &item);
+                let count = 1 + ycoding_protocol::field_count(
+                    &<v5::SessionLogItem as prost::Name>::full_name(),
+                    &item.encode_to_vec(),
+                )
+                .unwrap_or(LOG_PAGE_FIELDS);
+                if !items.is_empty()
+                    && (bytes + size > LOG_PAGE_BYTES || fields + count > LOG_PAGE_FIELDS)
+                {
+                    break (watermark, delivered);
+                }
+                bytes += size;
+                fields += count;
+                items.push(item);
+                delivered = Some(entry.seq);
+            }
+            taken += 1;
+            if !more || taken == limit {
+                break (watermark, more.then_some(entry.seq));
+            }
+            cursor = Some(entry.seq);
+        };
+        Ok::<_, Failure>(v5::SessionLogReadResultData {
+            items,
+            watermark: watermark.map(|watermark| watermark as u64),
+            next: next.map(|next| next as u64),
+        })
     })
     .await
-    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
-    .map_err(|error| store_failure(error, &id))?;
-    let items = selection
-        .events
-        .iter()
-        .map(|entry| {
-            crate::log::record(entry, &id, &source_epoch)
-                .map(|record| record.item)
-                .map_err(unrepresentable)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(v5::SessionLogReadResult {
-        data: v5::SessionLogReadResultData {
-            items,
-            watermark: selection.watermark.map(|watermark| watermark as u64),
-            next: selection.next.map(|next| next as u64),
-        },
-    })
+    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))??;
+    Ok(v5::SessionLogReadResult { data })
 }
 
 async fn event_unsubscribe(
@@ -1228,14 +1424,6 @@ pub(crate) async fn removal_family(
     .map_err(|_| Failure::Unavailable("Session family read failed".into()))?
 }
 
-fn messages(infos: &[session_message::Info]) -> Result<Vec<v5::SessionMessageInfo>, Failure> {
-    infos
-        .iter()
-        .map(message::message)
-        .collect::<Result<_, _>>()
-        .map_err(unrepresentable)
-}
-
 fn unrepresentable(error: message::Unrepresentable) -> Failure {
     Failure::Unavailable(format!(
         "stored message is not representable on the wire: {}",
@@ -1262,7 +1450,7 @@ pub(crate) fn store_failure(error: Error, id: &session::Id) -> Failure {
             message,
         } => Failure::InvalidCursor(message.into()),
         Error::Domain {
-            kind: "input_identity",
+            kind: "input_identity" | "fork_copying" | "revert_finishing",
             message,
         } => Failure::Conflict(message.into()),
         Error::QueueFull => Failure::Unavailable("Session store write queue is full".into()),

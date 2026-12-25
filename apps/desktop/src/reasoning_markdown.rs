@@ -220,6 +220,29 @@ impl LinkTarget {
             },
         }
     }
+
+    pub(crate) fn bare_name(&self) -> Option<&str> {
+        match self {
+            Self::File {
+                path, line: None, ..
+            } if !path.contains('/') => Some(path),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn present_in(&self, directory: Option<&str>) -> bool {
+        let Some(path) = self.bare_name() else {
+            return true;
+        };
+        let Some(root) = directory
+            .filter(|directory| !directory.trim().is_empty())
+            .and_then(|directory| std::fs::canonicalize(directory).ok())
+        else {
+            return false;
+        };
+        std::fs::canonicalize(root.join(path))
+            .is_ok_and(|file| file.is_file() && file.starts_with(&root))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -391,7 +414,19 @@ fn allowed_target(raw: &str) -> Option<LinkTarget> {
             _ => None,
         };
     }
-    parse_file_candidate(raw)
+    parse_file_candidate(raw).or_else(|| bare_file_name(raw))
+}
+
+fn bare_file_name(raw: &str) -> Option<LinkTarget> {
+    let path = decode_percent_path(raw);
+    (raw.chars().all(is_valid_path_char)
+        && !path.contains(['/', '\\', ':'])
+        && has_file_extension(&path))
+    .then_some(LinkTarget::File {
+        path,
+        line: None,
+        column: None,
+    })
 }
 
 fn scan_uris(text: &str) -> Vec<(Range<usize>, LinkTarget)> {
@@ -1156,6 +1191,37 @@ mod tests {
         assert!(spans.iter().any(|(range, style)| {
             style.link && style.strong && &text[range.clone()] == "🧪 docs"
         }));
+    }
+
+    #[test]
+    fn a_link_to_a_bare_file_name_is_a_file_link() {
+        let blocks = parse("[note](release-note.md) and release-note.md in prose");
+        let [Block::Text { links, .. }] = blocks.as_slice() else {
+            panic!("unexpected blocks {blocks:?}");
+        };
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target.display_key(), "release-note.md");
+    }
+
+    #[test]
+    fn a_bare_file_name_link_needs_a_file_inside_the_session_folder() {
+        let root = std::env::temp_dir().join(format!("ycoding-bare-link-{}", std::process::id()));
+        let folder = root.join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("release-note.md"), "note").unwrap();
+        std::fs::write(root.join("outside.md"), "outside").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.md"), folder.join("escape.md")).unwrap();
+        let target = |name: &str| LinkTarget::File {
+            path: name.into(),
+            line: None,
+            column: None,
+        };
+        let directory = folder.to_str();
+        assert!(target("release-note.md").present_in(directory));
+        assert!(!target("absent.md").present_in(directory));
+        assert!(!target("escape.md").present_in(directory));
+        assert!(!target("release-note.md").present_in(None));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

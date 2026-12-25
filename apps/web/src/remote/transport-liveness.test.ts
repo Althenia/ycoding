@@ -6,6 +6,32 @@ const probe = { pingIntervalMs: 50, pongTimeoutMs: 10 }
 const pings = (socket: BinarySocket) =>
   socket.sent.filter((frame) => frame.body.case === "control" && frame.body.value.kind.case === "ping").length
 
+test("a quiet visible page pings the relay every five seconds", () => {
+  const f = transportFixture({ productionTimers: true })
+  try {
+    const socket = f.sockets[0]!
+    const initial = pings(socket)
+    for (let second = 0; second < 60; second++) f.advance(1_000)
+    expect(pings(socket) - initial).toBeGreaterThanOrEqual(11)
+    expect(pings(socket) - initial).toBeLessThanOrEqual(12)
+    expect(f.transport.status().kind).toBe("open")
+  } finally { f.transport.close() }
+})
+
+test("a request after a quiet spell probes at once and finds a dead link within one second", () => {
+  const f = transportFixture({ productionTimers: true })
+  try {
+    const socket = f.sockets[0]!
+    f.clock.now += 2_000
+    const quiet = pings(socket)
+    socket.holdMessages = true
+    void f.transport.request("session.list")
+    expect(pings(socket)).toBe(quiet + 1)
+    f.advance(1_000)
+    expect(f.transport.status().kind).toBe("reconnecting")
+  } finally { f.transport.close() }
+})
+
 test("production timers detect a silent link, bound jitter at maximum backoff and recover without network signals", async () => {
   const f = transportFixture({ productionTimers: true, random: () => 1 })
   const first = f.sockets[0]!
@@ -13,7 +39,7 @@ test("production timers detect a silent link, bound jitter at maximum backoff an
     const initial = pings(first)
     first.holdMessages = true
     const mutation = f.transport.request("session.interrupt", { sessionID: "ses_1" })
-    f.advance(1_000)
+    f.advance(5_000)
     expect(pings(first)).toBe(initial + 1)
     f.advance(1_000)
     expect(f.transport.status().kind).toBe("reconnecting")
@@ -98,7 +124,7 @@ test("production heartbeat cannot be postponed indefinitely by unrelated normal 
   try {
     const socket = f.sockets[0]!
     socket.holdMessages = true
-    f.advance(1_000)
+    f.advance(5_000)
     socket.holdMessages = false
     for (let i = 0; i < 4 && socket.readyState === 1; i++) {
       f.advance(450)

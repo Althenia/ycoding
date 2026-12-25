@@ -844,6 +844,9 @@ pub(super) fn pref_segment_button(
 ) -> gpui::Stateful<Div> {
     button
         .flex_1()
+        .flex()
+        .items_center()
+        .justify_center()
         .min_w(px(0.))
         .h(px(29.))
         .px(px(10.))
@@ -1088,8 +1091,9 @@ fn disclosure(id: String, label: String, open: gpui::Entity<bool>) -> gpui::Stat
         });
     };
     div()
-        .id(gpui::SharedString::from(id))
+        .id(gpui::SharedString::from(id.clone()))
         .debug_selector(move || selector.clone())
+        .scene_probe(&id)
         .role(gpui::Role::Button)
         .aria_label(label)
         .focusable()
@@ -1551,7 +1555,8 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .pb(px(16.));
+            .gap(px(1.))
+            .pb(px(6.));
         let account = screen_index::entry(63).map(|page| {
             let active = selected == 63;
             let sender = self.sender.clone();
@@ -1586,6 +1591,7 @@ impl Desktop {
                     column()
                         .flex_1()
                         .min_w_0()
+                        .gap_0()
                         .child(
                             div()
                                 .text_size(px(15.))
@@ -1623,10 +1629,11 @@ impl Desktop {
                     let _ = sender.try_send(Action::SettingsPage(63));
                 }),
             )
+            .scene_probe("settings-account")
             .flex_none()
             .w_full()
             .px(px(10.))
-            .py(px(12.))
+            .py(px(10.))
             .rounded_none()
             .bg(rgb(if active {
                 palette.current
@@ -1670,6 +1677,7 @@ impl Desktop {
                 let id = format!("settings-category-{}", page.id);
                 let sender = self.sender.clone();
                 let target = page.id;
+                let probe = id.clone();
                 let row = gpui_view::action_button_with_body(
                     id,
                     div()
@@ -1717,6 +1725,7 @@ impl Desktop {
                         let _ = sender.try_send(Action::SettingsPage(target));
                     }),
                 )
+                .scene_probe(&probe)
                 .flex_none()
                 .flex()
                 .items_center()
@@ -2007,6 +2016,7 @@ impl Desktop {
                             .child(
                                 gpui::img(scheme_art()[index].clone())
                                     .size_full()
+                                    .rounded(px(metrics.theme_radius - 2.))
                                     .object_fit(gpui::ObjectFit::Cover),
                             );
                         let caption = div()

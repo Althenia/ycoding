@@ -2,7 +2,7 @@ import { For, Show, createMemo, type JSX } from "solid-js"
 import { answerProse } from "./intelligent/answer"
 import { useRemote } from "../context"
 import { createRemoteQuery } from "../query"
-import type { AssistantPart, RemoteMessageView } from "../projection"
+import { isCompactionRecord, type AssistantPart, type RemoteMessageView } from "../projection"
 import { userMessageDisplay } from "../view-model"
 import { isActiveSubagent, type TeamSubagent } from "./team-model"
 import { createDocumentVisibility } from "./visibility"
@@ -33,7 +33,6 @@ function ChildMessage(props: { readonly message: () => RemoteMessageView; readon
   const assistant = () => { const message = props.message(); return message.kind === "assistant" ? message : undefined }
   const text = () => { const message = props.message(); return message.kind !== "user" && "text" in message ? message.text : undefined }
   const shell = () => { const message = props.message(); return message.kind === "shell" ? message : undefined }
-  const compaction = () => { const message = props.message(); return message.kind === "compaction" ? message : undefined }
   const display = createMemo(() => { const message = props.message(); return userMessageDisplay(message.kind === "user" ? message : { text: "" }) })
   const parts = createMemo(() => new Map((assistant()?.parts ?? []).map((part) => [part.kind === "tool" ? `tool:${part.callID}` : `${part.kind}:${part.ordinal}`, part])))
   return <article class="team-conversation__message" data-kind={props.message().kind}>
@@ -53,7 +52,6 @@ function ChildMessage(props: { readonly message: () => RemoteMessageView; readon
       return <button type="button" class="button transcript-file" aria-label={`Open child Session to download ${file().name}`} onClick={props.onOpen}>{file().name} · {file().bytes} bytes</button>
     }}</For>
     <Show when={shell()}>{(message) => <><code>{message().command} · {message().status}</code><Show when={message().output?.text}>{(value) => <pre tabindex="0">{value()}</pre>}</Show></>}</Show>
-    <Show when={compaction()}>{(message) => <><p>Compaction · {message().status}</p><Show when={message().summary ?? message().error}>{(value) => <Markdown text={value()} />}</Show></>}</Show>
     <Show when={props.message().kind === "oversized"}><p>Open the child Session to load this oversized message.</p></Show>
   </article>
 }
@@ -68,7 +66,7 @@ export function TeamConversation(props: { readonly live?: boolean; readonly task
       ? query => query.state.status === "error" ? false : 2_000
       : false,
   }))
-  const messages = () => snapshot().data?.messages ?? []
+  const messages = createMemo(() => (snapshot().data?.messages ?? []).filter((message) => !isCompactionRecord(message)))
   const byID = createMemo(() => new Map(messages().map((message) => [message.id, message])))
   return <section class="team-conversation" aria-label="Child conversation" aria-busy={snapshot().isFetching}>
     <div class="team-conversation__heading"><h3>{props.live ? "Output" : "Latest conversation"}</h3><button type="button" class="team-view__button" disabled={!connected() || snapshot().isFetching} onClick={() => void snapshot().refetch()}>Refresh</button></div>

@@ -144,7 +144,7 @@ fn admission(seq: i64) -> AdmitInput {
     AdmitInput {
         id: None,
         session: ses(SESSION),
-        trigger: session_compaction::Trigger::Mandatory,
+        trigger: session_compaction::Trigger::Automatic,
         requested_through_message: msg(USER),
         requested_through_seq: seq,
         base_context_revision: 0,

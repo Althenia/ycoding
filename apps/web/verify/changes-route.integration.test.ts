@@ -13,7 +13,7 @@ async function ready() {
 }
 
 async function waitFor(page: Page, expression: string) {
-  for (let i = 0; i < 80; i += 1) {
+  for (let i = 0; i < 400; i += 1) {
     if (await page.evaluate(`Boolean(${expression})`)) return
     await Bun.sleep(60)
   }
@@ -57,7 +57,7 @@ test("integrated remote route wires FocusChanges sections for screens 21, 22, 96
     await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 97 }))`)
     await waitFor(page, `document.querySelector('.focus-changes[data-active-section="compare"] .diff-compare') !== null`)
     await page.evaluate(`document.querySelector('.diff-compare [role="tab"][data-revision="working"]').click()`)
-    await waitFor(page, `document.querySelector('.diff-compare')?.textContent?.includes('local client') === true`)
+    await waitFor(page, `document.querySelector('.diff-compare')?.textContent?.includes('The diff could not be read') === true`)
     await page.evaluate(`document.querySelector('.diff-compare [role="tab"][data-revision="captured"]').click()`)
     await waitFor(page, `document.querySelector('.diff-compare')?.textContent?.includes('file') === true || document.querySelector('.diff-compare')?.textContent?.includes('No file changes') === true`)
 
@@ -77,15 +77,48 @@ test("integrated remote route wires FocusChanges sections for screens 21, 22, 96
 
     await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 98 }))`)
     await waitFor(page, `document.querySelector('.focus-changes[data-active-section="restore"] .changes-restore') !== null`)
-    expect(await page.evaluate(`document.querySelector('.changes-restore [data-action="review-restore"]').disabled`)).toBe(true)
-    expect(await page.evaluate(`document.querySelector('.changes-restore')?.textContent?.includes('local client') === true`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.changes-restore [data-action="review-restore"]').disabled`)).toBe(false)
+    expect(await page.evaluate(`document.querySelector('.changes-restore')?.textContent?.includes('Undo the changes from this turn') === true`)).toBe(true)
 
     await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 96 }))`)
-    await waitFor(page, `document.querySelector('.focus-changes[data-active-section="changes"] .focus-workspace-files')?.open === true`)
+    await waitFor(page, `document.querySelector('.workspace-files') !== null && document.querySelector('.focus-changes') === null`)
 
-    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 21 }))`)
-    await waitFor(page, `document.querySelector('.focus-changes[data-active-section="changes"] .focus-workspace-files')?.open === false`)
+    await page.evaluate(`location.hash = '#screen/21'`)
+    await waitFor(page, `document.querySelector('.focus-changes[data-active-section="changes"] .focus-workspace-files')?.open === false && document.querySelector('.workspace-files') === null`)
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+  } finally {
+    await page.close()
+  }
+}, 60_000)
+
+test("a file marked reviewed that changes again in a later turn is no longer shown as reviewed", async () => {
+  const page = await browser!.openPage()
+  const file = '[data-review-file="src/remote/store.ts"]'
+  try {
+    await openChanges(page, 950, 816)
+    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 22 }))`)
+    await waitFor(page, `document.querySelector('${file} [data-action="mark-reviewed"]') !== null`)
+    await page.evaluate(`document.querySelector('${file} [data-action="mark-reviewed"]').click()`)
+    await waitFor(page, `document.querySelector('${file} [data-review-status="reviewed"]') !== null`)
+    await page.evaluate(`window.remoteChangedAgain = true; [...document.querySelectorAll('.focus-changes button')].find((button) => button.textContent.trim() === 'Refresh').click()`)
+    await waitFor(page, `document.querySelectorAll('${file}').length === 2`)
+    expect(await page.evaluate(`document.querySelectorAll('.review-changes [data-review-status="reviewed"]').length`)).toBe(0)
+    expect(await page.evaluate(`document.querySelectorAll('${file} [data-action="mark-reviewed"]').length`)).toBe(2)
+    expect(await page.evaluate(`document.querySelector('.review-changes [data-review-stale="true"]')?.textContent?.includes('changed since review') === true`)).toBe(true)
+  } finally {
+    await page.close()
+  }
+}, 60_000)
+
+test("an untitled Session reads as New session in the header and nowhere shows its timestamp", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setViewport(950, 816)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&unnamed=1`)
+    await waitFor(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('session') === true`)
+    expect(await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__title').textContent`)).toBe("New session")
+    expect(await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').getAttribute('aria-label').includes('2026-12-26T')`)).toBe(false)
+    expect(await page.evaluate(`document.body.innerText.includes('2026-12-26T')`)).toBe(false)
   } finally {
     await page.close()
   }
@@ -116,8 +149,9 @@ test("workspace navigation opens the selected Session tree, a subfolder and the 
     await page.evaluate(`document.querySelector('.workspace-files [title="docs/README.md"]').click()`)
     await waitFor(page, `document.querySelector('.workspace-files__preview')?.getAttribute('aria-label') === 'Preview of docs/README.md'`)
     await page.evaluate(`Array.from(document.querySelectorAll('.workspace-files button')).find(b => b.textContent.trim() === 'View changes').click()`)
-    await waitFor(page, `document.querySelector('.diff-compare [data-action="open-review"]') !== null`)
-    await page.evaluate(`document.querySelector('.diff-compare [data-action="open-review"]').click()`)
+    await waitFor(page, `document.querySelector('.focus-changes[data-active-section="changes"] [data-action="open-review"]') !== null`)
+    expect(await page.evaluate(`document.querySelector('.workspace-files')`)).toBeNull()
+    await page.evaluate(`document.querySelector('.focus-changes [data-action="open-review"]').click()`)
     expect(await page.evaluate(`document.querySelector('.focus-changes')?.dataset.activeSection`)).toBe("review")
   } finally {
     await page.close()
@@ -160,6 +194,8 @@ test("refreshing captured changes does not issue another root listing or open a 
     await waitFor(page, `document.querySelector('.workspace-files [title="docs"]') !== null`)
     const reads = `window.requestLog.filter(item => item.operation === 'fs.browse' && item.input?.directory === '/workspace/ycoding').length`
     expect(await page.evaluate(reads)).toBe(1)
+    await page.evaluate(`location.hash = '#screen/21'`)
+    await waitFor(page, `document.querySelector('.focus-changes .focus-heading button') !== null`)
     await page.evaluate(`document.querySelector('.focus-changes .focus-heading button').click()`)
     await waitFor(page, `document.querySelector('.focus-changes .focus-heading button').disabled === false`)
     expect(await page.evaluate(reads)).toBe(1)

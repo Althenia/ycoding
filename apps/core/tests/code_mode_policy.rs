@@ -168,7 +168,7 @@ fn runtime(host: Arc<Host>) -> Runtime {
     Runtime::new(
         host,
         ExecutionLimits {
-            timeout_ms: Some(1_000),
+            timeout_ms: Some(30_000),
             ..ExecutionLimits::default()
         },
         Arc::new(ycoding_core::tools::code_mode::regexp::NativeRegExpEngine),

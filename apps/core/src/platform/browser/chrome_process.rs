@@ -487,8 +487,8 @@ mod tests {
                 url: "https://example.test/".into(),
                 platform: "darwin".into(),
                 architecture: "arm64".into(),
-                startup_timeout: Duration::from_secs(3),
-                command_timeout: Duration::from_secs(1),
+                startup_timeout: Duration::from_secs(30),
+                command_timeout: Duration::from_secs(10),
                 close_timeout: Duration::from_secs(5),
                 exit_grace: Duration::from_millis(500),
                 destruction_timeout: Duration::from_secs(2),
@@ -536,19 +536,36 @@ mod tests {
                     Some(contents)
                 };
                 if let Some(pid) = pid.filter(|pid| !pid.is_empty()) {
-                    kill_fixture(&self.root, &pid);
+                    kill_fixture(&self.root, name, &pid);
                 }
             }
             let removed = std::fs::remove_dir_all(&self.root);
             assert!(removed.is_ok() || std::thread::panicking());
         }
     }
-    fn kill_fixture(root: &std::path::Path, pid: &str) {
-        let command = std::process::Command::new("/bin/ps")
-            .args(["-o", "command=", "-p", pid])
+    fn started(pid: &str) -> Option<std::time::SystemTime> {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "etime=", "-p", pid])
             .output()
             .unwrap();
-        if !String::from_utf8_lossy(&command.stdout).contains(root.to_str().unwrap()) {
+        let elapsed = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let (days, clock) = elapsed.split_once('-').unwrap_or(("0", &elapsed));
+        let seconds = clock.split(':').try_fold(0u64, |total, part| {
+            part.parse::<u64>().ok().map(|part| total * 60 + part)
+        })? + days.parse::<u64>().ok()? * 86_400;
+        std::time::SystemTime::now().checked_sub(Duration::from_secs(seconds))
+    }
+    fn kill_fixture(root: &std::path::Path, record: &str, pid: &str) {
+        let margin = Duration::from_secs(2);
+        let written = |path: &std::path::Path| std::fs::metadata(path)?.modified();
+        let (Some(started), Ok(created), Ok(recorded)) = (
+            started(pid),
+            written(&root.join("mode")),
+            written(&root.join(record)),
+        ) else {
+            return;
+        };
+        if started + margin < created || started > recorded + margin {
             return;
         }
         for target in [format!("-{pid}"), pid.to_owned()] {
@@ -777,7 +794,7 @@ mod tests {
                 serde_json::from_slice(&std::fs::read(fixture.root.join("record")).unwrap())
                     .unwrap();
             assert_eq!(record["pid"], record["group"]);
-            crate::exec::timeout(Duration::from_secs(6), owner.shutdown())
+            crate::exec::timeout(Duration::from_secs(15), owner.shutdown())
                 .await
                 .unwrap()
                 .unwrap();

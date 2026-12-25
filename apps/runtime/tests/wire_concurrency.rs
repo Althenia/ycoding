@@ -6,7 +6,7 @@ use std::time::Duration;
 use support::*;
 use ycoding_core::exec::timeout;
 use ycoding_protocol::{OPERATIONS, connection::Decision, limits, v5};
-use ycoding_runtime::{Dispatcher, LocalAuth, standard};
+use ycoding_runtime::{Dispatcher, Failure, LocalAuth, standard};
 
 fn global() -> v5::Scope {
     v5::Scope {
@@ -138,6 +138,7 @@ fn snapshot_request(session: &str) -> Vec<u8> {
             before: None,
             known_head: None,
             transcript: None,
+            ..Default::default()
         },
     }
     .encode_to_vec()
@@ -581,6 +582,85 @@ async fn source_epoch_replacement_resyncs_a_stale_snapshot_without_delivering_st
                 .is_empty()
         );
         assert!(script(session).requests().is_empty());
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+fn prompt_request(session: &str, words: &str) -> Vec<u8> {
+    v5::SessionPromptRequest {
+        params: v5::SessionPromptRequestParams {
+            session_id: text(session),
+        },
+        payload: v5::SessionPromptRequestPayload {
+            text: text(words),
+            ..Default::default()
+        },
+    }
+    .encode_to_vec()
+}
+
+#[compio::test]
+async fn three_prompts_in_flight_on_one_connection_are_admitted_in_order_without_holding_another_session()
+ {
+    bounded(async {
+        let (entered, started) = async_channel::unbounded();
+        let (release, released) = see::sync::channel(false);
+        let mut dispatcher = Dispatcher::new(OPERATIONS.clone());
+        dispatcher
+            .handle(
+                "session.prompt",
+                move |_, request: v5::SessionPromptRequest| {
+                    let entered = entered.clone();
+                    let mut released = released.clone();
+                    async move {
+                        let words = units(&request.payload.text);
+                        let _ = entered.try_send(words.clone());
+                        if words == "one" {
+                            let _ = released.wait_for(|value| *value).await.unwrap();
+                        }
+                        Err::<v5::SessionPromptResult, _>(Failure::Invalid("refused".into()))
+                    }
+                },
+            )
+            .unwrap();
+        let server = start(
+            services(LocalAuth::with_password("secret"), false),
+            dispatcher,
+        )
+        .await;
+        let mut client = open(server.address()).await;
+        let mut sent = Vec::new();
+        for (session, words) in [
+            ("ses_order", "one"),
+            ("ses_order", "two"),
+            ("ses_order", "three"),
+            ("ses_other", "other"),
+        ] {
+            sent.push(
+                client
+                    .send(
+                        "session.prompt",
+                        session_scope(session),
+                        prompt_request(session, words),
+                    )
+                    .await,
+            );
+        }
+        let first = timeout(Duration::from_secs(10), async {
+            [started.recv().await.unwrap(), started.recv().await.unwrap()]
+        })
+        .await
+        .expect("another Session waited for the held prompt");
+        assert!(first.contains(&"one".to_string()) && first.contains(&"other".to_string()));
+        let _ = client.settle(&sent[3]).await;
+        assert!(started.is_empty(), "a later prompt overtook the held one");
+        let _ = release.send_replace(true);
+        for id in &sent[..3] {
+            let _ = client.settle(id).await;
+        }
+        assert_eq!(started.recv().await.unwrap(), "two");
+        assert_eq!(started.recv().await.unwrap(), "three");
         server.shutdown().await.unwrap();
     })
     .await;

@@ -166,7 +166,7 @@ test("keeps branch pushes out of CI while retaining pull requests and manual run
     expect(events).toHaveProperty("workflow_dispatch")
   }
   expect(workflowEvents("release").push).toEqual({
-    tags: ["v*", "web-v*"],
+    tags: ["v*", "web-v*", "!v0.4.7"],
   })
   expect(workflowEvents("release")).toHaveProperty("workflow_dispatch")
   const selector = workflowJobs("test")["build-inputs"]?.steps.find((step) => step.id === "select")
@@ -254,7 +254,10 @@ test("keeps the normal source and native checks successful on a skip and exposes
   expect(mac.find((step) => step.name === "Test native TUI clipboard, PTY redraw and exit")?.if)
     .toBe("${{ !cancelled() && needs.build-inputs.outputs.tui != 'false' && steps.rust.outcome == 'success' }}")
   expect(mac.find((step) => step.name === "Test native TUI clipboard, PTY redraw and exit")?.run)
-    .toContain("macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft")
+    .toContain("clipboard_helper_transfers_text_and_captures_failure terminal_copy_and_paste_use_injected_clipboard_source image_iocraft_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft")
+  const terminal = [...new Bun.Glob("apps/tui/src/**/*.rs").scanSync(root)].map((file) => readFileSync(path.join(root, file), "utf8")).join("\n")
+  for (const name of "clipboard_helper_transfers_text_and_captures_failure terminal_copy_and_paste_use_injected_clipboard_source image_iocraft_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft".split(" "))
+    expect(terminal, `${name} names no terminal test`).toContain(`fn ${name}(`)
   expect(mac.find((step) => step.name === "Exercise the main-thread AppKit GPUI window")?.run)
     .toBe("cargo run --locked --manifest-path Cargo.toml -p ycoding-desktop --example appkit_smoke")
   const capture = mac.find((step) => step.name === "Capture synthetic AppKit Desktop scenes")

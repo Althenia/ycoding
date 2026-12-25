@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{Div, FontWeight, div, prelude::*, px, rgb};
+use gpui::{App, Context, Div, FontWeight, Window, div, prelude::*, px, rgb};
 
 use super::{
-    Action, Desktop, account, column, icons, live_control, panels, screen_index, settings_pages,
-    shell, view,
+    Action, Desktop, Root, account, column, icons, live_control, panels, screen_index,
+    settings_pages, shell, view,
 };
+use crate::gpui_input::InputCommand;
 use crate::gpui_view::{self, SceneProbe as _};
 use crate::interaction::{PauseReason, Status};
 use crate::live_control::{Access, Capability};
@@ -25,7 +26,7 @@ pub(super) struct MacGrants {
 }
 
 impl MacGrants {
-    fn of(self, capability: Capability) -> Access {
+    pub(super) fn of(self, capability: Capability) -> Access {
         match capability {
             Capability::Accessibility => self.accessibility,
             Capability::ScreenRecording => self.screen_recording,
@@ -171,7 +172,7 @@ impl MacAccess {
         }
     }
 
-    fn grants(&self) -> Option<MacGrants> {
+    pub(super) fn grants(&self) -> Option<MacGrants> {
         self.grants.lock().ok().and_then(|grants| *grants)
     }
 
@@ -192,6 +193,10 @@ impl MacAccess {
             reading.store(false, Ordering::Release);
             wake();
         }))
+    }
+
+    fn label(&self, capability: Capability) -> &'static str {
+        grant_label(self.grants().map(|grants| grants.of(capability)))
     }
 
     fn request(&self, capability: Capability) -> std::thread::JoinHandle<()> {
@@ -217,6 +222,7 @@ pub(super) enum Card {
     Invitation,
     Pairing,
     Recovery,
+    Command,
     Notifications,
     NoSpeech,
     Takeover,
@@ -231,6 +237,25 @@ pub(super) fn waiting(state: &State) -> impl Iterator<Item = &SessionRow> {
     .into_iter()
     .flatten()
     .filter(|row| row.waiting && !row.removed && !row.archived)
+}
+
+pub(super) const COMMAND_FIELD: &str = "access-commands";
+
+fn command_icon(group: crate::palette::Group) -> icons::Icon {
+    use crate::palette::Group;
+    match group {
+        Group::Gate => icons::Icon::Radio,
+        Group::View => icons::Icon::PanelsTopLeft,
+        Group::Session => icons::Icon::MessageSquare,
+        Group::Model | Group::Usage => icons::Icon::Gauge,
+        Group::Autonomy => icons::Icon::Goal,
+        Group::WorkspaceGit => icons::Icon::FolderGit,
+        Group::ProvidersMcp | Group::Results => icons::Icon::Layers,
+        Group::Navigation => icons::Icon::FolderOpen,
+        Group::Customize => icons::Icon::Edit,
+        Group::Settings => icons::Icon::Command,
+        Group::System => icons::Icon::Monitor,
+    }
 }
 
 const ACCESS_PAGES: [(usize, &str); 7] = [
@@ -277,6 +302,7 @@ impl Card {
             Self::Invitation => 66,
             Self::Pairing => 67,
             Self::Recovery => 68,
+            Self::Command => 69,
             Self::Notifications => 70,
             Self::NoSpeech => 114,
             Self::MacSetup => 115,
@@ -297,6 +323,7 @@ impl Card {
             {
                 Some(Self::Recovery)
             }
+            69 => Some(Self::Command),
             70 => Some(Self::Notifications),
             114 => Some(Self::NoSpeech),
             115 => Some(Self::MacSetup),
@@ -449,8 +476,7 @@ pub(super) fn face(
         Card::Invitation => (
             "Workspace invitation",
             "Join a workspace",
-            "Open the private invitation link in your browser to review the issuer and destination before accepting. Issuer, destination and account: not reported."
-                .to_owned(),
+            "Review the issuer and destination before you accept.".to_owned(),
             vec![
                 (Step::Account, "Account & devices"),
                 (Step::Workspace, "Return to workspace"),
@@ -490,13 +516,19 @@ pub(super) fn face(
                 (Step::AudioSources, "Audio sources"),
             ],
         ),
-        Card::MacSetup => ("Mac setup", "Set up Live Control", String::new(), Vec::new()),
+        Card::MacSetup => (
+            "Mac setup",
+            "Set up Live Control",
+            String::new(),
+            Vec::new(),
+        ),
         Card::Takeover => (
             "Manual takeover",
             "Manual takeover",
             "Taking over pauses automation until you resume it or stop.".to_owned(),
             vec![(Step::LiveControl, "Open Live Control")],
         ),
+        Card::Command => ("Command palette", "Commands", String::new(), Vec::new()),
         Card::Notifications => (
             "Notifications inbox",
             "Notifications",
@@ -523,12 +555,11 @@ pub(super) fn face(
                     "Your draft is saved. Waiting for the backend\u{2026}".to_owned(),
                 ),
             };
-            let mut steps = if connected {
+            let steps = if connected {
                 vec![(Step::Workspace, "Open workspace")]
             } else {
                 vec![(Step::Reconnect, "Reconnect"), (Step::Workspace, "Cancel")]
             };
-            steps.push((Step::Machine, "Machine & pairing"));
             ("Connection recovery", heading, detail, steps)
         }
     };
@@ -541,12 +572,19 @@ pub(super) fn face(
 }
 
 impl Desktop {
-    pub(super) fn access_panel(&mut self, card: Card, palette: ShellPalette) -> Div {
+    pub(super) fn access_panel(
+        &mut self,
+        card: Card,
+        window: &mut Window,
+        cx: &mut App,
+        palette: ShellPalette,
+    ) -> Div {
         let identity = match card {
             Card::Start | Card::SignIn => self.account_identity(),
             Card::Invitation
             | Card::Pairing
             | Card::Recovery
+            | Card::Command
             | Card::Notifications
             | Card::NoSpeech
             | Card::Takeover
@@ -592,6 +630,9 @@ impl Desktop {
                         face.detail,
                     )),
             );
+        if card == Card::Invitation {
+            sheet = sheet.child(self.invitation_sheet(window, cx, palette));
+        }
         if card == Card::Pairing
             && let Some((revision, pairing)) = pairing
         {
@@ -736,6 +777,7 @@ impl Desktop {
                     .child(self.button("access-palette", "\u{2318}", None, Action::Palette)),
             )
             .child(match card {
+                Card::Command => self.command_list(window, cx, palette),
                 Card::Notifications => self.notification_list(palette),
                 Card::Start => self.start_list(&identity, palette),
                 Card::MacSetup => self.mac_setup_list(palette),
@@ -769,6 +811,8 @@ impl Desktop {
         })
         .unwrap_or("Runtime sent no value");
         let machine = column()
+            .flex_1()
+            .min_w_0()
             .items_start()
             .child(div().text_size(px(16.)).child("This device"))
             .child(
@@ -834,22 +878,18 @@ impl Desktop {
                     )),
                 ),
             )
+            .child(self.glyph_row(
+                Step::Machine.id(),
+                icons::Icon::Monitor,
+                machine,
+                format!("This device, {runtime}, {status}. Machine & pairing"),
+                Step::Machine.action(),
+                palette,
+            ))
             .child(
                 row()
-                    .child(machine)
-                    .child(settings_pages::pref_option_button(
-                        self.button(
-                            Step::Machine.id(),
-                            "Machine & pairing",
-                            None,
-                            Step::Machine.action(),
-                        ),
-                        palette,
-                    )),
-            )
-            .child(
-                row()
-                    .child(div().text_size(px(16.)).child("Runtime"))
+                    .child(icons::icon(icons::Icon::Gauge, 16., palette.current_ink))
+                    .child(div().flex_1().text_size(px(16.)).child("Runtime"))
                     .child(settings_pages::PrefMenu::new(
                         "access-runtime",
                         "Runtime",
@@ -906,6 +946,13 @@ impl Desktop {
         self.mac_access.refresh(move || {
             let _ = wake.try_send(Action::Live(live_control::Action::AccessRead));
         });
+    }
+
+    pub(super) fn mac_grant_label(&mut self, capability: Capability) -> &'static str {
+        if self.mac_access.grants().is_none() {
+            self.read_mac_access();
+        }
+        self.mac_access.label(capability)
     }
 
     pub(super) fn request_mac_access(&mut self, capability: Capability) {
@@ -1022,6 +1069,115 @@ impl Desktop {
         )
     }
 
+    fn glyph_row(
+        &self,
+        id: impl Into<String>,
+        glyph: icons::Icon,
+        body: Div,
+        label: String,
+        action: Action,
+        palette: ShellPalette,
+    ) -> gpui::Stateful<Div> {
+        let id = id.into();
+        let selector = id.clone();
+        let sender = self.sender.clone();
+        gpui_view::action_button_with_body(
+            id,
+            div()
+                .flex()
+                .w_full()
+                .items_center()
+                .gap(px(12.))
+                .child(icons::icon(glyph, 16., palette.current_ink))
+                .child(body)
+                .child(settings_pages::chevron_right(16., palette.tertiary_ink)),
+            label,
+            None,
+            Rc::new(move || {
+                let _ = sender.try_send(action.clone());
+            }),
+        )
+        .debug_selector(move || selector.clone())
+        .w_full()
+        .flex_none()
+        .px(px(4.))
+        .py(px(12.))
+        .rounded(px(8.))
+        .bg(gpui::transparent_black())
+        .shadow(Vec::new())
+        .border_b_1()
+        .border_color(rgb(palette.divider))
+        .hover(move |style| style.bg(rgb(palette.hover)))
+    }
+
+    fn command_list(&mut self, window: &mut Window, cx: &mut App, palette: ShellPalette) -> Div {
+        let search = self.field(
+            COMMAND_FIELD,
+            "Search commands",
+            "",
+            Some(Action::PaletteKey(InputCommand::Enter)),
+            window,
+            cx,
+        );
+        let actions = self.palette_actions();
+        let query = self.field_text(COMMAND_FIELD);
+        let rows: Vec<_> = crate::palette::sections(&actions, &query)
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .collect();
+        let mut list = column()
+            .w_full()
+            .max_w(px(920.))
+            .gap(px(4.))
+            .child(panels::search_frame(search, palette).max_w_full());
+        if rows.is_empty() {
+            return list.child(panels::spoken(
+                gpui::Role::Status,
+                "Nothing by that name",
+                "Nothing by that name",
+            ));
+        }
+        for action in rows {
+            let group = action.group.label();
+            let body = column()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .text_color(rgb(palette.ink))
+                        .child(action.label.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(group),
+                );
+            list = list.child(self.glyph_row(
+                format!("access-command-{}", action.id),
+                command_icon(action.group),
+                body,
+                format!("{}, {group}", action.label),
+                Action::PaletteChoose(action.run.clone()),
+                palette,
+            ));
+        }
+        list
+    }
+
+    pub(super) fn run_first_command(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        let actions = self.palette_actions();
+        let first = crate::palette::sections(&actions, &self.field_text(COMMAND_FIELD))
+            .first()
+            .and_then(|(_, rows)| rows.first())
+            .map(|action| action.run.clone());
+        if let Some(run) = first {
+            self.choose_palette(run, window, cx);
+        }
+    }
+
     fn notification_list(&mut self, palette: ShellPalette) -> Div {
         let revision = self.state.connection.revision();
         let mut list = column().w_full().gap(px(8.)).child(
@@ -1070,30 +1226,34 @@ impl Desktop {
             return list;
         };
         for (session_id, title, directory) in unread {
-            list = list.child(
-                column()
-                    .border_b_1()
-                    .border_color(rgb(palette.divider))
-                    .py_2()
-                    .child(settings_pages::pref_option_button(
-                        self.button(
-                            format!("notification-{session_id}"),
-                            format!("{title} needs an answer"),
-                            None,
-                            Action::Intent(Intent::SelectSession {
-                                revision,
-                                session_id,
-                            }),
-                        ),
-                        palette,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .child(directory),
-                    ),
-            );
+            let label = format!("{title} needs an answer");
+            let body = column()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .text_color(rgb(palette.ink))
+                        .child(label.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(directory),
+                );
+            list = list.child(self.glyph_row(
+                format!("notification-{session_id}"),
+                icons::Icon::Radio,
+                body,
+                label,
+                Action::Intent(Intent::SelectSession {
+                    revision,
+                    session_id,
+                }),
+                palette,
+            ));
         }
         list
     }
@@ -1257,6 +1417,7 @@ mod tests {
             Card::Invitation,
             Card::Pairing,
             Card::Recovery,
+            Card::Command,
             Card::Notifications,
             Card::NoSpeech,
             Card::Takeover,
@@ -1278,6 +1439,7 @@ mod tests {
         assert_eq!(Card::for_screen(66, &ready()), Some(Card::Invitation));
         assert_eq!(Card::for_screen(67, &ready()), Some(Card::Pairing));
         assert_eq!(Card::for_screen(68, &ready()), None);
+        assert_eq!(Card::for_screen(69, &ready()), Some(Card::Command));
         for phase in [
             ConnectionPhase::Reconnecting,
             ConnectionPhase::Failed("refused".into()),
@@ -1305,10 +1467,10 @@ mod tests {
     }
 
     #[test]
-    fn invitation_card_points_to_the_private_link_and_offers_no_accept_button() {
+    fn invitation_card_asks_for_a_review_before_accepting() {
         let card = face(Card::Invitation, &ready(), &Identity::Loading, false);
         assert_eq!(card.heading, "Join a workspace");
-        assert!(card.detail.starts_with("Open the private invitation link"));
+        assert!(card.detail.starts_with("Review the issuer"));
         assert_eq!(steps(&card), [Step::Account, Step::Workspace]);
     }
 
@@ -1325,10 +1487,7 @@ mod tests {
         let failed = face(Card::Recovery, &offline, &Identity::Loading, false);
         assert_eq!(failed.heading, "Connection failed");
         assert_eq!(failed.detail, "refused");
-        assert_eq!(
-            steps(&failed),
-            [Step::Reconnect, Step::Workspace, Step::Machine]
-        );
+        assert_eq!(steps(&failed), [Step::Reconnect, Step::Workspace]);
     }
 
     #[test]
@@ -1421,5 +1580,22 @@ mod mac_access_tests {
             )),
             (Access::Granted, Access::Missing)
         );
+    }
+
+    #[test]
+    fn a_privacy_row_shows_the_grant_of_this_mac_for_its_own_capability() {
+        let access = MacAccess::new(Arc::new(Fake {
+            grants: Mutex::new(MacGrants {
+                accessibility: Access::Granted,
+                screen_recording: Access::Missing,
+                microphone: Access::Unsupported,
+            }),
+            requests: Mutex::default(),
+        }));
+        assert_eq!(access.label(Capability::Accessibility), "Checking\u{2026}");
+        access.refresh(|| {}).unwrap().join().unwrap();
+        assert_eq!(access.label(Capability::Accessibility), "Available");
+        assert_eq!(access.label(Capability::ScreenRecording), "Off");
+        assert_eq!(access.label(Capability::Microphone), "Unsupported");
     }
 }

@@ -1,5 +1,5 @@
 use ycoding_core::session::prompt_cache::{self, Namespace};
-use ycoding_schema::{DomainDecode, JsonValue, parse_json};
+use ycoding_schema::{JsonValue, parse_json};
 
 #[test]
 fn selected_context_markers_only_use_public_supported_responses_routes() {
@@ -243,25 +243,7 @@ fn canonical_tool_definitions_preserve_lossless_schemas_and_native_ownership() {
 
 #[test]
 fn namespace_matches_typescript_goldens_and_isolates_all_sharing_dimensions() {
-    let permissions = ycoding_schema::permission::Ruleset::decode(
-        &parse_json(r#"[{"action":"read","resource":"**","effect":"allow"}]"#).unwrap(),
-    )
-    .unwrap();
-    let system = vec!["System after hook".into()];
-    let mut tool = ycoding_ai::llm::ToolDefinition {
-        name: "search".into(),
-        description: "Search".into(),
-        input_schema: parse_json(
-            r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}"#,
-        )
-        .unwrap(),
-        output_schema: None,
-        cache: None,
-        metadata: None,
-        native: None,
-    };
-    let tools = vec![tool.clone()];
-    let mut input = Namespace {
+    let input = Namespace {
         scope: None,
         project_id: "project".into(),
         directory: "/repo".into(),
@@ -269,23 +251,12 @@ fn namespace_matches_typescript_goldens_and_isolates_all_sharing_dimensions() {
         provider_id: "openai".into(),
         model_id: "gpt-5.6".into(),
         account_identity_digest: None,
-        permissions: &permissions,
-        system: &system,
-        tools: &tools,
     };
     let baseline = prompt_cache::namespace(&input);
     assert_eq!(
         baseline,
-        "87f7196969720e74e3d2ad02a0926e06bff1037aeb1d47dc516638a7fed3a6e0"
+        "4499d8679e2b25c3b081821f7f4997f6cd2f4ea4532e7fae45278dbf67c1e2b9"
     );
-    tool.input_schema = parse_json(r#"{"10":"ten","2":"two","𐀀":"astral","":"bmp"}"#).unwrap();
-    let changed = vec![tool];
-    input.tools = &changed;
-    assert_eq!(
-        prompt_cache::namespace(&input),
-        "d86ed155497d942455d1f71c087324e0cabd58b5f5ea387713a01e5270818b31"
-    );
-    input.tools = &tools;
     for dimension in [
         "project",
         "directory",
@@ -293,11 +264,7 @@ fn namespace_matches_typescript_goldens_and_isolates_all_sharing_dimensions() {
         "provider",
         "model",
         "account",
-        "permissions",
-        "system",
-        "tools",
     ] {
-        let alternative_system = vec!["Different system".into()];
         let mut alternative = Namespace {
             scope: None,
             project_id: input.project_id.clone(),
@@ -306,9 +273,6 @@ fn namespace_matches_typescript_goldens_and_isolates_all_sharing_dimensions() {
             provider_id: input.provider_id.clone(),
             model_id: input.model_id.clone(),
             account_identity_digest: None,
-            permissions: &permissions,
-            system: &system,
-            tools: &tools,
         };
         match dimension {
             "project" => alternative.project_id = "other".into(),
@@ -317,9 +281,6 @@ fn namespace_matches_typescript_goldens_and_isolates_all_sharing_dimensions() {
             "provider" => alternative.provider_id = "other".into(),
             "model" => alternative.model_id = "other".into(),
             "account" => alternative.account_identity_digest = Some("other"),
-            "permissions" => alternative.permissions = &[],
-            "system" => alternative.system = &alternative_system,
-            "tools" => alternative.tools = &[],
             _ => unreachable!(),
         }
         assert_ne!(
@@ -394,23 +355,6 @@ fn family_semantic_digest_uses_effective_defaults_and_wire_options() {
 
 #[test]
 fn compaction_scope_isolates_the_namespace_and_matches_typescript_golden() {
-    let permissions = ycoding_schema::permission::Ruleset::decode(
-        &parse_json(r#"[{"action":"read","resource":"**","effect":"allow"}]"#).unwrap(),
-    )
-    .unwrap();
-    let system = vec!["System after hook".into()];
-    let tools = vec![ycoding_ai::llm::ToolDefinition {
-        name: "search".into(),
-        description: "Search".into(),
-        input_schema: parse_json(
-            r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}"#,
-        )
-        .unwrap(),
-        output_schema: None,
-        cache: None,
-        metadata: None,
-        native: None,
-    }];
     let mut input = Namespace {
         scope: None,
         project_id: "project".into(),
@@ -419,18 +363,15 @@ fn compaction_scope_isolates_the_namespace_and_matches_typescript_golden() {
         provider_id: "openai".into(),
         model_id: "gpt-5.6".into(),
         account_identity_digest: None,
-        permissions: &permissions,
-        system: &system,
-        tools: &tools,
     };
     assert_eq!(
         prompt_cache::namespace(&input),
-        "87f7196969720e74e3d2ad02a0926e06bff1037aeb1d47dc516638a7fed3a6e0"
+        "4499d8679e2b25c3b081821f7f4997f6cd2f4ea4532e7fae45278dbf67c1e2b9"
     );
     input.scope = Some(prompt_cache::Scope::Compaction);
     assert_eq!(
         prompt_cache::namespace(&input),
-        "820fbace31908509856003462da824158fa289da84fb4843b8d2faefdf26841d"
+        "1955b4a0d21f4f0b85d91655570baabf222817c5b8c3232671d17f6da157aab3"
     );
 }
 
@@ -527,4 +468,45 @@ fn openai_continuation_digest_uses_effective_scope_headers_only() {
         .headers
         .insert("OPENAI-ORGANIZATION".into(), "org-a".into());
     assert_ne!(baseline, options_digest(&request));
+}
+
+#[test]
+fn one_shot_helpers_omit_markers_and_request_explicit_or_off_where_supported() {
+    use ycoding_ai::llm;
+    let wire = |mut request: llm::Request| {
+        request.system = vec!["Instructions".into()];
+        request.messages = vec![llm::Message::user("Name this")];
+        request.cache = ycoding_ai::cache::Policy::Explicit {
+            tools: true,
+            system: true,
+            messages: Some(ycoding_ai::cache::MessageStrategy::Tail(2)),
+            ttl_seconds: None,
+        };
+        prompt_cache::without_writes(&mut request);
+        request.model.route.prepare(&request).unwrap().encoded_body
+    };
+    let openai = wire(llm::Request::new(
+        ycoding_ai::route::Route::openai_responses().model("gpt-5.6"),
+    ));
+    assert!(
+        openai.contains(r#""prompt_cache_options":{"mode":"explicit","ttl":"30m"}"#),
+        "{openai}"
+    );
+    assert!(!openai.contains("prompt_cache_breakpoint"), "{openai}");
+    let anthropic = wire(llm::Request::new(
+        ycoding_ai::route::Route::anthropic().model("claude-sonnet-4-5"),
+    ));
+    assert!(!anthropic.contains("cache_control"), "{anthropic}");
+    let gemini = |model: &str| {
+        wire(llm::Request::new(
+            ycoding_ai::google::route(ycoding_ai::google::Config::default()).model(model),
+        ))
+    };
+    let charged = gemini("gemini-4-neon");
+    assert!(
+        charged.contains(r#""cacheControl":{"mode":"OFF"}"#),
+        "{charged}"
+    );
+    let free = gemini("gemini-3.8-flash");
+    assert!(!free.contains("cacheControl"), "{free}");
 }

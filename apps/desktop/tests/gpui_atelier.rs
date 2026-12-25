@@ -186,7 +186,7 @@ fn fixture() -> PathBuf {
         .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene")
 }
 
-fn capture(scene: &str, viewport: (u32, u32)) -> Capture {
+fn scene_manifest(scene: &str, viewport: (u32, u32)) -> serde_json::Value {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -218,16 +218,14 @@ fn capture(scene: &str, viewport: (u32, u32)) -> Capture {
                 .is_some_and(|extension| extension == "json")
         })
         .expect("scene manifest");
-    let manifest: serde_json::Value =
+    let manifest =
         serde_json::from_slice(&fs::read(&manifest).expect("read manifest")).expect("manifest");
     let _ = fs::remove_dir_all(&output);
-    let pair = |value: &serde_json::Value| {
-        (
-            value[0].as_f64().expect("width") as f32,
-            value[1].as_f64().expect("height") as f32,
-        )
-    };
-    let geometry = manifest["geometry"]
+    manifest
+}
+
+fn geometry(manifest: &serde_json::Value) -> BTreeMap<String, Rect> {
+    manifest["geometry"]
         .as_object()
         .expect("geometry")
         .iter()
@@ -242,7 +240,17 @@ fn capture(scene: &str, viewport: (u32, u32)) -> Capture {
             }
             (name.clone(), out)
         })
-        .collect();
+        .collect()
+}
+
+fn capture(scene: &str, viewport: (u32, u32)) -> Capture {
+    let manifest = scene_manifest(scene, viewport);
+    let pair = |value: &serde_json::Value| {
+        (
+            value[0].as_f64().expect("width") as f32,
+            value[1].as_f64().expect("height") as f32,
+        )
+    };
     Capture {
         view: manifest["atelierView"].as_str().map(str::to_owned),
         appearance: manifest["appearance"]
@@ -250,7 +258,7 @@ fn capture(scene: &str, viewport: (u32, u32)) -> Capture {
             .expect("appearance")
             .to_owned(),
         viewport: pair(&manifest["viewport"]),
-        geometry,
+        geometry: geometry(&manifest),
         pulsing: manifest["pulsingWires"].as_u64().expect("pulsingWires"),
         animating: manifest["animating"].as_u64().expect("animating"),
         glow: manifest["glow"].as_str().expect("glow").to_owned(),
@@ -1060,9 +1068,11 @@ fn session_list_pin_search_and_refresh_are_icon_controls_like_web() {
             "{id} is a square icon target, not a text label: {rect:?}"
         );
     }
-    let sessions = capture("atelier-sessions", (1440, 900));
+    let sessions = library_more((1440, 900));
     for id in ["pin-mode", "search-sessions"] {
-        let rect = sessions.rect(id);
+        let rect = *sessions
+            .get(id)
+            .unwrap_or_else(|| panic!("{id} is missing after More: {sessions:?}"));
         assert!(
             (rect[2] - rect[3]).abs() <= 1. && rect[2] <= 32.,
             "Sessions {id} is a square icon target, not a text label: {rect:?}"
@@ -2132,6 +2142,40 @@ fn usage_and_settings_hide_ops_nav_while_projects_and_home_keep_it() {
 }
 
 #[test]
+fn every_settings_page_is_listed_above_the_account_card_at_1363x936() {
+    let scene = capture("atelier-settings", (1363, 936));
+    let account = scene.rect("settings-account");
+    for id in [59, 60, 61, 62] {
+        let row = scene.rect(&format!("settings-category-{id}"));
+        assert!(
+            bottom(row) <= top(account),
+            "settings page {id} is hidden behind the account card: {row:?} over {account:?}"
+        );
+    }
+}
+
+#[test]
+fn pages_with_a_page_list_start_it_at_the_window_edge() {
+    for (scene, rail) in [
+        ("atelier-sessions", "session-library-rail"),
+        ("atelier-usage", "session-library-rail"),
+    ] {
+        let frame = capture(scene, (1363, 936));
+        assert!(
+            left(frame.rect(rail)) <= 0.5,
+            "{scene}: the page list is boxed inside the window: {:?}",
+            frame.rect(rail)
+        );
+    }
+    let usage = capture("atelier-usage", (1363, 936));
+    let (rail, content) = (usage.rect("session-library-rail"), usage.rect("usage-page"));
+    assert!(
+        left(content) >= right(rail) + 24.,
+        "the usage report runs into the page list: {content:?} beside {rail:?}"
+    );
+}
+
+#[test]
 fn session_tools_keep_the_status_footer_below_the_dialog() {
     let scene = capture("atelier-tools", (1280, 840));
     let tools = scene.rect("session-tools");
@@ -3174,9 +3218,9 @@ fn access_page_rails_draw_icon_rows() {
         ("screen-65", "access-nav-65"),
         ("screen-68", "access-nav-68"),
     ] {
-        let page = capture(scene, (1363, 936));
-        let item = page.rect(row);
-        assert_inside(page.rect(&format!("nav-icon-{row}")), item, row);
+        let page = screen_probes_at(scene, (1363, 936));
+        let item = page[row];
+        assert_inside(page[&format!("nav-icon-{row}")], item, row);
         assert!(item[3] <= 36.5, "{row} is a framed button: {item:?}");
     }
 }
@@ -3184,9 +3228,9 @@ fn access_page_rails_draw_icon_rows() {
 #[test]
 fn the_attention_bell_is_never_clipped_by_the_header() {
     for size in [(1363, 936), (950, 816)] {
-        let scene = capture("screen-05", size);
-        let bell = scene.rect("atelier-bell");
-        let side = scene.rect("main-header-right");
+        let scene = screen_probes_at("screen-05", size);
+        let bell = scene["atelier-bell"];
+        let side = scene["main-header-right"];
         assert!(
             left(bell) >= left(side) - 0.5,
             "{size:?}: {bell:?} starts before {side:?}"
@@ -3196,20 +3240,47 @@ fn the_attention_bell_is_never_clipped_by_the_header() {
 
 #[test]
 fn office_desks_leave_the_selected_agent_inside_the_window() {
-    let office = capture("screen-87", (1363, 936));
-    let agent = office.rect("office-actor-inspector");
-    assert!(bottom(office.rect("office-floor-desks")) <= top(agent) + 1.);
+    let office = screen_probes_at("screen-87", (1363, 936));
+    let agent = office["office-actor-inspector"];
+    assert!(bottom(office["office-floor-desks"]) <= top(agent) + 1.);
     assert!(bottom(agent) <= 936.5, "{agent:?}");
 }
 
 #[test]
 fn an_open_artifact_is_drawn_once() {
-    let scene = capture("screen-20", (1363, 936));
-    assert!(scene.has("inline-artifact-viewer"));
-    assert!(!scene.has("artifact-drawer-close"));
+    let scene = screen_probes_at("screen-20", (1363, 936));
+    assert!(scene.contains_key("inline-artifact-viewer"));
+    assert!(!scene.contains_key("artifact-drawer-close"));
+}
+
+fn library_more(viewport: (u32, u32)) -> BTreeMap<String, [f32; 4]> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = Command::new(fixture())
+        .arg("--offscreen")
+        .arg("--library-more")
+        .arg(format!("{}x{}", viewport.0, viewport.1))
+        .output()
+        .expect("run the Session library More journey");
+    assert!(
+        result.status.success(),
+        "the More journey failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let controls = stdout
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .expect("the journey reports the controls More shows");
+    serde_json::from_str(controls).expect("drawn controls")
 }
 
 fn screen_probes(scene: &str) -> BTreeMap<String, [f32; 4]> {
+    screen_probes_at(scene, (1363, 1600))
+}
+
+fn screen_probes_at(scene: &str, viewport: (u32, u32)) -> BTreeMap<String, [f32; 4]> {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3222,7 +3293,7 @@ fn screen_probes(scene: &str) -> BTreeMap<String, [f32; 4]> {
         .arg("--offscreen")
         .arg(scene)
         .arg(&output)
-        .arg("1363x1600")
+        .arg(format!("{}x{}", viewport.0, viewport.1))
         .output()
         .expect("run the visual_scene fixture");
     assert!(
@@ -3282,4 +3353,26 @@ fn provider_page_has_one_search_one_list_and_the_listed_provider_form() {
     assert!(!none.contains_key("management-provider-openai"));
     assert!(none.contains_key("refresh-providers"));
     assert!(none.contains_key("custom-provider"));
+}
+
+#[test]
+fn meeting_translation_offers_the_transcript_once() {
+    let page = geometry(&scene_manifest("screen-113", (1363, 936)));
+    assert!(page.contains_key("meeting-tr-open-transcript"), "{page:?}");
+    assert!(!page.contains_key("meeting-open-transcript"), "{page:?}");
+}
+
+#[test]
+fn meeting_without_speech_has_its_page_list_and_landscape() {
+    for viewport in [(1363, 936), (950, 816)] {
+        let page = geometry(&scene_manifest("screen-114", viewport));
+        let rect = |name: &str| {
+            *page
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} is missing: {:?}", page.keys()))
+        };
+        let band = rect("meeting-empty-band");
+        assert!(right(rect("access-nav-114")) <= left(band), "{viewport:?}");
+        assert_inside(rect("scenery-art"), band, "the landscape sits in its band");
+    }
 }

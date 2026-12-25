@@ -406,6 +406,8 @@ async fn meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross
 }
 
 fn listed(app: &mut App) {
+    app.remote_runtime = true;
+    app.services.backend = Some("V".into());
     // Match the historical fixture clock for both relative dates and activity frames.
     let now = 1_800_000_000_000;
     app.transcript.clock = Some(now);

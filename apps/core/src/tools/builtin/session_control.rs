@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     session::{
+        history::Earlier,
         key,
         lifecycle::{self, Change},
         store,
@@ -15,7 +16,10 @@ use crate::{
 };
 use std::sync::Arc;
 use ycoding_ai::llm::ToolDefinition;
-use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, stringify_json};
+use ycoding_schema::{
+    JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, schema::NonNegativeInt,
+    session_message, stringify_json,
+};
 
 pub struct SessionControl {
     pub sessions: store::Service,
@@ -36,14 +40,21 @@ impl Tool for SessionControl {
         Box::pin(async move {
             let input = decode(&value)?;
             let action = input
-                .tag("action", &["get", "todos", "rename", "pin", "unpin"])
+                .tag(
+                    "action",
+                    &["get", "todos", "history", "rename", "pin", "unpin"],
+                )
                 .map_err(invalid)?;
             let action = action.as_str().unwrap_or_default();
             if let JsonValue::Object(fields) = &value
                 && fields.iter().any(|(key, _)| {
-                    key.as_str() != Some("action")
-                        && !(action == "rename"
-                            && matches!(key.as_str(), Some("title" | "expectedTitle")))
+                    let fields: &[&str] = match action {
+                        "rename" => &["title", "expectedTitle"],
+                        "history" => &["search", "before", "messageID", "offset"],
+                        _ => &[],
+                    };
+                    !key.as_str()
+                        .is_some_and(|key| key == "action" || fields.contains(&key))
                 })
             {
                 return Err(Failure::message("Unexpected Session control field"));
@@ -65,6 +76,7 @@ impl Tool for SessionControl {
                 "unpin" => (Some(Change::Unpin), None),
                 _ => (None, None),
             };
+            let earlier = (action == "history").then(|| earlier(&input)).transpose()?;
             if context.cancellation.is_cancelled() {
                 return Err(Failure::Cancelled);
             }
@@ -106,6 +118,33 @@ impl Tool for SessionControl {
                     })
                     .collect::<Vec<_>>();
                 response.field("todos", &items).finish()
+            } else if let Some(earlier) = earlier {
+                let until = context.source.assistant();
+                let until = until.map(|source| source.message_id.clone());
+                let excerpt = self
+                    .sessions
+                    .earlier_async(id, until, earlier)
+                    .await
+                    .map_err(|error| match error {
+                        ycoding_store::Error::Domain { message, .. } => Failure::message(message),
+                        error => defect(error),
+                    })?;
+                let response = response
+                    .field("found", &excerpt.piece.is_some())
+                    .optional("before", &excerpt.before);
+                match excerpt.piece {
+                    None => response.finish(),
+                    Some(piece) => response
+                        .field("messageID", &piece.message)
+                        .field("role", &piece.role)
+                        .field("created", &(piece.created as f64))
+                        .optional("match", &piece.found.map(|at| at as f64))
+                        .field("offset", &(piece.part.offset() as f64))
+                        .optional("next", &piece.part.next().map(|at| at as f64))
+                        .field("total", &(piece.part.total as f64))
+                        .field("text", &LosslessString::from(piece.part.text))
+                        .finish(),
+                }
             } else if let Some(change) = change {
                 let committed = self
                     .sessions
@@ -154,6 +193,28 @@ impl Tool for SessionControl {
             let message = stringify_json(&result);
             Ok(output(result, message))
         })
+    }
+}
+
+fn earlier(input: &ObjectDecoder<'_>) -> Result<Earlier, Failure> {
+    let search: Option<LosslessString> = input.optional("search").map_err(invalid)?;
+    let message: Option<session_message::Id> = input.optional("messageID").map_err(invalid)?;
+    let before: Option<LosslessString> = input.optional("before").map_err(invalid)?;
+    let offset: Option<NonNegativeInt> = input.optional("offset").map_err(invalid)?;
+    match (search, message) {
+        (Some(search), None) if offset.is_none() && (1..=200).contains(&search.len()) => {
+            Ok(Earlier::Search(
+                search.to_utf8().unwrap_or_default(),
+                before.map(|before| before.to_utf8().unwrap_or_default()),
+            ))
+        }
+        (None, Some(message)) if before.is_none() => Ok(Earlier::At(
+            message,
+            offset.map_or(0, |offset| offset.get() as u64),
+        )),
+        _ => Err(Failure::message(
+            "Use search (1–200 characters, optionally with before) or messageID (optionally with offset)",
+        )),
     }
 }
 

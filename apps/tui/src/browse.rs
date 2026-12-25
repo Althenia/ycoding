@@ -130,7 +130,7 @@ pub(crate) fn align(app: &mut App, id: String, line: usize) {
 
 fn copy_last(app: &mut App) -> Next {
     let revert = field(&app.transcript.info["revert"], "messageID").map(str::to_owned);
-    let Some(message) = app.transcript.messages.iter().rev().find(|message| {
+    let Some(message) = app.transcript.newest().iter().rev().find(|message| {
         message["type"] == "assistant"
             && revert
                 .as_deref()

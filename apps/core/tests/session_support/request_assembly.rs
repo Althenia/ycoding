@@ -1529,7 +1529,7 @@ async fn extension(
                 families,
             },
             ycoding_core::extension::Options {
-                startup: std::time::Duration::from_secs(2),
+                startup: std::time::Duration::from_secs(5),
                 execution: std::time::Duration::from_secs(2),
                 cleanup: std::time::Duration::from_millis(100),
                 shutdown: std::time::Duration::from_millis(100),
@@ -1786,12 +1786,19 @@ async fn context_hooks_cannot_resurrect_denied_step_limited_or_recovery_tools() 
         .await;
         fixture.cleanup();
         let body = wire(last);
-        if constraint == "restore" {
-            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        let disabled = ["step-limit", "recovery"].contains(&constraint);
+        if disabled || constraint == "restore" {
+            assert_eq!(
+                body["tools"].as_array().unwrap().len(),
+                1,
+                "{constraint}: {body}"
+            );
             assert_eq!(body["tools"][0]["function"]["name"], "demo_echo");
-        }
-        if constraint != "restore" {
+        } else {
             assert!(body["tools"].is_null(), "{constraint}: {body}");
+        }
+        if disabled {
+            assert_eq!(body["tool_choice"], "none", "{constraint}: {body}");
         }
         assert!(body.to_string().contains("system-B"));
     }

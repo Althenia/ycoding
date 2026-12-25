@@ -1,5 +1,5 @@
-import { For, Show, createMemo, createSignal, type JSX } from "solid-js"
-import { reportCost, reportCostText, taskDurationText, tokenCount, tokenFigure, type UsageReportRow } from "./usage-model"
+import { For, Index, Show, createMemo, createSignal, type JSX } from "solid-js"
+import { cacheReadFigure, reportCost, reportCostText, reportLabel, taskDurationText, tokenCount, tokenFigure, type UsageReportRow } from "./usage-model"
 
 export type ActivityMetric = "cost" | "tokens" | "requests"
 
@@ -26,22 +26,19 @@ export function summaryCards(group: string, rows: readonly UsageReportRow[], tot
   const busiest = rows.reduce<UsageReportRow | undefined>((best, row) => best === undefined || row.physical > best.physical ? row : best, undefined)
   const cost = reportCostText(total)
   const card = (label: string, value: string | undefined) => ({ label, value: value === undefined || value === "" ? absent : value })
-  const distinct = (key: "providerID" | "profile") => {
-    const values = new Set(rows.flatMap((row) => {
-      const dimensions = row.dimensions ?? { group: "model-id", modelID: "" } as const
-      const value = key === "profile" ? "profile" in dimensions ? dimensions.profile : undefined : "providerID" in dimensions ? dimensions.providerID : undefined
-      return value ? [value] : []
-    }))
+  const requests = card("Requests", total.physical === undefined ? undefined : whole(total.physical))
+  const profiles = () => {
+    const values = new Set(rows.flatMap((row) => row.dimensions !== undefined && "profile" in row.dimensions && row.dimensions.profile ? [row.dimensions.profile] : []))
     return values.size === 0 ? undefined : whole(values.size)
   }
-  if (group === "Model") return [card("Top model", busiest?.label), card("Profiles", distinct("profile"))]
+  if (group === "Model") return [card("Top model", busiest?.label), card("Profiles", profiles())]
   if (group === "Day") return [card("Daily average", rows.length > 0 && cost !== "" ? `$${((reportCost(total as UsageReportRow)?.known ?? 0) / rows.length).toFixed(2)}` : undefined), card("Most active", busiest?.label)]
-  if (group === "Hour") return [card("Busiest hour", busiest?.label), card("Peak requests", busiest === undefined ? undefined : whole(busiest.physical))]
-  if (group === "Month") return [card("Monthly spend", cost), card("Providers", distinct("providerID"))]
-  if (group === "Session") return [card("Sessions", whole(rowCount)), card("Active", undefined)]
-  if (group === "Project") return [card("Projects", whole(rowCount)), card("Machines", undefined)]
-  if (group === "Agent") return [card("Subagents", whole(rowCount)), card("Active hosts", undefined)]
-  if (group === "Prompt") return [card("Turns", whole(rowCount)), card("Cached input", total.tokens === undefined ? undefined : tokenFigure(total as UsageReportRow, total.tokens.cache.read))]
+  if (group === "Hour") return [card("Busiest hour", busiest && reportLabel(busiest, "hour")), card("Peak requests", busiest === undefined ? undefined : whole(busiest.physical))]
+  if (group === "Month") return [card("Monthly spend", cost), requests]
+  if (group === "Session") return [card("Sessions", whole(rowCount)), requests]
+  if (group === "Project") return [card("Projects", whole(rowCount)), requests]
+  if (group === "Agent") return [card("Subagents", whole(rowCount)), requests]
+  if (group === "Prompt") return [card("Turns", whole(rowCount)), card("Cached input", total.tokens === undefined ? undefined : cacheReadFigure(total as UsageReportRow))]
   const longest = rowCount > rows.length ? undefined : rows.reduce<UsageReportRow | undefined>((best, row) => row.duration !== undefined && row.duration.milliseconds > (best?.duration?.milliseconds ?? -1) ? row : best, undefined)
   if (group === "Task") return [card("Tasks", whole(rowCount)), card("Longest", longest === undefined ? undefined : taskDurationText(longest))]
   return [card("Entries", whole(rowCount)), card("Estimated cost", cost)]
@@ -64,7 +61,7 @@ export function UsageReportSummary(props: {
   const max = createMemo(() => Math.max(0, ...shown().map((row) => activityValue(row, props.metric).value ?? 0)))
   return <>
     <div class="usage-summary">
-      <For each={cards()}>{(card) => <article class="usage-tile"><h3>{card.label}</h3><strong>{card.value}</strong></article>}</For>
+      <Index each={cards()}>{(card) => <article class="usage-tile"><h3>{card().label}</h3><strong>{card().value}</strong></article>}</Index>
     </div>
     <h3 class="usage-summary__heading">{props.group === "Month" ? "Last six months" : props.group === "Hour" ? "Today · Local time" : "Activity"}</h3>
     <div class="usage-activity">

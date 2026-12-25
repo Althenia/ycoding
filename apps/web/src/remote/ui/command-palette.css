@@ -405,3 +405,5 @@
   border-block-end: var(--yc-border-width) solid var(--yc-line-divider);
 }
 .overlay--command-palette .overlay__body { padding: 0; }
+
+.command-palette--page :is(.command-palette__heading, .command-palette__categories) { position:absolute; inline-size:1px; block-size:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }

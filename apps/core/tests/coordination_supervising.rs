@@ -766,9 +766,11 @@ async fn project_member_switch_uses_the_authorized_cli_catalog_and_rechecks_poli
 #[compio::test]
 async fn u5_runtime_owner_routing_supervising_lifecycle_and_member_creation() {
     use ycoding_core::resources::{
-        attachment_store,
+        agent, attachment_store,
         catalog::{Catalog, models_dev},
-        credential, model,
+        credential,
+        domain_state::DomainState,
+        model,
     };
     use ycoding_schema::credential as credential_schema;
 
@@ -842,6 +844,7 @@ async fn u5_runtime_owner_routing_supervising_lifecycle_and_member_creation() {
         sessions.clone(),
         Arc::new(model::Resolver::new(catalog)),
         credentials,
+        DomainState::new(agent::Service::new(vec![agent::empty("build".into())])),
         Default::default(),
         Arc::new(attachment_store::Store::new(root.join("attachments")).unwrap()),
     );

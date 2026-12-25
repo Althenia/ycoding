@@ -173,11 +173,13 @@ export function CustomSelect(props: {
   function positionSurface() {
     if (!open() || compact() || surface === undefined || root === undefined) return
     const rootRect = root.getBoundingClientRect()
-    const surfaceRect = surface.getBoundingClientRect()
+    const below = rootRect.bottom + 8
+    const above = rootRect.top - surface.offsetHeight - 8
+    const fitsBelow = below + surface.offsetHeight + 8 <= window.innerHeight
     const width = Math.min(Math.max(rootRect.width, 260), window.innerWidth - 16)
     setPlacement({
       left: Math.max(8, Math.min(rootRect.right - width, window.innerWidth - width - 8)),
-      top: Math.max(8, Math.min(rootRect.bottom + 8, window.innerHeight - surfaceRect.height - 8)),
+      top: fitsBelow || above < 8 ? Math.max(8, Math.min(below, window.innerHeight - surface.offsetHeight - 8)) : above,
       width,
     })
   }

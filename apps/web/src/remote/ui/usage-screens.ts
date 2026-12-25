@@ -239,7 +239,11 @@ export function usageTaskOwner(row: Pick<UsageReportRow, "owner">, deviceID?: st
   }
 }
 
-export const REPORT_PREPARING_SETTLE_DELAYS_MS: readonly number[] = [250, 750, 2000]
+export const REPORT_PREPARING_SETTLE_DELAYS_MS: readonly number[] = [250, 750, 2000, 9000, 9000, 9000, 9000, 9000, 9000, 9000]
+
+export function usageTickRead(phases: readonly (string | undefined)[]) {
+  return phases.includes("preparing") ? { reason: "settle" } as const : { reason: "reconnect", section: "quota" } as const
+}
 
 export function nextPreparingSettleDelay(attempt: number): number | undefined {
   if (attempt < 0 || attempt >= REPORT_PREPARING_SETTLE_DELAYS_MS.length) return undefined

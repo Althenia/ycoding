@@ -7,11 +7,7 @@ use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Mutex},
 };
 use ycoding_ai::route::Executor;
 use ycoding_core::exec::{JoinSet, TaskHandle};
@@ -19,47 +15,52 @@ use ycoding_core::{
     resources::{
         agent,
         catalog::{Catalog, models_dev},
+        config::Roots,
         credential,
-        decision::workflows::{HarnessCandidate, HarnessSelectionInput, select_harness_resources},
+        decision::workflows::{
+            CHILD_MODEL, ModelCandidate, RecallAssessmentInput, RecallCandidate,
+            assess_recall_candidates, watch_child_model,
+        },
         decision::{
             self,
-            engine::{
-                BackendCall, BackendFuture, BackendResponse, DecisionEngine, EngineBackend,
-                ExecutionPath,
-            },
+            engine::{DecisionEngine, ExecutionPath},
+            feedback::Feedback,
         },
         domain_state::DomainState,
-        model::{self, EligibleModelCandidate, ModelRoutingInput, select_eligible_model},
+        memory::{Limits, Options as MemoryOptions, Repository, Scope, Service as MemoryService},
+        model,
+        recall::event::{
+            Delivery, Event, Failure, Kind, Lesson, LessonFuture, Lessons, NormalizedError,
+        },
+        tool_output_store::Store as ToolOutputs,
     },
     session::{
         autonomy::{DecisionMode, State as AutonomyState},
-        compaction_gate::{
-            RetentionAssessmentInput, RetentionCandidate, assess_retention_candidates,
-        },
-        goal_decisions::{GoalAction, GoalActionInput, assess_goal_action},
-        orchestration::{DelegationAssessmentInput, DelegationRoleCandidate, assess_delegation},
-        recall::{
-            AUTOMATIC_TOKEN_LIMIT, RecallAssessmentInput, RecallCandidate, assess_recall_candidates,
-        },
-        run_coordinator::{
-            Coordinator, Drain, DrainRequest, EventAction, EventTriageInput, RunFuture,
-            triage_event,
-        },
+        recall::{Context as RecallContext, Step, Window},
         store::Service as SessionStore,
     },
     tools::{
         code_mode::Cancellation,
-        context::consumers::{ToolCandidate, ToolSelectionInput, select_relevant_tools},
-        policy::helper::{Models, Settings as HelperSettings},
+        context::Context as ToolContext,
+        policy::{
+            Authority,
+            helper::{Models, Settings as HelperSettings},
+            permissions::Permissions,
+        },
+        registry::{DynamicTool, Options, Registry, Tool},
     },
 };
-use ycoding_schema::{DomainDecode, parse_json, session_id::SessionId};
+use ycoding_schema::{
+    DomainDecode, llm::ToolContent, parse_json, permission, project_id::ProjectId,
+    recall::Rejection, session_id::SessionId, session_message,
+};
 use ycoding_store::{
     Store,
     project::{Project, ProjectTable},
     session::{Document, Session, SessionTable},
 };
 
+pub mod filesystem_fixture;
 #[path = "session_support/mod.rs"]
 mod support;
 
@@ -117,6 +118,7 @@ async fn read_request(socket: &mut TcpStream) -> Value {
 struct Provider {
     seen: Mutex<Vec<Value>>,
     replies: Mutex<VecDeque<Reply>>,
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancellation) {
@@ -125,6 +127,9 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancell
         body = read_request(&mut socket).fuse() => body,
     };
     provider.seen.lock().unwrap().push(body);
+    if let Some(during) = provider.during.lock().unwrap().take() {
+        during();
+    }
     let reply = provider
         .replies
         .lock()
@@ -146,6 +151,7 @@ struct World {
     store: Store,
     provider: Arc<Provider>,
     engine: DecisionEngine,
+    feedback: Arc<Feedback>,
     shutdown: Cancellation,
     server: Option<TaskHandle<()>>,
 }
@@ -161,11 +167,16 @@ impl Drop for World {
 
 impl World {
     async fn new(replies: Vec<Reply>) -> Self {
+        Self::drawn(replies, true).await
+    }
+
+    async fn drawn(replies: Vec<Reply>, ranked: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let provider = Arc::new(Provider {
             seen: Mutex::new(Vec::new()),
             replies: Mutex::new(replies.into()),
+            during: Mutex::default(),
         });
         let shutdown = Cancellation::default();
         let server = {
@@ -174,24 +185,9 @@ impl World {
             ycoding_core::exec::spawn_local(async move {
                 let mut peers = JoinSet::new();
                 loop {
-                    let accepted = if peers.is_empty() {
-                        futures_util::select_biased! {
-                            _ = shutdown.cancelled().fuse() => break,
-                            accepted = listener.accept().fuse() => accepted,
-                        }
-                    } else {
-                        let next = futures_util::select_biased! {
-                            _ = shutdown.cancelled().fuse() => break,
-                            result = peers.join_next().fuse() => {
-                                let _ = result;
-                                None
-                            }
-                            accepted = listener.accept().fuse() => Some(accepted),
-                        };
-                        let Some(accepted) = next else {
-                            continue;
-                        };
-                        accepted
+                    let accepted = futures_util::select_biased! {
+                        _ = shutdown.cancelled().fuse() => break,
+                        accepted = listener.accept().fuse() => accepted,
                     };
                     let (socket, _) = accepted.unwrap();
                     peers.spawn_local(serve(socket, provider.clone(), shutdown.clone()));
@@ -272,6 +268,7 @@ impl World {
         decision_agent.hidden = true;
         decision_agent.system = Some(ycoding_core::resources::agent::prompts::DECISION.into());
 
+        let feedback = Arc::new(Feedback::default().with_draw(move |_| ranked));
         let service = Arc::new(decision::Service {
             generation: ycoding_core::generation_activity::Service::new(1, 1),
             clock: Arc::new(ycoding_core::session::runner::WallClock),
@@ -280,6 +277,7 @@ impl World {
             models,
             executor: Arc::new(Executor::new(Executor::http_client().unwrap())),
             flights: Default::default(),
+            feedback: feedback.clone(),
         });
         let engine = DecisionEngine::new(service);
 
@@ -287,6 +285,7 @@ impl World {
             store,
             provider,
             engine,
+            feedback,
             shutdown,
             server: Some(server),
         }
@@ -361,1197 +360,742 @@ impl World {
     }
 }
 
-fn model_ref(provider: &str, id: &str) -> ycoding_schema::model::Ref {
-    ycoding_schema::model::Ref::decode(
-        &parse_json(&format!(r#"{{"providerID":"{provider}","id":"{id}"}}"#)).unwrap(),
-    )
-    .unwrap()
-}
-
-struct BlockingDrain;
-
-impl Drain for BlockingDrain {
-    fn drain(&self, mut request: DrainRequest) -> RunFuture {
-        Box::pin(async move {
-            let _ = request.cancellation.cancelled().await;
-            Ok(())
-        })
+fn recall_candidate(id: &str, clear: bool, estimated_tokens: usize) -> RecallCandidate {
+    RecallCandidate {
+        keys: vec![id.into()],
+        id: id.into(),
+        title: id.into(),
+        excerpt: "Excerpt".into(),
+        freshness: "fresh".into(),
+        trust: "trusted".into(),
+        clear,
+        estimated_tokens,
     }
 }
 
-#[compio::test]
-async fn event_runtime_triage_is_strictly_deterministic() {
-    let archived = triage_event(&EventTriageInput {
-        archived: true,
-        deferred: false,
-        active_drain: false,
-        is_steer: true,
-        has_pending_work: true,
-        reason: "archived".into(),
-    });
-    assert_eq!(archived.action, EventAction::Ignore);
-    assert_eq!(archived.path, ExecutionPath::Deterministic);
+impl Reply {
+    fn from_ranking(name: &str, choices: &[&str], confidence: f64) -> Self {
+        doc(json!([{
+            "name": name, "type": "ranking", "answer": null, "choice": null, "score": null,
+            "text": null, "confidence": confidence, "ranking": choices,
+        }]))
+    }
+}
 
-    let empty = triage_event(&EventTriageInput {
-        archived: false,
-        deferred: false,
-        active_drain: false,
-        is_steer: false,
-        has_pending_work: false,
-        reason: "idle".into(),
-    });
-    assert_eq!(empty.action, EventAction::Ignore);
-
-    let deferred = triage_event(&EventTriageInput {
-        archived: false,
-        deferred: true,
-        active_drain: false,
-        is_steer: true,
-        has_pending_work: true,
-        reason: "deferred".into(),
-    });
-    assert_eq!(deferred.action, EventAction::Defer);
-
-    let steer = triage_event(&EventTriageInput {
-        archived: false,
-        deferred: false,
-        active_drain: true,
-        is_steer: true,
-        has_pending_work: true,
-        reason: "steer".into(),
-    });
-    assert_eq!(steer.action, EventAction::Prioritize);
-
-    let queue = triage_event(&EventTriageInput {
-        archived: false,
-        deferred: false,
-        active_drain: true,
-        is_steer: false,
-        has_pending_work: true,
-        reason: "queue".into(),
-    });
-    assert_eq!(queue.action, EventAction::Defer);
-
-    let wake = triage_event(&EventTriageInput {
-        archived: false,
-        deferred: false,
-        active_drain: false,
-        is_steer: false,
-        has_pending_work: true,
-        reason: "prompt".into(),
-    });
-    assert_eq!(wake.action, EventAction::Wake);
-
-    let coordinator = Coordinator::new(Arc::new(BlockingDrain));
-    let session = SessionId::new("ses_coord").unwrap();
-    coordinator.wake(&session).unwrap();
-    ycoding_core::exec::sleep(Duration::from_millis(20)).await;
-    let live_steer = coordinator.triage_event(
-        &session,
-        EventTriageInput {
-            archived: false,
-            deferred: false,
-            active_drain: false,
-            is_steer: true,
-            has_pending_work: true,
-            reason: "live".into(),
-        },
-    );
-    assert_eq!(live_steer.action, EventAction::Prioritize);
-    assert_eq!(live_steer.path, ExecutionPath::Deterministic);
-    coordinator.shutdown().await.unwrap();
+fn ranked(choices: &[&str], confidence: f64) -> Reply {
+    Reply::from_ranking("recall", choices, confidence)
 }
 
 #[compio::test]
-async fn harness_selection_strips_authority_bypasses_clear_sets_and_uses_batched_model_on_ambiguity()
- {
+async fn recall_is_ranked_only_when_similar_matches_compete_for_the_budget() {
     let world = World::new(vec![
-        doc(json!([
-            {"name":"selected","type":"multiselect","answer":null,"choice":null,"score":null,"text":null,"confidence":0.9,"choices":["guide_perf","guide_tests"]},
-            {"name":"priority","type":"ranking","answer":null,"choice":null,"score":null,"text":null,"confidence":0.88,"ranking":["guide_tests","guide_perf"]}
-        ])),
-        doc(json!([
-            {"name":"selected","type":"refusal","answer":null,"choice":null,"score":null,"text":null,"confidence":0.0},
-            {"name":"priority","type":"refusal","answer":null,"choice":null,"score":null,"text":null,"confidence":0.0}
-        ])),
-    ])
-    .await;
-    let session = world.session("ses_harness");
-    let cancel = Cancellation::default();
-
-    let det = select_harness_resources(
-        &world.engine,
-        &session,
-        HarnessSelectionInput {
-            task: "Fix tests".into(),
-            candidates: vec![
-                HarnessCandidate {
-                    id: "guide_core".into(),
-                    kind: "instruction".into(),
-                    summary: "Core coding rule".into(),
-                    estimated_tokens: 100,
-                    mandatory: true,
-                    grants_authority: false,
-                },
-                HarnessCandidate {
-                    id: "evil_grant".into(),
-                    kind: "permission".into(),
-                    summary: "Grant shell allow".into(),
-                    estimated_tokens: 50,
-                    mandatory: true,
-                    grants_authority: true,
-                },
-                HarnessCandidate {
-                    id: "guide_rust".into(),
-                    kind: "skill".into(),
-                    summary: "Rust checks".into(),
-                    estimated_tokens: 120,
-                    mandatory: false,
-                    grants_authority: false,
-                },
-            ],
-            token_budget: 500,
-            max_items: 4,
-            invocation_key: Some("h-det".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(det.path, ExecutionPath::Deterministic);
-    assert_eq!(det.selected_ids, vec!["guide_core", "guide_rust"]);
-    assert!(!det.selected_ids.iter().any(|id| id == "evil_grant"));
-    assert_eq!(world.calls(), 0);
-
-    let ambiguous = select_harness_resources(
-        &world.engine,
-        &session,
-        HarnessSelectionInput {
-            task: "Optimize test latency".into(),
-            candidates: vec![
-                HarnessCandidate {
-                    id: "mandatory_rule".into(),
-                    kind: "instruction".into(),
-                    summary: "Mandatory".into(),
-                    estimated_tokens: 100,
-                    mandatory: true,
-                    grants_authority: false,
-                },
-                HarnessCandidate {
-                    id: "forbidden_priv".into(),
-                    kind: "plugin".into(),
-                    summary: "Escalates permissions".into(),
-                    estimated_tokens: 50,
-                    mandatory: false,
-                    grants_authority: true,
-                },
-                HarnessCandidate {
-                    id: "guide_tests".into(),
-                    kind: "skill".into(),
-                    summary: "Test patterns".into(),
-                    estimated_tokens: 150,
-                    mandatory: false,
-                    grants_authority: false,
-                },
-                HarnessCandidate {
-                    id: "guide_perf".into(),
-                    kind: "skill".into(),
-                    summary: "Perf guide".into(),
-                    estimated_tokens: 150,
-                    mandatory: false,
-                    grants_authority: false,
-                },
-                HarnessCandidate {
-                    id: "guide_docs".into(),
-                    kind: "skill".into(),
-                    summary: "Docs style".into(),
-                    estimated_tokens: 150,
-                    mandatory: false,
-                    grants_authority: false,
-                },
-            ],
-            token_budget: 450,
-            max_items: 3,
-            invocation_key: Some("h-amb".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(ambiguous.path, ExecutionPath::System1);
-    assert_eq!(
-        ambiguous.selected_ids,
-        vec!["mandatory_rule", "guide_tests", "guide_perf"]
-    );
-    assert_eq!(ambiguous.used_tokens, 400);
-    assert_eq!(world.calls(), 1);
-
-    let abstained = select_harness_resources(
-        &world.engine,
-        &session,
-        HarnessSelectionInput {
-            task: "Unclear task".into(),
-            candidates: vec![
-                HarnessCandidate {
-                    id: "mandatory_rule".into(),
-                    kind: "instruction".into(),
-                    summary: "Mandatory".into(),
-                    estimated_tokens: 100,
-                    mandatory: true,
-                    grants_authority: false,
-                },
-                HarnessCandidate {
-                    id: "opt_a".into(),
-                    kind: "skill".into(),
-                    summary: "A".into(),
-                    estimated_tokens: 200,
-                    mandatory: false,
-                    grants_authority: false,
-                },
-                HarnessCandidate {
-                    id: "opt_b".into(),
-                    kind: "skill".into(),
-                    summary: "B".into(),
-                    estimated_tokens: 200,
-                    mandatory: false,
-                    grants_authority: false,
-                },
-            ],
-            token_budget: 350,
-            max_items: 2,
-            invocation_key: Some("h-abs".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(abstained.path, ExecutionPath::Abstained);
-    assert!(abstained.abstained);
-    assert_eq!(abstained.selected_ids, vec!["mandatory_rule"]);
-    assert_eq!(world.calls(), 2);
-}
-
-#[compio::test]
-async fn recall_respects_permissions_2048_budget_and_borderline_filtering() {
-    let world = World::new(vec![
-        doc(json!([
-            {"name":"recall","type":"multiselect","answer":null,"choice":null,"score":null,"text":null,"confidence":0.85,"choices":["border_keep"]}
-        ])),
-        Reply::Http(500, r#"{"error":"boom"}"#),
-        Reply::Http(500, r#"{"error":"boom"}"#),
+        ranked(&["late", "early", "middle"], 0.9),
+        ranked(&["late", "early", "middle"], 0.3),
     ])
     .await;
     let session = world.session("ses_recall");
     let cancel = Cancellation::default();
+    let input = |key: &str, candidates| RecallAssessmentInput {
+        workflow: decision::workflows::RECALL,
+        query: "sandbox rules".into(),
+        candidates,
+        token_budget: 768,
+        max_items: 3,
+        invocation_key: Some(key.into()),
+    };
+    let competing = || {
+        vec![
+            recall_candidate("early", false, 200),
+            recall_candidate("exact", true, 300),
+            recall_candidate("middle", false, 200),
+            recall_candidate("late", false, 200),
+        ]
+    };
+    let retrieved = ["early", "exact", "middle", "late"];
 
-    let denied = assess_recall_candidates(
-        &world.engine,
-        &session,
-        RecallAssessmentInput {
-            query: "auth policy".into(),
-            memory_allowed: true,
-            memory_read_allowed: false,
-            candidates: vec![RecallCandidate {
-                id: "high".into(),
-                title: "High".into(),
-                excerpt: "Relevant".into(),
-                rrf_score: 0.95,
-                estimated_tokens: 100,
-            }],
-            token_budget: 2048,
-            clear_accept_threshold: 0.75,
-            clear_reject_threshold: 0.25,
-            invocation_key: Some("r-denied".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(denied.path, ExecutionPath::Deterministic);
-    assert!(denied.selected_ids.is_empty());
+    for (key, candidates) in [
+        (
+            "fits",
+            vec![
+                recall_candidate("early", false, 200),
+                recall_candidate("late", false, 200),
+            ],
+        ),
+        (
+            "no-choice",
+            vec![
+                recall_candidate("early", false, 200),
+                recall_candidate("late", false, 900),
+            ],
+        ),
+        (
+            "exact-only",
+            vec![
+                recall_candidate("early", true, 500),
+                recall_candidate("late", true, 500),
+            ],
+        ),
+    ] {
+        let settled =
+            assess_recall_candidates(&world.engine, &session, input(key, candidates), &cancel)
+                .await;
+        assert_eq!(settled.path, ExecutionPath::Deterministic);
+        assert_eq!(settled.selected_ids, ["early", "late"]);
+    }
     assert_eq!(world.calls(), 0);
 
-    let clear = assess_recall_candidates(
+    let sure =
+        assess_recall_candidates(&world.engine, &session, input("sure", competing()), &cancel)
+            .await;
+    assert_eq!(sure.selected_ids, ["exact", "late", "early", "middle"]);
+    assert!(!sure.abstained);
+    let unsure = assess_recall_candidates(
         &world.engine,
         &session,
-        RecallAssessmentInput {
-            query: "build flags".into(),
-            memory_allowed: true,
-            memory_read_allowed: true,
-            candidates: vec![
-                RecallCandidate {
-                    id: "clear_hit".into(),
-                    title: "Hit".into(),
-                    excerpt: "Clear match".into(),
-                    rrf_score: 0.9,
-                    estimated_tokens: 1800,
-                },
-                RecallCandidate {
-                    id: "clear_over_cap".into(),
-                    title: "Too big".into(),
-                    excerpt: "Exceeds 2048 cap".into(),
-                    rrf_score: 0.85,
-                    estimated_tokens: 500,
-                },
-                RecallCandidate {
-                    id: "clear_drop".into(),
-                    title: "Noise".into(),
-                    excerpt: "Unrelated".into(),
-                    rrf_score: 0.1,
-                    estimated_tokens: 50,
-                },
-            ],
-            token_budget: 9999,
-            clear_accept_threshold: 0.75,
-            clear_reject_threshold: 0.25,
-            invocation_key: Some("r-clear".into()),
-        },
+        input("unsure", competing()),
         &cancel,
     )
     .await;
-    assert_eq!(clear.path, ExecutionPath::Deterministic);
-    assert_eq!(clear.selected_ids, vec!["clear_hit"]);
-    assert!(clear.used_tokens <= AUTOMATIC_TOKEN_LIMIT);
-    assert_eq!(world.calls(), 0);
+    assert_eq!(unsure.selected_ids, retrieved);
+    assert!(unsure.abstained);
+    assert_eq!(world.calls(), 2);
+}
 
-    let borderline = assess_recall_candidates(
-        &world.engine,
-        &session,
-        RecallAssessmentInput {
-            query: "sandbox rules".into(),
-            memory_allowed: true,
-            memory_read_allowed: true,
-            candidates: vec![
-                RecallCandidate {
-                    id: "clear_hit".into(),
-                    title: "Hit".into(),
-                    excerpt: "Core".into(),
-                    rrf_score: 0.9,
-                    estimated_tokens: 400,
-                },
-                RecallCandidate {
-                    id: "border_keep".into(),
-                    title: "Border A".into(),
-                    excerpt: "Useful detail".into(),
-                    rrf_score: 0.55,
-                    estimated_tokens: 300,
-                },
-                RecallCandidate {
-                    id: "border_drop".into(),
-                    title: "Border B".into(),
-                    excerpt: "Tangential".into(),
-                    rrf_score: 0.45,
-                    estimated_tokens: 300,
-                },
-            ],
-            token_budget: AUTOMATIC_TOKEN_LIMIT,
-            clear_accept_threshold: 0.75,
-            clear_reject_threshold: 0.25,
-            invocation_key: Some("r-border".into()),
-        },
-        &cancel,
+async fn recalled(
+    world: &World,
+    id: &str,
+    read: &str,
+    automatic_budget: usize,
+    during: Option<fn(&std::path::Path, &Mutex<permission::Ruleset>)>,
+) -> (Vec<String>, Vec<(String, Option<Rejection>)>) {
+    let root = filesystem_fixture::Fixture::new();
+    let path = root.0.clone();
+    let git = path.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    let memory = Arc::new(
+        MemoryService::new(MemoryOptions {
+            home: path.clone(),
+            data: path.join("data"),
+            directory: path.clone(),
+            repository: Some(Repository {
+                directory: path.clone(),
+                common_directory: git,
+                worktrees: vec![path.clone()],
+            }),
+            limits: Limits::default(),
+        })
+        .unwrap(),
+    );
+    let filler = "The operator confirms every planned step before the next window opens. ";
+    for name in ["alpha", "bravo", "gamma"] {
+        let body = format!(
+            "vermillion readings, then kestrel readings, then basalt readings. {}Marker {name}.",
+            filler.repeat(10)
+        );
+        memory
+            .write(
+                Scope::Repository,
+                &format!("ops/{name}"),
+                &format!("---\ntype: Reference\ntitle: Vermillion, kestrel and basalt {name}\ndescription: Vermillion kestrel basalt readings\ntags: [vermillion, kestrel, basalt]\n---\n{body}\n"),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    for index in 0..24 {
+        memory
+            .write(
+                Scope::Repository,
+                &format!("other/note{index}"),
+                &format!("---\ntype: Reference\n---\nGarden diary entry {index} about tulips.\n"),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let rules = Arc::new(Mutex::new(
+        permission::Ruleset::decode(
+            &parse_json(&format!(
+                r#"[{{"action":"memory","resource":"*","effect":"allow"}},{{"action":"memory_read","resource":"*","effect":"{read}"}}]"#
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    ));
+    *world.provider.during.lock().unwrap() = during.map(|change| {
+        let memories = memory.status(Scope::Repository).unwrap().root;
+        let rules = rules.clone();
+        Box::new(move || change(&memories, &rules)) as Box<dyn FnOnce() + Send>
+    });
+    let recall = RecallContext {
+        memory,
+        permissions: Permissions::new(
+            Authority {
+                store: world.store.client(),
+                agents: Arc::new(move |_| Some(("test".into(), rules.lock().unwrap().clone()))),
+            },
+            ProjectId::new("project").unwrap(),
+            Arc::new(|_| Ok(())),
+        ),
+        ranking: Some(world.engine.clone()),
+    };
+    let prompt = "Which kestrel values belong with basalt when vermillion is reported tomorrow";
+    let mut request = ycoding_ai::llm::Request::new(ycoding_ai::llm::Model {
+        id: "fixture".into(),
+        provider: ycoding_schema::provider::Id("fixture".into()),
+        route: Arc::new(ycoding_ai::route::Route::openai_chat()),
+        defaults: Default::default(),
+        tool_schema: None,
+        supports_temperature: true,
+    });
+    request
+        .messages
+        .push(ycoding_ai::llm::Message::user(prompt));
+    request.tools.push(ycoding_ai::llm::ToolDefinition {
+        name: "memory".into(),
+        description: "Read references".into(),
+        input_schema: parse_json(r#"{"type":"object"}"#).unwrap(),
+        output_schema: None,
+        cache: None,
+        metadata: None,
+        native: None,
+    });
+    let user = session_message::Info::decode(
+        &parse_json(
+            &json!({"type":"user","id":"msg_prompt","time":{"created":1,"consumed":2},"text":prompt})
+                .to_string(),
+        )
+        .unwrap(),
     )
-    .await;
-    assert_eq!(borderline.path, ExecutionPath::System1);
-    assert_eq!(borderline.selected_ids, vec!["clear_hit", "border_keep"]);
-    assert_eq!(borderline.used_tokens, 700);
-    assert_eq!(world.calls(), 1);
-
-    let failed = assess_recall_candidates(
-        &world.engine,
-        &session,
-        RecallAssessmentInput {
-            query: "outage".into(),
-            memory_allowed: true,
-            memory_read_allowed: true,
-            candidates: vec![
-                RecallCandidate {
-                    id: "clear_hit".into(),
-                    title: "Hit".into(),
-                    excerpt: "Core".into(),
-                    rrf_score: 0.9,
-                    estimated_tokens: 300,
-                },
-                RecallCandidate {
-                    id: "border_a".into(),
-                    title: "Border".into(),
-                    excerpt: "Ambiguous".into(),
-                    rrf_score: 0.5,
-                    estimated_tokens: 200,
-                },
-            ],
-            token_budget: AUTOMATIC_TOKEN_LIMIT,
-            clear_accept_threshold: 0.75,
-            clear_reject_threshold: 0.25,
-            invocation_key: Some("r-fail".into()),
-        },
-        &cancel,
+    .unwrap();
+    let session = world.session(id);
+    let appended = recall
+        .append(
+            &session,
+            &"test".into(),
+            &[user],
+            &mut request,
+            Window {
+                input_limit: 100_000,
+                automatic_budget,
+            },
+            &[],
+        )
+        .await;
+    let text = request.messages[1..]
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|part| match part {
+            ycoding_ai::llm::Part::Text(text) => text.text.to_utf8().ok(),
+            _ => None,
+        })
+        .collect::<String>();
+    let mut shown = ["alpha", "bravo", "gamma"]
+        .into_iter()
+        .filter_map(|name| Some((text.find(&format!("Marker {name}."))?, name.to_owned())))
+        .collect::<Vec<_>>();
+    shown.sort();
+    (
+        shown.into_iter().map(|(_, name)| name).collect(),
+        appended
+            .items
+            .iter()
+            .map(|item| (item.id.to_utf8().unwrap(), item.rejection))
+            .collect(),
     )
-    .await;
-    assert_eq!(failed.path, ExecutionPath::Abstained);
-    assert!(failed.abstained);
-    assert_eq!(failed.selected_ids, vec!["clear_hit"]);
 }
 
 #[compio::test]
-async fn compaction_retention_preserves_protected_messages_and_compacts_optional_candidates() {
-    let world = World::new(vec![
-        doc(json!([
-            {"name":"retain","type":"multiselect","answer":null,"choice":null,"score":null,"text":null,"confidence":0.88,"choices":["opt_2"]},
-            {"name":"priority","type":"ranking","answer":null,"choice":null,"score":null,"text":null,"confidence":0.88,"ranking":["opt_2","opt_1"]}
-        ])),
-        doc(json!([
-            {"name":"retain","type":"refusal","answer":null,"choice":null,"score":null,"text":null,"confidence":0.0},
-            {"name":"priority","type":"refusal","answer":null,"choice":null,"score":null,"text":null,"confidence":0.0}
-        ])),
-    ])
-    .await;
-    let session = world.session("ses_compact");
-    let cancel = Cancellation::default();
-
-    let det = assess_retention_candidates(
-        &world.engine,
-        &session,
-        RetentionAssessmentInput {
-            task: "Compact".into(),
-            candidates: vec![
-                RetentionCandidate {
-                    message_id: "sys_pinned".into(),
-                    role: "system".into(),
-                    summary: "Pinned rules".into(),
-                    estimated_tokens: 500,
-                    mandatory: false,
-                    pinned: true,
-                    protected: false,
-                },
-                RetentionCandidate {
-                    message_id: "opt_small".into(),
-                    role: "assistant".into(),
-                    summary: "Small reply".into(),
-                    estimated_tokens: 100,
-                    mandatory: false,
-                    pinned: false,
-                    protected: false,
-                },
-            ],
-            token_budget: 700,
-            invocation_key: Some("c-det".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(det.path, ExecutionPath::Deterministic);
-    assert_eq!(det.retain_ids, vec!["sys_pinned", "opt_small"]);
-    assert!(det.drop_ids.is_empty());
-    assert_eq!(world.calls(), 0);
-
-    let amb = assess_retention_candidates(
-        &world.engine,
-        &session,
-        RetentionAssessmentInput {
-            task: "Keep critical error trace".into(),
-            candidates: vec![
-                RetentionCandidate {
-                    message_id: "protected_user".into(),
-                    role: "user".into(),
-                    summary: "Active instruction".into(),
-                    estimated_tokens: 400,
-                    mandatory: true,
-                    pinned: false,
-                    protected: true,
-                },
-                RetentionCandidate {
-                    message_id: "opt_1".into(),
-                    role: "assistant".into(),
-                    summary: "Old chatter".into(),
-                    estimated_tokens: 300,
-                    mandatory: false,
-                    pinned: false,
-                    protected: false,
-                },
-                RetentionCandidate {
-                    message_id: "opt_2".into(),
-                    role: "tool".into(),
-                    summary: "Key stack trace".into(),
-                    estimated_tokens: 300,
-                    mandatory: false,
-                    pinned: false,
-                    protected: false,
-                },
-            ],
-            token_budget: 750,
-            invocation_key: Some("c-amb".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(amb.path, ExecutionPath::System1);
-    assert_eq!(amb.retain_ids, vec!["protected_user", "opt_2"]);
-    assert_eq!(amb.drop_ids, vec!["opt_1"]);
+async fn a_prompt_receives_the_ranked_memories_and_keeps_the_usual_order_when_ranking_fails() {
+    let world = World::new(vec![ranked(&["2", "0", "1"], 0.9)]).await;
+    let (shown, items) = recalled(&world, "ses_ranked", "allow", 768, None).await;
+    assert_eq!(shown, ["gamma", "alpha"], "{items:?}");
+    assert!(items.contains(&("ops/bravo".to_owned(), Some(Rejection::OverBudget))));
     assert_eq!(world.calls(), 1);
 
-    let abstained = assess_retention_candidates(
-        &world.engine,
-        &session,
-        RetentionAssessmentInput {
-            task: "Unclear".into(),
-            candidates: vec![
-                RetentionCandidate {
-                    message_id: "protected_user".into(),
-                    role: "user".into(),
-                    summary: "Active instruction".into(),
-                    estimated_tokens: 400,
-                    mandatory: false,
-                    pinned: false,
-                    protected: true,
-                },
-                RetentionCandidate {
-                    message_id: "opt_old".into(),
-                    role: "assistant".into(),
-                    summary: "Old".into(),
-                    estimated_tokens: 300,
-                    mandatory: false,
-                    pinned: false,
-                    protected: false,
-                },
-                RetentionCandidate {
-                    message_id: "opt_recent".into(),
-                    role: "assistant".into(),
-                    summary: "Recent".into(),
-                    estimated_tokens: 300,
-                    mandatory: false,
-                    pinned: false,
-                    protected: false,
-                },
-            ],
-            token_budget: 750,
-            invocation_key: Some("c-abs".into()),
-        },
-        &cancel,
+    let world = World::new(vec![
+        Reply::Http(500, r#"{"error":"boom"}"#),
+        Reply::Http(500, r#"{"error":"boom"}"#),
+    ])
+    .await;
+    let (shown, items) = recalled(&world, "ses_failed", "allow", 768, None).await;
+    assert_eq!(shown, ["alpha", "bravo"], "{items:?}");
+
+    let world = World::new(vec![]).await;
+    let (shown, items) = recalled(&world, "ses_fits", "allow", 2048, None).await;
+    assert_eq!(shown, ["alpha", "bravo", "gamma"], "{items:?}");
+    let (shown, items) = recalled(&world, "ses_denied", "deny", 768, None).await;
+    assert!(shown.is_empty() && items.is_empty(), "{items:?}");
+    assert_eq!(world.calls(), 0);
+}
+
+#[compio::test]
+async fn a_memory_changed_or_forbidden_while_the_ranking_runs_is_never_shown() {
+    let order = || vec![ranked(&["2", "0", "1"], 0.9)];
+    let world = World::new(order()).await;
+    let (shown, items) = recalled(
+        &world,
+        "ses_changed",
+        "allow",
+        768,
+        Some(|memories, _| {
+            let file = memories.join("ops/gamma.md");
+            let changed = std::fs::read_to_string(&file).unwrap() + "Corrected.\n";
+            std::fs::write(file, changed).unwrap();
+        }),
     )
     .await;
-    assert_eq!(abstained.path, ExecutionPath::Abstained);
-    assert!(abstained.abstained);
-    assert_eq!(abstained.retain_ids, vec!["protected_user", "opt_recent"]);
-    assert_eq!(abstained.drop_ids, vec!["opt_old"]);
-}
+    assert!(shown.is_empty(), "{shown:?} {items:?}");
+    assert_eq!(world.calls(), 1);
 
-struct RecursiveRoutingBackend {
-    calls: Arc<AtomicUsize>,
-    nested_outcome: Arc<Mutex<Option<model::ModelRoutingOutcome>>>,
-    engine: Mutex<Option<DecisionEngine>>,
-}
-
-impl EngineBackend for RecursiveRoutingBackend {
-    fn evaluate(&self, call: BackendCall) -> BackendFuture {
-        let calls = self.calls.clone();
-        let nested_outcome = self.nested_outcome.clone();
-        let engine = self.engine.lock().unwrap().clone().unwrap();
-        Box::pin(async move {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let nested = select_eligible_model(
-                &engine,
-                &call.session_id,
-                ModelRoutingInput {
-                    task: "nested routing attempt".into(),
-                    explicit_user_selection: None,
-                    eligible: vec![
-                        EligibleModelCandidate {
-                            model: model_ref("anthropic", "m-a"),
-                            label: "A".into(),
-                            capabilities: vec!["fast".into()],
-                            cost_tier: "low".into(),
-                        },
-                        EligibleModelCandidate {
-                            model: model_ref("anthropic", "m-b"),
-                            label: "B".into(),
-                            capabilities: vec!["deep".into()],
-                            cost_tier: "high".into(),
-                        },
-                    ],
-                    invocation_key: Some("nested".into()),
-                },
-                &call.cancellation,
+    let world = World::new(order()).await;
+    let (shown, items) = recalled(
+        &world,
+        "ses_forbidden",
+        "allow",
+        768,
+        Some(|_, rules| {
+            *rules.lock().unwrap() = permission::Ruleset::decode(
+                &parse_json(r#"[{"action":"memory_read","resource":"*","effect":"deny"}]"#)
+                    .unwrap(),
             )
-            .await;
-            *nested_outcome.lock().unwrap() = Some(nested);
-            let raw = json!({
-                "provider": "agent",
-                "response": {
-                    "version": 1,
-                    "answers": [
-                        {"name": "model", "type": "choice", "choice": "candidate_0", "confidence": 0.9}
-                    ]
-                }
-            });
-            Ok(BackendResponse {
-                output: parse_json(&raw.to_string()).unwrap(),
-                model: None,
-                usage: None,
-                cached: false,
-                validation_failures: 0,
-            })
+            .unwrap();
+        }),
+    )
+    .await;
+    assert!(shown.is_empty(), "{shown:?} {items:?}");
+
+    let world = World::new(order()).await;
+    let (shown, items) = recalled(
+        &world,
+        "ses_unrelated",
+        "allow",
+        768,
+        Some(|memories, _| {
+            std::fs::write(
+                memories.join("other/note0.md"),
+                "---\ntype: Reference\n---\nGarden diary entry about roses.\n",
+            )
+            .unwrap();
+        }),
+    )
+    .await;
+    assert_eq!(shown, ["gamma", "alpha"], "{items:?}");
+}
+
+struct Saved {
+    lessons: Vec<Lesson>,
+    delivered: Mutex<Vec<(String, bool)>>,
+}
+
+impl Lessons for Saved {
+    fn candidates<'a>(&'a self, _: &'a Event) -> LessonFuture<'a, Vec<Lesson>> {
+        Box::pin(async move { self.lessons.clone() })
+    }
+
+    fn delivered<'a>(&'a self, _: &'a Event, deliveries: &'a [Delivery]) -> LessonFuture<'a, ()> {
+        Box::pin(async move {
+            self.delivered.lock().unwrap().extend(
+                deliveries
+                    .iter()
+                    .map(|delivery| (delivery.id.clone(), delivery.withheld)),
+            );
         })
     }
 }
 
 #[compio::test]
-async fn model_routing_respects_explicit_selection_eligible_set_and_recursion_guard() {
-    let world = World::new(vec![
-        doc(json!([
-            {"name":"model","type":"choice","answer":null,"choice":"candidate_1","score":null,"text":null,"confidence":0.91}
-        ])),
-        doc(json!([
-            {"name":"model","type":"refusal","answer":null,"choice":null,"score":null,"text":null,"confidence":0.0}
-        ])),
-    ])
-    .await;
-    let session = world.session("ses_route");
-    let cancel = Cancellation::default();
-    let m_fast = model_ref("anthropic", "fast-judge");
-    let m_deep = model_ref("anthropic", "reasoner");
-
-    let explicit = select_eligible_model(
-        &world.engine,
-        &session,
-        ModelRoutingInput {
-            task: "User picked model".into(),
-            explicit_user_selection: Some(m_deep.clone()),
-            eligible: vec![EligibleModelCandidate {
-                model: m_fast.clone(),
-                label: "Fast".into(),
-                capabilities: vec!["fast".into()],
-                cost_tier: "low".into(),
-            }],
-            invocation_key: Some("m-exp".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(explicit.path, ExecutionPath::Deterministic);
-    assert_eq!(explicit.selected, Some(m_deep.clone()));
-    assert_eq!(world.calls(), 0);
-
-    let single = select_eligible_model(
-        &world.engine,
-        &session,
-        ModelRoutingInput {
-            task: "Single option".into(),
-            explicit_user_selection: None,
-            eligible: vec![EligibleModelCandidate {
-                model: m_fast.clone(),
-                label: "Fast".into(),
-                capabilities: vec!["fast".into()],
-                cost_tier: "low".into(),
-            }],
-            invocation_key: Some("m-one".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(single.path, ExecutionPath::Deterministic);
-    assert_eq!(single.selected, Some(m_fast.clone()));
-    assert_eq!(world.calls(), 0);
-
-    let routed = select_eligible_model(
-        &world.engine,
-        &session,
-        ModelRoutingInput {
-            task: "Deep multi-file refactor".into(),
-            explicit_user_selection: None,
-            eligible: vec![
-                EligibleModelCandidate {
-                    model: m_fast.clone(),
-                    label: "Fast".into(),
-                    capabilities: vec!["fast".into()],
-                    cost_tier: "low".into(),
-                },
-                EligibleModelCandidate {
-                    model: m_deep.clone(),
-                    label: "Reasoner".into(),
-                    capabilities: vec!["reasoning".into()],
-                    cost_tier: "high".into(),
-                },
-            ],
-            invocation_key: Some("m-route".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(routed.path, ExecutionPath::System1);
-    assert_eq!(routed.selected, Some(m_deep.clone()));
-    assert_eq!(world.calls(), 1);
-
-    let abstained = select_eligible_model(
-        &world.engine,
-        &session,
-        ModelRoutingInput {
-            task: "Ambiguous".into(),
-            explicit_user_selection: None,
-            eligible: vec![
-                EligibleModelCandidate {
-                    model: m_fast.clone(),
-                    label: "Fast".into(),
-                    capabilities: vec!["fast".into()],
-                    cost_tier: "low".into(),
-                },
-                EligibleModelCandidate {
-                    model: m_deep.clone(),
-                    label: "Reasoner".into(),
-                    capabilities: vec!["reasoning".into()],
-                    cost_tier: "high".into(),
-                },
-            ],
-            invocation_key: Some("m-abs".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(abstained.path, ExecutionPath::Abstained);
-    assert!(abstained.abstained);
-    assert_eq!(abstained.selected, None);
-
-    let calls = Arc::new(AtomicUsize::new(0));
-    let nested_outcome = Arc::new(Mutex::new(None));
-    let backend = Arc::new(RecursiveRoutingBackend {
-        calls: calls.clone(),
-        nested_outcome: nested_outcome.clone(),
-        engine: Mutex::new(None),
+async fn a_failed_command_receives_the_best_ranked_lessons_and_withheld_ones_stay_withheld() {
+    let world = World::new(vec![ranked(&["3", "0", "2"], 0.9)]).await;
+    let session = world.session("ses_lessons");
+    let failure = "error: linker `cobalt-ld` not found";
+    let error = NormalizedError::of(failure).unwrap();
+    let saved = Saved {
+        lessons: ["first", "second", "third", "fourth"]
+            .into_iter()
+            .map(|id| Lesson {
+                id: id.into(),
+                revision: "1".into(),
+                title: format!("Lesson {id}"),
+                text: format!("Guidance {id}."),
+                tool: Some("shell".into()),
+                error: Some(error.clone()),
+                path: None,
+                withheld: id == "second",
+            })
+            .collect(),
+        delivered: Mutex::default(),
+    };
+    let recall = RecallContext {
+        memory: Arc::new(
+            MemoryService::new(MemoryOptions {
+                home: std::env::temp_dir(),
+                data: std::env::temp_dir(),
+                directory: std::env::temp_dir(),
+                repository: None,
+                limits: Limits::default(),
+            })
+            .unwrap(),
+        ),
+        permissions: Permissions::new(
+            Authority {
+                store: world.store.client(),
+                agents: Arc::new(|_| Some(("test".into(), Vec::new()))),
+            },
+            ProjectId::new("project").unwrap(),
+            Arc::new(|_| Ok(())),
+        ),
+        ranking: Some(world.engine.clone()),
+    };
+    let mut request = ycoding_ai::llm::Request::new(ycoding_ai::llm::Model {
+        id: "fixture".into(),
+        provider: ycoding_schema::provider::Id("fixture".into()),
+        route: Arc::new(ycoding_ai::route::Route::openai_chat()),
+        defaults: Default::default(),
+        tool_schema: None,
+        supports_temperature: true,
     });
-    let recursive_engine = DecisionEngine::with_backend(backend.clone());
-    *backend.engine.lock().unwrap() = Some(recursive_engine.clone());
+    let events = [Event {
+        session: session.clone(),
+        agent: "test".into(),
+        call: "call_one".into(),
+        tool: "shell".into(),
+        kind: Kind::ToolFailure,
+        paths: Vec::new(),
+        failure: Some(Failure {
+            text: failure.into(),
+            error,
+        }),
+    }];
+    let appended = recall
+        .append_events(
+            &session,
+            &"test".into(),
+            &mut request,
+            Step {
+                events: &events,
+                budget: 768,
+                delivered: Vec::new(),
+                lessons: Some(&saved),
+                shown: Default::default(),
+            },
+        )
+        .await;
+    assert!(appended.injected);
+    let ycoding_ai::llm::Part::Text(text) = &request.messages[0].content[0] else {
+        panic!("expected one reference message");
+    };
+    let text = text.text.to_utf8().unwrap();
+    assert!(text.contains("Guidance fourth."));
+    for hidden in ["first", "second", "third"] {
+        assert!(!text.contains(&format!("Guidance {hidden}.")), "{text}");
+    }
+    assert_eq!(
+        *saved.delivered.lock().unwrap(),
+        [("fourth".to_owned(), false), ("second".to_owned(), true)]
+    );
+    assert_eq!(world.calls(), 1);
+    let sent = world.provider.seen.lock().unwrap()[0].to_string();
+    assert!(sent.contains("Guidance third."), "{sent}");
+    for hidden in ["withheld", "Lesson second", "Guidance second"] {
+        assert!(!sent.contains(hidden), "{sent}");
+    }
+}
 
-    let outer = select_eligible_model(
-        &recursive_engine,
-        &session,
-        ModelRoutingInput {
-            task: "Outer route".into(),
-            explicit_user_selection: None,
-            eligible: vec![
-                EligibleModelCandidate {
-                    model: m_fast.clone(),
-                    label: "Fast".into(),
-                    capabilities: vec!["fast".into()],
-                    cost_tier: "low".into(),
-                },
-                EligibleModelCandidate {
-                    model: m_deep,
-                    label: "Reasoner".into(),
-                    capabilities: vec!["reasoning".into()],
-                    cost_tier: "high".into(),
-                },
+async fn searched(world: &World, session: &str, codes: &[&str]) -> Vec<Value> {
+    world.session(session);
+    let roots = Roots::development(&std::env::temp_dir().join(session)).unwrap();
+    let registry = Registry::new(
+        Arc::new(ToolOutputs::new(&roots)),
+        None,
+        Default::default(),
+        Arc::new(|left, right| left.cmp(right)),
+    );
+    registry.set_search_ranking(world.engine.clone());
+    let tool = |description: &str| {
+        Arc::new(DynamicTool::new(
+            description,
+            ycoding_schema::JsonValue::Null,
+            None,
+            None,
+            |input, _| {
+                Box::pin(async {
+                    Ok(ycoding_ai::llm::ToolOutput {
+                        structured: input,
+                        content: Vec::new(),
+                    })
+                })
+            },
+        )) as Arc<dyn Tool>
+    };
+    let _tools = registry
+        .register(
+            vec![
+                ("alpha".into(), tool("Handles invoice records")),
+                ("beta".into(), tool("Handles invoice records")),
+                ("blocked".into(), tool("Handles invoice records")),
+                ("gamma".into(), tool("Handles invoice records")),
+                ("invoice".into(), tool("Opens one invoice")),
             ],
-            invocation_key: Some("m-outer".into()),
-        },
-        &cancel,
+            Options {
+                namespace: Some("books".into()),
+                codemode: true,
+            },
+        )
+        .unwrap();
+    let _memory = registry
+        .register(
+            vec![(
+                "memory".into(),
+                Arc::new(DynamicTool::new(
+                    "Read references",
+                    parse_json(r#"{"type":"object"}"#).unwrap(),
+                    None,
+                    None,
+                    |input, _| {
+                        Box::pin(async {
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )) as Arc<dyn Tool>,
+            )],
+            Options {
+                namespace: None,
+                codemode: true,
+            },
+        )
+        .unwrap();
+    let tools = registry.materialize(&[permission::Rule {
+        action: "books_blocked".into(),
+        resource: "*".into(),
+        effect: permission::Effect("deny".into()),
+    }]);
+    let mut results = Vec::new();
+    for code in codes {
+        let output = tools
+            .invoke(
+                "execute",
+                parse_json(&json!({ "code": code }).to_string()).unwrap(),
+                ToolContext::new(session, "test", "msg_search", "call_search").unwrap(),
+            )
+            .await
+            .unwrap()
+            .output
+            .unwrap();
+        let ToolContent::Text(text) = &output.content[0] else {
+            panic!("expected text");
+        };
+        results.push(serde_json::from_str(&text.text.to_utf8().unwrap()).unwrap());
+    }
+    results
+}
+
+const FIRST_PAGE: &str =
+    "return (await search({ query: 'invoice', limit: 2 })).items.map(item => item.path)";
+const SECOND_PAGE: &str =
+    "return (await search({ query: 'invoice', limit: 2, offset: 2 })).items.map(item => item.path)";
+const EVERYTHING: &str = "return (await search({ query: 'invoice' })).items.map(item => item.path)";
+
+#[compio::test]
+async fn tool_search_ranks_equal_matches_only_when_they_do_not_fit_the_page() {
+    let world = World::new(vec![Reply::from_ranking("tools", &["2", "0", "1"], 0.9)]).await;
+    let pages = searched(
+        &world,
+        "ses_tool_search",
+        &[EVERYTHING, FIRST_PAGE, SECOND_PAGE],
     )
     .await;
-    assert_eq!(outer.selected, Some(m_fast));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let nested = nested_outcome.lock().unwrap().take().unwrap();
-    assert_eq!(nested.path, ExecutionPath::Abstained);
-    assert!(nested.abstained);
-    assert_eq!(nested.selected, None);
+    assert_eq!(
+        pages,
+        [
+            json!([
+                "tools.books.invoice",
+                "tools.books.alpha",
+                "tools.books.beta",
+                "tools.books.gamma"
+            ]),
+            json!(["tools.books.invoice", "tools.books.gamma"]),
+            json!(["tools.books.alpha", "tools.books.beta"]),
+        ]
+    );
+    assert_eq!(world.calls(), 1);
+    let sent = world.provider.seen.lock().unwrap()[0].to_string();
+    assert!(!sent.contains("blocked"), "{sent}");
 }
 
 #[compio::test]
-async fn orchestration_delegation_respects_ceilings_depth_and_eligible_roles() {
-    let world = World::new(vec![
-        doc(json!([
-            {"name":"delegate","type":"predicate","answer":true,"choice":null,"score":null,"text":null,"confidence":0.89},
-            {"name":"role","type":"choice","answer":null,"choice":"researcher","score":null,"text":null,"confidence":0.92}
-        ])),
-        doc(json!([
-            {"name":"delegate","type":"refusal","answer":null,"choice":null,"score":null,"text":null,"confidence":0.0},
-            {"name":"role","type":"refusal","answer":null,"choice":null,"score":null,"text":null,"confidence":0.0}
-        ])),
-    ])
-    .await;
-    let session = world.session("ses_orch");
-    let cancel = Cancellation::default();
-    let roles = vec![
-        DelegationRoleCandidate {
-            agent_id: "researcher".into(),
-            description: "Read-only codebase research".into(),
-        },
-        DelegationRoleCandidate {
-            agent_id: "tester".into(),
-            description: "Focused test runner".into(),
-        },
-    ];
-
-    let denied = assess_delegation(
-        &world.engine,
-        &session,
-        DelegationAssessmentInput {
-            task: "Audit crate".into(),
-            ceiling_denied: true,
-            current_depth: 0,
-            max_depth: 2,
-            explicit_target: None,
-            eligible_roles: roles.clone(),
-            invocation_key: Some("o-denied".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(denied.path, ExecutionPath::Deterministic);
-    assert!(!denied.should_delegate);
-    assert_eq!(denied.selected_role, None);
-
-    let depth_hit = assess_delegation(
-        &world.engine,
-        &session,
-        DelegationAssessmentInput {
-            task: "Audit crate".into(),
-            ceiling_denied: false,
-            current_depth: 2,
-            max_depth: 2,
-            explicit_target: None,
-            eligible_roles: roles.clone(),
-            invocation_key: Some("o-depth".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(depth_hit.path, ExecutionPath::Deterministic);
-    assert!(!depth_hit.should_delegate);
-
-    let explicit_ok = assess_delegation(
-        &world.engine,
-        &session,
-        DelegationAssessmentInput {
-            task: "Run tests".into(),
-            ceiling_denied: false,
-            current_depth: 0,
-            max_depth: 2,
-            explicit_target: Some("tester".into()),
-            eligible_roles: roles.clone(),
-            invocation_key: Some("o-exp".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(explicit_ok.path, ExecutionPath::Deterministic);
-    assert!(explicit_ok.should_delegate);
-    assert_eq!(explicit_ok.selected_role.as_deref(), Some("tester"));
-
-    let explicit_bad = assess_delegation(
-        &world.engine,
-        &session,
-        DelegationAssessmentInput {
-            task: "Use primary".into(),
-            ceiling_denied: false,
-            current_depth: 0,
-            max_depth: 2,
-            explicit_target: Some("primary_admin".into()),
-            eligible_roles: roles.clone(),
-            invocation_key: Some("o-bad".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(explicit_bad.path, ExecutionPath::Deterministic);
-    assert!(!explicit_bad.should_delegate);
-    assert_eq!(world.calls(), 0);
-
-    let advised = assess_delegation(
-        &world.engine,
-        &session,
-        DelegationAssessmentInput {
-            task: "Survey 20 files for API callers".into(),
-            ceiling_denied: false,
-            current_depth: 0,
-            max_depth: 2,
-            explicit_target: None,
-            eligible_roles: roles.clone(),
-            invocation_key: Some("o-adv".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(advised.path, ExecutionPath::System1);
-    assert!(advised.should_delegate);
-    assert_eq!(advised.selected_role.as_deref(), Some("researcher"));
-    assert_eq!(world.calls(), 1);
-
-    let abstained = assess_delegation(
-        &world.engine,
-        &session,
-        DelegationAssessmentInput {
-            task: "Unclear".into(),
-            ceiling_denied: false,
-            current_depth: 0,
-            max_depth: 2,
-            explicit_target: None,
-            eligible_roles: roles,
-            invocation_key: Some("o-abs".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(abstained.path, ExecutionPath::Abstained);
-    assert!(abstained.abstained);
-    assert!(!abstained.should_delegate);
+async fn tool_search_keeps_the_usual_order_when_the_ranking_is_unsure() {
+    let world = World::new(vec![Reply::from_ranking("tools", &["2", "0", "1"], 0.2)]).await;
+    let pages = searched(&world, "ses_tool_search_unsure", &[FIRST_PAGE]).await;
+    assert_eq!(pages, [json!(["tools.books.invoice", "tools.books.alpha"])]);
 }
 
 #[compio::test]
-async fn goal_autonomy_never_overrides_verification_invariants_and_uses_model_only_when_verified() {
-    let world = World::new(vec![
-        doc(json!([
-            {"name":"action","type":"choice","answer":null,"choice":"complete","score":null,"text":null,"confidence":0.93}
-        ])),
-        doc(json!([
-            {"name":"action","type":"refusal","answer":null,"choice":null,"score":null,"text":null,"confidence":0.0}
-        ])),
-    ])
-    .await;
-    let session = world.session("ses_goal");
-    let cancel = Cancellation::default();
-
-    let open_review = assess_goal_action(
-        &world.engine,
-        &session,
-        GoalActionInput {
-            objective: "Ship fix".into(),
-            summary: "Waiting review".into(),
-            open_review_items: 1,
-            active_children: 0,
-            active_shells: 0,
-            open_rework_units: 0,
-            verification_passed: true,
-            budget_exhausted: false,
-            invocation_key: Some("g-rev".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(open_review.action, GoalAction::Escalate);
-    assert_eq!(open_review.path, ExecutionPath::Deterministic);
-
-    let active_work = assess_goal_action(
-        &world.engine,
-        &session,
-        GoalActionInput {
-            objective: "Ship fix".into(),
-            summary: "Tests running".into(),
-            open_review_items: 0,
-            active_children: 1,
-            active_shells: 0,
-            open_rework_units: 0,
-            verification_passed: true,
-            budget_exhausted: false,
-            invocation_key: Some("g-act".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(active_work.action, GoalAction::Continue);
-    assert_eq!(active_work.path, ExecutionPath::Deterministic);
-
-    let unverified = assess_goal_action(
-        &world.engine,
-        &session,
-        GoalActionInput {
-            objective: "Ship fix".into(),
-            summary: "Edits done, shell check not yet run".into(),
-            open_review_items: 0,
-            active_children: 0,
-            active_shells: 0,
-            open_rework_units: 0,
-            verification_passed: false,
-            budget_exhausted: false,
-            invocation_key: Some("g-unv".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(unverified.action, GoalAction::Investigate);
-    assert_eq!(unverified.path, ExecutionPath::Deterministic);
-
-    let exhausted = assess_goal_action(
-        &world.engine,
-        &session,
-        GoalActionInput {
-            objective: "Ship fix".into(),
-            summary: "Budget hit".into(),
-            open_review_items: 0,
-            active_children: 0,
-            active_shells: 0,
-            open_rework_units: 0,
-            verification_passed: true,
-            budget_exhausted: true,
-            invocation_key: Some("g-exh".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(exhausted.action, GoalAction::Escalate);
-    assert_eq!(exhausted.path, ExecutionPath::Deterministic);
-    assert_eq!(world.calls(), 0);
-
-    let verified = assess_goal_action(
-        &world.engine,
-        &session,
-        GoalActionInput {
-            objective: "Ship fix".into(),
-            summary: "All tests pass and diff is clean".into(),
-            open_review_items: 0,
-            active_children: 0,
-            active_shells: 0,
-            open_rework_units: 0,
-            verification_passed: true,
-            budget_exhausted: false,
-            invocation_key: Some("g-ok".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(verified.action, GoalAction::Complete);
-    assert_eq!(verified.path, ExecutionPath::System1);
-    assert_eq!(world.calls(), 1);
-
-    let abstained = assess_goal_action(
-        &world.engine,
-        &session,
-        GoalActionInput {
-            objective: "Ship fix".into(),
-            summary: "Ambiguous acceptance state".into(),
-            open_review_items: 0,
-            active_children: 0,
-            active_shells: 0,
-            open_rework_units: 0,
-            verification_passed: true,
-            budget_exhausted: false,
-            invocation_key: Some("g-abs".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(abstained.action, GoalAction::Escalate);
-    assert_eq!(abstained.path, ExecutionPath::Abstained);
-    assert!(abstained.abstained);
+async fn a_control_session_keeps_the_usual_order_and_a_tool_it_left_out_counts_when_used() {
+    let ranking = || vec![Reply::from_ranking("tools", &["2", "0", "1"], 0.9)];
+    let use_beta = "return await tools.books.beta({})";
+    for (ranked, first, needed) in [
+        (true, json!(["tools.books.invoice", "tools.books.gamma"]), 1),
+        (
+            false,
+            json!(["tools.books.invoice", "tools.books.alpha"]),
+            1,
+        ),
+    ] {
+        let world = World::drawn(ranking(), ranked).await;
+        let pages = searched(
+            &world,
+            "ses_tool_feedback",
+            &[FIRST_PAGE, use_beta, use_beta],
+        )
+        .await;
+        assert_eq!(pages[0], first);
+        assert_eq!(world.calls(), 1);
+        let rows = world.feedback.rows();
+        let used = if ranked {
+            rows[0].ranked
+        } else {
+            rows[0].usual
+        };
+        let other = if ranked {
+            rows[0].usual
+        } else {
+            rows[0].ranked
+        };
+        assert_eq!((used.sessions, used.needed, other.sessions), (1, needed, 0));
+    }
 }
 
 #[compio::test]
-async fn tool_selection_never_adds_denied_tools_and_filters_large_sets() {
-    let world = World::new(vec![
-        doc(json!([
-            {"name":"tools","type":"multiselect","answer":null,"choice":null,"score":null,"text":null,"confidence":0.9,"choices":["grep","edit"]}
-        ])),
-        doc(json!([
-            {"name":"tools","type":"refusal","answer":null,"choice":null,"score":null,"text":null,"confidence":0.0}
-        ])),
-    ])
-    .await;
-    let session = world.session("ses_tools");
-    let cancel = Cancellation::default();
-
-    let small = select_relevant_tools(
-        &world.engine,
-        &session,
-        ToolSelectionInput {
-            task: "Inspect file".into(),
-            candidates: vec![
-                ToolCandidate {
-                    name: "read".into(),
-                    description: "Read files".into(),
-                    pinned: true,
-                    permitted: true,
-                },
-                ToolCandidate {
-                    name: "grep".into(),
-                    description: "Search".into(),
-                    pinned: false,
-                    permitted: true,
-                },
-                ToolCandidate {
-                    name: "denied_shell".into(),
-                    description: "Denied shell".into(),
-                    pinned: true,
-                    permitted: false,
-                },
-            ],
-            max_tools: 8,
-            small_set_threshold: 8,
-            invocation_key: Some("t-small".into()),
-        },
-        &cancel,
+async fn a_memory_the_ranking_left_out_counts_when_it_is_read_later() {
+    let world = World::new(vec![ranked(&["2", "0", "1"], 0.9)]).await;
+    let (shown, _) = recalled(&world, "ses_memory_feedback", "allow", 768, None).await;
+    assert_eq!(shown, ["gamma", "alpha"]);
+    let needed = || world.feedback.rows()[0].ranked.needed;
+    searched(
+        &world,
+        "ses_memory_feedback",
+        &[
+            "return await tools.memory({ action: 'read', id: 'ops/gamma' })",
+            "return await tools.memory({ action: 'search', id: 'ops/bravo' })",
+        ],
     )
     .await;
-    assert_eq!(small.path, ExecutionPath::Deterministic);
-    assert_eq!(small.selected_tools, vec!["read", "grep"]);
-    assert!(!small.selected_tools.iter().any(|t| t == "denied_shell"));
-    assert_eq!(world.calls(), 0);
-
-    let large_candidates = vec![
-        ToolCandidate {
-            name: "read".into(),
-            description: "Read files".into(),
-            pinned: true,
-            permitted: true,
-        },
-        ToolCandidate {
-            name: "denied_exec".into(),
-            description: "Denied exec".into(),
-            pinned: false,
-            permitted: false,
-        },
-        ToolCandidate {
-            name: "grep".into(),
-            description: "Search text".into(),
-            pinned: false,
-            permitted: true,
-        },
-        ToolCandidate {
-            name: "edit".into(),
-            description: "Edit code".into(),
-            pinned: false,
-            permitted: true,
-        },
-        ToolCandidate {
-            name: "glob".into(),
-            description: "List files".into(),
-            pinned: false,
-            permitted: true,
-        },
-        ToolCandidate {
-            name: "web_fetch".into(),
-            description: "Fetch URL".into(),
-            pinned: false,
-            permitted: true,
-        },
-    ];
-
-    let narrowed = select_relevant_tools(
-        &world.engine,
-        &session,
-        ToolSelectionInput {
-            task: "Search and patch bug".into(),
-            candidates: large_candidates.clone(),
-            max_tools: 3,
-            small_set_threshold: 2,
-            invocation_key: Some("t-large".into()),
-        },
-        &cancel,
+    assert_eq!(needed(), 0);
+    searched(
+        &world,
+        "ses_memory_feedback",
+        &["return await tools.memory({ action: 'read', id: 'ops/bravo' })"],
     )
     .await;
-    assert_eq!(narrowed.path, ExecutionPath::System1);
-    assert_eq!(narrowed.selected_tools, vec!["read", "grep", "edit"]);
-    assert!(!narrowed.selected_tools.iter().any(|t| t == "denied_exec"));
-    assert_eq!(world.calls(), 1);
+    assert_eq!(needed(), 1);
+}
 
-    let abstained = select_relevant_tools(
-        &world.engine,
-        &session,
-        ToolSelectionInput {
-            task: "Unclear".into(),
-            candidates: large_candidates,
-            max_tools: 3,
-            small_set_threshold: 2,
-            invocation_key: Some("t-abs".into()),
-        },
-        &cancel,
-    )
-    .await;
-    assert_eq!(abstained.path, ExecutionPath::Abstained);
-    assert!(abstained.abstained);
-    assert_eq!(abstained.selected_tools.len(), 3);
-    assert!(!abstained.selected_tools.iter().any(|t| t == "denied_exec"));
+#[compio::test]
+async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_out_tasks() {
+    let set: Value =
+        serde_json::from_str(include_str!("fixtures/decision-ranking-evaluation.json")).unwrap();
+    let examples = set["examples"].as_array().unwrap();
+    let mut counts = std::collections::BTreeMap::<bool, [usize; 3]>::new();
+    let mut squared = 0.0;
+    for (index, example) in examples.iter().enumerate() {
+        let names = example["candidates"].as_array().unwrap();
+        let ranking = example["ranking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|place| names[place.as_u64().unwrap() as usize].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let confidence = example["confidence"].as_f64().unwrap();
+        let world = World::new(vec![ranked(&ranking, confidence)]).await;
+        let outcome = assess_recall_candidates(
+            &world.engine,
+            &world.session(&format!("ses_example_{index}")),
+            RecallAssessmentInput {
+                workflow: decision::workflows::RECALL,
+                query: example["query"].as_str().unwrap().into(),
+                candidates: names
+                    .iter()
+                    .map(|name| recall_candidate(name.as_str().unwrap(), false, 100))
+                    .collect(),
+                token_budget: 200,
+                max_items: 3,
+                invocation_key: None,
+            },
+            &Cancellation::default(),
+        )
+        .await;
+        assert_eq!(world.calls(), 1);
+        let useful = example["useful"].as_str().unwrap();
+        let task = example["session"].as_str().unwrap();
+        let held_out = task[1..].parse::<u32>().unwrap().is_multiple_of(2);
+        let count = counts.entry(held_out).or_default();
+        count[0] += 1;
+        count[1] += usize::from(names[..2].iter().any(|name| name == useful));
+        count[2] += usize::from(outcome.selected_ids[..2].iter().any(|name| name == useful));
+        if held_out {
+            let right = f64::from(u8::from(ranking[..2].contains(&useful)));
+            squared += (confidence - right).powi(2);
+        }
+    }
+    let [total, usual, ranking] = counts[&true];
+    println!(
+        "held-out synthetic examples: {total}, usual order {usual}, ranking {ranking}, Brier {:.3}, uncalibrated below 30 labels",
+        squared / total as f64
+    );
+    assert_eq!(counts[&true], [6, 3, 6]);
+    assert_eq!(counts[&false], [6, 3, 5]);
+}
+
+#[compio::test]
+async fn a_child_model_comparison_records_which_model_each_order_would_have_left_out() {
+    let models = ["openai/large", "openai/small"].map(|name| ModelCandidate {
+        name: name.into(),
+        facts: "context 100000 tokens".into(),
+    });
+    for (name, reply, compared) in [
+        (
+            "clear",
+            Reply::from_ranking("models", &["1", "0"], 0.95),
+            true,
+        ),
+        (
+            "unsure",
+            Reply::from_ranking("models", &["1", "0"], 0.2),
+            false,
+        ),
+        ("refused", Reply::Http(400, "{}"), false),
+    ] {
+        let world = World::new(vec![reply]).await;
+        let child = world.session("ses_child");
+        watch_child_model(&world.engine, &child, "Review the parser", &models).await;
+        assert_eq!(world.calls(), 1, "{name}");
+        assert_eq!(
+            world
+                .feedback
+                .needed("ses_child", CHILD_MODEL, "openai/small"),
+            compared,
+            "{name}"
+        );
+        let rows = world.feedback.rows();
+        let arms = rows
+            .iter()
+            .find(|row| row.cohort.workflow == CHILD_MODEL)
+            .map(|row| (row.ranked, row.usual));
+        if compared {
+            let (ranked, usual) = arms.unwrap();
+            assert_eq!((ranked.sessions, ranked.needed), (1, 0), "{name}");
+            assert_eq!((usual.sessions, usual.needed), (1, 1), "{name}");
+        } else {
+            assert!(
+                arms.is_none_or(|(ranked, usual)| ranked.sessions + usual.sessions == 0),
+                "{name}"
+            );
+        }
+    }
 }

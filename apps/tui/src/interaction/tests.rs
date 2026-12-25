@@ -51,6 +51,8 @@ fn settle(app: &mut App, job: Job, data: Value) {
     apply(
         app,
         Outcome {
+            pill: job.pill,
+            lost: false,
             serial: job.serial,
             result: Ok(json!({ "data": data })),
         },
@@ -197,6 +199,8 @@ fn an_unconfirmed_stop_is_not_resent_and_status_is_read_again() {
     apply(
         &mut app,
         Outcome {
+            pill: false,
+            lost: false,
             serial: stop.serial,
             result: Err("late".into()),
         },
@@ -537,6 +541,8 @@ fn stop_stays_sendable_after_resume_and_after_a_status_read_fails() {
     apply(
         &mut app,
         Outcome {
+            pill: false,
+            lost: false,
             serial: read.serial,
             result: Err("unreadable".into()),
         },
@@ -565,6 +571,8 @@ fn stop_stays_sendable_after_pause_stop_action_and_a_correction() {
         apply(
             &mut app,
             Outcome {
+                pill: false,
+                lost: false,
                 serial: sent.serial,
                 result: Err("unconfirmed".into()),
             },
@@ -580,4 +588,122 @@ fn stop_stays_offered_when_the_connection_returns() {
     read_with(&mut app, paused());
     disconnected(&mut app);
     assert_stop_is_sendable(&mut app);
+}
+
+#[cfg(target_os = "macos")]
+fn pill_app(claims: &std::path::Path) -> App {
+    let mut app = session("ses_live");
+    app.interaction.claims = Some(claims.to_path_buf());
+    read_with(&mut app, json!({"state": "unavailable"}));
+    app
+}
+
+#[cfg(target_os = "macos")]
+fn claims(name: &str) -> std::path::PathBuf {
+    let directory =
+        std::env::temp_dir().join(format!("ycoding-pill-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    directory
+}
+
+#[cfg(target_os = "macos")]
+fn open(app: &mut App, capabilities: Value) {
+    leader_free_open(app);
+    let job = due(app).expect("capabilities");
+    assert_eq!(call(&job).0, "session.interaction.capabilities");
+    settle(app, job, capabilities);
+}
+
+#[cfg(target_os = "macos")]
+fn leader_free_open(app: &mut App) {
+    app.modal = Modal::Interaction;
+    open_pill(app);
+}
+
+#[cfg(target_os = "macos")]
+fn changed(action: &str) -> Value {
+    json!({"type": "session.interaction.changed", "data": {"sessionID": "ses_live", "generation": FIRST, "pillAction": action}})
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_press_reads_capabilities_then_reveals_once_and_only_the_opener_takes_its_buttons() {
+    let directory = claims("open");
+    let mut app = pill_app(&directory);
+    assert!(due(&mut app).is_none());
+    open(&mut app, json!({"pill": true, "capabilities": {}}));
+    open_pill(&mut app);
+    let job = due(&mut app).expect("reveal");
+    assert_eq!(
+        call(&job),
+        (
+            "session.interaction.request",
+            &Scope::Session("ses_live".into()),
+            &json!({"params": {"sessionID": "ses_live"}, "payload": {"platform": "macos", "control": "attended"}, "revealOnly": true})
+        )
+    );
+    settle(&mut app, job, json!({"state": "unavailable"}));
+    assert!(due(&mut app).is_none());
+    assert!(!text(&app, WIDE).contains("control active"));
+    assert!(opened_here(&app));
+    ycoding_client::interaction::claim_pill(&directory, "ses_live", "desktop:1").unwrap();
+    assert!(!opened_here(&app));
+    observe(&mut app, &changed("listen"));
+    assert!(!take_listen(&mut app));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_refusal_names_the_reason_and_nothing_is_revealed_or_repeated() {
+    let directory = claims("refused");
+    let mut app = pill_app(&directory);
+    open(
+        &mut app,
+        json!({"pill": false, "capabilities": {"screenRecording": "missing"}}),
+    );
+    assert!(due(&mut app).is_none());
+    let shown = text(&app, WIDE);
+    assert!(
+        shown.contains("Screen Recording access is missing"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Accessibility access"), "{shown}");
+    assert!(shown.contains("Mac helper"), "{shown}");
+    app.press(Key::Char('o'), WIDE);
+    assert!(take_browse(&mut app).is_some_and(|url| url.ends_with("Privacy_ScreenCapture")));
+    focused(&mut app);
+    let job = due(&mut app).expect("read again");
+    assert_eq!(call(&job).0, "session.interaction.capabilities");
+    settle(&mut app, job, json!({"pill": true, "capabilities": {}}));
+    assert!(due(&mut app).is_none());
+    leader_free_open(&mut app);
+    let job = due(&mut app).expect("capabilities");
+    settle(&mut app, job, json!({"pill": true, "capabilities": {}}));
+    let job = due(&mut app).expect("reveal");
+    apply(
+        &mut app,
+        Outcome {
+            pill: true,
+            lost: true,
+            serial: job.serial,
+            result: Err("session.interaction.request timed out".into()),
+        },
+    );
+    assert!(due(&mut app).is_none());
+    assert!(text(&app, WIDE).contains("Not confirmed"));
+    assert!(!opened_here(&app));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_remote_runtime_and_a_reconnect_send_no_pill_request() {
+    let directory = claims("remote");
+    let mut app = pill_app(&directory);
+    disconnected(&mut app);
+    read_with(&mut app, json!({"state": "unavailable"}));
+    assert!(due(&mut app).is_none());
+    app.remote_runtime = true;
+    leader_free_open(&mut app);
+    assert!(due(&mut app).is_none());
+    assert!(text(&app, WIDE).contains("only on the Mac"));
 }

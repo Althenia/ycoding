@@ -296,7 +296,7 @@ layout_at_least() {
   printf '%s\n' "${1%%[-+]*}" | LC_ALL=C awk -F . -v level="$2" '$1 > 0 || $2 < 7 || $2 >= level { found=1 } END { exit !found }'
 }
 
-reject_downgrade() {
+newer_than_selected() {
   LC_ALL=C awk -v installed="${1%%+*}" -v selected="${version%%+*}" '
     function compare(a, b,   x, y) {
       x = a ~ /^[0-9]+$/; y = b ~ /^[0-9]+$/
@@ -309,11 +309,15 @@ reject_downgrade() {
       n = split(installed, a, /[.]/); m = split(selected, b, /[.]/)
       for (i = 1; i <= n && i <= m; i++) {
         order = compare(a[i], b[i])
-        if (order) exit (order > 0)
+        if (order) exit !(order > 0)
       }
-      if (n != m) exit (n == 3 || (m != 3 && n > m))
+      exit !(n != m && (n == 3 || (m != 3 && n > m)))
     }
-  ' || fail "Refusing to downgrade verified ycoding $1 to $version"
+  '
+}
+
+reject_downgrade() {
+  ! newer_than_selected "$1" || fail "Refusing to downgrade verified ycoding $1 to $version"
 }
 
 verify_chrome_host_signature() {
@@ -491,6 +495,41 @@ installed_native_in() {
     return
   fi
   [ "$(wc -c < "$native_receipt")" -eq "$((${#installed_version} + 66))" ]
+}
+
+release_records() {
+  for record_file in "$receipt" "$install_dir"/.ycoding-native-receipt-backup.?* "$install_dir"/.ycoding-native-receipt.?*; do
+    if [ -f "$record_file" ] && [ ! -L "$record_file" ] && [ -O "$record_file" ] && [ "$(wc -c < "$record_file")" -le 512 ]; then
+      cat "$record_file"
+    fi
+  done
+}
+
+interrupted_native_install() {
+  [ -d "$install_dir" ] && [ ! -L "$install_dir" ] && [ -O "$install_dir" ] || return 1
+  staged=false
+  for record_file in "$install_dir"/.ycoding-native-receipt.?*; do
+    if [ -f "$record_file" ] && [ ! -L "$record_file" ] && [ -O "$record_file" ]; then staged=true; fi
+  done
+  [ "$staged" = true ] || return 1
+  records=$(release_records | grep -E '^[0-9A-Za-z.+-]+( [a-f0-9]{64}){1,2}$') || return 1
+  for present in ycoding:2 ycoding-runtime:3; do
+    file="$install_dir/${present%:*}"
+    [ -e "$file" ] || [ -L "$file" ] || continue
+    [ -f "$file" ] && [ ! -L "$file" ] && [ -O "$file" ] || return 1
+    printf '%s\n' "$records" | awk -v column="${present#*:}" -v found="$(sha256 "$file")" '$column == found { known=1 } END { exit !known }' || return 1
+  done
+  installed_version=
+  reached=
+  for recorded in $(printf '%s\n' "$records" | awk '{ print $1 }'); do
+    printf '%s\n' "$recorded" | valid_version || return 1
+    if [ "$check" = true ] && [ "$recorded" = "$version" ]; then
+      reached=$recorded
+    elif [ -z "$installed_version" ] || (version=$installed_version && newer_than_selected "$recorded"); then
+      installed_version=$recorded
+    fi
+  done
+  installed_version=${installed_version:-$reached}
 }
 
 stable_rust_version() {
@@ -1052,6 +1091,7 @@ chrome_host_required=false
 if layout_at_least "$version" 14; then runtime_required=true; fi
 if layout_at_least "$version" 15; then chrome_host_required=true; fi
 recognized_native=false
+interrupted_install=false
 managed_runtime=false
 migrating_legacy_install=false
 cleaning_legacy_install=false
@@ -1068,6 +1108,11 @@ elif [ ! -e "$install_dir/ycoding" ] && [ ! -L "$install_dir/ycoding" ] && insta
   recognized_native=true
   migrating_legacy_install=true
   cleaning_legacy_install=true
+elif interrupted_native_install; then
+  recognized_native=true
+  interrupted_install=true
+  if [ -f "$install_dir/ycoding-runtime" ]; then managed_runtime=true; fi
+  current_version=$installed_version
 fi
 # `ycoding update` runs this embedded installer with --check to compare the verified
 # installed release with the selected one before it installs anything.
@@ -1078,6 +1123,20 @@ if [ "$check" = true ]; then
     printf '%s %s\n' - "$version"
   fi
   exit 0
+fi
+if [ "$recognized_native" = true ] && [ "$installed_version" = 0.4.3-alpha.2 ]; then
+  case "${version%%+*}" in
+    0.4.3 | 0.4.4 | 0.4.5 | 0.4.6) fail "ycoding $installed_version cannot go back to $version; it cannot read the newer data." ;;
+  esac
+fi
+if [ "$recognized_native" = true ] && newer_than_selected "$installed_version"; then
+  [ "$installed_version" != 0.4.3-alpha.2 ] || fail "ycoding $installed_version cannot go back to $version; it cannot read the newer data."
+  [ -n "${YCODING_VERSION:-}" ] ||
+    fail "ycoding $installed_version is newer than the latest release $version. To install an older version, name it with YCODING_VERSION."
+  case "${installed_version%%[-+]*} $version" in
+    "0.4.7 0.4.6" | "0.4.7 0.4.7-"*) ;;
+    "0.4.7 "*) fail "ycoding $installed_version can go back to 0.4.6 only; $version cannot read its data." ;;
+  esac
 fi
 if [ "$pinned" = true ]; then
   [ "$runtime_required" = true ] || fail "Pinned installation requires a signed runtime"
@@ -1126,13 +1185,22 @@ if [ "$target" = linux-x64 ]; then
   esac
   printf '%s\n' "${glibc#glibc }" | LC_ALL=C awk -F . '{ exit !($1 > 2 || ($1 == 2 && $2 >= 38)) }' ||
     fail "YCoding for Linux needs glibc 2.38 or newer; this system has $glibc."
+  cpu_flags=$(cat /proc/cpuinfo 2>/dev/null | grep -m 1 '^flags[[:space:]]*:') || cpu_flags=
+  case "$cpu_flags " in
+    " " | *" avx "*) ;;
+    *) fail "YCoding for Linux needs a processor with AVX; this one does not report it." ;;
+  esac
 fi
 
-if [ "$target" = linux-x64 ] && printf '%s\n' "${version%%[-+]*}" | LC_ALL=C awk -F . '
-  { before_linux = $1 == 0 && ($2 < 4 || ($2 == 4 && $3 < 6)) }
+if [ "$version" = 0.4.3-alpha.2 ] && [ "$target" != linux-x64 ]; then
+  fail "YCoding $version is available only for Linux x64."
+fi
+
+if [ "$target" = linux-x64 ] && [ "$version" != 0.4.3-alpha.2 ] && printf '%s\n' "${version%%[-+]*}" | LC_ALL=C awk -F . '
+  { before_linux = $1 == 0 && ($2 < 4 || ($2 == 4 && $3 < 7)) }
   END { exit !before_linux }
 '; then
-  fail "YCoding $version has no Linux build. Linux x64 releases start at 0.4.6."
+  fail "YCoding $version has no Linux build. Linux x64 releases start at 0.4.3-alpha.2."
 fi
 
 if [ "$target" != darwin-arm64 ] && printf '%s\n' "${version%%[-+]*}" | YCODING_TARGET="$target" LC_ALL=C awk -F . '
@@ -1458,19 +1526,19 @@ for existing_file in "$install_dir/ycoding" "$install_dir/$legacy_helper" "$rece
 done
 if [ "$pinned" = true ]; then
   if [ -f "$install_dir/ycoding" ] || [ -f "$receipt" ] || [ -e "$install_dir/ycoding-runtime" ] || [ -L "$install_dir/ycoding-runtime" ]; then
-    installed_native_in "$install_dir" || fail "Cannot replace an unverified CLI installation"
+    if [ "$interrupted_install" = false ]; then installed_native_in "$install_dir" || fail "Cannot replace an unverified CLI installation"; fi
     reject_downgrade "$installed_version"
-    if layout_at_least "$installed_version" 14; then
+    if [ "$interrupted_install" = false ] && layout_at_least "$installed_version" 14; then
       [ "$managed_runtime" = true ] || fail "Cannot replace a changed runtime installation"
     fi
   fi
 fi
 if [ "$pinned" = true ] || [ -n "$desktop_asset" ]; then
-  if [ -f "$install_dir/ycoding-chrome-host" ]; then
+  if [ "$operating_system" = darwin ] && [ -f "$install_dir/ycoding-chrome-host" ]; then
     verify_chrome_host_signature "$install_dir/ycoding-chrome-host" ||
       fail "Cannot replace an unverified Chrome host"
   fi
-  if [ -e "$install_dir/$app_name" ]; then
+  if [ "$operating_system" = darwin ] && [ -e "$install_dir/$app_name" ]; then
     /usr/bin/codesign --verify --deep --strict -R "=identifier \"$bundle_id\" and certificate leaf = H\"$signer\"" "$install_dir/$app_name" ||
       fail "Cannot replace an unverified Interaction app"
   fi
@@ -1654,6 +1722,9 @@ fi
 install_transaction=false committed=true
 trap '' HUP INT TERM PIPE
 set +e
+for leftover in "$install_dir"/.ycoding-native-receipt.?*; do
+  if [ -f "$leftover" ] && [ ! -L "$leftover" ] && [ -O "$leftover" ]; then rm -f "$leftover"; fi
+done
 desktop_installed=false
 if [ -n "$desktop_stage" ]; then desktop_installed=true; fi
 write_rollback_manifest || :

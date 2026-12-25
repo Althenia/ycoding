@@ -585,10 +585,12 @@ impl Desktop {
             Some(kind.title())
         } else if self.companion.usage_dock.is_some() {
             Some("Usage")
-        } else if matches!(self.visible_companion_tab(), Tab::Activity | Tab::Running) {
-            Some(self.visible_companion_tab().label())
+        } else if let (Tab::Changes, Some(screen)) =
+            (self.visible_companion_tab(), self.files_panel.active)
+        {
+            Some(screen.panel_title())
         } else {
-            None
+            Some(self.visible_companion_tab().label())
         };
         let title = dock_title.unwrap_or_else(|| id.label());
         let menu = self

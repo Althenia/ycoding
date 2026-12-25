@@ -231,7 +231,7 @@ impl LegacyCell {
                 self.counts
                     .iter()
                     .copied()
-                    .chain([i64::from(qualifies), 0])
+                    .chain([i64::from(qualifies), 0, 0, 0])
                     .collect()
             },
             amounts: if empty {
@@ -242,11 +242,10 @@ impl LegacyCell {
                     .enumerate()
                     .filter(|(index, _)| *index != 8)
                     .map(|(_, value)| Decimal::from_f64(*value))
-                    .chain([Decimal::from_f64(if qualifies {
-                        self.amounts[0]
-                    } else {
-                        0.0
-                    })])
+                    .chain([
+                        Decimal::from_f64(if qualifies { self.amounts[0] } else { 0.0 }),
+                        Decimal::from_f64(0.0),
+                    ])
                     .collect::<Result<Vec<_>, _>>()?
             },
             generation_rate: self.amounts[8],
@@ -288,8 +287,9 @@ fn prior_cell(mut cell: Cell, empty: bool) -> Result<Cell, Error> {
     if cell.counts.len() != 16 || cell.amounts.len() != 10 {
         return Err(unproven());
     }
-    cell.counts.extend([0, 0]);
-    cell.amounts.push(Decimal::default());
+    cell.counts.extend([0, 0, 0, 0]);
+    cell.amounts
+        .extend([Decimal::default(), Decimal::default()]);
     CellTable::encode(&cell)?;
     if empty {
         cell.counts.fill(0);
@@ -528,7 +528,7 @@ fn prior_decimal_shape(read: &ReadTransaction) -> Result<bool, Error> {
                     prior_cell(cell, false)?;
                     prior = true;
                 }
-                (cells::CODEC_V2 | cells::CODEC_V3, 18, 11) if !prior => {
+                (cells::CODEC_V2 | cells::CODEC_V3, 20, 12) if !prior => {
                     validate_current_decimal(read)?;
                     return Ok(false);
                 }
@@ -2123,6 +2123,7 @@ mod tests {
             prompt_cache_key: "cache_v2".into(),
             usage_reported: None,
             cache_read_reported: Some(1),
+            cache_write_reported: None,
             tokens: Document::new(
                 parse_json(
                     r#"{"input":100,"output":25,"reasoning":0,"cache":{"read":50,"write":0}}"#,

@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use super::*;
 
 #[test]
@@ -2807,19 +2814,21 @@ fn authenticated_client_through_both_voice_adapters_to_session_result() {
                 command.env(key, value);
             }
         }
-        let status = command
-            .current_dir(&path)
-            .env("HOME", &path)
-            .env("USERPROFILE", &path)
-            .env("TMPDIR", &path)
-            .env(CHILD, "1")
-            .args([
-                "--exact",
-                "voice::tests::authenticated_client_through_both_voice_adapters_to_session_result",
-                "--nocapture",
-            ])
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            command
+                .current_dir(&path)
+                .env("HOME", &path)
+                .env("USERPROFILE", &path)
+                .env("TMPDIR", &path)
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "voice::tests::authenticated_client_through_both_voice_adapters_to_session_result",
+                    "--nocapture",
+                ]),
+            None,
+        )
+        .unwrap();
         std::fs::remove_dir_all(path).unwrap();
         assert!(status.success());
         return;
@@ -3077,19 +3086,21 @@ fn openai_live_default_and_configured_voice_assistant_route() {
                 command.env(key, value);
             }
         }
-        let status = command
-            .current_dir(&path)
-            .env("HOME", &path)
-            .env("USERPROFILE", &path)
-            .env("TMPDIR", &path)
-            .env(CHILD, "1")
-            .args([
-                "--exact",
-                "voice::tests::openai_live_default_and_configured_voice_assistant_route",
-                "--nocapture",
-            ])
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            command
+                .current_dir(&path)
+                .env("HOME", &path)
+                .env("USERPROFILE", &path)
+                .env("TMPDIR", &path)
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "voice::tests::openai_live_default_and_configured_voice_assistant_route",
+                    "--nocapture",
+                ]),
+            None,
+        )
+        .unwrap();
         std::fs::remove_dir_all(path).unwrap();
         assert!(status.success());
         return;

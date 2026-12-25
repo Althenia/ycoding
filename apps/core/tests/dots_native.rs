@@ -590,7 +590,6 @@ impl NativeFixture {
 impl Drop for NativeFixture {
     fn drop(&mut self) {
         self.host.close();
-        std::fs::remove_dir_all(&self.directory).unwrap();
     }
 }
 
@@ -1896,6 +1895,176 @@ async fn prompt_and_create_retries_share_durable_identity_and_native_source_is_p
             .await
             .is_err()
     );
+}
+
+#[path = "support/catalog.rs"]
+pub mod provider_wire;
+
+#[compio::test]
+async fn native_executor_followup_keeps_the_admitted_prompt_and_excludes_sibling_input() {
+    use ycoding_core::{
+        resources::{
+            agent, attachment_store, catalog::Catalog, domain_state::DomainState, tool_output_store,
+        },
+        session::runner::{Clock, Local, Services, WallClock},
+        tools::registry::Registry,
+    };
+    let fixture = NativeFixture::new().await;
+    let channel = fixture.channel("stream_a");
+    let first = channel
+        .create_root("prefix_one", "/workspace/project", None, None)
+        .await
+        .unwrap()
+        .session;
+    let sibling = channel
+        .create_root("prefix_two", "/workspace/project", None, None)
+        .await
+        .unwrap()
+        .session;
+    assert_eq!(first.origin, Some(session::Origin::DotsExecutor));
+    assert_eq!(sibling.origin, first.origin);
+    assert_ne!(first.id, sibling.id);
+    let reply = concat!(
+        r#"data: {"id":"reply","choices":[{"index":0,"delta":{"content":"Acknowledged"},"finish_reason":null}]}"#,
+        "\n\n",
+        r#"data: {"id":"reply","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\ndata: [DONE]\n\n"
+    );
+    let server = provider_wire::Fixture::new(vec![(200, reply.into()); 3]).await;
+    let mut catalog = Catalog::default();
+    let config = serde_json::json!({
+        "model":{"providerID":"fixture","model":"code"},
+        "providers":{"fixture":{"package":"@ycoding-ai/ai/providers/openai-compatible",
+            "settings":{"apiKey":"fixture-key","baseURL":server.base},
+            "models":{"code":{"name":"Code","capabilities":{"input":["text"],"output":["text"]}}}}}
+    });
+    catalog
+        .configure(&[parse_json(&config.to_string()).unwrap()])
+        .unwrap();
+    let clock = Arc::new(WallClock);
+    let roots = config::Roots::development(&fixture.directory).unwrap();
+    let tools = Arc::new(Registry::new(
+        Arc::new(tool_output_store::Store::new(&roots)),
+        None,
+        Default::default(),
+        Arc::new(|a, b| a.cmp(b)),
+    ));
+    let mut role = agent::empty("test".into());
+    role.system = Some("Use the current executor only".into());
+    let sessions = &fixture.backend.sessions;
+    let client = fixture.fixture.store.client();
+    let coordinator = run_coordinator::Coordinator::new(Arc::new(Local::new(Services {
+        generation: ycoding_core::generation_activity::Service::new(clock.now(), clock.nanos()),
+        store: sessions.clone(),
+        events: ycoding_core::event_feed::Feed::attach(&client),
+        location: first.location.clone(),
+        models: Arc::new(ycoding_core::resources::model::Resolver::new(catalog)),
+        agents: DomainState::new(agent::Service::new(vec![role])),
+        credentials: credential::Service::new(client),
+        tools,
+        attachments: Arc::new(
+            attachment_store::Store::new(fixture.directory.join("attachments")).unwrap(),
+        ),
+        instructions: vec![],
+        analysis: None,
+        clock,
+        executor: Arc::new(ycoding_ai::route::Executor::new(
+            ycoding_ai::route::Executor::http_client().unwrap(),
+        )),
+        compaction: Default::default(),
+        guardrails: fixture.guardrails.clone(),
+        helpers: Default::default(),
+        skill_resolver: None,
+        snapshots: None,
+        configuration: None,
+        image_analyzer: None,
+        extensions: vec![],
+        session_tools: None,
+        claude: None,
+        auth: None,
+    })));
+    for (owner, input, question) in [
+        (&first.id, "native_a", "First executor question"),
+        (&sibling.id, "native_b", "Sibling private question"),
+        (&first.id, "native_c", "Follow-up executor question"),
+    ] {
+        let admitted = channel
+            .prompt(owner, input, question, "steer", None)
+            .await
+            .unwrap();
+        let retry = channel
+            .prompt(owner, input, "Discarded retry text", "steer", None)
+            .await
+            .unwrap();
+        assert_eq!(retry, admitted);
+        coordinator.run(owner).await.unwrap();
+        assert!(sessions.pending_list(owner).unwrap().is_empty());
+        assert!(sessions.pending(&admitted).unwrap().is_none());
+    }
+    coordinator.shutdown().await.unwrap();
+    let bodies = server
+        .finish()
+        .await
+        .into_iter()
+        .map(|request| {
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("POST /chat/completions HTTP/"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fixture-key")
+            );
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["model"], "code");
+            assert!(
+                body["prompt_cache_key"]
+                    .as_str()
+                    .is_some_and(|key| !key.is_empty())
+            );
+            assert!(!body.to_string().contains("Discarded retry text"));
+            body
+        })
+        .collect::<Vec<_>>();
+    let [opening, other, next] = bodies.as_slice() else {
+        panic!("three executor requests")
+    };
+    assert_ne!(opening["prompt_cache_key"], other["prompt_cache_key"]);
+    for key in ["tools", "prompt_cache_key"] {
+        assert_eq!(opening.get(key), next.get(key), "{key}");
+    }
+    let sent = opening["messages"].as_array().unwrap();
+    let followup = next["messages"].as_array().unwrap();
+    assert!(followup.len() > sent.len());
+    assert!(followup.starts_with(sent));
+    assert!(
+        opening["messages"]
+            .to_string()
+            .contains("Use the current executor only")
+    );
+    assert!(
+        opening["messages"]
+            .to_string()
+            .contains("First executor question")
+    );
+    assert!(
+        other["messages"]
+            .to_string()
+            .contains("Sibling private question")
+    );
+    assert!(
+        !other["messages"]
+            .to_string()
+            .contains("First executor question")
+    );
+    let text = next["messages"].to_string();
+    for expected in [
+        "First executor question",
+        "Acknowledged",
+        "Follow-up executor question",
+    ] {
+        assert_eq!(text.matches(expected).count(), 1);
+    }
+    assert!(!text.contains("Sibling private question"));
 }
 
 #[compio::test]

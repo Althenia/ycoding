@@ -10,7 +10,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use ycoding_client::{Client, Scope};
+use ycoding_client::{Client, Scope, transcript::Place};
 
 const STASH_LIMIT: usize = 50;
 const DROP: Color = Color::Rgb {
@@ -125,7 +125,7 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
         Command::LastMessage => {
             hold(app);
             jumped(app);
-            app.transcript.anchor = None;
+            app.transcript.return_to_latest();
             app.navigation.aligned = None;
             app.navigation.paging = None;
             Next::None
@@ -232,26 +232,38 @@ fn save(app: &mut App, key: &str, value: Value) {
 fn first(app: &mut App) -> Next {
     app.navigation.aligned = None;
     if app.transcript.before.is_some() {
+        if app.transcript.bounded {
+            app.navigation.paging = None;
+            app.transcript.want(Place::Oldest);
+            return Next::None;
+        }
         app.navigation.paging = Some(Jump::First);
         return Next::Older;
     }
     app.navigation.paging = None;
+    to_first(app);
+    Next::None
+}
+
+pub(crate) fn to_first(app: &mut App) {
     let Some(id) = app
         .transcript
         .messages
         .first()
         .and_then(|item| field(item, "id"))
     else {
-        return Next::None;
+        return;
     };
     app.transcript.anchor = Some(Anchor {
         id: id.to_owned(),
         line: 0,
     });
-    Next::None
 }
 
 fn last_user(app: &mut App) -> Next {
+    if app.transcript.away() {
+        app.transcript.return_to_latest();
+    }
     let found = app.transcript.messages.iter().rev().find_map(|message| {
         (field(message, "type") == Some("user")
             && message["text"]
@@ -294,6 +306,7 @@ pub(crate) fn paged(app: &mut App, loaded: bool) -> bool {
 }
 
 pub(crate) fn scrolled(app: &mut App) {
+    app.transcript.cancel_jump();
     app.navigation.aligned = None;
     app.navigation.paging = None;
 }

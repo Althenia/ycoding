@@ -549,6 +549,13 @@ describe("Atelier top bar and switcher", () => {
 })
 
 describe("tonal status strips", () => {
+  test("offers to try again beside the reason when a Session list could not be read", async () => {
+    const source = await shell()
+    const notices = source.slice(source.indexOf("function Notices()"), source.indexOf("function RemoteConnection()"))
+    expect(notices).toContain('<Show when={state().carouselStatus === "error"}>')
+    expect(notices).toContain("onClick={remote.store.refreshSessions}>Try again</button>")
+  })
+
   test("presents notice and consent strips without rules or inline bars", async () => {
     const [css, shared] = await Promise.all([readStylesheet("remote.css"), readStylesheet("base.css")])
     for (const strip of [declared(css, ".telemetry-consent"), declared(shared, ".notice-strip")]) {

@@ -594,7 +594,7 @@ async fn provider_http_traces_exclude_credentials_urls_and_payloads() {
     }
     assert!(text.contains("method=\"POST\""));
     assert!(text.contains("status=200"));
-    assert!(text.contains("kind=\"ECONNREFUSED\""));
+    assert!(text.contains("kind=\"ECONNREFUSED\""), "{text}");
     for marker in [
         "trace-credential-marker",
         "trace-query-marker",

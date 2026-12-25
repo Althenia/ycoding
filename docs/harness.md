@@ -76,7 +76,7 @@ A lesson is text that Cue & Recall may add after a tool result. It grants no too
 | Command | Result |
 | --- | --- |
 | `ycoding-runtime harness status` | For every repository store: lessons by state, delivered and withheld matches with returned failures, reflection requests and estimated tokens sent, last save and last error. |
-| `ycoding-runtime harness restore` | Copies the archived lesson files back to `experience/` without overwriting anything. |
+| `ycoding-runtime harness restore` | Copies the archived lesson files back to `experience/`, creating each one only where nothing is and never through a link. It counts the lesson files it copied and lists the paths already there (a file, a folder or a link, also a broken one), which it leaves as they are. Each file is first written into a private folder and linked into place, so no partial file takes a lesson's name. A file counts only when the path resolves to it after linking; otherwise it is listed as not restored with its reason, and what is there is left alone. The archive is not changed. |
 | `ycoding-runtime harness report <paired-json-file>` | Compares locally recorded or synthetic task pairs. |
 | `ycoding-runtime harness validate\|adopt\|rollback` | Reviewed canonical-resource changes, on Linux. |
 | `ycoding-runtime harness plugin-init <identity> <binary>` | Confined Rust plugin initialization, on Linux. |

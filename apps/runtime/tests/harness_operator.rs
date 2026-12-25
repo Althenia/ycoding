@@ -109,8 +109,11 @@ fn unknown_harness_words_and_extra_words_are_refused() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn status_writes_nothing_and_restore_keeps_existing_files() {
+    use std::os::unix::fs::symlink;
+
     let home = std::env::temp_dir().join(format!("ycoding-harness-readonly-{}", now_ms()));
     let harness = home.join(".ycoding/data/repositories/repo_fixture/harness");
     let lessons = "repository/repo_fixture/experiences";
@@ -123,7 +126,23 @@ fn status_writes_nothing_and_restore_keeps_existing_files() {
     fs::write(archive.join("one.md"), "archived one").unwrap();
     fs::write(archive.join("two.md"), "archived two").unwrap();
     fs::write(current.join("one.md"), "kept").unwrap();
+    for name in ["folder.md", "dangling.md", "linked.md"] {
+        fs::write(archive.join(name), name).unwrap();
+    }
+    let outside = home.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(current.join("folder.md")).unwrap();
+    symlink(outside.join("absent"), current.join("dangling.md")).unwrap();
+    fs::write(outside.join("linked"), "outside").unwrap();
+    symlink(outside.join("linked"), current.join("linked.md")).unwrap();
+    let other = "repository/repo_linked/experiences";
+    let archived_other = harness.join("experience-archive").join(other);
+    fs::create_dir_all(&archived_other).unwrap();
+    fs::write(archived_other.join("behind.md"), "behind a link").unwrap();
+    let linked_folder = harness.join("experience/repository/repo_linked");
+    symlink(&outside, &linked_folder).unwrap();
     fs::write(&legacy, "legacy").unwrap();
+    let archived = tree(&harness.join("experience-archive"));
     let run = |action: &str| {
         let result = Command::new(env!("CARGO_BIN_EXE_ycoding-runtime"))
             .args(["harness", action])
@@ -137,16 +156,58 @@ fn status_writes_nothing_and_restore_keeps_existing_files() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+        String::from_utf8(result.stdout).unwrap()
     };
-    let before = tree(&home);
+    fs::remove_file(current.join("dangling.md")).unwrap();
+    fs::remove_file(&linked_folder).unwrap();
+    let emulator = home.join(".cache/rosetta");
+    fs::create_dir_all(&emulator).unwrap();
+    let written = || {
+        tree(&home)
+            .into_iter()
+            .filter(|(path, _)| path == &emulator || !path.starts_with(&emulator))
+            .collect::<Vec<_>>()
+    };
+    let before = written();
     run("status");
-    assert_eq!(tree(&home), before, "status must write nothing");
-    run("restore");
+    assert_eq!(written(), before, "status must write nothing");
+    symlink(outside.join("absent"), current.join("dangling.md")).unwrap();
+    symlink(&outside, &linked_folder).unwrap();
+    let kept = [
+        current.join("dangling.md"),
+        current.join("folder.md"),
+        current.join("linked.md"),
+        current.join("one.md"),
+        linked_folder.clone(),
+    ];
+    let listed = |output: &str| {
+        for path in &kept {
+            assert!(
+                output.contains(&format!("\n  {}", path.display())),
+                "{path:?}: {output}"
+            );
+        }
+    };
+    let first = run("restore");
+    assert!(first.contains("1 earlier lesson files restored"), "{first}");
+    assert!(first.contains("5 paths already there"), "{first}");
+    listed(&first);
     assert_eq!(fs::read_to_string(current.join("one.md")).unwrap(), "kept");
     assert_eq!(
         fs::read_to_string(current.join("two.md")).unwrap(),
         "archived two"
     );
+    assert!(!outside.join("absent").exists());
+    assert_eq!(
+        fs::read_to_string(outside.join("linked")).unwrap(),
+        "outside"
+    );
+    assert!(!outside.join("experiences").exists());
+    let second = run("restore");
+    assert!(!second.contains("lesson files restored"), "{second}");
+    assert!(second.contains("6 paths already there"), "{second}");
+    listed(&second);
+    assert_eq!(tree(&harness.join("experience-archive")), archived);
     assert_eq!(fs::read_to_string(&legacy).unwrap(), "legacy");
     fs::remove_dir_all(home).unwrap();
 }

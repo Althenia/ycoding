@@ -3,6 +3,7 @@ import { CustomSelect } from "../../ui/custom-select"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { LoadingPlaceholder } from "./loading"
+import { SwitchControl } from "./switch-control"
 import type { AtelierView } from "./atelier-view"
 import { updateWorkspaceDisplay, workspaceDisplay, type WorkspaceDisplay } from "./workspace-display"
 import {
@@ -18,6 +19,7 @@ import {
   type RecoveryInput,
 } from "./component-states-model"
 import { SCREEN_GROUPS } from "./screen-index-model"
+import { suiteEntryIcon } from "./screen-index"
 import "./component-states.css"
 
 export type ComponentStatePanelProps = {
@@ -246,7 +248,7 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
             type="search"
             class="input component-state__search"
             aria-label="Filter component pages"
-            placeholder="Filter pages…"
+            placeholder="Find a page"
             value={navQuery()}
             onInput={(event) => setNavQuery(event.currentTarget.value)}
           />
@@ -264,6 +266,7 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
                       aria-current={item.number === props.screen ? "page" : undefined}
                       onClick={() => props.onSelectScreen(item.number)}
                     >
+                      <Icon name={suiteEntryIcon(item.number, "layers")} size={16} />
                       {item.name}
                     </button>
                   )}
@@ -412,7 +415,7 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
             </label>
             <div class="component-state__switch-row">
               <span>Save changes automatically</span>
-              <button type="button" class="button button--secondary" role="switch" aria-checked={autoSave()} onClick={() => setAutoSave(!autoSave())}>{autoSave() ? "On" : "Off"}</button>
+              <SwitchControl label="Auto-save drafts" checked={autoSave()} onToggle={() => setAutoSave(!autoSave())} />
             </div>
           </div>
           <div class="component-state__seg" role="group" aria-label="Workspace view tabs">

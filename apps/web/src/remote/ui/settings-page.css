@@ -75,7 +75,7 @@
 .preferences__rail input { flex: 1; min-inline-size: 0; padding: 0; background: transparent; border: 0; font-size: 14px; line-height: 1.45; color: var(--pref-ink); }
 .preferences__rail input:focus-visible { outline: none; }
 .preferences kbd { font: 13px var(--yc-font-mono); padding: 2px 6px; background: var(--pref-field); color: var(--pref-soft); border: 1px solid var(--pref-rule); border-radius: 6px; }
-.preferences__rail nav { flex: 1; overflow: auto; scrollbar-width: thin; padding: 2px 5px 12px; margin-inline: -5px; }
+.preferences__rail nav { flex: 1; overflow: auto; padding: 2px 5px 12px; margin-inline: -5px; }
 .preferences__rail h3 { margin: 14px 12px 6px; text-transform: uppercase; letter-spacing: .095em; color: var(--pref-soft); font: 500 12px/1.4 var(--yc-font-mono); }
 .preferences__rail h3:first-child { margin-block-start: 4px; }
 .preferences__rail button, .preferences__link, .preferences__back, .preferences__origin, .preferences__reset, .preferences__choices button { display: flex; align-items: center; text-align: start; color: var(--pref-soft); border: none; border-radius: 10px; background: transparent; font: 470 15px/1.35 var(--yc-font-sans); gap: 12px; padding: 0 12px; min-block-size: 38px; margin-block-end: 2px; inline-size: 100%; }
@@ -125,12 +125,12 @@
   font: 430 13px/1.4 var(--yc-font-sans);
 }
 .preferences__body { min-block-size: 0; padding: clamp(30px, 4vw, 58px) clamp(32px, 6.5vw, 121px) 65px; }
-.preferences:not(.suite-page) > .preferences__body { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-gutter: stable; }
+.preferences:not(.suite-page) > .preferences__body { overflow: auto; overscroll-behavior: contain; }
 .preferences__inner { max-inline-size: 865px; margin-inline: auto; }
 .preferences__heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-block-end: 30px; }
 .preferences__title { min-inline-size: 0; }
-.preferences__title .mg-kicker + h1 { margin-block-start: 8px; }
 .preferences__inner h1 { margin: 0; font: 530 clamp(27px, 2.4vw, 34px)/1.2 var(--yc-font-sans); letter-spacing: -.04em; }
+.preferences__title > * + h1 { margin-block-start: 8px; }
 .preferences__reset { flex: none; inline-size: auto; min-block-size: 36px; margin: 0; margin-inline-end: -6px; padding: 8px 11px; gap: 7px; font: 510 14px/1.35 var(--yc-font-sans); color: var(--pref-soft); white-space: nowrap; }
 .preferences__group { margin: 30px 0 4px; }
 .preferences__inner .settings > .preferences__group:first-child { margin-block-start: 0; }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { RemoteLimits, isRemoteLatencySample, type RemoteNoticeFrame } from "@ycoding-ai/remote"
-import { canReplyToRequest, contextWindowDisplay, hasCompactionCheckpoint, sessionExecutionLabel, visibleTranscriptMessages } from "../src/remote/projection"
+import { canReplyToRequest, contextWindowDisplay, sessionExecutionLabel, visibleTranscriptMessages } from "../src/remote/projection"
 import { createRemoteHttp } from "../src/remote/http"
 import { latestPromptProcessing, pendingTrayItems, promptReceipt } from "../src/remote/view-model"
 import { createRemoteStore, readSessionInfo, type RemoteStore } from "../src/remote/store"
@@ -635,14 +635,19 @@ describe("remote store integration", () => {
     } finally { await test.stop() }
   })
 
-  test("loads exactly through the completed checkpoint and never requests the cursor before it", async () => {
+  test("pages through completed, running and pruned compactions to the first message without showing any of them", async () => {
     const metrics = { excludedMessages: 5, excludedParts: 0, inputTokens: 1_000, retainedTokens: 400 }
+    const user = (id: string, created: number) => ({ id, type: "user", text: id, time: { created } })
     const pages: Record<string, { readonly before?: string; readonly messages: readonly unknown[] }> = {
-      newest: { before: "middle", messages: [{ id: "msg_after", type: "user", text: "after", time: { created: 9 } }] },
-      middle: { before: "checkpoint", messages: [{ id: "msg_middle", type: "user", text: "middle", time: { created: 8 } }] },
-      checkpoint: { before: "covered", messages: [
-        { id: "msg_complete", type: "compaction", jobID: "cmp_done", trigger: "manual", status: "completed", revision: 1, boundary: { messageID: "msg_covered", seq: 2 }, metrics, time: { created: 3 } },
-        { id: "msg_retained", type: "user", text: "retained", time: { created: 4 } },
+      newest: { before: "middle", messages: [{ id: "msg_running", type: "compaction", jobID: "cmp_new", trigger: "manual", status: "running", time: { created: 8 } }, user("msg_after", 9)] },
+      middle: { before: "covered", messages: [
+        user("msg_middle", 4),
+        { id: "msg_complete", type: "compaction", jobID: "cmp_done", trigger: "manual", status: "completed", revision: 1, boundary: { messageID: "msg_covered", seq: 2 }, metrics, time: { created: 5 } },
+        user("msg_retained", 6),
+      ] },
+      covered: { messages: [
+        { id: "msg_compaction_abc", type: "synthetic", text: "<conversation-checkpoint>summary</conversation-checkpoint>", description: "Compaction checkpoint", metadata: { compactionCheckpoint: { manifestDigest: "abc", through: 4 } }, time: { created: 1 } },
+        user("msg_first", 2), user("msg_covered", 3),
       ] },
     }
     const test = await harness({ handler: (request) => request.operation === "session.snapshot"
@@ -652,53 +657,18 @@ describe("remote store integration", () => {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
       await test.store.selectSession("ses_a")
+      expect(test.store.state().history?.before).toBe("middle")
       await test.store.loadOlderMessages()
+      expect(test.store.state().history?.before).toBe("covered")
       await test.store.loadOlderMessages()
       expect(test.store.state().history?.before).toBeUndefined()
-      expect(visibleTranscriptMessages(test.store.state().view?.messages ?? []).map((message) => message.id)).toEqual(["msg_complete", "msg_retained", "msg_middle", "msg_after"])
-      await test.store.loadOlderMessages()
-      expect(test.relay.requests.filter((request) => request.operation === "session.snapshot").map((request) => request.input?.before)).toEqual([undefined, "middle", "checkpoint"])
+      expect(visibleTranscriptMessages(test.store.state().view?.messages ?? []).map((message) => message.id)).toEqual(["msg_first", "msg_covered", "msg_middle", "msg_retained", "msg_after"])
+      expect(test.relay.requests.filter((request) => request.operation === "session.snapshot").map((request) => request.input?.before)).toEqual([undefined, "middle", "covered"])
+      expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list")).toHaveLength(0)
     } finally { await test.stop() }
   })
 
-  test("a pruned oldest page starting with the checkpoint summary hides it and requests nothing earlier", async () => {
-    const test = await harness({ handler: (request) => request.operation === "session.snapshot"
-      ? { ok: true, value: { sourceEpoch: "fixture-epoch", session: { id: request.sessionID }, watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 10 }, before: "pruned", messages: [
-        { id: "msg_compaction_abc", type: "synthetic", text: "<conversation-checkpoint>summary</conversation-checkpoint>", description: "Compaction checkpoint", metadata: { compactionCheckpoint: { manifestDigest: "abc", through: 4 } }, time: { created: 1 } },
-        { id: "msg_after", type: "user", text: "after", time: { created: 5 } },
-      ] } }
-      : "default" })
-    try {
-      await test.store.load()
-      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
-      await test.store.selectSession("ses_a")
-      expect(test.store.state().history?.before).toBeUndefined()
-      await test.store.loadOlderMessages()
-      expect(visibleTranscriptMessages(test.store.state().view?.messages ?? []).map((message) => message.id)).toEqual(["msg_after"])
-      expect(hasCompactionCheckpoint(test.store.state().view?.messages ?? [])).toBe(true)
-      expect(test.relay.requests.filter((request) => request.operation === "session.snapshot")).toHaveLength(1)
-    } finally { await test.stop() }
-  })
-
-  test("does not page beyond an initial checkpoint, including when a newer compaction is running", async () => {
-    const test = await harness({ handler: (request) => request.operation === "session.snapshot"
-      ? { ok: true, value: { sourceEpoch: "epoch_1", session: { id: request.sessionID }, watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 10 }, before: "covered", messages: [
-        { id: "msg_complete", type: "compaction", jobID: "cmp_done", trigger: "manual", status: "completed", revision: 1, boundary: { messageID: "msg_covered", seq: 2 }, metrics: { excludedMessages: 2, excludedParts: 0, inputTokens: 100, retainedTokens: 40 }, time: { created: 3 } },
-        { id: "msg_running", type: "compaction", jobID: "cmp_new", trigger: "manual", status: "running", time: { created: 4 } },
-      ] } }
-      : "default" })
-    try {
-      await test.store.load()
-      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
-      await test.store.selectSession("ses_a")
-      await test.store.loadOlderMessages()
-      expect(test.store.state().history?.before).toBeUndefined()
-      expect(visibleTranscriptMessages(test.store.state().view?.messages ?? []).map((message) => message.id)).toEqual(["msg_running"])
-      expect(test.relay.requests.filter((request) => request.operation === "session.snapshot")).toHaveLength(1)
-    } finally { await test.stop() }
-  })
-
-  test("continues paging without a completed checkpoint for pending, running and failed compactions", async () => {
+  test("continues paging for pending, running and failed compactions", async () => {
     const statuses = ["pending", "running", "failed"] as const
     for (const status of statuses) {
       const test = await harness({ handler: (request) => request.operation === "session.snapshot"
@@ -898,7 +868,7 @@ describe("remote store integration", () => {
     }
   })
 
-  test("reads complete compaction totals only for a selected Session with a compaction row", async () => {
+  test("reads complete compaction totals only when diagnostics ask for them", async () => {
     const metrics = { excludedMessages: 4, excludedParts: 0, inputTokens: 1_000, retainedTokens: 400 }
     const test = await harness({
       messages: { ses_a: [
@@ -918,13 +888,17 @@ describe("remote store integration", () => {
       await test.store.selectSession("ses_b")
       expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list")).toHaveLength(0)
       await test.store.selectSession("ses_a")
-      await test.runUntil(() => test.store.state().view?.compactionHistory?.totalSavedTokens === 900)
+      await test.flush()
+      expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list")).toHaveLength(0)
+      await test.store.loadCompactions()
+      await test.store.loadCompactions()
+      expect(test.store.state().view?.compactionHistory?.totalSavedTokens).toBe(900)
       expect(test.store.state().view?.compactionHistory?.completedCount).toBe(2)
       expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list").map((request) => request.sessionID)).toEqual(["ses_a"])
     } finally { await test.stop() }
   })
 
-  test("shows a live compaction and falls back silently when an older connector cannot list history", async () => {
+  test("records a live compaction and falls back silently when an older connector cannot list history", async () => {
     const test = await harness({ handler: (request) => request.operation === "session.compaction.list"
       ? { ok: false, code: "unknown_operation", message: "Update device" } : "default" })
     try {
@@ -934,43 +908,47 @@ describe("remote store integration", () => {
       expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list")).toHaveLength(0)
       test.relay.pushEvent("ses_a", { type: "session.compaction.started", data: { sessionID: "ses_a", jobID: "cmp_live" }, created: 10 })
       await test.runUntil(() => test.store.state().view?.messages.some((message) => message.kind === "compaction" && message.status === "running") ?? false)
-      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.compaction.list"))
+      expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list")).toHaveLength(0)
+      await test.store.loadCompactions()
+      expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list")).toHaveLength(1)
       expect(test.store.state().view?.compactionHistory).toBeUndefined()
       expect(test.store.state().view?.messages.find((message) => message.kind === "compaction")).toMatchObject({ jobID: "cmp_live", status: "running" })
       expect(test.store.state().notice).toBeUndefined()
     } finally { await test.stop() }
   })
 
-  test("keeps a started v5 compaction visible when another job is admitted", async () => {
+  test("keeps a started v5 compaction recorded when another job is admitted and shows none in the chat", async () => {
     const test = await harness()
     try {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
       await test.store.selectSession("ses_a")
-      const rows = () => visibleTranscriptMessages(test.store.state().view?.messages ?? []).filter((message) => message.kind === "compaction")
+      const current = () => (test.store.state().view?.messages ?? []).filter((message) => message.kind === "compaction")
+      const shown = () => visibleTranscriptMessages(test.store.state().view?.messages ?? []).filter((message) => message.kind === "compaction")
       const push = (type: string, seq: number, data: Record<string, unknown>) => test.relay.pushEvent("ses_a", {
         type: `session.compaction.${type}`, durable: { aggregateID: "ses_a", seq, version: 2 }, data,
       })
       push("admitted", 1, { jobID: "cmp_live", pressure: { estimatedInputTokens: 810, safeInputTokens: 950 } })
       await test.runUntil(() => test.store.state().view?.watermark === 1)
-      expect(rows()).toEqual([])
+      expect(current()).toMatchObject([{ jobID: "cmp_live", status: "pending" }])
       push("started", 2, { jobID: "cmp_live" })
       await test.runUntil(() => test.store.state().view?.watermark === 2)
-      expect(rows()).toMatchObject([{ jobID: "cmp_live", status: "running" }])
+      expect(current()).toMatchObject([{ jobID: "cmp_live", status: "running" }])
       push("admitted", 3, { jobID: "cmp_next", pressure: { estimatedInputTokens: 800, safeInputTokens: 950 } })
       await test.runUntil(() => test.store.state().view?.watermark === 3)
-      expect(rows()).toMatchObject([{ jobID: "cmp_live", status: "running" }])
+      expect(current()).toMatchObject([{ jobID: "cmp_live", status: "running" }, { jobID: "cmp_next", status: "pending" }])
       push("ended", 4, { jobID: "cmp_live", revision: 1, boundary: { messageID: "msg_before", seq: 1 },
         metrics: { excludedMessages: 2, excludedParts: 0, inputTokens: 810, retainedTokens: 260 } })
       await test.runUntil(() => test.store.state().view?.watermark === 4)
-      expect(rows()).toMatchObject([{ jobID: "cmp_live", status: "completed" }])
+      expect(current()).toMatchObject([{ jobID: "cmp_live", status: "completed" }, { jobID: "cmp_next", status: "pending" }])
       push("started", 5, { jobID: "cmp_next" })
       await test.runUntil(() => test.store.state().view?.watermark === 5)
-      expect(rows()).toMatchObject([{ jobID: "cmp_next", status: "running" }])
+      expect(current()).toMatchObject([{ jobID: "cmp_live", status: "completed" }, { jobID: "cmp_next", status: "running" }])
       push("admitted", 6, { jobID: "cmp_superseded" })
       push("failed", 7, { jobID: "cmp_superseded", code: "superseded", error: { type: "compaction.failed", message: "Superseded" } })
       await test.runUntil(() => test.store.state().view?.watermark === 7)
-      expect(rows()).toMatchObject([{ jobID: "cmp_next", status: "running" }])
+      expect(current()).toMatchObject([{ jobID: "cmp_live", status: "completed" }, { jobID: "cmp_next", status: "running" }, { jobID: "cmp_superseded", status: "failed" }])
+      expect(shown()).toEqual([])
     } finally { await test.stop() }
   })
 
@@ -1029,11 +1007,84 @@ describe("remote store integration", () => {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
       await test.store.selectSession("ses_a")
-      await test.runUntil(() => test.store.state().view?.compactionHistory?.data.length === 1)
+      await test.store.loadCompactions()
+      expect(test.store.state().view?.compactionHistory?.data).toHaveLength(1)
       for (let index = 0; index < 2; index++) test.relay.pushEvent("ses_a", { type: "session.compaction.ended", data: { sessionID: "ses_a", jobID: "cmp_live", revision: 1, metrics, boundary: { messageID: "msg_before", seq: 1 } }, created: 3 })
       await test.runUntil(() => test.store.state().view?.compactionHistory?.completedCount === 1)
       expect(test.store.state().view?.compactionHistory?.totalSavedTokens).toBe(600)
       expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list")).toHaveLength(1)
+    } finally { await test.stop() }
+  })
+
+  test("reaches every compaction page by page and back, keeps receiving new ones and recovers from a failed or outdated page", async () => {
+    const metrics = { excludedMessages: 1, excludedParts: 0, inputTokens: 100, retainedTokens: 40 }
+    const recorded = Array.from({ length: 2_350 }, (_, index) => `cmp_${index}`)
+    const answer = (before: string | undefined) => {
+      const end = before === undefined ? recorded.length : Number(before)
+      const start = Math.max(0, end - 100)
+      return { ok: true as const, value: { data: recorded.slice(start, end).map((jobID) => ({ jobID, trigger: "consider", status: "completed", metrics, created: 5 })),
+        truncated: start > 0, completedBefore: recorded.length - (end - start), completedCount: recorded.length, totalSavedTokens: 60 * recorded.length, ...(start === 0 ? {} : { older: `${start}` }) } }
+    }
+    const refusals: Extract<RelayHandlerOutcome, { ok: false }>[] = []
+    const test = await harness({ handler: (request) => {
+      if (request.operation !== "session.compaction.list") return "default"
+      const refused = refusals.shift()
+      if (refused !== undefined) return refused
+      const before = request.input === undefined ? undefined : Reflect.get(request.input, "before")
+      return answer(typeof before === "string" ? before : undefined)
+    } })
+    const newest = () => test.store.state().view?.compactionHistory
+    const browse = () => test.store.state().view?.compactionBrowse
+    const shown = () => (browse()?.page ?? newest())?.data.map((item) => item.jobID) ?? []
+    const finish = (jobID: string) => {
+      recorded.push(jobID)
+      test.relay.pushEvent("ses_a", { type: "session.compaction.ended", data: { sessionID: "ses_a", jobID, revision: 1, metrics, boundary: { messageID: "msg_before", seq: 1 } }, created: 9 })
+    }
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
+      await test.store.selectSession("ses_a")
+      await test.store.loadCompactions()
+
+      const firsts = [shown()[0]]
+      const seen = new Set(shown())
+      while ((browse()?.page ?? newest())?.older !== undefined) {
+        await test.store.stepCompactions("older")
+        expect(shown().length).toBeLessThanOrEqual(100)
+        expect(newest()?.data).toHaveLength(100)
+        shown().forEach((jobID) => seen.add(jobID))
+        firsts.push(shown()[0])
+      }
+      expect([...seen].sort()).toEqual([...recorded].sort())
+      finish("cmp_live_1")
+      finish("cmp_live_2")
+      await test.runUntil(() => newest()?.completedCount === 2_352)
+      expect(shown()[0]).toBe("cmp_0")
+      firsts.pop()
+      while (firsts.length > 1) {
+        await test.store.stepCompactions("newer")
+        expect(shown()[0]).toBe(firsts.pop())
+      }
+      await test.store.stepCompactions("newer")
+      expect(browse()).toBeUndefined()
+      expect(shown()).toEqual(recorded.slice(-100))
+
+      await test.store.stepCompactions("older")
+      expect(shown()).toEqual(recorded.slice(-200, -100))
+
+      refusals.push({ ok: false, code: "internal_error", message: "Busy" })
+      await test.store.stepCompactions("older")
+      expect(browse()).toMatchObject({ read: "failed", retry: "older" })
+      expect(shown()).toEqual(recorded.slice(-200, -100))
+      await Promise.all([test.store.stepCompactions("older"), test.store.stepCompactions("older")])
+      expect(shown()).toEqual(recorded.slice(-300, -200))
+
+      refusals.push({ ok: false, code: "invalid_message", message: "Compaction history cursor is invalid" }, { ok: false, code: "internal_error", message: "Busy" })
+      await test.store.stepCompactions("older")
+      expect(browse()).toEqual({ places: [], read: "failed", retry: "older" })
+      await test.store.stepCompactions("older")
+      expect(browse()?.read).toBeUndefined()
+      expect(shown()).toEqual(recorded.slice(-200, -100))
     } finally { await test.stop() }
   })
 
@@ -1050,10 +1101,11 @@ describe("remote store integration", () => {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
       await test.store.selectSession("ses_a")
+      const reading = test.store.loadCompactions()
       await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.compaction.list"))
       await test.store.selectSession("ses_b")
       release()
-      await test.flush()
+      await reading
       expect(test.store.state().view?.id).toBe("ses_b")
       expect(test.store.state().view?.compactionHistory).toBeUndefined()
     } finally { release(); await test.stop() }
@@ -4964,7 +5016,7 @@ describe("prompt receipt after missed execution events", () => {
     const test = await harness({
       handler: (request) => request.operation === "session.interaction.status"
         ? { ok: true, value: { data: { state: "active", platform: "chrome", generation, label: "Docs tab" } } }
-        : "default",
+        : request.operation === "session.interaction.detail" ? { ok: true, value: { data: { generation } } } : "default",
     })
     try {
       await test.store.load()

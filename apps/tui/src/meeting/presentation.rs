@@ -1,4 +1,4 @@
-use super::{Item, MODES, Op, Screen, State, TranscriptView, label};
+use super::{Edit, Item, MODES, Op, Screen, State, TranscriptView, label};
 use crate::{
     chrome::{ERROR, INFO, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::{self, CompactOption, CompactPanel, PANEL, Panel, row, style},
@@ -11,9 +11,20 @@ use crate::{
 pub(super) fn items(state: &State) -> Vec<Item> {
     use Item::*;
     if state.room["meeting_id"].is_null() {
-        return vec![Start, Refresh, Join, Source, Mic, Recent];
+        let mut rows = vec![Start, Source, Mic, Join, Recent, Search, Refresh];
+        rows.extend((0..state.history.as_ref().map_or(0, Vec::len)).map(Past));
+        return rows;
     }
     let mut rows = vec![Chat, Transcript, Notes];
+    if state.capture() {
+        if state.phase() == "ready" || state.active() {
+            rows.extend([Pause, Leave]);
+        } else {
+            rows.push(Start);
+        }
+        rows.extend([Ask, Activity, Refresh]);
+        return rows;
+    }
     if state.phase() == "ready" {
         rows.push(Leave);
     } else if state.active() {
@@ -26,6 +37,340 @@ pub(super) fn items(state: &State) -> Vec<Item> {
         rows.push(Join);
     }
     rows
+}
+
+pub(crate) fn full_home(size: (usize, usize)) -> bool {
+    size.0 >= 40 && size.1 >= 14
+}
+
+fn ribbon(width: usize, rows: usize, tick: usize) -> Vec<String> {
+    let mut dots = vec![vec![0u8; width]; rows];
+    let bits = [[1, 2, 4, 64], [8, 16, 32, 128]];
+    let phase = (tick % 64) as f64 * std::f64::consts::TAU / 64.;
+    for col in 0..width * 2 {
+        let x = col as f64 / (2 * width) as f64;
+        let envelope = (std::f64::consts::PI * x).sin().powi(2);
+        for strand in 0..9 {
+            let offset = (strand as f64 - 4.) / 4.;
+            let wave = (x * 15. + phase + offset * 1.7).sin() * 0.7
+                + (x * 22. - phase + offset).cos() * 0.3;
+            let y = ((1. + wave * envelope) * (rows * 4 - 1) as f64 * 0.5) as usize;
+            dots[y / 4][col / 2] |= bits[col % 2][y % 4];
+        }
+    }
+    dots.into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|mask| {
+                    if mask == 0 {
+                        ' '
+                    } else {
+                        char::from_u32(0x2800 + u32::from(mask)).unwrap()
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+struct Home {
+    panel: Panel,
+    hits: Vec<(usize, std::ops::Range<usize>, Item)>,
+    selected: Item,
+}
+
+impl Home {
+    fn center(&mut self, y: usize, text: &str, ink: Color, bold: bool) {
+        let width = self.panel.width;
+        let text = trim_cells(text, width.saturating_sub(2));
+        let x = (width - cell_width(&text)) / 2;
+        self.panel.lines[y] = row(width, vec![(x, text, style(ink, PANEL, bold))]);
+    }
+
+    fn actions(&mut self, y: usize, entries: &[(Item, &str)], gap: usize) {
+        let width = self.panel.width;
+        let used = entries
+            .iter()
+            .map(|(_, text)| cell_width(text) + 2)
+            .sum::<usize>()
+            + (entries.len() - 1) * gap;
+        let mut x = width.saturating_sub(used) / 2;
+        let cells = entries
+            .iter()
+            .map(|(item, text)| {
+                let selected = self.selected == *item;
+                let mark = if selected { "▌" } else { " " };
+                let end = x + cell_width(text) + 2;
+                self.hits.push((y, x..end, *item));
+                let ink = if selected { SUCCESS } else { TEXT };
+                let cell = (
+                    x,
+                    format!("{mark} {text}"),
+                    style(
+                        ink,
+                        if selected { dialog::SELECTED } else { PANEL },
+                        selected,
+                    ),
+                );
+                x = end + gap;
+                cell
+            })
+            .collect();
+        self.panel.lines[y] = row(width, cells);
+    }
+}
+
+fn home(app: &App, size: (usize, usize)) -> Home {
+    use Item::*;
+    let state = &app.meeting;
+    let (x, y, width, height) = dialog::page_geometry(size);
+    let choices = items(state);
+    let selected = choices.get(state.selected).copied().unwrap_or(Start);
+    let panel = Panel {
+        x,
+        y,
+        width,
+        lines: vec![row(width, vec![]); height],
+        cursor: None,
+    };
+    let mut page = Home {
+        panel,
+        hits: Vec::new(),
+        selected,
+    };
+    let roomy = height >= 26;
+    let pad = usize::from(roomy);
+    let waves = if roomy {
+        7
+    } else if height >= 17 {
+        4
+    } else {
+        1
+    };
+    let tick = if app.settings.animations() && !app.transcript.still {
+        crate::ink::step(app.presentation_time())
+    } else {
+        0
+    };
+    for (at, text) in ribbon(width.saturating_sub(4).min(76), waves, tick)
+        .into_iter()
+        .enumerate()
+    {
+        page.center(
+            at + pad,
+            &text,
+            if at * 2 < waves { INFO } else { SUCCESS },
+            false,
+        );
+    }
+    let mut at = waves + 2 * pad;
+    page.center(at, "New meeting", TEXT, true);
+    at += 1 + pad;
+    let (source, mic) = crate::controls::capture_defaults(app);
+    let source = if source == "system-audio" {
+        "System audio"
+    } else {
+        "Meet tab"
+    };
+    let mic = if mic { "Mic on" } else { "Mic off" };
+    let link = if width < 41 || width < 46 && source == "System audio" {
+        "Add link"
+    } else {
+        "Add Meet link"
+    };
+    page.actions(
+        at,
+        &[(Source, source), (Mic, mic), (Join, link)],
+        if width >= 54 { 5 } else { 1 },
+    );
+    at += 1 + pad;
+    let ready = app.capabilities.meeting_ready();
+    page.actions(
+        at,
+        &[(
+            Start,
+            if ready {
+                "Start recording"
+            } else {
+                "Start recording [disabled]"
+            },
+        )],
+        0,
+    );
+    at += 1 + pad;
+    page.center(at, &app.capabilities.meeting_short(), SUBDUED, false);
+    at += 1;
+    let message = if !ready {
+        app.capabilities.meeting_issue()
+    } else if !app.online {
+        "Offline · controls unavailable".into()
+    } else if state.feedback.is_some() || state.read_error.is_some() || state.writing() {
+        notice(app, selected)
+    } else {
+        "Audio starts only after you share the source.".into()
+    };
+    for text in terminal::wrap_words(&safe(&message), width.saturating_sub(4))
+        .into_iter()
+        .take(height.saturating_sub(at + 5 + 2 * pad))
+    {
+        page.center(at, &text, if ready { SUBDUED } else { WARNING }, false);
+        at += 1;
+    }
+    if !ready && at + 5 + 2 * pad < height {
+        let provider = app
+            .capabilities
+            .meeting_provider
+            .as_deref()
+            .unwrap_or("google");
+        page.center(
+            at,
+            &format!("Set meeting.enable and meeting.{provider}.profile in ycoding.json"),
+            SUBDUED,
+            false,
+        );
+        at += 1;
+    }
+    at += pad * 2;
+    let span = width.saturating_sub(2).min(92);
+    let left = (width - span) / 2;
+    let gap = (span.saturating_sub(35) / 2).max(1);
+    page.actions(
+        at,
+        &[
+            (Recent, "Recent meetings"),
+            (Search, "Search"),
+            (Refresh, "Refresh"),
+        ],
+        gap,
+    );
+    at += 1;
+    if state.searching {
+        let (rows, (col, _)) = state.search.view(span.saturating_sub(10), 1);
+        page.panel.lines[at] = row(
+            width,
+            vec![
+                (left, "Search: ".into(), style(INFO, PANEL, true)),
+                (
+                    left + 8,
+                    rows.into_iter().next().unwrap_or_default(),
+                    style(TEXT, PANEL, false),
+                ),
+            ],
+        );
+        page.panel.cursor = Some((x + left + 8 + col, y + at));
+        at += 1;
+    } else if !state.search.text().is_empty() {
+        page.center(
+            at,
+            &format!("Search: {}", safe(&state.search.text())),
+            INFO,
+            false,
+        );
+        at += 1;
+    }
+    let rows = state.history.as_deref().unwrap_or_default();
+    let notice = if let Some(error) = state.history_error.as_ref() {
+        Some(safe(error))
+    } else if state.pending == Some(Op::List) {
+        Some("Reading meetings…".into())
+    } else if rows.is_empty() && state.history.is_some() {
+        Some(
+            if state.search.text().is_empty() {
+                "No recent meetings"
+            } else {
+                "No matching meetings"
+            }
+            .into(),
+        )
+    } else {
+        None
+    };
+    if let Some(message) = notice {
+        page.center(at, &message, SUBDUED, false);
+    } else {
+        let step = if roomy { 3 } else { 1 };
+        let slots = height.saturating_sub(at + 1) / step;
+        let first = match selected {
+            Past(index) => (index + 1).saturating_sub(slots),
+            _ => 0,
+        };
+        for (i, item) in rows.iter().enumerate().skip(first).take(slots) {
+            if roomy {
+                page.panel.lines[at] = row(
+                    width,
+                    vec![(
+                        left,
+                        "─".repeat(span),
+                        style(crate::chrome::SEPARATOR, PANEL, false),
+                    )],
+                );
+                at += 1;
+            }
+            let title = safe(field(item, "title").unwrap_or("Untitled meeting"));
+            let date = field(item, "created_at")
+                .or_else(|| field(item, "updated_at"))
+                .map(|s| {
+                    safe(s)
+                        .chars()
+                        .take(if span < 56 { 10 } else { 16 })
+                        .collect::<String>()
+                        .replace('T', " ")
+                })
+                .unwrap_or_else(|| "—".into());
+            let elapsed = item["elapsed_ms"]
+                .as_u64()
+                .map(|ms| format!("{:02}:{:02}", ms / 60_000, ms / 1000 % 60))
+                .unwrap_or_else(|| "—".into());
+            let stamp = format!("{date}  {elapsed}  ›");
+            let is_selected = selected == Past(i);
+            let prefix = if is_selected {
+                "▌ "
+            } else if span > 54 {
+                "▂▅▇▃▅▂  "
+            } else {
+                "  "
+            };
+            let end = left + span;
+            let stamp_x = end.saturating_sub(cell_width(&stamp));
+            page.panel.lines[at] = row(
+                width,
+                vec![
+                    (left, prefix.into(), style(SUCCESS, PANEL, true)),
+                    (
+                        left + cell_width(prefix),
+                        trim_cells(
+                            &title,
+                            stamp_x.saturating_sub(left + cell_width(prefix) + 1),
+                        ),
+                        style(if is_selected { SUCCESS } else { TEXT }, PANEL, true),
+                    ),
+                    (stamp_x, stamp, style(SUBDUED, PANEL, false)),
+                ],
+            );
+            page.hits.push((at, left..end, Past(i)));
+            at += if roomy { 2 } else { 1 };
+        }
+    }
+    page.center(
+        height - 1,
+        if state.searching {
+            "Enter search · Esc clear"
+        } else {
+            "↑↓ select · Enter open · / search · Esc back"
+        },
+        SUBDUED,
+        false,
+    );
+    page
+}
+
+pub(super) fn home_hit(app: &App, size: (usize, usize), row: usize, col: usize) -> Option<Item> {
+    let home = home(app, size);
+    let x = col.checked_sub(home.panel.x)?;
+    let y = row.checked_sub(home.panel.y)?;
+    home.hits
+        .into_iter()
+        .find_map(|(at, range, item)| (at == y && range.contains(&x)).then_some(item))
 }
 
 pub(super) fn usable(size: (usize, usize)) -> bool {
@@ -68,14 +413,14 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
         Item::Start => {
             if app.capabilities.meeting_ready() {
                 (
-                    "Start meeting capture",
+                    "Start recording",
                     app.capabilities.meeting_short(),
                     SUCCESS,
                     None,
                 )
             } else {
                 (
-                    "Start meeting capture [disabled]",
+                    "Start recording [disabled]",
                     app.capabilities.meeting_short(),
                     WARNING,
                     Some(app.capabilities.meeting_issue()),
@@ -125,6 +470,7 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
             SUBDUED,
             None,
         ),
+        Item::Leave if state.capture() => ("Stop", "Keep recap".into(), ERROR, None),
         Item::Leave => ("Leave meeting", "Keep chat".into(), ERROR, None),
         Item::Refresh => ("Refresh", String::new(), SUBDUED, None),
         Item::Join => ("Join a Meet link", String::new(), INFO, None),
@@ -139,14 +485,30 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
             TEXT,
             None,
         ),
+        Item::Pause if state.capture() && state.is_disconnected() => {
+            ("Retry", "Capture interrupted".into(), WARNING, None)
+        }
         Item::Pause if state.paused() => ("Resume", "Paused".into(), WARNING, None),
+        Item::Pause if state.phase() == "ready" => (
+            "Pause",
+            "Press Start on the capture page".into(),
+            WARNING,
+            None,
+        ),
         Item::Pause => ("Pause", "Capturing".into(), TEXT, None),
-        Item::Ask => ("Ask about this meeting", "Private chat".into(), INFO, None),
+        Item::Ask => ("Ask about this meeting", "Read only".into(), INFO, None),
         Item::Recent => ("Recent meetings", "Recaps".into(), INFO, None),
+        Item::Search => ("Search", state.search.text(), INFO, None),
+        Item::Past(i) => (
+            field(&state.history.as_ref().unwrap()[i], "title").unwrap_or("Untitled meeting"),
+            String::new(),
+            TEXT,
+            None,
+        ),
     };
     let value = trim_cells(&safe(&value), width.saturating_sub(11 + cell_width(title)));
     CompactOption {
-        title: title.into(),
+        title: safe(title),
         description: None,
         value: (!value.is_empty()).then_some((value, ink)),
         detail,
@@ -232,8 +594,17 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
     {
         return document(app, size);
     }
+    if state.home() && full_home(size) {
+        return CompactPanel {
+            panel: home(app, size).panel,
+            options: Vec::new(),
+            close_row: 0,
+        };
+    }
     let title = if state.room["meeting_id"].is_null() {
         "New meeting".into()
+    } else if state.capture() {
+        format!("Meeting capture · {}", state.phase())
     } else {
         format!("Google Meet · {}", state.phase())
     };
@@ -258,6 +629,7 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
             format!("Set meeting.enable and meeting.{meeting_provider}.profile in ycoding.json")
         }
         Item::Activity => "Connection, playback and private work".to_owned(),
+        Item::Ask => "Read only · Add chat text on the capture page with consent".to_owned(),
         Item::Mute => "Mute stops playback, not capture · leave to stop capture".to_owned(),
         Item::Interrupt => "Stop playback · private work continues".to_owned(),
         Item::Mode => "Select to cycle · Listen and Private never speak".to_owned(),
@@ -267,6 +639,9 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         Item::Speak => "Review public text · never include secrets".to_owned(),
         Item::Join => "Uses your saved audio source and microphone".to_owned(),
         Item::Source | Item::Mic => "Saved on this machine for the next join".to_owned(),
+        Item::Pause if state.is_disconnected() && state.capture() => {
+            "Retry the same meeting, then share audio again".to_owned()
+        }
         Item::Pause => "Pause or resume capture".to_owned(),
         _ => "Private work stays in the Session".to_owned(),
     };
@@ -339,7 +714,7 @@ fn source_label(source: Option<&str>) -> Option<&'static str> {
 fn capture_label(room: &serde_json::Value) -> String {
     let source = match field(room, "source") {
         Some("meet-tab") => "Meet tab",
-        Some("system") => "System audio",
+        Some("system" | "system-audio") => "System audio",
         Some("microphone") => "Microphone",
         _ => "Source not reported",
     };
@@ -394,7 +769,7 @@ fn segment_channels<'a>(
     }
 }
 
-fn segment_meta_parts(segment: &serde_json::Value) -> Vec<String> {
+pub(super) fn segment_meta_parts(segment: &serde_json::Value) -> Vec<String> {
     let mut parts = Vec::new();
     if let Some(source) = source_label(field(segment, "source")) {
         parts.push(source.to_owned());
@@ -417,7 +792,7 @@ fn segment_meta_lines(segment: &serde_json::Value, width: usize) -> Vec<String> 
     let mut current = String::new();
     let mut used = 0;
     for part in segment_meta_parts(segment) {
-        let part_lines = terminal::wrap(&part, width);
+        let part_lines = terminal::wrap_words(&part, width);
         if part_lines.len() > 1 {
             if !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
@@ -447,6 +822,19 @@ fn segment_meta_lines(segment: &serde_json::Value, width: usize) -> Vec<String> 
     lines
 }
 
+fn paragraphs(text: &str, width: usize) -> Vec<String> {
+    text.split('\n')
+        .flat_map(|paragraph| {
+            let lines = terminal::wrap_words(paragraph, width);
+            if lines.is_empty() {
+                vec![String::new()]
+            } else {
+                lines
+            }
+        })
+        .collect()
+}
+
 pub(super) fn segment_lines(
     segment: &serde_json::Value,
     width: usize,
@@ -462,24 +850,24 @@ pub(super) fn segment_lines(
     let both = original.is_some() && translated.is_some();
     let orig_lines = original.map_or(0, |text| {
         if both {
-            terminal::wrap(&format!("Original · {text}"), width).len()
+            paragraphs(&format!("Original · {text}"), width).len()
         } else {
-            terminal::wrap(text, width).len()
+            paragraphs(text, width).len()
         }
     });
     let trans_lines = translated.map_or(0, |text| {
         if both {
-            terminal::wrap(&format!("Translated · {text}"), width).len()
+            paragraphs(&format!("Translated · {text}"), width).len()
         } else {
-            terminal::wrap(text, width).len()
+            paragraphs(text, width).len()
         }
     });
     meta + orig_lines + trans_lines
 }
 
-fn ended_without_speech(state: &State) -> bool {
-    field(&state.room, "phase") == Some("left")
-        && state.notes["meeting_id"] == state.room["meeting_id"]
+pub(super) fn ended_without_speech(state: &State) -> bool {
+    (state.past.is_some() || field(&state.room, "phase") == Some("left"))
+        && field(&state.notes, "meeting_id") == state.id()
         && state.notes["segments"]
             .as_array()
             .is_some_and(Vec::is_empty)
@@ -502,11 +890,11 @@ fn columns(screen: Screen, width: usize) -> Option<(usize, usize)> {
     (screen == Screen::Transcript && width >= 90).then(|| (width * 3 / 5, width - width * 3 / 5))
 }
 
-fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
+fn body(app: &App, screen: Screen, width: usize, beside: bool) -> Vec<(String, Color, bool)> {
     let state = &app.meeting;
     let mut lines = Vec::new();
     let mut add = |text: &str, ink: Color, bold: bool| {
-        for piece in terminal::wrap(text, width.saturating_sub(6)) {
+        for piece in paragraphs(text, width.saturating_sub(6)) {
             lines.push((piece, ink, bold));
         }
     };
@@ -514,6 +902,21 @@ fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
         add(&state.speech.text(), TEXT, false);
     } else if screen == Screen::Activity {
         let room = &state.room;
+        if matches!(state.phase(), "listening" | "ready")
+            && !state.paused()
+            && !state.is_disconnected()
+        {
+            let heard = state.has_audio();
+            add(
+                if heard {
+                    "Audio · Speech detected"
+                } else {
+                    "Audio · Waiting for speech"
+                },
+                if heard { SUCCESS } else { SUBDUED },
+                false,
+            );
+        }
         add("PRIVATE SESSION", INFO, true);
         if let Some(title) = field(room, "title") {
             add(title, TEXT, true);
@@ -540,7 +943,15 @@ fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
         if let Some(model) = model_name(&room["engineering_model"]) {
             add(&format!("At start · {model}"), SUBDUED, false);
         }
-        add("GOOGLE MEET", INFO, true);
+        add(
+            if state.capture() {
+                "MEETING CAPTURE"
+            } else {
+                "GOOGLE MEET"
+            },
+            INFO,
+            true,
+        );
         add(
             &format!(
                 "{} · {}",
@@ -569,7 +980,11 @@ fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
         if let Some(ms) = room["dropped_audio_ms"].as_u64() {
             add(&format!("Dropped audio · {ms} ms"), TEXT, false);
         }
-        add(&format!("Capture · {}", capture_label(room)), TEXT, false);
+        if state.capture() {
+            add("Capture · Capture page", TEXT, false);
+        } else {
+            add(&format!("Capture · {}", capture_label(room)), TEXT, false);
+        }
         add(
             if state.paused() {
                 "Paused"
@@ -585,17 +1000,6 @@ fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
             TEXT,
             false,
         );
-        if state.phase() == "listening" && !state.paused() && !state.is_disconnected() {
-            add(
-                if state.has_audio() {
-                    "Audio · Speech detected"
-                } else {
-                    "Audio · Waiting for speech"
-                },
-                if state.has_audio() { SUCCESS } else { SUBDUED },
-                false,
-            );
-        }
     } else if state.notes.is_null() {
         add(
             if state.read_error.is_some() {
@@ -613,7 +1017,11 @@ fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
             }
         }
         let live_translate = state.live_translate_active();
-        for segment in state.notes["segments"].as_array().into_iter().flatten() {
+        for segment in state
+            .segments()
+            .iter()
+            .filter(|segment| state.matches_segment(segment))
+        {
             let (original, translated) = segment_channels(
                 segment,
                 live_translate,
@@ -622,7 +1030,8 @@ fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
             );
             if original.is_some() || translated.is_some() {
                 for meta in segment_meta_lines(segment, width.saturating_sub(6)) {
-                    add(&meta, SUBDUED, false);
+                    let marked = state.marked(segment);
+                    add(&meta, if marked { SUCCESS } else { SUBDUED }, marked);
                 }
                 let both = original.is_some() && translated.is_some();
                 if let Some(text) = original {
@@ -641,18 +1050,34 @@ fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
                 }
             }
         }
-        if let Some(text) = state.live_partial() {
+        if !state.only_marks
+            && state.filter.is_empty()
+            && let Some(text) = state.live_partial()
+        {
             add("Live", INFO, true);
             add(text, SUBDUED, false);
         }
     } else {
         let notes = &state.notes;
-        if ended_without_speech(state) {
+        if !beside && ended_without_speech(state) {
             for (text, ink, bold) in no_speech() {
                 add(text, ink, bold);
             }
         }
         if screen == Screen::Notes {
+            if let Some(record) = state.history.as_deref().and_then(|rows| {
+                rows.iter()
+                    .find(|row| field(row, "meeting_id") == state.id())
+            }) && matches!(
+                field(record, "status"),
+                Some("error" | "interrupted" | "failed")
+            ) {
+                add(
+                    "Finalization interrupted · retained evidence",
+                    WARNING,
+                    true,
+                );
+            }
             if let Some(summary) = field(notes, "summary") {
                 add("Summary", INFO, true);
                 add(summary, TEXT, false);
@@ -683,6 +1108,17 @@ fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
                         .into_iter()
                         .flatten()
                         .filter_map(|s| s.as_str())
+                        .map(|id| {
+                            state
+                                .segments()
+                                .iter()
+                                .find(|seg| field(seg, "id") == Some(id))
+                                .and_then(|s| s["start_ms"].as_u64())
+                                .map_or_else(
+                                    || id.to_owned(),
+                                    |ms| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60),
+                                )
+                        })
                         .collect::<Vec<_>>();
                     if !sources.is_empty() {
                         add(&format!("Sources · {}", sources.join(", ")), SUBDUED, false);
@@ -695,6 +1131,8 @@ fn body(app: &App, screen: Screen, width: usize) -> Vec<(String, Color, bool)> {
         let empty = match screen {
             Screen::Notes => "No summary yet",
             Screen::Actions => "No actions yet",
+            Screen::Transcript if !state.filter.is_empty() => "No matching lines",
+            Screen::Transcript if state.only_marks => "No bookmarked lines yet",
             _ => "No transcript yet",
         };
         lines.push((empty.into(), SUBDUED, false));
@@ -711,28 +1149,64 @@ pub(super) fn range(app: &App, size: (usize, usize)) -> (usize, usize) {
     let shown = columns(state.screen, width).map_or(width, |split| split.0);
     (
         page,
-        body(app, state.screen, shown).len().saturating_sub(page),
+        body(app, state.screen, shown, false)
+            .len()
+            .saturating_sub(page),
     )
 }
 
-/// The private chat's reply to its newest prompt.
-fn answer(app: &App) -> Option<String> {
-    if !super::attached(app) {
-        return None;
+pub(super) fn reader_width(size: (usize, usize)) -> usize {
+    let (_, _, width, _) = dialog::compact_geometry(size);
+    columns(Screen::Transcript, width)
+        .map_or(width, |split| split.0)
+        .saturating_sub(6)
+}
+
+pub(super) fn segment_position(state: &State, index: usize, size: (usize, usize)) -> usize {
+    let width = reader_width(size);
+    state
+        .segments()
+        .iter()
+        .take(index)
+        .filter(|seg| state.matches_segment(seg))
+        .map(|seg| {
+            segment_lines(
+                seg,
+                width,
+                state.live_translate_active(),
+                state.transcript_view,
+                state.language,
+            )
+        })
+        .sum()
+}
+
+pub(super) fn visible_segment(state: &State, size: (usize, usize)) -> Option<(String, String)> {
+    let width = reader_width(size);
+    let mut top = state.scroll.unwrap_or(usize::MAX);
+    let mut last = None;
+    for seg in state
+        .segments()
+        .iter()
+        .filter(|seg| state.matches_segment(seg))
+    {
+        let count = segment_lines(
+            seg,
+            width,
+            state.live_translate_active(),
+            state.transcript_view,
+            state.language,
+        );
+        if count == 0 {
+            continue;
+        }
+        last = field(seg, "id");
+        if top < count {
+            break;
+        }
+        top -= count;
     }
-    let messages = &app.transcript.messages;
-    let asked = messages
-        .iter()
-        .rposition(|message| message["type"] == "user")?;
-    let text = messages[asked..]
-        .iter()
-        .filter(|message| message["type"] == "assistant")
-        .flat_map(|message| message["content"].as_array().into_iter().flatten())
-        .filter(|part| part["type"] == "text")
-        .filter_map(|part| part["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    (!text.is_empty()).then_some(text)
+    Some((state.id()?.into(), last?.into()))
 }
 
 fn document(app: &App, size: (usize, usize)) -> CompactPanel {
@@ -743,7 +1217,12 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
     let title = match state.screen {
         Screen::Activity => "Activity".to_owned(),
         Screen::Transcript => format!(
-            "[Transcript] Summary Actions · {}",
+            "[{}] Summary Actions · {}",
+            if state.only_marks {
+                "Bookmarks"
+            } else {
+                "Transcript"
+            },
             state.transcript_view.label()
         ),
         Screen::Notes => "Transcript [Summary] Actions".to_owned(),
@@ -781,7 +1260,7 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
         ),
         line(
             &if state.reading() {
-                status(state)
+                format!("{} · {}", state.title(), status(state))
             } else {
                 String::new()
             },
@@ -806,18 +1285,41 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
         cursor = Some((3 + col, 2 + y));
         lines.extend(visible.iter().map(|text| line(text, TEXT, false)));
         if asking {
-            if let Some(answer) = answer(app) {
-                lines.push(line("", TEXT, false));
-                let room = page.saturating_sub(visible.len() + 1);
-                let wrapped = terminal::wrap(&answer, width.saturating_sub(6));
-                lines.extend(
-                    wrapped
-                        .iter()
-                        .skip(wrapped.len().saturating_sub(room))
-                        .map(|text| line(text, TEXT, false)),
-                );
+            if !state.question.is_empty() {
+                lines.push(line(&state.question, INFO, true));
+                let matches = state.evidence();
+                if matches.is_empty() {
+                    let message = if state.pending == Some(Op::Intelligence) {
+                        "Reading meeting evidence…"
+                    } else {
+                        "No matching speech or Meet chat in the loaded transcript."
+                    };
+                    lines.push(line(message, SUBDUED, false));
+                }
+                for index in matches {
+                    if lines.len() >= page + 2 {
+                        break;
+                    }
+                    let segment = &state.segments()[index];
+                    let stamp = segment["start_ms"].as_u64().map_or_else(
+                        || "Open transcript".to_string(),
+                        |ms| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60),
+                    );
+                    let source = source_label(field(segment, "source")).unwrap_or("Transcript");
+                    options.push((lines.len(), index));
+                    lines.push(line(&format!("{stamp} · {source}"), SUCCESS, true));
+                    for quote in terminal::wrap_words(
+                        field(segment, "text").unwrap_or_default(),
+                        width.saturating_sub(6),
+                    )
+                    .into_iter()
+                    .take(3)
+                    {
+                        lines.push(line(&quote, TEXT, false));
+                    }
+                }
             }
-            format!("{submit} ask · esc back")
+            format!("{submit} ask · click time or Enter again to open · esc back")
         } else if linking {
             format!("{submit} join · esc cancel")
         } else {
@@ -825,13 +1327,18 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
         }
     } else {
         let split = columns(state.screen, width);
-        let body = body(app, state.screen, split.map_or(width, |split| split.0));
+        let body = body(
+            app,
+            state.screen,
+            split.map_or(width, |split| split.0),
+            false,
+        );
         let max = body.len().saturating_sub(page);
         let top = state.scroll.unwrap_or(max).min(max);
         if let Some((left, right)) = split {
             let mut notes = vec![("LIVE NOTES".to_owned(), INFO, true)];
-            notes.extend(self::body(app, Screen::Notes, right));
-            notes.extend(self::body(app, Screen::Actions, right));
+            notes.extend(self::body(app, Screen::Notes, right, true));
+            notes.extend(self::body(app, Screen::Actions, right, true));
             let mut spoken = body.into_iter().skip(top);
             let mut noted = notes.into_iter();
             for _ in 0..page {
@@ -875,6 +1382,12 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
                 hint(app, "dialog.select.page_up"),
                 hint(app, "dialog.select.page_down")
             )
+        } else if state.screen == Screen::Transcript && ended_without_speech(state) {
+            if width < 54 {
+                "n new · a audio · esc back".into()
+            } else {
+                "n new meeting · a audio sources · esc back".into()
+            }
         } else if state.screen == Screen::Transcript && max == 0 {
             "tab/c view · esc back".into()
         } else if state.screen == Screen::Transcript && width < 54 {
@@ -907,14 +1420,66 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
             ));
         }
     }
-    if !app.online {
-        lines.push(line("Offline · last known state", WARNING, false));
-    } else if let Some(error) = state.read_error.as_ref().or(state.feedback.as_ref()) {
-        lines.push(line(error, ERROR, false));
+    if let Some(edit) = state.editing {
+        if edit == Edit::Export {
+            lines.push(line("1  Summary and next steps", INFO, true));
+            lines.push(line("2  Full transcript · Esc cancel", INFO, true));
+        } else {
+            let label = if edit == Edit::Rename {
+                "Rename: "
+            } else {
+                "Search: "
+            };
+            let (rows, (col, _)) = state.input.view(width.saturating_sub(15), 1);
+            lines.push(line(
+                &format!(
+                    "{label}{}",
+                    rows.first().map(String::as_str).unwrap_or_default()
+                ),
+                TEXT,
+                true,
+            ));
+            cursor = Some((3 + cell_width(label) + col, page + 2));
+            lines.push(line(
+                state
+                    .feedback
+                    .as_deref()
+                    .unwrap_or("Enter apply · Esc cancel"),
+                INFO,
+                false,
+            ));
+        }
     } else {
-        lines.push(line("", SUBDUED, false));
+        if !app.online {
+            lines.push(line("Offline · last known state", WARNING, false));
+        } else if let Some(error) = state.read_error.as_ref().or(state.feedback.as_ref()) {
+            lines.push(line(error, ERROR, false));
+        } else if state.reading() {
+            lines.push(line(
+                "r Rename · y Copy summary · e Export · ? Ask about this meeting",
+                INFO,
+                false,
+            ));
+        } else if state.screen == Screen::Ask {
+            lines.push(line(
+                "Read only · Add chat text on the capture page with consent",
+                SUBDUED,
+                false,
+            ));
+        } else {
+            lines.push(line("", SUBDUED, false));
+        }
+        if state.reading() && !ended_without_speech(state) {
+            let help = if state.screen == Screen::Transcript {
+                "/ Search · b Bookmark · B Bookmarks · c view · End latest · Esc back"
+            } else {
+                "←→ tabs · / Search · B Bookmarks · Esc back"
+            };
+            lines.push(line(help, SUBDUED, false));
+        } else {
+            lines.push(line(&help, SUBDUED, false));
+        }
     }
-    lines.push(line(&help, SUBDUED, false));
     lines.truncate(height);
     let panel = Panel {
         x: 0,

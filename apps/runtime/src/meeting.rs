@@ -9,9 +9,11 @@ use std::sync::Arc;
 use ycoding_core::{
     meeting::participant::{
         CaptureSource, Control, Coordinator, Error, Join, Overrides, Snapshot, Start, Summary,
-        evidence_from_database, list_from_database, rename_in_database,
+        capture_evidence_from_database, evidence_from_database, list_from_database,
+        rename_in_database,
     },
-    meeting::store::MeetingDatabase,
+    meeting::runtime::MeetingRuntime,
+    meeting::store::{CaptureMeeting, MeetingDatabase},
     session::{pending, prompt_cache::sha256},
     ycoding_schema::{
         DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder,
@@ -355,6 +357,105 @@ async fn start(
     )
 }
 
+fn capture_wire(meeting: CaptureMeeting) -> v5::MeetingSnapshot {
+    let reason = match meeting.phase {
+        Phase::Reconnecting => {
+            Some("Capture was interrupted. Retry continues this meeting; Stop ends it")
+        }
+        _ => meeting.paused.then_some("Paused"),
+    };
+    v5::MeetingSnapshot {
+        meeting_id: Some(text(&meeting.meeting_id)),
+        session_id: Some(text(&meeting.session_id)),
+        title: Some(text(&meeting.title)),
+        phase: text(meeting.phase.as_str()),
+        mode: text(Mode::Listen.as_str()),
+        muted: meeting.paused,
+        revision: meeting.revision,
+        reason: reason.map(text),
+        ..Default::default()
+    }
+}
+
+fn idle() -> v5::MeetingSnapshot {
+    v5::MeetingSnapshot {
+        phase: text(Phase::Idle.as_str()),
+        mode: text(Mode::DEFAULT.as_str()),
+        ..Default::default()
+    }
+}
+
+async fn capture_of(
+    runtime: Arc<MeetingRuntime>,
+    id: Option<String>,
+) -> Result<Option<CaptureMeeting>, Failure> {
+    ycoding_core::exec::spawn_blocking(move || runtime.capture_meeting(id.as_deref()))
+        .await
+        .map_err(|_| Failure::Unavailable("Meeting history task failed".into()))?
+        .map_err(|error| Failure::Unavailable(error.0))
+}
+
+#[derive(Clone, Copy)]
+enum CaptureAction {
+    Stop,
+    Retry,
+    Pause(bool),
+}
+
+async fn capture_apply(
+    invocation: &Invocation,
+    query: &v5::LocationQuery,
+    id: &str,
+    action: CaptureAction,
+) -> Result<Option<v5::MeetingSnapshot>, Failure> {
+    let (runtime, meeting) = match resolve(invocation, query).await? {
+        Some(Resolved::Ready { coordinator, .. }) => {
+            let runtime = coordinator.runtime().clone();
+            let Some(meeting) = capture_of(runtime.clone(), Some(id.into())).await? else {
+                return Ok(None);
+            };
+            (runtime, meeting)
+        }
+        Some(Resolved::Lazy { meeting, .. }) => {
+            if meeting
+                .capture_meeting(Some(id.into()))
+                .await
+                .map_err(Failure::Unavailable)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let runtime = meeting
+                .start()
+                .await
+                .map_err(Failure::Unavailable)?
+                .runtime()
+                .clone();
+            let Some(meeting) = capture_of(runtime.clone(), Some(id.into())).await? else {
+                return Ok(None);
+            };
+            (runtime, meeting)
+        }
+        None => return Ok(None),
+    };
+    let conflict = |error: ycoding_core::meeting::runtime::RuntimeError| Failure::Conflict(error.0);
+    match action {
+        CaptureAction::Pause(paused) => {
+            return runtime
+                .pause_capture(id, paused)
+                .await
+                .map(|meeting| Some(capture_wire(meeting)))
+                .map_err(conflict);
+        }
+        CaptureAction::Stop if meeting.phase == Phase::Left => {}
+        CaptureAction::Stop => runtime.stop_capture(id).await.map_err(conflict)?,
+        CaptureAction::Retry => runtime.retry_capture(id).await.map_err(conflict)?,
+    }
+    Ok(capture_of(runtime, Some(id.into()))
+        .await?
+        .map(capture_wire))
+}
+
 async fn snapshot(
     invocation: Invocation,
     request: v5::MeetingSnapshotRequest,
@@ -367,17 +468,26 @@ async fn snapshot(
             coordinator,
             location,
         },
-        Some(Resolved::Lazy { .. }) => {
-            if optional(&request.meeting_id)?.is_some() {
-                return Err(failed(Error::Conflict(
-                    "Select the current meeting before continuing",
-                )));
+        Some(Resolved::Lazy { meeting, .. }) => {
+            let wanted = optional(&request.meeting_id)?;
+            let running = meeting
+                .capture_meeting(None)
+                .await
+                .map_err(Failure::Unavailable)?;
+            if running.is_some()
+                && let Err(error) = meeting.start().await
+            {
+                tracing::warn!(%error, "Meeting service did not start for the running meeting");
             }
-            return Ok(v5::MeetingSnapshot {
-                phase: text(Phase::Idle.as_str()),
-                mode: text(Mode::DEFAULT.as_str()),
-                ..Default::default()
-            });
+            return match running {
+                Some(running) if wanted.as_ref().is_none_or(|id| *id == running.meeting_id) => {
+                    Ok(capture_wire(running))
+                }
+                _ if wanted.is_none() => Ok(idle()),
+                _ => Err(failed(Error::Conflict(
+                    "Select the current meeting before continuing",
+                ))),
+            };
         }
         None => {
             return Err(Failure::Unavailable(
@@ -385,9 +495,31 @@ async fn snapshot(
             ));
         }
     };
+    let wanted = optional(&request.meeting_id)?;
+    let participant = target.coordinator.snapshot(None).map_err(failed)?;
+    let selected = wanted.as_ref().map_or_else(
+        || {
+            participant
+                .as_ref()
+                .is_some_and(|snapshot| !Coordinator::ended(snapshot))
+        },
+        |id| {
+            participant
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.meeting_id == *id)
+        },
+    );
+    if !selected {
+        let running = capture_of(target.coordinator.runtime().clone(), None).await?;
+        if let Some(running) = running
+            && wanted.as_ref().is_none_or(|id| *id == running.meeting_id)
+        {
+            return Ok(capture_wire(running));
+        }
+    }
     match target
         .coordinator
-        .snapshot(optional(&request.meeting_id)?.as_deref())
+        .snapshot(wanted.as_deref())
         .map_err(failed)?
     {
         Some(mut s) => {
@@ -403,11 +535,7 @@ async fn snapshot(
             }
             wire(s, request.include_transcript_channels == Some(true))
         }
-        None => Ok(v5::MeetingSnapshot {
-            phase: text(Phase::Idle.as_str()),
-            mode: text(Mode::DEFAULT.as_str()),
-            ..Default::default()
-        }),
+        None => Ok(idle()),
     }
 }
 
@@ -471,6 +599,23 @@ async fn control(
     invocation: Invocation,
     request: v5::MeetingControlRequest,
 ) -> Result<v5::MeetingSnapshot, Failure> {
+    let capture = match (read(&request.action)?.as_str(), request.mode.as_ref()) {
+        ("pause", None) => Some(CaptureAction::Pause(true)),
+        ("resume", None) => Some(CaptureAction::Pause(false)),
+        ("retry", None) => Some(CaptureAction::Retry),
+        _ => None,
+    };
+    if let Some(action) = capture
+        && let Some(snapshot) = capture_apply(
+            &invocation,
+            &request.query,
+            &read(&request.meeting_id)?,
+            action,
+        )
+        .await?
+    {
+        return Ok(snapshot);
+    }
     let action = match (read(&request.action)?.as_str(), request.mode.as_ref()) {
         ("mute", None) => Control::Mute(true),
         ("unmute", None) => Control::Mute(false),
@@ -516,6 +661,16 @@ async fn leave(
     invocation: Invocation,
     request: v5::MeetingLeaveRequest,
 ) -> Result<v5::MeetingSnapshot, Failure> {
+    if let Some(snapshot) = capture_apply(
+        &invocation,
+        &request.query,
+        &read(&request.meeting_id)?,
+        CaptureAction::Stop,
+    )
+    .await?
+    {
+        return Ok(snapshot);
+    }
     apply(
         invocation,
         request.query,
@@ -752,7 +907,7 @@ async fn history_target(
     Option<(
         Option<Arc<Coordinator>>,
         MeetingDatabase,
-        bool,
+        Option<async_lock::MutexGuardArc<()>>,
         location::Ref,
     )>,
     Failure,
@@ -763,13 +918,23 @@ async fn history_target(
             location,
         }) => {
             let database = coordinator.database();
-            Ok(Some((Some(coordinator), database, false, location)))
+            Ok(Some((Some(coordinator), database, None, location)))
         }
         Some(Resolved::Lazy { meeting, location }) => {
-            let Some(database) = meeting.history_database().map_err(Failure::Unavailable)? else {
+            let guard = meeting.history_guard().await;
+            if let Some(coordinator) = meeting.coordinator() {
+                let database = coordinator.database();
+                return Ok(Some((Some(coordinator), database, None, location)));
+            }
+            let Some(database) =
+                ycoding_core::exec::spawn_blocking(move || meeting.history_database())
+                    .await
+                    .map_err(|_| Failure::Unavailable("Meeting history task failed".into()))?
+                    .map_err(Failure::Unavailable)?
+            else {
                 return Ok(None);
             };
-            Ok(Some((None, database, true, location)))
+            Ok(Some((None, database, Some(guard), location)))
         }
         None => Err(Failure::Unavailable(
             "Enable Meeting with ycoding-runtime serve --meeting".into(),
@@ -803,7 +968,7 @@ async fn list(
         });
     };
     let result = list_from_database(&database, &search, limit).await;
-    if transient {
+    if transient.is_some() {
         let _ = database.close().await;
     }
     let meetings = result
@@ -847,7 +1012,7 @@ async fn rename(
     let core = match invocation.core() {
         Ok(core) => core,
         Err(error) => {
-            if transient {
+            if transient.is_some() {
                 let _ = database.close().await;
             }
             return Err(error);
@@ -883,7 +1048,7 @@ async fn rename(
     ) {
         Ok(source) => source,
         Err(error) => {
-            if transient {
+            if transient.is_some() {
                 let _ = database.close().await;
             }
             return Err(error);
@@ -892,7 +1057,7 @@ async fn rename(
     let nested = match rename_document(JsonValue::Object(Default::default())) {
         Ok(nested) => nested,
         Err(error) => {
-            if transient {
+            if transient.is_some() {
                 let _ = database.close().await;
             }
             return Err(error);
@@ -917,7 +1082,7 @@ async fn rename(
     {
         Ok(row) => row,
         Err(error) => {
-            if transient {
+            if transient.is_some() {
                 let _ = database.close().await;
             }
             return Err(match error {
@@ -930,19 +1095,19 @@ async fn rename(
     };
     match existing.state.as_str() {
         Some("completed") => {
-            if transient {
+            if transient.is_some() {
                 let _ = database.close().await;
             }
             return decode_summary_outcome(&existing).map(wire_summary);
         }
         Some("failed") => {
-            if transient {
+            if transient.is_some() {
                 let _ = database.close().await;
             }
             return Err(decode_failed_outcome(&existing));
         }
         Some("dispatched" | "outcome_unknown") => {
-            if transient {
+            if transient.is_some() {
                 let _ = database.close().await;
             }
             return Err(Failure::Conflict(
@@ -952,7 +1117,7 @@ async fn rename(
         }
         Some("admitted") => {}
         _ => {
-            if transient {
+            if transient.is_some() {
                 let _ = database.close().await;
             }
             return Err(Failure::Conflict(
@@ -967,7 +1132,7 @@ async fn rename(
     {
         Ok(value) => value,
         Err(_) => {
-            if transient {
+            if transient.is_some() {
                 let _ = database.close().await;
             }
             return Err(Failure::Unavailable(
@@ -976,7 +1141,7 @@ async fn rename(
         }
     };
     if !dispatched {
-        if transient {
+        if transient.is_some() {
             let _ = database.close().await;
         }
         return Err(Failure::Conflict(
@@ -987,7 +1152,7 @@ async fn rename(
         Some(coordinator) => coordinator.rename(&id, &title).await,
         None => rename_in_database(&database, &id, &title).await,
     };
-    if transient {
+    if transient.is_some() {
         let _ = database.close().await;
     }
     let settled_at = ids::now_millis().max(now);
@@ -1049,11 +1214,20 @@ async fn intelligence(
         )));
     };
     let id = read(&request.meeting_id)?;
+    let capture = {
+        let (database, id) = (database.clone(), id.clone());
+        ycoding_core::exec::spawn_blocking(move || database.capture_meeting(&id, false, None))
+            .await
+            .map_err(|_| Failure::Unavailable("Meeting history task failed".into()))?
+            .map_err(|error| Failure::Unavailable(error.0))?
+            .is_some()
+    };
     let result = match coordinator {
+        _ if capture => capture_evidence_from_database(&database, &id).await,
         Some(coordinator) => coordinator.evidence(&id).await,
         None => evidence_from_database(&database, &id).await,
     };
-    if transient {
+    if transient.is_some() {
         let _ = database.close().await;
     }
     let evidence = result.map_err(failed)?;

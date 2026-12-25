@@ -26,7 +26,8 @@ use ycoding_core::{
             engine::{
                 BackendCall, BackendFuture, BackendResponse, CachePolicy, ChoiceOption, Confidence,
                 DecisionEngine, DecisionRequest, EngineBackend, EscalationPolicy, ExecutionPath,
-                ScoreLevel, TypedAnswer, TypedQuestion, ValidatedAnswer, in_decision_call,
+                QuestionOutcome, ScoreLevel, TypedAnswer, TypedQuestion, ValidatedAnswer,
+                in_decision_call,
             },
         },
         domain_state::DomainState,
@@ -199,24 +200,9 @@ impl World {
             ycoding_core::exec::spawn_local(async move {
                 let mut peers = JoinSet::new();
                 loop {
-                    let accepted = if peers.is_empty() {
-                        futures_util::select_biased! {
-                            _ = shutdown.cancelled().fuse() => break,
-                            accepted = listener.accept().fuse() => accepted,
-                        }
-                    } else {
-                        let next = futures_util::select_biased! {
-                            _ = shutdown.cancelled().fuse() => break,
-                            result = peers.join_next().fuse() => {
-                                let _ = result;
-                                None
-                            }
-                            accepted = listener.accept().fuse() => Some(accepted),
-                        };
-                        let Some(accepted) = next else {
-                            continue;
-                        };
-                        accepted
+                    let accepted = futures_util::select_biased! {
+                        _ = shutdown.cancelled().fuse() => break,
+                        accepted = listener.accept().fuse() => accepted,
                     };
                     let (socket, _) = accepted.unwrap();
                     peers.spawn_local(serve(socket, provider.clone(), shutdown.clone()));
@@ -345,6 +331,7 @@ impl World {
             models,
             executor: Arc::new(Executor::new(Executor::http_client().unwrap())),
             flights: Default::default(),
+            feedback: Default::default(),
         });
         let engine = DecisionEngine::new(service.clone());
 
@@ -465,6 +452,40 @@ impl World {
             .unwrap()
             .wait()
             .unwrap();
+    }
+
+    fn change_model(&self, session: &SessionId, model_id: &str) {
+        let key = tuple_key(&[KeyPart::String(session.as_lossless())]);
+        let model = Document::from_domain(
+            &ycoding_schema::model::Ref::decode(
+                &parse_json(&format!(
+                    r#"{{"providerID":"anthropic","id":"{model_id}"}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        self.store
+            .submit(move |tx| {
+                let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                row.model = Some(model);
+                tx.put::<SessionTable>(&row)?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    async fn sent(&self, calls: usize) {
+        ycoding_core::exec::timeout(BOUND, async {
+            while self.calls() < calls {
+                ycoding_core::exec::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     fn calls(&self) -> usize {
@@ -641,6 +662,95 @@ async fn all_typed_decision_kinds_and_abstention_validate_in_one_batch() {
 }
 
 #[compio::test]
+async fn ten_operations_share_one_request_and_each_can_answer_or_decline() {
+    use ycoding_core::resources::decision::operations::Operation;
+    let answers = json!([
+        {"name":"Classify","type":"choice","answer":null,"choice":"b","score":null,"confidence":0.9},
+        {"name":"Predict","type":"predicate","answer":false,"choice":null,"score":null,"confidence":0.9},
+        {"name":"Select","type":"multiselect","answer":null,"choice":null,"score":null,"choices":["b"],"confidence":0.9},
+        {"name":"Rank","type":"ranking","answer":null,"choice":null,"score":null,"ranking":["b","a"],"confidence":0.9},
+        {"name":"Score","type":"score","answer":null,"choice":null,"score":1,"confidence":0.9},
+        {"name":"Verify","type":"predicate","answer":true,"choice":null,"score":null,"confidence":0.9},
+        {"name":"Compare","type":"choice","answer":null,"choice":null,"score":null,"confidence":0.0,"grades":[
+            {"choice":"a","confidence":0.1,"evidence":"slower"},
+            {"choice":"b","confidence":0.9,"evidence":"covers the case"}
+        ]},
+        {"name":"Diagnose","type":"choice","answer":null,"choice":"a","score":null,"confidence":0.9},
+        {"name":"Recommend","type":"choice","answer":null,"choice":"b","score":null,"confidence":0.9},
+        {"name":"Critic","type":"choice","answer":null,"choice":"a","score":null,"confidence":0.9}
+    ]);
+    let declined = Operation::ALL
+        .iter()
+        .map(|operation| refusal(&format!("{operation:?}")))
+        .collect::<Vec<_>>();
+    for (reply, outcome) in [
+        (answers, QuestionOutcome::Accepted),
+        (json!(declined), QuestionOutcome::Abstained),
+    ] {
+        let world = World::new(vec![doc(reply)], None, false).await;
+        let session = world.session("ses_operations", "/workspace/project", "reasoner");
+        let request = DecisionRequest {
+            component: "test.operations",
+            state: json_to_schema(json!({"a": "first way", "b": "second way"})),
+            context: None,
+            criteria: Operation::ALL
+                .iter()
+                .map(|operation| operation.rule().to_owned())
+                .collect(),
+            constraints: Vec::new(),
+            questions: Operation::ALL
+                .iter()
+                .map(|operation| {
+                    operation.question(
+                        format!("{operation:?}"),
+                        "Judge the two ways.",
+                        vec![
+                            ChoiceOption::text("a", "First way"),
+                            ChoiceOption::text("b", "Second way"),
+                        ],
+                    )
+                })
+                .collect(),
+            escalation: EscalationPolicy::SingleCall,
+            allow_read_tools: false,
+            include_workspace_sidecar: false,
+            invocation_key: None,
+            cache_policy: CachePolicy::UseSessionCache,
+        };
+        let settled = world
+            .engine
+            .evaluate(request, &session, &Cancellation::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            settled
+                .answers
+                .outcomes()
+                .map(|(name, outcome)| (name.to_owned(), outcome))
+                .collect::<Vec<_>>(),
+            Operation::ALL
+                .iter()
+                .map(|operation| (format!("{operation:?}"), outcome))
+                .collect::<Vec<_>>()
+        );
+        if outcome == QuestionOutcome::Accepted {
+            assert_eq!(
+                settled.answers["Predict"].value,
+                TypedAnswer::Boolean(false)
+            );
+            assert_eq!(settled.answers["Score"].value, TypedAnswer::ScoreOrdinal(1));
+            assert_eq!(
+                settled.answers["Rank"].value,
+                TypedAnswer::Ranking(vec![
+                    JsonValue::String("b".into()),
+                    JsonValue::String("a".into())
+                ])
+            );
+        }
+    }
+}
+
+#[compio::test]
 async fn deterministic_stage0_bypasses_model_with_zero_calls() {
     let world = World::new(vec![], None, false).await;
     let session = world.session("ses_det", "/workspace/project", "reasoner");
@@ -746,6 +856,61 @@ async fn system1_settles_without_escalation_when_confident_and_escalates_to_syst
         escalated.system2_model.as_ref().unwrap().id.as_str(),
         Some("reasoner")
     );
+}
+
+#[compio::test]
+async fn a_failed_escalation_stays_unresolved_and_both_models_share_two_calls() {
+    let malformed = || Reply::Stream("{not-json".to_owned());
+    for (replies, calls) in [
+        (vec![grade_reply(0.55, 0.45), malformed()], 2),
+        (vec![malformed(), grade_reply(0.55, 0.45)], 2),
+        (
+            vec![
+                grade_reply(0.55, 0.45),
+                Reply::Http(
+                    401,
+                    r#"{"error":{"type":"authentication_error","message":"synthetic"}}"#,
+                ),
+            ],
+            2,
+        ),
+    ] {
+        let world = World::new(replies, Some("fast-judge"), false).await;
+        let session = world.session("ses_s2_failed", "/workspace/project", "reasoner");
+        let outcome = world
+            .engine
+            .evaluate(
+                DecisionRequest {
+                    component: "test.failed_escalation",
+                    state: json_to_schema(json!({"cmd": "deploy"})),
+                    context: None,
+                    criteria: vec![],
+                    constraints: vec![],
+                    questions: vec![TypedQuestion::GradedChoice {
+                        name: "decision".to_owned(),
+                        instructions: "Approve or escalate?".to_owned(),
+                        choices: vec![
+                            ChoiceOption::text("approve", "Allow"),
+                            ChoiceOption::text("escalate", "Ask user"),
+                        ],
+                    }],
+                    escalation: EscalationPolicy::OnUncertainty,
+                    allow_read_tools: false,
+                    include_workspace_sidecar: false,
+                    invocation_key: None,
+                    cache_policy: CachePolicy::Bypass,
+                },
+                &session,
+                &Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.abstained);
+        assert_eq!(outcome.path, ExecutionPath::Abstained);
+        assert!(outcome.escalation_failure.is_some());
+        assert!(outcome.answers["decision"].uncertain());
+        assert_eq!(world.calls(), calls);
+    }
 }
 
 #[compio::test]
@@ -1029,6 +1194,325 @@ async fn cache_hit_context_invalidation_inflight_dedup_and_failures() {
     );
 }
 
+fn safe(confidence: f64) -> String {
+    json!({"decisions":{"version":1,"answers":[
+        {"name":"safe","type":"predicate","answer":true,"choice":null,"score":null,"confidence":confidence}
+    ]}})
+    .to_string()
+}
+
+fn safe_request(escalation: EscalationPolicy) -> DecisionRequest {
+    DecisionRequest {
+        component: "test.safe",
+        state: json_to_schema(json!({"op": "check"})),
+        context: None,
+        criteria: vec![],
+        constraints: vec![],
+        questions: vec![TypedQuestion::Boolean {
+            name: "safe".to_owned(),
+            instructions: "Safe?".to_owned(),
+        }],
+        escalation,
+        allow_read_tools: false,
+        include_workspace_sidecar: false,
+        invocation_key: Some("safe".to_owned()),
+        cache_policy: CachePolicy::UseSessionCache,
+    }
+}
+
+#[compio::test]
+async fn answers_keep_the_request_order_and_every_question_has_its_own_outcome() {
+    let question = |name: &str| TypedQuestion::Boolean {
+        name: name.to_owned(),
+        instructions: format!("Is {name} true?"),
+    };
+    let request = || DecisionRequest {
+        questions: vec![question("zeta"), question("mid"), question("alpha")],
+        ..safe_request(EscalationPolicy::Never)
+    };
+    let expected = [
+        ("zeta", QuestionOutcome::Accepted),
+        ("mid", QuestionOutcome::Uncertain),
+        ("alpha", QuestionOutcome::Abstained),
+    ];
+    let world = World::new(
+        vec![doc(json!([
+            {"name":"alpha","type":"refusal","answer":null,"choice":null,"score":null,"confidence":0.0},
+            {"name":"zeta","type":"predicate","answer":true,"choice":null,"score":null,"confidence":0.9},
+            {"name":"mid","type":"predicate","answer":false,"choice":null,"score":null,"confidence":0.3}
+        ]))],
+        None,
+        false,
+    )
+    .await;
+    let session = world.session("ses_mixed", "/workspace/project", "reasoner");
+    let asked = world
+        .engine
+        .evaluate(request(), &session, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(asked.answers.outcomes().collect::<Vec<_>>(), expected);
+    assert!(asked.abstained);
+
+    let answer = |value, confidence| ValidatedAnswer {
+        value,
+        confidence: Confidence::uncalibrated(confidence),
+    };
+    let known = world
+        .engine
+        .evaluate_with_deterministic(request(), &session, &Cancellation::default(), |_| {
+            Some(BTreeMap::from([
+                (
+                    "alpha".to_owned(),
+                    answer(TypedAnswer::Abstain { reason: None }, 0.0),
+                ),
+                ("mid".to_owned(), answer(TypedAnswer::Boolean(false), 0.3)),
+                ("zeta".to_owned(), answer(TypedAnswer::Boolean(true), 1.0)),
+            ]))
+        })
+        .await
+        .unwrap();
+    assert_eq!(known.answers.outcomes().collect::<Vec<_>>(), expected);
+    assert!(known.abstained);
+    assert_eq!(known.path, ExecutionPath::Abstained);
+    assert_eq!(world.calls(), 1);
+}
+
+#[compio::test]
+async fn a_changed_file_is_judged_again_by_the_caller_and_everyone_who_waits() {
+    let repo = std::env::temp_dir().join(format!("ycoding-revision-{}", std::process::id()));
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let file = repo.join("deploy.sh");
+    std::fs::write(&file, "one").unwrap();
+    let world = World::new(
+        vec![
+            Reply::Delayed(Duration::from_millis(400), safe(0.9)),
+            Reply::Stream(safe(0.9)),
+            Reply::Stream(safe(0.9)),
+        ],
+        None,
+        false,
+    )
+    .await;
+    let session = world.session("ses_revision", repo.to_str().unwrap(), "reasoner");
+    let ask = || async {
+        world
+            .engine
+            .evaluate(
+                DecisionRequest {
+                    include_workspace_sidecar: true,
+                    ..safe_request(EscalationPolicy::Never)
+                },
+                &session,
+                &Cancellation::default(),
+            )
+            .await
+            .unwrap()
+    };
+    let (first, second, ()) = futures_util::join!(ask(), ask(), async {
+        world.sent(1).await;
+        std::fs::write(&file, "two").unwrap();
+    });
+    assert_eq!(world.calls(), 2);
+    assert!(!first.tokens_complete || first.cached);
+    assert!(!second.tokens_complete || second.cached);
+    assert!(ask().await.cached);
+    assert_eq!(world.calls(), 2);
+    std::fs::write(&file, "six").unwrap();
+    assert!(!ask().await.cached);
+    assert_eq!(world.calls(), 3);
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+type Change<'a> = &'a dyn Fn(&World, &SessionId);
+
+#[compio::test]
+async fn a_new_model_or_goal_during_a_call_discards_the_answer_for_the_caller_and_everyone_who_waits()
+ {
+    let change_model =
+        |world: &World, session: &SessionId| world.change_model(session, "fast-judge");
+    let change_goal = |world: &World, session: &SessionId| world.change_context(session, "Stop");
+    let changes: [Change<'_>; 2] = [&change_model, &change_goal];
+    for change in changes {
+        let world = World::new(
+            vec![
+                Reply::Delayed(Duration::from_millis(400), safe(0.9)),
+                Reply::Stream(safe(0.9)),
+            ],
+            None,
+            false,
+        )
+        .await;
+        let session = world.session("ses_pin", "/workspace/project", "reasoner");
+        let cancellation = Cancellation::default();
+        let ask = || {
+            world.engine.evaluate(
+                safe_request(EscalationPolicy::Never),
+                &session,
+                &cancellation,
+            )
+        };
+        let (first, second, ()) = futures_util::join!(ask(), ask(), async {
+            world.sent(1).await;
+            change(&world, &session);
+        });
+        assert_eq!(first.unwrap_err(), decision::Error::Unavailable);
+        assert_eq!(second.unwrap_err(), decision::Error::Unavailable);
+        assert_eq!(world.calls(), 1);
+        assert!(!ask().await.unwrap().cached);
+        assert_eq!(world.calls(), 2);
+    }
+}
+
+#[compio::test]
+async fn cancelling_one_of_two_callers_leaves_the_other_with_an_answer() {
+    for (leader_leaves, calls) in [(false, 1), (true, 2)] {
+        let world = World::new(
+            vec![
+                Reply::Delayed(Duration::from_millis(400), safe(0.9)),
+                Reply::Stream(safe(0.9)),
+            ],
+            None,
+            false,
+        )
+        .await;
+        let session = world.session("ses_leaves", "/workspace/project", "reasoner");
+        let (first, second) = (Cancellation::default(), Cancellation::default());
+        let ask = |cancellation| {
+            world.engine.evaluate(
+                safe_request(EscalationPolicy::Never),
+                &session,
+                cancellation,
+            )
+        };
+        let (led, waited, ()) = futures_util::join!(ask(&first), ask(&second), async {
+            world.sent(1).await;
+            if leader_leaves { &first } else { &second }.cancel();
+        });
+        let (left, stayed) = if leader_leaves {
+            (led, waited)
+        } else {
+            (waited, led)
+        };
+        assert_eq!(left.unwrap_err(), decision::Error::Cancelled);
+        assert_eq!(
+            stayed.unwrap().answers["safe"].value,
+            TypedAnswer::Boolean(true)
+        );
+        assert_eq!(world.calls(), calls);
+    }
+}
+
+#[compio::test]
+async fn a_single_call_decision_never_asks_twice() {
+    let failure = r#"{"error":{"type":"api_error","message":"synthetic"}}"#;
+    for (reply, error) in [
+        (
+            Reply::Stream("{not-json".to_owned()),
+            decision::Error::InvalidOutput,
+        ),
+        (Reply::Http(500, failure), decision::Error::ProviderFailed),
+    ] {
+        let world = World::new(vec![reply, Reply::Stream(safe(0.9))], None, false).await;
+        let session = world.session("ses_single", "/workspace/project", "reasoner");
+        assert_eq!(
+            world
+                .engine
+                .evaluate(
+                    safe_request(EscalationPolicy::SingleCall),
+                    &session,
+                    &Cancellation::default()
+                )
+                .await
+                .unwrap_err(),
+            error
+        );
+        assert_eq!(world.calls(), 1);
+    }
+}
+
+struct Stages(Mutex<VecDeque<(f64, Option<Value>)>>);
+
+impl EngineBackend for Stages {
+    fn evaluate(&self, _: BackendCall) -> BackendFuture {
+        let stage = self.0.lock().unwrap().pop_front();
+        Box::pin(async move {
+            let (confidence, usage) = stage.ok_or(decision::Error::ProviderFailed)?;
+            Ok(BackendResponse {
+                output: json_to_schema(
+                    json!({"provider":"agent","response":{"version":1,"semantics":"model-estimate","answers":[
+                        {"name":"safe","type":"predicate","answer":true,"choice":null,"score":null,"confidence":confidence}
+                    ]}}),
+                ),
+                model: None,
+                usage_complete: usage.is_some(),
+                usage: usage.map(json_to_schema),
+                cached: false,
+                validation_failures: 0,
+            })
+        })
+    }
+
+    fn system2_candidate(
+        &self,
+        _: &session::Id,
+        _: Option<&ycoding_schema::model::Ref>,
+    ) -> Option<ycoding_schema::model::Ref> {
+        ycoding_schema::model::Ref::decode(&json_to_schema(
+            json!({"providerID":"anthropic","id":"reasoner"}),
+        ))
+        .ok()
+    }
+}
+
+#[compio::test]
+async fn tokens_of_both_stages_are_added_and_missing_numbers_stay_unknown() {
+    let full = || json!({"input":20,"output":12,"reasoning":1,"cache":{"read":5,"write":2}});
+    for (stages, tokens, complete) in [
+        (
+            vec![(0.3, Some(full())), (0.9, Some(full()))],
+            Some(
+                json!({"input":40.0,"output":24.0,"reasoning":2.0,"cache":{"read":10.0,"write":4.0}}),
+            ),
+            true,
+        ),
+        (vec![(0.3, Some(full())), (0.9, None)], Some(full()), false),
+        (vec![(0.3, None), (0.9, Some(full()))], Some(full()), false),
+        (vec![(0.3, Some(full()))], Some(full()), false),
+        (vec![(0.3, None), (0.9, None)], None, false),
+        (
+            vec![
+                (0.3, Some(full())),
+                (0.9, Some(json!({"input":1,"output":1,"reasoning":1}))),
+            ],
+            Some(
+                json!({"input":21.0,"output":13.0,"reasoning":2.0,"cache":{"read":5.0,"write":2.0}}),
+            ),
+            false,
+        ),
+    ] {
+        let engine = DecisionEngine::with_backend(Arc::new(Stages(Mutex::new(stages.into()))));
+        let outcome = engine
+            .evaluate(
+                safe_request(EscalationPolicy::OnUncertainty),
+                &session::Id::new("ses_tokens").unwrap(),
+                &Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.tokens, tokens.map(json_to_schema));
+        assert_eq!(outcome.tokens_complete, complete);
+    }
+}
+
 #[compio::test]
 async fn recursion_guard_blocks_nested_decision_calls() {
     struct RecursiveBackend {
@@ -1084,6 +1568,7 @@ async fn recursion_guard_blocks_nested_decision_calls() {
                     .unwrap(),
                     model: None,
                     usage: None,
+                    usage_complete: true,
                     cached: false,
                     validation_failures: 0,
                 })
@@ -1242,4 +1727,256 @@ async fn workspace_sidecar_attaches_read_only_git_status_and_breaker_caps_escala
 
 fn json_to_schema(value: Value) -> JsonValue {
     parse_json(&value.to_string()).unwrap()
+}
+
+const CONTRACT: &str = include_str!("../src/tools/builtin/decision.tool.json");
+
+fn accepts(schema: &Value, value: &Value) -> bool {
+    jsonschema::validator_for(schema).unwrap().is_valid(value)
+}
+
+fn contract_questions() -> Value {
+    json!([
+        {"type":"predicate","name":"ok","instructions":"Is this safe?"},
+        {"type":"choice","name":"env","instructions":"Pick.","choices":[{"value":true},{"value":"true","description":"Text"}]},
+        {"type":"choice","name":"gate","instructions":"Grade.","grade":true,"choices":[{"value":"approve"},{"value":"escalate"}]},
+        {"type":"multiselect","name":"tags","instructions":"Pick checks.","choices":[{"value":"fmt"},{"value":"clippy"},{"value":"bench"}],"minItems":1,"maxItems":2},
+        {"type":"score","name":"severity","instructions":"Rate.","levels":[{"label":"low"},{"label":"high"}]},
+        {"type":"score","name":"ratio","instructions":"Rate.","min":-1.5,"max":1.5},
+        {"type":"ranking","name":"order","instructions":"Rank.","choices":[{"value":"first"},{"value":"second"},{"value":"third"}],"topK":2},
+        {"type":"text","name":"summary","instructions":"Summarize.","maxLength":64}
+    ])
+}
+
+fn contract_answers() -> Value {
+    json!([
+        {"name":"ok","type":"predicate","answer":true,"choice":null,"score":null,"confidence":0.92},
+        {"name":"env","type":"choice","answer":null,"choice":"true","score":null,"confidence":0.89},
+        {"name":"gate","type":"choice","answer":null,"choice":null,"score":null,"confidence":0,"grades":[
+            {"choice":"approve","confidence":0.94,"evidence":"bounded change"},
+            {"choice":"escalate","confidence":0.06,"evidence":"low risk"}]},
+        {"name":"tags","type":"multiselect","answer":null,"choice":null,"score":null,"confidence":0.91,"choices":["fmt","clippy"]},
+        {"name":"severity","type":"score","answer":null,"choice":null,"score":1,"confidence":0.85},
+        {"name":"ratio","type":"score","answer":null,"choice":null,"score":-0.175,"confidence":0.88},
+        {"name":"order","type":"ranking","answer":null,"choice":null,"score":null,"confidence":0.87,"ranking":["second","first"]},
+        {"name":"summary","type":"text","answer":null,"choice":null,"score":null,"confidence":0.9,"text":"Clean patch"}
+    ])
+}
+
+fn refusal(name: &str) -> Value {
+    json!({"name":name,"type":"refusal","answer":null,"choice":null,"score":null,"confidence":0})
+}
+
+fn contract_request(questions: &Value) -> decision::judgment::Request {
+    decision::judgment::Request::decode(&json_to_schema(json!({"state":{},"questions":questions})))
+        .unwrap()
+}
+
+fn settled_envelope(answers: &Value) -> Value {
+    json!({"provider":"agent","response":{"model":{"providerID":"anthropic","id":"judge"},"semantics":"model-estimate","version":1,"answers":answers}})
+}
+
+#[test]
+fn every_question_and_answer_kind_crosses_every_contract_boundary_unchanged() {
+    let contract: Value = serde_json::from_str(CONTRACT).unwrap();
+    let questions = contract_questions();
+    for question in questions.as_array().unwrap() {
+        let call = json!({"provider":"agent","request":{"state":{},"questions":[question]}});
+        assert!(accepts(&contract["inputSchema"], &call), "{question}");
+        contract_request(&json!([question]));
+    }
+    let answers = contract_answers();
+    let mut examples = answers.as_array().unwrap().clone();
+    examples.push(refusal("ok"));
+    for answer in &examples {
+        let question = questions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|question| question["name"] == answer["name"])
+            .unwrap();
+        let request = contract_request(&json!([question]));
+        let document = json!({"decisions":{"version":1,"answers":[answer]}});
+        let provider = serde_json::from_str::<Value>(&ycoding_schema::stringify_json(
+            &request.response_schema(),
+        ))
+        .unwrap();
+        let mut strict = document.clone();
+        if strict["decisions"]["answers"][0].get("text").is_none() {
+            strict["decisions"]["answers"][0]["text"] = Value::Null;
+        }
+        assert!(accepts(&provider, &strict), "provider: {answer}");
+        let settled = request.parse(&document.to_string()).unwrap();
+        let settled =
+            serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&settled[0])).unwrap();
+        for (key, value) in answer.as_object().unwrap() {
+            assert_eq!(
+                settled[key]
+                    .as_f64()
+                    .map(Value::from)
+                    .unwrap_or_else(|| settled[key].clone()),
+                value
+                    .as_f64()
+                    .map(Value::from)
+                    .unwrap_or_else(|| value.clone()),
+                "{key}: {answer}"
+            );
+        }
+        let envelope = settled_envelope(&json!([settled]));
+        assert!(accepts(&contract["outputSchema"], &envelope), "{answer}");
+        let encoded = json_to_schema(envelope);
+        assert_eq!(
+            decision::toon::decode(&decision::toon::encode(&encoded)).unwrap(),
+            encoded,
+            "{answer}"
+        );
+    }
+    let mut reversed = answers.as_array().unwrap().clone();
+    reversed.reverse();
+    let ordered = contract_request(&questions)
+        .parse(&json!({"decisions":{"version":1,"answers":reversed}}).to_string())
+        .unwrap();
+    let names = ordered
+        .iter()
+        .map(|answer| {
+            serde_json::from_str::<Value>(&ycoding_schema::stringify_json(answer)).unwrap()["name"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "ok", "env", "gate", "tags", "severity", "ratio", "order", "summary"
+        ]
+    );
+}
+
+#[test]
+fn contradictory_answers_are_rejected_by_the_schema_and_the_decoder() {
+    let contract: Value = serde_json::from_str(CONTRACT).unwrap();
+    let request = contract_request(&contract_questions());
+    let answers = contract_answers();
+    let change = |index: usize, key: &str, value: Value| {
+        let mut changed = answers.clone();
+        changed[index][key] = value;
+        changed
+    };
+    let shape = [
+        change(0, "answer", Value::Null),
+        change(0, "choice", json!("ok")),
+        change(0, "confidence", json!("NaN")),
+        change(0, "confidence", json!(1.01)),
+        change(0, "confidence", Value::Null),
+        change(0, "note", json!("extra")),
+        change(0, "type", json!("boolean")),
+        change(2, "confidence", json!(0.4)),
+        change(2, "choice", json!("approve")),
+        change(
+            2,
+            "grades",
+            json!([{"choice":"approve","confidence":0.9,"evidence":"  "}]),
+        ),
+        change(
+            2,
+            "grades",
+            json!([{"choice":"approve","confidence":2,"evidence":"x"}]),
+        ),
+        change(5, "score", json!("0.5")),
+        change(
+            3,
+            "grades",
+            json!([{"choice":"fmt","confidence":0.5,"evidence":"x"}]),
+        ),
+        change(6, "choices", json!(["first"])),
+        change(7, "text", Value::Null),
+        {
+            let mut changed = answers.clone();
+            changed[0] = refusal("ok");
+            changed[0]["confidence"] = json!(0.2);
+            changed
+        },
+        {
+            let mut changed = answers.clone();
+            changed[0] = refusal("ok");
+            changed[0]["answer"] = json!(false);
+            changed
+        },
+    ];
+    for changed in &shape {
+        assert!(
+            request
+                .parse(&json!({"decisions":{"version":1,"answers":changed}}).to_string())
+                .is_err(),
+            "decoder: {changed}"
+        );
+        assert!(
+            !accepts(&contract["outputSchema"], &settled_envelope(changed)),
+            "schema: {changed}"
+        );
+    }
+    let mut missing = answers.clone();
+    missing.as_array_mut().unwrap().pop();
+    let mut duplicate = answers.clone();
+    duplicate[1]["name"] = json!("ok");
+    for changed in [
+        change(1, "choice", json!("other")),
+        change(1, "type", json!("predicate")),
+        change(
+            2,
+            "grades",
+            json!([{"choice":"approve","confidence":0.9,"evidence":"x"}]),
+        ),
+        change(3, "choices", json!([])),
+        change(3, "choices", json!(["fmt", "fmt"])),
+        change(3, "choices", json!(["fmt", "clippy", "bench"])),
+        change(4, "score", json!(2)),
+        change(4, "score", json!(0.5)),
+        change(5, "score", json!(1.6)),
+        change(6, "ranking", json!(["first"])),
+        change(6, "ranking", json!(["first", "other"])),
+        change(7, "text", json!("t".repeat(65))),
+        missing,
+        duplicate,
+    ] {
+        assert!(
+            request
+                .parse(&json!({"decisions":{"version":1,"answers":changed}}).to_string())
+                .is_err(),
+            "{changed}"
+        );
+    }
+    for question in [
+        json!({"type":"multiselect","name":"q","instructions":"i","choices":[{"value":"a"}],"minItems":-1}),
+        json!({"type":"ranking","name":"q","instructions":"i","choices":[{"value":"a"}]}),
+        json!({"type":"score","name":"q","instructions":"i"}),
+        json!({"type":"score","name":"q","instructions":"i","min":"0","max":1}),
+        json!({"type":"text","name":"q","instructions":"i","maxLength":null}),
+        json!({"type":"choice","name":"q","instructions":"i","grade":null,"choices":[{"value":"a"}]}),
+        json!({"type":"predicate","name":"q","instructions":"i","levels":[]}),
+    ] {
+        let call = json!({"provider":"agent","request":{"state":{},"questions":[question]}});
+        assert!(!accepts(&contract["inputSchema"], &call), "{question}");
+        assert!(
+            decision::judgment::Request::decode(&json_to_schema(call["request"].clone())).is_err(),
+            "{question}"
+        );
+    }
+}
+
+#[test]
+fn the_checked_in_tool_contract_is_the_one_derived_from_the_rust_types() {
+    let contract = parse_json(CONTRACT).unwrap();
+    let JsonValue::Object(contract) = &contract else {
+        panic!()
+    };
+    assert_eq!(
+        contract.get(&"inputSchema".into()),
+        Some(&decision::judgment::input_schema())
+    );
+    assert_eq!(
+        contract.get(&"outputSchema".into()),
+        Some(&decision::judgment::output_schema())
+    );
 }

@@ -33,6 +33,8 @@ use ycoding_protocol::{
     decode_strict, domain_json, limits, v5,
 };
 
+mod witness;
+
 const NORMAL_CLOSE: u16 = 1000;
 const CLOSE_REASON_CHARS: usize = 120;
 const CONNECTION_EVENT_CAP: usize = limits::EVENT_QUEUE_BYTES as usize;
@@ -425,6 +427,13 @@ impl Reply {
     }
 }
 
+fn list_read(operation_id: u32) -> bool {
+    OPERATIONS.iter().any(|operation| {
+        operation.operation_id == operation_id
+            && operation.diagnostic_name == "session.team.shell.list"
+    })
+}
+
 struct Pending {
     read: bool,
     priority: RequestPriority,
@@ -608,6 +617,7 @@ struct Driver {
     fragment_budget: Arc<Semaphore>,
     close: Option<Close>,
     stop: Arc<Stop>,
+    witness: Option<witness::Witness>,
 }
 
 struct DriverCommands {
@@ -732,6 +742,7 @@ async fn run(
         fragment_budget: Arc::new(Semaphore::new(limits::BULK_MESSAGE_BYTES as usize)),
         close: None,
         stop: stop.clone(),
+        witness: witness::from_environment(),
     };
     let result = {
         let stop_wait = stop.wait().fuse();
@@ -756,6 +767,9 @@ async fn run(
                 }
             }
         }
+    }
+    if let Some(witness) = &driver.witness {
+        witness.closed();
     }
     let failed = result.is_err();
     let close = driver.finish(result.err());
@@ -1414,10 +1428,13 @@ impl Driver {
                     if !carrier.send(bytes) {
                         return Err(Error::Transport("MoQ send"));
                     }
-                    if let Some(v5::frame::Body::Request(request)) = &frame.body
-                        && let Some(work) = self.pending.get(&request.request_id)
-                    {
-                        work.sent.store(true, Ordering::Release);
+                    if let Some(v5::frame::Body::Request(request)) = &frame.body {
+                        if let Some(witness) = &self.witness {
+                            witness.sent(&request.request_id, list_read(request.operation_id));
+                        }
+                        if let Some(work) = self.pending.get(&request.request_id) {
+                            work.sent.store(true, Ordering::Release);
+                        }
                     }
                     flushed_any = true;
                     pumped += 1;
@@ -1512,6 +1529,9 @@ impl Driver {
             let (epoch, same_contract) =
                 ready_epoch.ok_or(Error::Protocol(ProtocolError::Epoch))?;
             self.connection_epoch = Some(epoch);
+            if let Some(witness) = &self.witness {
+                witness.opened();
+            }
             self.stop
                 .same_contract
                 .store(same_contract, Ordering::Release);
@@ -2422,6 +2442,7 @@ mod budget_tests {
             fragment_budget: Arc::new(Semaphore::new(limits::BULK_MESSAGE_BYTES as usize)),
             close: None,
             stop: Arc::new(Stop::default()),
+            witness: None,
         }
     }
 
@@ -2504,6 +2525,74 @@ mod budget_tests {
             },
             answer,
         )
+    }
+
+    #[compio::test]
+    async fn witness_marks_a_handed_over_command_list_read_apart_from_every_other_request() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("witness");
+        let (carrier, _peer) =
+            crate::tests::carrier_pair(ycoding_moq::Options::new(limits::CLIENT_FRAME_BYTES)).await;
+        let mut driver = test_driver();
+        let (witness, writer) = witness::to_file(&path);
+        witness.opened();
+        driver.witness = Some(witness);
+        let (mut list, _list_answer) = test_command("server.get");
+        list.request = Request::new(
+            "session.team.shell.list",
+            Scope::Session("ses_fixture".into()),
+            wire::object([]),
+            false,
+        )
+        .unwrap();
+        let (other, _other_answer) = test_command("server.get");
+        driver.admit(list);
+        driver.admit(other);
+        driver.drain_backlog();
+        driver.flush(&carrier, &Stop::default()).unwrap();
+        driver.flush(&carrier, &Stop::default()).unwrap();
+        drop(driver);
+        writer.join().unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let mut kinds: Vec<&str> = written
+            .lines()
+            .filter_map(|line| line.split_once("\tsent\t"))
+            .filter_map(|(_, rest)| rest.split_once('\t').map(|(_, kind)| kind))
+            .collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["list", "other"], "{written}");
+    }
+
+    #[compio::test]
+    async fn witness_names_a_request_handed_to_the_carrier_once_and_no_abandoned_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("witness");
+        let (carrier, _peer) =
+            crate::tests::carrier_pair(ycoding_moq::Options::new(limits::CLIENT_FRAME_BYTES)).await;
+        let mut driver = test_driver();
+        let (witness, writer) = witness::to_file(&path);
+        witness.opened();
+        driver.witness = Some(witness);
+        let (abandoned, abandoned_answer) = test_command("server.get");
+        let (kept, _kept_answer) = test_command("server.get");
+        driver.admit(abandoned);
+        driver.admit(kept);
+        driver.drain_backlog();
+        let identifiers: Vec<String> = driver.pending.keys().cloned().collect();
+        assert_eq!(identifiers.len(), 2);
+        drop(abandoned_answer);
+        driver.flush(&carrier, &Stop::default()).unwrap();
+        driver.flush(&carrier, &Stop::default()).unwrap();
+        let remaining: Vec<String> = driver.pending.keys().cloned().collect();
+        assert_eq!(remaining.len(), 1);
+        drop(driver);
+        writer.join().unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let sent: Vec<&str> = written
+            .lines()
+            .filter_map(|line| line.split_once("\tsent\t").map(|(_, request)| request))
+            .collect();
+        assert_eq!(sent, [format!("{}\tother", remaining[0])], "{written}");
     }
 
     fn session_write(

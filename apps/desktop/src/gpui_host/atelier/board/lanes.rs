@@ -1127,7 +1127,7 @@ fn render_result_lane(
                             .font_family(fonts::MONO_FAMILY)
                             .text_size(px(11.))
                             .text_color(rgb(palette.ink))
-                            .child(view::safe_text(&file.path)),
+                            .child(preview_line(view::safe_text(&file.path))),
                     )
                     .child(diff_delta(file.additions, file.deletions, palette))
             }));
@@ -1163,7 +1163,7 @@ fn render_result_lane(
                             .text_size(px(11.))
                             .bg(rgb(bg))
                             .text_color(rgb(ink))
-                            .child(view::safe_text(&line.text))
+                            .child(preview_line(view::safe_text(&line.text)))
                     })),
             );
         }
@@ -1184,6 +1184,10 @@ fn render_result_lane(
     lane
 }
 
+fn preview_line(text: String) -> gpui::Stateful<Div> {
+    crate::gpui_view::says(gpui::div(), Role::Label, text)
+}
+
 fn diff_delta(additions: u64, deletions: u64, palette: ShellPalette) -> Div {
     div()
         .flex()
@@ -1191,16 +1195,16 @@ fn diff_delta(additions: u64, deletions: u64, palette: ShellPalette) -> Div {
         .gap(px(6.))
         .font_family(fonts::MONO_FAMILY)
         .text_size(px(11.))
-        .child(
-            div()
-                .text_color(rgb(palette.success_ink))
-                .child(format!("+{additions}")),
-        )
-        .child(
-            div()
-                .text_color(rgb(palette.danger_ink))
-                .child(format!("−{deletions}")),
-        )
+        .child(crate::gpui_view::says(
+            div().text_color(rgb(palette.success_ink)),
+            Role::Label,
+            format!("+{additions}"),
+        ))
+        .child(crate::gpui_view::says(
+            div().text_color(rgb(palette.danger_ink)),
+            Role::Label,
+            format!("−{deletions}"),
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1691,5 +1695,19 @@ mod tests {
         assert!(collect_gates(&board, "previous").is_empty());
         assert!(collect_subagents(&board, "missing").is_empty());
         assert!(collect_gates(&board, "missing").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+    use crate::gpui_view::spoken_log;
+
+    #[test]
+    fn a_board_diff_preview_line_is_heard() {
+        spoken_log::take();
+        let _path = preview_line("src/app.py".into());
+        let _line = preview_line("+new line".into());
+        assert_eq!(spoken_log::names(), ["src/app.py", "+new line"]);
     }
 }

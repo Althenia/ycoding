@@ -53,6 +53,7 @@ fn fact(id: &str, session: &str, time: i64) -> resources::UsageAnalyticsRequest 
         prompt_cache_key: "abcdefgh".into(),
         usage_reported: Some(1),
         cache_read_reported: None,
+        cache_write_reported: None,
         tokens: Document::new(
             parse_json(r#"{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#)
                 .unwrap(),
@@ -71,6 +72,7 @@ fn full_fact() -> resources::UsageAnalyticsRequest {
         usage_anchor: Some(Document::from_domain(&anchor()).unwrap()),
         task_path: Document::new(parse_json(r#"["ses_child","ses_parent"]"#).unwrap()).unwrap(),
         cache_read_reported: Some(1),
+        cache_write_reported: None,
         cost: Some(0.25),
         timing: Some(
             Document::new(
@@ -405,6 +407,7 @@ fn session_request_task_and_compaction_rows_keep_an_optional_anchor_and_sessions
                     continuation: "full".into(),
                     usage_reported: Some(1),
                     cache_read_reported: None,
+                    cache_write_reported: None,
                     timing: None,
                     cost: None,
                     tokens: Document::new(
@@ -652,6 +655,7 @@ fn deleting_a_session_removes_its_ledger_rows_and_keeps_its_facts() {
                     continuation: "full".into(),
                     usage_reported: Some(1),
                     cache_read_reported: None,
+                    cache_write_reported: None,
                     timing: None,
                     cost: None,
                     tokens: Document::new(

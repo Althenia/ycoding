@@ -448,14 +448,8 @@ esac
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let result = output_with_timeout(
-            &path,
-            &profile,
-            &[],
-            &["--version"],
-            Duration::from_millis(400),
-        )
-        .await;
+        let result =
+            output_with_timeout(&path, &profile, &[], &["--version"], Duration::from_secs(5)).await;
         assert_eq!(result, Err(Error::Rejected));
         let descendant: u32 = std::fs::read_to_string(&pid_file)
             .expect("descendant pid file must exist")

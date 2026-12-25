@@ -393,8 +393,7 @@ async fn auto_prediction_populates_session_snapshot_and_clears_on_invalidation()
                             limit: Some(20),
                             before: None,
                             known_head: None,
-                            transcript: None,
-                        },
+                            transcript: None, ..Default::default() },
                     }
                     .encode_to_vec(),
                 )
@@ -452,8 +451,7 @@ async fn auto_prediction_populates_session_snapshot_and_clears_on_invalidation()
                             limit: Some(20),
                             before: None,
                             known_head: None,
-                            transcript: None,
-                        },
+                            transcript: None, ..Default::default() },
                     }
                     .encode_to_vec(),
                 )
@@ -511,8 +509,7 @@ async fn auto_prediction_populates_session_snapshot_and_clears_on_invalidation()
                             limit: Some(20),
                             before: None,
                             known_head: None,
-                            transcript: None,
-                        },
+                            transcript: None, ..Default::default() },
                     }
                     .encode_to_vec(),
                 )

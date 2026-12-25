@@ -536,6 +536,3 @@ pub fn from_catalog_model(
     Arc::make_mut(&mut model.route).provider = info.provider_id.clone();
     Ok(model)
 }
-pub use crate::resources::decision::workflows::{
-    EligibleModelCandidate, ModelRoutingInput, ModelRoutingOutcome, select_eligible_model,
-};

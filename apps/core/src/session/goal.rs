@@ -1,11 +1,15 @@
 use super::{
-    autonomy::{self, SteerDecision, SteerFuture, SteerRequest},
+    autonomy::{self, InterventionKind, SteerDecision, SteerFuture, SteerRequest},
     helper_generation::{Generate, Request, assistant_text, tail, trim, units},
     store,
 };
 use crate::{
     process::guardrails::is_whitespace,
-    resources::{agent, domain_state::DomainState},
+    resources::{
+        agent,
+        decision::{engine::DecisionEngine, workflows},
+        domain_state::DomainState,
+    },
     tools::{code_mode::Cancellation, policy::helper::Role},
 };
 use std::{string::FromUtf16Error, sync::Arc};
@@ -35,6 +39,7 @@ pub struct Environment {
     pub location: location::Ref,
     pub agents: DomainState<agent::Service>,
     pub generate: Arc<dyn Generate>,
+    pub decisions: Option<DecisionEngine>,
 }
 
 pub type Provider = Arc<dyn Fn(&location::Ref) -> Option<Environment> + Send + Sync>;
@@ -316,7 +321,31 @@ impl autonomy::Steer for Service {
                 .ok()
         })
     }
+
+    fn unstick(&self, request: SteerRequest) -> SteerFuture<'_> {
+        Box::pin(async move {
+            let session = self.store.get(&request.session_id).ok()??;
+            let (environment, _held) = (self.provider)(&session)?;
+            let recent = self.store.recent(&session.id, 40).ok()?;
+            let next = workflows::next_for_stalled_goal(
+                environment.decisions.as_ref()?,
+                &session.id,
+                &request.goal.describe(),
+                &summarize_tool_outcomes(&recent)?,
+            )
+            .await?;
+            let (kind, text) = match next.as_str() {
+                "investigate" => (InterventionKind::ChallengeAssumption, INVESTIGATE),
+                "replan" => (InterventionKind::ChangeStrategy, REPLAN),
+                _ => return None,
+            };
+            SteerDecision::new(kind, None, text)
+        })
+    }
 }
+
+const INVESTIGATE: &str = "The last attempts left the evidence unchanged. Before another attempt, read the actual state the work depends on, name the assumption it disproves and act on that finding.";
+const REPLAN: &str = "The last attempts left the evidence unchanged. Do not repeat them. Choose a different approach to the unfinished part of the goal and carry out its first step now.";
 
 fn is_goal_synthetic(message: &session_message::Synthetic) -> bool {
     if message

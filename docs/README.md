@@ -62,6 +62,11 @@ These pages record proposals, deferred work or plans. Do not cite them as behavi
 
 [`okf/`](./okf/index.md) is an OKF v0.3 bundle that summarizes these pages as linked concepts with their sources. It is derived from the pages above and carries no authority of its own.
 
+## Ubuntu development
+
+- [Run the Ubuntu pre-release and continue from source](./ubuntu.md)
+- [Conversation history and decision checks on Ubuntu](./ubuntu-history-checks.md)
+
 ## Where a topic lives
 
 | Topic | Page |

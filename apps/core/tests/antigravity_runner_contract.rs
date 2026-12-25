@@ -558,11 +558,11 @@ mod runner {
                 })
                 .count()
         };
-        let big = "x".repeat(170_000);
+        let (big, silent) = ("x".repeat(170_000), "x".repeat(100_000));
         for (message, text, now) in [
             ("msg_one", format!("Reported sample {big}"), 4),
-            ("msg_two", format!("Silent follow-up {big}"), 5),
-            ("msg_three", format!("Next question {big}"), 6),
+            ("msg_two", format!("Silent follow-up {silent}"), 5),
+            ("msg_three", format!("Next question {silent}"), 6),
         ] {
             checkpoint::admit(&service, "ses_agy_contract", message, &text, now).await;
             let completion = ycoding_core::exec::spawn({
@@ -1832,6 +1832,7 @@ mod runner {
                 sessions.clone(),
                 Arc::new(move |requested| {
                     (requested == &location).then(|| goal::Environment {
+                        decisions: None,
                         location: location.clone(),
                         agents: agents.clone(),
                         generate: generate.clone(),

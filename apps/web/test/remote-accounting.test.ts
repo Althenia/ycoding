@@ -177,7 +177,7 @@ test("the open Session reads its own usage total, rereads after usage changes on
     await store.load(); await waitFor(() => store.state().transport.kind === "open"); await store.selectSession("ses_a")
     await settle(() => text() === "$0.14")
     expect(text()).toBe("$0.14")
-    expect(reads().map((request) => [request.sessionID, request.input])).toEqual([["ses_a", { group: "model", scope: "session", limit: 1 }]])
+    expect(reads().map((request) => [request.sessionID, request.input])).toEqual([["ses_a", { group: "model", scope: "session", limit: 1, additions: true }]])
     source.cost = 0.2; source.unpriced = 1
     usage("evt_usage_1")
     await settle(() => text() === "$0.20 recorded")

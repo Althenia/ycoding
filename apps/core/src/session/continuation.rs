@@ -127,14 +127,9 @@ impl Service {
         let id = session.as_lossless().clone();
         self.client
             .submit(move |tx| {
-                let revision = match tx
-                    .get::<ycoding_store::resources::ContinuationGenerationTable>(&key(&id))?
-                {
-                    Some(authority) => authority.context_revision,
-                    None => tx
-                        .get::<ContextStateTable>(&key(&id))?
-                        .map_or(0, |state| state.revision),
-                };
+                let revision = tx
+                    .get::<ContextStateTable>(&key(&id))?
+                    .map_or(0, |state| state.revision);
                 ycoding_store::resources::invalidate_continuation(tx, &id, revision, now)
             })?
             .await

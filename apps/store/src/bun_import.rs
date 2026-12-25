@@ -389,6 +389,7 @@ mod budget_tests {
             "PRAGMA cache_size=5; BEGIN IMMEDIATE; UPDATE rows SET payload=replace(payload,'0','A');",
         )
         .unwrap();
+        db.cache_flush().unwrap();
         let database_bytes = fs::read(&fixture).unwrap();
         let journal_bytes = fs::read(append(&fixture, "-journal")).unwrap();
         assert_ne!(database_bytes, committed);

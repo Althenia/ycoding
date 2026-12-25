@@ -664,3 +664,56 @@ test("a reconnect whose status read fails still offers Stop control for the same
   live.control.stop(generation)
   expect(sent).toEqual([generation])
 })
+
+function detailed(initial: unknown, answer: () => Promise<unknown>) {
+  let status = initial
+  let view: InteractionView | undefined
+  let asked = 0
+  const control = createInteractionControl((next) => { view = next })
+  control.setSource({
+    status: async () => readInteractionStatus(status) ?? "error",
+    detail: () => { asked++; return answer() },
+    preview: async () => undefined,
+    stop: async () => {},
+  })
+  return { control, view: () => view, asked: () => asked, set: (next: unknown) => { status = next } }
+}
+
+const tab = { state: "active", platform: "chrome", generation, label: "Docs tab" } as const
+
+test("the target kind is asked for when the status generation or state changes, and not otherwise", async () => {
+  const live = detailed(tab, async () => ({ generation, target: "chrome-owned" }))
+  await settled()
+  expect([live.asked(), live.view()?.target]).toEqual([1, "chrome-owned"])
+  live.control.change(generation)
+  await settled()
+  expect([live.asked(), live.view()?.target]).toEqual([1, "chrome-owned"])
+  live.set({ state: "stopped", platform: "chrome", generation, reason: "target_lost", cleanup: "complete" })
+  live.control.change(generation)
+  await settled()
+  expect([live.asked(), live.view()?.target]).toEqual([2, "chrome-owned"])
+  live.set({ state: "unavailable" })
+  void live.control.refresh()
+  await settled()
+  expect([live.asked(), live.view()?.target]).toEqual([2, undefined])
+})
+
+test("a detail for another generation, an unknown kind or an older runtime claims no kind", async () => {
+  for (const reply of [{ generation: "cf3aa01e-85ca-42fd-af3a-dd706075cb35", target: "chrome-owned" }, { generation, target: "firefox-tab" }, { generation }, {}]) {
+    const live = detailed(tab, async () => reply)
+    await settled()
+    expect(live.view()?.target).toBeUndefined()
+    expect(live.view()?.status).toEqual(tab)
+  }
+})
+
+test("a detail read that failed is asked again with the next status", async () => {
+  let fail = true
+  const live = detailed(tab, async () => fail ? undefined : { generation, target: "chrome-tab" })
+  await settled()
+  expect(live.view()?.target).toBeUndefined()
+  fail = false
+  void live.control.refresh()
+  await settled()
+  expect([live.asked(), live.view()?.target]).toEqual([2, "chrome-tab"])
+})

@@ -33,8 +33,9 @@ describe("office settings storage", () => {
     )
   })
 
-  test("reset restores appearance, remounts the renderer, and keeps the chosen presentation", () => {
+  test("reset restores every value of the Office page, remounts the renderer and leaves other stored values", () => {
     const memory = memoryStorage()
+    memory.storage.setItem("ycoding.remote.other", "kept")
     const settings = createOfficeSettings(memory.storage)
     settings.present("office")
     settings.update({ motion: "reduced", followSelected: false })
@@ -44,8 +45,10 @@ describe("office settings storage", () => {
 
     expect(settings.preferences()).toEqual(defaultOfficePreferences)
     expect(settings.generation()).toBe(generation + 1)
-    expect(settings.presentation()).toBe("office")
+    expect(settings.presentation()).toBe("conversation")
     expect(createOfficeSettings(memory.storage).preferences()).toEqual(defaultOfficePreferences)
+    expect(createOfficeSettings(memory.storage).presentation()).toBe("conversation")
+    expect(memory.storage.getItem("ycoding.remote.other")).toBe("kept")
   })
 
   test("ignores malformed or foreign stored values", () => {

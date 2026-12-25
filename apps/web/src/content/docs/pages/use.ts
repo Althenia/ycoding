@@ -634,10 +634,10 @@ export const usePages: readonly DocPage[] = [
             items: [
               { title: "Start compaction", text: "Choose Compact session in the command palette or enter /compact (also /summarize)." },
               { title: "Continue the Session", text: "After activation, YCoding assembles model context from the checkpoint and later history. Earlier transcript messages remain navigable." },
-              { title: "Tune the retained tail", text: "The compaction.keep_recent_messages setting controls recent messages protected by advisory or manual compaction. See the Configuration reference for related context settings." },
+              { title: "Tune the retained tail", text: "The compaction.keep_recent_messages setting controls how many recent messages a compaction leaves as they are. See the Configuration reference for related context settings." },
             ],
           },
-          { kind: "code", language: "jsonc", label: "Compaction settings", code: '{\n  "compaction": {\n    "keep_recent_messages": 20,\n    "context_safety_margin_tokens": 4096,\n    "advisory": {\n      "consider_percent": 70,\n      "strongly_advised_percent": 90,\n    },\n  },\n}' },
+          { kind: "code", language: "jsonc", label: "Compaction settings", code: '{\n  "compaction": {\n    "keep_recent_messages": 20,\n    "context_safety_margin_tokens": 4096,\n  },\n}' },
         ],
       },
       {

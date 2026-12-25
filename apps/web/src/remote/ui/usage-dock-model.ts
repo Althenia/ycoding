@@ -95,9 +95,11 @@ function rowTokens(row: UsageReportRow | undefined): {
 }
 
 export function niceAxisCeiling(maxValue: number, metric: UsageDockMetric): number {
-  const step = metric === "cost" ? 10 : maxValue > 1_000 ? 100_000 : 100
-  if (!Number.isFinite(maxValue) || maxValue <= 0) return step
-  return Math.ceil(maxValue / step) * step
+  if (!Number.isFinite(maxValue) || maxValue <= 0) return metric === "cost" ? 10 : 100
+  const magnitude = 10 ** Math.floor(Math.log10(maxValue))
+  const step = maxValue / magnitude < 2 ? magnitude / 2 : magnitude
+  const ceiling = Math.max(maxValue, Math.ceil(maxValue / step - 1e-9) * step)
+  return metric === "tokens" ? Math.ceil(ceiling / 2) * 2 : ceiling
 }
 
 export function buildUsageDockSeries(
@@ -227,24 +229,30 @@ export function usageDockProjectRows(
   report: UsageReport | undefined,
   metric: UsageDockMetric,
 ): readonly UsageDockProjectRow[] {
-  if (!report) return []
-  return report.rows.filter(row => row.key !== "" && row.key !== "global").map(row => {
-    const tokens = row.tokens.input + row.tokens.output
-    const tokensMeasured = (row.usageReportedRequests ?? row.physical) > 0
-    const valueText = metric === "cost"
-      ? row.cost !== undefined
-        ? dockCost(row.cost, row.costCoverage?.unpricedRequests ?? 0)
-        : "Not priced"
-      : tokensMeasured
-        ? compactTokens(tokens)
-        : "No counts"
-    return {
-      key: row.key,
-      label: row.label || row.key,
-      tokens,
-      tokensMeasured,
-      cost: row.cost,
-      valueText,
-    }
-  })
+  return (report?.rows ?? []).filter(row => row.key !== "" && row.key !== "global").map(row => projectFigure(row, metric))
+}
+
+export function usageDockOutsideProject(report: UsageReport | undefined, metric: UsageDockMetric) {
+  const outside = report?.rows.find(row => row.key === "global")
+  return outside && projectFigure(outside, metric)
+}
+
+function projectFigure(row: UsageReportRow, metric: UsageDockMetric): UsageDockProjectRow {
+  const tokens = row.tokens.input + row.tokens.output
+  const tokensMeasured = (row.usageReportedRequests ?? row.physical) > 0
+  const valueText = metric === "cost"
+    ? row.cost !== undefined
+      ? dockCost(row.cost, row.costCoverage?.unpricedRequests ?? 0)
+      : "Not priced"
+    : tokensMeasured
+      ? compactTokens(tokens)
+      : "No counts"
+  return {
+    key: row.key,
+    label: row.label || row.key,
+    tokens,
+    tokensMeasured,
+    cost: row.cost,
+    valueText,
+  }
 }

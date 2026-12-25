@@ -71,7 +71,9 @@ pub fn usage(raw: &JsonValue, chat: bool, reasoning: bool, discount: Option<&Jso
         .and_then(json::number)
         .or_else(|| {
             if chat {
-                get(raw, "prompt_cache_hit_tokens").and_then(json::number)
+                get(raw, "prompt_cache_hit_tokens")
+                    .or_else(|| get(raw, "cached_tokens"))
+                    .and_then(json::number)
             } else {
                 None
             }
@@ -89,6 +91,7 @@ pub fn usage(raw: &JsonValue, chat: bool, reasoning: bool, discount: Option<&Jso
                 "prompt_tokens",
                 "prompt_cache_hit_tokens",
                 "prompt_cache_miss_tokens",
+                "cached_tokens",
                 "completion_tokens",
                 "total_tokens",
                 "prompt_tokens_details",

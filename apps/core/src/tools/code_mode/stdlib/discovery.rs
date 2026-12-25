@@ -233,12 +233,15 @@ pub(crate) fn search(vm: &Vm, args: Vec<Value>, location: &Position) -> Result<V
             && in_namespace(candidate)
             && (**candidate == path || LosslessString::from(expression(candidate)) == trimmed)
     });
-    let ranked: Vec<_> = if let Some(exact) = exact {
-        vm.host.describe_tool(exact).into_iter().collect()
+    let query = String::from_utf16_lossy(&query.code_units().collect::<Vec<_>>());
+    let mut ranked: Vec<_> = if let Some(exact) = exact {
+        vm.host
+            .describe_tool(exact)
+            .into_iter()
+            .map(|tool| (tool, usize::MAX))
+            .collect()
     } else {
-        let terms = tokenize(&String::from_utf16_lossy(
-            &query.code_units().collect::<Vec<_>>(),
-        ));
+        let terms = tokenize(&query);
         let tools = if namespace.is_some() {
             paths
                 .into_iter()
@@ -295,39 +298,9 @@ pub(crate) fn search(vm: &Vm, args: Vec<Value>, location: &Position) -> Result<V
                 )
             })
         });
-        ranked.into_iter().map(|(tool, _)| tool).collect()
+        ranked
     };
     let total = ranked.len();
-    let selected = ranked
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .collect::<Vec<_>>();
-    let remaining = total.saturating_sub(offset).saturating_sub(selected.len());
-    let next = if remaining > 0 {
-        vm.state().object(vec![(
-            "offset".into(),
-            Value::Number((offset + selected.len()) as f64),
-        )])
-    } else {
-        Value::Null
-    };
-    let items = selected
-        .into_iter()
-        .map(|tool| {
-            vm.state().object(vec![
-                ("path".into(), Value::String(expression(&tool.path).into())),
-                ("description".into(), Value::String(tool.description.into())),
-                ("signature".into(), Value::String(tool.signature.into())),
-            ])
-        })
-        .collect();
-    let items = vm.state().array(items);
-    let result = vm.state().object(vec![
-        ("items".into(), items),
-        ("remaining".into(), Value::Number(remaining as f64)),
-        ("next".into(), next),
-    ]);
     let mut input = ycoding_schema::JsonObject::new();
     for key in ["query", "namespace", "limit", "offset"] {
         let value = vm.get(&args[0], &key.into(), location)?;
@@ -345,6 +318,61 @@ pub(crate) fn search(vm: &Vm, args: Vec<Value>, location: &Position) -> Result<V
     Ok(vm.clone().spawn(Box::pin(async move {
         vm.host.on_tool_call_start(call.clone()).await;
         let started = std::time::Instant::now();
+        let mut settled = None;
+        for cut in [offset, offset.saturating_add(limit)] {
+            let Some(tied) = tied_at_cut(&ranked, cut).filter(|tied| settled != Some(tied.start))
+            else {
+                continue;
+            };
+            settled = Some(tied.start);
+            let tools = ranked[tied.clone()]
+                .iter()
+                .map(|(tool, _)| tool.clone())
+                .collect::<Vec<_>>();
+            let places = offset.saturating_add(limit).saturating_sub(tied.start);
+            if let Some(order) = vm.host.rank_tools(&query, &tools, places).await {
+                let mut tools = tools.into_iter().map(Some).collect::<Vec<_>>();
+                let ordered = order
+                    .into_iter()
+                    .filter_map(|index| tools.get_mut(index)?.take())
+                    .collect::<Vec<_>>();
+                let rest = tools.into_iter().flatten().collect::<Vec<_>>();
+                for (place, tool) in ranked[tied].iter_mut().zip(ordered.into_iter().chain(rest)) {
+                    place.0 = tool;
+                }
+            }
+        }
+        let selected = ranked
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(tool, _)| tool)
+            .collect::<Vec<_>>();
+        let remaining = total.saturating_sub(offset).saturating_sub(selected.len());
+        let next = if remaining > 0 {
+            vm.state().object(vec![(
+                "offset".into(),
+                Value::Number((offset + selected.len()) as f64),
+            )])
+        } else {
+            Value::Null
+        };
+        let items = selected
+            .into_iter()
+            .map(|tool| {
+                vm.state().object(vec![
+                    ("path".into(), Value::String(expression(&tool.path).into())),
+                    ("description".into(), Value::String(tool.description.into())),
+                    ("signature".into(), Value::String(tool.signature.into())),
+                ])
+            })
+            .collect();
+        let items = vm.state().array(items);
+        let result = vm.state().object(vec![
+            ("items".into(), items),
+            ("remaining".into(), Value::Number(remaining as f64)),
+            ("next".into(), next),
+        ]);
         vm.host
             .on_tool_call_end(super::super::ToolCallEnded {
                 call,
@@ -354,6 +382,19 @@ pub(crate) fn search(vm: &Vm, args: Vec<Value>, location: &Position) -> Result<V
             .await;
         Ok(result)
     })))
+}
+
+const TIED_LIMIT: usize = 24;
+
+fn tied_at_cut(ranked: &[(ToolDescription, usize)], cut: usize) -> Option<std::ops::Range<usize>> {
+    let score = ranked.get(cut)?.1;
+    if score == 0 || cut == 0 || ranked[cut - 1].1 != score {
+        return None;
+    }
+    let start = ranked.partition_point(|(_, other)| *other > score);
+    let end = ranked.partition_point(|(_, other)| *other >= score);
+    let end = end.min(start + TIED_LIMIT);
+    (cut < end).then_some(start..end)
 }
 
 fn line(tool: &ToolDescription) -> String {

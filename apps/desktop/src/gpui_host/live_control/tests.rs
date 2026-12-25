@@ -938,3 +938,41 @@ fn a_late_event_for_a_grant_ended_before_a_reconnect_offers_no_stop() {
     flow.changed(Some(&generation));
     assert!(flow.view.stoppable().is_none());
 }
+
+#[test]
+fn the_mac_access_card_title_and_text_say_the_same_state() {
+    use super::super::access::MacGrants;
+    let grants = |accessibility, screen_recording| {
+        Some(MacGrants {
+            accessibility,
+            screen_recording,
+            microphone: Access::Granted,
+        })
+    };
+    let (title, text) = mac_access_copy(None, grants(Access::Granted, Access::Granted));
+    assert_eq!(title, "Mac access on");
+    assert!(
+        text.starts_with("No missing Mac permissions reported."),
+        "{text}"
+    );
+    let (title, text) = mac_access_copy(None, grants(Access::Granted, Access::Missing));
+    assert_eq!(title, "Mac access off");
+    assert!(text.starts_with("Mac access is off:"), "{text}");
+    assert!(!text.contains("No missing"), "{text}");
+    for unread in [None, grants(Access::Unknown, Access::Granted)] {
+        let (title, text) = mac_access_copy(None, unread);
+        assert_eq!(title, "Mac access");
+        assert!(
+            text.starts_with("Mac access is not reported yet."),
+            "{text}"
+        );
+    }
+    let (title, text) = mac_access_copy(
+        Some("Mac access is off: Accessibility.".into()),
+        grants(Access::Granted, Access::Granted),
+    );
+    assert_eq!(
+        (title, text.as_str()),
+        ("Mac access off", "Mac access is off: Accessibility.")
+    );
+}

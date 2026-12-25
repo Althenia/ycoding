@@ -366,6 +366,30 @@ fn options(request: &Request) -> Option<&JsonValue> {
         .as_ref()
         .and_then(|options| get(options, "anthropic"))
 }
+pub(crate) const DEFAULT_OUTPUT_TOKENS: f64 = 4096.0;
+
+fn budget_tokens(raw: &JsonValue) -> Option<f64> {
+    get(raw, "budgetTokens")
+        .and_then(json::number)
+        .or_else(|| get(raw, "budget_tokens").and_then(json::number))
+}
+
+/// The budget of enabled thinking; the output limit has to exceed it. A body field wins over an
+/// option, as it does on the wire.
+pub(crate) fn thinking_budget(
+    options: Option<&JsonValue>,
+    body: Option<&JsonValue>,
+) -> Option<f64> {
+    body.and_then(|body| get(body, "thinking"))
+        .or_else(|| {
+            options
+                .and_then(|options| get(options, "anthropic"))
+                .and_then(|options| get(options, "thinking"))
+        })
+        .filter(|thinking| get(thinking, "type").and_then(json::text) == Some("enabled"))
+        .and_then(budget_tokens)
+}
+
 fn thinking(request: &Request, capabilities: &Capabilities) -> Result<Option<JsonValue>, Error> {
     let raw = options(request).and_then(|options| get(options, "thinking"));
     let Some(raw) = raw.filter(|value| matches!(value, JsonValue::Object(_))) else {
@@ -429,12 +453,9 @@ fn thinking(request: &Request, capabilities: &Capabilities) -> Result<Option<Jso
                     request.model.id.as_str().unwrap_or("")
                 )));
             }
-            let budget = get(raw, "budgetTokens")
-                .and_then(json::number)
-                .or_else(|| get(raw, "budget_tokens").and_then(json::number))
-                .ok_or_else(|| {
-                    Error::invalid("Anthropic thinking provider option requires budgetTokens")
-                })?;
+            let budget = budget_tokens(raw).ok_or_else(|| {
+                Error::invalid("Anthropic thinking provider option requires budgetTokens")
+            })?;
             Ok(Some(json::object([
                 ("type", s("enabled")),
                 ("budget_tokens", JsonValue::Number(budget)),
@@ -797,9 +818,8 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
             request
                 .generation
                 .max_tokens
-                .or(request.model.defaults.output_limit)
-                .or(request.model.route.defaults.output_limit)
-                .unwrap_or(4096.0),
+                .or(request.model.unset_output_tokens())
+                .unwrap_or(DEFAULT_OUTPUT_TOKENS),
         ),
     );
     if !capabilities.default_only_sampling {

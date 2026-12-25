@@ -47,6 +47,7 @@ pub(super) struct Globals {
     pub browser: Arc<browser::service::Service>,
     pub interaction: Arc<ycoding_core::platform::interaction::Authority>,
     pub live_planners: LivePlanners,
+    pub decision_feedback: Arc<ycoding_core::resources::decision::feedback::Feedback>,
     _interaction_observation: ycoding_core::ycoding_store::ProjectionObservation,
     pub isolated_executor: Arc<dyn browser::isolated::Executor>,
     pub admission: Arc<browser::admission::Admission>,
@@ -173,6 +174,12 @@ impl Globals {
         ));
         let roots = &production.configuration.roots;
         let live_planners = LivePlanners::default();
+        let decision_feedback =
+            ycoding_core::resources::decision::feedback::Feedback::open(&roots.data)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(error = %error, "decision feedback starts empty");
+                    Default::default()
+                });
         let (interaction, interaction_observation) = interaction(
             &client,
             &events,
@@ -272,6 +279,7 @@ impl Globals {
             true,
         ));
         let globals = Arc::new(Self {
+            decision_feedback: Arc::new(decision_feedback),
             composition,
             clock,
             generation,

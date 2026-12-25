@@ -132,9 +132,9 @@ impl Default for UsageData {
 #[derive(Clone)]
 pub(super) struct Publication {
     pub fence: UsageStageFence,
-    pub versions: Versions,
     pub revision: LosslessString,
     pub data: Arc<UsageData>,
+    pub revocation: u64,
 }
 
 impl Publication {
@@ -147,13 +147,17 @@ impl Publication {
             == self.fence.expected_epoch
     }
     pub fn current(&self, store: &Client) -> bool {
-        self.epoch_current() && self.source_current(store)
+        self.epoch_current() && self.servable(store)
     }
-    pub fn source_current(&self, store: &Client) -> bool {
-        store.versions_current(&self.versions) && self.fence.source_current(store)
+    pub fn servable(&self, store: &Client) -> bool {
+        self.revocation == store.analytics_revocation() && self.fence.servable(store)
     }
-    pub fn privacy_current_in(&self, snapshot: &crate::Snapshot, store: &Client) -> bool {
-        self.fence.privacy_current_in(snapshot, store)
+    pub fn unrevoked(&self, snapshot: &crate::Snapshot, store: &Client) -> bool {
+        !store.is_fenced()
+            && snapshot
+                .analytics_revocation()
+                .is_none_or(|seen| seen == self.revocation)
+            && store.analytics_revocation() == self.revocation
     }
     pub fn verified(&self, value: &UsagePresentation) -> bool {
         let epochs = self
@@ -196,11 +200,16 @@ impl UsageStageFence {
         Some(versions)
     }
 
-    pub(super) fn source_current(&self, store: &Client) -> bool {
+    pub(super) fn unchanged(&self, store: &Client) -> bool {
+        store
+            .snapshot()
+            .is_ok_and(|snapshot| self.source_versions.current(&snapshot))
+    }
+
+    pub(super) fn servable(&self, store: &Client) -> bool {
         !store.is_fenced()
             && store.snapshot().is_ok_and(|snapshot| {
-                self.source_versions.current(&snapshot)
-                    && self.privacy_current_in(&snapshot, store)
+                self.privacy_current_in(&snapshot, store)
                     && (snapshot
                         .table_version::<super::facts::CursorTable>()
                         .is_none()
@@ -220,7 +229,7 @@ impl UsageStageFence {
 
     pub(super) fn current(&self, store: &Client) -> bool {
         *self.epoch.lock().unwrap_or_else(|error| error.into_inner()) == self.expected_epoch
-            && self.source_current(store)
+            && self.servable(store)
     }
 }
 
@@ -562,11 +571,6 @@ impl Stage {
                 row.input.session_id.encode(),
                 row.input.input_id.encode(),
             ]));
-            if data.hints.get(&key).is_some_and(|current| {
-                current.resolved != row.resolved || current.started != row.started
-            }) {
-                return Err(Error::Invalid);
-            }
             data.hints.insert(key, row);
         }
         for row in page.prices {
@@ -638,14 +642,10 @@ impl Stage {
         }
         Ok(())
     }
-    pub(super) fn publish(
-        &mut self,
-        store: &Client,
-        build: UsageBuild,
-        versions: Versions,
-    ) -> Result<(), Error> {
+    pub(super) fn publish(&mut self, store: &Client, build: UsageBuild) -> Result<(), Error> {
         let fence = self.candidate(build)?.clone();
-        if !fence.current(store) || !store.versions_current(&versions) {
+        let revocation = store.analytics_revocation();
+        if !fence.current(store) {
             return Err(Error::Unavailable);
         }
         let now = std::time::SystemTime::now()
@@ -669,14 +669,14 @@ impl Stage {
         data.source_revision = source;
         data.as_of = NonNegativeInt::new(now).map_err(|_| Error::Invalid)?;
         let revision = data.revision.clone();
-        if !fence.current(store) || !store.versions_current(&versions) {
+        if !fence.current(store) {
             return Err(Error::Unavailable);
         }
         self.active = Some(Publication {
             fence,
-            versions,
             revision,
             data: Arc::new(data),
+            revocation,
         });
         self.failed = false;
         Ok(())
@@ -736,7 +736,7 @@ mod tests {
             price_epochs: Arc::new(Mutex::new(BTreeMap::new())),
         };
         let build = stage.begin(fence).unwrap();
-        stage.publish(&client, build, versions).unwrap();
+        stage.publish(&client, build).unwrap();
         let published_rev = stage.published().unwrap().revision.clone();
         assert!(!stage.is_failed());
 
@@ -767,7 +767,7 @@ mod tests {
             expected_epoch: 0,
             price_epochs: Arc::new(Mutex::new(BTreeMap::new())),
         };
-        assert!(fence.source_current(&client));
+        assert!(fence.servable(&client));
 
         client
             .submit(|tx| {
@@ -784,14 +784,59 @@ mod tests {
             .unwrap()
             .wait()
             .unwrap();
-        assert!(fence.source_current(&client));
+        assert!(fence.servable(&client));
 
         client
             .submit(|tx| super::super::privacy_changed(tx, Vec::new(), false))
             .unwrap()
             .wait()
             .unwrap();
-        assert!(!fence.source_current(&client));
+        assert!(!fence.servable(&client));
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn publication_revoked_by_a_row_delete_outside_its_tables_is_not_current() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([72; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        client
+            .submit(|tx| {
+                let mut delivery = super::super::state::current(tx)?;
+                delivery.valid = true;
+                tx.put::<crate::analytics::DeliveryTable>(&delivery)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let snapshot = client.snapshot().unwrap();
+        let versions =
+            UsageStageFence::versions(&snapshot, &[crate::session::SessionTable::NAME]).unwrap();
+        let fence = UsageStageFence {
+            delivery: UsageStageFence::capture_delivery(&snapshot, &client)
+                .unwrap()
+                .unwrap(),
+            source_versions: versions,
+            epoch: Arc::new(Mutex::new(0)),
+            expected_epoch: 0,
+            price_epochs: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        drop(snapshot);
+        let mut stage = Stage::default();
+        let build = stage.begin(fence).unwrap();
+        stage.publish(&client, build).unwrap();
+        assert!(stage.published().unwrap().current(&client));
+
+        client
+            .submit(super::super::rows_deleted)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(!stage.published().unwrap().current(&client));
         store.shutdown().unwrap();
     }
 }

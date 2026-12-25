@@ -161,7 +161,7 @@ fn empty_retention_preserves_analytics_but_deletions_and_pending_purges_require_
         ));
     }
 }
-use ycoding_core::ycoding_schema::{ObjectEncoder, stringify_json};
+use ycoding_core::ycoding_schema::ObjectEncoder;
 use ycoding_core::ycoding_store::{
     KeyPart,
     session::{
@@ -333,7 +333,8 @@ fn home_location_without_a_repository_has_no_ordinary_filesystem_observer_to_joi
 }
 
 #[compio::test]
-async fn production_startup_and_hourly_sweep_prune_local_only() {
+async fn startup_and_hourly_sweep_prune_settled_events_and_keep_compacted_messages() {
+    use ycoding_core::ycoding_store::session::{EventTable, NewEvent, append};
     let f = fixture("{}", "{}");
     let now = crate::ids::now_millis();
     f.store
@@ -375,8 +376,39 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
                         },
                     )?;
                 }
+                MessageTable::insert(
+                    tx,
+                    &Message {
+                        id: format!("msg_note_{name}").into(),
+                        session_id: id.as_str().into(),
+                        type_: "synthetic".into(),
+                        seq: 0,
+                        time_created: now,
+                        time_updated: now,
+                        data: data.clone(),
+                    },
+                )?;
+                for (event, kind) in [
+                    ("start", "session.execution.started.1"),
+                    ("note", "session.synthetic.1"),
+                    ("end", "session.execution.succeeded.1"),
+                ] {
+                    append(
+                        tx,
+                        &NewEvent {
+                            id: format!("evt_{event}_{name}").into(),
+                            aggregate_id: id.as_str().into(),
+                            created: now - 120_000,
+                            type_: kind.into(),
+                            data: parse_json(&format!(
+                                r#"{{"sessionID":"{id}","text":"Finished"}}"#
+                            ))
+                            .unwrap(),
+                        },
+                        None,
+                    )?;
+                }
                 let boundary = format!("msg_{name}_206");
-                let digest = ycoding_core::session::prompt_cache::sha256(&id);
                 let covered = ObjectEncoder::new()
                     .field("messageID", boundary.as_str())
                     .field("seq", &206.0)
@@ -409,6 +441,7 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
                     )
                 }
                 .finish();
+                let digest = ycoding_core::session::context_manifest::payload_digest(&manifest);
                 ManifestTable::insert(
                     tx,
                     &Manifest {
@@ -490,45 +523,45 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
             .unwrap()
             .is_some()
     };
+    let note = |name: &str| {
+        f.store
+            .snapshot()
+            .unwrap()
+            .get::<EventTable>(&tuple_key(&[KeyPart::String(
+                &format!("evt_note_{name}").into(),
+            )]))
+            .unwrap()
+            .is_some()
+    };
+    let readable = || {
+        ["local", "remote", "active"].iter().all(|name| {
+            [1, 205, 206]
+                .iter()
+                .all(|seq| present(&format!("msg_{name}_{seq}")))
+        })
+    };
     let mut held = Vec::new();
     let first = hourly(&receiver, &mut held).await;
+    assert!(!note("local"), "startup must prune settled Sessions");
     assert!(
-        !present("msg_local_1"),
-        "startup must prune the eligible local checkpoint"
+        note("remote"),
+        "a Session with an active remote compaction is not pruned"
     );
-    assert!(
-        !present("msg_local_205"),
-        "startup must complete all bounded batches"
-    );
-    assert!(
-        !present("msg_local_206"),
-        "compacted pruning removes the summary boundary itself"
-    );
-    assert!(present("msg_remote_1"));
-    assert!(present("msg_active_1"));
+    assert!(note("active"), "an executing Session is not pruned");
+    assert!(readable(), "compacted messages stay in the history");
     active.lock().unwrap().clear();
-    assert!(present("msg_active_1"));
     clock.now.store(now + 3_600_000, Ordering::SeqCst);
     first.release.send(()).unwrap();
     let _second = hourly(&receiver, &mut held).await;
     assert!(
-        !present("msg_active_1"),
+        !note("active"),
         "the hourly sweep retries a formerly executing Session"
     );
     assert!(
-        !present("msg_active_206"),
-        "compacted pruning removes the summary boundary itself"
+        note("remote"),
+        "a Session with an active remote compaction is not pruned"
     );
-    assert!(present("msg_remote_1"));
-    assert!(
-        stringify_json(
-            &f.sessions()
-                .transcript(&session::Id::new("ses_local").unwrap())
-                .unwrap()[0]
-                .encode()
-        )
-        .contains("compactionCheckpoint")
-    );
+    assert!(readable(), "compacted messages stay in the history");
     maintenance.stop().await.unwrap();
     assert!(maintenance.task.lock().unwrap().is_none());
 }
@@ -756,7 +789,8 @@ fn move_during_housekeeping(cleanup_first: bool) {
         let target = std::fs::canonicalize(target).unwrap();
         let leases = core.locations.directory_leases().clone();
         let cleanup = Cleanups::process(f.client(), &f.roots, core.retention.clone())
-            .with_directory_leases(leases.clone());
+            .with_directory_leases(leases.clone())
+            .with_pass_time(std::time::Duration::from_secs(60));
         let catalogs = core.catalogs.take().unwrap();
         let (send, resolved) = async_channel::bounded(1);
         core.catalogs = Some(Arc::new(move |info| {

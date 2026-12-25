@@ -25,7 +25,6 @@ enum Shape {
     Fallbacks,
     Color,
     MemoryLimit,
-    Advisory,
     Dots,
     DotsName,
     McpServer,
@@ -255,13 +254,6 @@ const REFERENCE: Shape = Shape::Union(&[
     ]),
 ]);
 const HELPER: Shape = Shape::Union(&[Shape::Enum(&["session"]), Shape::Selection]);
-const ADVISORY: Shape = Shape::Union(&[
-    Shape::False,
-    Shape::Object(&[
-        required("consider_percent", Shape::Int(1.0, 99.0)),
-        required("strongly_advised_percent", Shape::Int(1.0, 99.0)),
-    ]),
-]);
 const DOTS: Shape = Shape::Object(&[
     optional("enabled", Shape::Bool),
     optional("profile", Shape::Nonempty),
@@ -469,7 +461,7 @@ const ROOT: Shape = Shape::Object(&[
             optional("max_output_tokens", NONNEGATIVE),
             optional("max_manifest_bytes", NONNEGATIVE),
             optional("max_internal_passes", NONNEGATIVE),
-            optional("advisory", Shape::Advisory),
+            optional("advisory", Shape::Unknown),
         ]),
     ),
     optional(
@@ -801,24 +793,6 @@ fn inspect(value: &JsonValue, shape: Shape, path: &JsonPath) -> Result<JsonValue
                 output.insert(key.clone(), JsonValue::Array(normalized));
             }
             Ok(JsonValue::Object(output))
-        }
-        Shape::Advisory => {
-            let output = inspect(value, ADVISORY, path)?;
-            if let JsonValue::Object(object) = &output {
-                let Some(JsonValue::Number(consider)) = object.get(&"consider_percent".into())
-                else {
-                    return Err(invalid());
-                };
-                let Some(JsonValue::Number(strong)) =
-                    object.get(&"strongly_advised_percent".into())
-                else {
-                    return Err(invalid());
-                };
-                if consider >= strong {
-                    return Err(invalid());
-                }
-            }
-            Ok(output)
         }
         Shape::Dots => {
             let output = inspect(value, DOTS, path)?;

@@ -44,7 +44,6 @@ const SORTS: [&str; 9] = [
 const ORDERS: [&str; 2] = ["asc", "desc"];
 const PROVENANCES: [&str; 2] = ["recorded", "current_catalog"];
 const INPUT_TYPES: [&str; 3] = ["user", "synthetic", "assistant"];
-const TRIGGERS: [&str; 4] = ["consider", "advised", "mandatory", "manual"];
 const STATUSES: [&str; 4] = ["pending", "running", "completed", "failed"];
 const CODES: [&str; 7] = [
     "cancelled",
@@ -108,7 +107,7 @@ pub async fn usage_report(
     .map_err(|error| failure(error, &id))?
     .map_err(Failure::Unavailable)?;
     Ok(v5::SessionUsageReportResult {
-        data: wire_report(&report)?,
+        data: wire_report(&report, invocation.additions(request.additions))?,
     })
 }
 
@@ -168,14 +167,40 @@ pub async fn compaction_list(
     let id = invocation.session(&request.params.session_id)?;
     let sessions = core.sessions.clone();
     let lookup = id.clone();
-    let history =
-        ycoding_core::exec::spawn_read_blocking(move || sessions.compaction_history(&lookup))
-            .await
-            .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
-            .map_err(|error| failure(error, &id))?;
-    Ok(v5::SessionCompactionListResult {
-        data: wire_history(&history)?,
+    let paged = request.query.is_some();
+    let query = request.query.unwrap_or_default();
+    let before = query
+        .before
+        .as_ref()
+        .map(|cursor| convert::domain(cursor).map(|cursor| convert::readable(&cursor)))
+        .transpose()?;
+    let limit = query
+        .limit
+        .map_or(ycoding_core::session::compaction_list::WINDOW, |limit| {
+            limit as usize
+        });
+    let wanted = query.original == Some(true);
+    let (page, original) = ycoding_core::exec::spawn_read_blocking(move || {
+        let page = sessions.compaction_history_page(&lookup, before.as_deref(), limit)?;
+        let original = wanted.then(|| sessions.original_history(&lookup));
+        Ok((page, original.transpose()?.flatten()))
     })
+    .await
+    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+    .map_err(|error| failure(error, &id))?;
+    let mut data = wire_history(&page.history)?;
+    data.older = page.older.filter(|_| paged).as_deref().map(convert::text);
+    data.original = original.map(|original| {
+        let (earliest, created) = original.earliest.unzip();
+        v5::SessionCompactionOriginal {
+            messages: original.messages,
+            estimated_tokens: original.estimated_tokens,
+            earliest_message_id: earliest.as_ref().map(convert::wire),
+            earliest_created: created.and_then(|created| created.try_into().ok()),
+            complete: original.complete,
+        }
+    });
+    Ok(v5::SessionCompactionListResult { data })
 }
 
 fn failure(error: Error, id: &session::Id) -> Failure {
@@ -183,6 +208,10 @@ fn failure(error: Error, id: &session::Id) -> Failure {
         Error::Domain {
             kind: "not_found", ..
         } => Failure::SessionNotFound(convert::readable(id.as_lossless())),
+        Error::Domain {
+            kind: "invalid_cursor",
+            message,
+        } => Failure::Invalid(message.into()),
         Error::Rejected(message @ ("Invalid IANA time zone" | "invalid calendar time zone")) => {
             Failure::InvalidField {
                 message: message.into(),
@@ -338,8 +367,34 @@ fn wire_speed(speed: &provider_request::Speed) -> v5::ProviderRequestSpeed {
     }
 }
 
+fn wire_metrics(
+    metrics: &provider_request::ReportMetrics,
+) -> Result<v5::ProviderRequestReportMetrics, Failure> {
+    Ok(v5::ProviderRequestReportMetrics {
+        cost_coverage: metrics.cost_coverage.as_ref().map(convert::wire_coverage),
+        usage_reported_requests: metrics.usage_reported_requests.map(count),
+        logical: count(metrics.logical),
+        physical: count(metrics.physical),
+        helpers: count(metrics.helpers),
+        continued: count(metrics.continued),
+        fallback: count(metrics.fallback),
+        tokens: tokens(&metrics.tokens),
+        cost: metrics.cost.map(|cost| cost.get()),
+        cost_provenance: metrics
+            .cost_provenance
+            .as_ref()
+            .map(provenance)
+            .transpose()?,
+        cache_read_reported: metrics.cache_read_reported,
+        cache_write_reported: metrics.cache_write_reported,
+        cache_reported_input: metrics.cache_reported_input.map(|input| input.get()),
+        outcomes: metrics.outcomes.as_ref().map(wire_outcomes),
+    })
+}
+
 pub(crate) fn wire_report(
     report: &provider_request::Report,
+    additions: bool,
 ) -> Result<v5::ProviderRequestReport, Failure> {
     let rows = report
         .rows
@@ -375,9 +430,17 @@ pub(crate) fn wire_report(
                     .map(provenance)
                     .transpose()?,
                 cache_read_reported: row.metrics.cache_read_reported,
+                cache_write_reported: row.metrics.cache_write_reported,
+                cache_reported_input: row.metrics.cache_reported_input.map(|input| input.get()),
                 outcomes: row.metrics.outcomes.as_ref().map(wire_outcomes),
                 speed: row.speed.as_ref().map(wire_speed),
                 concurrency: row.concurrency,
+                inclusive: row
+                    .inclusive
+                    .as_ref()
+                    .filter(|_| additions)
+                    .map(wire_metrics)
+                    .transpose()?,
                 duration: row
                     .duration
                     .map(|duration| v5::ProviderRequestTaskDuration {
@@ -395,24 +458,10 @@ pub(crate) fn wire_report(
             })
         })
         .collect::<Result<_, Failure>>()?;
-    let total = &report.total;
     Ok(v5::ProviderRequestReport {
         group: tag(&GROUPS, literal(&report.group.0)?)?,
         rows: v5::ProviderRequestReportRows { items: rows },
-        total: v5::ProviderRequestReportMetrics {
-            cost_coverage: total.cost_coverage.as_ref().map(convert::wire_coverage),
-            usage_reported_requests: total.usage_reported_requests.map(count),
-            logical: count(total.logical),
-            physical: count(total.physical),
-            helpers: count(total.helpers),
-            continued: count(total.continued),
-            fallback: count(total.fallback),
-            tokens: tokens(&total.tokens),
-            cost: total.cost.map(|cost| cost.get()),
-            cost_provenance: total.cost_provenance.as_ref().map(provenance).transpose()?,
-            cache_read_reported: total.cache_read_reported,
-            outcomes: total.outcomes.as_ref().map(wire_outcomes),
-        },
+        total: wire_metrics(&report.total)?,
         row_count: count(report.row_count),
         next_offset: report.next_offset.map(count),
         speed: report.speed.as_ref().map(wire_speed),
@@ -581,7 +630,10 @@ fn wire_history(
         .map(|job| {
             Ok(v5::SessionCompactionHistoryJob {
                 job_id: convert::identity(&job.job_id)?,
-                trigger: tag(&TRIGGERS, job.trigger.as_str())?,
+                trigger: match job.trigger {
+                    session_compaction::Trigger::Automatic => 3,
+                    session_compaction::Trigger::Manual => 4,
+                },
                 status: tag(&STATUSES, job.status.as_str())?,
                 created: count(job.created),
                 metrics: job
@@ -606,6 +658,8 @@ fn wire_history(
         completed_before: count(history.completed_before),
         completed_count: count(history.completed_count),
         total_saved_tokens: history.total_saved_tokens.get(),
+        older: None,
+        original: None,
     })
 }
 
@@ -632,13 +686,25 @@ mod usage_wire_tests {
             assert!(encoded.contains(name), "{name}");
         }
         let report = provider_request::Report::decode(&parse_json(r#"{"group":"model","rows":[{"key":"k","label":"l","model":{"providerID":"p","id":"m"},"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"usageReportedRequests":0,"costCoverage":{"pricedRequests":1,"unpricedRequests":1},"speed":{"samples":3,"generationSamples":2,"providerTimedSamples":1,"observedSamples":1,"generationP50TokensPerSecond":4,"generationP90TokensPerSecond":8}}],"total":{"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"usageReportedRequests":1,"costCoverage":{"pricedRequests":1,"unpricedRequests":1}},"rowCount":1}"#).unwrap()).unwrap();
-        let wire = wire_report(&report).unwrap();
+        let mut grouped = report.clone();
+        grouped.rows[0].inclusive = Some(grouped.total.clone());
+        assert!(
+            wire_report(&grouped, true).unwrap().rows.items[0]
+                .inclusive
+                .is_some()
+        );
+        assert!(
+            wire_report(&grouped, false).unwrap().rows.items[0]
+                .inclusive
+                .is_none()
+        );
+        let wire = wire_report(&report, true).unwrap();
         assert_eq!(wire.scope, None);
         let scoped = provider_request::Report {
             scope: Some(provider_request::Scope("subtree".into())),
             ..report.clone()
         };
-        assert_eq!(wire_report(&scoped).unwrap().scope, Some(4));
+        assert_eq!(wire_report(&scoped, true).unwrap().scope, Some(4));
         assert!(matches!(
             super::selection(Some(3)),
             Err(crate::dispatch::Failure::InvalidField { field: "scope", .. })

@@ -1700,6 +1700,7 @@ fn derive(
         ),
         usage_reported: request.usage_reported,
         cache_read_reported: request.cache_read_reported,
+        cache_write_reported: request.cache_write_reported,
         tokens: request.tokens.clone(),
         cost: request.cost,
         timing: request.timing.clone(),
@@ -2066,7 +2067,7 @@ frozen!(job, JobTable, Job, { usage_anchor: None }, {
     manifest_digest: Option<LosslessString>, error_code: Option<LosslessString>, error_message: Option<LosslessString>, time_created: i64, time_started: Option<i64>, time_ended: Option<i64>
 });
 
-frozen!(request, RequestTable, Request, { usage_anchor: None, outcome: None, usage_reported: None }, {
+frozen!(request, RequestTable, Request, { usage_anchor: None, outcome: None, usage_reported: None, cache_write_reported: None }, {
     id: LosslessString, session_id: LosslessString, input_id: Option<LosslessString>, assistant_message_id: Option<LosslessString>,
     connection_identity_digest: Option<LosslessString>, source: LosslessString, agent: LosslessString, model: Document<model::Ref>,
     route_id: LosslessString, prompt_cache_key: LosslessString, system_digest: LosslessString, tool_digest: LosslessString,
@@ -2255,6 +2256,7 @@ mod mcp_events_tests {
             continuation: s("full"),
             usage_reported: Some(1),
             cache_read_reported: Some(1),
+            cache_write_reported: None,
             timing: None,
             cost: Some(0.25),
             tokens: Document::new(

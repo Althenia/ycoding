@@ -26,6 +26,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("panel_sessions", "f6"),
     ("panel_evidence", "f7"),
     ("panel_menu", "f8"),
+    ("more_tools", "f10"),
     ("session_new", "<leader>n"),
     ("session_list", "<leader>l"),
     ("dot_thread_list", "<leader>k"),
@@ -35,7 +36,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("session_skill_conflict_resolve", "<leader>i"),
     ("session_interrupt", "escape"),
     ("session_compact", "<leader>c"),
-    ("session_queued_prompts", "<leader>q"),
+    ("session_queued_prompts", "<leader>Q"),
     ("session_child_first", "down,<leader>down"),
     ("session_task_pin_toggle", "p"),
     (crate::composer::ANSWER, "r"),
@@ -403,6 +404,7 @@ fn platform_stroke(stroke: &Stroke, macos: bool) -> String {
 
 const COMMANDS: &[(&str, Command)] = &[
     ("command_list", Command::Commands),
+    ("more_tools", Command::Tool(crate::tool_page::Kind::More)),
     ("help_show", Command::Help),
     ("sidebar_toggle", Command::Sidebar),
     ("session_new", Command::New),
@@ -974,6 +976,23 @@ impl Keymap {
             .map(|hint| hint.action)
     }
 
+    pub(crate) fn shell_kill_hint(&self) -> String {
+        let led = self.led("⌃x k");
+        if led.is_empty() {
+            self.display("shell_output_kill")
+        } else {
+            led
+        }
+    }
+
+    pub(crate) fn shell_back_hint(&self) -> String {
+        if self.is_custom("shell_output_back") {
+            self.display("shell_output_back")
+        } else {
+            "Esc".into()
+        }
+    }
+
     pub(crate) fn led(&self, text: &str) -> String {
         let Some(rest) = text.strip_prefix("⌃x ") else {
             return text.to_owned();
@@ -1150,12 +1169,7 @@ pub(crate) fn footer(app: &App, command: Command, fallback: &str) -> String {
     let Some((name, _)) = COMMANDS.iter().find(|(_, item)| *item == command) else {
         return app.keymap.led(fallback);
     };
-    let hidden = if command == Command::Exit && app.id.is_some() {
-        app.keymap.sequences("session_queued_prompts")
-    } else {
-        &[]
-    };
-    app.keymap.shown(name, hidden)
+    app.keymap.shown(name, &[])
 }
 
 enum Item {
@@ -1401,9 +1415,10 @@ mod tests {
             keys.commands(false, &Key::Function(2, true)),
             ["model_cycle_recent_reverse"]
         );
+        assert_eq!(keys.commands(true, &Key::Char('q')), ["app_exit"]);
         assert_eq!(
-            keys.commands(true, &Key::Char('q')),
-            ["session_queued_prompts", "app_exit"]
+            keys.commands(true, &Key::Char('Q')),
+            ["session_queued_prompts"]
         );
         assert_eq!(keys.commands(true, &Key::Down), ["session_child_first"]);
         assert_eq!(

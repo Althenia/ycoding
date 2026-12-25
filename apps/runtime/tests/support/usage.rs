@@ -36,6 +36,7 @@ pub fn retained(tx: &mut Write<'_>, request: &Request) -> Result<(), Error> {
             ),
             usage_reported: Some(1),
             cache_read_reported: request.cache_read_reported,
+            cache_write_reported: request.cache_write_reported,
             tokens: request.tokens.clone(),
             cost: request.cost,
             timing: request.timing.clone(),

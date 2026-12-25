@@ -112,7 +112,7 @@ describe("icon-led Settings sections", () => {
       "notification-settings",
     ])
     const shell = await read("settings-page.tsx")
-    expect(shell).toContain("<OfficeSettings office={props.office} />")
+    expect(shell).toContain("<OfficeSettings office={props.office} registerReset={registerReset} />")
     expect(shell).not.toMatch(/settings-accordion|aria-expanded[^\n]*settings__section/)
   })
 })
@@ -242,10 +242,10 @@ describe("v3 Settings page W102, W25, and presentation contracts", () => {
     expect(pageTsx).toContain('<SwitchControl')
     expect(pageTsx).toMatch(/label="Sandbox"[\s\S]{0,180}disabled=\{!enabled\(\)\}/)
     const resetGuard = pageTsx.match(/<Show when=\{([^}]+)\}>\s*<button type="button" class="preferences__reset"/)?.[1] ?? ""
-    for (const condition of ["[49, 50, 51, 52, 54, 57, 58, 59, 60, 61, 62, 63]", "voiceOverview()"]) {
+    for (const condition of ["[49, 50, 51, 52, 53, 54, 57, 58, 59, 60, 61, 62, 63]", "voiceOverview()"]) {
       expect(resetGuard).toContain(condition)
     }
-    for (const id of [49, 50, 51, 52, 56, 57, 62]) {
+    for (const id of [49, 50, 51, 52, 53, 56, 57, 62]) {
       const arm = pageTsx.match(new RegExp(`<Match when=\\{current\\(\\)\\.id === ${id}\\}>((?:(?!<\\/Match>)[\\s\\S])*)<\\/Match>`))?.[1] ?? ""
       expect(arm, `Match arm ${id} must register reset handler`).toContain("registerReset={registerReset}")
     }
@@ -301,7 +301,7 @@ describe("v3 Settings page W102, W25, and presentation contracts", () => {
   test("shows usable Office settings at phone width while keeping Office floor vs detailed map distinct", async () => {
     const [settingsTsx, pageTsx] = await Promise.all([read("settings.tsx"), read("settings-page.tsx")])
     const officeMatch = pageTsx.match(/<Match when=\{current\(\)\.id === 53\}>[\s\S]*?<\/Match>/)?.[0] ?? ""
-    expect(officeMatch).toContain("<OfficeSettings office={props.office} />")
+    expect(officeMatch).toContain("<OfficeSettings office={props.office} registerReset={registerReset} />")
     expect(officeMatch).not.toContain("Office view is available on wider screens.")
     expect(officeMatch).not.toMatch(/when=\{!props\.phoneLayout\}/)
     expect(officeMatch).toMatch(/Office floor/i)

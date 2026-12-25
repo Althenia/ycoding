@@ -132,9 +132,6 @@ fn decision_history_command_and_review_shortcut_dispatch_action_and_render() {
         "Expired did not run",
         "Cancelled did not run",
         "grq_manual · scope ses_child_a",
-        "grq_model · scope ses_child_b",
-        "grq_coord · scope ses_coord",
-        "grq_can · scope ses_cancelled",
         "Time unrecorded",
         "ses_child_a",
         "ses_root",
@@ -156,6 +153,25 @@ fn decision_history_command_and_review_shortcut_dispatch_action_and_render() {
     assert!(!wide.contains("automatic · coordinator"), "{wide}");
     assert!(!wide.contains("Expired Manual"), "{wide}");
     assert!(!wide.contains("Cancelled Automatic"), "{wide}");
+
+    for unselected in ["grq_model", "grq_coord", "grq_can"] {
+        assert!(!wide.contains(unselected), "{unselected} in:\n{wide}");
+    }
+    assert!(wide.contains("choice allow · confidence 92%"), "{wide}");
+    let painted = crate::decision_history::panel(&app.decision_history, 0, (110, 44));
+    assert!(
+        painted
+            .panel
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .all(|(style, _)| style.foreground_color != Some(crate::chrome::WARNING))
+    );
+    assert!(matches!(app.edit(Key::Down, (110, 44)), Action::None));
+    let second = screen(&app, (110, 44));
+    assert!(second.contains("grq_model · scope ses_child_b"), "{second}");
+    assert!(!second.contains("grq_manual"), "{second}");
+    assert!(matches!(app.edit(Key::Up, (110, 44)), Action::None));
 
     let narrow = screen(&app, (80, 24));
     assert!(narrow.contains("Decision history"), "{narrow}");

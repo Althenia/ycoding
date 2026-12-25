@@ -4,7 +4,7 @@ use crate::{
     process::guardrails::Reservation,
     resources::mcp::{
         self, AppCall, AppTicket, Event, Service,
-        client::{Content, Error as ClientError, ToolResult},
+        client::{Content, ElicitationHandler, Error as ClientError, ToolResult},
     },
     session::run_coordinator::Coordinator,
     tools::{
@@ -12,6 +12,7 @@ use crate::{
             Context,
             policy::{DirectLeaf, LeafPolicy},
         },
+        policy::forms::Forms,
         registry::{Failure, Options, Registration, RegistrationError, Registry, Tool, ToolFuture},
     },
 };
@@ -27,9 +28,9 @@ use std::{
 };
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{
-    JsonObject, JsonValue, LosslessString,
+    DomainDecode, JsonObject, JsonValue, LosslessString, form,
     llm::{ToolContent, ToolFileContent, ToolTextContent},
-    parse_json, session,
+    parse_json, session, stringify_json,
 };
 
 const BACKGROUND_NOTE: &str = " Background mode (background=true) returns immediately, notifies you on completion, and must not be polled.";
@@ -66,19 +67,35 @@ impl McpTools {
         registry: Arc<Registry>,
         policy: Arc<LeafPolicy>,
         background: Option<Background>,
+        forms: Option<Forms>,
     ) -> Self {
         let mut events = service.subscribe();
         let (ready, readiness) = watch::channel(false);
         Self(
             crate::exec::spawn(async move {
                 let mut current = None;
-                reconcile(&service, &registry, &policy, &background, &mut current).await?;
+                reconcile(
+                    &service,
+                    &registry,
+                    &policy,
+                    &background,
+                    &forms,
+                    &mut current,
+                )
+                .await?;
                 let _ = ready.send_replace(true);
                 loop {
                     match events.recv().await {
                         Ok(Event::ToolsChanged(_)) | Err(RecvError::Overflowed(_)) => {
-                            reconcile(&service, &registry, &policy, &background, &mut current)
-                                .await?
+                            reconcile(
+                                &service,
+                                &registry,
+                                &policy,
+                                &background,
+                                &forms,
+                                &mut current,
+                            )
+                            .await?
                         }
                         Ok(_) => {}
                         Err(RecvError::Closed) => return Ok(()),
@@ -118,6 +135,7 @@ async fn reconcile(
     registry: &Registry,
     policy: &Arc<LeafPolicy>,
     background: &Option<Background>,
+    forms: &Option<Forms>,
     current: &mut Option<Registration>,
 ) -> Result<(), Error> {
     let mut groups = BTreeMap::<String, (Vec<(String, Arc<dyn Tool>)>, bool)>::new();
@@ -132,6 +150,7 @@ async fn reconcile(
             service: service.clone(),
             policy: policy.clone(),
             background: background.clone(),
+            forms: forms.clone(),
             server: tool.server.clone(),
             tool: name.into(),
             action: action(&tool.server, name),
@@ -201,6 +220,7 @@ fn input_schema(definition: &Value, background: bool) -> JsonValue {
 }
 
 pub struct Call {
+    forms: Option<Forms>,
     service: Arc<Service>,
     policy: Arc<LeafPolicy>,
     background: Option<Background>,
@@ -264,6 +284,15 @@ impl Call {
                 .native_input
                 .as_ref()
                 .is_some_and(|schema| schema.is_valid(args))
+    }
+
+    fn asker(&self, session: &session::Id) -> Option<ElicitationHandler> {
+        let forms = self.forms.clone()?;
+        let session = session.clone();
+        Some(Arc::new(move |server, params, _| {
+            let (forms, session) = (forms.clone(), session.clone());
+            Box::pin(async move { Ok(ask(forms, &session, &server, &params).await) })
+        }))
     }
 
     async fn authorize(&self, context: &Context) -> Result<(), Failure> {
@@ -349,9 +378,10 @@ impl Call {
             .transition(&context.session_id)
             .await
             .map_err(|error| Failure::Defect(error.to_string()))?;
+        let asker = self.asker(&context.session_id);
         futures_util::select_biased! {
             () = context.cancellation.cancelled().fuse() => Err(Failure::Cancelled),
-            result = self.service.call_registered_tool(&self.server, &self.tool, &self.definition, args, current).fuse() =>
+            result = self.service.call_registered_tool(&self.server, &self.tool, &self.definition, args, asker, current).fuse() =>
                 result.map_err(|error| match error { ClientError::Cancelled => Failure::Cancelled, _ => Failure::message(failure_text(&error)) }),
         }
     }
@@ -371,12 +401,13 @@ impl Call {
                 reservation.release();
             }
         };
+        let asker = self.asker(&context.session_id);
         let result = futures_util::select_biased! {
             () = context.cancellation.cancelled().fuse() => {
                 release();
                 return Err(Failure::Cancelled);
             },
-            result = self.service.call_tool_for_app(&self.server, &self.tool, Value::Object(args), ticket.is_some()).fuse() => result,
+            result = self.service.call_tool_for_app(&self.server, &self.tool, Value::Object(args), ticket.is_some(), asker).fuse() => result,
         };
         release();
         match result {
@@ -428,10 +459,11 @@ impl Call {
                 self.tool.clone(),
                 slot.clone(),
             );
+            let asker = self.asker(&context.session_id);
             Box::pin(async move {
                 let _held = reservation;
                 let result = service
-                    .call_tool_for_app(&server, &tool, Value::Object(args), observe_app)
+                    .call_tool_for_app(&server, &tool, Value::Object(args), observe_app, asker)
                     .await;
                 let outcome = match &result {
                     Ok((result, _)) => Ok(texts(result)),
@@ -550,6 +582,189 @@ impl Call {
             other => other,
         }
     }
+}
+
+struct Open {
+    forms: Forms,
+    id: form::Id,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let (forms, id) = (self.forms.clone(), self.id.clone());
+        crate::exec::spawn_blocking(move || forms.cancel(&id)).detach();
+    }
+}
+
+async fn ask(forms: Forms, session: &session::Id, server: &str, params: &Value) -> Value {
+    let Some(form) = elicitation(session, server, params) else {
+        return json!({"action":"decline"});
+    };
+    let id = form.id.clone();
+    let creating = forms.clone();
+    let opened = crate::exec::spawn_blocking(move || {
+        let id = form.id.clone();
+        creating.ask(form).map(|wait| {
+            let open = Open {
+                forms: creating.clone(),
+                id,
+            };
+            (open, wait)
+        })
+    });
+    let Ok(Ok((_open, wait))) = opened.await else {
+        return json!({"action":"cancel"});
+    };
+    match wait.await {
+        Ok(form::State::Answered(answer)) => {
+            let content = stringify_json(&JsonValue::Object(answer.0));
+            serde_json::from_str::<Value>(&content).map_or_else(
+                |_| json!({"action":"cancel"}),
+                |content| json!({"action":"accept","content":content}),
+            )
+        }
+        Ok(form::State::Cancelled) if forms.failure(&id).is_none() => json!({"action":"decline"}),
+        _ => json!({"action":"cancel"}),
+    }
+}
+
+fn elicitation(session: &session::Id, server: &str, params: &Value) -> Option<form::Info> {
+    let message = params["message"].as_str().unwrap_or_default();
+    let (title, fields) = if params["mode"] == "url" {
+        let url = params["url"]
+            .as_str()
+            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))?;
+        (
+            format!("{server} asks you to open a link"),
+            vec![json!({"key":"link","type":"external","url":url,"title":message})],
+        )
+    } else {
+        let schema = &params["requestedSchema"];
+        let required = schema["required"].as_array();
+        let fields = schema["properties"]
+            .as_object()?
+            .iter()
+            .map(|(key, property)| {
+                elicitation_field(
+                    key,
+                    property,
+                    required.is_some_and(|names| names.iter().any(|name| name == key)),
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (format!("{server}: {message}"), fields)
+    };
+    let form = json!({
+        "id": crate::platform::identifier("frm_").ok()?,
+        "sessionID": session.as_lossless().to_utf8().ok()?,
+        "title": title,
+        "metadata": {"kind":"mcp","server":server},
+        "fields": fields,
+    });
+    form::Info::decode(&parse_json(&form.to_string()).ok()?).ok()
+}
+
+fn elicitation_field(key: &str, property: &Value, required: bool) -> Option<Value> {
+    let title = property["title"].as_str().unwrap_or(key);
+    let description = property["description"].as_str();
+    let secret = [Some(key), Some(title), description]
+        .into_iter()
+        .flatten()
+        .any(|text| {
+            let text = text.to_ascii_lowercase();
+            [
+                "password",
+                "passphrase",
+                "secret",
+                "token",
+                "api key",
+                "api_key",
+                "apikey",
+            ]
+            .iter()
+            .any(|word| text.contains(word))
+        });
+    if secret {
+        return None;
+    }
+    if [
+        "const",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    ]
+    .iter()
+    .any(|name| !property[name].is_null())
+    {
+        return None;
+    }
+    let choices = |schema: &Value| match schema["enum"].as_array() {
+        Some(values) => values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let value = value.as_str()?;
+                let label = schema["enumNames"][index].as_str().unwrap_or(value);
+                Some(json!({"value":value,"label":label}))
+            })
+            .collect::<Option<Vec<_>>>(),
+        None => schema["oneOf"]
+            .as_array()
+            .or_else(|| schema["anyOf"].as_array())?
+            .iter()
+            .map(|option| {
+                let value = option["const"].as_str()?;
+                let label = option["title"].as_str().unwrap_or(value);
+                Some(json!({"value":value,"label":label}))
+            })
+            .collect::<Option<Vec<_>>>(),
+    };
+    let carry = |field: &mut Value, names: &[&str]| {
+        for name in names {
+            if !property[name].is_null() {
+                field[*name] = property[name].clone();
+            }
+        }
+    };
+    let mut field = json!({"key":key,"title":title,"required":required});
+    if let Some(description) = description {
+        field["description"] = json!(description);
+    }
+    match property["type"].as_str()? {
+        "string" => {
+            field["type"] = json!("string");
+            if ["enum", "oneOf", "anyOf"]
+                .iter()
+                .any(|name| !property[name].is_null())
+            {
+                field["options"] = json!(choices(property)?);
+                field["custom"] = json!(false);
+            }
+            carry(
+                &mut field,
+                &["format", "default", "minLength", "maxLength", "pattern"],
+            );
+        }
+        kind @ ("number" | "integer" | "boolean") => {
+            if !property["enum"].is_null() {
+                return None;
+            }
+            field["type"] = json!(kind);
+            if kind == "boolean" {
+                carry(&mut field, &["default"]);
+            } else {
+                carry(&mut field, &["minimum", "maximum", "default"]);
+            }
+        }
+        "array" => {
+            field["type"] = json!("multiselect");
+            field["options"] = json!(choices(&property["items"])?);
+            field["custom"] = json!(false);
+            carry(&mut field, &["minItems", "maxItems", "default"]);
+        }
+        _ => return None,
+    }
+    Some(field)
 }
 
 fn arguments(input: &JsonValue) -> Result<(Map<String, Value>, bool), Failure> {

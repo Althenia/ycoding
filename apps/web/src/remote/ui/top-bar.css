@@ -171,7 +171,7 @@
   .top-bar__switcher { flex: 1 1 auto; min-inline-size: var(--yc-hit-min); overflow: hidden; }
   .top-bar__repository, .top-bar__separator { display: none; }
   :is(:root, .app)[data-keyboard-open] .top-bar__middle { display: none; }
-  .top-bar__end { gap: var(--yc-space-2); }
+  .top-bar__end { gap: var(--yc-space-1); }
   .top-bar__middle { justify-content: safe center; gap: var(--yc-space-4); padding-inline: var(--yc-space-2); }
   .top-bar__title { min-inline-size: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 }
@@ -198,4 +198,12 @@
   .top-bar__brand { color: CanvasText; }
   .atelier-tabs__indicator { border: var(--yc-border-width) solid Highlight; background: Canvas; }
   .atelier-tabs__tab[aria-selected="true"] { text-decoration: underline; }
+}
+
+@media (max-width: 479px) {
+  .app .top-bar .top-bar__middle:has(.top-bar__review) { gap: var(--yc-space-1); }
+  .app .top-bar .top-bar__middle:has(.top-bar__review) .atelier-tabs { flex: none; }
+  .app .top-bar .top-bar__middle:has(.top-bar__review) .atelier-tabs__tab { min-inline-size: max-content; padding-inline: 4px; letter-spacing: normal; font-size: 12px; }
+  .top-bar__review-word { display: none; }
+  .app .top-bar__middle > .top-bar__review { min-inline-size: 24px; }
 }

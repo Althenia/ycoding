@@ -1319,28 +1319,7 @@ fn desktop_atelier_focus_shows_resident_steps_and_notices_without_details(cx: &m
         rating: None,
     };
     failed_glob.streaming = false;
-    let compaction = ui::Message {
-        id: "msg_cmp".into(),
-        created: 1_900,
-        streaming: false,
-        author: String::new(),
-        text: String::new(),
-        from_user: false,
-        delivery: ui::DeliveryStatus::Sent,
-        parts: vec![ui::MessagePart::Compaction(ui::Compaction {
-            status: "completed".into(),
-            job_id: Some("cmp_8".into()),
-            failure_code: None,
-            trigger: Some("auto".into()),
-            metrics: Some(ui::CompactionMetrics {
-                excluded_messages: 176,
-                input_tokens: 806_000,
-                retained_tokens: 85_000,
-            }),
-        })],
-        rating: None,
-    };
-    let session = vec![compaction, failed_glob, shell_step];
+    let session = vec![failed_glob, shell_step];
     let mut state = interactive_state(session.clone());
     state.chat.selected_session = Some("ses_focus".into());
     state.chat.session = Some(ui::SessionRow {
@@ -1398,10 +1377,6 @@ fn desktop_atelier_focus_shows_resident_steps_and_notices_without_details(cx: &m
         session,
         ..Default::default()
     });
-    assert!(
-        cx.debug_bounds("focus-compaction-msg_cmp").is_some(),
-        "compaction divider is visible"
-    );
     assert!(
         cx.debug_bounds("focus-tool-msg_glob-call_glob-chip")
             .is_some(),

@@ -343,16 +343,43 @@ pub(crate) fn frame_lines(
 }
 
 pub(crate) fn panel(state: &HistoryState, selected: usize, size: (usize, usize)) -> CompactPanel {
+    let room = dialog::compact_geometry(size)
+        .2
+        .saturating_sub(dialog::INSET_RIGHT + 7);
     let options = state
         .entries
         .iter()
-        .map(|entry| {
-            let (title, timestamp, detail) = format_entry(entry);
+        .enumerate()
+        .map(|(index, entry)| {
+            let (title, timestamp, reference) = format_entry(entry);
+            let detail = if index == selected.min(state.entries.len() - 1) {
+                Some(reference)
+            } else {
+                summary(entry)
+            };
+            let width = terminal::cell_width(&title);
+            if width + 1 + terminal::cell_width(&timestamp) <= room {
+                return CompactOption {
+                    title,
+                    description: Some(timestamp),
+                    value: None,
+                    detail,
+                };
+            }
+            let (title, rules) = match title.split_once(" · ") {
+                Some((outcome, rules)) if width > room => {
+                    (outcome.to_owned(), format!("{rules}\n"))
+                }
+                _ => (title, String::new()),
+            };
             CompactOption {
                 title,
-                description: Some(timestamp),
+                description: None,
                 value: None,
-                detail: Some(detail),
+                detail: Some(match detail {
+                    Some(detail) => format!("{rules}{timestamp}\n{detail}"),
+                    None => format!("{rules}{timestamp}"),
+                }),
             }
         })
         .collect::<Vec<_>>();
@@ -368,7 +395,7 @@ pub(crate) fn panel(state: &HistoryState, selected: usize, size: (usize, usize))
         ));
     }
     footer.push(FOOTER.into());
-    dialog::compact_panel(
+    let mut panel = dialog::compact_panel(
         TITLE,
         &options,
         if options.is_empty() {
@@ -379,7 +406,25 @@ pub(crate) fn panel(state: &HistoryState, selected: usize, size: (usize, usize))
         empty,
         &footer,
         size,
-    )
+    );
+    for line in &mut panel.panel.lines {
+        for (span, _) in &mut line.spans {
+            if span.foreground_color == Some(crate::chrome::WARNING) {
+                span.foreground_color = Some(dialog::SUBDUED);
+            }
+        }
+    }
+    panel
+}
+
+fn summary(entry: &Entry) -> Option<String> {
+    let parts = entry
+        .detail
+        .as_deref()?
+        .split(" · ")
+        .filter(|part| !part.starts_with("callID ") && !part.starts_with("messageID "))
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 #[cfg(test)]

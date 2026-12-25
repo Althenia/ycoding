@@ -46,6 +46,7 @@ fn fact(index: i64, session: &str) -> resources::UsageAnalyticsRequest {
         prompt_cache_key: "private-".into(),
         usage_reported: Some(1),
         cache_read_reported: Some(1),
+        cache_write_reported: None,
         tokens: Document::new(
             parse_json(r#"{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#)
                 .unwrap(),
@@ -244,13 +245,17 @@ fn facts_without_sessions_reconcile_every_committed_row_and_purge_after_deletion
         .unwrap()
         .wait()
         .unwrap();
-    assert!(matches!(
-        engine.report(vec![query(
-            "SELECT count(*) FROM usage_analytics_request",
-            1
-        )]),
-        Err(analytics::Error::Privacy)
-    ));
+    assert_eq!(
+        number(
+            &engine
+                .report(vec![query(
+                    "SELECT count(*) FROM usage_analytics_request",
+                    1
+                )])
+                .unwrap()[0][0][0]
+        ),
+        404.0
+    );
     engine.purge().unwrap();
     assert_eq!(
         number(
@@ -358,6 +363,7 @@ fn session_deletion_purges_the_ledger_source_but_never_the_fact_source() {
                     continuation: "full".into(),
                     usage_reported: Some(1),
                     cache_read_reported: Some(1),
+                    cache_write_reported: None,
                     timing: None,
                     cost: Some(1.0),
                     tokens: fact(1, "ses_one").tokens,

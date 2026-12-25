@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     ops::Bound,
     sync::{
         Arc,
@@ -21,8 +20,8 @@ use ycoding_store::{
     IndexOrder, IndexQuery, Options, Store, TableSpec,
     resources::{Request as LedgerRow, RequestTable},
     session::{
-        AdmissionReceiptTable, AttachmentRetirementTable, ContextStateTable, Document, EventTable,
-        JobTable, MessageTable, SessionTable, latest_sequence,
+        AdmissionReceiptTable, ContextStateTable, Document, EventTable, MessageTable, SessionTable,
+        latest_sequence,
     },
     usage_cells,
 };
@@ -40,19 +39,6 @@ mod report_support;
 mod prepared_support;
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
-const RETAINED_ERRORS: [&str; 4] = [
-    "session.compaction.failed.2",
-    "session.execution.failed.1",
-    "session.step.failed.1",
-    "session.tool.failed.1",
-];
-const RETAINED_HISTORY: [&str; 4] = [
-    "session.compaction.admitted.2",
-    "session.compaction.started.2",
-    "session.context.observed.1:team-view",
-    "session.input.promoted.1",
-];
-
 fn image_limit(_: &ycoding_schema::LosslessString) -> Result<usize, ycoding_store::Error> {
     Ok(ycoding_core::resources::tool_output_store::MAX_BYTES)
 }
@@ -130,45 +116,6 @@ fn counts(store: &Store, session: &str) -> (usize, usize) {
     (rows(store, session).len(), events(store, session).len())
 }
 
-fn types_below(store: &Store, session: &str, through: i64) -> Vec<String> {
-    events(store, session)
-        .into_iter()
-        .filter(|event| event.seq < through)
-        .map(|event| {
-            let type_ = event.type_.to_utf8().unwrap();
-            match &event.data {
-                JsonValue::Object(data) if type_ == "session.context.observed.1" => {
-                    match data.get(&"source".into()) {
-                        Some(JsonValue::String(source)) => {
-                            format!("{type_}:{}", source.to_utf8().unwrap())
-                        }
-                        _ => type_,
-                    }
-                }
-                _ => type_,
-            }
-        })
-        .collect()
-}
-
-fn distinct(types: &[String]) -> Vec<String> {
-    types
-        .iter()
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
-fn sorted(values: &[&str]) -> Vec<String> {
-    let mut values = values
-        .iter()
-        .map(|value| value.to_string())
-        .collect::<Vec<_>>();
-    values.sort();
-    values
-}
-
 fn ledger(store: &Store) -> Vec<LedgerRow> {
     store
         .snapshot()
@@ -197,6 +144,7 @@ fn request_row(id: &str, session: &str, input: Option<&str>, cost: Option<f64>) 
         invalidation: "none".into(),
         continuation: "full".into(),
         cache_read_reported: None,
+        cache_write_reported: None,
         usage_reported: None,
         timing: None,
         cost,
@@ -297,7 +245,7 @@ async fn stage_revert(service: &Service, session: &session::Id, to: &str) {
 }
 
 #[compio::test]
-async fn pruning_preserves_required_rows_events_usage_and_request_ledger() {
+async fn a_compacted_session_keeps_every_message_its_context_and_its_usage() {
     let store = support::store();
     let client = store.client();
     let service = Service::new(client.clone());
@@ -311,177 +259,48 @@ async fn pruning_preserves_required_rows_events_usage_and_request_ledger() {
         r#","source":"decision","cost":0.25,"tokens":{"input":3,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}"#,
     )
     .await;
-    let (first_user, first_answer) = (
-        scenario.ids.first_user.clone(),
-        scenario.ids.first_answer.clone(),
-    );
+    let first_user = scenario.ids.first_user.clone();
     client
         .submit(move |tx| {
             RequestTable::insert(
                 tx,
-                &LedgerRow {
-                    id: "preq_covered".into(),
-                    session_id: "ses_main".into(),
-                    input_id: Some(first_user.as_str().into()),
-                    assistant_message_id: Some(first_answer.as_str().into()),
-                    connection_identity_digest: None,
-                    source: "step".into(),
-                    agent: "build".into(),
-                    model: Document::new(
-                        parse_json(r#"{"providerID":"test","id":"summary-model"}"#).unwrap(),
-                    )?,
-                    route_id: "openai-chat".into(),
-                    prompt_cache_key: "key".into(),
-                    system_digest: "system".into(),
-                    tool_digest: "tools".into(),
-                    request: 1,
-                    attempts: 1,
-                    invalidation: "none".into(),
-                    continuation: "full".into(),
-                    cache_read_reported: None,
-                    usage_reported: None,
-                    timing: None,
-                    cost: Some(0.5),
-                    tokens: Document::new(
-                        parse_json(
-                            r#"{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}"#,
-                        )
-                        .unwrap(),
-                    )?,
-                    time_created: 1_000,
-                    usage_anchor: None,
-                    outcome: None,
-                },
+                &request_row("preq_covered", "ses_main", Some(&first_user), Some(0.5)),
             )
         })
         .unwrap()
         .wait()
         .unwrap();
-    let before = counts(&store, "ses_main");
-    let history = service.compaction_history(session).unwrap();
-    let usage = totals(&store, "ses_main");
-    let requests = ledger(&store);
-    let sequence = latest_sequence(&store.snapshot().unwrap(), &"ses_main".into()).unwrap();
-    assert!(usage.0 > 0.0);
-    assert_eq!(requests.len(), 1);
+    let state = || {
+        let snapshot = store.snapshot().unwrap();
+        (
+            rows(&store, "ses_main"),
+            service.compaction_history(session).unwrap(),
+            totals(&store, "ses_main"),
+            ledger(&store),
+            latest_sequence(&snapshot, &"ses_main".into()).unwrap(),
+            service.model_history(session).unwrap(),
+            service.transcript(session).unwrap(),
+            live_state::capture(&snapshot, session).unwrap(),
+        )
+    };
+    let before = state();
+    assert!(before.0.iter().any(|row| row.seq < scenario.through));
+    assert!(matches!(
+        &before.5[0].message,
+        session_message::Info::Synthetic(synthetic)
+            if synthetic.text.to_utf8().unwrap().contains("conversation-checkpoint")
+    ));
 
-    let pruned = service.prune_compacted(session, 1_000, none).await.unwrap();
-    let after = counts(&store, "ses_main");
-    assert!(pruned.messages > 0);
-    assert_eq!(pruned.messages, before.0 - after.0);
-    assert_eq!(pruned.events, before.1 - after.1);
-
-    let remaining = rows(&store, "ses_main");
-    let below = remaining
-        .iter()
-        .filter(|row| row.seq <= scenario.through)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        below
-            .iter()
-            .map(|row| {
-                let job = match &row.data {
-                    JsonValue::Object(data) => match data.get(&"jobID".into()) {
-                        Some(JsonValue::String(job)) => job.to_utf8().unwrap(),
-                        job => panic!("covered row without a compaction job: {job:?}"),
-                    },
-                    data => panic!("unexpected covered row data: {data:?}"),
-                };
-                (row.type_.to_utf8().unwrap(), job)
-            })
-            .collect::<Vec<_>>(),
-        [("compaction".to_string(), scenario.failed_job.clone())]
-    );
-    let ids = remaining
-        .iter()
-        .map(|row| row.id.to_utf8().unwrap())
-        .collect::<Vec<_>>();
-    for kept in [
-        &scenario.ids.tail_user,
-        &scenario.ids.tail_answer,
-        &scenario.ids.failed_tail,
-    ] {
-        assert!(ids.contains(kept));
+    for now in [1_000, 1_000 + 8 * DAY] {
+        let swept = service.prune_history(now, none, image_limit).await.unwrap();
+        assert!(swept.failures.is_empty());
+        assert_eq!(swept.pruned.messages, 0);
+        assert_eq!(state(), before);
     }
-    let mut compactions = remaining
-        .iter()
-        .filter(|row| row.type_.as_str() == Some("compaction"))
-        .map(|row| match &row.data {
-            JsonValue::Object(data) => match data.get(&"status".into()) {
-                Some(JsonValue::String(status)) => status.to_utf8().unwrap(),
-                status => panic!("unexpected retained compaction status: {status:?}"),
-            },
-            data => panic!("unexpected retained compaction data: {data:?}"),
-        })
-        .collect::<Vec<_>>();
-    compactions.sort();
-    assert_eq!(compactions, ["completed", "failed", "failed"]);
-
-    let types = types_below(&store, "ses_main", scenario.through);
-    let mut expected = sorted(&RETAINED_HISTORY);
-    expected.extend(sorted(&RETAINED_ERRORS));
-    expected.sort();
-    assert_eq!(distinct(&types), expected);
-    assert_eq!(
-        types
-            .iter()
-            .filter(|type_| *type_ == "session.input.consumed.1")
-            .count(),
-        0
-    );
-    assert_eq!(
-        types
-            .iter()
-            .filter(|type_| *type_ == "session.input.promoted.1")
-            .count(),
-        3
-    );
-
-    let kept = service.compaction_history(session).unwrap();
-    assert_eq!(kept, history);
-    assert_eq!(kept.total_saved_tokens.encode(), JsonValue::Number(900.0));
-    assert_eq!(kept.completed_count.encode(), JsonValue::Number(1.0));
-    assert_eq!(
-        kept.data
-            .iter()
-            .filter(|job| job.status.encode() == JsonValue::String("failed".into()))
-            .count(),
-        2
-    );
-    assert_eq!(
-        kept.data
-            .iter()
-            .filter(|job| job.status.encode() == JsonValue::String("completed".into()))
-            .count(),
-        1
-    );
-    assert_eq!(totals(&store, "ses_main"), usage);
-    assert_eq!(ledger(&store), requests);
-    assert_eq!(
-        latest_sequence(&store.snapshot().unwrap(), &"ses_main".into()).unwrap(),
-        sequence
-    );
-
-    checkpoint::publish(
-        &service,
-        "ses_main",
-        "session.synthetic.1",
-        1_000,
-        r#","text":"After pruning""#,
-    )
-    .await;
-    let appended = events(&store, "ses_main");
-    assert_eq!(appended.last().unwrap().seq, sequence + 1);
-
-    assert_eq!(
-        service.prune_compacted(session, 1_000, none).await.unwrap(),
-        history_pruning::Pruned::default()
-    );
-    assert_eq!(counts(&store, "ses_main"), (after.0 + 1, after.1 + 1));
 }
 
 #[compio::test]
-async fn committed_checkpoint_is_prepared_and_survives_removal_of_covered_messages() {
+async fn a_summary_survives_a_store_whose_covered_messages_an_earlier_version_removed() {
     let store = support::store();
     let client = store.client();
     let service = Service::new(client.clone());
@@ -495,10 +314,7 @@ async fn committed_checkpoint_is_prepared_and_survives_removal_of_covered_messag
         Some(checkpoint::SUMMARY)
     );
 
-    service
-        .prune_compacted(&scenario.session, 1_000, none)
-        .await
-        .unwrap();
+    checkpoint::remove_covered(&store.client(), "ses_prepared", scenario.through);
     for obsolete in [
         &scenario.ids.first_user,
         &scenario.ids.fork_target,
@@ -533,356 +349,10 @@ async fn committed_checkpoint_is_prepared_and_survives_removal_of_covered_messag
             .unwrap()
             .1
     );
+    let left = rows(&store, "ses_prepared");
     assert_eq!(
-        service.transcript(&scenario.session).unwrap()[0].encode(),
-        history_pruning::checkpoint_message(&prepared)
-            .unwrap()
-            .message
-            .encode()
-    );
-}
-
-#[compio::test]
-async fn covering_job_errors_expire_after_seven_days() {
-    let store = support::store();
-    let client = store.client();
-    let service = Service::new(client.clone());
-    let scenario = checkpoint::scenario(&client, &service, "ses_main", 1_000).await;
-    let session = &scenario.session;
-    let errors = || {
-        let mut found = types_below(&store, "ses_main", scenario.through)
-            .into_iter()
-            .filter(|type_| RETAINED_ERRORS.contains(&type_.as_str()))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        found.sort();
-        found
-    };
-
-    service.prune_compacted(session, 1_000, none).await.unwrap();
-    assert_eq!(errors(), sorted(&RETAINED_ERRORS));
-    service
-        .prune_compacted(session, 1_000 + 7 * DAY - 1, none)
-        .await
-        .unwrap();
-    assert_eq!(errors(), sorted(&RETAINED_ERRORS));
-
-    let expired = service
-        .prune_compacted(session, 1_000 + 7 * DAY, none)
-        .await
-        .unwrap();
-    assert_eq!(expired.messages, 0);
-    assert!(expired.events > 0);
-    assert!(errors().is_empty());
-    assert_eq!(
-        distinct(&types_below(&store, "ses_main", scenario.through)),
-        sorted(&RETAINED_HISTORY)
-    );
-    assert!(
-        events(&store, "ses_main")
-            .iter()
-            .filter(|event| event.seq > scenario.through)
-            .any(|event| event.type_.as_str() == Some("session.step.failed.1"))
-    );
-    assert_eq!(
-        service
-            .prune_compacted(session, 1_000 + 7 * DAY, none)
-            .await
-            .unwrap(),
-        history_pruning::Pruned::default()
-    );
-}
-
-#[compio::test]
-async fn pruning_rechecks_active_revert_job_and_digest_per_batch() {
-    let store = support::store();
-    let client = store.client();
-    let service = Service::new(client.clone());
-
-    let mut untouched = Vec::new();
-    for (name, kind) in [
-        ("ses_failed", checkpoint::Compaction::Failed),
-        ("ses_remote", checkpoint::Compaction::Remote),
-    ] {
-        checkpoint::session(&client, name);
-        checkpoint::user(&service, name, "Only request", 1).await;
-        let answer = checkpoint::run(
-            &service,
-            name,
-            "Only answer",
-            checkpoint::Outcome::Succeeded,
-            1,
-        )
-        .await;
-        checkpoint::compaction(&client, &service, name, &answer, kind, 1).await;
-        checkpoint::user(&service, name, "Later request", 1).await;
-        untouched.push(name);
-    }
-
-    let pending = checkpoint::scenario(&client, &service, "ses_pending", 1).await;
-    let revision = store
-        .snapshot()
-        .unwrap()
-        .get::<ContextStateTable>(&checkpoint::key("ses_pending"))
-        .unwrap()
-        .unwrap()
-        .revision;
-    service
-        .compaction_admit(
-            AdmitInput {
-                id: None,
-                session: pending.session.clone(),
-                trigger: session_compaction::Trigger::Manual,
-                requested_through_message: checkpoint::message_id(&pending.ids.failed_tail),
-                requested_through_seq: checkpoint::seq(&client, &pending.ids.failed_tail),
-                base_context_revision: revision,
-                target_max_input_tokens: 1000,
-                config_digest: "d".repeat(64),
-                pressure: None,
-            },
-            1,
-        )
-        .await
-        .unwrap();
-    untouched.push("ses_pending");
-
-    let staged = checkpoint::scenario(&client, &service, "ses_staged", 1).await;
-    stage_revert(&service, &staged.session, &staged.ids.tail_user).await;
-    untouched.push("ses_staged");
-
-    let changed = checkpoint::scenario(&client, &service, "ses_changed", 1).await;
-    let boundary = changed.ids.boundary.clone();
-    client
-        .submit(move |tx| {
-            let mut row = tx
-                .get::<MessageTable>(&checkpoint::key(&boundary))?
-                .unwrap();
-            let JsonValue::Object(data) = &mut row.data else {
-                panic!()
-            };
-            data.insert("finish".into(), JsonValue::String("length".into()));
-            MessageTable::put(tx, &row)
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
-    untouched.push("ses_changed");
-
-    let running = checkpoint::scenario(&client, &service, "ses_running", 1).await;
-    let before = untouched
-        .iter()
-        .map(|name| counts(&store, name))
-        .collect::<Vec<_>>();
-    let running_before = counts(&store, "ses_running");
-    let busy = running.session.clone();
-    let swept = service
-        .prune_history(2, move || vec![busy.clone()], image_limit)
-        .await
-        .unwrap();
-    assert_eq!(swept.pruned, history_pruning::Pruned::default());
-    assert!(swept.failures.is_empty());
-    assert_eq!(counts(&store, "ses_running"), running_before);
-    assert_eq!(
-        untouched
-            .iter()
-            .map(|name| counts(&store, name))
-            .collect::<Vec<_>>(),
-        before
-    );
-
-    checkpoint::publish(
-        &service,
-        "ses_running",
-        "session.execution.started.1",
-        2,
-        "",
-    )
-    .await;
-    let deferred = service.prune_history(2, none, image_limit).await.unwrap();
-    assert!(deferred.failures.is_empty());
-    assert_eq!(
-        deferred.pruned.messages, 0,
-        "history pruning ignored an unsettled execution"
-    );
-    checkpoint::publish(
-        &service,
-        "ses_running",
-        "session.execution.succeeded.1",
-        2,
-        "",
-    )
-    .await;
-    let resumed = service.prune_history(2, none, image_limit).await.unwrap();
-    assert!(resumed.pruned.messages > 0);
-    assert!(counts(&store, "ses_running").0 < running_before.0);
-    assert_eq!(
-        untouched
-            .iter()
-            .map(|name| counts(&store, name))
-            .collect::<Vec<_>>(),
-        before
-    );
-
-    checkpoint::session(&client, "ses_bulk");
-    checkpoint::user(&service, "ses_bulk", "Bulk request", 1).await;
-    for index in 0..1_100 {
-        checkpoint::publish(
-            &service,
-            "ses_bulk",
-            "session.synthetic.1",
-            1,
-            &format!(r#","text":"Covered note {index}""#),
-        )
-        .await;
-    }
-    let boundary = checkpoint::run(
-        &service,
-        "ses_bulk",
-        "Bulk answer",
-        checkpoint::Outcome::Succeeded,
-        1,
-    )
-    .await;
-    checkpoint::compaction(
-        &client,
-        &service,
-        "ses_bulk",
-        &boundary,
-        checkpoint::Compaction::Ended,
-        1,
-    )
-    .await;
-    let through = checkpoint::seq(&client, &boundary);
-    let bulk = checkpoint::id("ses_bulk");
-    let bulk_before = counts(&store, "ses_bulk");
-    let covered_messages = rows(&store, "ses_bulk")
-        .iter()
-        .filter(|row| row.seq <= through)
-        .count();
-    let first_deletable = checkpoint::key(rows(&store, "ses_bulk")[1].id.as_str().unwrap());
-    let (observed, target) = (client.clone(), bulk.clone());
-    let first_batch = service
-        .prune_compacted(&bulk, 2, move || {
-            if observed
-                .snapshot()
-                .unwrap()
-                .get::<MessageTable>(&first_deletable)
-                .unwrap()
-                .is_none()
-            {
-                vec![target.clone()]
-            } else {
-                Vec::new()
-            }
-        })
-        .await
-        .unwrap();
-    assert_eq!(first_batch.messages, 50);
-    assert_eq!(first_batch.events, 0);
-    assert_eq!(
-        counts(&store, "ses_bulk"),
-        (bulk_before.0 - 50, bulk_before.1)
-    );
-
-    let rest = service.prune_compacted(&bulk, 2, none).await.unwrap();
-    assert_eq!(first_batch.messages + rest.messages, covered_messages);
-    assert_eq!(rest.events, bulk_before.1 - counts(&store, "ses_bulk").1);
-    let below = rows(&store, "ses_bulk")
-        .into_iter()
-        .filter(|row| row.seq < through)
-        .map(|row| row.id.to_utf8().unwrap())
-        .collect::<Vec<_>>();
-    assert!(below.is_empty());
-    assert!(
-        !types_below(&store, "ses_bulk", through)
-            .iter()
-            .any(|type_| type_ == "session.synthetic.1")
-    );
-}
-
-#[compio::test]
-async fn covered_attachment_creates_durable_retirement_candidate() {
-    let store = support::store();
-    let service = Service::new(store.client());
-    let scenario = checkpoint::scenario(&store.client(), &service, "ses_main", 1_000).await;
-    let digest = "a".repeat(64);
-    let content = parse_json(&format!(
-        r#"[{{"content":{{"type":"managed","digest":"{digest}","bytes":1,"path":"attachments/sha256/aa/{digest}"}},"mime":"text/plain"}}]"#
-    )).unwrap();
-    let id = scenario.ids.first_user.clone();
-    store
-        .submit(move |tx| {
-            let mut row = tx.get::<MessageTable>(&checkpoint::key(&id))?.unwrap();
-            let JsonValue::Object(ref mut data) = row.data else {
-                panic!()
-            };
-            data.insert("files".into(), content);
-            MessageTable::put(tx, &row)
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
-
-    service
-        .prune_compacted(&scenario.session, 1_000, none)
-        .await
-        .unwrap();
-    let candidate = store
-        .snapshot()
-        .unwrap()
-        .get::<AttachmentRetirementTable>(&checkpoint::key(&digest))
-        .unwrap();
-    assert!(
-        candidate.is_some(),
-        "covered managed file needs a durable cleanup candidate"
-    );
-}
-
-#[compio::test]
-async fn pruning_retires_covered_legacy_compaction_rows_without_job_identity() {
-    let store = support::store();
-    let service = Service::new(store.client());
-    let scenario =
-        checkpoint::scenario(&store.client(), &service, "ses_legacy_compaction", 1_000).await;
-    let legacy = scenario.ids.first_user.clone();
-    let id = legacy.clone();
-    store
-        .submit(move |tx| {
-            let mut row = tx.get::<MessageTable>(&checkpoint::key(&id))?.unwrap();
-            row.type_ = "compaction".into();
-            row.data = parse_json(
-                r#"{"status":"completed","reason":"legacy","summary":"LEGACY_SUMMARY_SENTINEL","recent":"","time":{"created":1000}}"#,
-            )
-            .unwrap();
-            MessageTable::put(tx, &row)
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
-    let history = service.compaction_history(&scenario.session).unwrap();
-
-    service
-        .prune_compacted(&scenario.session, 1_000, none)
-        .await
-        .unwrap();
-
-    let remaining = rows(&store, "ses_legacy_compaction");
-    assert!(
-        remaining
-            .iter()
-            .all(|row| row.id.as_str() != Some(legacy.as_str())),
-        "a covered compaction row without a jobID is not read by compaction history"
-    );
-    assert!(
-        remaining
-            .iter()
-            .all(|row| !ycoding_schema::stringify_json(&row.data)
-                .contains("LEGACY_SUMMARY_SENTINEL"))
-    );
-    assert_eq!(
-        service.compaction_history(&scenario.session).unwrap(),
-        history
+        service.recent(&scenario.session, 1_000).unwrap().len(),
+        left.len()
     );
 }
 
@@ -1016,13 +486,13 @@ fn usage_pricing_releases_its_source_snapshot_and_rejects_stale_publication() {
     });
     let views = usage_view::Service::new(Service::new(client), Some(pricing));
 
-    assert!(!views.publish().unwrap());
+    assert!(views.publish().unwrap());
     assert!(changed.load(Ordering::SeqCst));
     assert_eq!(
         observed.load(Ordering::SeqCst),
         Options::core().max_snapshots
     );
-    assert!(views.read_prepared(&[]).unwrap().is_none());
+    assert!(views.refresh_in().unwrap().is_some());
 }
 
 #[compio::test]
@@ -1142,7 +612,7 @@ async fn legacy_admission_receipts_are_ready_before_pruning() {
 }
 
 #[compio::test]
-async fn pruned_prompt_retry_returns_original_admission_until_revert() {
+async fn a_retry_of_a_prompt_an_earlier_version_removed_returns_original_admission_until_revert() {
     let store = support::store();
     let client = store.client();
     let service = Service::new(client.clone());
@@ -1157,14 +627,13 @@ async fn pruned_prompt_retry_returns_original_admission_until_revert() {
                     if data.get(&"inputID".into()) == Some(&JsonValue::String(covered.as_str().into())))
         })
         .unwrap();
-    assert!(
-        service
-            .prune_compacted(session, 1_000, none)
-            .await
-            .unwrap()
-            .messages
-            > 0
-    );
+    checkpoint::remove_covered(&store.client(), "ses_main", scenario.through);
+    let admitted = EventTable::primary_key(&original);
+    store
+        .submit(move |tx| tx.delete::<EventTable>(&admitted))
+        .unwrap()
+        .await
+        .unwrap();
     let present = || {
         store
             .snapshot()
@@ -1243,43 +712,6 @@ async fn pruned_prompt_retry_returns_original_admission_until_revert() {
 }
 
 #[compio::test]
-async fn pruning_changes_neither_next_provider_request_nor_live_state() {
-    let store = support::store();
-    let client = store.client();
-    let service = Service::new(client.clone());
-    let scenario = checkpoint::scenario(&client, &service, "ses_main", 1_000).await;
-    let session = &scenario.session;
-    let state = || {
-        let snapshot = store.snapshot().unwrap();
-        (
-            service.model_history(session).unwrap(),
-            live_state::capture(&snapshot, session).unwrap(),
-            service.latest(session, "user").unwrap(),
-            service.latest(session, "assistant").unwrap(),
-            service.recent(session, 12).unwrap(),
-            service.first_user_message_if_only(session).unwrap(),
-            service.transcript(session).unwrap(),
-            service.unsettled_tool_messages(session).unwrap(),
-        )
-    };
-    let before = state();
-    assert!(matches!(
-        &before.0[0].message,
-        session_message::Info::Synthetic(synthetic)
-            if synthetic.text.to_utf8().unwrap().contains("conversation-checkpoint")
-    ));
-    assert!(
-        service
-            .prune_compacted(session, 1_000, none)
-            .await
-            .unwrap()
-            .messages
-            > 0
-    );
-    assert_eq!(state(), before);
-}
-
-#[compio::test]
 async fn startup_backfill_and_repeated_sweep_are_idempotent() {
     let store = support::store();
     let client = store.client();
@@ -1287,20 +719,22 @@ async fn startup_backfill_and_repeated_sweep_are_idempotent() {
     checkpoint::scenario(&client, &service, "ses_first", 1).await;
     checkpoint::scenario(&client, &service, "ses_second", 1).await;
     let before = [counts(&store, "ses_first"), counts(&store, "ses_second")];
-    let swept = service.prune_history(2, none, image_limit).await.unwrap();
+    let swept = service
+        .prune_history(120_000, none, image_limit)
+        .await
+        .unwrap();
     let after = [counts(&store, "ses_first"), counts(&store, "ses_second")];
     assert!(swept.failures.is_empty());
-    assert!(after[0].0 < before[0].0);
-    assert!(after[1].0 < before[1].0);
-    assert_eq!(
-        swept.pruned.messages,
-        before[0].0 - after[0].0 + before[1].0 - after[1].0
-    );
+    assert_eq!([after[0].0, after[1].0], [before[0].0, before[1].0]);
+    assert_eq!(swept.pruned.messages, 0);
     assert_eq!(
         swept.pruned.events,
         before[0].1 - after[0].1 + before[1].1 - after[1].1
     );
-    let repeated = service.prune_history(2, none, image_limit).await.unwrap();
+    let repeated = service
+        .prune_history(120_000, none, image_limit)
+        .await
+        .unwrap();
     assert_eq!(repeated.pruned, history_pruning::Pruned::default());
     assert!(repeated.failures.is_empty());
     assert_eq!(
@@ -1335,209 +769,10 @@ async fn summary_floor_may_precede_the_context_state_boundary() {
             .through,
         scenario.through
     );
-    assert!(
-        service
-            .prune_compacted(&scenario.session, 2, none)
-            .await
-            .unwrap()
-            .messages
-            > 0
-    );
 }
 
 #[compio::test]
-async fn activation_event_cutoff_preserves_references_to_a_retained_tail_message() {
-    let store = support::store();
-    let service = Service::new(store.client());
-    checkpoint::session(&store.client(), "ses_tail_during_compaction");
-    checkpoint::user(&service, "ses_tail_during_compaction", "Covered request", 1).await;
-    let boundary = checkpoint::run(
-        &service,
-        "ses_tail_during_compaction",
-        "Covered answer",
-        checkpoint::Outcome::Succeeded,
-        1,
-    )
-    .await;
-    let (_, tail) = checkpoint::compaction_with_tail(
-        &store.client(),
-        &service,
-        "ses_tail_during_compaction",
-        &boundary,
-        1,
-        "Retained tail",
-    )
-    .await;
-    let consumed = events(&store, "ses_tail_during_compaction")
-        .into_iter()
-        .find(|event| {
-            event.type_.as_str() == Some("session.input.consumed.1")
-                && matches!(
-                    &event.data,
-                    JsonValue::Object(data)
-                        if matches!(
-                            data.get(&"inputIDs".into()),
-                            Some(JsonValue::Array(inputs))
-                                if inputs.iter().any(|input| matches!(input, JsonValue::String(id) if id.as_str() == Some(tail.as_str())))
-                        )
-                )
-        })
-        .unwrap();
-
-    service
-        .prune_compacted(&checkpoint::id("ses_tail_during_compaction"), 2, none)
-        .await
-        .unwrap();
-
-    assert!(
-        rows(&store, "ses_tail_during_compaction")
-            .iter()
-            .any(|row| row.id.as_str() == Some(&tail))
-    );
-    assert!(events(&store, "ses_tail_during_compaction").contains(&consumed));
-}
-
-#[compio::test]
-async fn every_batch_rechecks_checkpoint_and_session_fences() {
-    for fence in [
-        "sequence", "digest", "revert", "pending", "running", "ended", "boundary", "session",
-    ] {
-        let store = support::store();
-        let client = store.client();
-        let service = Service::new(client.clone());
-        checkpoint::session(&client, "ses_bulk");
-        let first = checkpoint::user(&service, "ses_bulk", "First request", 1).await;
-        for index in 0..410 {
-            checkpoint::publish(
-                &service,
-                "ses_bulk",
-                "session.synthetic.1",
-                1,
-                &format!(r#", "text":"Note {index}""#),
-            )
-            .await;
-        }
-        let boundary = checkpoint::run(
-            &service,
-            "ses_bulk",
-            "Answer",
-            checkpoint::Outcome::Succeeded,
-            1,
-        )
-        .await;
-        let job = checkpoint::compaction(
-            &client,
-            &service,
-            "ses_bulk",
-            &boundary,
-            checkpoint::Compaction::Ended,
-            1,
-        )
-        .await;
-        let before = counts(&store, "ses_bulk");
-        let (start, started) = std::sync::mpsc::channel();
-        let observed = client.clone();
-        let writer = std::thread::spawn(move || {
-            started.recv().unwrap();
-            client
-                .submit(move |tx| {
-                    match fence {
-                        "sequence" | "digest" => {
-                            let mut state = tx
-                                .get::<ContextStateTable>(&checkpoint::key("ses_bulk"))?
-                                .unwrap();
-                            if fence == "sequence" {
-                                state.covered_through_seq =
-                                    state.covered_through_seq.map(|seq| seq - 1);
-                            }
-                            if fence == "digest" {
-                                state.manifest_digest = None;
-                            }
-                            ContextStateTable::put(tx, &state)?;
-                        }
-                        "revert" => {
-                            let mut row = tx
-                                .get::<SessionTable>(&checkpoint::key("ses_bulk"))?
-                                .unwrap();
-                            row.revert = Some(Document::new(
-                                parse_json(&format!(r#"{{"messageID":"{boundary}"}}"#)).unwrap(),
-                            )?);
-                            SessionTable::put(tx, &row)?;
-                        }
-                        "pending" | "running" => {
-                            let mut row = tx.get::<JobTable>(&checkpoint::key(&job))?.unwrap();
-                            row.id = "cmp_extra".into();
-                            row.status = fence.into();
-                            row.time_ended = None;
-                            row.manifest_digest = None;
-                            row.time_started = (fence == "running").then_some(1);
-                            row.lease_owner = (fence == "running").then(|| "owner".into());
-                            row.lease_expires_at = (fence == "running").then_some(60_000);
-                            JobTable::insert(tx, &row)?;
-                        }
-                        "ended" => {
-                            tx.delete::<JobTable>(&checkpoint::key(&job))?;
-                        }
-                        "boundary" => {
-                            let mut row = tx
-                                .get::<MessageTable>(&checkpoint::key(&boundary))?
-                                .unwrap();
-                            let JsonValue::Object(data) = &mut row.data else {
-                                panic!()
-                            };
-                            data.insert("finish".into(), JsonValue::String("length".into()));
-                            MessageTable::put(tx, &row)?;
-                        }
-                        "session" => {
-                            tx.delete::<SessionTable>(&checkpoint::key("ses_bulk"))?;
-                        }
-                        _ => unreachable!(),
-                    }
-                    Ok(())
-                })
-                .unwrap()
-                .wait()
-                .unwrap();
-        });
-        let first = checkpoint::key(&first);
-        let target = checkpoint::id("ses_bulk");
-        let pruning_target = target.clone();
-        let triggered = Arc::new(AtomicBool::new(false));
-        let pruned = service
-            .prune_compacted(&pruning_target, 2, move || {
-                if !triggered.load(Ordering::SeqCst)
-                    && observed
-                        .snapshot()
-                        .unwrap()
-                        .get::<MessageTable>(&first)
-                        .unwrap()
-                        .is_none()
-                    && !triggered.swap(true, Ordering::SeqCst)
-                {
-                    start.send(()).unwrap();
-                    return vec![target.clone()];
-                }
-                Vec::new()
-            })
-            .await
-            .unwrap();
-        writer.join().unwrap();
-        assert_eq!(pruned.messages, 50, "{fence}");
-        assert_eq!(pruned.events, 0, "{fence}");
-        assert_eq!(
-            service
-                .prune_compacted(&checkpoint::id("ses_bulk"), 2, none)
-                .await
-                .unwrap(),
-            history_pruning::Pruned::default(),
-            "{fence}"
-        );
-        assert_eq!(events(&store, "ses_bulk").len(), before.1, "{fence}");
-    }
-}
-
-#[compio::test]
-async fn mandatory_recompaction_uses_the_same_checkpoint_after_prune_and_reopen() {
+async fn a_second_compaction_builds_on_the_same_summary_after_covered_rows_are_gone_and_a_reopen() {
     use ycoding_core::session::{
         compaction::{self, Input, LiveState},
         compaction_job::{EndInput, Lease, Target},
@@ -1577,7 +812,7 @@ async fn mandatory_recompaction_uses_the_same_checkpoint_after_prune_and_reopen(
     let admit = |revision| AdmitInput {
         id: None,
         session: session.clone(),
-        trigger: session_compaction::Trigger::Mandatory,
+        trigger: session_compaction::Trigger::Automatic,
         requested_through_message: message_id.clone(),
         requested_through_seq: row.seq,
         base_context_revision: revision,
@@ -1639,6 +874,8 @@ async fn mandatory_recompaction_uses_the_same_checkpoint_after_prune_and_reopen(
     };
     let settlement =
         |job: &ycoding_store::session::Job, revision, manifest: Manifest, now| EndInput {
+            basis: None,
+            fence: None,
             id: session_compaction::Id::decode(&JsonValue::String(job.id.clone())).unwrap(),
             owner: "owner".into(),
             revision,
@@ -1675,16 +912,19 @@ async fn mandatory_recompaction_uses_the_same_checkpoint_after_prune_and_reopen(
         max_manifest_bytes: 4096,
         ..Resolved::default()
     };
-    let anticipated = ycoding_store::session::Job {
-        base_context_revision: 1,
-        ..ended
-    };
+    assert_eq!(ended.status.as_str(), Some("ended"));
+    service.compaction_admit(admit(1), 7).await.unwrap();
+    let job = service
+        .compaction_claim(Target::Session(session.clone()), lease(8))
+        .await
+        .unwrap()
+        .unwrap();
     let expected = compaction::manifest(Input {
         store: &service,
-        job: &anticipated,
+        job: &job,
         policy: &policy,
-        helper_context_window: None,
-        context_window: 0,
+        helper_input_tokens: None,
+        rank: None,
         token_ratio: 1.0,
         overhead_tokens: 0,
         generate: None,
@@ -1692,14 +932,7 @@ async fn mandatory_recompaction_uses_the_same_checkpoint_after_prune_and_reopen(
     })
     .await
     .unwrap();
-    assert!(
-        service
-            .prune_compacted(&session, 6, none)
-            .await
-            .unwrap()
-            .messages
-            > 0
-    );
+    checkpoint::remove_covered(&store.client(), name, row.seq);
     assert!(
         client
             .snapshot()
@@ -1718,18 +951,12 @@ async fn mandatory_recompaction_uses_the_same_checkpoint_after_prune_and_reopen(
     drop(client);
     let reopened = Store::open(&path, Options::core(), catalog).unwrap();
     let service = Service::new(reopened.client());
-    service.compaction_admit(admit(1), 7).await.unwrap();
-    let job = service
-        .compaction_claim(Target::Session(session.clone()), lease(8))
-        .await
-        .unwrap()
-        .unwrap();
     let manifest = compaction::manifest(Input {
         store: &service,
         job: &job,
         policy: &policy,
-        helper_context_window: None,
-        context_window: 0,
+        helper_input_tokens: None,
+        rank: None,
         token_ratio: 1.0,
         overhead_tokens: 0,
         generate: None,
@@ -1772,7 +999,7 @@ async fn file_pruning_waits_for_backup_without_blocking_runtime_or_writer_and_re
     let store = file_store(&path, 42);
     let client = store.client();
     let service = Service::new(client.clone());
-    let scenario = checkpoint::scenario(&client, &service, "ses_backup", 1).await;
+    checkpoint::scenario(&client, &service, "ses_backup", 1).await;
     let before = counts(&store, "ses_backup");
     let original_messages = rows(&store, "ses_backup");
     let original_events = events(&store, "ses_backup");
@@ -1790,7 +1017,7 @@ async fn file_pruning_waits_for_backup_without_blocking_runtime_or_writer_and_re
     });
     started.await.unwrap();
     use futures_util::FutureExt;
-    let mut pruning = std::pin::pin!(service.prune_compacted(&scenario.session, 2, none).fuse());
+    let mut pruning = std::pin::pin!(service.prune_history(120_000, none, image_limit).fuse());
     futures_util::select! {
         result = pruning.as_mut() => panic!("pruning settled before backup: {result:?}"),
         result = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
@@ -1807,7 +1034,8 @@ async fn file_pruning_waits_for_backup_without_blocking_runtime_or_writer_and_re
         .unwrap()
         .unwrap();
     assert_eq!(worker.join().unwrap(), backup::Status::Ready);
-    assert!(pruned.messages > 0 && pruned.events > 0);
+    assert!(pruned.failures.is_empty());
+    assert!(pruned.pruned.events > 0);
     assert!(backup::marker(&path).is_file());
     let restored_path = directory.join("restored.redb");
     std::fs::copy(backup::path(&path), &restored_path).unwrap();
@@ -1821,7 +1049,7 @@ async fn file_pruning_waits_for_backup_without_blocking_runtime_or_writer_and_re
 }
 
 #[compio::test]
-async fn invalid_backup_keeps_all_compacted_rows_until_retry() {
+async fn invalid_backup_keeps_all_rows_until_retry() {
     use ycoding_store::backup;
     let directory = std::env::temp_dir().join(format!(
         "ycoding-core-refused-backup-{}",
@@ -1831,19 +1059,12 @@ async fn invalid_backup_keeps_all_compacted_rows_until_retry() {
     let path = directory.join("core.redb");
     let store = file_store(&path, 43);
     let service = Service::new(store.client());
-    let scenario = checkpoint::scenario(&store.client(), &service, "ses_backup", 1).await;
+    checkpoint::scenario(&store.client(), &service, "ses_backup", 1).await;
     let before = counts(&store, "ses_backup");
     std::fs::write(backup::path(&path), b"invalid backup").unwrap();
     assert_eq!(
         service
-            .prune_compacted(&scenario.session, 2, none)
-            .await
-            .unwrap(),
-        history_pruning::Pruned::default()
-    );
-    assert_eq!(
-        service
-            .prune_history(3, none, image_limit)
+            .prune_history(120_000, none, image_limit)
             .await
             .unwrap()
             .pruned,
@@ -1856,110 +1077,17 @@ async fn invalid_backup_keeps_all_compacted_rows_until_retry() {
     std::fs::remove_file(backup::path(&path)).unwrap();
     assert!(
         service
-            .prune_history(4, none, image_limit)
+            .prune_history(120_001, none, image_limit)
             .await
             .unwrap()
             .pruned
-            .messages
+            .events
             > 0
     );
     assert!(backup::marker(&path).is_file());
     drop(service);
     store.shutdown().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
-}
-
-#[compio::test]
-async fn checkpoint_sweeps_seal_backup_only_when_eligible_rows_can_be_deleted() {
-    use ycoding_store::backup;
-    let directory = std::env::temp_dir().join(format!(
-        "ycoding-core-checkpoint-noop-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let path = directory.join("core.redb");
-    let store = file_store(&path, 45);
-    let client = store.client();
-    let service = Service::new(client.clone());
-    let artifacts = || {
-        (
-            backup::path(&path).is_file(),
-            backup::marker(&path).is_file(),
-        )
-    };
-    let empty_sweep = service.prune_history(1, none, image_limit).await.unwrap();
-    let after_empty = artifacts();
-
-    let covered = checkpoint::scenario(&client, &service, "ses_checkpoint_covered", 1).await;
-    let active = covered.session.clone();
-    let before = counts(&store, "ses_checkpoint_covered");
-    let busy_sweep = service
-        .prune_history(2, move || vec![active.clone()], image_limit)
-        .await
-        .unwrap();
-    let after_busy = artifacts();
-    let busy_counts = counts(&store, "ses_checkpoint_covered");
-
-    let name = "ses_checkpoint_minimal";
-    let minimal = checkpoint::id(name);
-    checkpoint::session(&client, name);
-    checkpoint::publish(&service, name, "session.execution.started.1", 1, "").await;
-    let boundary = checkpoint::user(&service, name, "First request", 1).await;
-    checkpoint::publish(&service, name, "session.execution.succeeded.1", 1, "").await;
-    checkpoint::compaction(
-        &client,
-        &service,
-        name,
-        &boundary,
-        checkpoint::Compaction::Ended,
-        1,
-    )
-    .await;
-    assert!(
-        history_pruning::checkpoint(&store.snapshot().unwrap(), &minimal)
-            .unwrap()
-            .is_some()
-    );
-    let active = covered.session.clone();
-    let minimal_sweep = service
-        .prune_history(2, move || vec![active.clone()], image_limit)
-        .await
-        .unwrap();
-    let after_minimal = artifacts();
-
-    checkpoint::publish(&service, name, "session.execution.started.1", 3, "").await;
-    checkpoint::publish(&service, name, "session.execution.succeeded.1", 3, "").await;
-    let event_only = service.prune_compacted(&minimal, 4, none).await.unwrap();
-    let after_event_only = artifacts();
-    let eligible_sweep = service.prune_history(4, none, image_limit).await.unwrap();
-    let after_eligible = artifacts();
-    drop(service);
-    drop(client);
-    store.shutdown().unwrap();
-    std::fs::remove_dir_all(directory).unwrap();
-
-    assert!(empty_sweep.failures.is_empty());
-    assert_eq!(empty_sweep.pruned, history_pruning::Pruned::default());
-    assert_eq!(after_empty, (false, false), "no deletable rows");
-    assert!(busy_sweep.failures.is_empty());
-    assert_eq!(busy_sweep.pruned, history_pruning::Pruned::default());
-    assert_eq!(busy_counts, before);
-    assert_eq!(after_busy, (false, false), "executing Session");
-    assert!(minimal_sweep.failures.is_empty());
-    assert_eq!(
-        minimal_sweep.pruned,
-        history_pruning::Pruned {
-            messages: 1,
-            events: 2,
-        }
-    );
-    assert_eq!(after_minimal, (true, true));
-    assert_eq!(event_only.messages, 0);
-    assert_eq!(event_only.events, 2);
-    assert_eq!(after_event_only, (true, true));
-    assert!(eligible_sweep.failures.is_empty());
-    assert!(eligible_sweep.pruned.messages > 0 && eligible_sweep.pruned.events > 0);
-    assert_eq!(after_eligible, (true, true));
 }
 
 #[compio::test]
@@ -2195,11 +1323,12 @@ async fn settled_sweep_replaces_projected_fork_images_at_exact_idle_boundary() {
             .failures
             .is_empty()
     );
-    assert!(
-        !events(&store, name)
+    let settled = || {
+        events(&store, name)
             .iter()
             .any(|e| e.type_.as_str() == Some("session.tool.success.1"))
-    );
+    };
+    assert!(settled());
     assert!(
         service
             .prune_history(DAY + 1, none, image_limit)
@@ -2208,6 +1337,7 @@ async fn settled_sweep_replaces_projected_fork_images_at_exact_idle_boundary() {
             .failures
             .is_empty()
     );
+    assert!(!settled());
     assert_eq!(message(&child), inherited);
     assert!(
         service
@@ -2228,26 +1358,13 @@ async fn settled_sweep_replaces_projected_fork_images_at_exact_idle_boundary() {
     );
     assert!(rewritten.contains("[51204 bytes of base64 data omitted]"));
     assert!(rewritten.contains("caption") && rewritten.contains("notes"));
-    assert!(
-        rows(&store, name)
-            .iter()
-            .all(|row| row.id.as_str() != Some(id))
-    );
-    let prepared = history_pruning::checkpoint(&store.snapshot().unwrap(), &checkpoint::id(name))
-        .unwrap()
-        .unwrap();
+    let covered = ycoding_schema::stringify_json(&message(name));
+    assert!(covered.contains("YWJj") && !covered.contains("[Image removed"));
     assert_eq!(
-        service.transcript(&checkpoint::id(name)).unwrap()[0].encode(),
-        history_pruning::checkpoint_message(&prepared)
-            .unwrap()
-            .message
-            .encode()
+        service.transcript(&checkpoint::id(name)).unwrap()[0].id(),
+        &checkpoint::message_id(id)
     );
-    assert!(
-        !events(&store, name)
-            .iter()
-            .any(|e| e.type_.as_str() == Some("session.tool.success.1"))
-    );
+    assert!(!settled());
 }
 
 #[compio::test]
@@ -2777,4 +1894,264 @@ async fn settled_image_pass_skips_write_transactions_for_messages_without_images
         before_writes
     );
     assert_eq!(client.active_snapshots(), 0);
+}
+
+fn exposed_jobs(store: &Store, session: &str) -> usize {
+    exposed_in(&store.snapshot().unwrap(), session)
+}
+
+fn exposed_in(snapshot: &ycoding_store::Snapshot, session: &str) -> usize {
+    let state = snapshot
+        .get::<ContextStateTable>(&checkpoint::key(session))
+        .unwrap()
+        .unwrap();
+    let digest = state.manifest_digest.unwrap().to_utf8().unwrap();
+    snapshot
+        .index::<ycoding_store::session::JobTable>(
+            "session_compaction_job_manifest_idx",
+            &checkpoint::key(&digest),
+            None,
+            10,
+        )
+        .unwrap()
+        .len()
+}
+
+async fn name_the_active_summary(store: &Store, session: &str, job: &str) {
+    use ycoding_store::session::{Job, JobTable};
+    let (session, job) = (session.to_string(), job.to_string());
+    store
+        .submit(move |tx| {
+            let state = tx
+                .get::<ContextStateTable>(&checkpoint::key(&session))?
+                .unwrap();
+            let row = tx.get::<JobTable>(&checkpoint::key(&job))?.unwrap();
+            JobTable::put(
+                tx,
+                &Job {
+                    manifest_digest: state.manifest_digest,
+                    ..row
+                },
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn an_ended_job_never_names_the_active_summary_so_version_0_4_6_removes_nothing() {
+    let store = support::store();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let kept = checkpoint::scenario(&client, &service, "ses_kept", 1_000).await;
+    let gone = checkpoint::scenario(&client, &service, "ses_gone", 1_000).await;
+    assert_eq!(exposed_jobs(&store, "ses_kept"), 0);
+    assert_eq!(service.protect_covered_history(2_000).await.unwrap(), 0);
+
+    name_the_active_summary(&store, "ses_kept", &kept.job).await;
+    name_the_active_summary(&store, "ses_gone", &gone.job).await;
+    checkpoint::remove_covered(&client, "ses_gone", gone.through);
+    let state = || {
+        (
+            rows(&store, "ses_kept"),
+            service.model_history(&kept.session).unwrap(),
+            service.compaction_history(&kept.session).unwrap(),
+        )
+    };
+    let before = state();
+    assert_eq!(exposed_jobs(&store, "ses_kept"), 1);
+    assert_eq!(service.protect_covered_history(3_000).await.unwrap(), 1);
+    assert_eq!(exposed_jobs(&store, "ses_kept"), 0);
+    assert_eq!(exposed_jobs(&store, "ses_gone"), 1);
+    assert_eq!(state(), before);
+    assert_eq!(service.protect_covered_history(4_000).await.unwrap(), 0);
+}
+
+const UPDATED: [&str; 6] = [
+    "ses_update_a",
+    "ses_update_b",
+    "ses_update_c",
+    "ses_update_d",
+    "ses_update_e",
+    "ses_update_f",
+];
+
+/// Leaves a compacted Session as version 0.4.6 does: a marker, and two ended jobs that name the
+/// active summary.
+async fn mark_as_version_0_4_6(store: &Store, scenario: checkpoint::Scenario) {
+    use ycoding_store::session::{
+        Job, JobTable, TranscriptCheckpoint, TranscriptCheckpointTable, TranscriptRetirement,
+        TranscriptRetirementTable,
+    };
+    store
+        .submit(move |tx| {
+            let session = scenario.session.as_lossless();
+            let name = session.to_utf8().unwrap();
+            let state = tx
+                .get::<ContextStateTable>(&checkpoint::key(&name))?
+                .unwrap();
+            let digest = state.manifest_digest.unwrap();
+            let job = Job {
+                manifest_digest: Some(digest.clone()),
+                ..tx.get::<JobTable>(&checkpoint::key(&scenario.job))?
+                    .unwrap()
+            };
+            JobTable::put(tx, &job)?;
+            TranscriptCheckpointTable::insert(
+                tx,
+                &TranscriptCheckpoint {
+                    session_id: session.clone(),
+                    seq: scenario.through,
+                    manifest_digest: digest.clone(),
+                    context_revision: state.revision,
+                    activated: state.time_activated.unwrap(),
+                    job_id: job.id.clone(),
+                    boundary_id: scenario.ids.boundary.as_str().into(),
+                    boundary_revision: None,
+                    boundary_source: None,
+                    id: format!("msg_compaction_{}", digest.to_utf8().unwrap()).into(),
+                    revision: "1".into(),
+                },
+            )?;
+            TranscriptRetirementTable::put(
+                tx,
+                &TranscriptRetirement {
+                    session_id: session.clone(),
+                    through: scenario.through,
+                },
+            )?;
+            JobTable::insert(
+                tx,
+                &Job {
+                    id: format!("cmp_second_{name}").into(),
+                    ..job
+                },
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn an_update_exposes_no_changed_session_to_version_0_4_6_after_any_commit() {
+    use ycoding_store::session::TranscriptCheckpointTable;
+    let store = support::store();
+    let service = Service::new(store.client());
+    let mut scenarios = Vec::new();
+    for name in UPDATED {
+        scenarios.push(checkpoint::scenario(&store.client(), &service, name, 1_000).await);
+    }
+    let state = || {
+        UPDATED.map(|name| {
+            (
+                rows(&store, name),
+                service.model_history(&checkpoint::id(name)).unwrap(),
+            )
+        })
+    };
+    let before = state();
+    let marked = || {
+        let snapshot = store.snapshot().unwrap();
+        let marks = UPDATED.map(|name| {
+            snapshot
+                .get::<TranscriptCheckpointTable>(&checkpoint::key(name))
+                .unwrap()
+                .is_some()
+        });
+        let exposed = UPDATED.map(|name| exposed_in(&snapshot, name));
+        assert_eq!(exposed, marks.map(|marked| if marked { 2 } else { 0 }));
+        marks.into_iter().filter(|marked| *marked).count()
+    };
+    assert_eq!(marked(), 0);
+    let gate = |held: std::sync::mpsc::Receiver<()>| {
+        store
+            .submit(move |_| {
+                let _ = held.recv();
+                Ok(())
+            })
+            .unwrap()
+    };
+    let (open, held) = std::sync::mpsc::channel();
+    let writer = gate(held);
+    let mut marking = Box::pin(futures_util::future::join_all(
+        scenarios
+            .into_iter()
+            .map(|scenario| mark_as_version_0_4_6(&store, scenario)),
+    ));
+    assert!(futures_util::poll!(marking.as_mut()).is_pending());
+    drop(open);
+    writer.await.unwrap();
+    marking.await;
+    let mut update = Box::pin(service.protect_covered_history(3_000));
+    let mut finished = false;
+    while !finished {
+        finished = futures_util::poll!(update.as_mut()).is_ready();
+        marked();
+        store.submit(|_| Ok(())).unwrap().await.unwrap();
+    }
+    service.protect_covered_history(4_000).await.unwrap();
+    assert_eq!(marked(), 0);
+    assert_eq!(state(), before);
+    assert_eq!(service.protect_covered_history(5_000).await.unwrap(), 0);
+}
+
+#[compio::test]
+async fn an_update_passes_unreadable_restore_records_and_still_releases_every_session() {
+    use ycoding_store::session::TranscriptCheckpointTable;
+    const DAMAGED: [&str; 2] = ["ses_absent", "ses_update_c"];
+    let store = support::store();
+    let service = Service::new(store.client());
+    let mut scenarios = Vec::new();
+    for name in UPDATED {
+        scenarios.push(checkpoint::scenario(&store.client(), &service, name, 1_000).await);
+    }
+    store
+        .submit(|tx| {
+            for name in DAMAGED {
+                ycoding_store::resources::set_kv(
+                    tx,
+                    &format!("transcript-restore:{name}").into(),
+                    &Document::new(parse_json(r#"{"sessionID":7}"#).unwrap())?,
+                    2_000,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    for scenario in scenarios {
+        mark_as_version_0_4_6(&store, scenario).await;
+    }
+    let histories = || UPDATED.map(|name| service.model_history(&checkpoint::id(name)).unwrap());
+    let before = histories();
+    service.protect_covered_history(3_000).await.unwrap();
+    let marked = store
+        .snapshot()
+        .unwrap()
+        .scan::<TranscriptCheckpointTable>(Bound::Unbounded, Bound::Unbounded, 10)
+        .unwrap()
+        .len();
+    assert_eq!(marked, 0);
+    let restoring = || {
+        let snapshot = store.snapshot().unwrap();
+        UPDATED.into_iter().chain(DAMAGED).any(|name| {
+            ycoding_store::resources::get_kv(
+                &snapshot,
+                &format!("transcript-restore:{name}").into(),
+            )
+            .unwrap()
+            .is_some()
+        })
+    };
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(30), async {
+        while restoring() {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("an unreadable restore record stopped the ones behind it");
+    assert_eq!(histories(), before);
 }

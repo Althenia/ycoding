@@ -253,6 +253,7 @@ fn request(id: &str, suffix: &str, number: i64) -> resources::Request {
         continuation: "full".into(),
         usage_reported: Some(1),
         cache_read_reported: None,
+        cache_write_reported: None,
         timing: None,
         cost: Some(1.0),
         tokens: tables::Document::new(
@@ -833,7 +834,9 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
             .unwrap()
             .get::<analytics::DeliveryTable>(&[])
             .unwrap()
-            .is_some_and(|delivery| delivery.purges.is_empty() && !delivery.purge_all)
+            .is_some_and(|delivery| {
+                !delivery.purge_all && delivery.purges.iter().all(|scope| scope == b"deleted-rows")
+            })
     );
     seed(&store, "ses_closing", OLD);
     let (entered, blocked) = std::sync::mpsc::sync_channel(1);

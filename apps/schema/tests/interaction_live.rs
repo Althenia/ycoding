@@ -1,6 +1,6 @@
 use ycoding_schema::{
     DomainDecode, DomainEncode,
-    interaction::{Capabilities, ControlRequest, Report, Selection, Status},
+    interaction::{Capabilities, ControlRequest, Detail, Report, Selection, Status},
     parse_json,
 };
 
@@ -120,5 +120,46 @@ fn local_capabilities_preserve_speech_choices_without_defaulting_missing_peers()
     round_trip::<Capabilities>(local).unwrap();
     assert!(
         Capabilities::decode(&parse_json(&local.replace("silent", "unknown")).unwrap()).is_err()
+    );
+}
+
+#[test]
+fn an_interaction_detail_names_each_target_kind_and_may_be_empty() {
+    for kind in [
+        "chrome-tab",
+        "chrome-owned",
+        "chrome-isolated",
+        "macos-window",
+    ] {
+        round_trip::<Detail>(&format!(
+            r#"{{"generation":"{GENERATION}","target":"{kind}"}}"#
+        ))
+        .unwrap();
+    }
+    round_trip::<Detail>(&format!(r#"{{"revealed":"{GENERATION}"}}"#)).unwrap();
+    round_trip::<Detail>("{}").unwrap();
+    assert!(
+        Detail::decode(
+            &parse_json(&format!(
+                r#"{{"generation":"{GENERATION}","target":"firefox-tab"}}"#
+            ))
+            .unwrap()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn an_interaction_status_carries_no_field_that_0_4_6_lacks() {
+    let status = Report::decode(
+        &parse_json(&format!(
+            r#"{{"state":"unavailable","revealed":"{GENERATION}","target":"chrome-tab"}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        status.encode(),
+        parse_json(r#"{"state":"unavailable"}"#).unwrap()
     );
 }

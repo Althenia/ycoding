@@ -39,6 +39,25 @@ export function appendTeamShellOutput(current: string, page: string, limit: numb
   return newline > 0 && newline < limit / 2 ? tail.slice(newline + 1) : tail
 }
 
+const unnamedSessionTitle = /^(?:(New)|Child) session - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+
+export function readableSessionTitle(title: string | undefined): string {
+  const unnamed = title?.match(unnamedSessionTitle)
+  if (unnamed) return unnamed[1] ? "New session" : "Child session"
+  return title || "New session"
+}
+
+export function shellSessionName(
+  shell: TeamShell,
+  family: { readonly tasks: readonly TeamSubagent[]; readonly sideChats: readonly TeamSideChat[] },
+): string {
+  return readableSessionTitle(
+    family.tasks.find((task) => task.sessionID === shell.ownerID)?.description ??
+      family.sideChats.find((item) => item.id === shell.ownerID)?.title ??
+      shell.ownerTitle,
+  )
+}
+
 export function shellOwnerLabel(
   shell: TeamShell,
   family: {
@@ -51,8 +70,8 @@ export function shellOwnerLabel(
   const owner = family.tasks.find((task) => task.sessionID === shell.ownerID)
   if (owner) return `${owner.agent ?? "Subagent"} · ${owner.description}`
   const chat = family.sideChats.find((item) => item.id === shell.ownerID)
-  if (chat) return `Side chat · ${chat.title}`
-  return shell.ownerTitle ? `${shell.ownerAgent ?? "Subagent"} · ${shell.ownerTitle}` : shell.ownerAgent ?? "Subagent"
+  if (chat) return `Side chat · ${readableSessionTitle(chat.title)}`
+  return shell.ownerTitle ? `${shell.ownerAgent ?? "Subagent"} · ${readableSessionTitle(shell.ownerTitle)}` : shell.ownerAgent ?? "Subagent"
 }
 
 type TeamSideChat = {
@@ -75,6 +94,7 @@ export type TeamPanelData = {
   readonly accountingUnsupported?: boolean
   readonly shells: readonly TeamShell[]
   readonly shellTruncated?: boolean
+  readonly shellRunningTruncated?: boolean
   readonly shellStatus: "loading" | "ready" | "unsupported" | "error"
   readonly sideChats: readonly TeamSideChat[]
   readonly sideChatStatus: "loading" | "ready" | "unsupported" | "error"
@@ -187,12 +207,12 @@ export function pinAction(task: TeamSubagent) {
   return { pinned, action: pinned ? "unpin" : "pin", label: `${pinned ? "Unpin" : "Pin"} ${task.description}`, title: pinned ? "Unpin" : "Pin" }
 }
 
-type ActivityData = Pick<TeamPanelData, "status" | "total" | "activeTotal" | "tasks" | "shells" | "shellStatus" | "next" | "shellTruncated">
+type ActivityData = Pick<TeamPanelData, "status" | "total" | "activeTotal" | "tasks" | "shells" | "shellStatus" | "next" | "shellTruncated" | "shellRunningTruncated">
 
 export function activityCounts(data: ActivityData) {
   const more = data.next !== undefined || data.total !== undefined && data.tasks.length < data.total
   const partialTasks = data.activeTotal === undefined && more
-  const partialShells = data.shellTruncated ?? more
+  const partialShells = data.shellRunningTruncated ?? data.shellTruncated ?? more
   const subagents = data.status === "ready" ? data.activeTotal ?? data.tasks.filter(task => isActiveSubagent(task.state)).length : undefined
   const shells = data.shellStatus === "ready" ? data.shells.filter(shell => shell.status === "running").length : undefined
   const partial = partialTasks || partialShells
@@ -210,12 +230,12 @@ export function teamActivityLabel(data: ActivityData): string {
   return `${counts.partial ? "At least " : ""}${counts.total} active`
 }
 
-export function runningExecution(data: Pick<TeamPanelData, "status" | "tasks" | "shellStatus" | "shells" | "next" | "shellTruncated">) {
+export function runningExecution(data: Pick<TeamPanelData, "status" | "tasks" | "shellStatus" | "shells" | "next" | "shellTruncated" | "shellRunningTruncated">) {
   return {
     tasks: data.tasks.filter((task) => task.state === "running"),
     shells: data.shells.filter((shell) => shell.status === "running"),
     taskNotice: data.status === "loading" ? "Subagents are loading." : data.status !== "ready" ? "Running subagents are unavailable." : data.next ? "More subagents may be available." : undefined,
-    shellNotice: data.shellStatus === "loading" ? "Shells are loading." : data.shellStatus !== "ready" ? "Running shells are unavailable." : data.shellTruncated ? "More shells may be available." : undefined,
+    shellNotice: data.shellStatus === "loading" ? "Shells are loading." : data.shellStatus !== "ready" ? "Running shells are unavailable." : data.shellRunningTruncated ?? data.shellTruncated ? "More shells may be available." : undefined,
   }
 }
 

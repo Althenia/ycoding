@@ -275,7 +275,7 @@ pub(crate) fn mode_label(view: &Value) -> String {
 
 fn previous_user(app: &App) -> Option<(String, String)> {
     let boundary = wire::field(&app.transcript.info["revert"], "messageID");
-    app.transcript.messages.iter().rev().find_map(|message| {
+    app.transcript.newest().iter().rev().find_map(|message| {
         let id = wire::field(message, "id")?;
         let text = message["text"].as_str()?;
         (wire::field(message, "type") == Some("user")
@@ -366,7 +366,8 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
         }
         Command::Undo => match previous_user(app) {
             Some((id, text)) => crate::undo::open(app, id, text),
-            None if app.transcript.before.is_some() => {
+            None if app.transcript.older_than_newest() => {
+                app.transcript.return_to_latest();
                 app.actions.undo_paging = true;
                 Next::Older
             }
@@ -730,7 +731,7 @@ pub(crate) fn goal_disconnected(app: &mut App) {
 pub(crate) fn request(id: &str, op: &Op, version: GoalVersion) -> Call {
     let (operation, payload) = match op {
         Op::Rename(title) => ("session.rename", Some(json!({"title":title}))),
-        Op::Compact => ("session.compact", Some(json!({}))),
+        Op::Compact => ("session.compact", Some(json!({"returnOnAdmission":true}))),
         Op::Undo(message, _, staged) => (
             "session.revert.stage",
             Some(json!({"messageID":message,"staged":staged})),

@@ -1,8 +1,6 @@
 use super::*;
 
 pub(super) struct SessionSummary<'a> {
-    pub title: &'a str,
-    pub id: &'a str,
     pub directory: Option<&'a str>,
     pub archived: bool,
     pub removed: bool,
@@ -29,18 +27,6 @@ pub(super) fn title_fill(
     record
         .filter(|row| !typed && (shown.is_empty() || shown == filled) && row.title != shown)
         .map(|row| row.title.clone())
-}
-
-fn title_heading(title: &str, palette: ShellPalette) -> gpui::Stateful<Div> {
-    let title = view::safe_text(title);
-    div()
-        .id("manage-session-title")
-        .role(Role::Heading)
-        .aria_label(title.clone())
-        .text_size(px(16.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(palette.ink))
-        .child(title)
 }
 
 pub(super) fn rename_validation(current: &str, proposed: &str) -> Result<String, &'static str> {
@@ -118,7 +104,7 @@ pub(super) fn render(
     selected_move: Option<&str>,
     has_revert: bool,
     can_write: bool,
-    has_input: bool,
+    field: Option<AnyElement>,
     buttons: &ToolControls,
 ) -> AnyElement {
     let palette = buttons.palette;
@@ -146,12 +132,6 @@ pub(super) fn render(
     };
 
     let summary = SessionSummary {
-        title: if row.title.trim().is_empty() {
-            &row.id
-        } else {
-            &row.title
-        },
-        id: &row.id,
         directory: row.directory.as_deref(),
         archived: row.archived,
         removed: row.removed,
@@ -168,7 +148,7 @@ pub(super) fn render(
         "success" => palette.success_ink,
         _ => palette.secondary_ink,
     };
-    let rename_valid = has_input && rename_validation(&row.title, proposed_title).is_ok();
+    let rename_valid = field.is_some() && rename_validation(&row.title, proposed_title).is_ok();
     let targets = move_targets(directories, summary.directory);
     let valid_move = selected_move
         .filter(|path| targets.iter().any(|dir| dir.path == *path))
@@ -177,86 +157,46 @@ pub(super) fn render(
     let compact_enabled = can_compact(&summary, can_write);
     let undo_enabled = can_undo(&summary, can_write);
 
-    let mut header_meta = div().flex().flex_wrap().items_center().gap_2();
-    header_meta = header_meta.child(status_badge(status_text, tone, palette));
+    let mut badges = Vec::new();
+    if status_text != "Idle" {
+        badges.push(status_badge(status_text, tone, palette));
+    }
     if summary.pinned {
-        header_meta = header_meta.child(status_badge("Pinned", palette.current_ink, palette));
+        badges.push(status_badge("Pinned", palette.current_ink, palette));
     }
     if summary.has_revert {
-        header_meta =
-            header_meta.child(status_badge("Revert staged", palette.warning_ink, palette));
+        badges.push(status_badge("Revert staged", palette.warning_ink, palette));
     }
 
-    let identity = card(palette)
-        .id("manage-session-identity")
-        .debug_selector(|| "manage-session-identity".into())
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(title_heading(summary.title, palette))
-                .child(header_meta),
-        )
-        .child(
-            shell::mono()
-                .text_size(px(11.5))
-                .text_color(rgb(palette.tertiary_ink))
-                .child(view::safe_text(summary.id)),
-        )
-        .when_some(summary.directory, |card, dir| {
-            card.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(panels::caps("Directory", palette))
-                    .child(
-                        shell::mono()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .child(view::safe_text(dir)),
-                    ),
-            )
+    let mut details = card(palette)
+        .id("manage-session-card")
+        .debug_selector(|| "manage-session-card".into())
+        .gap_3()
+        .when(!badges.is_empty(), |card| {
+            card.child(div().flex().flex_wrap().gap_2().children(badges))
+        })
+        .when_some(field, |card, field| {
+            card.child(panels::caps("Title", palette)).child(field)
         });
 
-    let rename_card = card(palette)
-        .id("manage-session-rename")
+    let mut move_row = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
         .child(
             div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.secondary_ink))
-                        .child("Save changes updates this Session's title without restarting running tasks."),
-                )
-                .child(buttons.primary_action_id(
-                    "manage-save-title".into(),
-                    "Save changes",
-                    can_write && rename_valid,
-                    Event::SaveTitle,
-                )),
+                .text_size(px(14.))
+                .text_color(rgb(palette.ink))
+                .child("Move to"),
         );
-
-    let mut move_card = card(palette)
-        .id("manage-session-move")
-        .child(panels::caps("Move to workspace", palette));
     if targets.is_empty() {
-        move_card = move_card.child(
+        move_row = move_row.child(
             div()
                 .text_size(px(12.))
                 .text_color(rgb(palette.secondary_ink))
-                .child(
-                    "No other registered working directories are available for this connection.",
-                ),
+                .child("No other working folder is available"),
         );
     } else {
         let mut target_list = div()
@@ -264,98 +204,67 @@ pub(super) fn render(
             .role(Role::RadioGroup)
             .aria_label("Target workspace folder")
             .flex()
-            .flex_col()
+            .flex_wrap()
+            .justify_end()
             .gap_1();
         for dir in &targets {
             let active = valid_move.as_deref() == Some(dir.path.as_str());
-            let label = format!(
-                "{} · {}",
-                view::safe_text(&dir.name),
-                view::safe_text(&dir.path)
-            );
             target_list = target_list.child(buttons.choice_id(
                 format!("manage-move-{}", dir.path),
-                &label,
+                &view::safe_text(&dir.name),
                 active,
                 can_write,
                 Event::SelectMoveDir(dir.path.clone()),
             ));
         }
-        move_card = move_card
+        move_row = move_row
             .child(target_list)
-            .child(div().flex().justify_end().child(buttons.action_id(
-                "manage-move-submit".into(),
-                "Move session",
-                can_write && valid_move.is_some(),
-                Event::MoveSession,
-            )));
+            .when(valid_move.is_some(), |row| {
+                row.child(buttons.action_id(
+                    "manage-move-submit".into(),
+                    "Move session",
+                    can_write,
+                    Event::MoveSession,
+                ))
+            });
     }
+    details = details.child(move_row);
 
-    let mut lifecycle = card(palette)
-        .id("manage-session-lifecycle")
-        .child(panels::caps("Lifecycle & recovery", palette))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(buttons.action_id(
-                    "manage-fork".into(),
-                    "Fork",
-                    can_write,
-                    Event::Manage(ui::SessionManage::Fork),
-                ))
-                .child(buttons.action_id(
-                    "manage-archive".into(),
-                    archive_label,
-                    can_write,
-                    Event::Manage(archive_change),
-                ))
-                .when(!summary.removed, |row| {
-                    row.child(buttons.action_id(
-                        "manage-remove".into(),
-                        "Remove",
-                        can_write,
-                        Event::Manage(ui::SessionManage::RemoveFromWorkspace),
-                    ))
-                })
-                .child(buttons.action_id(
-                    "manage-compact".into(),
-                    "Compact",
-                    compact_enabled,
-                    Event::Manage(ui::SessionManage::Compact),
-                ))
-                .when(!summary.has_revert, |row| {
-                    row.child(buttons.action_id(
-                        "manage-undo".into(),
-                        "Undo last turn",
-                        undo_enabled,
-                        Event::Tab(Tab::Undo),
-                    ))
-                })
-                .when(summary.has_revert, |row| {
-                    row.child(buttons.action_id(
-                        "manage-redo".into(),
-                        "Restore reverted turns",
-                        undo_enabled,
-                        Event::Manage(ui::SessionManage::Redo),
-                    ))
-                })
-                .child(buttons.danger_action_id(
-                    "manage-delete".into(),
-                    "Delete permanently",
-                    can_write,
-                    Event::Manage(ui::SessionManage::Delete),
-                )),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(palette.tertiary_ink))
-                .child("Archive or remove hides this Session reversibly (Restore brings it back). Delete permanently removes Session history and cannot be undone; repository files stay untouched."),
-        );
+    details = details.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(rgb(palette.divider))
+            .child(buttons.primary_action_id(
+                "manage-save-title".into(),
+                "Save changes",
+                can_write && rename_valid,
+                Event::SaveTitle,
+            ))
+            .child(buttons.action_id(
+                "manage-fork".into(),
+                "Fork",
+                can_write,
+                Event::Manage(ui::SessionManage::Fork),
+            ))
+            .child(buttons.action_id(
+                "manage-archive".into(),
+                archive_label,
+                can_write,
+                Event::Manage(archive_change),
+            ))
+            .child(buttons.danger_action_id(
+                "manage-delete".into(),
+                "Delete permanently",
+                can_write,
+                Event::Manage(ui::SessionManage::Delete),
+            )),
+    );
     if summary.has_revert {
-        lifecycle = lifecycle.child(
+        details = details.child(
             div()
                 .text_size(px(12.))
                 .text_color(rgb(palette.warning_ink))
@@ -373,19 +282,46 @@ pub(super) fn render(
             true,
             Event::OpenSessionsLibrary,
         ))
+        .when(!summary.has_revert, |row| {
+            row.child(buttons.action_id(
+                "manage-undo".into(),
+                "Restore changes",
+                undo_enabled,
+                Event::Tab(Tab::Undo),
+            ))
+        })
+        .when(summary.has_revert, |row| {
+            row.child(buttons.action_id(
+                "manage-redo".into(),
+                "Restore reverted turns",
+                undo_enabled,
+                Event::Manage(ui::SessionManage::Redo),
+            ))
+        })
         .child(buttons.action_id(
             "manage-link-conversation".into(),
             "Open conversation",
             true,
             Event::Close,
-        ));
+        ))
+        .child(buttons.action_id(
+            "manage-compact".into(),
+            "Compact",
+            compact_enabled,
+            Event::Manage(ui::SessionManage::Compact),
+        ))
+        .when(!summary.removed, |row| {
+            row.child(buttons.action_id(
+                "manage-remove".into(),
+                "Remove",
+                can_write,
+                Event::Manage(ui::SessionManage::RemoveFromWorkspace),
+            ))
+        });
 
     column()
         .gap_3()
-        .child(identity)
-        .child(rename_card)
-        .child(move_card)
-        .child(lifecycle)
+        .child(details)
         .child(links)
         .into_any_element()
 }
@@ -481,8 +417,6 @@ mod tests {
             (ui::SessionManage::Unarchive, "Restore")
         );
         let idle = SessionSummary {
-            title: "t",
-            id: "s",
             directory: None,
             archived: false,
             removed: false,
@@ -527,7 +461,7 @@ mod tests {
                     Some("/repo/lab"),
                     false,
                     true,
-                    true,
+                    Some(div().into_any_element()),
                     &ToolControls {
                         palette: presentation::shell_palette("dark", true),
                         emit: Rc::new(move |event| {
@@ -546,11 +480,17 @@ mod tests {
             tx,
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("manage-session-identity").is_some());
-        assert!(cx.debug_bounds("manage-save-title").is_some());
+        let details = cx.debug_bounds("manage-session-card").unwrap();
+        for action in [
+            "manage-save-title",
+            "manage-fork",
+            "manage-archive",
+            "manage-delete",
+        ] {
+            let bounds = cx.debug_bounds(action).unwrap();
+            assert!(details.contains(&bounds.center()), "{action}");
+        }
         assert!(cx.debug_bounds("manage-move-submit").is_some());
-        assert!(cx.debug_bounds("manage-fork").is_some());
-        assert!(cx.debug_bounds("manage-archive").is_some());
         let remove_bounds = cx.debug_bounds("manage-remove").unwrap();
         let delete_bounds = cx.debug_bounds("manage-delete").unwrap();
         assert!(cx.debug_bounds("manage-link-library").is_some());
@@ -618,15 +558,6 @@ mod title_tests {
         assert_eq!(
             title_fill(record_for(Some(&previous), "ses_b"), "", "", false),
             None
-        );
-    }
-
-    #[test]
-    fn the_manage_page_title_is_exposed_as_a_heading() {
-        let palette = crate::presentation::shell_palette("dark", true);
-        assert_eq!(
-            title_heading("Beta", palette).into_element().a11y_role(),
-            Some(Role::Heading)
         );
     }
 }

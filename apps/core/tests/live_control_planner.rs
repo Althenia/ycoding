@@ -968,3 +968,22 @@ async fn a_slider_proposal_keeps_the_expected_display_value_distinct_from_its_po
     assert_eq!(input["action"]["positionPercent"], 75);
     assert!(decode_input(&input).is_ok());
 }
+
+#[compio::test]
+async fn planner_requests_of_one_session_share_a_cache_key_that_no_other_session_has() {
+    let observation = observation();
+    let mut keys = Vec::new();
+    for session in ["ses_first", "ses_first", "ses_second"] {
+        let provider = Provider::with(vec![Reply::Frames(tool(proposal("drag", Some(2), None)))]);
+        let planner = planner(&provider, TOOLS, Settings::default())
+            .for_session(&ycoding_schema::session::Id::new(session).unwrap());
+        plan(&planner, &observation, false).await;
+        keys.push(
+            field(&provider.bodies()[0], "prompt_cache_key")
+                .cloned()
+                .expect("a planner request names its cache key"),
+        );
+    }
+    assert_eq!(keys[0], keys[1]);
+    assert_ne!(keys[0], keys[2]);
+}

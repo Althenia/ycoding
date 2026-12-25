@@ -197,8 +197,6 @@ pub(super) fn panel(
         .into_any_element()
 }
 
-const NOTIFY_HINT: &str = "Applies on this Mac to this project's notifications and sounds. Waiting approvals and questions stay visible in the app.";
-
 fn notify(
     project: &ui::ProjectGroup,
     palette: ShellPalette,
@@ -301,12 +299,6 @@ fn notify(
         )
         .children(options)
         .children(master)
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(palette.secondary_ink))
-                .child(NOTIFY_HINT),
-        )
         .when_some(failed, |row, text| {
             row.child(
                 div()

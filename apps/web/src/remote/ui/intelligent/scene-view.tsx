@@ -488,7 +488,7 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
         {hiddenRecovery()}
       </div>
       <Show when={selected()}>{part => <div class="scene-view__detail-actions">
-        <details class="scene-view__more"><summary>More</summary><button type="button" class="button button--ghost button--small" aria-pressed={viewState().isolated} onClick={() => patch({ isolated: !viewState().isolated }, true)}>Isolate</button></details>
+        <button type="button" class="button button--ghost button--small" aria-pressed={viewState().isolated} onClick={() => patch({ isolated: !viewState().isolated }, true)}>Isolate</button>
         <Show when={props.ask}>{ask => <button type="button" class="button button--secondary button--small" data-ask="part" aria-label={`Ask about ${part().label}`} onClick={() => ask()(part().id)}>Ask about this</button>}</Show>
       </div>}</Show>
     </div>

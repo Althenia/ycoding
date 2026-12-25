@@ -50,6 +50,8 @@ async function openSettings(width = 1363, height = 936, theme: "dark" | "light" 
 }
 
 async function selectScheme(page: Page, label: string) {
+  await page.evaluate(`document.querySelector('[aria-labelledby="appearance-settings"] .preferences__more').open = true`)
+  await until(page, `document.querySelector('section[aria-labelledby="appearance-settings"] [aria-label="Color scheme"]') !== null`, "named theme selector")
   await page.evaluate(`document.querySelector('section[aria-labelledby="appearance-settings"] [aria-label="Color scheme"]').click()`)
   await until(page, `document.querySelector('dialog.custom-select__dialog [role="listbox"], .custom-select__surface [role="listbox"]') !== null`, "scheme listbox open")
   const compact = await page.evaluate(`document.querySelector('dialog.custom-select__dialog') !== null`, decodeBoolean)
@@ -90,12 +92,14 @@ describe("Web 49 Appearance (v3 prefs parity)", () => {
           checked: btn.getAttribute('aria-checked'),
           hasTrack: btn.querySelector('.preferences__switch-track') !== null,
         }))
+        const sizes = [...document.querySelectorAll('select[aria-label="Text size"] option')].map(option => option.textContent.trim())
         const headings = [...document.querySelectorAll('.preferences__inner h1, .preferences__inner h2')].map(h => h.textContent?.trim() ?? '')
         const resetBtn = document.querySelector('.preferences__heading .preferences__reset')
         return {
           cards,
           swatches,
           segs,
+          sizes,
           switches,
           headings,
           hasReset: resetBtn !== null && resetBtn.textContent?.includes('Reset'),
@@ -103,7 +107,7 @@ describe("Web 49 Appearance (v3 prefs parity)", () => {
           bodyWidth: Math.round(document.querySelector('.preferences__inner').getBoundingClientRect().width),
           railWidth: Math.round(document.querySelector('.preferences__rail').getBoundingClientRect().width),
           accentInk: getComputedStyle(document.documentElement).getPropertyValue('--yc-accent-ink').trim(),
-          schemeSelect: document.querySelector('[aria-label="Color scheme"]') instanceof HTMLButtonElement,
+          namedThemes: document.querySelector('section[aria-labelledby="appearance-settings"] .preferences__more summary')?.textContent,
         }
       })()`, decodeRecord)
 
@@ -122,9 +126,9 @@ describe("Web 49 Appearance (v3 prefs parity)", () => {
       expect(swatches[1]!["hasCheck"]).toBe(false)
       expect(decodeArray(decodeArray(decodeString))(snapshot["segs"])).toEqual([
         ["Comfortable", "Compact"],
-        ["Small", "Default", "Large"],
         ["Left", "Right"],
       ])
+      expect(decodeArray(decodeString)(snapshot["sizes"])).toEqual(["Small", "Default", "Large"])
       expect(decodeArray(decodeRecord)(snapshot["switches"])).toEqual([
         { label: "Animations", checked: "true", hasTrack: true },
         { label: "Open at launch", checked: "true", hasTrack: true },
@@ -132,7 +136,7 @@ describe("Web 49 Appearance (v3 prefs parity)", () => {
       expect(decodeArray(decodeString)(snapshot["headings"])).toEqual(["Appearance", "Color scheme", "Interface", "Side panel"])
       expect(snapshot["hasReset"]).toBe(true)
       expect(snapshot["overflowX"]).toBe(false)
-      expect(snapshot["schemeSelect"]).toBe(true)
+      expect(snapshot["namedThemes"]).toBe("More")
       expect(decodeNumber(snapshot["bodyWidth"])).toBeLessThanOrEqual(865)
       expect(decodeNumber(snapshot["railWidth"])).toBeGreaterThanOrEqual(240)
       expect(decodeNumber(snapshot["railWidth"])).toBeLessThanOrEqual(304)

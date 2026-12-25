@@ -39,6 +39,11 @@ pub(crate) enum Op {
         session: String,
         digest: String,
     },
+    /// The task files the messages of a Session name.
+    Tasks {
+        serial: u64,
+        session: String,
+    },
     Launch(String),
 }
 
@@ -75,6 +80,20 @@ pub(crate) async fn perform(client: &Client, op: Op) -> (u64, io::Result<Domain>
                 .await
                 .map(Domain::Bytes),
         ),
+        Op::Tasks { serial, session } => {
+            let mut found = Vec::new();
+            let result = crate::whole::read(client, &session, |step| {
+                match step {
+                    crate::whole::Step::Start(_) => found.clear(),
+                    crate::whole::Step::Message(message) => {
+                        task_refs(&crate::wire::readable(&message), &session, &mut found);
+                    }
+                }
+                Ok(())
+            })
+            .await;
+            (serial, result.map(|()| crate::wire::encode(json!(found))))
+        }
         Op::Launch(path) => (
             0,
             crate::services::browse(&path).map(|()| Domain::Bytes(Vec::new())),
@@ -312,38 +331,33 @@ fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-fn task_refs(messages: &[Value], owner: &str) -> Vec<String> {
+fn task_refs(message: &Value, owner: &str, found: &mut Vec<String>) {
     let needle = format!("/.ycoding/data/tasks/{owner}/");
-    let mut found = Vec::new();
-    for message in messages {
-        let mut all = Vec::new();
-        strings(message, &mut all);
-        for value in all {
-            for (at, _) in value.match_indices(&needle) {
-                let rest = &value[at + needle.len()..];
-                let end = rest
-                    .find(|ch: char| ch.is_whitespace() || "\"'`)]>,:;*?|".contains(ch))
-                    .unwrap_or(rest.len());
-                let path = rest[..end].trim_end_matches(['.', '/']);
-                if !path.is_empty()
-                    && !path.split('/').any(|part| part == "..")
-                    && !found.iter().any(|item| item == path)
-                {
-                    found.push(path.to_owned());
-                }
+    let mut all = Vec::new();
+    strings(message, &mut all);
+    for value in all {
+        for (at, _) in value.match_indices(&needle) {
+            let rest = &value[at + needle.len()..];
+            let end = rest
+                .find(|ch: char| ch.is_whitespace() || "\"'`)]>,:;*?|".contains(ch))
+                .unwrap_or(rest.len());
+            let path = rest[..end].trim_end_matches(['.', '/']);
+            if !path.is_empty()
+                && !path.split('/').any(|part| part == "..")
+                && !found.iter().any(|item| item == path)
+            {
+                found.push(path.to_owned());
             }
         }
     }
-    found
 }
 
-fn task_entries(messages: &[Value], owner: &str) -> Vec<Entry> {
-    let refs = task_refs(messages, owner);
+fn task_entries<'a>(refs: impl Iterator<Item = &'a str>, owner: &str) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
-    for path in &refs {
+    for path in refs {
         let (first, deeper) = path
             .split_once('/')
-            .map_or((path.as_str(), false), |(first, _)| (first, true));
+            .map_or((path, false), |(first, _)| (first, true));
         if entries.iter().any(|entry| entry.name == first) {
             continue;
         }
@@ -575,13 +589,19 @@ impl State {
             }
             Place::Task(owner) => {
                 level.loading = true;
-                self.issue(
-                    app,
-                    "session.messages",
-                    Some(owner.clone()),
-                    json!({"params":{"sessionID":owner}}),
-                    Pending::Child(owner),
-                )
+                if !app.online {
+                    self.fail(
+                        Pending::Child(owner),
+                        "Not connected. Press r once reconnected.".into(),
+                    );
+                    return None;
+                }
+                let serial = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+                self.pending = Some((serial, Pending::Child(owner.clone())));
+                Some(Op::Tasks {
+                    serial,
+                    session: owner,
+                })
             }
             Place::Tasks => {
                 level.loading = true;
@@ -977,11 +997,14 @@ impl State {
             Pending::Child(owner) => {
                 let level = self.level();
                 level.loading = false;
-                let messages = value["data"]["data"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                level.entries = task_entries(&messages, &owner);
+                level.entries = task_entries(
+                    value
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str),
+                    &owner,
+                );
                 None
             }
             Pending::Resolve { file, purpose } => {
@@ -1526,7 +1549,7 @@ fn title(state: &State) -> String {
 fn empty_message(place: &Place) -> &'static str {
     match place {
         Place::Artifacts => "No artifacts in the loaded conversation",
-        Place::Task(_) => "No task files are recorded in the loaded conversation",
+        Place::Task(_) => "No task files are recorded in this conversation",
         Place::Results => "No completed tool results in the loaded conversation",
         _ => "This folder is empty",
     }
@@ -2239,12 +2262,32 @@ mod tests {
         press(&mut app, Key::Escape);
         press(&mut app, Key::Down);
         let child = press(&mut app, Key::Enter);
-        assert_eq!(call(&child).1, "session.messages");
-        answer(&mut app, &child, json!({"data":{"data":[]}}));
-        both(
-            &app,
-            &["No task files are recorded in the loaded conversation"],
-        );
+        let Some(Op::Tasks { serial, session }) = child else {
+            panic!("the child's conversation is read whole")
+        };
+        assert_eq!(session, "ses_child");
+        super::settle(&mut app, serial, Ok(crate::wire::encode(json!([]))));
+        both(&app, &["No task files are recorded in this conversation"]);
+    }
+
+    #[test]
+    fn task_files_named_anywhere_in_a_conversation_are_listed_once() {
+        let mut found = Vec::new();
+        for text in [
+            "See /home/me/.ycoding/data/tasks/ses_child/report/a.md.",
+            "Also `/home/me/.ycoding/data/tasks/ses_child/report/b.md` and /home/me/.ycoding/data/tasks/ses_child/log.txt",
+            "Not /home/me/.ycoding/data/tasks/ses_child/../x or /home/me/.ycoding/data/tasks/ses_other/y",
+        ] {
+            super::task_refs(
+                &json!({"content": [{"text": text}]}),
+                "ses_child",
+                &mut found,
+            );
+        }
+        assert_eq!(found, ["report/a.md", "report/b.md", "log.txt"]);
+        let entries = super::task_entries(found.iter().map(String::as_str), "ses_child");
+        let names = entries.iter().map(|entry| entry.name.as_str());
+        assert!(names.eq(["report", "log.txt"]));
     }
 
     #[test]

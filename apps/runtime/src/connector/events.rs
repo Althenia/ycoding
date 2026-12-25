@@ -278,10 +278,14 @@ impl Driver {
         operation_id: u32,
     ) -> Result<Vec<Start>, Error> {
         let named = snapshot.session_ids.clone();
+        let observed = self.observed();
         let delta = self
             .machine
             .update_relay_interests(snapshot, self.now())
             .map_err(super::protocol_error)?;
+        if !observed && self.observed() {
+            self.notification_watched();
+        }
         for session in delta.removed {
             self.events.discard_pending(&session);
             self.events.observed_reads.remove(&session);
@@ -1331,6 +1335,10 @@ mod tests {
             track_stop,
             dynamic_tracks: crate::tracks::DynamicTracks::default(),
             bound_tracks: BTreeMap::new(),
+            presence_reported: false,
+            hidden: false,
+            index_watchers: Default::default(),
+            watched_budgets: Default::default(),
         };
         driver.events.observer = Some(
             feed.subscribe_with_watermark(Scope::Global, None, || {})

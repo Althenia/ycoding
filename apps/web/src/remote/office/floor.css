@@ -136,10 +136,10 @@
 .office-floor__avatar[data-tone="1"] { color: var(--floor-iris); }
 .office-floor__avatar[data-tone="2"] { color: var(--floor-apricot); }
 .office-floor__avatar i { position: absolute; inset: auto -2px -2px auto; inline-size: 10px; block-size: 10px; border-radius: 50%; border: 2px solid #141620; background: var(--yc-ink-tertiary); }
-.office-floor__avatar:is([data-state="tool"],[data-state="working"],[data-state="thinking"],[data-state="compacting"]) i { background: var(--floor-pixel); }
+.office-floor__avatar:is([data-state="tool"],[data-state="working"],[data-state="thinking"]) i { background: var(--floor-pixel); }
 .office-floor__avatar:is([data-state="failed"],[data-state="interrupted"]) i { background: var(--yc-danger-graphic); }
 .office-floor__avatar[data-state="attention"] i { background: var(--yc-warning-graphic); }
-.office-floor__desks[data-motion="true"] .office-floor__avatar:is([data-state="tool"],[data-state="working"],[data-state="thinking"],[data-state="compacting"]) { animation: office-float 3s ease-in-out infinite; }
+.office-floor__desks[data-motion="true"] .office-floor__avatar:is([data-state="tool"],[data-state="working"],[data-state="thinking"]) { animation: office-float 3s ease-in-out infinite; }
 @keyframes office-float { 50% { transform: translateY(-3px); } }
 .office-floor__table { position: relative; inline-size: 80%; block-size: 24px; margin: 4px 0 10px; border-radius: 2px; background: var(--floor-wood); box-shadow: 0 7px #292132,inset 0 4px #dfac8c; }
 .office-floor__table::after {

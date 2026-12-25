@@ -419,15 +419,16 @@ impl Structured {
         let assessment = self.assessment.as_ref()?;
         let mut parts = Vec::new();
         if let Some(mode) = field(assessment, "mode") {
-            let source = field(assessment, "sourceSessionID")
-                .map_or_else(String::new, |id| format!(" · {id}"));
-            parts.push(format!("Answers {mode}{source}"));
+            parts.push(format!("Answers {}", mode.replace('_', " ")));
         }
         if let Some(entry) = self.field_assessment() {
-            if let Some(status) = field(entry, "status") {
-                parts.push(status.to_owned());
+            let reason = field(entry, "reason");
+            match field(entry, "status") {
+                Some("not_assessed") if reason.is_some() => {}
+                Some(status) => parts.push(status.replace('_', " ")),
+                None => {}
             }
-            if let Some(reason) = field(entry, "reason") {
+            if let Some(reason) = reason {
                 parts.push(reason.to_owned());
             }
         }
@@ -757,15 +758,25 @@ impl Pending {
         self.source["created"].as_u64()
     }
 
-    pub(crate) fn asker(&self) -> (Option<String>, String) {
+    pub(crate) fn sent_at(&mut self, sent: Option<u64>) {
+        if self.created().is_none()
+            && let Some(sent) = sent
+        {
+            self.source["created"] = sent.into();
+        }
+    }
+
+    pub(crate) fn asker(&self, name: impl Fn(&str) -> String) -> (Option<String>, String) {
+        let titled = field(&self.source, "sessionTitle").is_some();
         match self.identity.child_session() {
             Some(child) => (
                 Some(child.to_owned()),
                 field(&self.source, "sessionTitle")
-                    .map_or_else(|| child.to_owned(), |title| format!("{title} · {child}")),
+                    .map_or_else(|| name(child), |title| format!("{title} · {child}")),
             ),
             None => match self.identity.owner_session() {
-                Some(owner) => (Some(owner.to_owned()), self.session.clone()),
+                Some(owner) if titled => (Some(owner.to_owned()), self.session.clone()),
+                Some(owner) => (Some(owner.to_owned()), name(owner)),
                 None => (None, "Location".into()),
             },
         }

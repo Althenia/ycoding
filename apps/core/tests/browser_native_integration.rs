@@ -72,24 +72,29 @@ fn profiles() -> BTreeSet<PathBuf> {
         .collect()
 }
 
-fn processes() -> Vec<(u32, u32, String)> {
-    let output = Command::new("/bin/ps")
-        .args(["-axo", "pid=,pgid=,command="])
+fn holders(roots: &BTreeSet<PathBuf>) -> BTreeSet<u32> {
+    let output = Command::new("/usr/sbin/lsof")
+        .args(["-n", "-P", "-F", "pn"])
         .output()
         .unwrap();
-    assert!(output.status.success());
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let mut fields = line.split_whitespace();
-            (
-                fields.next().unwrap().parse().unwrap(),
-                fields.next().unwrap().parse().unwrap(),
-                fields.collect::<Vec<_>>().join(" "),
-            )
-        })
-        .collect()
+    let mut pid = 0;
+    let mut found = BTreeSet::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(value) = line.strip_prefix('p') {
+            pid = value.parse().unwrap();
+        } else if line.starts_with('n')
+            && roots
+                .iter()
+                .any(|root| line.contains(root.to_str().unwrap()))
+        {
+            found.insert(pid);
+        }
+    }
+    found
+}
+
+fn group(pid: u32) -> u32 {
+    unsafe { libc::getpgid(pid as i32) }.try_into().unwrap_or(0)
 }
 
 impl Harness {
@@ -131,10 +136,10 @@ impl Harness {
             std::fs::read_dir(root.join("downloads")).unwrap().count(),
             0
         );
-        let groups = processes()
+        let groups = holders(&roots)
             .into_iter()
-            .filter(|(_, _, command)| command.contains(root.to_str().unwrap()))
-            .map(|(_, group, _)| group)
+            .map(group)
+            .filter(|group| *group != 0)
             .collect::<BTreeSet<_>>();
         assert_eq!(groups.len(), 1, "Chrome must have an owned process group");
         assert!(!groups.contains(&std::process::id()));
@@ -152,12 +157,10 @@ impl Harness {
         let groups = self.groups.lock().unwrap();
         let roots = self.owned.lock().unwrap();
         assert!(
-            processes().iter().all(|(_, group, command)| {
-                !groups.contains(group)
-                    && !roots
-                        .iter()
-                        .any(|root| command.contains(root.to_str().unwrap()))
-            }),
+            groups
+                .iter()
+                .all(|group| unsafe { libc::killpg(*group as i32, 0) } != 0)
+                && holders(&roots).is_empty(),
             "owned Chrome process or descendant leaked"
         );
     }
@@ -396,15 +399,13 @@ async fn scenarios(harness: Arc<Harness>) {
     .expect("the real website must acknowledge the dispatched mutation")
     .unwrap();
     let groups = harness.groups.lock().unwrap().clone();
-    let browser = processes()
+    let browser = groups
         .into_iter()
-        .find(|(pid, group, command)| {
-            pid == group && groups.contains(group) && command.contains("--headless=new")
-        })
+        .find(|leader| group(*leader) == *leader)
         .expect("the owned Chrome process must still be live");
     assert!(
         Command::new("/bin/kill")
-            .args(["-STOP", "--", &browser.0.to_string()])
+            .args(["-STOP", "--", &browser.to_string()])
             .status()
             .unwrap()
             .success()

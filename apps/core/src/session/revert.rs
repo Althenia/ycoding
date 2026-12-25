@@ -1,15 +1,15 @@
-use super::{key, projector, store::Service};
+use super::{fork::Need, key, projector, store::Service};
 use std::{collections::BTreeSet, fmt, ops::Bound};
 use ycoding_schema::{
-    DomainDecode, JsonValue, LosslessString, ObjectEncoder, file_diff, schema::RelativePath,
-    session, session_message, session_revert, snapshot,
+    DomainDecode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, file_diff,
+    schema::RelativePath, session, session_message, session_revert, snapshot,
 };
 use ycoding_store::{
-    Error as StoreError, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
-    resources::{Kv, KvTable},
+    Client, Error as StoreError, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
+    resources::{Kv, KvTable, first_kv, remove_kv, set_kv},
     session::{
-        Document, EventTable, InstructionStateTable, MessageTable, NewEvent, PendingTable, Session,
-        SessionTable,
+        ContextStateTable, Document, Event, EventTable, InstructionStateTable, MessageTable,
+        NewEvent, PendingTable, Session, SessionTable,
     },
     tuple_key,
 };
@@ -338,11 +338,11 @@ fn idle(
 }
 
 pub fn plan(
-    snapshot: &Snapshot,
+    client: &Client,
     session_id: &session::Id,
     message_id: &session_message::Id,
 ) -> Result<Plan, Error> {
-    Ok(planned(&history(snapshot, session_id, message_id)?))
+    Ok(planned(&history(client, session_id, message_id)?))
 }
 
 fn planned(steps: &[Step]) -> Plan {
@@ -361,101 +361,82 @@ fn planned(steps: &[Step]) -> Plan {
 }
 
 fn history(
-    snapshot: &Snapshot,
+    client: &Client,
     session_id: &session::Id,
     message_id: &session_message::Id,
 ) -> Result<Vec<Step>, Error> {
+    let snapshot = client.snapshot()?;
     let boundary = snapshot
         .get::<MessageTable>(&key(message_id.as_lossless()))
         .map_err(|error| unreadable(error, message_id))?;
-    super::history_pruning::validate_target(session_id, boundary.as_ref(), || {
-        super::history_pruning::checkpoint(snapshot, session_id)
+    let boundary = super::history_pruning::validate_target(session_id, boundary, || {
+        super::history_pruning::pruned(&snapshot, session_id)
     })
-    .map_err(|error| target_error(session_id, message_id, error))?;
-    let boundary = boundary.expect("validated boundary");
-    if !super::history::all_readable(
-        snapshot,
+    .map_err(|error| target_error(session_id, message_id, error))?
+    .seq;
+    drop(snapshot);
+    let mut steps = Vec::new();
+    let readable = super::history::read_each(
+        client,
         session_id.as_lossless(),
-        Bound::Included(boundary.seq),
+        Bound::Included(boundary),
         Bound::Unbounded,
-    )? {
+        |seq, message| {
+            if seq > boundary
+                && let session_message::Info::Assistant(message) = message
+            {
+                steps.push(step(*message));
+            }
+        },
+    )?;
+    if !readable {
         return Err(Error::NoSnapshot {
             reason:
                 "a later message can't be read, and undoing would remove it (it is still stored)"
                     .into(),
         });
     }
-    let assistant = LosslessString::from("assistant");
-    let prefix = tuple_key(&[
-        KeyPart::String(session_id.as_lossless()),
-        KeyPart::String(&assistant),
-    ]);
-    let lower = tuple_key(&[
-        KeyPart::String(session_id.as_lossless()),
-        KeyPart::String(&assistant),
-        KeyPart::I64(boundary.seq),
-    ]);
-    let mut steps = Vec::new();
-    let mut after = None;
-    loop {
-        let rows = snapshot.index_range::<MessageTable>(
-            "session_message_session_type_seq_idx",
-            IndexQuery {
-                lower: Bound::Excluded(&lower),
-                upper: Bound::Unbounded,
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: 128,
+    Ok(steps)
+}
+
+fn step(message: session_message::Assistant) -> Step {
+    let mut reported = Vec::new();
+    let mut writes = false;
+    for content in &message.content {
+        let session_message::AssistantContent::Tool(tool) = content else {
+            continue;
+        };
+        let name = tool.name.as_str().unwrap_or_default();
+        let edits = matches!(name, "edit" | "write" | "patch" | "apply_patch");
+        writes |= edits || name == "shell";
+        if !edits {
+            continue;
+        }
+        let session_message::ToolState::Completed(state) = &tool.state else {
+            continue;
+        };
+        let Some(JsonValue::Array(files)) = state.structured.get(&"files".into()) else {
+            continue;
+        };
+        reported.extend(files.iter().filter_map(|file| match file {
+            JsonValue::Object(file) => match file.get(&"file".into()) {
+                Some(JsonValue::String(path)) => path.as_str().map(str::to_owned),
+                _ => None,
             },
-        )?;
-        if rows.is_empty() {
-            return Ok(steps);
-        }
-        after = rows.last().map(|row| row.cursor.clone());
-        for row in &rows {
-            let session_message::Info::Assistant(message) = row.record.info()? else {
-                continue;
-            };
-            let mut reported = Vec::new();
-            let mut writes = false;
-            for content in &message.content {
-                let session_message::AssistantContent::Tool(tool) = content else {
-                    continue;
-                };
-                let name = tool.name.as_str().unwrap_or_default();
-                let edits = matches!(name, "edit" | "write" | "patch" | "apply_patch");
-                writes |= edits || name == "shell";
-                if !edits {
-                    continue;
-                }
-                let session_message::ToolState::Completed(state) = &tool.state else {
-                    continue;
-                };
-                let Some(JsonValue::Array(files)) = state.structured.get(&"files".into()) else {
-                    continue;
-                };
-                reported.extend(files.iter().filter_map(|file| match file {
-                    JsonValue::Object(file) => match file.get(&"file".into()) {
-                        Some(JsonValue::String(path)) => path.as_str().map(str::to_owned),
-                        _ => None,
-                    },
-                    _ => None,
-                }));
-            }
-            let range = message.snapshot;
-            steps.push(Step {
-                start: range.as_ref().and_then(|range| range.start.clone()),
-                end: range.as_ref().and_then(|range| range.end.clone()),
-                unavailable: range
-                    .as_ref()
-                    .and_then(|range| range.unavailable.as_ref())
-                    .map(readable),
-                files: range.and_then(|range| range.files).unwrap_or_default(),
-                reported,
-                writes,
-            });
-        }
+            _ => None,
+        }));
+    }
+    let range = message.snapshot;
+    Step {
+        start: range.as_ref().and_then(|range| range.start.clone()),
+        end: range.as_ref().and_then(|range| range.end.clone()),
+        unavailable: range
+            .as_ref()
+            .and_then(|range| range.unavailable.as_ref())
+            .map(readable),
+        files: range.and_then(|range| range.files).unwrap_or_default(),
+        reported,
+        writes,
     }
 }
 
@@ -608,7 +589,24 @@ pub async fn stage(
     files: bool,
     now: i64,
 ) -> Result<session_revert::Revert, Error> {
-    let steps = history(&service.client.snapshot()?, &session.id, message_id)?;
+    service.fork_ready(&session.id, Need::Whole).await?;
+    if finishing(&service.client.snapshot()?, &session.id)? {
+        return Err(Error::Store(UNFINISHED));
+    }
+    let steps = crate::exec::spawn_blocking({
+        let (client, session, message) = (
+            service.client.clone(),
+            session.id.clone(),
+            message_id.clone(),
+        );
+        move || history(&client, &session, &message)
+    })
+    .await
+    .map_err(|_| {
+        Error::Store(StoreError::Rejected(
+            "checking the messages to undo stopped",
+        ))
+    })??;
     let next = planned(&steps);
     let before = snapshots.capture();
     let original = session
@@ -844,6 +842,9 @@ pub async fn clear(
     let Some(revert) = &session.revert else {
         return Ok(None);
     };
+    if finishing(&service.client.snapshot()?, &session.id)? {
+        return Err(Error::Store(UNFINISHED));
+    }
     let mut skipped = Vec::new();
     let mut redone = Vec::new();
     if let Some(original) = &revert.snapshot {
@@ -972,44 +973,277 @@ pub async fn commit(
     let Some(revert) = &session.revert else {
         return Ok(());
     };
-    let snapshot = service.client.snapshot()?;
-    let boundary = snapshot.get::<MessageTable>(&key(revert.message_id.as_lossless()))?;
-    super::history_pruning::validate_target(&session.id, boundary.as_ref(), || {
-        super::history_pruning::checkpoint(&snapshot, &session.id)
-    })?;
-    let boundary = boundary.expect("validated boundary");
-    let withdrawals =
-        super::review_fold::withdrawals(&snapshot, &session.id, boundary.seq, true, now)?;
-    drop(snapshot);
-    let event = NewEvent {
-        id: projector::random_event_id()?.as_lossless().clone(),
-        aggregate_id: session.id.as_lossless().clone(),
-        created: now,
-        type_: "session.revert.committed.1".into(),
-        data: ObjectEncoder::new()
-            .field("sessionID", &session.id)
-            .field("to", &revert.message_id)
-            .finish(),
+    service.fork_ready(&session.id, Need::Whole).await?;
+    service.forks_ready(&session.id).await?;
+    let mut finishing = finishing(&service.client.snapshot()?, &session.id)?;
+    loop {
+        let withdrawals = if finishing {
+            None
+        } else {
+            let snapshot = service.client.snapshot()?;
+            let boundary = snapshot.get::<MessageTable>(&key(revert.message_id.as_lossless()))?;
+            let boundary = super::history_pruning::validate_target(&session.id, boundary, || {
+                super::history_pruning::pruned(&snapshot, &session.id)
+            })?;
+            Some(super::review_fold::withdrawals(
+                &snapshot,
+                &session.id,
+                boundary.seq,
+                true,
+                now,
+            )?)
+        };
+        let id = session.id.clone();
+        let staged = revert.clone();
+        let finished = service
+            .client
+            .submit(move |tx| {
+                match staged_in(tx, &id)? {
+                    Some(current) if current == staged => {}
+                    _ if finishing => return Ok(true),
+                    _ => {
+                        return Err(StoreError::Rejected(
+                            "The staged revert changed before commit",
+                        ));
+                    }
+                }
+                let finished = finish_batch(tx, &id, &staged.message_id, now)?;
+                if let Some(withdrawals) = withdrawals {
+                    withdrawals.append(tx)?;
+                }
+                Ok(finished)
+            })?
+            .await?;
+        if finished {
+            return Ok(());
+        }
+        finishing = true;
+    }
+}
+
+pub(super) const FINISHING: &str = "revert-finish:";
+const FINISH_ROWS: usize = 500;
+const FINISH_BYTES: usize = 4 * 1024 * 1024;
+
+fn finishing_key(session: &LosslessString) -> LosslessString {
+    LosslessString::from_utf16(
+        FINISHING
+            .encode_utf16()
+            .chain(session.code_units())
+            .collect(),
+    )
+}
+
+fn finishing(snapshot: &Snapshot, session: &session::Id) -> Result<bool, StoreError> {
+    Ok(snapshot
+        .get::<KvTable>(&key(&finishing_key(session.as_lossless())))?
+        .is_some())
+}
+
+const UNFINISHED: StoreError = StoreError::Domain {
+    kind: "revert_finishing",
+    message: "This undo is already being made permanent. Try again in a moment",
+};
+
+pub(super) fn reject_while_finishing(
+    tx: &mut Write<'_>,
+    session: &LosslessString,
+) -> Result<(), StoreError> {
+    match tx.get::<KvTable>(&key(&finishing_key(session)))? {
+        Some(_) => Err(UNFINISHED),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn forget(tx: &mut Write<'_>, session: &LosslessString) -> Result<(), StoreError> {
+    remove_kv(tx, &finishing_key(session)).map(drop)
+}
+
+fn staged_in(
+    tx: &mut Write<'_>,
+    session: &session::Id,
+) -> Result<Option<session_revert::Revert>, StoreError> {
+    tx.get::<SessionTable>(&key(session.as_lossless()))?
+        .and_then(|row| row.revert)
+        .map(|revert| revert.domain())
+        .transpose()
+}
+
+pub(super) fn resume(tx: &mut Write<'_>) -> Result<bool, StoreError> {
+    let Some(row) = first_kv(tx, &FINISHING.into())? else {
+        return Ok(false);
     };
-    let staged = revert.clone();
-    service
-        .client
-        .submit(move |tx| {
-            let current = tx
-                .get::<SessionTable>(&key(&event.aggregate_id))?
-                .and_then(|row| row.revert)
-                .map(|revert| revert.domain())
-                .transpose()?;
-            if current.as_ref() != Some(&staged) {
-                return Err(StoreError::Rejected(
-                    "The staged revert changed before commit",
-                ));
+    let session = session::Id::new(LosslessString::from_utf16(
+        row.key.code_units().skip(FINISHING.len()).collect(),
+    ))
+    .map_err(projector::record_error)?;
+    match staged_in(tx, &session)? {
+        Some(staged) => {
+            finish_batch(tx, &session, &staged.message_id, row.time_created)?;
+        }
+        None => forget(tx, session.as_lossless())?,
+    }
+    Ok(true)
+}
+
+fn finish_batch(
+    tx: &mut Write<'_>,
+    session: &session::Id,
+    to: &session_message::Id,
+    now: i64,
+) -> Result<bool, StoreError> {
+    super::fork::reject_while_copying(tx, session.as_lossless())?;
+    let boundary = target_in(tx, session, to)?;
+    let mut finishing = read_finishing(tx, session.as_lossless())?.unwrap_or_default();
+    let mut budget = Budget {
+        rows: FINISH_ROWS,
+        bytes: FINISH_BYTES,
+    };
+    ycoding_store::session::source_changed(tx, session.as_lossless(), boundary.seq)?;
+    let cleared = remove_batch::<MessageTable>(
+        tx,
+        "session_message_session_seq_idx",
+        session.as_lossless(),
+        Bound::Excluded(boundary.seq),
+        &mut budget,
+        |row| &row.data,
+    )? && finishing.search(tx, session.as_lossless(), boundary.seq, &mut budget)?
+        && remove_batch::<PendingTable>(
+            tx,
+            "session_pending_session_admitted_seq_idx",
+            session.as_lossless(),
+            Bound::Included(boundary.seq),
+            &mut budget,
+            |row| &row.data,
+        )?;
+    put_finishing(tx, session.as_lossless(), &finishing, now)?;
+    if !cleared {
+        return Ok(false);
+    }
+    projector::append(
+        tx,
+        &NewEvent {
+            id: projector::random_event_id()?.as_lossless().clone(),
+            aggregate_id: session.as_lossless().clone(),
+            created: now,
+            type_: "session.revert.committed.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", session)
+                .field("to", to)
+                .finish(),
+        },
+    )?;
+    forget(tx, session.as_lossless())?;
+    Ok(true)
+}
+
+struct Budget {
+    rows: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn is_spent(&self) -> bool {
+        self.rows == 0 || self.bytes == 0
+    }
+
+    fn spend(&mut self, value: &JsonValue) {
+        self.rows = self.rows.saturating_sub(1);
+        self.bytes = self
+            .bytes
+            .saturating_sub(ycoding_schema::stringify_json(value).len());
+    }
+}
+
+#[derive(Default)]
+struct Finishing {
+    searched: bool,
+    after: Option<LosslessString>,
+}
+
+impl Finishing {
+    fn search(
+        &mut self,
+        tx: &mut Write<'_>,
+        session: &LosslessString,
+        from: i64,
+        budget: &mut Budget,
+    ) -> Result<bool, StoreError> {
+        while !self.searched {
+            if budget.is_spent() {
+                return Ok(false);
             }
-            projector::append(tx, &event)?;
-            withdrawals.append(tx)?;
-            Ok(())
-        })?
-        .await
+            match super::recall::replay::remove_next(tx, session, self.after.as_ref(), from)? {
+                Some((examined, value)) => {
+                    self.after = Some(examined);
+                    budget.spend(&value);
+                }
+                None => self.searched = true,
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn read_finishing(
+    tx: &mut Write<'_>,
+    session: &LosslessString,
+) -> Result<Option<Finishing>, StoreError> {
+    let Some(row) = tx.get::<KvTable>(&key(&finishing_key(session)))? else {
+        return Ok(None);
+    };
+    let path = JsonPath::default();
+    let object = ObjectDecoder::new(row.value.value(), &path).map_err(projector::record_error)?;
+    Ok(Some(Finishing {
+        searched: object.field("searched").map_err(projector::record_error)?,
+        after: object.optional("after").map_err(projector::record_error)?,
+    }))
+}
+
+fn put_finishing(
+    tx: &mut Write<'_>,
+    session: &LosslessString,
+    finishing: &Finishing,
+    now: i64,
+) -> Result<(), StoreError> {
+    let value = ObjectEncoder::new()
+        .field("searched", &finishing.searched)
+        .optional("after", &finishing.after)
+        .finish();
+    set_kv(tx, &finishing_key(session), &Document::new(value)?, now)
+}
+
+fn remove_batch<T: TableSpec>(
+    tx: &mut Write<'_>,
+    index: &str,
+    session: &LosslessString,
+    from: Bound<i64>,
+    budget: &mut Budget,
+    data: impl Fn(&T::Record) -> &JsonValue,
+) -> Result<bool, StoreError> {
+    let prefix = key(session);
+    let lower = from.map(|seq| tuple_key(&[KeyPart::String(session), KeyPart::I64(seq)]));
+    while let Some(row) = tx
+        .index_range::<T>(
+            index,
+            IndexQuery {
+                lower: lower.as_ref().map(Vec::as_slice),
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Descending,
+                after: None,
+                limit: 1,
+            },
+        )?
+        .pop()
+    {
+        if budget.is_spent() {
+            return Ok(false);
+        }
+        budget.spend(data(&row.record));
+        tx.delete::<T>(&T::primary_key(&row.record))?;
+    }
+    Ok(true)
 }
 
 pub(crate) fn apply_staged(
@@ -1029,13 +1263,34 @@ pub(crate) fn apply_cleared(row: &mut Session, created: i64) {
 
 pub(crate) fn apply_committed(
     tx: &mut Write<'_>,
-    session: &LosslessString,
+    event: &Event,
     to: &session_message::Id,
-    created: i64,
 ) -> Result<(), StoreError> {
+    let session = &event.aggregate_id;
     let id = session::Id::new(session.clone()).map_err(projector::record_error)?;
     let boundary = target_in(tx, &id, to)?;
-    super::recall::replay::remove(tx, session, |sequence| sequence >= boundary.seq)?;
+    super::fork::reject_while_copying(tx, session)?;
+    let state = tx.get::<ContextStateTable>(&key(session))?;
+    if let Some(state) = state.filter(|state| {
+        state
+            .covered_through_seq
+            .is_some_and(|covered| covered >= boundary.seq)
+    }) {
+        let earlier = super::history_pruning::checkpoint_before(tx, &id, boundary.seq)?;
+        super::history_pruning::adopt(
+            tx,
+            session,
+            event,
+            state.revision + 1,
+            earlier
+                .as_ref()
+                .map(|checkpoint| (checkpoint, &checkpoint.boundary_id)),
+        )?;
+    }
+    if !read_finishing(tx, session)?.is_some_and(|finishing| finishing.searched) {
+        super::recall::replay::remove(tx, session, |sequence| sequence >= boundary.seq)?;
+    }
+    ycoding_store::session::source_changed(tx, session, boundary.seq)?;
     remove_from::<MessageTable>(tx, "session_message_session_seq_idx", session, boundary.seq)?;
     remove_from::<PendingTable>(
         tx,
@@ -1046,7 +1301,7 @@ pub(crate) fn apply_committed(
     let mut row = tx
         .get::<SessionTable>(&key(session))?
         .ok_or(StoreError::Rejected("Session not found"))?;
-    apply_cleared(&mut row, created);
+    apply_cleared(&mut row, event.created);
     SessionTable::put(tx, &row)?;
     tx.delete::<InstructionStateTable>(&key(session))?;
     Ok(())
@@ -1058,10 +1313,9 @@ fn target_in(
     to: &session_message::Id,
 ) -> Result<ycoding_store::session::Message, StoreError> {
     let boundary = tx.get::<MessageTable>(&key(to.as_lossless()))?;
-    super::history_pruning::validate_target(session, boundary.as_ref(), || {
-        super::history_pruning::checkpoint_in(tx, session)
-    })?;
-    Ok(boundary.expect("validated boundary"))
+    super::history_pruning::validate_target(session, boundary, || {
+        super::history_pruning::pruned_in(tx, session)
+    })
 }
 
 fn remove_from<T: TableSpec>(
@@ -1072,8 +1326,8 @@ fn remove_from<T: TableSpec>(
 ) -> Result<(), StoreError> {
     let prefix = key(session);
     let lower = tuple_key(&[KeyPart::String(session), KeyPart::I64(from)]);
-    loop {
-        let rows = tx.index_range::<T>(
+    while let Some(row) = tx
+        .index_range::<T>(
             index,
             IndexQuery {
                 lower: Bound::Included(&lower),
@@ -1081,16 +1335,14 @@ fn remove_from<T: TableSpec>(
                 prefix: Some(&prefix),
                 order: IndexOrder::Ascending,
                 after: None,
-                limit: 128,
+                limit: 1,
             },
-        )?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        for row in rows {
-            tx.delete::<T>(&T::primary_key(&row.record))?;
-        }
+        )?
+        .pop()
+    {
+        tx.delete::<T>(&T::primary_key(&row.record))?;
     }
+    Ok(())
 }
 
 fn set(files: &mut Plan, file: RelativePath, tree: snapshot::Id) {

@@ -23,7 +23,7 @@ impl Render for ProjectHarness {
         div().size_full().flex().flex_col().child(Page {
             jump: None,
             state: self.state.clone(),
-            submit: Rc::new(move |intent| sent.borrow_mut().push(intent)),
+            submit: crate::gpui_view::recorded::submit(&sent),
             palette: crate::presentation::shell_palette("studio", true),
         })
     }
@@ -87,6 +87,8 @@ fn fixture_state() -> ui::State {
             refreshing: false,
             work: Observation {
                 value: Some(ProjectWork {
+                    shortened: false,
+                    running_partial: false,
                     families: vec![FamilyWork {
                         root_id: "ses_a".into(),
                         tasks: vec![ProjectSubagent {
@@ -229,7 +231,7 @@ impl Render for OverviewHarness {
         div().size_full().flex().flex_col().child(Page {
             jump,
             state: self.state.clone(),
-            submit: Rc::new(move |intent| sent.borrow_mut().push(intent)),
+            submit: crate::gpui_view::recorded::submit(&sent),
             palette: crate::presentation::shell_palette("studio", true),
         })
     }
@@ -250,7 +252,7 @@ impl Render for TeamJumpHarness {
             .child(crate::gpui_view::team_page::Page {
                 jump: None,
                 state: self.state.clone(),
-                submit: Rc::new(move |intent| sent.borrow_mut().push(intent)),
+                submit: crate::gpui_view::recorded::submit(&sent),
                 palette: crate::presentation::shell_palette("studio", true),
                 open_request: None,
             })
@@ -295,6 +297,8 @@ fn project_overview_renders_v3_cards_responsive_grid_and_detail_navigation(
             refreshing: false,
             work: Observation {
                 value: Some(ProjectWork {
+                    shortened: false,
+                    running_partial: false,
                     families: vec![FamilyWork {
                         root_id: "ses_y".into(),
                         tasks: Vec::new(),
@@ -401,7 +405,14 @@ fn project_overview_renders_v3_cards_responsive_grid_and_detail_navigation(
     cx.run_until_parked();
     assert_eq!(
         &sent.borrow()[..],
-        &[Intent::SelectProject("cgrp_x".into())]
+        &[
+            Intent::SelectProject("cgrp_x".into()),
+            Intent::ReadProjectBoard(ProjectBoardTarget {
+                revision: 5,
+                group_id: "cgrp_x".into(),
+                group_revision: 4,
+            }),
+        ]
     );
     assert!(cx.debug_bounds("project-v3-banner-art").is_some());
     press(cx, "projects-more");
@@ -776,6 +787,7 @@ fn swarm_board_stays_in_execution_when_stale_and_scopes_owner_open_to_roster(
             handoffs: Vec::new(),
             reviews: Vec::new(),
         }),
+        open: true,
     });
     let sent_board = Rc::new(RefCell::new(Vec::new()));
     let (_, cx) = cx.add_window_view(|_, _| OverviewHarness {
@@ -832,7 +844,7 @@ impl Render for ReconnectHarness {
         div().size_full().flex().flex_col().child(Page {
             jump: self.jump,
             state: self.state.clone(),
-            submit: Rc::new(move |intent| sent.borrow_mut().push(intent)),
+            submit: crate::gpui_view::recorded::submit(&sent),
             palette: crate::presentation::shell_palette("studio", true),
         })
     }
@@ -1045,4 +1057,97 @@ fn the_new_project_form_is_shown_without_the_register_under_it(cx: &mut TestAppC
     let (_, cx) = cx.add_window_view(|_, _| NewProjectHarness(fixture_state()));
     assert!(cx.debug_bounds("projects-create-form").is_some());
     assert!(cx.debug_bounds("projects-register").is_none());
+}
+
+#[test]
+fn a_running_command_list_with_gaps_is_never_counted_exactly() {
+    let complete = ProjectWork {
+        families: Vec::new(),
+        shortened: true,
+        running_partial: false,
+    };
+    assert_eq!(complete.running_label(), "0 running");
+    let partial = ProjectWork {
+        running_partial: true,
+        ..complete
+    };
+    assert_eq!(partial.running_label(), "0+ running");
+}
+
+#[gpui::test]
+fn project_overview_says_when_the_command_list_is_shortened(cx: &mut TestAppContext) {
+    let mut state = fixture_state();
+    state
+        .project_home
+        .controls
+        .work
+        .get_mut("cgrp_x")
+        .and_then(|read| read.work.value.as_mut())
+        .expect("Project X work")
+        .shortened = true;
+    let (_, cx) = cx.add_window_view(|_, _| OverviewHarness {
+        jump: Some(ProjectScreenTarget::Overview),
+        state,
+        sent: Rc::new(RefCell::new(Vec::new())),
+    });
+    cx.simulate_resize(gpui::size(px(1280.), px(840.)));
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("project-commands-shortened-cgrp_x")
+            .is_some(),
+        "shortened note on Project X"
+    );
+}
+
+#[gpui::test]
+fn a_project_card_asks_for_the_branch_of_its_master_session(cx: &mut TestAppContext) {
+    let mut state = fixture_state();
+    state.project_home.overview = true;
+    let ui::Read::Ready(projects) = &state.projects else {
+        panic!("the fixture lists its projects");
+    };
+    let masters: Vec<(u64, String)> = projects
+        .value
+        .iter()
+        .map(|group| (5, group.master.session_id.clone()))
+        .collect();
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let recorded = sent.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| ProjectHarness {
+        state,
+        sent: recorded,
+    });
+    cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+    cx.run_until_parked();
+    let reads = crate::gpui_view::recorded::branch_reads();
+    assert!(
+        !masters.is_empty() && masters.iter().all(|read| reads.contains(read)),
+        "{reads:?}"
+    );
+    assert!(sent.borrow().is_empty());
+}
+
+#[gpui::test]
+fn project_home_reads_the_board_once_without_opening_it(cx: &mut gpui::TestAppContext) {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let (_, cx) = cx.add_window_view(|_, _| OverviewHarness {
+        jump: Some(ProjectScreenTarget::Home),
+        state: fixture_state(),
+        sent: sent.clone(),
+    });
+    cx.simulate_resize(gpui::size(px(1280.), px(840.)));
+    cx.run_until_parked();
+    let reads = sent
+        .borrow()
+        .iter()
+        .filter(|intent| matches!(intent, Intent::ReadProjectBoard(_)))
+        .count();
+    assert_eq!(reads, 1, "{:?}", sent.borrow());
+    assert!(
+        !sent
+            .borrow()
+            .iter()
+            .any(|intent| matches!(intent, Intent::ToggleProjectBoard(_)))
+    );
 }

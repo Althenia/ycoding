@@ -235,6 +235,8 @@ async fn the_engine_matches_the_installed_sdk_server_and_serves_its_client() {
         )
         .env("MCP_SESSION", &fixture.root);
     command.stdin(Stdio::null()).unwrap();
+    command.stdout(Stdio::piped()).unwrap();
+    command.stderr(Stdio::piped()).unwrap();
     let output = command.output().await.unwrap();
     server.abort();
     assert!(

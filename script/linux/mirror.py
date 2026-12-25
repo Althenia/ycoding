@@ -2,8 +2,14 @@ import ssl
 import sys
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
-root, certificate, key = sys.argv[1:4]
+root, certificate, key, *versions = sys.argv[1:]
+downloads = {
+    f"/Althenia/ycoding/releases/download/v{version}/ycoding-{version}-{name}"
+    for version in versions
+    for name in ["checksums.txt", "linux-x64.tar.gz"]
+}
 
 
 class Mirror(SimpleHTTPRequestHandler):
@@ -13,8 +19,15 @@ class Mirror(SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def send_head(self):
+        requested = urlsplit(self.path).path
+        if requested != "/repos/Althenia/ycoding/releases" and requested not in downloads:
+            self.send_error(404)
+            return None
+        return super().send_head()
+
     def translate_path(self, path):
-        if path.startswith("/repos/Althenia/ycoding/releases"):
+        if urlsplit(path).path == "/repos/Althenia/ycoding/releases":
             return str(Path(root) / "releases")
         return super().translate_path(path)
 

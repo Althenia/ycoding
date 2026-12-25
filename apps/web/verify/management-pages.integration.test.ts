@@ -130,16 +130,12 @@ test("management overview (#101) and skills/plugins (#105/#106) preserve vertica
       const root = document.querySelector('[data-management-page="101"]')
       const art = root.querySelector('.mg-band .focus-scenery__mountains')
       const artRect = art ? art.getBoundingClientRect() : null
-      const bg = art ? getComputedStyle(art).backgroundImage : ''
-      const urlMatch = bg.match(/url\\(["']?([^"')]+)["']?\\)/)
-      const bgOk = urlMatch ? (await fetch(urlMatch[1])).ok : false
       const items = [...root.querySelectorAll('[aria-label="Management tools"] button')].map((el) => el.getBoundingClientRect())
       const vertical = items.length >= 2 && items.every((r, i) => i === 0 || (r.top >= items[i - 1].bottom - 1 && Math.abs(r.left - items[0].left) <= 2))
       return {
         artWidth: artRect ? artRect.width : 0,
         artHeight: artRect ? artRect.height : 0,
-        hasRidge: bg.includes('office-ridge'),
-        bgOk,
+        hasRidge: art?.querySelectorAll('path').length > 0,
         count: items.length,
         vertical,
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
@@ -150,7 +146,6 @@ test("management overview (#101) and skills/plugins (#105/#106) preserve vertica
         artWidth: decodeNumber(row.artWidth),
         artHeight: decodeNumber(row.artHeight),
         hasRidge: decodeBoolean(row.hasRidge),
-        bgOk: decodeBoolean(row.bgOk),
         count: decodeNumber(row.count),
         vertical: decodeBoolean(row.vertical),
         overflow: decodeBoolean(row.overflow),
@@ -159,7 +154,6 @@ test("management overview (#101) and skills/plugins (#105/#106) preserve vertica
     expect(overview.artWidth).toBeGreaterThan(200)
     expect(overview.artHeight).toBeGreaterThanOrEqual(80)
     expect(overview.hasRidge).toBe(true)
-    expect(overview.bgOk).toBe(true)
     expect(overview.count).toBeGreaterThanOrEqual(2)
     expect(overview.vertical).toBe(true)
     expect(overview.overflow).toBe(false)
@@ -190,7 +184,7 @@ test("management overview (#101) and skills/plugins (#105/#106) preserve vertica
         const listRect = list ? list.getBoundingClientRect() : null
         const detailRect = detail ? detail.getBoundingClientRect() : null
         const initialTitle = detail?.querySelector('h2')?.textContent?.trim() ?? ''
-        const initialDetailText = detail?.innerText ?? ''
+        detail?.querySelectorAll('details').forEach(more => { more.open = true }); const initialDetailText = detail?.innerText ?? ''
         const listText = list?.innerText ?? ''
         let changedTitle = initialTitle
         let secondPressed = false
@@ -247,9 +241,9 @@ test("management overview (#101) and skills/plugins (#105/#106) preserve vertica
         expect(geom.initialDetailText).toContain("Auto-invoke")
         expect(geom.noteText).toContain("installed skills")
         expect(geom.noteText).toContain("connected machine")
-        await until(page, `[...document.querySelectorAll('[data-management-page="105"] section[aria-label="Selected skill details"] button')].some((b) => b.textContent?.includes('Activate in Session'))`, "activate skill button")
-        await page.evaluate(`[...document.querySelectorAll('[data-management-page="105"] section[aria-label="Selected skill details"] button')].find((b) => b.textContent?.includes('Activate in Session'))?.click()`)
-        await until(page, `document.querySelector('[data-management-page="105"] section[aria-label="Selected skill details"]')?.innerText.includes('Active in Session') === true`, "skill activated in session")
+        await until(page, `!!document.querySelector('[data-management-page="105"] section[aria-label="Selected skill details"] [aria-label="Active in this Session"]')`, "activate skill switch")
+        await page.evaluate(`document.querySelector('[data-management-page="105"] section[aria-label="Selected skill details"] [aria-label="Active in this Session"]').click()`)
+        await until(page, `(el => el?.checked === true || el?.getAttribute('aria-checked') === 'true')(document.querySelector('[data-management-page="105"] section[aria-label="Selected skill details"] [aria-label="Active in this Session"]'))`, "skill activated in session")
         const activated = await page.evaluate(`(window.requestLog ?? []).some((entry) => entry.operation === 'session.skill' && entry.input?.skill === 'frontend-workflow')`, decodeBoolean)
         expect(activated).toBe(true)
       } else {
@@ -349,7 +343,7 @@ test("Dots opens the exact session ID via shell onOpenSession, Diagnostics calls
     await page.setViewport(1440, 900)
     const relayParam = encodeURIComponent(relay.wsURL("dev_studio"))
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&noSelection=1&relaySessions=1&relay=${relayParam}#screen/104`)
-    for (const [id, guidance] of [[104, "add or disconnect an MCP server"], [105, "installed skills"], [106, "installed plugins"]] as const) {
+    for (const [id, guidance] of [[104, "Add server"], [105, "installed skills"], [106, "installed plugins"]] as const) {
       if (id !== 104) await page.evaluate(`location.hash = '#screen/${id}'`)
       const panel = `document.querySelector('[data-management-page="${id}"]')`
       await until(page, `${panel} !== null`, `catalog ${id}`)
@@ -458,14 +452,49 @@ test("Enter on an exact management title takes precedence over partial Settings 
   } finally { await page.close() }
 }, 30_000)
 
-test("Artifact viewer opens the Session shelf on Board and MCP app explains a missing completed result", async () => {
+test("the MCP form adds an HTTPS server, disconnects and reconnects it, and sends nothing for a command", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1440, 900)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#screen/104`)
+    await until(page, `!!document.querySelector('form[aria-label="Add MCP server"] button[type="submit"]:not([disabled])')`, "MCP add form")
+    const add = (name: string, address: string) => page.evaluate(`(() => {
+      const fields = document.querySelectorAll('form[aria-label="Add MCP server"] input')
+      for (const [field, value] of [[fields[0], ${JSON.stringify(name)}], [fields[1], ${JSON.stringify(address)}]]) { field.value = value; field.dispatchEvent(new Event('input', { bubbles: true })) }
+      document.querySelector('form[aria-label="Add MCP server"] button[type="submit"]').click()
+    })()`)
+    const adds = () => page.evaluate(`window.requestLog.filter(item => item.operation === 'mcp.add').length`, decodeNumber)
+    const shows = (text: string) => until(page, `document.querySelector('.mcp-servers').textContent.includes(${JSON.stringify(text)})`, text)
+    for (const [address, reason] of [["npx -y made-up-server", "must be added on the machine itself. Nothing was sent."], ["nonsense", "Enter a complete HTTPS address."], ["https://user:pw@example.test/mcp", "Remove the user name and password"]] as const) {
+      await add("docs", address)
+      await shows(reason)
+      expect(await adds()).toBe(0)
+    }
+    await add("docs", "https://example.test/mcp")
+    await until(page, `!!document.querySelector('[aria-label="Disconnect docs"]:not([disabled])')`, "added and connected")
+    await page.evaluate(`document.querySelector('[aria-label="Disconnect docs"]').click()`)
+    await until(page, `!!document.querySelector('[aria-label="Connect docs"]:not([disabled])')`, "disconnected")
+    await page.evaluate(`document.querySelector('[aria-label="Connect docs"]').click()`)
+    await until(page, `!!document.querySelector('[aria-label="Disconnect docs"]')`, "connected again")
+    await add("away", "https://unreachable.example.test/mcp")
+    await shows("Could not reach the server")
+    expect(await adds()).toBe(2)
+  } finally {
+    await page.close()
+  }
+}, 60000)
+
+test("Artifact viewer opens the Session shelf on Board and the MCP app page explains a missing completed result", async () => {
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1#screen/99`)
+    await until(page, `!!document.querySelector('.suite-page .artifact-viewer')?.getClientRects().length`, "artifact viewer page")
+    await page.evaluate(`[...document.querySelectorAll('.artifact-viewer button')].find(button => button.textContent === 'Open artifact shelf').click()`)
     await until(page, `!!document.querySelector('#session-companion-panel:not([inert]) [data-artifact-dock]')?.getClientRects().length`, "Session artifact shelf")
     expect(await page.evaluate(`document.querySelector('.conversation-pane').dataset.sessionView`, decodeString)).toBe("board")
     await page.evaluate(`location.hash = '#screen/100'`)
-    await until(page, `!!document.querySelector('dialog[open] [data-mcp-picker] [role=status]')`, "MCP prerequisite")
+    await until(page, `!!document.querySelector('.suite-page[aria-label="Files & results"] [data-mcp-picker] [role=status]')?.getClientRects().length`, "MCP prerequisite")
+    expect(await page.evaluate(`document.querySelectorAll('dialog[open]').length`, decodeNumber)).toBe(0)
     expect(await page.evaluate(`document.querySelector('[data-mcp-picker]').textContent`, decodeString)).toContain("completed tool result")
     expect(await page.evaluate(`window.requestLog.filter(item => item.operation.startsWith('mcp.app.')).length`, decodeNumber)).toBe(0)
     await page.evaluate(`location.hash = '#screen/101'`)
@@ -477,7 +506,8 @@ test("MCP app checks only the chosen completed result, retains its text and clos
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&mcpApp=1#screen/100`)
-    await until(page, `!!document.querySelector('dialog[open] [data-mcp-picker] [data-mcp-result="call_report"]')`, "completed result picker")
+    await until(page, `!!document.querySelector('.suite-page[aria-label="Files & results"] [data-mcp-picker] [data-mcp-result="call_report"]')?.getClientRects().length`, "completed result picker")
+    expect(await page.evaluate(`document.querySelectorAll('dialog[open]').length`, decodeNumber)).toBe(0)
     await page.evaluate(`document.querySelector('[data-mcp-result="call_report"]').click()`)
     await until(page, `!!document.querySelector('[data-mcp-picker] .mcp-app-result')`, "chosen result")
     expect(await page.evaluate(`window.requestLog.filter(item => item.operation.startsWith('mcp.app.')).length`, decodeNumber)).toBe(0)
@@ -486,7 +516,7 @@ test("MCP app checks only the chosen completed result, retains its text and clos
     await until(page, `!!document.querySelector('[data-mcp-picker] iframe[sandbox="allow-scripts"]:not([hidden])')`, "scoped MCP app")
     expect(await page.evaluate(`window.requestLog.filter(item => item.operation === 'mcp.app.view').map(item => item.input)`)).toEqual([{ messageID: "msg_mcp_app", callID: "call_report" }])
     await page.evaluate(`location.hash = '#screen/99'`)
-    await until(page, `!document.querySelector('[data-mcp-picker]') && !!document.querySelector('[data-artifact-dock]')`, "artifact shelf after MCP")
+    await until(page, `!document.querySelector('[data-mcp-picker]') && !!document.querySelector('.suite-page .artifact-viewer')`, "artifact shelf after MCP")
   } finally { await page.close() }
 }, 30_000)
 

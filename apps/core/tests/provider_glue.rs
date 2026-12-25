@@ -375,7 +375,7 @@ async fn runner_admitted_routes_publish_real_assistant_messages_without_a_bridge
             let credentials = ycoding_core::resources::credential::Service::new(store.client());
             credentials.create("codex-profile".into(), "openai".into(), Some("Work".into()), ycoding_store::resources::Secret::new(parse_json(r#"{"type":"oauth","methodID":"chatgpt-headless","access":"fixture-codex","refresh":"refresh","expires":9007199254740991,"metadata":{"accountID":"fixture-account"}}"#).unwrap()).unwrap(), 1).await.unwrap();
         }
-        catalog.configure(&[parse_json(&serde_json::json!({"model":{"providerID":provider,"model":"selected"},"providers":{provider:{"package":package,"settings":settings,"models":{"selected":{"modelID":"fixture-model","capabilities":{"tools":false,"input":["text"],"output":["text"]},"limit":{"context":10000,"output":1000}}}}}}).to_string()).unwrap()]).unwrap();
+        catalog.configure(&[parse_json(&serde_json::json!({"model":{"providerID":provider,"model":"selected"},"providers":{provider:{"package":package,"settings":settings,"models":{"selected":{"modelID":"fixture-model","capabilities":{"tools":false,"input":["text"],"output":["text"]},"limit":{"context":64000,"output":1000}}}}}}).to_string()).unwrap()]).unwrap();
         let session = service.create(ycoding_store::session::NewEvent {
             id: "evt_create".into(),
             aggregate_id: "ses_provider".into(),
@@ -529,7 +529,7 @@ async fn runner_lowers_admitted_image_attachments_to_native_media_or_an_in_order
             } else {
                 serde_json::json!(["text"])
             };
-            catalog.configure(&[parse_json(&serde_json::json!({"model":{"providerID":provider,"model":"selected"},"providers":{provider:{"package":package,"settings":settings,"models":{"selected":{"modelID":"fixture-model","capabilities":{"tools":false,"input":input,"output":["text"]},"limit":{"context":10000,"output":1000}}}}}}).to_string()).unwrap()]).unwrap();
+            catalog.configure(&[parse_json(&serde_json::json!({"model":{"providerID":provider,"model":"selected"},"providers":{provider:{"package":package,"settings":settings,"models":{"selected":{"modelID":"fixture-model","capabilities":{"tools":false,"input":input,"output":["text"]},"limit":{"context":64000,"output":1000}}}}}}).to_string()).unwrap()]).unwrap();
             let session = service.create(ycoding_store::session::NewEvent {
                 id: "evt_create".into(),
                 aggregate_id: "ses_media".into(),
@@ -582,7 +582,7 @@ async fn runner_lowers_admitted_image_attachments_to_native_media_or_an_in_order
                     "{label}: native media carries the stored bytes in attachment order"
                 );
                 assert!(!text.contains("Image Analysis"), "{label}");
-                assert!(!text.contains("omitted"), "{label}");
+                assert!(!text.contains("Attached file unavailable"), "{label}");
             } else {
                 assert!(found.is_empty(), "{label}: {found:?}");
                 let mut previous = 0;

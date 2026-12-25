@@ -33,7 +33,9 @@ YCoding is for developers who want an agent that works in their own checkout wit
 
 ## Quick start
 
-The installer ships Apple Silicon builds and, from 0.4.6, Linux x64 builds. It needs `curl`, `tar`, and `shasum` or `sha256sum`.
+**Ubuntu 24.04 x64:** [Run the 0.4.3-alpha.2 release or continue development on Ubuntu](./docs/ubuntu.md). The Linux package is an opt-in pre-release.
+
+**Apple Silicon:** the stable installer needs `curl`, `tar`, and `shasum` or `sha256sum`.
 
 ```sh
 curl -fsSL https://ycoding.althenia.app/install.sh | sh
@@ -58,7 +60,15 @@ Type `/connect` in the composer to add a provider profile, then describe your ta
 
 `ycoding --help` lists every option. See [installation](https://ycoding.althenia.app/docs/installation) for version selection and signature checks.
 
-On Linux x64 the installer puts the terminal, the runtime and the Chrome host in `~/.ycoding/bin`; there is no Desktop app. It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13); the installer stops on an older glibc and on musl. Sandboxed commands also need [bubblewrap](https://github.com/containers/bubblewrap): `sudo apt install bubblewrap`. Without it, or where the system forbids unprivileged user namespaces (the default on Ubuntu 23.10 and newer, `sysctl kernel.apparmor_restrict_unprivileged_userns`), a sandboxed command does not run and reports why. `ycoding update` updates a Linux installation. To remove it, run `ycoding service stop`, then delete `~/.ycoding/bin` and `~/.config/google-chrome/NativeMessagingHosts/com.ycoding.extension.json` (`chromium` in place of `google-chrome` for Chromium). Configuration and Sessions under `~/.ycoding` stay.
+For a managed Linux x64 installation instead of [direct extraction](./docs/ubuntu.md#run-the-linux-package), use the installer from the alpha tag:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.4.3-alpha.2/script/install.sh | YCODING_VERSION=0.4.3-alpha.2 sh
+```
+
+On Linux, do not use the `ycoding.althenia.app/install.sh` command above yet: the script served there stops with `YCoding <version> is available only for Apple Silicon.`
+
+On Linux x64 the installer puts the terminal, the runtime and the Chrome host in `~/.ycoding/bin`; there is no Desktop app. It needs a processor with AVX and glibc 2.38 or newer (Ubuntu 24.04, Debian 13); the installer and `ycoding update` stop before changing anything on a processor without AVX, on an older glibc and on musl. Sandboxed commands also need [bubblewrap](https://github.com/containers/bubblewrap): `sudo apt install bubblewrap`. Without it, or where the system forbids unprivileged user namespaces (the default on Ubuntu 23.10 and newer, `sysctl kernel.apparmor_restrict_unprivileged_userns`), a sandboxed command does not run and reports why. The stable channel has no Linux archive. To reinstall the alpha, use its versioned installer; do not open the upgraded store with an older version. To remove it, run `ycoding service stop`, then delete `~/.ycoding/bin` and `~/.config/google-chrome/NativeMessagingHosts/com.ycoding.extension.json` (`chromium` in place of `google-chrome` for Chromium). Configuration and Sessions under `~/.ycoding` stay.
 
 If Chrome can’t find the native host after an update, open Chrome once and run `sh install.sh --repair-chrome-host` with the current downloaded installer. This restores missing registrations without reinstalling YCoding or restarting the service. Reload the unpacked extension and choose **Connect**.
 

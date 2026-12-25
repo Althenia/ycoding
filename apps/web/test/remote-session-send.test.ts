@@ -568,10 +568,12 @@ describe("remote Session nonblocking sends", () => {
       expect(accepted).toEqual([true, true])
       expect(context.store.state().view?.messages.filter((message) => message.kind === "user").map((message) => message.text)).toEqual(["First", "Second"])
       expect(new Set(context.store.state().mutations.map((mutation) => mutation.id)).size).toBe(2)
-      await waitFor(() => context.relay.requests.filter((request) => request.operation === "session.prompt").length === 2)
-      expect(context.store.state().mutations.every((mutation) => mutation.phase === "admitting" && mutation.state === "sending")).toBe(true)
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt"))
+      expect(context.relay.requests.filter((request) => request.operation === "session.prompt").map((request) => request.input?.text)).toEqual(["First"])
+      expect(context.store.state().mutations.every((mutation) => mutation.state === "sending")).toBe(true)
       response.resolve("default")
       await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.relay.requests.filter((request) => request.operation === "session.prompt").map((request) => request.input?.text)).toEqual(["First", "Second"])
     } finally { response.resolve("default"); await context.stop() }
   })
 
@@ -757,12 +759,14 @@ describe("remote Session nonblocking sends", () => {
     try {
       expect(await context.store.runCommand({ command: "build", arguments: "--fast", delivery: "steer" })).toBe(true)
       expect(await context.store.activateSkill("review")).toBe(true)
-      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.skill"))
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.command"))
+      expect(context.relay.requests.filter((request) => request.operation === "session.skill")).toEqual([])
       expect(context.store.state().view?.messages.at(-1)).toMatchObject({ text: "/build --fast", state: "pending" })
       expect(context.store.state().mutations.map((mutation) => mutation.kind)).toEqual(["command", "skill"])
       fail = false
       response.resolve({ ok: false, code: "internal_error", message: "Rejected" })
       await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.relay.requests.filter((request) => request.operation === "session.command" || request.operation === "session.skill").map((request) => request.operation)).toEqual(["session.command", "session.command", "session.skill"])
       expect(context.store.state().mutationToasts ?? []).toEqual([])
     } finally { response.resolve("default"); await context.stop() }
   })
@@ -970,64 +974,55 @@ describe("remote Session nonblocking sends", () => {
     } finally { await context.stop() }
   })
 
-  test("retry reasserts a model changed by an unrelated send while keeping skills in the same prompt", async () => {
+  test("a send waiting on a retry keeps its model and skills: a later send with another model switches only after it is admitted", async () => {
     let fail = true
     const context = await harness((request) => request.operation === "session.prompt" && request.input?.text === "Original model" && fail
       ? { ok: false, code: "internal_error", message: "Admission failed" } : "default")
+    const sent = () => context.relay.requests.filter((request) => request.operation === "session.prompt" || request.operation === "session.switchModel")
+      .map((request) => request.operation === "session.prompt" ? String(request.input?.text) : `model ${(request.input?.model as { readonly id: string }).id}`)
     try {
       await context.store.sendPrompt({ text: "Original model", delivery: "steer", model: { id: "first", providerID: "openai" }, skills: ["first", "second"] })
-      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt" && request.input?.text === "Original model"))
+      await waitFor(() => sent().includes("Original model"))
       const root = context.store.state().mutations[0]!
       expect(root.state).toBe("sending")
       expect(context.store.state().mutationToasts ?? []).toEqual([])
       await context.store.sendPrompt({ text: "Other model", delivery: "steer", model: { id: "other", providerID: "openai" } })
-      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt" && request.input?.text === "Other model"))
-      await waitFor(() => context.store.state().mutations.length === 1)
+      expect(sent()).toEqual(["model first", "Original model"])
       fail = false
       await context.store.retryMutation(root.id)
       await waitFor(() => context.store.state().mutations.length === 0)
+      expect(sent()).toEqual(["model first", "Original model", "Original model", "model other", "Other model"])
       expect(context.store.state().mutationToasts ?? []).toEqual([])
-      expect(context.relay.requests.filter((request) => request.operation === "session.switchModel").map((request) => request.input?.model)).toEqual([
-        { id: "first", providerID: "openai" }, { id: "other", providerID: "openai" }, { id: "first", providerID: "openai" },
-      ])
       expect(context.relay.requests.filter((request) => request.operation === "session.skill")).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.prompt" && request.input?.text === "Original model").every((request) => request.input?.id === root.id)).toBe(true)
     } finally { await context.stop() }
   })
 
-  test("retry after agent drift and drop stays sending without error toasts and restores the agent on reconnect before re-admitting", async () => {
+  test("a send waiting on a retry keeps its agent: a later send with another agent switches only after it is admitted", async () => {
     let fail = true
-    const restoredAgent = gate()
-    let switches = 0
     let agent = "god"
     const context = await harness((request) => {
-      if (request.operation === "session.switchAgent") {
-        agent = String(request.input?.agent)
-        if (++switches === 3) return restoredAgent.promise
-      }
+      if (request.operation === "session.switchAgent") agent = String(request.input?.agent)
       if (request.operation === "session.snapshot") return { ok: true, value: { sourceEpoch: "epoch_1", session: { ...snapshotInfo, id: request.sessionID, agent }, messages: [], watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 0 } } }
       if (request.operation === "session.prompt" && request.input?.text === "Original agent" && fail) return { ok: false, code: "internal_error", message: "Admission failed" }
       return "default"
     })
+    const sent = () => context.relay.requests.filter((request) => request.operation === "session.prompt" || request.operation === "session.switchAgent")
+      .map((request) => request.operation === "session.prompt" ? String(request.input?.text) : `agent ${String(request.input?.agent)}`)
     try {
       await context.store.sendPrompt({ text: "Original agent", delivery: "steer", agent: "reviewer", skills: ["first", "second"] })
-      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt" && request.input?.text === "Original agent"))
+      await waitFor(() => sent().includes("Original agent"))
       const root = context.store.state().mutations[0]!
       await context.store.sendPrompt({ text: "Other agent", delivery: "steer", agent: "builder" })
-      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt" && request.input?.text === "Other agent"))
-      await waitFor(() => context.store.state().mutations.length === 1)
+      expect(sent()).toEqual(["agent reviewer", "Original agent"])
       fail = false
-      const retry = context.store.retryMutation(root.id)
-      await waitFor(() => switches === 3)
-      expect(context.relay.requests.filter((request) => request.operation === "session.switchAgent").map((request) => request.input?.agent)).toEqual(["reviewer", "builder", "reviewer"])
-      expect(context.relay.requests.filter((request) => request.operation === "session.prompt" && request.input?.text === "Original agent")).toHaveLength(1)
-      restoredAgent.resolve("close")
-      await retry
-      await waitFor(() => context.relay.connections === 2 && context.store.state().mutations.length === 0)
+      await context.store.retryMutation(root.id)
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(sent()).toEqual(["agent reviewer", "Original agent", "Original agent", "agent builder", "Other agent"])
       expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.skill")).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.prompt" && request.input?.text === "Original agent").map((request) => request.input?.id)).toEqual([root.id, root.id])
-    } finally { restoredAgent.resolve("default"); await context.stop() }
+    } finally { await context.stop() }
   })
 
   test("a following prompt cannot execute ahead of an unacknowledged standalone skill activation", async () => {

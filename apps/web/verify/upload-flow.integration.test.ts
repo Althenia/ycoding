@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import { afterAll, beforeAll, expect, test, setDefaultTimeout } from "bun:test"
 import { Server } from "node:http"
 import type { ViteDevServer } from "vite"
 import { launchBrowser, decodeString } from "./cdp"
@@ -13,6 +13,8 @@ let origin: string
 let relay: RelayDouble
 let uploadResponse = Promise.withResolvers<RelayHandlerOutcome>()
 let uploadHandler: RelayRequestHandler = () => uploadResponse.promise
+setDefaultTimeout(60_000)
+
 beforeAll(async () => {
   relay = await startRelayDouble({ handler: (request) => request.operation === "session.attachment.upload" ? uploadHandler(request) : "default" })
   const { createServer } = await import("vite")
@@ -68,7 +70,7 @@ test("an accepted attachment displays submitted upload before the first chunk ac
   } finally { first.resolve("default"); await page.close() }
 }, 60_000)
 
-test("a locally rejected oversized attachment prompt explains the failure without releasing its draft", async () => {
+test("a locally rejected unstageable attachment prompt explains the failure without releasing its draft", async () => {
   const page = await browser.openPage()
   try {
     await page.navigate(`${origin}/verify/upload-flow.html?relay=${encodeURIComponent(relay.httpURL)}`)
@@ -77,10 +79,12 @@ test("a locally rejected oversized attachment prompt explains the failure withou
     await page.evaluate(`(() => {const transfer=new DataTransfer();transfer.items.add(new File(['kept'],'kept.txt',{type:'text/plain'}));document.querySelector('.composer__row').dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:transfer}));})()`)
     for (let count = 0; count < 180 && !await page.evaluate(`!!document.querySelector('.composer__attachment')`); count++)
       await page.evaluate(`new Promise(resolve=>requestAnimationFrame(resolve))`)
-    await page.evaluate(`(() => {const input=document.querySelector('.composer__input');input.value='x'.repeat(32_768);input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[aria-label="Send prompt"]').click()})()`)
-    expect(await page.evaluate(`document.querySelector('.composer__attachment-error[role="alert"]')?.textContent??''`)).toContain("32,768")
+    await page.evaluate(`(() => {const input=document.querySelector('.composer__input');input.value='x'.repeat(32_768)+'\\uD800';input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[aria-label="Send prompt"]').click()})()`)
+    for (let count = 0; count < 600 && !await page.evaluate(`document.querySelector('.composer__attachment-error[role="alert"]')?.textContent?.includes('invalid Unicode') === true`); count++)
+      await page.evaluate(`new Promise(resolve=>requestAnimationFrame(resolve))`)
+    expect(await page.evaluate(`document.querySelector('.composer__attachment-error[role="alert"]')?.textContent??''`)).toContain("invalid Unicode")
     expect(await page.evaluate(`document.querySelectorAll('.composer__attachment').length`)).toBe(1)
-    expect(await page.evaluate(`document.querySelector('.composer__input').value.length`)).toBe(32_768)
+    expect(await page.evaluate(`document.querySelector('.composer__input').value.length`)).toBe(32_769)
     expect(await page.evaluate(`window.uploadFlowState().mutations.length`)).toBe(0)
   } finally { await page.close() }
 }, 60_000)

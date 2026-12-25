@@ -28,3 +28,10 @@ test("a Session library row can name the workspace and the machine that hold the
     else Reflect.deleteProperty(globalThis, "window")
   }
 })
+
+test("Session library opens with its lifecycle tabs; the loaded count and second new button sit under More", async () => {
+  const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
+  const page = shell.slice(shell.indexOf('<div class="sessions-page" ref={feed}>'))
+  expect(page.indexOf('class="session-filters"')).toBeLessThan(page.indexOf('class="sessions-page__find"'))
+  expect(page.indexOf('<details class="sessions-page__more"><summary>More</summary>')).toBeLessThan(page.indexOf('class="sessions-page__toolbar"'))
+})

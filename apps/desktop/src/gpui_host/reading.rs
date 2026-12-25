@@ -66,6 +66,7 @@ pub(super) struct TimelineScroll {
     jump: Option<EventKey>,
     anchor: Option<(EventKey, f32)>,
     focused: Option<EventKey>,
+    position: Option<Option<String>>,
 }
 
 impl TimelineScroll {
@@ -119,6 +120,7 @@ impl TimelineScroll {
             .rposition(|y| *y + next - old <= top)
             .unwrap_or(0);
         self.anchor = Some(((&line.rows[first]).into(), position(first)));
+        self.position = Some((max + next > 24.).then(|| line.rows[first].unit.clone()));
         if (next - old).abs() < 0.5 {
             return false;
         }
@@ -155,6 +157,11 @@ impl Panels {
         self.shells = false;
         self.failures = false;
         *self.timeline_scroll.borrow_mut() = TimelineScroll::default();
+    }
+
+    /// The prompt at the top of the Timeline; `Some(None)` while it follows the newest events.
+    pub(super) fn position(&self) -> Option<Option<String>> {
+        self.timeline_scroll.borrow().position.clone()
     }
 
     pub(super) fn follows_tail(&self) -> bool {

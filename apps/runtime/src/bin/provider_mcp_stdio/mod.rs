@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::net::UnixStream,
 };
 
@@ -14,9 +14,23 @@ pub fn run() -> io::Result<()> {
     stream.write_all(capability.as_bytes())?;
     let mut input = stream.try_clone()?;
     std::thread::spawn(move || {
-        let _ = io::copy(&mut io::stdin().lock(), &mut input);
+        let _ = forward(io::stdin().lock(), &mut input);
         let _ = input.shutdown(std::net::Shutdown::Write);
     });
-    io::copy(&mut stream, &mut io::stdout().lock())?;
+    forward(&mut stream, io::stdout().lock())?;
     Ok(())
+}
+
+fn forward(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        to.write_all(&buffer[..read])?;
+        to.flush()?;
+    }
 }

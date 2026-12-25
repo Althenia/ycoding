@@ -1,9 +1,11 @@
 use super::{
     AccountResolver, CODEX_APPS_SERVER_NAME, DEFAULT_PRODUCT_SKU_MCP, Endpoints, Error,
     PreparedAccount,
-    client::{BatchApp, ChatGptBackendClient, RemotePluginMcpServer},
+    client::{BatchApp, ChatGptBackendClient, RemotePlugin, RemotePluginMcpServer},
 };
 use crate::resources::mcp::client::{Connection, Hooks, ToolResult};
+use futures_channel::mpsc::UnboundedSender;
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maitake_sync::Mutex as AsyncMutex;
 use ring::digest::{SHA256, digest};
 use see::sync as watch;
@@ -12,7 +14,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
 };
 use ycoding_schema::{
     JsonObject, JsonValue, LosslessString,
@@ -31,6 +33,7 @@ pub enum ToolRoute {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConnectorToolSpec {
+    account_tag: Arc<str>,
     pub connector_id: String,
     pub connector_name: String,
     pub connector_slug: String,
@@ -94,6 +97,10 @@ impl Failures {
     }
 }
 
+type ListingKey = (String, LosslessString, i64, String);
+type Listed = BTreeMap<ListingKey, CatalogSnapshot>;
+static LISTED: LazyLock<Mutex<Listed>> = LazyLock::new(Mutex::default);
+
 #[derive(Clone, Debug, Default)]
 pub struct CatalogSnapshot {
     pub profile: Option<LosslessString>,
@@ -104,13 +111,358 @@ pub struct CatalogSnapshot {
     pub failures: Vec<SourceFailure>,
 }
 
+impl CatalogSnapshot {
+    fn keep(
+        &mut self,
+        listed: &CatalogSnapshot,
+        account: &PreparedAccount,
+        pending: &BTreeSet<String>,
+    ) {
+        let held = self
+            .failures
+            .iter()
+            .filter(|failure| failure.retry)
+            .map(|failure| failure.source.clone())
+            .chain(pending.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        if held.contains("app details") {
+            for tool in &mut self.tools {
+                if let Some(known) = listed.tools.iter().find(|known| known.same_operation(tool)) {
+                    *tool = known.clone();
+                }
+            }
+        }
+        if held.contains("installed plugins") {
+            self.plugins = listed.plugins.clone();
+        }
+        let kept = listed
+            .tools
+            .iter()
+            .filter(|known| match &known.route {
+                ToolRoute::CodexAppsGateway => {
+                    held.contains(CODEX_APPS_SERVER_NAME) || pending.contains("app details")
+                }
+                ToolRoute::PluginMcp { server_name, .. } => {
+                    held.contains("installed plugins")
+                        || held.contains(&format!(
+                            "plugin {}/{server_name}",
+                            known.plugin_name.as_deref().unwrap_or_default()
+                        ))
+                }
+            })
+            .filter(|known| !account.is_connector_denied(&known.connector_id))
+            .filter(|known| {
+                !self.tools.iter().any(|tool| {
+                    tool.registry_name == known.registry_name || tool.code_path == known.code_path
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.tools.extend(kept);
+    }
+}
+
+type Tools = Result<(Vec<Value>, usize), Error>;
+
+enum Source {
+    Installed(Result<Vec<RemotePlugin>, Error>),
+    Gateway(Tools),
+    Server(usize, Tools),
+    Details(Result<Vec<BatchApp>, Error>),
+}
+
+struct PluginServer {
+    plugin_id: String,
+    plugin_name: String,
+    server: RemotePluginMcpServer,
+    url: String,
+    listed: Option<Vec<RawToolCandidate>>,
+    failures: Failures,
+}
+
+fn plugin_connector_id(plugin_id: &str, server: &RemotePluginMcpServer) -> String {
+    server
+        .id
+        .clone()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("plugin_{plugin_id}_{}", server.name))
+}
+
+impl PluginServer {
+    fn source(&self) -> String {
+        format!("plugin {}/{}", self.plugin_name, self.server.name)
+    }
+
+    fn list(&mut self, listed: Tools) {
+        let source = self.source();
+        let (tools, skipped) = match listed {
+            Ok(listed) => listed,
+            Err(error) => {
+                self.failures.note(&source, &error);
+                self.listed = Some(Vec::new());
+                return;
+            }
+        };
+        self.failures.skipped(&source, skipped);
+        let connector_id = plugin_connector_id(&self.plugin_id, &self.server);
+        let display_name = if self.server.name.is_empty() {
+            self.plugin_name.clone()
+        } else {
+            self.server.name.clone()
+        };
+        let candidates = tools
+            .into_iter()
+            .filter_map(|tool| {
+                let raw_name = tool.get("name").and_then(Value::as_str)?;
+                Some(RawToolCandidate {
+                    raw_tool_name: raw_name.to_owned(),
+                    connector_id: Some(connector_id.clone()),
+                    connector_name: Some(display_name.clone()),
+                    description: tool
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    input_schema: tool["inputSchema"].clone(),
+                    output_schema: tool.get("outputSchema").cloned(),
+                    route: ToolRoute::PluginMcp {
+                        plugin_id: self.plugin_id.clone(),
+                        server_name: self.server.name.clone(),
+                        url: self.url.clone(),
+                    },
+                    plugin_id: Some(self.plugin_id.clone()),
+                    plugin_name: Some(self.plugin_name.clone()),
+                })
+            })
+            .collect();
+        self.listed = Some(candidates);
+    }
+}
+
+#[derive(Default)]
+struct Loading {
+    installed: Option<Failures>,
+    plugins: Vec<PluginSummary>,
+    plugin_by_app_id: BTreeMap<String, (String, String)>,
+    app_ids: BTreeSet<String>,
+    gateway: Option<(Vec<RawToolCandidate>, Failures)>,
+    servers: Vec<PluginServer>,
+    details_requested: bool,
+    details: Option<(BTreeMap<String, BatchApp>, Failures)>,
+}
+
+impl Loading {
+    fn install(&mut self, listed: Result<Vec<RemotePlugin>, Error>) {
+        let mut failures = Failures::default();
+        let installed = listed.unwrap_or_else(|error| {
+            failures.note("installed plugins", &error);
+            Vec::new()
+        });
+        self.installed = Some(failures);
+        for plugin in &installed {
+            let pid = plugin.effective_id().to_owned();
+            if pid.is_empty() || plugin.enabled == Some(false) || plugin.installed == Some(false) {
+                continue;
+            }
+            let app_ids = plugin.contributed_app_ids();
+            for app_id in &app_ids {
+                self.app_ids.insert(app_id.clone());
+                self.plugin_by_app_id
+                    .entry(app_id.clone())
+                    .or_insert_with(|| (pid.clone(), plugin.name.clone()));
+            }
+            let release = plugin.release.as_ref();
+            let mcp_names = release
+                .map(|release| {
+                    release
+                        .mcp_servers
+                        .iter()
+                        .map(|server| server.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let skill_names = release
+                .map(|release| {
+                    release
+                        .skills
+                        .iter()
+                        .map(|skill| skill.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            for server in release.into_iter().flat_map(|release| &release.mcp_servers) {
+                if let Some(url) = server.url.clone().filter(|url| !url.is_empty()) {
+                    self.servers.push(PluginServer {
+                        plugin_id: pid.clone(),
+                        plugin_name: plugin.name.clone(),
+                        server: server.clone(),
+                        url,
+                        listed: None,
+                        failures: Failures::default(),
+                    });
+                }
+            }
+            self.plugins.push(PluginSummary {
+                id: pid,
+                name: plugin.name.clone(),
+                description: plugin.description.clone(),
+                scope: plugin.scope.clone(),
+                installed: plugin.installed.unwrap_or(true),
+                app_ids,
+                mcp_servers: mcp_names,
+                skills: skill_names,
+            });
+        }
+    }
+
+    fn list_gateway(&mut self, listed: Tools) {
+        let mut failures = Failures::default();
+        let mut candidates = Vec::new();
+        match listed {
+            Ok((tools, skipped)) => {
+                failures.skipped(CODEX_APPS_SERVER_NAME, skipped);
+                for tool in tools {
+                    let Some(raw_name) = tool.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let meta = extract_tool_meta(&tool);
+                    if let Some(id) = &meta.connector_id {
+                        self.app_ids.insert(id.clone());
+                    }
+                    candidates.push(RawToolCandidate {
+                        raw_tool_name: raw_name.to_owned(),
+                        connector_id: meta.connector_id,
+                        connector_name: meta.connector_name,
+                        description: tool
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        input_schema: tool["inputSchema"].clone(),
+                        output_schema: tool.get("outputSchema").cloned(),
+                        route: ToolRoute::CodexAppsGateway,
+                        plugin_id: None,
+                        plugin_name: None,
+                    });
+                }
+            }
+            Err(error) => failures.note(CODEX_APPS_SERVER_NAME, &error),
+        }
+        self.gateway = Some((candidates, failures));
+    }
+
+    fn describe(&mut self, listed: Result<Vec<BatchApp>, Error>) {
+        let mut failures = Failures::default();
+        let apps = listed
+            .unwrap_or_else(|error| {
+                failures.note("app details", &error);
+                Vec::new()
+            })
+            .into_iter()
+            .map(|app| (app.id.clone(), app))
+            .collect();
+        self.details = Some((apps, failures));
+    }
+
+    fn unauthorized(&self) -> bool {
+        self.installed.iter().any(|failures| failures.unauthorized)
+            || self
+                .gateway
+                .iter()
+                .any(|(_, failures)| failures.unauthorized)
+            || self
+                .servers
+                .iter()
+                .any(|server| server.failures.unauthorized)
+            || self
+                .details
+                .iter()
+                .any(|(_, failures)| failures.unauthorized)
+    }
+
+    fn pending(&self) -> BTreeSet<String> {
+        [
+            (self.installed.is_none(), "installed plugins"),
+            (self.gateway.is_none(), CODEX_APPS_SERVER_NAME),
+            (self.details.is_none(), "app details"),
+        ]
+        .into_iter()
+        .filter(|(pending, _)| *pending)
+        .map(|(_, source)| source.to_owned())
+        .chain(
+            self.servers
+                .iter()
+                .filter(|server| server.listed.is_none())
+                .map(PluginServer::source),
+        )
+        .collect()
+    }
+
+    fn snapshot(&self, account: &PreparedAccount) -> CatalogSnapshot {
+        let described = self.details.is_some();
+        let candidates = self
+            .gateway
+            .iter()
+            .flat_map(|(candidates, _)| candidates)
+            .filter(|candidate| {
+                described
+                    || candidate
+                        .connector_name
+                        .as_ref()
+                        .is_some_and(|name| !name.is_empty())
+            })
+            .chain(
+                self.servers
+                    .iter()
+                    .flat_map(|server| server.listed.iter().flatten()),
+            )
+            .cloned()
+            .collect();
+        let none = BTreeMap::new();
+        let batch_by_id = self.details.as_ref().map_or(&none, |(apps, _)| apps);
+        let failures = self
+            .installed
+            .iter()
+            .chain(self.gateway.iter().map(|(_, failures)| failures))
+            .chain(self.servers.iter().map(|server| &server.failures))
+            .chain(self.details.iter().map(|(_, failures)| failures))
+            .flat_map(|failures| failures.list.clone())
+            .collect();
+        CatalogSnapshot {
+            profile: Some(account.profile.clone()),
+            credential_id: Some(account.credential_id.clone()),
+            account_generation: Some(account.account_generation),
+            tools: build_tool_specs(account, candidates, batch_by_id, &self.plugin_by_app_id),
+            plugins: self.plugins.clone(),
+            failures,
+        }
+    }
+}
+
 struct CachedConnection {
     credential_id: LosslessString,
     account_generation: i64,
     account_id: String,
     token: String,
     url: String,
+    plugin_headers: BTreeMap<String, String>,
     connection: Arc<Connection>,
+}
+
+#[derive(Default)]
+struct CatalogState {
+    snapshot: CatalogSnapshot,
+    refresh_id: u64,
+    refusals: BTreeMap<String, u64>,
+}
+
+impl CatalogState {
+    fn revision(&self, name: &str) -> (u64, u64) {
+        (
+            self.refresh_id,
+            self.refusals.get(name).copied().unwrap_or_default(),
+        )
+    }
 }
 
 pub struct Service {
@@ -120,7 +472,7 @@ pub struct Service {
     directory: PathBuf,
     version: String,
     connections: AsyncMutex<BTreeMap<String, CachedConnection>>,
-    snapshot: AsyncMutex<CatalogSnapshot>,
+    catalog: AsyncMutex<CatalogState>,
 }
 
 impl Service {
@@ -138,7 +490,7 @@ impl Service {
             directory,
             version,
             connections: AsyncMutex::new(BTreeMap::new()),
-            snapshot: AsyncMutex::new(CatalogSnapshot::default()),
+            catalog: AsyncMutex::new(CatalogState::default()),
         }
     }
 
@@ -151,7 +503,7 @@ impl Service {
     }
 
     pub async fn current_snapshot(&self) -> CatalogSnapshot {
-        self.snapshot.lock().await.clone()
+        self.catalog.lock().await.snapshot.clone()
     }
 
     pub async fn close(&self) {
@@ -164,19 +516,93 @@ impl Service {
         }
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        self.resolver.enabled()
+    }
+
+    fn listed_key(&self, account: &PreparedAccount) -> ListingKey {
+        (
+            self.endpoints.codex_apps_mcp_url(),
+            account.credential_id.clone(),
+            account.account_generation,
+            token_digest(&account.account_id),
+        )
+    }
+
+    pub(super) async fn known(&self) -> Option<(CatalogSnapshot, bool)> {
+        let account = self.resolver.resolve().await.ok()?;
+        let listed = LISTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&self.listed_key(&account))
+            .cloned();
+        let listed_before = listed.is_some();
+        let mut known = listed.unwrap_or_else(|| CatalogSnapshot {
+            profile: Some(account.profile.clone()),
+            credential_id: Some(account.credential_id.clone()),
+            account_generation: Some(account.account_generation),
+            ..CatalogSnapshot::default()
+        });
+        known
+            .tools
+            .retain(|tool| !account.is_connector_denied(&tool.connector_id));
+        known.failures.clear();
+        let mut catalog = self.catalog.lock().await;
+        if catalog.refresh_id != 0 {
+            return Some((catalog.snapshot.clone(), true));
+        }
+        catalog.snapshot = known.clone();
+        Some((known, listed_before))
+    }
+
+    fn remember(
+        &self,
+        account: &PreparedAccount,
+        snapshot: &mut CatalogSnapshot,
+        pending: &BTreeSet<String>,
+    ) {
+        let key = self.listed_key(account);
+        let mut listed = LISTED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = listed.get(&key) {
+            snapshot.keep(known, account, pending);
+        }
+        listed.insert(key, snapshot.clone());
+    }
+
     pub async fn refresh(&self) -> Result<CatalogSnapshot, Error> {
-        let account = match self.resolver.resolve().await {
+        self.reload(None).await
+    }
+
+    pub(super) async fn reload(
+        &self,
+        progress: Option<&UnboundedSender<CatalogSnapshot>>,
+    ) -> Result<CatalogSnapshot, Error> {
+        let refresh_id = {
+            let mut catalog = self.catalog.lock().await;
+            catalog.refresh_id += 1;
+            catalog.refusals.clear();
+            catalog.refresh_id
+        };
+        let mut account = match self.resolver.resolve().await {
             Ok(account) => account,
             Err(Error::Disabled) => {
+                let url = self.endpoints.codex_apps_mcp_url();
+                LISTED
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|(listed, ..), _| listed != &url);
                 self.close().await;
                 let empty = CatalogSnapshot::default();
-                *self.snapshot.lock().await = empty.clone();
+                let mut catalog = self.catalog.lock().await;
+                if catalog.refresh_id == refresh_id {
+                    catalog.snapshot = empty.clone();
+                }
                 return Ok(empty);
             }
             Err(error) => return Err(error),
         };
 
-        let (mut snapshot, unauthorized) = self.load(&account).await;
+        let (mut snapshot, mut unauthorized) = self.load(&account, progress, refresh_id).await?;
         if unauthorized
             && let Ok(renewed) = self
                 .resolver
@@ -184,8 +610,20 @@ impl Service {
                 .await
             && renewed.access_token != account.access_token
         {
-            snapshot = self.load(&renewed).await.0;
+            if !renewed.same_identity(&account) || renewed.profile != account.profile {
+                return Err(Error::ProfileChanged);
+            }
+            account = renewed;
+            (snapshot, unauthorized) = self.load(&account, progress, refresh_id).await?;
         }
+        self.publish(
+            &account,
+            refresh_id,
+            &mut snapshot,
+            &BTreeSet::new(),
+            unauthorized,
+        )
+        .await?;
         for failure in &snapshot.failures {
             tracing::warn!(
                 server = %failure.source,
@@ -193,217 +631,140 @@ impl Service {
                 "ChatGPT connector source failed"
             );
         }
-        *self.snapshot.lock().await = snapshot.clone();
         Ok(snapshot)
     }
 
-    async fn load(&self, account: &PreparedAccount) -> (CatalogSnapshot, bool) {
-        let mut failures = Failures::default();
-        let installed_res = self.backend.list_installed_plugins(account).await;
-        let installed_plugins = installed_res.unwrap_or_else(|error| {
-            failures.note("installed plugins", &error);
-            Vec::new()
-        });
-        let mut plugin_by_app_id = BTreeMap::<String, (String, String)>::new();
-        let mut plugin_summaries = Vec::new();
-        let mut plugin_mcp_servers = Vec::<(String, String, RemotePluginMcpServer)>::new();
-        let mut batch_ids = BTreeSet::<String>::new();
-
-        for plugin in &installed_plugins {
-            let pid = plugin.effective_id().to_owned();
-            if pid.is_empty() {
-                continue;
-            }
-            let app_ids = plugin.contributed_app_ids();
-            for app_id in &app_ids {
-                batch_ids.insert(app_id.clone());
-                plugin_by_app_id
-                    .entry(app_id.clone())
-                    .or_insert_with(|| (pid.clone(), plugin.name.clone()));
-            }
-            let mcp_names = plugin
-                .release
-                .as_ref()
-                .map(|release| {
-                    release
-                        .mcp_servers
-                        .iter()
-                        .map(|server| server.name.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let skill_names = plugin
-                .release
-                .as_ref()
-                .map(|release| {
-                    release
-                        .skills
-                        .iter()
-                        .map(|skill| skill.name.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            if let Some(release) = &plugin.release {
-                for server in &release.mcp_servers {
-                    if server.url.as_deref().is_some_and(|url| !url.is_empty()) {
-                        plugin_mcp_servers.push((pid.clone(), plugin.name.clone(), server.clone()));
-                    }
-                }
-            }
-            plugin_summaries.push(PluginSummary {
-                id: pid,
-                name: plugin.name.clone(),
-                description: plugin.description.clone(),
-                scope: plugin.scope.clone(),
-                installed: plugin.installed.unwrap_or(true),
-                app_ids,
-                mcp_servers: mcp_names,
-                skills: skill_names,
-            });
+    async fn current_account(&self, account: &PreparedAccount) -> Result<PreparedAccount, Error> {
+        let current = self.resolver.resolve().await?;
+        if !current.same_identity(account)
+            || current.profile != account.profile
+            || current.access_token != account.access_token
+        {
+            return Err(Error::ProfileChanged);
         }
+        Ok(current)
+    }
 
-        let mut raw_entries = Vec::<RawToolCandidate>::new();
+    async fn publish(
+        &self,
+        account: &PreparedAccount,
+        refresh_id: u64,
+        snapshot: &mut CatalogSnapshot,
+        pending: &BTreeSet<String>,
+        unauthorized: bool,
+    ) -> Result<(), Error> {
+        let current = self.current_account(account).await?;
+        let mut catalog = self.catalog.lock().await;
+        if current.connectors != account.connectors || catalog.refresh_id != refresh_id {
+            return Err(Error::Configuration(
+                "The ChatGPT connector listing was superseded".into(),
+            ));
+        }
+        if unauthorized {
+            LISTED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.listed_key(account));
+        } else {
+            self.remember(account, snapshot, pending);
+        }
+        catalog.snapshot = snapshot.clone();
+        Ok(())
+    }
 
-        let gateway_url = self.endpoints.codex_apps_mcp_url();
-        let gateway = async {
-            let connection = self.gateway_connection(account, &gateway_url).await?;
-            connection
-                .valid_tools()
-                .await
-                .map_err(|error| Error::Mcp(error.to_string()))
-        };
-        let plugin_servers = futures_util::future::join_all(plugin_mcp_servers.iter().filter_map(
-            |(plugin_id, plugin_name, server)| {
-                let url = server.url.as_deref()?;
-                self.is_allowed_mcp_url(url).then_some(async move {
-                    let listed = async {
-                        let connection = self
-                            .plugin_mcp_connection(
-                                account,
-                                plugin_id,
-                                &server.name,
-                                url,
-                                &server.headers,
-                            )
-                            .await?;
-                        connection
-                            .valid_tools()
-                            .await
-                            .map_err(|error| Error::Mcp(error.to_string()))
-                    }
-                    .await;
-                    (plugin_id, plugin_name, server, url, listed)
-                })
-            },
-        ));
-        let (gateway, plugin_servers) = futures_util::future::join(gateway, plugin_servers).await;
-
-        match gateway {
-            Ok((mcp_tools, skipped)) => {
-                failures.skipped(CODEX_APPS_SERVER_NAME, skipped);
-                for tool in mcp_tools {
-                    let Some(raw_name) = tool.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let meta = extract_tool_meta(&tool);
-                    if let Some(id) = &meta.connector_id {
-                        batch_ids.insert(id.clone());
-                    }
-                    raw_entries.push(RawToolCandidate {
-                        raw_tool_name: raw_name.to_owned(),
-                        connector_id: meta.connector_id,
-                        connector_name: meta.connector_name,
-                        description: tool
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        input_schema: tool["inputSchema"].clone(),
-                        output_schema: tool.get("outputSchema").cloned(),
-                        route: ToolRoute::CodexAppsGateway,
-                        plugin_id: None,
-                        plugin_name: None,
-                    });
-                }
-            }
+    async fn live_tools(&self, connection: &Arc<Connection>) -> Tools {
+        match connection.valid_tools().await {
+            Ok(listed) => Ok(listed),
             Err(error) => {
-                self.forget(&format!("gateway:{gateway_url}")).await;
-                failures.note(CODEX_APPS_SERVER_NAME, &error);
+                self.connections
+                    .lock()
+                    .await
+                    .retain(|_, cached| !Arc::ptr_eq(&cached.connection, connection));
+                let _ = connection.close().await;
+                Err(Error::Mcp(error.to_string()))
             }
         }
+    }
 
-        for (plugin_id, plugin_name, server, url, listed) in plugin_servers {
-            let source = format!("plugin {plugin_name}/{}", server.name);
-            let (mcp_tools, skipped) = match listed {
-                Ok(listed) => listed,
-                Err(error) => {
-                    self.forget(&format!("plugin:{plugin_id}:{}:{url}", server.name))
-                        .await;
-                    failures.note(&source, &error);
-                    continue;
+    async fn gateway_tools(&self, account: &PreparedAccount, url: &str) -> Tools {
+        let connection = self.gateway_connection(account, url).await?;
+        self.live_tools(&connection).await
+    }
+
+    async fn server_tools(
+        &self,
+        account: &PreparedAccount,
+        plugin_id: String,
+        server: RemotePluginMcpServer,
+        url: String,
+    ) -> Tools {
+        let connection = self
+            .plugin_mcp_connection(account, &plugin_id, &server.name, &url, &server.headers)
+            .await?;
+        self.live_tools(&connection).await
+    }
+
+    async fn load(
+        &self,
+        account: &PreparedAccount,
+        progress: Option<&UnboundedSender<CatalogSnapshot>>,
+        refresh_id: u64,
+    ) -> Result<(CatalogSnapshot, bool), Error> {
+        let gateway_url = self.endpoints.codex_apps_mcp_url();
+        let mut loading = Loading::default();
+        let mut sources = FuturesUnordered::<BoxFuture<'_, Source>>::new();
+        sources.push(
+            async { Source::Installed(self.backend.list_installed_plugins(account).await) }.boxed(),
+        );
+        sources.push(
+            async { Source::Gateway(self.gateway_tools(account, &gateway_url).await) }.boxed(),
+        );
+        while let Some(source) = sources.next().await {
+            match source {
+                Source::Installed(listed) => {
+                    loading.install(listed);
+                    for (index, server) in loading.servers.iter_mut().enumerate() {
+                        if !self.is_allowed_mcp_url(&server.url) {
+                            server.listed = Some(Vec::new());
+                            continue;
+                        }
+                        let listing = self.server_tools(
+                            account,
+                            server.plugin_id.clone(),
+                            server.server.clone(),
+                            server.url.clone(),
+                        );
+                        sources.push(async move { Source::Server(index, listing.await) }.boxed());
+                    }
                 }
-            };
-            failures.skipped(&source, skipped);
-            let connector_id = server
-                .id
-                .clone()
-                .filter(|id| !id.is_empty())
-                .unwrap_or_else(|| format!("plugin_{plugin_id}_{}", server.name));
-            let display_name = if server.name.is_empty() {
-                plugin_name.clone()
-            } else {
-                server.name.clone()
-            };
-            for tool in mcp_tools {
-                let Some(raw_name) = tool.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                raw_entries.push(RawToolCandidate {
-                    raw_tool_name: raw_name.to_owned(),
-                    connector_id: Some(connector_id.clone()),
-                    connector_name: Some(display_name.clone()),
-                    description: tool
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    input_schema: tool["inputSchema"].clone(),
-                    output_schema: tool.get("outputSchema").cloned(),
-                    route: ToolRoute::PluginMcp {
-                        plugin_id: plugin_id.clone(),
-                        server_name: server.name.clone(),
-                        url: url.to_owned(),
-                    },
-                    plugin_id: Some(plugin_id.clone()),
-                    plugin_name: Some(plugin_name.clone()),
-                });
+                Source::Gateway(listed) => loading.list_gateway(listed),
+                Source::Server(index, listed) => loading.servers[index].list(listed),
+                Source::Details(listed) => loading.describe(listed),
+            }
+            if loading.installed.is_some()
+                && loading.gateway.is_some()
+                && !loading.details_requested
+            {
+                loading.details_requested = true;
+                let ids = loading.app_ids.iter().cloned().collect::<Vec<_>>();
+                sources.push(
+                    async move {
+                        Source::Details(self.backend.batch_apps(account, &ids, true).await)
+                    }
+                    .boxed(),
+                );
+            }
+            if let Some(progress) = progress
+                && !sources.is_empty()
+                && !loading.unauthorized()
+            {
+                let mut partial = loading.snapshot(account);
+                self.publish(account, refresh_id, &mut partial, &loading.pending(), false)
+                    .await?;
+                let _ = progress.unbounded_send(partial);
             }
         }
-
-        let batch_vec: Vec<String> = batch_ids.into_iter().collect();
-        let batch_by_id: BTreeMap<String, BatchApp> = self
-            .backend
-            .batch_apps(account, &batch_vec, true)
-            .await
-            .unwrap_or_else(|error| {
-                failures.note("app details", &error);
-                Vec::new()
-            })
-            .into_iter()
-            .map(|app| (app.id.clone(), app))
-            .collect();
-
-        let tools = build_tool_specs(account, raw_entries, &batch_by_id, &plugin_by_app_id);
-
-        let snapshot = CatalogSnapshot {
-            profile: Some(account.profile.clone()),
-            credential_id: Some(account.credential_id.clone()),
-            account_generation: Some(account.account_generation),
-            tools,
-            plugins: plugin_summaries,
-            failures: failures.list,
-        };
-        (snapshot, failures.unauthorized)
+        Ok((loading.snapshot(account), loading.unauthorized()))
     }
 
     pub async fn call_tool(
@@ -417,28 +778,143 @@ impl Service {
         let account = self.resolver.resolve().await?;
         if &account.credential_id != expected_credential
             || account.account_generation != expected_generation
+            || spec.account_tag.as_ref() != token_digest(&account.account_id).as_str()
         {
             return Err(Error::ProfileChanged);
-        }
-        if account.is_connector_denied(&spec.connector_id) {
-            return Err(Error::ConnectorDenied(spec.connector_id.clone()));
         }
         match self
             .call_once(spec, &account, args.clone(), signal.clone())
             .await
         {
-            Err(error) if error.unauthorized() => {
+            Err(error)
+                if error.unauthorized()
+                    && (spec.route == ToolRoute::CodexAppsGateway
+                        || matches!(error, Error::HttpStatus(401))) =>
+            {
                 let renewed = self
                     .resolver
                     .resolve_rejected(Some(&account.access_token))
                     .await?;
-                if !renewed.same_identity(&account) || renewed.access_token == account.access_token
-                {
+                if !renewed.same_identity(&account) || renewed.profile != account.profile {
+                    return Err(Error::ProfileChanged);
+                }
+                if renewed.access_token == account.access_token {
                     return Err(error);
                 }
                 self.call_once(spec, &renewed, args, signal).await
             }
             other => other,
+        }
+    }
+
+    async fn check_binding(
+        &self,
+        spec: &ConnectorToolSpec,
+        account: &PreparedAccount,
+    ) -> Result<(u64, u64), Error> {
+        if account.is_connector_denied(&spec.connector_id) {
+            return Err(Error::ConnectorDenied(spec.connector_id.clone()));
+        }
+        let catalog = self.catalog.lock().await;
+        let current = &catalog.snapshot;
+        if current.credential_id.as_ref() != Some(&account.credential_id)
+            || current.account_generation != Some(account.account_generation)
+            || current.profile.as_ref() != Some(&account.profile)
+        {
+            return Err(Error::ProfileChanged);
+        }
+        if !current.tools.iter().any(|tool| tool.same_operation(spec)) {
+            return Err(spec.removed());
+        }
+        Ok(catalog.revision(&spec.registry_name))
+    }
+
+    async fn installed_server(
+        &self,
+        spec: &ConnectorToolSpec,
+        account: &PreparedAccount,
+        plugin_id: &str,
+        server_name: &str,
+        url: &str,
+    ) -> Result<RemotePluginMcpServer, Error> {
+        let installed = self.backend.list_installed_plugins(account).await?;
+        let mut plugins = installed
+            .into_iter()
+            .filter(|plugin| plugin.effective_id() == plugin_id);
+        let plugin = plugins.next().ok_or_else(|| spec.removed())?;
+        if plugins.next().is_some()
+            || plugin.installed == Some(false)
+            || plugin.enabled == Some(false)
+        {
+            return Err(spec.removed());
+        }
+        let mut servers = plugin
+            .release
+            .into_iter()
+            .flat_map(|release| release.mcp_servers)
+            .filter(|server| server.name == server_name);
+        let server = servers.next().ok_or_else(|| spec.removed())?;
+        if servers.next().is_some()
+            || server.url.as_deref() != Some(url)
+            || !self.is_allowed_mcp_url(url)
+            || plugin_connector_id(plugin_id, &server) != spec.connector_id
+        {
+            return Err(spec.removed());
+        }
+        Ok(server)
+    }
+
+    async fn confirm_operation(
+        &self,
+        connection: &Arc<Connection>,
+        spec: &ConnectorToolSpec,
+    ) -> Result<(), Error> {
+        let (listed, _) = self.live_tools(connection).await?;
+        let mut matching = listed
+            .iter()
+            .filter(|tool| tool["name"].as_str() == Some(spec.raw_tool_name.as_str()));
+        let tool = matching.next().ok_or_else(|| spec.removed())?;
+        if matching.next().is_some() || !spec.matches_live_tool(tool) {
+            return Err(spec.removed());
+        }
+        Ok(())
+    }
+
+    async fn confirmed_connection(
+        &self,
+        spec: &ConnectorToolSpec,
+        account: &PreparedAccount,
+    ) -> Result<Arc<Connection>, Error> {
+        match &spec.route {
+            ToolRoute::CodexAppsGateway => {
+                let connection = self
+                    .gateway_connection(account, &self.endpoints.codex_apps_mcp_url())
+                    .await?;
+                self.confirm_operation(&connection, spec).await?;
+                Ok(connection)
+            }
+            ToolRoute::PluginMcp {
+                plugin_id,
+                server_name,
+                url,
+            } => {
+                let server = self
+                    .installed_server(spec, account, plugin_id, server_name, url)
+                    .await?;
+                self.current_account(account).await?;
+                let connection = self
+                    .plugin_mcp_connection(account, plugin_id, server_name, url, &server.headers)
+                    .await?;
+                self.confirm_operation(&connection, spec).await?;
+                self.current_account(account).await?;
+                let current = self
+                    .installed_server(spec, account, plugin_id, server_name, url)
+                    .await?;
+                if server.headers != current.headers || server.transport != current.transport {
+                    return Err(spec.removed());
+                }
+                Ok(connection)
+            }
         }
     }
 
@@ -449,23 +925,31 @@ impl Service {
         args: Value,
         signal: Option<watch::Receiver<bool>>,
     ) -> Result<ToolResult, Error> {
-        let connection = match &spec.route {
-            ToolRoute::CodexAppsGateway => {
-                let gateway_url = self.endpoints.codex_apps_mcp_url();
-                self.gateway_connection(account, &gateway_url).await?
-            }
-            ToolRoute::PluginMcp {
-                plugin_id,
-                server_name,
-                url,
-            } => {
-                if !self.is_allowed_mcp_url(url) {
-                    return Err(Error::Mcp("Plugin MCP URL must use HTTPS".into()));
+        let revision = self.check_binding(spec, account).await?;
+        let connection = match self.confirmed_connection(spec, account).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                let mut catalog = self.catalog.lock().await;
+                if catalog.revision(&spec.registry_name) == revision {
+                    *catalog
+                        .refusals
+                        .entry(spec.registry_name.clone())
+                        .or_default() += 1;
                 }
-                self.plugin_mcp_connection(account, plugin_id, server_name, url, &BTreeMap::new())
-                    .await?
+                if matches!(
+                    error,
+                    Error::ConnectorRemoved(_) | Error::ProfileChanged | Error::Disabled
+                ) || error.unauthorized()
+                {
+                    return Err(error);
+                }
+                return Err(Error::ConnectorUnconfirmed(spec.connector_name.clone()));
             }
         };
+        let current = self.current_account(account).await?;
+        if self.check_binding(spec, &current).await? != revision {
+            return Err(Error::ConnectorUnconfirmed(spec.connector_name.clone()));
+        }
         connection
             .call_tool(&spec.raw_tool_name, args, signal)
             .await
@@ -488,7 +972,11 @@ impl Service {
         url: &str,
     ) -> Result<Arc<Connection>, Error> {
         let key = format!("gateway:{url}");
-        if let Some(existing) = self.cached_connection(&key, account, url).await {
+        let extra_headers = &BTreeMap::new();
+        if let Some(existing) = self
+            .cached_connection(&key, account, url, extra_headers)
+            .await
+        {
             return Ok(existing);
         }
         let mut headers = JsonObject::new();
@@ -524,22 +1012,16 @@ impl Service {
                 &BTreeMap::new(),
                 Hooks {
                     initialize: true,
+                    single_use_tool_grants: true,
                     ..Hooks::default()
                 },
             )
             .await
             .map_err(|error| Error::Mcp(error.to_string()))?,
         );
-        self.store_connection(key, account, url, connection.clone())
+        self.store_connection(key, account, url, extra_headers, connection.clone())
             .await;
         Ok(connection)
-    }
-
-    async fn forget(&self, key: &str) {
-        let old = self.connections.lock().await.remove(key);
-        if let Some(old) = old {
-            let _ = old.connection.close().await;
-        }
     }
 
     async fn plugin_mcp_connection(
@@ -551,7 +1033,10 @@ impl Service {
         extra_headers: &BTreeMap<String, String>,
     ) -> Result<Arc<Connection>, Error> {
         let key = format!("plugin:{plugin_id}:{server_name}:{url}");
-        if let Some(existing) = self.cached_connection(&key, account, url).await {
+        if let Some(existing) = self
+            .cached_connection(&key, account, url, extra_headers)
+            .await
+        {
             return Ok(existing);
         }
         let mut headers = JsonObject::new();
@@ -577,12 +1062,15 @@ impl Service {
                 &self.directory,
                 &self.version,
                 &BTreeMap::new(),
-                Hooks::default(),
+                Hooks {
+                    single_use_tool_grants: true,
+                    ..Hooks::default()
+                },
             )
             .await
             .map_err(|error| Error::Mcp(error.to_string()))?,
         );
-        self.store_connection(key, account, url, connection.clone())
+        self.store_connection(key, account, url, extra_headers, connection.clone())
             .await;
         Ok(connection)
     }
@@ -592,6 +1080,7 @@ impl Service {
         key: &str,
         account: &PreparedAccount,
         url: &str,
+        extra_headers: &BTreeMap<String, String>,
     ) -> Option<Arc<Connection>> {
         let guard = self.connections.lock().await;
         guard.get(key).and_then(|cached| {
@@ -599,7 +1088,8 @@ impl Service {
                 && cached.account_generation == account.account_generation
                 && cached.account_id == account.account_id
                 && cached.token == token_digest(&account.access_token)
-                && cached.url == url)
+                && cached.url == url
+                && &cached.plugin_headers == extra_headers)
                 .then(|| cached.connection.clone())
         })
     }
@@ -609,6 +1099,7 @@ impl Service {
         key: String,
         account: &PreparedAccount,
         url: &str,
+        extra_headers: &BTreeMap<String, String>,
         connection: Arc<Connection>,
     ) {
         let old = {
@@ -621,6 +1112,7 @@ impl Service {
                     account_id: account.account_id.clone(),
                     token: token_digest(&account.access_token),
                     url: url.to_owned(),
+                    plugin_headers: extra_headers.clone(),
                     connection,
                 },
             )
@@ -628,6 +1120,41 @@ impl Service {
         if let Some(old) = old {
             let _ = old.connection.close().await;
         }
+    }
+}
+
+impl ConnectorToolSpec {
+    fn removed(&self) -> Error {
+        Error::ConnectorRemoved(self.connector_name.clone())
+    }
+
+    fn same_operation(&self, other: &Self) -> bool {
+        self.account_tag == other.account_tag
+            && self.registry_name == other.registry_name
+            && self.connector_id == other.connector_id
+            && self.raw_tool_name == other.raw_tool_name
+            && self.route == other.route
+            && self.input_schema == other.input_schema
+            && self.output_schema == other.output_schema
+    }
+
+    fn matches_live_tool(&self, tool: &Value) -> bool {
+        if tool["inputSchema"] != self.input_schema
+            || tool.get("outputSchema") != self.output_schema.as_ref()
+        {
+            return false;
+        }
+        if [tool, &tool["_meta"]].into_iter().any(|fields| {
+            ["enabled", "is_enabled", "isEnabled"].iter().any(|key| {
+                fields
+                    .get(*key)
+                    .is_some_and(|value| value.as_bool() != Some(true))
+            })
+        }) {
+            return false;
+        }
+        self.route != ToolRoute::CodexAppsGateway
+            || extract_tool_meta(tool).connector_id.as_ref() == Some(&self.connector_id)
     }
 }
 
@@ -664,6 +1191,7 @@ fn extract_tool_meta(tool: &Value) -> ExtractedMeta {
     }
 }
 
+#[derive(Clone)]
 struct RawToolCandidate {
     raw_tool_name: String,
     connector_id: Option<String>,
@@ -682,6 +1210,7 @@ fn build_tool_specs(
     batch_by_id: &BTreeMap<String, BatchApp>,
     plugin_by_app_id: &BTreeMap<String, (String, String)>,
 ) -> Vec<ConnectorToolSpec> {
+    let account_tag: Arc<str> = token_digest(&account.account_id).into();
     let mut specs = Vec::new();
     let mut used_paths = BTreeSet::<String>::new();
 
@@ -757,6 +1286,7 @@ fn build_tool_specs(
         };
 
         specs.push(ConnectorToolSpec {
+            account_tag: account_tag.clone(),
             connector_id,
             connector_name: display_name,
             connector_slug,

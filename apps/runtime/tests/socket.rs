@@ -995,6 +995,7 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "session.instructions.entry.remove",
                 "session.interaction.capabilities",
                 "session.interaction.control",
+                "session.interaction.detail",
                 "session.interaction.preview",
                 "session.interaction.request",
                 "session.interaction.resume",

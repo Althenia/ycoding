@@ -1,0 +1,5 @@
+.conversation-find { position:sticky; inset-block-start:0; z-index:3; display:grid; grid-template-columns:minmax(0, 1fr) auto auto; align-items:center; gap:var(--yc-space-2); padding:var(--yc-space-2); border:var(--yc-border-width) solid var(--yc-line-divider); border-radius:var(--yc-radius-sheet); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-float); }
+.conversation-find__field { min-inline-size:0; }
+.conversation-find__status { grid-column:1 / -1; margin:0; color:var(--yc-ink-secondary); font-size:var(--yc-size-xs); }
+.conversation-find__status:empty { display:none; }
+@media (forced-colors: active) { .conversation-find { border:1px solid CanvasText; } }

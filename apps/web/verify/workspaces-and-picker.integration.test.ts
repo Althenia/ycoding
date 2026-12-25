@@ -396,7 +396,7 @@ describe("Workspaces responsive redesign and arbitrary remote/local path picker"
           await page.evaluate(`document.querySelector('.project-box__link--accent').click()`)
           await until(page, `!!document.querySelector('.project-home')`)
           await page.evaluate(`[...document.querySelectorAll('.projects button')].find(button => button.textContent.trim() === 'Execution').click()`)
-          await until(page, `document.querySelectorAll('.project-card').length === 2 && !!document.querySelector('.projects-detail')`)
+          await until(page, `!!document.querySelector('.projects-detail .project-execution__more') && !document.querySelector('.projects-rail')`)
           await page.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}; document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove()`)
           expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
           await capture(page, `projects-${width}-${theme}`)

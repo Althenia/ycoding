@@ -3,9 +3,18 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    time::Instant,
 };
-use ycoding_client::live_deltas::{DeltaKey, DeltaPart, LiveOverlay};
+use ycoding_client::{
+    live_deltas::{
+        DeltaKey, DeltaPart, LIVE_METADATA, LiveOverlay, Offer, REREAD_EVERY, delta_offset,
+    },
+    transcript::Place,
+};
 use ycoding_schema::{event, schema::DateTimeUtcFromMillis, session_message};
+
+mod window;
+pub(crate) use window::Placed;
 
 pub(crate) const PAGE: usize = 100;
 pub(crate) const HISTORY_STATUS: &str = "history-status";
@@ -71,13 +80,22 @@ pub(crate) struct Anchor {
     pub line: usize,
 }
 
+/// A context record kept beside the chat for Context, with the chat row it follows.
+#[derive(Clone)]
+pub(crate) struct Compaction {
+    pub after: Option<String>,
+    pub message: Value,
+}
+
 #[derive(Default)]
 pub(crate) struct Transcript {
     pub info: Value,
     pub messages: Vec<Value>,
     pub pending: Vec<Value>,
     pub before: Option<String>,
-    pub checkpoint: bool,
+    pub after: Option<String>,
+    pub bounded: bool,
+    pub compactions: Vec<Compaction>,
     pub running: bool,
     pub anchor: Option<Anchor>,
     pub clock: Option<u64>,
@@ -93,6 +111,19 @@ pub(crate) struct Transcript {
     promoted: BTreeSet<String>,
     overlay: LiveOverlay,
     overlay_messages: BTreeSet<String>,
+    marks: BTreeMap<String, String>,
+    loaded: BTreeMap<String, u64>,
+    tail: Option<Box<window::Rows>>,
+    wanted: Option<Place>,
+    toward: Option<window::Side>,
+    held: Option<String>,
+    changes: window::Changes,
+    rereads: u8,
+    stalled: bool,
+    lost: bool,
+    missed: bool,
+    grown: usize,
+    reread: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -144,8 +175,16 @@ impl Transcript {
         }
     }
 
+    pub fn waiting_for_space(&self) -> bool {
+        self.newest()
+            .iter()
+            .any(|message| message["id"] == WAITING_FOR_SPACE)
+    }
+
+    /// Events may have been missed: the running state and rows read earlier need a fresh read.
     pub fn reset_execution_observation(&mut self) {
         self.execution = ExecutionObservation::Sample;
+        self.missed = true;
     }
 
     /// Drops live-only state that cannot stay current while the Session is not selected; the
@@ -156,6 +195,11 @@ impl Transcript {
             self.overlay.clear_session(&self.session);
         }
         self.overlay_messages.clear();
+        self.wanted = None;
+        if self.anchor.is_none() {
+            self.drop_away();
+        }
+        self.fit(window::PARKED, window::PARKED);
         self.running = false;
         self.reset_execution_observation();
     }
@@ -171,14 +215,21 @@ impl Transcript {
         session: &str,
         epoch: &str,
     ) -> Option<ycoding_client::transcript::Coverage> {
-        if self.session != session || self.epoch != epoch || self.older.is_empty() {
+        if self.session != session
+            || self.epoch != epoch
+            || (self.older.is_empty() && self.anchor.is_none())
+            || self.away()
+        {
             return None;
         }
-        let oldest = self
-            .messages
-            .iter()
-            .filter_map(|message| field(message, "id"))
-            .find(|id| self.older.contains(*id))?
+        let ids = || {
+            self.messages
+                .iter()
+                .filter_map(|message| field(message, "id"))
+        };
+        let oldest = ids()
+            .find(|id| self.older.contains(*id))
+            .or_else(|| ids().next())?
             .to_owned();
         Some(ycoding_client::transcript::Coverage {
             oldest,
@@ -198,7 +249,70 @@ impl Transcript {
         snapshot: Value,
         recovered_older: Option<usize>,
     ) -> io::Result<()> {
-        let page = Page::parse(&snapshot, session, epoch)?;
+        if self.session != session || (self.epoch != epoch && !self.bounded) {
+            self.drop_away();
+        }
+        self.grown = window::GROWTH;
+        self.stalled = false;
+        let missed = self.missed || self.epoch != epoch;
+        self.show_latest(session, epoch, snapshot, recovered_older)?;
+        self.missed = false;
+        if missed {
+            self.changes.missed(self.through.unwrap_or_default());
+            if self.away() {
+                self.reread();
+            }
+        }
+        Ok(())
+    }
+
+    fn show_latest(
+        &mut self,
+        session: &str,
+        epoch: &str,
+        snapshot: Value,
+        recovered_older: Option<usize>,
+    ) -> io::Result<()> {
+        if self.away() {
+            return self.live(|live| live.replace(session, epoch, &snapshot, recovered_older));
+        }
+        if self.bounded
+            && self.session == session
+            && let Some(anchor) = self.anchor.as_ref().map(|anchor| anchor.id.clone())
+            && self.find(&anchor).is_some()
+        {
+            let page = Page::parse(&snapshot, session, epoch)?;
+            let first = page
+                .messages
+                .first()
+                .and_then(|message| field(message, "id"));
+            let holds = |id: &str| {
+                page.messages
+                    .iter()
+                    .any(|message| field(message, "id") == Some(id))
+            };
+            if !page.head_unchanged
+                && page.before.is_some()
+                && !holds(&anchor)
+                && (recovered_older.is_some()
+                    || self.epoch != epoch
+                    || first.is_none_or(|first| self.find(first).is_none()))
+            {
+                return self
+                    .set_aside(|live| live.replace(session, epoch, &snapshot, recovered_older));
+            }
+        }
+        self.replace(session, epoch, &snapshot, recovered_older)
+    }
+
+    fn replace(
+        &mut self,
+        session: &str,
+        epoch: &str,
+        snapshot: &Value,
+        recovered_older: Option<usize>,
+    ) -> io::Result<()> {
+        let page = Page::parse(snapshot, session, epoch)?;
         let same_source = self.epoch == epoch;
         let same_session = self.session == session;
         if same_source && same_session && page.through < self.through {
@@ -215,6 +329,10 @@ impl Transcript {
             self.info = snapshot["session"].clone();
             self.through = page.through;
             return Ok(());
+        }
+        if !same_source || !same_session {
+            self.changes = window::Changes::default();
+            self.loaded.clear();
         }
         if !same_source {
             self.older.clear();
@@ -240,11 +358,6 @@ impl Transcript {
                 .anchor
                 .as_ref()
                 .is_some_and(|anchor| self.find(&anchor.id).is_some());
-        let checkpoint = page.messages.iter().any(|message| {
-            (message["type"] == "compaction" && message["status"] == "completed")
-                || (message["type"] == "synthetic"
-                    && message["metadata"].get("compactionCheckpoint").is_some())
-        });
         let resident: Vec<_> = self
             .messages
             .iter()
@@ -259,11 +372,10 @@ impl Transcript {
             .filter_map(|message| field(message, "id"))
             .collect();
         let overlap = if recovered_older.is_none()
-            && !self.older.is_empty()
+            && (!self.older.is_empty() || self.anchor.is_some())
             && same_source
             && same_session
             && page.before.is_some()
-            && !checkpoint
         {
             incoming_ids
                 .first()
@@ -276,6 +388,9 @@ impl Transcript {
             None
         };
         let preserve_cursor = overlap.is_some();
+        let joined = overlap
+            .and_then(|index| index.checked_sub(1))
+            .map(|index| resident[index].to_owned());
         if let Some(index) = overlap {
             self.older
                 .extend(resident[..index].iter().map(|id| (*id).to_owned()));
@@ -321,7 +436,7 @@ impl Transcript {
         {
             kept.extend(pending.into_iter().rev());
             if let Some(canonical) = canonical {
-                let mut message = canonical.clone();
+                let mut message = Value::clone(canonical);
                 if message["type"] == "assistant"
                     && let Some(id) = field(&message, "id").map(str::to_owned)
                 {
@@ -334,26 +449,68 @@ impl Transcript {
             }
         }
         self.messages = kept;
-        if let Some(count) = recovered_older {
-            self.older
-                .extend(incoming_ids.iter().take(count).map(|id| (*id).to_owned()));
+        for id in &self.older {
+            if !self.loaded.contains_key(id) {
+                self.loaded
+                    .insert(id.clone(), self.through.unwrap_or_default());
+            }
         }
+        self.loaded.retain(|id, _| self.older.contains(id));
+        if let Some(count) = recovered_older {
+            self.older.extend(
+                page.rows
+                    .iter()
+                    .take(count)
+                    .filter(|row| !context_record(row))
+                    .filter_map(|row| field(row, "id"))
+                    .map(str::to_owned),
+            );
+        }
+        if preserve_cursor {
+            let incoming: BTreeSet<_> = page
+                .compactions
+                .iter()
+                .filter_map(|record| field(&record.message, "id"))
+                .collect();
+            self.compactions.retain(|record| {
+                field(&record.message, "id").is_none_or(|id| !incoming.contains(id))
+                    && record
+                        .after
+                        .as_ref()
+                        .is_none_or(|id| self.older.contains(id))
+            });
+        } else {
+            self.compactions.clear();
+        }
+        page.mark(&mut self.marks);
+        self.compactions
+            .extend(page.compactions.into_iter().map(|mut record| {
+                record.after = record.after.or_else(|| joined.clone());
+                record
+            }));
         self.info = snapshot["session"].clone();
         self.epoch = epoch.to_owned();
         self.through = page.through;
+        for id in &self.older {
+            if !self.loaded.contains_key(id) {
+                self.loaded
+                    .insert(id.clone(), page.through.unwrap_or_default());
+            }
+        }
+        let resident: BTreeSet<_> = self
+            .messages
+            .iter()
+            .filter_map(|message| field(message, "id"))
+            .collect();
+        self.marks.retain(|id, _| resident.contains(id.as_str()));
         if !preserve_cursor {
             self.before = page.before.map(str::to_owned);
         }
-        let count = self.messages.len();
-        self.compaction_boundary();
-        self.head_token = (self.messages.len() == count
-            && self.promoted.is_empty()
-            && self.overlay_messages.is_empty())
-        .then(|| page.head_token.map(str::to_owned))
-        .flatten();
+        self.head_token = (self.promoted.is_empty() && self.overlay_messages.is_empty())
+            .then(|| page.head_token.map(str::to_owned))
+            .flatten();
         if anchored
             && self.before.is_some()
-            && !self.checkpoint
             && self
                 .anchor
                 .as_ref()
@@ -374,7 +531,11 @@ impl Transcript {
         cursor: &str,
         snapshot: Value,
     ) -> io::Result<bool> {
-        if self.checkpoint || self.before.as_deref() != Some(cursor) || self.epoch != epoch {
+        let place = Place::Before(cursor.to_owned());
+        if self.wanted.as_ref() == Some(&place) {
+            self.wanted = None;
+        }
+        if self.before.as_deref() != Some(cursor) || self.epoch != epoch {
             return Ok(false);
         }
         let page = Page::parse(&snapshot, session, epoch)?;
@@ -386,6 +547,11 @@ impl Transcript {
         if page.before == Some(cursor) {
             return Err(io::Error::other("the history cursor did not advance"));
         }
+        let Some(deleted) = self.overtaken(&page)? else {
+            self.wanted = Some(place);
+            return Ok(false);
+        };
+        page.mark(&mut self.marks);
         let seen: BTreeSet<_> = self
             .messages
             .iter()
@@ -394,11 +560,15 @@ impl Transcript {
         let mut earlier = Vec::new();
         let mut projected = BTreeSet::new();
         for message in page.messages {
-            let Some(id) = field(message, "id") else {
+            let Some(id) = field(message, "id").filter(|id| !deleted.contains(*id)) else {
                 continue;
             };
             self.older.insert(id.to_owned());
-            let confirmed = self.promoted.remove(id);
+            if !seen.contains(id) {
+                self.loaded
+                    .insert(id.to_owned(), page.through.unwrap_or_default());
+            }
+            let confirmed = self.tail.is_none() && self.promoted.remove(id);
             if confirmed {
                 projected.insert(id);
             }
@@ -410,65 +580,51 @@ impl Transcript {
             .retain(|message| field(message, "id").is_none_or(|id| !projected.contains(id)));
         earlier.append(&mut self.messages);
         self.messages = earlier;
+        let known: BTreeSet<_> = self
+            .compactions
+            .iter()
+            .filter_map(|record| field(&record.message, "id").map(str::to_owned))
+            .collect();
+        let last = page
+            .rows
+            .iter()
+            .rfind(|row| !context_record(row))
+            .and_then(|row| field(row, "id"));
+        for record in &mut self.compactions {
+            record.after = record.after.take().or_else(|| last.map(str::to_owned));
+        }
+        self.compactions.splice(
+            0..0,
+            page.compactions
+                .into_iter()
+                .filter(|record| field(&record.message, "id").is_none_or(|id| !known.contains(id))),
+        );
         self.before = page.before.map(str::to_owned);
+        self.marks.retain(|id, _| !deleted.contains(id));
+        self.toward = Some(window::Side::Older);
+        self.grown = window::GROWTH;
         if page.through != self.through {
             self.head_token = None;
         }
-        self.compaction_boundary();
         Ok(true)
     }
 
-    fn compaction_boundary(&mut self) {
-        self.checkpoint = self.messages.iter().any(|message| {
-            (message["type"] == "compaction" && message["status"] == "completed")
-                || (message["type"] == "synthetic"
-                    && message["metadata"].get("compactionCheckpoint").is_some())
-        });
-        let boundary = self
-            .messages
-            .iter()
-            .rev()
-            .filter(|message| message["type"] == "compaction" && message["status"] == "completed")
-            .filter_map(|message| field(&message["boundary"], "messageID"))
-            .find_map(|id| {
-                self.messages
-                    .iter()
-                    .position(|message| field(message, "id") == Some(id))
-            });
-        if let Some(boundary) = boundary {
-            self.head_token = None;
-            let mut position = 0;
-            self.messages.retain(|message| {
-                let keep = position > boundary || message["type"] == "compaction";
-                position += 1;
-                if !keep && let Some(id) = field(message, "id") {
-                    self.older.remove(id);
-                    self.promoted.remove(id);
-                    self.overlay.clear_message(&self.session, id);
-                    self.overlay_messages.remove(id);
-                }
-                keep
-            });
+    pub fn recorded(&self) -> Vec<&Value> {
+        let mut records = BTreeMap::<Option<&str>, Vec<&Value>>::new();
+        for record in self.newest_compactions() {
+            records
+                .entry(record.after.as_deref())
+                .or_default()
+                .push(&record.message);
         }
-        if self.checkpoint {
-            self.before = None;
+        let mut result = records.remove(&None).unwrap_or_default();
+        for message in self.newest() {
+            result.push(message);
+            if let Some(id) = field(message, "id") {
+                result.extend(records.remove(&Some(id)).into_iter().flatten());
+            }
         }
-        if let Some(index) = self.messages.iter().rposition(|message| {
-            message["type"] == "compaction"
-                && message["jobID"].is_string()
-                && (message["status"] != "failed"
-                    || matches!(field(message, "code"), Some("cancelled" | "superseded")))
-        }) && self.messages[index]["status"] == "completed"
-        {
-            let settled = self.messages.remove(index);
-            self.messages.insert(0, settled);
-        }
-        let (running, rest) = self
-            .messages
-            .drain(..)
-            .partition::<Vec<_>, _>(legacy_running_compaction);
-        self.messages = rest;
-        self.messages.extend(running);
+        result
     }
 
     pub fn loaded_older(&self) -> bool {
@@ -478,6 +634,7 @@ impl Transcript {
     pub fn find(&self, id: &str) -> Option<&Value> {
         self.messages
             .iter()
+            .chain(self.away().then(|| self.newest()).into_iter().flatten())
             .find(|message| field(message, "id") == Some(id))
     }
 
@@ -536,6 +693,96 @@ impl Transcript {
     }
 
     pub fn event(&mut self, session: &str, epoch: &str, event: &Value) -> Event {
+        self.grown = self
+            .grown
+            .saturating_add(ycoding_client::transcript::weight(&event["data"]));
+        if self.session == session
+            && self.epoch == epoch
+            && field(event, "sourceEpoch") == Some(epoch)
+            && belongs_to(session, event)
+            && let Some(seq) = event["durable"]["seq"].as_u64()
+        {
+            self.note(session, seq, event);
+        }
+        self.live(|live| live.apply(session, epoch, event))
+    }
+
+    /// Records what a durable event changed and brings rows up to date that were read apart from
+    /// the live ones, each only when the event is newer than the row.
+    fn note(&mut self, session: &str, seq: u64, event: &Value) {
+        let (kind, data) = (field(event, "type").unwrap_or_default(), &event["data"]);
+        let behind = self.away() || self.through.is_some_and(|through| through >= seq);
+        match kind {
+            "session.input.deleted" => {
+                let Some(id) = field(data, "inputID") else {
+                    return;
+                };
+                self.changes.deleted(id, seq);
+                if behind && self.outdated(id, seq) {
+                    self.remove(id);
+                    if self.away() && self.messages.is_empty() {
+                        self.return_to_latest();
+                    }
+                }
+            }
+            "session.revert.committed" => {
+                self.changes.reverted(seq);
+                if self.away() && self.loaded.values().any(|&through| through < seq) {
+                    self.return_to_latest();
+                }
+            }
+            "session.input.consumed" => {
+                for id in data["inputIDs"].as_array().into_iter().flatten() {
+                    let Some(id) = id.as_str() else { continue };
+                    self.changes.edited(id, seq);
+                    if behind && self.outdated(id, seq) {
+                        if let Some(message) = self
+                            .messages
+                            .iter_mut()
+                            .find(|message| field(message, "id") == Some(id))
+                        {
+                            message["time"]["consumed"] = event["created"].clone();
+                        }
+                        self.loaded.insert(id.to_owned(), seq);
+                    }
+                }
+            }
+            _ => {
+                let Some(id) = field(data, "assistantMessageID") else {
+                    return;
+                };
+                self.changes.edited(id, seq);
+                if !behind || !self.outdated(id, seq) {
+                    return;
+                }
+                match kind {
+                    "session.step.ended" | "session.step.failed" => {
+                        if let Some(message) = self
+                            .messages
+                            .iter_mut()
+                            .find(|message| field(message, "id") == Some(id))
+                        {
+                            message["time"]["completed"] = event["created"].clone();
+                        }
+                    }
+                    kind if kind.starts_with("session.text.")
+                        || kind.starts_with("session.reasoning.")
+                        || kind.starts_with("session.tool.") =>
+                    {
+                        self.part(session, kind, data);
+                    }
+                    _ => {}
+                }
+                self.loaded.insert(id.to_owned(), seq);
+            }
+        }
+    }
+
+    fn outdated(&self, id: &str, seq: u64) -> bool {
+        self.loaded.get(id).is_some_and(|&through| through < seq)
+    }
+
+    fn apply(&mut self, session: &str, epoch: &str, event: &Value) -> Event {
         if let Some(source) = field(event, "sourceEpoch")
             && source != epoch
         {
@@ -581,7 +828,7 @@ impl Transcript {
             | "session.tool.progress"
                 if event.get("durable").is_none() =>
             {
-                return self.delta(session, kind, data);
+                return self.delta(session, kind, data, delta_offset(event));
             }
             "session.input.admitted" => {
                 if let Some(id) = input
@@ -608,12 +855,10 @@ impl Transcript {
                     self.promoted.insert(id.to_owned());
                 }
                 self.pending.retain(|item| field(item, "id") != input);
-                if kind == "session.input.deleted" {
-                    self.messages.retain(|item| field(item, "id") != input);
-                    if let Some(id) = input {
-                        self.older.remove(id);
-                        self.promoted.remove(id);
-                    }
+                if kind == "session.input.deleted"
+                    && let Some(id) = input
+                {
+                    self.remove(id);
                 }
                 if kind == "session.input.promoted" {
                     return Event::Resnapshot;
@@ -726,12 +971,7 @@ impl Transcript {
                 if field(&message, "id").is_some_and(|id| self.find(id).is_some()) {
                     return Event::Ignored;
                 }
-                let index = self
-                    .messages
-                    .iter()
-                    .rposition(|message| !legacy_running_compaction(message))
-                    .map_or(0, |index| index + 1);
-                self.messages.insert(index, message);
+                self.messages.push(message);
             }
             "session.moved"
             | "session.deleted"
@@ -761,7 +1001,35 @@ impl Transcript {
         Event::Applied
     }
 
-    fn delta(&mut self, session: &str, kind: &str, data: &Value) -> Event {
+    /// Returns how much of the part was held before the delta grew it.
+    fn offer(
+        &mut self,
+        key: &DeltaKey,
+        offset: Option<usize>,
+        delta: &str,
+    ) -> Result<usize, Event> {
+        let before = self.overlay.buffer(key).map_or(0, str::len);
+        let offered = self.overlay.offer(
+            key.session_id.as_str(),
+            key.message_id.as_str(),
+            key.part.clone(),
+            offset,
+            delta,
+        );
+        if matches!(offered, Offer::Grown | Offer::Gap) {
+            self.overlay_messages.insert(key.message_id.clone());
+        }
+        match offered {
+            Offer::Grown => Ok(before),
+            Offer::Gap if self.reread.is_none_or(|at| at.elapsed() >= REREAD_EVERY) => {
+                self.reread = Some(Instant::now());
+                Err(Event::Resnapshot)
+            }
+            Offer::Gap | Offer::Known | Offer::Settled => Err(Event::Ignored),
+        }
+    }
+
+    fn delta(&mut self, session: &str, kind: &str, data: &Value, offset: Option<usize>) -> Event {
         let Some(id) = field(data, "assistantMessageID") else {
             return Event::Ignored;
         };
@@ -794,13 +1062,14 @@ impl Transcript {
                     self.overlay.settle_part(session, id, key.part);
                     return Event::Ignored;
                 }
-                let Some((buffered, before)) = append_delta(&mut self.overlay, key, delta) else {
-                    return Event::Ignored;
+                let before = match self.offer(&key, offset, delta) {
+                    Ok(before) => before,
+                    Err(event) => return event,
                 };
-                self.overlay_messages.insert(id.to_owned());
                 if let Some(index) = message_index
                     && let Some(part) =
                         fragment_part(&mut self.messages[index]["content"], part_kind, ordinal)
+                    && let Some(buffered) = self.overlay.buffer(&key)
                 {
                     update_buffer(&mut part["text"], buffered, before);
                 }
@@ -823,13 +1092,14 @@ impl Transcript {
                     self.overlay.settle_tool_input(session, id, call_id);
                     return Event::Ignored;
                 }
-                let Some((buffered, before)) = append_delta(&mut self.overlay, key, delta) else {
-                    return Event::Ignored;
+                let before = match self.offer(&key, offset, delta) {
+                    Ok(before) => before,
+                    Err(event) => return event,
                 };
-                self.overlay_messages.insert(id.to_owned());
                 if let Some(index) = message_index
                     && let Some(part) = tool_part(&mut self.messages[index]["content"], call_id)
                     && part["state"]["status"] == "streaming"
+                    && let Some(buffered) = self.overlay.buffer(&key)
                 {
                     update_buffer(&mut part["state"]["rawInput"], buffered, before);
                 }
@@ -1066,16 +1336,6 @@ fn snapshot_fragment_settled(part: &Value) -> bool {
     field(part, "text").is_some() || !part["time"]["completed"].is_null()
 }
 
-fn append_delta<'a>(
-    overlay: &'a mut LiveOverlay,
-    key: DeltaKey,
-    delta: &str,
-) -> Option<(&'a str, usize)> {
-    let before = overlay.buffer(&key).map_or(0, str::len);
-    let buffered = overlay.apply_delta(key.session_id, key.message_id, key.part, delta, false)?;
-    (buffered.len() > before).then_some((buffered, before))
-}
-
 fn update_buffer(target: &mut Value, buffered: &str, before: usize) {
     if let Value::String(text) = target
         && text.len() == before
@@ -1134,6 +1394,9 @@ fn reconcile_live_overlay(
     message: &mut Value,
 ) {
     let completed = !message["time"]["completed"].is_null();
+    if !completed {
+        resume_live(overlay, session, message_id, message);
+    }
     let mut settled_parts = Vec::new();
     if let Some(content) = message["content"].as_array() {
         let mut text_ordinal = 0usize;
@@ -1180,10 +1443,27 @@ fn reconcile_live_overlay(
     }
 }
 
-fn legacy_running_compaction(message: &Value) -> bool {
+/// Takes what a snapshot reports for a reply still being written.
+fn resume_live(overlay: &mut LiveOverlay, session: &str, message_id: &str, message: &Value) {
+    overlay.resume_message(session, message_id, message);
+    let tools = message["metadata"][LIVE_METADATA]["tool"].as_object();
+    for (call, tool) in tools.into_iter().flatten() {
+        if tool.get("content").is_some() || tool.get("structured").is_some() {
+            overlay.apply_delta(
+                session,
+                message_id,
+                DeltaPart::ToolProgress(call.clone()),
+                &json!({"content": tool["content"], "structured": tool["structured"]}).to_string(),
+                true,
+            );
+        }
+    }
+}
+
+fn context_record(message: &Value) -> bool {
     message["type"] == "compaction"
-        && !message["jobID"].is_string()
-        && message["status"] == "running"
+        || (message["type"] == "synthetic"
+            && !message["metadata"]["compactionCheckpoint"].is_null())
 }
 
 fn dots_write_notice(session: &str, event: &Value) -> Option<Value> {
@@ -1212,8 +1492,11 @@ fn dots_write_notice(session: &str, event: &Value) -> Option<Value> {
 }
 
 struct Page<'a> {
-    messages: &'a [Value],
+    rows: &'a [Value],
+    messages: Vec<&'a Value>,
+    compactions: Vec<Compaction>,
     before: Option<&'a str>,
+    after: Option<&'a str>,
     through: Option<u64>,
     head_token: Option<&'a str>,
     head_unchanged: bool,
@@ -1229,16 +1512,16 @@ impl<'a> Page<'a> {
         {
             return Err(invalid());
         }
-        let messages = snapshot["messages"].as_array().ok_or_else(invalid)?;
+        let rows = snapshot["messages"].as_array().ok_or_else(invalid)?;
         let head_unchanged = snapshot["headUnchanged"].as_bool() == Some(true);
         let head_token = field(snapshot, "headToken");
         if head_unchanged
-            && (!messages.is_empty() || snapshot.get("before").is_some() || head_token.is_none())
+            && (!rows.is_empty() || snapshot.get("before").is_some() || head_token.is_none())
         {
             return Err(invalid());
         }
         let mut ids = BTreeSet::new();
-        if !messages
+        if !rows
             .iter()
             .all(|message| field(message, "id").is_some_and(|id| ids.insert(id)))
         {
@@ -1248,13 +1531,44 @@ impl<'a> Page<'a> {
             .get("seq")
             .map(|value| value.as_u64().ok_or_else(invalid))
             .transpose()?;
+        let mut messages = Vec::new();
+        let mut compactions = Vec::new();
+        for row in rows {
+            if !context_record(row) {
+                messages.push(row);
+            } else if row["type"] == "compaction" {
+                compactions.push(Compaction {
+                    after: messages
+                        .last()
+                        .and_then(|message| field(message, "id"))
+                        .map(str::to_owned),
+                    message: row.clone(),
+                });
+            }
+        }
         Ok(Self {
+            rows,
             messages,
+            compactions,
             before: field(snapshot, "before"),
+            after: field(snapshot, "after"),
             through,
             head_token,
             head_unchanged,
         })
+    }
+
+    fn mark(&self, marks: &mut BTreeMap<String, String>) {
+        for (message, cursor) in [
+            (self.messages.first(), self.before),
+            (self.messages.last(), self.after),
+        ] {
+            if let Some(id) = message.and_then(|message| field(message, "id"))
+                && let Some(cursor) = cursor
+            {
+                marks.insert(id.to_owned(), cursor.to_owned());
+            }
+        }
     }
 }
 
@@ -1311,6 +1625,164 @@ mod tests {
         crate::testing::grid(&crate::view::frame(app, (90, 28)))
             .rows()
             .join("\n")
+    }
+
+    fn live_page(seq: u64, parts: Value, live: Value) -> Value {
+        let mut page = stream_page(seq, parts, false);
+        page["messages"][1]["metadata"] = json!({"ycoding.live": live});
+        page
+    }
+
+    fn fragment(kind: &str, offset: Option<u64>, delta: &str) -> Value {
+        let mut event = json!({"type":kind,"sourceEpoch":"epoch_a","data":{
+            "sessionID":"ses_a","assistantMessageID":"msg_reply","ordinal":0,"callID":"call_1","delta":delta
+        }});
+        if let Some(offset) = offset {
+            event["metadata"] = json!({"ycoding.offset": offset});
+        }
+        event
+    }
+
+    fn receive(app: &mut crate::session::App, event: Value) -> Event {
+        app.transcript.event("ses_a", "epoch_a", &event)
+    }
+
+    fn open(app: &mut crate::session::App, page: Value) {
+        app.transcript.latest("ses_a", "epoch_a", page).unwrap();
+    }
+
+    fn part_text(app: &crate::session::App, index: usize) -> String {
+        app.transcript.messages.last().unwrap()["content"][index]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_chat_opened_mid_reply_shows_the_words_and_thinking_so_far_and_continues_once() {
+        let mut app = stream_app();
+        open(
+            &mut app,
+            live_page(
+                10,
+                json!([{"type":"reasoning","text":""},{"type":"text","text":""}]),
+                json!({"reasoning":{"0":"Weighing "},"text":{"0":"Alpha beta "}}),
+            ),
+        );
+        assert_eq!(part_text(&app, 0), "Weighing ");
+        assert_eq!(part_text(&app, 1), "Alpha beta ");
+        assert!(stream_screen(&mut app).contains("Alpha beta"));
+
+        assert_eq!(
+            receive(&mut app, fragment("session.text.delta", Some(6), "beta ")),
+            Event::Ignored
+        );
+        for (kind, offset, delta) in [
+            ("session.text.delta", 6, "beta gamma"),
+            ("session.reasoning.delta", 9, "options"),
+        ] {
+            assert_eq!(
+                receive(&mut app, fragment(kind, Some(offset), delta)),
+                Event::Applied
+            );
+        }
+        assert_eq!(part_text(&app, 0), "Weighing options");
+        assert_eq!(part_text(&app, 1), "Alpha beta gamma");
+    }
+
+    #[test]
+    fn words_missed_while_disconnected_are_read_again_and_none_is_doubled() {
+        let mut app = stream_app();
+        let parts = json!([{"type":"text","text":""}]);
+        open(&mut app, stream_page(10, parts.clone(), false));
+        receive(&mut app, fragment("session.text.delta", Some(0), "Alpha "));
+        assert_eq!(
+            receive(&mut app, fragment("session.text.delta", Some(11), "gamma ")),
+            Event::Resnapshot
+        );
+        assert_eq!(
+            receive(&mut app, fragment("session.text.delta", Some(17), "delta")),
+            Event::Ignored
+        );
+        assert_eq!(part_text(&app, 0), "Alpha ");
+
+        open(
+            &mut app,
+            live_page(11, parts, json!({"text":{"0":"Alpha beta gamma "}})),
+        );
+        assert_eq!(part_text(&app, 0), "Alpha beta gamma delta");
+    }
+
+    #[test]
+    fn running_tool_input_and_output_return_with_the_snapshot() {
+        let mut app = stream_app();
+        open(
+            &mut app,
+            live_page(
+                10,
+                json!([{"type":"tool","id":"call_1","name":"shell","state":{"status":"streaming"}}]),
+                json!({"tool":{"call_1":{"input":"{\"command\":"}}}),
+            ),
+        );
+        receive(
+            &mut app,
+            fragment("session.tool.input.delta", Some(11), "\"ls\"}"),
+        );
+        assert_eq!(
+            app.transcript.messages.last().unwrap()["content"][0]["state"]["rawInput"],
+            "{\"command\":\"ls\"}"
+        );
+
+        open(
+            &mut app,
+            live_page(
+                11,
+                json!([{"type":"tool","id":"call_1","name":"shell","state":{"status":"running"}}]),
+                json!({"tool":{"call_1":{"content":[{"type":"text","text":"one\ntwo"}],"structured":{}}}}),
+            ),
+        );
+        assert_eq!(
+            app.transcript.messages.last().unwrap()["content"][0]["state"]["content"][0]["text"],
+            "one\ntwo"
+        );
+    }
+
+    #[test]
+    fn an_older_service_still_appends_and_is_never_read_again_for_it() {
+        let mut app = stream_app();
+        open(
+            &mut app,
+            stream_page(10, json!([{"type":"text","text":""}]), false),
+        );
+        for delta in ["gamma ", "gamma "] {
+            assert_eq!(
+                receive(&mut app, fragment("session.text.delta", None, delta)),
+                Event::Applied
+            );
+        }
+        assert_eq!(part_text(&app, 0), "gamma gamma ");
+    }
+
+    #[test]
+    fn a_reply_that_finished_keeps_only_its_stored_words() {
+        let mut app = stream_app();
+        open(
+            &mut app,
+            live_page(
+                10,
+                json!([{"type":"text","text":""}]),
+                json!({"text":{"0":"Alpha "}}),
+            ),
+        );
+        open(
+            &mut app,
+            stream_page(12, json!([{"type":"text","text":"Alpha beta."}]), true),
+        );
+        assert_eq!(
+            receive(&mut app, fragment("session.text.delta", Some(6), "beta.")),
+            Event::Ignored
+        );
+        assert_eq!(part_text(&app, 0), "Alpha beta.");
     }
 
     #[test]
@@ -1453,6 +1925,72 @@ mod tests {
             assert_eq!(painted.matches(final_text).count(), 1);
             assert!(!painted.contains("grows grows"));
         }
+    }
+
+    #[test]
+    fn a_corrected_answer_and_its_draft_show_once_each_and_copy_takes_the_correction() {
+        let answers = [("msg_draft", "Ports are eighty"), ("msg_fixed", "[80]")];
+        let mut app = stream_app();
+        app.transcript
+            .latest(
+                "ses_a",
+                "epoch_a",
+                snapshot("epoch_a", 1, None, &["msg_question"]),
+            )
+            .unwrap();
+        let events = answers
+            .iter()
+            .enumerate()
+            .flat_map(|(index, (id, text))| {
+                [
+                    ("session.step.started", json!({})),
+                    ("session.text.started", json!({"ordinal":0})),
+                    ("session.text.ended", json!({"ordinal":0,"text":text})),
+                    ("session.step.ended", json!({"finish":"stop"})),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(move |(offset, (kind, mut data))| {
+                    let seq = 2 + index * 4 + offset;
+                    data["sessionID"] = json!("ses_a");
+                    data["assistantMessageID"] = json!(id);
+                    json!({"type":kind,"sourceEpoch":"epoch_a","created":seq,"data":data,
+                        "durable":{"aggregateID":"ses_a","seq":seq}})
+                })
+            })
+            .collect::<Vec<_>>();
+        let shown_once = |app: &mut crate::session::App| {
+            let painted = stream_screen(app);
+            for (_, text) in answers {
+                assert_eq!(painted.matches(text).count(), 1, "{text}\n{painted}");
+            }
+        };
+        for event in &events {
+            app.transcript.event("ses_a", "epoch_a", event);
+        }
+        shown_once(&mut app);
+        let mut page = snapshot("epoch_a", 9, None, &["msg_question"]);
+        page["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend(answers.iter().map(|(id, text)| {
+                json!({"id":id,"type":"assistant","finish":"stop",
+                    "content":[{"type":"text","text":text}],"time":{"created":2,"completed":9}})
+            }));
+        app.transcript.latest("ses_a", "epoch_a", page).unwrap();
+        for event in &events {
+            assert_eq!(
+                app.transcript.event("ses_a", "epoch_a", event),
+                Event::Ignored
+            );
+        }
+        shown_once(&mut app);
+        let crate::browse::Next::Clip(clip) =
+            crate::browse::run(&mut app, crate::palette::Command::CopyLast)
+        else {
+            panic!("expected the last answer");
+        };
+        assert_eq!(clip.text, "[80]");
     }
 
     #[test]
@@ -1605,7 +2143,7 @@ mod tests {
                 .iter()
                 .filter_map(|row| field(row, "id"))
                 .collect::<Vec<_>>(),
-            ["msg_previous", "msg_write", "msg_compacting"]
+            ["msg_previous", "msg_write"]
         );
         assert_eq!(
             app.transcript.find("msg_write"),
@@ -1939,8 +2477,8 @@ mod tests {
             json!({"id":"msg_4","type":"synthetic","metadata":{"compactionCheckpoint":{}}});
         view.latest("ses_a", "epoch_a", page).unwrap();
         assert!(view.find("msg_2").is_none());
-        assert!(view.checkpoint);
-        assert!(view.before.is_none());
+        assert!(view.find("msg_4").is_none());
+        assert_eq!(view.before.as_deref(), Some("c3"));
     }
 
     #[test]
@@ -2096,14 +2634,48 @@ mod tests {
     }
 
     #[test]
-    fn completed_checkpoint_disables_history_paging() {
+    fn compactions_leave_the_chat_and_its_paging_alone_and_stay_in_place_for_context() {
+        let compaction = |id: &str, status: &str| json!({"id":id,"type":"compaction","jobID":id,"status":status,"boundary":{"messageID":"msg_1"}});
+        let ids = |rows: Vec<&Value>| {
+            rows.iter()
+                .map(|row| field(row, "id").unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
         let mut view = Transcript::default();
-        let mut page = snapshot("epoch_a", 20, Some("p1"), &["msg_1", "msg_2"]);
-        page["messages"][1] = json!({"id":"msg_2","type":"compaction","status":"completed","boundary":{"messageID":"msg_1"}});
+        let mut page = snapshot(
+            "epoch_a",
+            20,
+            Some("p1"),
+            &["cmp_1", "msg_3", "cmp_2", "msg_4"],
+        );
+        page["messages"][0] = compaction("cmp_1", "completed");
+        page["messages"][2] = compaction("cmp_2", "running");
+        view.latest("ses_a", "epoch_a", page.clone()).unwrap();
+        assert_eq!(ids(view.messages.iter().collect()), ["msg_3", "msg_4"]);
+        assert_eq!(ids(view.recorded()), ["cmp_1", "msg_3", "cmp_2", "msg_4"]);
+        assert_eq!(view.before.as_deref(), Some("p1"));
+        assert!(
+            view.older(
+                "ses_a",
+                "epoch_a",
+                "p1",
+                snapshot("epoch_a", 20, Some("p0"), &["msg_1", "msg_2"])
+            )
+            .unwrap()
+        );
+        page["watermark"]["seq"] = json!(21);
+        page["messages"][2] = compaction("cmp_2", "completed");
         view.latest("ses_a", "epoch_a", page).unwrap();
-        assert!(view.checkpoint);
-        assert!(view.before.is_none());
-        assert!(view.find("msg_1").is_none());
+        assert_eq!(
+            ids(view.messages.iter().collect()),
+            ["msg_1", "msg_2", "msg_3", "msg_4"]
+        );
+        assert_eq!(
+            ids(view.recorded()),
+            ["msg_1", "msg_2", "cmp_1", "msg_3", "cmp_2", "msg_4"]
+        );
+        assert_eq!(view.recorded()[4]["status"], "completed");
+        assert_eq!(view.before.as_deref(), Some("p0"));
     }
 
     #[test]

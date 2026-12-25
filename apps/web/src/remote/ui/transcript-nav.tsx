@@ -2,19 +2,19 @@ import { For, Show, createComputed, createEffect, createMemo, createSignal, on, 
 import { validSessionForkMessageID } from "@ycoding-ai/remote"
 import { Icon } from "../../ui/icon"
 import { copyText } from "./clipboard"
+import { CONVERSATION_FIND_EVENT, ConversationFind } from "./conversation-find"
 import { EvidenceContext } from "./evidence-context"
 import { Portal } from "solid-js/web"
 import { TranscriptActivityRow } from "./conversation"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
 import { useRemote } from "../context"
-import { dotSteerDisplay, hasCompactionCheckpoint, toolTone, transcriptPartVisible, type RemoteMessageView } from "../projection"
+import { dotSteerDisplay, toolTone, transcriptPartVisible, type RemoteMessageView } from "../projection"
 import type { GuardrailDecisionView } from "../decision-grades"
 import { previewBlocked } from "../artifact"
 import { ArtifactPreview, type PreviewTarget } from "./artifact-preview"
 import { MessageRow } from "./conversation"
 import { GuardrailDecisionRows } from "./decision-grades"
 import { sessionWorking, transcriptRows, type TranscriptRow } from "./transcript-rows"
-export { rowKey } from "./transcript-rows"
 import { LoadingPlaceholder } from "./loading"
 import { createRowVirtualizer, sameKeys } from "./virtual-rows"
 import { transcriptSelectionText } from "./transcript-copy"
@@ -28,7 +28,6 @@ import "./transcript-nav.css"
 
 export function estimateRowHeight(message: RemoteMessageView | undefined): number {
   if (message === undefined) return 136
-  if (message.kind === "compaction") return 212
   if (message.kind === "user" || dotSteerDisplay(message) !== undefined) return 144
   return 192
 }
@@ -48,7 +47,19 @@ export function isProgrammaticScrollEcho(scrollTop: number, expectedTop: number 
   return expectedTop !== undefined && Math.abs(scrollTop - expectedTop) < 1
 }
 
-export type TranscriptPosition = { readonly top: number; readonly key?: string; readonly offset?: number; readonly callID?: string }
+/** Stands where messages are not loaded and loads them as soon as it comes near the view. */
+function TranscriptGapRow(props: { readonly failed: boolean }): JSX.Element {
+  const remote = useRemote()
+  createEffect(() => {
+    const history = remote.state().history
+    if (history?.gap !== undefined && !props.failed && history.status !== "loading") void remote.store.loadNewerMessages()
+  })
+  return <Show when={props.failed} fallback={<div class="transcript-navigation__history-loading"><LoadingPlaceholder kind="history" label="Loading messages…" /></div>}>
+    <p class="transcript-navigation__history-error" role="alert">The next messages could not be loaded. <button type="button" onClick={() => void remote.store.loadNewerMessages()}>Try again</button></p>
+  </Show>
+}
+
+export type TranscriptPosition = { readonly top: number; readonly key?: string; readonly offset?: number; readonly callID?: string; readonly back?: TranscriptPosition }
 
 export function TranscriptNavigation(props: { readonly messages: () => readonly RemoteMessageView[]; readonly decisions?: readonly GuardrailDecisionView[]; readonly active?: boolean; readonly waiting?: boolean; readonly position?: TranscriptPosition; readonly onPositioned?: () => void }): JSX.Element {
   const remote = useRemote()
@@ -94,10 +105,10 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const state = remote.state()
     return sessionWorking(state.view?.status, state.team?.tasks ?? [], state.team?.shells ?? []) || (state.view !== undefined && state.sessionStatus?.running.has(state.view.id) === true)
   })
-  const rows = createMemo<readonly TranscriptRow[]>((previous) => transcriptRows(messages(), decisions() ?? [], previous, working()), [])
+  const gap = createMemo(() => remote.state().history?.gap)
+  const rows = createMemo<readonly TranscriptRow[]>((previous) => transcriptRows(messages(), decisions() ?? [], previous, working(), gap()), [])
   const visibleDocument = createDocumentVisibility()
   const live = () => spineLive({ active: props.active !== false, visible: visibleDocument(), running: status() === "running", waiting: props.waiting === true })
-  const checkpoint = createMemo(() => hasCompactionCheckpoint(messages()))
   const ids = createMemo(() => rows().map((row) => row.id), [], { equals: sameKeys })
   const ticks = createMemo<readonly PromptTick[]>((previous) => promptTicks(rows(), (row) => {
     if (row.kind !== "message") return undefined
@@ -133,6 +144,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   onCleanup(() => clearTimeout(noticeTimer))
   let sessionID: string | undefined
   let pendingFocus: string | undefined
+  let sought: TranscriptPosition | undefined
+  let seeking = false
   let mounted = false
   let pinnedTop: number | undefined
   let entered = new Set<string>()
@@ -142,6 +155,18 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const active = createMemo(() => props.active !== false)
 
   const distance = () => scrollRoot ? Math.max(0, scrollRoot.scrollHeight - scrollRoot.clientHeight - scrollRoot.scrollTop) : 0
+  /** Tells the store which rows to keep loaded: those around the first message in view, or the newest ones. */
+  const reportReader = (viewport: DOMRect) => {
+    if (placed() !== undefined || jumping || jumpingTop || selecting) return
+    if (following()) return remote.store.readAt(undefined)
+    for (const element of list?.querySelectorAll<HTMLElement>(":scope > [data-message-id]") ?? []) {
+      const bounds = element.getBoundingClientRect()
+      if (bounds.bottom <= viewport.top) continue
+      if (bounds.top >= viewport.bottom) return
+      const row = rows()[virtual.indexByKey().get(element.dataset.messageId ?? "") ?? -1]
+      if (row?.kind === "message") return remote.store.readAt(row.message.id)
+    }
+  }
   const showPromptsInView = () => {
     if (!active() || !wrapper || !scrollRoot) return
     const viewport = scrollRoot.getBoundingClientRect()
@@ -150,6 +175,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       return { id: row.dataset.promptId!, top: bounds.top, bottom: bounds.bottom }
     }))
     setVisible((previous) => sameSet(previous, next) ? previous : next)
+    reportReader(viewport)
     const slot = jumpSlot()
     const controls = slot?.querySelector<HTMLElement>(".transcript-navigation__controls")
     if (!slot || !controls) return
@@ -162,7 +188,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   }
   const visibility = createThrottler(showPromptsInView, { wait: 100 })
   const settle = createDebouncer(() => {
-    if (!jumping && !jumpingTop && !selecting) return
+    if (jumpingTop && loadingOlder() || !jumping && !jumpingTop && !selecting) return
     const landed = selecting
     jumping = false
     jumpingTop = false
@@ -211,7 +237,6 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     visibility.maybeExecute()
   }
   const historyHeader = createMemo(() => {
-    if (checkpoint()) return "none"
     const history = remote.state().history
     if (history?.status === "loading" && (loadingOlder() || messages().length === 0)) return "loading"
     if (history?.status === "error") return "error"
@@ -221,7 +246,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     list: () => list,
     scroller: () => scrollRoot ??= wrapper?.closest<HTMLElement>(".workspace__scroll") ?? undefined,
     keys: ids,
-    estimate: (index) => { const row = rows()[index]; return row?.kind === "decision" ? 56 : estimateRowHeight(row?.message) },
+    estimate: (index) => { const row = rows()[index]; return row?.kind === "decision" || row?.kind === "gap" ? 56 : estimateRowHeight(row?.message) },
     overscan: 8,
     scrollPaddingStart: 12,
     scrollEndThreshold: 48,
@@ -235,6 +260,18 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const position = placed()
     if (!position || !mounted || !active() || !scrollRoot) return
     if (position.key && !virtual.indexByKey().has(position.key)) {
+      if (sought === position && seeking) return
+      const wanted = position.key.startsWith("msg_") ? position.key.split(":")[0] : undefined
+      if (wanted !== undefined && sought !== position) {
+        sought = position
+        seeking = true
+        void remote.store.openHistoryAt(wanted).finally(() => {
+          if (sought !== position) return
+          seeking = false
+          queueMicrotask(restorePosition)
+        })
+        return
+      }
       setFollowing(true)
       pin()
       props.onPositioned?.()
@@ -244,8 +281,10 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const row = position.key ? list?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(position.key)}"]`) : undefined
     if (position.key && !row) { virtual.reveal(position.key); return }
     setFollowing(false)
+    jumpingTop = false
     sessionID = activeSession()
     contentUpdate = false
+    if (position.back) setReturnAnchor(position.back)
     const root = scrollRoot
     const target = position.callID ? row?.querySelector<HTMLElement>(`[data-call-id="${CSS.escape(position.callID)}"]`) ?? row : row
     const drift = () => target ? target.getBoundingClientRect().top - root.getBoundingClientRect().top - (position.offset ?? 0) : position.top - root.scrollTop
@@ -268,6 +307,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
         }
         if (step.done) {
           pinnedTop = root.scrollTop
+          if (position.back && position.key) openMapAt(position.key)
           props.onPositioned?.()
           return
         }
@@ -275,6 +315,11 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       })
     }
     settle(12, 0)
+  }
+  const openMapAt = (id: string) => {
+    if (!wrapper || !window.matchMedia("(max-width: 1023px)").matches) return
+    wrapper.setAttribute("data-prompt-map", "")
+    wrapper.querySelector<HTMLElement>(`[data-prompt-tick="${CSS.escape(id)}"]`)?.focus({ preventScroll: true })
   }
   createEffect(() => {
     placed()
@@ -285,7 +330,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     if (scrollRoot && scrollRoot.scrollTop < 120 && remote.state().history?.status === "idle") void loadOlder()
   }, { wait: 100, leading: false })
   const loadOlder = async () => {
-    if (!active() || loadingOlder() || checkpoint() || remote.state().history?.status === "loading" || !remote.state().history?.before) return
+    if (!active() || loadingOlder() || remote.state().history?.status === "loading" || !remote.state().history?.before) return
     setLoadingOlder(true)
     try { await remote.store.loadOlderMessages() } finally { setLoadingOlder(false) }
   }
@@ -349,8 +394,14 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const jumpToBottom = () => {
     if (!scrollRoot) return
     setFollowing(followState(following(), { kind: "jump", distance: distance() }))
-    jumping = true
     jumpingTop = false
+    remote.store.followLatest()
+    if (gap() !== undefined) {
+      jumping = false
+      queueMicrotask(pin)
+      return
+    }
+    jumping = true
     scrollRoot.scrollTo({ top: scrollRoot.scrollHeight, behavior: jumpBehavior() })
   }
   const evidence = useContext(EvidenceContext)
@@ -365,13 +416,31 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       pin()
     })
   }, { defer: true }))
+  const openBeginning = async () => {
+    if (await remote.store.openHistoryAt()) return
+    for (let before = remote.state().history?.before, previous: string | undefined; before !== undefined && before !== previous && mounted && active() && jumpingTop;) {
+      remote.store.readAt(messages()[0]?.id)
+      await remote.store.loadOlderMessages()
+      previous = before
+      before = remote.state().history?.before
+    }
+  }
   const jumpToTop = () => {
     if (!scrollRoot) return
     setFollowing(followState(following(), { kind: "top", distance: distance() }))
     jumping = false
     jumpingTop = true
-    virtual.virtualizer.scrollToOffset(0, { behavior: jumpBehavior() })
-    void loadOlder().then(() => { if (jumpingTop) virtual.virtualizer.scrollToOffset(0) })
+    if (remote.state().history?.before === undefined) {
+      virtual.virtualizer.scrollToOffset(0, { behavior: jumpBehavior() })
+      return
+    }
+    if (loadingOlder()) return
+    setLoadingOlder(true)
+    void openBeginning().finally(() => {
+      setLoadingOlder(false)
+      if (!mounted || !active() || !jumpingTop) return
+      queueMicrotask(() => { if (jumpingTop) virtual.virtualizer.scrollToOffset(0) })
+    })
   }
   const promptSource = createMemo(() => JSON.stringify([remote.state().activeDeviceID, activeSession(), remote.state().view?.sourceEpoch]))
   const [forking, setForking] = createSignal<string>()
@@ -440,6 +509,31 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     row?.focus({ preventScroll: true })
     virtual.virtualizer.scrollToIndex(index, { align: "start", behavior: jumpBehavior() })
   }
+  const [finding, setFinding] = createSignal(false)
+  let findOrigin: HTMLElement | undefined
+  const openFind = () => {
+    if (!active() || activeSession() === undefined) return
+    if (finding()) return wrapper?.querySelector<HTMLInputElement>(".conversation-find__field")?.focus({ preventScroll: true })
+    findOrigin = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+    setFinding(true)
+  }
+  const closeFind = () => {
+    setFinding(false)
+    if (findOrigin?.isConnected && !findOrigin.closest("[inert]")) findOrigin.focus({ preventScroll: true })
+    findOrigin = undefined
+  }
+  const showFound = (messageID: string) => {
+    const row = rows().find((item) => item.kind === "message" && item.message.id === messageID)
+    if (row === undefined) return
+    selectPrompt(row.id)
+    pendingFocus = undefined
+    wrapper?.querySelector<HTMLInputElement>(".conversation-find__field")?.focus({ preventScroll: true })
+  }
+  onMount(() => {
+    window.addEventListener(CONVERSATION_FIND_EVENT, openFind)
+    onCleanup(() => window.removeEventListener(CONVERSATION_FIND_EVENT, openFind))
+  })
+  createEffect(on(activeSession, () => setFinding(false), { defer: true }))
   const returnToAnchor = () => {
     const anchor = returnAnchor()
     setReturnAnchor(undefined)
@@ -541,11 +635,39 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       event.preventDefault()
       event.clipboardData.setData("text/plain", text)
     }
+    let holding: number | undefined
+    const release = () => {
+      if (holding !== undefined) cancelAnimationFrame(holding)
+      holding = undefined
+    }
+    const holdReading = () => {
+      if (!scrollRoot) return
+      const edge = scrollRoot.getBoundingClientRect().top
+      const row = [...content.querySelectorAll<HTMLElement>(".transcript-navigation__item")].find((item) => item.getBoundingClientRect().top > edge + 8)
+      if (!row) return
+      const top = row.getBoundingClientRect().top
+      const until = performance.now() + 700
+      const step = () => {
+        holding = undefined
+        if (!scrollRoot || !row.isConnected) return
+        const drift = row.getBoundingClientRect().top - top
+        if (drift) {
+          virtual.write(scrollRoot, scrollRoot.scrollTop + drift)
+          pinnedTop = scrollRoot.scrollTop
+          setScrollTop(scrollRoot.scrollTop)
+        }
+        if (performance.now() < until) holding = requestAnimationFrame(step)
+      }
+      holding = requestAnimationFrame(step)
+    }
     const onDisclosureClick = (event: MouseEvent) => {
-      if (!active() || !following()) return
+      if (!active()) return
       const target = event.target instanceof HTMLElement ? event.target : undefined
       const toggle = target?.closest<HTMLElement>("button[aria-expanded]")
-      if (!toggle || !content.contains(toggle) || toggle.getAttribute("aria-expanded") !== "false") return
+      if (!toggle || !content.contains(toggle)) return
+      release()
+      if (scrollRoot && toggle.getBoundingClientRect().bottom <= scrollRoot.getBoundingClientRect().top) holdReading()
+      if (!following() || toggle.getAttribute("aria-expanded") !== "false") return
       jumping = false
       jumpingTop = false
       selecting = false
@@ -569,9 +691,12 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       stopDragScroll()
       observer.disconnect()
       layout.disconnect()
+      release()
       root.removeEventListener("scroll", onScroll, { capture: true })
       root.removeEventListener("click", onDisclosureClick, { capture: true })
       root.removeEventListener("wheel", onUserScroll)
+      root.removeEventListener("wheel", release)
+      root.removeEventListener("touchstart", release)
       root.removeEventListener("touchstart", onUserScroll)
       root.removeEventListener("touchmove", onTouchMove)
       root.removeEventListener("pointerdown", onUserScroll)
@@ -598,6 +723,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       root.addEventListener("scroll", onScroll, { passive: true, capture: true })
       root.addEventListener("click", onDisclosureClick, { capture: true })
       root.addEventListener("wheel", onUserScroll, { passive: true })
+      root.addEventListener("wheel", release, { passive: true })
+      root.addEventListener("touchstart", release, { passive: true })
       root.addEventListener("touchstart", onUserScroll, { passive: true })
       root.addEventListener("touchmove", onTouchMove, { passive: true })
       root.addEventListener("pointerdown", onUserScroll, { passive: true })
@@ -713,7 +840,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       wrapper?.removeEventListener("focusout", leaveMap)
       wrapper?.removeEventListener("keydown", dismissMap)
     })
-    onCleanup(() => { stopScreen(); mounted = false; stop(); if (settling !== undefined) cancelAnimationFrame(settling) })
+    onCleanup(() => { stopScreen(); mounted = false; remote.store.readAt(undefined); stop(); if (settling !== undefined) cancelAnimationFrame(settling) })
   })
 
   createComputed(() => {
@@ -754,6 +881,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   }
   return <div class="transcript-navigation" classList={{ "transcript-navigation--empty": ids().length === 0 && !screenNotice() }} ref={wrapper} data-running={status() === "running" ? "" : undefined} data-waiting={props.waiting ? "" : undefined} data-live={live() ? "" : undefined} onFocusIn={readComponent} onPointerDown={readComponent}>
     <PromptRail prompts={ticks()} visible={visible()} onSelect={selectPrompt} actions={promptActions} />
+    <Show when={finding() && active()}><ConversationFind find={remote.store.findInHistory} cancel={remote.store.cancelHistoryJump} show={showFound} close={closeFind} /></Show>
     <Show when={screenNotice()}>{(message) => <p class="transcript-navigation__history-error" role="status">{message()}</p>}</Show>
     <Show when={historyHeader() === "loading"}><div class="transcript-navigation__history-loading"><LoadingPlaceholder kind="history" label="Loading older messages…" /></div></Show>
     <Show when={historyHeader() === "beginning"}><p class="transcript-navigation__beginning">Beginning of conversation</p></Show>
@@ -773,7 +901,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
         const continued = () => { const current = item(); return current.kind === "message" && current.continued }
         const first = () => { const current = message(); return current !== undefined && current.id === id }
         const prompt = () => { const current = message(); return current !== undefined && (current.kind === "user" || dotSteerDisplay(current) !== undefined) }
-        return <li class="transcript-navigation__item" classList={{ "motion-enter": !settled && message()?.kind !== "compaction" }} data-message-id={id} data-index={row.index()} data-settled={settled ? "" : undefined} data-prompt-id={prompt() ? id : undefined} data-spine={spine()?.kind} data-last={row.index() === ids().length - 1 ? "" : undefined} tabindex={prompt() ? -1 : undefined} style={{ "inset-block-start": `${row.top()}px`, "--yc-enter-step": String(step) }}
+        return <li class="transcript-navigation__item" classList={{ "motion-enter": !settled }} data-message-id={id} data-index={row.index()} data-settled={settled ? "" : undefined} data-prompt-id={prompt() ? id : undefined} data-spine={spine()?.kind} data-last={row.index() === ids().length - 1 ? "" : undefined} tabindex={prompt() ? -1 : undefined} style={{ "inset-block-start": `${row.top()}px`, "--yc-enter-step": String(step) }}
           onFocusOut={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) virtual.release(id) }}
           ref={(element) => {
             row.measure(element)
@@ -796,11 +924,11 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
               pendingFocus = undefined
               element.focus({ preventScroll: true })
             })
-          }}><Show when={spine()}>{(mark) => <SpineNode mark={mark()} />}</Show><Show when={row.index() === ids().length - 1}><span class="spine-tail" aria-hidden="true" /></Show><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={message()}><MessageRow preview={setPreview} message={() => message()!} continued={continued()} head={first()} /></Show></li>
+          }}><Show when={spine()}>{(mark) => <SpineNode mark={mark()} />}</Show><Show when={row.index() === ids().length - 1}><span class="spine-tail" aria-hidden="true" /></Show><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={item().kind === "gap"}><TranscriptGapRow failed={(() => { const current = item(); return current.kind === "gap" && current.failed })()} /></Show><Show when={message()}><MessageRow preview={setPreview} message={() => message()!} continued={continued()} head={first()} /></Show></li>
       }}</For>
     </ol>
     <Show when={preview()} keyed>{target => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
     <div class="transcript-navigation__activity" ref={activitySlot} style={{ "--activity-reserve": heldActivityHeight() !== undefined ? `${heldActivityHeight()}px` : undefined }}><TranscriptActivityRow /></div>
-    <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onReturn={returnAnchor() !== undefined ? returnToAnchor : undefined} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
+    <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onReturn={returnAnchor() !== undefined ? returnToAnchor : undefined} onFind={targets().top || targets().bottom ? openFind : undefined} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
   </div>
 }

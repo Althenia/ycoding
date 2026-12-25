@@ -1862,6 +1862,25 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
     value.get(&key.into()).unwrap()
 }
 
+fn assert_corrected(first: &JsonValue, second: &JsonValue) {
+    let wire = |body: &JsonValue| {
+        serde_json::from_str::<serde_json::Value>(&stringify_json(body)).unwrap()
+    };
+    let (mut first, mut second) = (wire(first), wire(second));
+    let before = first["input"].take();
+    let mut after = second["input"].take();
+    assert_eq!(first, second);
+    let after = after.as_array_mut().unwrap();
+    let correction = after.pop().unwrap();
+    assert_eq!(before.as_array().unwrap(), after);
+    assert!(
+        correction
+            .to_string()
+            .contains("Your previous reply was rejected and is not used."),
+        "{correction}"
+    );
+}
+
 #[compio::test]
 async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
     for case in [
@@ -1938,6 +1957,7 @@ async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
                 ycoding_ai::route::Executor::http_client().unwrap(),
             )),
             flights: Default::default(),
+            feedback: Default::default(),
         });
         let tool = Arc::new(Decision {
             decisions: service.clone(),
@@ -2001,11 +2021,7 @@ async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
         let result = within(task).await.unwrap();
         if recovery {
             let second = receive().await;
-            assert_eq!(
-                request.as_ref(),
-                Some(&second),
-                "{case}: recovery preserves the request"
-            );
+            assert_corrected(request.as_ref().unwrap(), &second);
         }
         let ledger = fixture
             .store()

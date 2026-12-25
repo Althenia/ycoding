@@ -415,6 +415,10 @@ fn failure(error: Error, id: &session::Id) -> Failure {
         Error::Domain {
             kind: "not_found", ..
         } => Failure::SessionNotFound(convert::readable(id.as_lossless())),
+        Error::Domain {
+            kind: "fork_copying" | "revert_finishing",
+            message,
+        } => Failure::Conflict(message.into()),
         Error::Rejected(message) => Failure::Invalid(message.into()),
         _ => Failure::Unavailable("Session store unavailable".into()),
     }

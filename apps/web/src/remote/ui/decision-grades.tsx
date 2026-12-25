@@ -1,4 +1,4 @@
-import { For, Show } from "solid-js"
+import { For, Show, createMemo } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { escalationText, gradeLabel, type DecisionProvenanceView, type GradeView, type GuardrailDecisionView } from "../decision-grades"
 
@@ -21,13 +21,23 @@ export function DecisionProvenance(props: { readonly provenance: DecisionProvena
   </>
 }
 
-export function GuardrailDecisionRows(props: { readonly decisions: readonly GuardrailDecisionView[]; readonly list?: boolean }) {
+export function GuardrailDecisionRows(props: { readonly decisions: readonly GuardrailDecisionView[]; readonly list?: boolean; readonly describe?: (decision: GuardrailDecisionView) => { readonly action?: string; readonly source: string } }) {
   return <Show when={props.decisions.length}><section class="guardrail-decisions" aria-label="Guardrail decisions">
     <For each={props.decisions.map((item) => item.requestID)}>{(id) => {
       const item = () => props.decisions.find((entry) => entry.requestID === id)!
       const timestamp = () => new Date(item().created)
+      const description = createMemo(() => props.describe?.(item()))
       return <article data-guardrail-request={id}><details class="transcript-notice">
-        <summary><Icon name={props.list ? "check" : "chevron-right"} size={16} /><strong>{props.list && item().ruleIDs?.length ? item().ruleIDs?.join(", ") : "Guardrail"}</strong><span class="transcript-notice__status">{item().closed ? `${item().closed} · did not run` : item().reply === "reject" ? "rejected" : item().reply === "always" ? "approved always" : "approved once"}<Show when={props.list}> · {item().decidedBy === "decision-model" ? "Automatic" : "Recorded"}</Show></span></summary>
+        <summary>
+          <Icon name={props.list ? "check" : "chevron-right"} size={16} />
+          <Show when={props.list} fallback={<strong>Guardrail</strong>}>
+            <span class="guardrail-decisions__row">
+              <Show when={description()?.action} fallback={<strong>Guardrail decision</strong>}>{action => <strong>{action()}</strong>}</Show>
+              <small>{description()?.source ?? "This Session"} · <Show when={Number.isFinite(timestamp().getTime())} fallback="Time unrecorded"><time datetime={timestamp().toISOString()}>{timestamp().toLocaleString()}</time></Show> · {item().reply === "always" && !item().closed ? "Session family" : "This request only"}</small>
+            </span>
+          </Show>
+          <span class="transcript-notice__status">{item().closed ? `${item().closed} · did not run` : item().reply === "reject" ? "rejected" : item().reply === "always" ? "approved always" : "approved once"}<Show when={props.list}> · {item().decidedBy === "decision-model" ? "Automatic" : item().decidedBy === "coordinator" ? "Coordinator" : item().decidedBy === "manual" ? "Manual" : "Recorded"}</Show></span>
+        </summary>
         <p class="request__note"><Show when={Number.isFinite(timestamp().getTime())} fallback="Time unrecorded"><time datetime={timestamp().toISOString()}>{timestamp().toLocaleString()}</time></Show> · {item().decidedBy === "decision-model" ? "Automatic · decision model" : item().decidedBy === "coordinator" ? "Coordinator" : item().decidedBy === "manual" ? "Manual" : "Decision maker unrecorded"}</p>
         <p class="request__note">Session <code>{item().sessionID}</code></p>
         <Show when={item().source}>{source => <p class="request__note">Source <code>{sourceLabel(source())}</code></p>}</Show>

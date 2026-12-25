@@ -91,7 +91,7 @@ function FormFieldInput(props: {
       onChange={() => props.update(value)} /><span>{value ? "Yes" : "No"}</span></label>
   )}</For>
   if (field.type === "number" || field.type === "integer") return <label class="question__custom">
-    <span>{field.title ?? field.key}</span>
+    <span class="visually-hidden">{field.title ?? field.key}</span>
     <input type="number" value={text()} min={field.minimum} max={field.maximum} step={field.type === "integer" ? 1 : "any"}
       required={field.required} onInput={event => props.update(event.currentTarget.value === "" ? undefined : event.currentTarget.valueAsNumber)} />
   </label>
@@ -110,7 +110,7 @@ function FormFieldInput(props: {
         </span>
       </label>}</For>
       <Show when={field.custom || field.options.length === 0}><label class="question__custom">
-        <span>{field.options.length === 0 ? field.title ?? field.key : "Additional answers (one per line)"}</span>
+        <span classList={{ "visually-hidden": field.options.length === 0 }}>{field.options.length === 0 ? field.title ?? field.key : "Additional answers (one per line)"}</span>
         <textarea value={values().filter(value => !declared(value)).join("\n")}
           onInput={event => props.update([...values().filter(declared), ...event.currentTarget.value.split("\n").filter(value => value.length > 0)])} />
       </label></Show>
@@ -129,7 +129,7 @@ function FormFieldInput(props: {
       </span>
     </label>}</For>
     <Show when={freeForm() || field.custom}><label class="question__custom">
-      <span>{freeForm() ? field.title ?? field.key : "Custom answer"}</span>
+      <span classList={{ "visually-hidden": freeForm() }}>{freeForm() ? field.title ?? field.key : "Custom answer"}</span>
       <input type={field.format === "email" ? "email" : field.format === "date" ? "date" : "text"}
         value={selectedOption() ? "" : text()} placeholder={field.placeholder}
         minLength={field.minLength} maxLength={field.maxLength} pattern={field.pattern}

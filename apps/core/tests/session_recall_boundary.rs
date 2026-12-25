@@ -57,6 +57,7 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
     let session = p.session("ses_recall", None, 0, false, None);
     let recall = Context {
         memory: service.clone(),
+        ranking: None,
         permissions: p.permissions(),
     };
     let mut prefix = llm::Request::new(llm::Model {

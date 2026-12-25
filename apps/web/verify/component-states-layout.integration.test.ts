@@ -241,6 +241,8 @@ test("#130-134 use 39px action heights, vertical #131 selector stack, and inline
     await page.evaluate(`location.hash = '#screen/134'`)
     await until(page, `document.querySelector('[data-component-state="134"]') !== null && document.querySelector('.composer-resident:not(.route-panel--idle)') !== null`, "screen 134 and composer mounted")
     const s134 = await page.evaluate(`(() => {
+      const body = document.querySelector('[data-component-state="134"] .component-state__body')
+      body.scrollTop = body.scrollHeight
       const surface = document.querySelector('[data-component-state="134"] .component-state__surface').getBoundingClientRect()
       const composer = document.querySelector('.composer-resident:not(.route-panel--idle)').getBoundingClientRect()
       const status = document.querySelector('[data-component-state="134"] .component-state__status')

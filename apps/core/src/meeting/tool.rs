@@ -94,9 +94,14 @@ async fn run_action(input: JsonValue, starter: MeetingStarter) -> Result<Value, 
     let title = text("title", 200)?;
     let meeting_id = text("meetingID", 200)?;
     let meet = match meet {
-        Some(meet) if action == "start" => Some(super::attendee::meet_url(&meet).ok_or(
-            "Invalid Google Meet link: use a meet.google.com link or a code like abc-defg-hij",
-        )?),
+        Some(meet) if action == "start" => Some(
+            super::bridge::parse_meet(&meet)
+                .flatten()
+                .map(|code| format!("https://meet.google.com/{code}"))
+                .ok_or(
+                    "Invalid Google Meet link: use a meet.google.com link or a code like abc-defg-hij",
+                )?,
+        ),
         other => other,
     };
 
@@ -106,6 +111,9 @@ async fn run_action(input: JsonValue, starter: MeetingStarter) -> Result<Value, 
             let mut payload = json!({ "action": "start" });
             if let Some(title) = title {
                 payload["title"] = json!(title);
+            }
+            if let Some(meet_url) = &meet {
+                payload["meet"] = json!(meet_url);
             }
             let mut view = started
                 .runtime
@@ -317,6 +325,7 @@ mod tests {
         assert_eq!(started["viewUrl"], view_url);
         assert_eq!(started["meeting"]["status"], "ready");
         assert_eq!(started["meeting"]["title"], "Design sync");
+        assert_eq!(started["meeting"]["meet"]["code"], "abc-defg-hij");
         let id = started["meeting"]["id"].as_str().unwrap().to_owned();
 
         let status = run_action(

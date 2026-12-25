@@ -115,14 +115,14 @@ describe("remembered machine", () => {
     } finally { await test.stop() }
   })
 
-  test("a remembered machine that is offline is not reconnected", async () => {
+  test("a remembered machine that is offline stays chosen and is not swapped for another one", async () => {
     const test = await setup([{ id: "dev_1", name: "Studio Mac" }, { id: "dev_2", name: "Laptop", online: false }, { id: "dev_3", name: "Desk" }])
     try {
       test.storage.setItem("ycoding.remote.machine", "dev_2")
       const store = test.open()
       await store.load()
-      expect(store.state().activeDeviceID).toBeUndefined()
-      expect(store.state().connection.kind).toBe("no-device-selected")
+      expect(store.state().activeDeviceID).toBe("dev_2")
+      expect(store.state().connection.kind).toBe("offline")
     } finally { await test.stop() }
   })
 })

@@ -162,6 +162,88 @@ async fn a_session_above_the_limit_keeps_its_newest_recall_and_lifecycle_rows() 
 }
 
 #[compio::test]
+async fn receipts_with_more_fields_than_one_reply_allows_are_all_read() {
+    timeout(Duration::from_secs(120), async {
+        const ID: &str = "ses_recall_wide";
+        const COUNT: usize = 600;
+        let items = (0..24)
+            .map(|item| format!(r#"{{"kind":"memory","id":"facts/{item}","stage":"injected","method":"bm25","reason":"seeded","source":{{"id":"seed","revision":"1"}}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let events = (0..COUNT)
+            .map(|index| NewEvent {
+                data: parse_json(&format!(r#"{{"sessionID":"{ID}","key":"{ID}_{index}","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{items}],"elapsedMs":3,"injectedTokens":12}}"#)).unwrap(),
+                ..recorded(ID, index, r#"["bm25"]"#)
+            })
+            .collect();
+        seed(ID, events).await;
+        let (server, client) = connect().await;
+        let newest = recall::read_newest(&client, ID, false).await.unwrap();
+        assert_eq!(newest.last().unwrap()["data"]["key"], format!("{ID}_{}", COUNT - 1));
+        let history = recall::read_history(&client, ID, false).await.unwrap();
+        assert!(!history.incomplete && !history.older_left_out);
+        let keys = history
+            .rows
+            .iter()
+            .map(|row| row["data"]["key"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let expected = (0..COUNT)
+            .map(|index| format!("{ID}_{index}"))
+            .collect::<Vec<_>>();
+        assert_eq!(keys, expected);
+        assert!(history.rows.iter().all(|row| row["data"]["items"].as_array().unwrap().len() == 24));
+        let with_lifecycle = recall::read_history(&client, ID, true).await.unwrap();
+        assert!(!with_lifecycle.incomplete && !with_lifecycle.older_left_out);
+        assert_eq!(with_lifecycle.rows, history.rows);
+        let newest = recall::read_newest(&client, ID, true).await.unwrap();
+        assert_eq!(newest.last(), history.rows.last());
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn each_session_keeps_its_own_recall_history_across_a_reconnect() {
+    timeout(Duration::from_secs(60), async {
+        const ID: &str = "ses_recall_own";
+        const EMPTY: &str = "ses_recall_none";
+        seed(
+            ID,
+            (0..3)
+                .map(|index| recorded(ID, index, r#"["bm25"]"#))
+                .collect(),
+        )
+        .await;
+        seed(EMPTY, Vec::new()).await;
+        let (server, client) = connect().await;
+        let origin = format!("http://{}", server.address());
+        let before = recall::read_history(&client, ID, true).await.unwrap();
+        assert_eq!(before.rows.len(), 3);
+        client.shutdown().await.unwrap();
+        let client =
+            Client::connect(Endpoint::explicit(&origin, Some("synthetic".into())).unwrap())
+                .await
+                .unwrap();
+        let after = recall::read_history(&client, ID, true).await.unwrap();
+        assert_eq!(after.rows, before.rows);
+        let empty = recall::read_history(&client, EMPTY, true).await.unwrap();
+        assert!(empty.rows.is_empty() && !empty.incomplete && !empty.older_left_out);
+        assert!(
+            recall::read_newest(&client, EMPTY, true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
 async fn a_page_that_fails_after_the_first_keeps_the_rows_already_read() {
     timeout(Duration::from_secs(120), async {
         const ID: &str = "ses_recall_broken";

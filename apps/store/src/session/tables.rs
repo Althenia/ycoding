@@ -68,7 +68,7 @@ table!(MessageTable, Message, "session_message", {
 }, Ok::<_, Error>(()), tx, { require::<SessionTable>(tx, &key(&r.session_id))?; });
 
 impl Message {
-    fn captured_input(&self) -> bool {
+    pub(super) fn captured_input(&self) -> bool {
         fn field<'a>(value: &'a JsonValue, name: &str) -> Option<&'a JsonValue> {
             let JsonValue::Object(fields) = value else {
                 return None;
@@ -99,11 +99,15 @@ impl Message {
     }
 
     pub fn info(&self) -> Result<ycoding_schema::session_message::Info, Error> {
-        let JsonValue::Object(mut value) = self.data.clone() else {
+        self.clone().into_info()
+    }
+
+    pub fn into_info(self) -> Result<ycoding_schema::session_message::Info, Error> {
+        let JsonValue::Object(mut value) = self.data else {
             return Err(Error::Rejected("message data must be an object"));
         };
-        value.insert("id".into(), JsonValue::String(self.id.clone()));
-        value.insert("type".into(), JsonValue::String(self.type_.clone()));
+        value.insert("id".into(), JsonValue::String(self.id));
+        value.insert("type".into(), JsonValue::String(self.type_));
         <ycoding_schema::session_message::Info as ycoding_schema::DomainDecode>::decode(
             &JsonValue::Object(value),
         )

@@ -154,7 +154,7 @@ async fn active_transcript_matrix() {
                 dirty.push(start.elapsed().as_secs_f64() * 1000.0);
                 assert_eq!(page.messages.len(), 100);
                 assert!(
-                    matches!(page.messages.last(), Some(session_message::Info::Synthetic(row)) if row.text.as_str() == Some(revised_text.as_str()))
+                    matches!(page.messages.last().map(AsRef::as_ref), Some(session_message::Info::Synthetic(row)) if row.text.as_str() == Some(revised_text.as_str()))
                 );
             }
             report("update", tokens, count, updates);

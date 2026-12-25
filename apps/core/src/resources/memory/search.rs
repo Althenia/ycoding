@@ -8,7 +8,7 @@ use crate::resources::discovery;
 use crate::resources::recall::{
     candidate::{Candidate, Method, MethodScore, Query as RecallQuery, Reason},
     document::{Document, Kind},
-    evidence::{Evidence, words as terms},
+    evidence::{Evidence, whole_tag, words as terms},
     hybrid::Calibration,
     index::Entry,
 };
@@ -144,7 +144,10 @@ pub(super) fn rank(
                 candidate.reason,
                 Reason::ExactId | Reason::ExactTitle | Reason::ExactIdentifier
             ) || matches!(candidate.method, Method::Semantic | Method::Rrf);
-            if certain || evidence.strong(&candidate.id, &words) {
+            if certain
+                || whole_tag(candidate.reason, &words)
+                || evidence.strong(&candidate.id, &words)
+            {
                 keep(candidate);
             }
         }

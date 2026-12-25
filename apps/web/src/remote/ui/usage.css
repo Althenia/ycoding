@@ -87,6 +87,8 @@
 .usage-consumption__row > .usage-details-trigger { justify-self: end; }
 .usage-tiles { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.6fr); gap: var(--yc-space-5); padding: var(--yc-space-6) var(--yc-space-8); border: var(--yc-border-width) solid var(--yc-line-divider); border-radius: var(--yc-radius-sheet); background: var(--yc-plane-sheet); box-shadow: var(--yc-elevation-sheet); background-image: radial-gradient(ellipse at top right, color-mix(in srgb, var(--yc-accent-graphic) 8%, transparent), transparent 62%); }
 .usage-tiles--period { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.usage-summary .usage-tile { display: block; padding: var(--yc-space-4); border: var(--yc-border-width) solid var(--yc-line-divider); border-radius: var(--yc-radius-card); background: var(--yc-plane-sheet); }
+.usage-summary .usage-tile strong { min-block-size: 0; text-align: start; font-size: var(--yc-size-2xl); line-height: var(--yc-leading-2xl); }
 .usage-tile { min-width: 0; }
 .usage-tile h3 { color: var(--yc-ink-secondary); font: var(--yc-weight-semibold) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-sans); letter-spacing: var(--yc-tracking-wide); text-transform: uppercase; }
 .usage-tile strong { display: block; margin-top: var(--yc-space-1); font: var(--yc-weight-semibold) var(--yc-size-3xl)/var(--yc-leading-3xl) var(--yc-font-sans); font-variant-numeric: tabular-nums; min-block-size: 2lh; letter-spacing: var(--yc-tracking-tight); overflow-wrap: anywhere; }
@@ -148,6 +150,8 @@
 .usage-breakdown { min-width: 0; }
 .usage-scope-total { padding-block: var(--yc-space-3); }
 .usage-table-wrap { max-width: 100%; overflow: auto; }
+.usage-table-wrap :is(td, thead th) { white-space: nowrap; }
+.usage-table-wrap tbody th { min-inline-size: 16ch; overflow-wrap: anywhere; }
 .usage-breakdown__table { max-height: 560px; }
 .usage-breakdown__feedback { min-height: var(--yc-space-6); padding: var(--yc-space-1) var(--yc-space-3); color: var(--yc-ink-secondary); font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
 .usage-breakdown__feedback [role="alert"] { color: var(--yc-danger-ink); }
@@ -181,7 +185,6 @@
 
 @container (min-width: 768px) { .usage-providers { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container (min-width: 768px) and (max-width: 1023px) {
-  .usage-head__title > p { min-block-size: 2lh; }
   .usage-head__actions { column-gap: var(--yc-space-4); }
   .usage-head__actions .usage-toggle { column-gap: var(--yc-space-2); }
 }
@@ -259,6 +262,7 @@
 .usage-controls { flex: 1 1 100%; min-width: 0; }
 .usage-controls > summary { display: inline-flex; align-items: center; min-height: var(--yc-hit-min); padding-inline: var(--yc-space-3); border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-control); font-size: var(--yc-size-sm); }
 .usage-controls__body { display: flex; flex-wrap: wrap; align-items: center; gap: var(--yc-space-3); padding-block: var(--yc-space-3); }
+.usage-more > .usage-controls__body { flex-direction: column; align-items: stretch; }
 .usage-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: var(--yc-space-3); margin-block: var(--yc-space-4); }
 .usage-summary__heading { margin-block: var(--yc-space-4) var(--yc-space-3); }
 .usage-activity { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--yc-space-3); padding: var(--yc-space-4); border: var(--yc-border-width) solid var(--yc-line-divider); border-radius: var(--yc-radius-card); background: var(--yc-plane-chrome); }
@@ -278,4 +282,8 @@
 .usage-page .usage-mobile-row { padding: var(--yc-space-3); border-block-end: var(--yc-border-width) solid var(--yc-line-divider); }
 .usage-page .usage-mobile-row__top { display: flex; justify-content: space-between; gap: var(--yc-space-2); overflow-wrap: anywhere; }
 @media (forced-colors: active) { .usage-activity__bar { background: CanvasText; } }
+.usage-page .usage-mobile-row__name { display: flex; align-items: center; gap: var(--yc-space-2); }
+.usage-page .usage-mobile-row__name svg { flex: none; color: var(--yc-accent-graphic); }
 .usage-page [tabindex="-1"]:focus { outline: none; }
+.usage-page .usage-breakdown__mobile { grid-template-columns: minmax(0, 1fr); }
+.usage-page .usage-mobile-row.usage-row-link { display: block; min-width: 0; margin-inline-start: 0; text-align: start; white-space: normal; }

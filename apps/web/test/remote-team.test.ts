@@ -94,6 +94,23 @@ describe("remote team facts", () => {
     } finally { await h.stop() }
   })
 
+  test("fifty running commands stay an exact count while older finished ones are left out", async () => {
+    const h = await setup(() => ({ ok: true, value: { data: [task("ses_child")], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: {} } }), undefined,
+      request => request.operation === "session.team.shell.list" ? { ok: true, value: {
+        data: Array.from({ length: 50 }, (_, index) => ({ id: `sh_${index}`, ownerID: "ses_a", command: "sleep 60", status: "running", startedAt: index + 1 })),
+        truncated: true,
+        running_truncated: false,
+      } } : "default")
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.status === "ready" && h.store.state().team?.shellStatus === "ready")
+      const state = h.store.state()
+      expect(state.team).toMatchObject({ shellTruncated: true, shellRunningTruncated: false })
+      expect(footerStatus(state.view, state.team).tail.filter(item => item.key !== "defer").map(item => item.text)).toEqual(["subagents 1", "shells 50"])
+    } finally { await h.stop() }
+  })
+
   test("discovering a grandchild never installs it in the root's controlled Team or sends a root-owned mutation", async () => {
     const h = await setup((_operation, ownerID) => ({ ok: true, value: { data: ownerID === "ses_child" ? [{ ...task("ses_grandchild", "ses_child", "waiting"), question: { id: "qst_nested", text: "Proceed?", time: 2 } }] : [task("ses_child")], summary: { total: 1, active: 1, running: ownerID === "ses_child" ? 0 : 1, waiting: ownerID === "ses_child" ? 1 : 0 }, cursor: {} } }))
     try {
@@ -171,7 +188,7 @@ describe("remote team facts", () => {
           await waitFor(() => h.relay.requests.filter((request) => request.operation === operation).length === index + 1)
           const request = h.relay.requests.findLast((entry) => entry.operation === operation)!
           expect(request.sessionID).toBe("ses_a")
-          expect(request.input).toEqual(office ? { sessionIDs: [] } : undefined)
+          expect(request.input).toEqual(office ? { sessionIDs: [] } : { additions: true })
           if (index > 0) expect(observed()).toBe(`sh_sample_${index - 1}`)
           const last = index === gates.length - 1
           if (!last) {
@@ -301,7 +318,7 @@ describe("remote team facts", () => {
       await waitFor(() => h.store.state().team?.shells.length === 0)
       const reads = h.relay.requests.filter((request) => request.operation === "session.team.shell.list")
       expect(reads.length).toBeGreaterThanOrEqual(2)
-      expect(reads.every((request) => request.sessionID === "ses_a" && request.input === undefined)).toBe(true)
+      expect(reads.every((request) => request.sessionID === "ses_a" && Bun.deepEquals(request.input, { additions: true }))).toBe(true)
     } finally { await h.stop() }
   })
 

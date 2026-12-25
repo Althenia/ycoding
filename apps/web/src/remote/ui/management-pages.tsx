@@ -1,5 +1,7 @@
+import { BrowserTargetRow } from "./browser-target-row"
 import { deviceAliasLimit, type ProviderAuthOperation, type RemoteDeviceInfo } from "@ycoding-ai/remote"
 import { McpServersSection } from "./mcp-servers-section"
+import type { McpTemplate } from "../mcp-servers"
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, untrack, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { pwaInstall } from "../../pwa/install"
@@ -30,6 +32,7 @@ import {
   deviceSummary,
   dotsSessions,
   filterMcpItems,
+  mcpKindWord,
   filterPluginCatalog,
   filterSkills,
   flattenProviderAccounts,
@@ -483,22 +486,24 @@ function ProviderAccountsPage(props: ManagementPageProps): JSX.Element {
 
 function McpServersPage(props: ManagementPageProps): JSX.Element {
   const { catalog, refresh } = useCatalogData(() => props.target)
-  const items = createMemo(() => filterMcpItems(catalog(), props.navigation.state.mcpQuery))
+  const [templates, setTemplates] = createSignal<readonly McpTemplate[]>()
+  const [reload, setReload] = createSignal(0)
+  const items = createMemo(() => filterMcpItems(catalog(), templates(), props.navigation.state.mcpQuery))
   const selected = createMemo(() => items().find((item) => item.key === props.navigation.state.mcp) ?? items()[0])
   return (
     <div class="mg-stack" data-management-page="104">
       <div class="mg-toolbar">
-        <input type="search" class="mg-search" placeholder="Search resources and templates" aria-label="Search resources and templates" value={props.navigation.state.mcpQuery} onInput={(event) => props.navigation.set("mcpQuery", event.currentTarget.value)} />
-        <button type="button" class="button button--secondary" disabled={!props.target} onClick={refresh}>Refresh catalog</button>
+        <input type="search" class="mg-search" placeholder="Search resources, templates and folders" aria-label="Search resources, templates and folders" value={props.navigation.state.mcpQuery} onInput={(event) => props.navigation.set("mcpQuery", event.currentTarget.value)} />
+        <button type="button" class="button button--secondary" disabled={!props.target} onClick={() => { refresh(); setReload((count) => count + 1) }}>Refresh catalog</button>
       </div>
       <Show when={!props.target}><p class="mg-empty" role="status">Select a workspace or Session to inspect advertised MCP resources and templates.</p></Show>
       <Show when={catalog()?.status === "loading"}><p class="mg-empty" role="status">Loading workspace catalog…</p></Show>
       <Show when={catalog()?.status === "error" || catalog()?.status === "unsupported"}>
         <p class="mg-note" role="alert">{catalog()?.message ?? "Catalog is unavailable for this machine."}</p>
       </Show>
-      <Show when={catalog()?.status === "ready"}>
-        <Show when={items().length > 0} fallback={<p class="mg-empty">No MCP resources or reference templates match.</p>}>
-          <div class="mg-list" role="list" aria-label="MCP resources and templates">
+      <Show when={catalog()?.status === "ready" || items().length > 0}>
+        <Show when={items().length > 0} fallback={<p class="mg-empty">No MCP resources, templates or reference folders match.</p>}>
+          <div class="mg-list" role="list" aria-label="MCP resources, templates and reference folders">
             <For each={items()}>
               {(item) => (
                 <button type="button" class="mg-row" aria-pressed={selected()?.key === item.key} onClick={() => props.navigation.set("mcp", item.key)}>
@@ -507,7 +512,7 @@ function McpServersPage(props: ManagementPageProps): JSX.Element {
                     <strong>{item.name}</strong>
                     <small>{item.uri}</small>
                   </span>
-                  <span class="mg-row__meta">{item.kind === "resource" ? "Resource" : "Template"}</span>
+                  <span class="mg-row__meta">{item.server ? `${mcpKindWord[item.kind]} · ${item.server}` : mcpKindWord[item.kind]}</span>
                 </button>
               )}
             </For>
@@ -519,14 +524,15 @@ function McpServersPage(props: ManagementPageProps): JSX.Element {
           <section class="mg-detail" aria-label="Selected MCP item">
             <h2>{item().name}</h2>
             <dl>
-              <dt>Kind</dt><dd>{item().kind}</dd>
-              <dt>URI</dt><dd><code>{item().uri}</code></dd>
+              <dt>Kind</dt><dd>{mcpKindWord[item().kind]}</dd>
+              <Show when={item().server}><dt>Server</dt><dd>{item().server}</dd></Show>
+              <dt>{item().kind === "template" ? "URI template" : "URI"}</dt><dd><code>{item().uri}</code></dd>
               <dt>Description</dt><dd>{item().description ?? "No description advertised."}</dd>
             </dl>
           </section>
         )}
       </Show>
-      <McpServersSection target={props.target} />
+      <McpServersSection target={props.target} reload={reload()} onTemplates={setTemplates} />
     </div>
   )
 }
@@ -825,10 +831,11 @@ function BrowserTargetsPage(): JSX.Element {
   const summary = createMemo(() => browserTargetSummary(remote.state().interaction, remote.state().transport.kind))
   const [search, setSearch] = createSignal("")
   const [chosen, setChosen] = createSignal("chrome")
+  const live = (id: string) => (summary().entry ?? "chrome") === id
   const targets = () => [
-    { id: "chrome", name: "Chrome", detail: summary().label },
-    { id: "tab", name: "New tab", detail: "Open in paired browser" },
-    { id: "isolated", name: "Isolated browser", detail: "Separate browsing data" },
+    { id: "chrome", name: "Chrome", detail: live("chrome") ? summary().label : "No active target" },
+    { id: "tab", name: "New tab", detail: live("tab") ? summary().label : "Open in paired browser" },
+    { id: "isolated", name: "Isolated browser", detail: live("isolated") ? summary().label : "Separate browsing data" },
   ]
   const shown = () => targets().filter((target) => target.name.toLowerCase().includes(search().trim().toLowerCase()))
   const current = () => targets().find((target) => target.id === chosen())!
@@ -837,17 +844,13 @@ function BrowserTargetsPage(): JSX.Element {
       <input type="search" class="input" aria-label="Search browser" placeholder="Search browser" value={search()} onInput={(event) => setSearch(event.currentTarget.value)} />
       <div class="mg-list" role="list" aria-label="Browser targets">
         <For each={shown()} fallback={<p class="mg-empty">No browser targets match.</p>}>{(target) => (
-          <button type="button" class="mg-row" aria-pressed={chosen() === target.id} onClick={() => setChosen(target.id)}>
-            <Icon name="globe" size={17} />
-            <span class="mg-row__copy"><strong>{target.name}</strong><small>{target.detail}</small></span>
-            <Show when={chosen() === target.id}><Icon name="check" size={16} /></Show>
-          </button>
+          <BrowserTargetRow name={target.name} detail={target.detail} chosen={chosen() === target.id} onChoose={() => setChosen(target.id)} />
         )}</For>
       </div>
       <section class="mg-detail" aria-label="Selected browser target">
         <h2>{current().name}</h2>
-        <p class="mg-note">{chosen() === "chrome" ? `${summary().state} · ${summary().detail}` : chosen() === "tab" ? "Opens a YCoding-owned tab when requested from Live Control." : "Requires runtime support on the connected machine."}</p>
-        <Show when={chosen() === "chrome"}>
+        <p class="mg-note">{live(chosen()) ? `${summary().state} · ${summary().detail}` : chosen() === "chrome" ? "No active target" : chosen() === "tab" ? "Opens a YCoding-owned tab when requested from Live Control." : "Requires runtime support on the connected machine."}</p>
+        <Show when={live(chosen())}>
           <div class="mg-row">
             <span class="mg-row__copy"><strong>Active</strong><small>Start or stop control from Live Control.</small></span>
             <SwitchControl label="Active" checked={summary().state === "active"} disabled onToggle={() => {}} />
@@ -1156,7 +1159,10 @@ function RuntimeDiagnosticsPage(): JSX.Element {
           running: [...parsed.running],
           waiting: [...parsed.attention].filter((id) => !parsed.failed.has(id) && !parsed.lost.has(id)).length,
           ...(sessionID === undefined ? {} : { open: {
-            ...(Array.isArray(list) ? { shells: list.filter((shell) => typeof shell === "object" && shell !== null && Reflect.get(shell, "status") === "running").length } : {}),
+            ...(typeof shells === "object" && shells !== null && Array.isArray(list) ? {
+              shells: list.filter((shell) => typeof shell === "object" && shell !== null && Reflect.get(shell, "status") === "running").length,
+              shellsPartial: (Reflect.get(shells, "running_truncated") ?? Reflect.get(shells, "truncated")) === true,
+            } : {}),
             ...(typeof active === "number" ? { subagents: active } : {}),
           } }),
         }

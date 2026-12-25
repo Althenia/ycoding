@@ -42,6 +42,8 @@ struct Planned {
 }
 
 pub struct Goal {
+    pub jobs: crate::job::Jobs,
+    pub active: crate::session::completion::Active,
     pub autonomy: autonomy::Service,
     pub sessions: crate::session::store::Service,
     pub policy: Arc<LeafPolicy>,
@@ -489,51 +491,30 @@ impl Goal {
         if !goal.is_active() {
             return Err(Failure::message("No active goal to complete"));
         }
-        let (open, fence) = self.reviews(context).await?;
-        let rejection = match &goal.failure {
-            Some(failure) => {
-                let unit = text(&failure.unit);
-                let clears = match unit.strip_prefix("tool/") {
-                    Some(tool) => {
-                        format!("a successful {tool} call in this Session or a clean iteration")
-                    }
-                    None => "a successful model step in this Session or a clean iteration".into(),
-                };
-                Some((
-                    format!(
-                        "Goal cannot complete: failure {} (class {}, unit {}) stopped this Session's own iteration and is unresolved.",
-                        text(&failure.fingerprint),
-                        text(&failure.class),
-                        unit
-                    ),
-                    format!(
-                        "{} occurrence{}. It clears after {clears}.",
-                        failure.count,
-                        if failure.count == 1 { "" } else { "s" }
-                    ),
-                ))
-            }
-            None => {
-                let client = self.sessions.client.clone();
-                let id = context.session_id.clone();
-                let goal = goal.clone();
-                crate::exec::spawn_read_blocking(move || {
-                    Self::verification_rejection(&client, &id, &goal)
-                })
-                .await
-                .map_err(|_| Failure::Defect("Goal verification unavailable".into()))??
-            }
-        };
-        let Some((reason, detail)) = rejection else {
-            if open > 0 {
-                return Err(Failure::message(
-                    "Goal cannot complete while family reviews remain open",
-                ));
-            }
+        let client = self.sessions.client.clone();
+        let jobs = self.jobs.clone();
+        let active = (self.active)();
+        let id = context.session_id.clone();
+        let owned = goal.clone();
+        let gate = crate::exec::spawn_read_blocking(move || {
+            autonomy::verification::completion_gate(&client, &jobs, &active, &id, &owned)
+        })
+        .await
+        .map_err(|_| Failure::Defect("Goal verification unavailable".into()))?
+        .map_err(|error| Failure::Defect(error.to_string()))?;
+        let (open, fence) = (gate.open_reviews, gate.fence);
+        let Some(refusal) = gate.refusal else {
             return self
                 .settle_checked(context, revision, fence, State::complete)
                 .await;
         };
+        if !refusal.charged {
+            return Err(Failure::message(format!(
+                "{}\n{}",
+                refusal.reason, refusal.detail
+            )));
+        }
+        let (reason, detail) = (refusal.reason, refusal.detail);
         let client = self.sessions.client.clone();
         let id = context.session_id.clone();
         let previous = reason.clone();
@@ -567,36 +548,6 @@ impl Goal {
             "Without an open family review, calling complete again with no new tool call, check run, edit or descendant work since this rejection uses one no-progress attempt.".into()
         };
         Err(Failure::message(format!("{reason}\n{detail}\n{budget}")))
-    }
-
-    fn verification_rejection(
-        client: &ycoding_store::Client,
-        id: &ycoding_schema::session::Id,
-        goal: &autonomy::Goal,
-    ) -> Result<Option<(String, String)>, Failure> {
-        if let Some(open) = goal.rework_open.as_deref().filter(|open| !open.is_empty()) {
-            return Ok(Some((
-                format!(
-                    "Goal cannot complete: open rework {} is unresolved.",
-                    open.iter()
-                        .map(|item| text(&item.unit))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                "Resolve each unit with goal rework state resolved and evidence after its check passes.".into(),
-            )));
-        }
-        let defect = |error: ycoding_store::Error| Failure::Defect(error.to_string());
-        if let Some(rejection) = autonomy::verification::check_rejection(
-            client,
-            id,
-            &text(goal.raw_text.as_ref().unwrap_or(&goal.text)),
-        )
-        .map_err(defect)?
-        {
-            return Ok(Some(rejection));
-        }
-        autonomy::verification::change_rejection(client, id).map_err(defect)
     }
 }
 fn plan(before: &State, change: Edit) -> Planned {

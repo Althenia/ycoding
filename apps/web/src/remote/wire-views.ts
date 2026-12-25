@@ -97,6 +97,15 @@ export type CompactionHistoryView = {
   readonly completedBefore: number
   readonly completedCount: number
   readonly totalSavedTokens: number
+  readonly original?: {
+    readonly messages: number
+    readonly estimatedTokens: number
+    readonly earliestMessageID?: string
+    readonly complete: boolean
+  }
+  readonly older?: string
+  /** A live entry pushed the oldest one out, so `older` no longer names the place right before this page. */
+  readonly moved?: true
 }
 export type UsageTokensView = {
   readonly input: number
@@ -156,7 +165,7 @@ export type UsageMetricsView = {
   readonly costProvenance?: "recorded" | "current_catalog"
   readonly costCoverage?: UsageCostCoverageView
   readonly usageReportedRequests?: number
-  readonly cacheReadReported?: boolean
+  readonly cacheReadReported?: boolean; readonly cacheWriteReported?: boolean; readonly cacheReportedInput?: number
 }
 export type UsageCostView = UsageCostCoverageView & {
   readonly total?: number
@@ -245,7 +254,7 @@ export type UsageSummaryValueView = {
       readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string }
       readonly requests: number
       readonly tokens: UsageTokensView
-      readonly cacheReadReported?: boolean
+      readonly cacheReadReported?: boolean; readonly cacheWriteReported?: boolean; readonly cacheReportedInput?: number
       readonly cost?: number
       readonly costProvenance?: "recorded" | "current_catalog"
     }[]

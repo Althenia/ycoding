@@ -1,14 +1,13 @@
 import { replaceEqualDeep } from "@tanstack/solid-query"
-import { visibleTranscriptMessages, type RemoteMessageView } from "../projection"
+import { isCompactionRecord, visibleTranscriptMessages, type RemoteMessageView } from "../projection"
 import { mergeGuardrailDecisions, type GuardrailDecisionView } from "../decision-grades"
 
 export type TranscriptRow =
   | { readonly kind: "message"; readonly id: string; readonly message: RemoteMessageView; readonly continued: boolean }
   | { readonly kind: "decision"; readonly id: string; readonly decision: GuardrailDecisionView }
+  | { readonly kind: "gap"; readonly id: string; readonly failed: boolean }
 
-export function rowKey(message: RemoteMessageView): string {
-  return message.kind === "compaction" && message.jobID ? message.jobID : message.id
-}
+export type TranscriptGap = { readonly after: string; readonly failed?: true }
 
 export const noAnswer = "The model finished without writing an answer."
 
@@ -28,11 +27,10 @@ export function unansweredID(messages: readonly RemoteMessageView[], working: bo
   return answered || unsettled ? undefined : last.id
 }
 
-export function transcriptRows(messages: readonly RemoteMessageView[], decisions: readonly GuardrailDecisionView[], previous: readonly TranscriptRow[] = [], working = false): readonly TranscriptRow[] {
+export function transcriptRows(messages: readonly RemoteMessageView[], decisions: readonly GuardrailDecisionView[], previous: readonly TranscriptRow[] = [], working = false, gap?: TranscriptGap): readonly TranscriptRow[] {
   const unanswered = unansweredID(messages, working)
-  const checkpoint = (message: RemoteMessageView) => message.kind === "compaction" && message.status === "completed" || message.kind === "synthetic" && message.metadata?.compactionCheckpoint !== undefined
   const pending = (message: RemoteMessageView) => message.kind === "user" && message.state === "pending" || message.kind === "synthetic" && message.pending === true
-  const first = messages.find((message) => message.kind !== "compaction" && !checkpoint(message) && !pending(message) && "created" in message && message.created !== undefined)
+  const first = messages.find((message) => !isCompactionRecord(message) && !pending(message) && "created" in message && message.created !== undefined)
   const floor = first && "created" in first ? first.created : undefined
   const settlements = floor === undefined ? [] : mergeGuardrailDecisions([], decisions).filter((decision) => decision.reply === "reject" && decision.created >= floor)
   const rows: TranscriptRow[] = []
@@ -44,10 +42,19 @@ export function transcriptRows(messages: readonly RemoteMessageView[], decisions
     }
   }
   const visible = visibleTranscriptMessages(messages)
+  const hole = gap === undefined ? undefined : messages.findIndex((message) => message.id === gap.after)
+  const above = gap === undefined || hole === undefined || hole < 0 ? undefined : new Set(messages.slice(0, hole + 1).map((message) => message.id))
+  let open = above !== undefined
   for (const message of visible.filter((message) => !pending(message))) {
-    if (message.kind !== "compaction") drain("created" in message ? message.created ?? 0 : 0)
+    const at = "created" in message ? message.created ?? 0 : 0
+    if (gap !== undefined && open && !above!.has(message.id)) {
+      open = false
+      rows.push({ kind: "gap", id: `gap:${gap.after}`, failed: gap.failed === true })
+      while (next < settlements.length && settlements[next]!.created <= at) next += 1
+    }
+    drain(at)
     if (message.kind !== "assistant") {
-      rows.push({ kind: "message", id: rowKey(message), message, continued: false })
+      rows.push({ kind: "message", id: message.id, message, continued: false })
       continue
     }
     if (message.parts.length === 0 && message.completed !== undefined && !message.error && message.id !== unanswered) continue
@@ -66,7 +73,7 @@ export function transcriptRows(messages: readonly RemoteMessageView[], decisions
     rows.push({ kind: "message", id: segmentKey(message, start), message: start === 0 ? message : { ...message, parts: message.parts.slice(start) }, continued: false })
   }
   drain(Infinity)
-  for (const message of visible) if (pending(message)) rows.push({ kind: "message", id: rowKey(message), message, continued: false })
+  for (const message of visible) if (pending(message)) rows.push({ kind: "message", id: message.id, message, continued: false })
   if (previous.length === 0) return rows.length === 0 ? previous : rows
   let byID: Map<string, TranscriptRow> | undefined
   const shared = rows.map((row, index) => {

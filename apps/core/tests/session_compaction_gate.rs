@@ -1,22 +1,15 @@
 use ycoding_ai::{llm, route::Route};
 use ycoding_core::session::{
     compaction_gate::{can_reduce, estimated_provider_input_tokens, target_input_tokens},
-    compaction_policy::resolve,
     context_pressure::{
-        Capabilities, Downstream, Level, Usage, Window, calibrated_input_pressure,
-        downstream_budget, estimated_input_tokens, hard_input_cap_tokens, level,
+        Capabilities, Downstream, Usage, Window, calibrated_input_pressure, compaction_due,
+        downstream_budget, estimated_input_tokens, hard_input_cap_tokens,
     },
 };
 use ycoding_schema::{
     DomainDecode, LosslessString, parse_json, provider, schema::DateTimeUtcFromMillis,
     session_message,
 };
-
-fn policy(json: &str) -> ycoding_core::session::compaction_policy::Resolved {
-    resolve(&[
-        ycoding_core::session::compaction_policy::Info::decode(&parse_json(json).unwrap()).unwrap(),
-    ])
-}
 
 fn model(route: Route) -> llm::Model {
     llm::Model {
@@ -99,19 +92,79 @@ fn identified(role: llm::Role, id: Option<&str>, text: &str) -> llm::Message {
 }
 
 #[test]
-fn targets_use_the_consider_threshold_with_a_disabled_fallback() {
-    assert_eq!(target_input_tokens(1000, &resolve(&[])), 700);
-    assert_eq!(
-        target_input_tokens(1000, &policy(r#"{"advisory":false}"#)),
-        700
-    );
-    assert_eq!(
-        target_input_tokens(
-            1000,
-            &policy(r#"{"advisory":{"consider_percent":50,"strongly_advised_percent":80}}"#)
+fn a_tool_result_counts_as_media_only_where_the_request_sends_it_as_media() {
+    let long = "plain words ".repeat(20_000);
+    let answer = |result: llm::ToolResultValue| {
+        vec![
+            llm::Message::assistant(vec![llm::Part::ToolCall(llm::ToolCall {
+                id: "call_1".into(),
+                name: "read".into(),
+                input: parse_json("{}").unwrap(),
+                provider_executed: None,
+                provider_metadata: None,
+            })]),
+            llm::Message::new(
+                llm::Role::Tool,
+                vec![llm::Part::ToolResult(llm::ToolResult {
+                    id: "call_1".into(),
+                    name: "read".into(),
+                    result,
+                    cache: None,
+                    provider_executed: None,
+                    provider_metadata: None,
+                    output: None,
+                })],
+            ),
+        ]
+    };
+    let text = answer(llm::ToolResultValue::Json(
+        parse_json(&format!(
+            r#"{{"type":"file","mime":"application/pdf","data":"{long}"}}"#
+        ))
+        .unwrap(),
+    ));
+    let picture = answer(llm::ToolResultValue::Content(vec![
+        ycoding_schema::llm::ToolContent::File(ycoding_schema::llm::ToolFileContent {
+            uri: format!("data:image/png;base64,{}", "A".repeat(240_000))
+                .as_str()
+                .into(),
+            mime: "image/png".into(),
+            name: None,
+        }),
+    ]));
+    type Lower = fn(&llm::Request) -> Result<ycoding_schema::JsonValue, ycoding_ai::Error>;
+    let routes: [(Route, Lower); 3] = [
+        (Route::openai_chat(), ycoding_ai::openai_chat::lower),
+        (
+            Route::openai_responses(),
+            ycoding_ai::openai_responses::lower,
         ),
-        500
-    );
+        (Route::anthropic(), ycoding_ai::anthropic::lower),
+    ];
+    for (route, lower) in routes {
+        let name = route.id.clone();
+        let mut request = llm::Request::new(model(route));
+        request.messages = text.clone();
+        let sent = ycoding_schema::stringify_json(&lower(&request).unwrap());
+        assert!(sent.contains(&long), "{name} sends the tool's JSON as text");
+        assert!(
+            estimated_provider_input_tokens(&request) >= 60_000,
+            "{name}"
+        );
+        request.messages = picture.clone();
+        let tokens = estimated_provider_input_tokens(&request);
+        assert!((1_600..2_000).contains(&tokens), "{name}: {tokens}");
+    }
+}
+
+#[test]
+fn compaction_starts_at_70_percent_of_the_safe_budget_and_aims_for_40() {
+    for (cap, due, target) in [(1_000, 700, 400), (495_904, 347_133, 198_361), (3, 3, 1)] {
+        assert!(!compaction_due(cap, due - 1), "{cap}");
+        assert!(compaction_due(cap, due), "{cap}");
+        assert_eq!(target_input_tokens(cap), target, "{cap}");
+    }
+    assert!(!compaction_due(i64::MAX, i64::MAX));
 }
 
 #[test]
@@ -193,14 +246,14 @@ fn reduction_counts_the_request_system_prompt_and_tools() {
 }
 
 #[test]
-fn reduction_needs_a_consumed_user_or_a_completed_assistant() {
+fn reduction_removes_earlier_prompts_and_keeps_the_current_one() {
     let history = vec![user("msg_a", None), user("msg_c", Some(6))];
     let messages = vec![
         identified(llm::Role::User, Some("msg_a"), &"a".repeat(400)),
         identified(llm::Role::User, Some("msg_c"), "keep"),
     ];
     let request = request(&messages);
-    assert!(!can_reduce(&request, &history, i64::MAX));
+    assert!(can_reduce(&request, &history, i64::MAX));
     let pending = vec![user("msg_a", None)];
     assert!(!can_reduce(&request, &pending, i64::MAX));
 }
@@ -226,8 +279,7 @@ fn provider_estimates_match_the_pressure_estimator_on_plain_routes() {
 }
 
 #[test]
-fn responses_replay_bytes_do_not_push_300k_input_into_advisory_compaction() {
-    let policy = policy(r#"{"advisory":{"consider_percent":95,"strongly_advised_percent":99}}"#);
+fn responses_replay_bytes_do_not_push_300k_input_into_compaction() {
     let capabilities = Capabilities {
         context_safety_margin_tokens: 4096,
         ..live(1_000_000)
@@ -247,21 +299,13 @@ fn responses_replay_bytes_do_not_push_300k_input_into_advisory_compaction() {
         })]),
     ];
     let estimate = estimated_provider_input_tokens(&request);
-    assert_eq!(
-        level(&capabilities, &policy, estimate),
-        Level::Normal,
-        "{estimate}"
-    );
+    let cap = hard_input_cap_tokens(&capabilities);
+    assert!(!compaction_due(cap, estimate), "{estimate}");
     assert!((300_000..301_000).contains(&estimate));
-    for (reported, expected) in [
-        (949_999, Level::Normal),
-        (950_000, Level::Consider),
-        (990_000, Level::Advised),
-        (995_904, Level::Mandatory),
-    ] {
+    for (reported, expected) in [(697_132, false), (697_133, true)] {
         let pressure =
             calibrated_input_pressure(Window::Request, estimate, Some(reported), Some(estimate));
-        assert_eq!(level(&capabilities, &policy, pressure), expected);
+        assert_eq!(compaction_due(cap, pressure), expected, "{reported}");
     }
 }
 
@@ -465,8 +509,7 @@ fn acp_fresh_conversation_budgets_its_bootstrap_payload_not_an_old_sample() {
 }
 
 #[test]
-fn acp_gate_uses_the_live_window_for_cap_and_advisory_levels() {
-    let policy = policy(r#"{"advisory":{"consider_percent":50,"strongly_advised_percent":70}}"#);
+fn acp_gate_uses_the_live_window_for_the_cap_and_the_trigger() {
     let sample = |size| {
         Some(Downstream::Continued {
             used: 330_000,
@@ -478,11 +521,12 @@ fn acp_gate_uses_the_live_window_for_cap_and_advisory_levels() {
     assert_eq!(pressure, 346_000);
     assert_eq!(smaller.context_window_tokens, 350_000);
     assert_eq!(hard_input_cap_tokens(&smaller), 340_000);
-    assert_eq!(level(&smaller, &policy, pressure), Level::Mandatory);
+    assert!(pressure >= hard_input_cap_tokens(&smaller));
 
     let (_, larger) = downstream_budget(live(500_000), 716_000, sample(900_000));
     assert_eq!(larger.context_window_tokens, 500_000);
-    assert_eq!(level(&larger, &policy, pressure), Level::Consider);
+    assert!(compaction_due(hard_input_cap_tokens(&larger), pressure));
+    assert!(pressure < hard_input_cap_tokens(&larger));
 
     let (pressure, exact) = downstream_budget(
         live(500_000),
@@ -494,8 +538,8 @@ fn acp_gate_uses_the_live_window_for_cap_and_advisory_levels() {
         }),
     );
     assert_eq!(hard_input_cap_tokens(&exact), 336_000);
-    assert_eq!(level(&exact, &policy, pressure), Level::Mandatory);
-    assert_eq!(level(&exact, &policy, pressure - 1), Level::Advised);
+    assert!(pressure >= hard_input_cap_tokens(&exact));
+    assert!(pressure - 1 < hard_input_cap_tokens(&exact));
 }
 
 #[test]
@@ -576,12 +620,8 @@ fn each_antigravity_build_identity_applies_its_own_window_rule_to_the_same_trans
 }
 
 #[test]
-fn an_unknown_window_has_no_input_cap_and_no_pressure_level() {
-    let policy = policy("{}");
-    let unknown = live(0);
-    assert_eq!(hard_input_cap_tokens(&unknown), i64::MAX);
-    assert_eq!(level(&unknown, &policy, 1_000_000), Level::Normal);
-    let tiny = live(1_000);
-    assert_eq!(hard_input_cap_tokens(&tiny), -9_000);
-    assert_eq!(level(&tiny, &policy, 1), Level::Mandatory);
+fn an_unknown_window_has_no_input_cap_and_never_starts_compaction() {
+    assert_eq!(hard_input_cap_tokens(&live(0)), i64::MAX);
+    assert!(!compaction_due(hard_input_cap_tokens(&live(0)), 1_000_000));
+    assert_eq!(hard_input_cap_tokens(&live(1_000)), -9_000);
 }

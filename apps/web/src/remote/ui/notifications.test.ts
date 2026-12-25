@@ -371,3 +371,42 @@ describe("joinActionableNotifications and persisted read state (#70)", () => {
     expect(toast).toContain("onOpenTurn={openTurn}")
   })
 })
+
+describe("a Session waiting elsewhere", () => {
+  const status = (attention: string[], options: { failed?: string[]; lost?: string[] } = {}) => ({
+    attention: new Set(attention), failed: new Set(options.failed ?? []), lost: new Set(options.lost ?? []), since: new Map(attention.map((id) => [id, 1_000])),
+  })
+  const join = (input: Partial<Parameters<typeof joinActionableNotifications>[0]>) => joinActionableNotifications({
+    notices: [], view: undefined, activeDeviceID: "device", sessions: [{ id: "ses_owner", title: "Notice owner" }], now: 5_000, ...input,
+  })
+  const relayed: NotificationItemState = { id: "notice_1", category: "approval-requested", title: "t", body: "b", at: 2_000, sessionID: "ses_owner", synced: true, live: false, resolved: false }
+
+  test("is exactly one unread entry naming that Session when the relay holds no notice for it", () => {
+    const entries = join({ status: status(["ses_owner"]) })
+    expect(entries.map((entry) => [entry.category, entry.sessionID, entry.sessionTitle, entry.at, isNotificationUnread(entry)])).toEqual([["approval-requested", "ses_owner", "Notice owner", 1_000, true]])
+  })
+
+  test("stays exactly one entry when the relay notice is there too", () => {
+    expect(join({ status: status(["ses_owner"]), notices: [relayed] }).map((entry) => entry.id)).toEqual(["notice_1"])
+  })
+
+  test("adds nothing beside a request of the open Session's family", () => {
+    const view = { id: "ses_owner", title: "Notice owner", requests: [{ kind: "permission", id: "per_1", action: "shell", resources: ["echo"], askedAt: 3_000 }] } as unknown as SessionView
+    expect(join({ view, status: status(["ses_owner"]) }).map((entry) => entry.id)).toEqual(["request:per_1"])
+    expect(join({ view: { ...view, id: "ses_child" }, viewParentID: "ses_owner", status: status(["ses_owner"]) }).map((entry) => entry.id)).toEqual(["request:per_1"])
+  })
+
+  test("adds nothing for a failed or lost Session, and nothing once it is answered", () => {
+    expect(join({ status: status(["ses_owner"], { failed: ["ses_owner"] }) })).toEqual([])
+    expect(join({ status: status(["ses_owner"], { lost: ["ses_owner"] }) })).toEqual([])
+    expect(join({ status: status([]) })).toEqual([])
+    expect(join({ status: status([]), notices: [relayed] }).map(isNotificationResolved)).toEqual([true])
+  })
+
+  test("a dismissal is remembered for the Session while it keeps waiting", () => {
+    const [entry] = join({ status: status(["ses_owner"]) })
+    const again = join({ status: status(["ses_owner"]), readKeys: new Set([notificationReadKey(entry!)]) })
+    expect(again.map(isNotificationUnread)).toEqual([false])
+    expect(notificationReadKey(entry!)).toBe("ntc:waiting:ses_owner")
+  })
+})

@@ -63,6 +63,7 @@ pub mod timeline;
 pub mod ui;
 #[cfg(test)]
 mod ui_state_tests;
+mod unsent;
 mod updates;
 pub mod usage;
 mod view;

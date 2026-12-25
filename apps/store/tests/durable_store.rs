@@ -1,3 +1,10 @@
+mod child_output {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/child_output/mod.rs"
+    ));
+}
+
 use std::cmp::Ordering;
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -151,10 +158,11 @@ fn test_065_coupled_domain_commit_at_65536_work_units_is_atomic() {
                 })?;
                 let explicit = 7;
                 let journal = 2 * 4;
-                let transcript = 2 + 2;
+                let transcript = 2 + 1;
+                let captured = 1 + 1;
                 let diagnostic = 1;
                 let collection = 2 + 2;
-                let cost = explicit + journal + transcript + diagnostic + collection;
+                let cost = explicit + journal + transcript + captured + diagnostic + collection;
                 for _ in 0..(65_536_usize - cost).checked_add_signed(delta).unwrap() {
                     tx.get::<session::PendingTable>(&tuple_key(&[KeyPart::String(
                         &"absent".into(),
@@ -2082,15 +2090,17 @@ fn immediate_commit_survives_process_exit_but_uncommitted_changes_do_not() {
             .unwrap()
             .shutdown()
             .unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "process_exit_worker", "--ignored"])
-            .env("YCODING_STORE_CRASH_PATH", root.file())
-            .env(
-                "YCODING_STORE_CRASH_COMMITTED",
-                if committed { "yes" } else { "no" },
-            )
-            .status()
-            .unwrap();
+        let status = child_output::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "process_exit_worker", "--ignored"])
+                .env("YCODING_STORE_CRASH_PATH", root.file())
+                .env(
+                    "YCODING_STORE_CRASH_COMMITTED",
+                    if committed { "yes" } else { "no" },
+                ),
+            None,
+        )
+        .unwrap();
         assert_eq!(status.code(), Some(17));
         let store = Store::open(root.file(), options(), CATALOG).unwrap();
         assert_eq!(
