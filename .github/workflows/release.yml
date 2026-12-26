@@ -5,6 +5,7 @@ on:
     tags:
       - v*
       - web-v*
+      - "!v0.4.3-alpha.1"
   workflow_dispatch:
     inputs:
       version:

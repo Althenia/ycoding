@@ -2880,7 +2880,7 @@ impl Local {
                         Some(digest) => store.provider_accounts(id, digest)?,
                         None => Default::default(),
                     };
-                    let states = if replay_state && project.is_none() {
+                    let states = if replay_state {
                         store.provider_states(id, &provider, &model, &accounts)?
                     } else {
                         Default::default()
@@ -3265,17 +3265,6 @@ impl Local {
                 }
                 prepared.tool_choice = Some(llm::ToolChoice::None);
             }
-            if recovery {
-                let instruction =
-                    unfinished_ending::recovery_instruction(recovery_attempts, recovery_problem);
-                let mut request = if prepared.model.route.protocol.id() == "anthropic-messages" {
-                    llm::Message::system(instruction)
-                } else {
-                    llm::Message::context(instruction)
-                };
-                request.volatile = true;
-                prepared.messages.push(request);
-            }
             prepared.generation.max_tokens = prepared
                 .generation
                 .max_tokens
@@ -3295,6 +3284,17 @@ impl Local {
                     |id| recall_slots.get(id).map(|(selection, _)| selection.after),
                     input_limit,
                 );
+            }
+            if recovery {
+                let instruction =
+                    unfinished_ending::recovery_instruction(recovery_attempts, recovery_problem);
+                let mut request = if prepared.model.route.protocol.id() == "anthropic-messages" {
+                    llm::Message::system(instruction)
+                } else {
+                    llm::Message::context(instruction)
+                };
+                request.volatile = true;
+                prepared.messages.push(request);
             }
             let mut local_skills = std::collections::BTreeSet::new();
             if session.parent_id.is_some() && (!recall_slots.is_empty() || new_recall.is_some()) {

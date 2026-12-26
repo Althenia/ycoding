@@ -292,10 +292,12 @@ fn fold_decoded(
         event.type_.as_str(),
         Some("session.moved.1" | "session.revert.committed.1" | "session.deleted.2")
     ) {
-        ycoding_store::resources::remove_kv(
-            tx,
-            &super::runner::project_context::layout_key(&event.aggregate_id),
-        )?;
+        for key in [
+            super::runner::project_context::layout_key(&event.aggregate_id),
+            super::runner::project_context::released_layout_key(&event.aggregate_id),
+        ] {
+            ycoding_store::resources::remove_kv(tx, &key)?;
+        }
     }
     match event.type_.as_str() {
         Some("session.autonomy.updated.1") => {

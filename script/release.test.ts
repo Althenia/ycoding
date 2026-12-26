@@ -298,7 +298,7 @@ test("one v tag verifies a shared note and publishes one combined GitHub release
   const verify = workflowJob(workflow, "verify-source")
   const tui = workflowJob(workflow, "release-tui")
   expect(workflow).toContain("      - v*")
-  expect(Bun.YAML.parse(workflow)).toHaveProperty("on.push.tags", ["v*", "web-v*"])
+  expect(Bun.YAML.parse(workflow)).toHaveProperty("on.push.tags", ["v*", "web-v*", "!v0.4.3-alpha.1"])
   expect(workflow).not.toContain("      - tui-v*")
   expect(verify).toContain("run: bash script/release-version.sh")
   expect(verify).toContain("bun test --cwd apps/web ./src/content/changelog.test.ts")
@@ -794,7 +794,7 @@ test("one release run gates publication and deployment on its own verification a
     version: { description: expect.any(String), required: false, default: "" },
     target: { description: expect.any(String), required: false, type: "choice", options: ["full", "web"], default: "full" },
   })
-  expect(parsed).toHaveProperty("on.push", { tags: ["v*", "web-v*"] })
+  expect(parsed).toHaveProperty("on.push", { tags: ["v*", "web-v*", "!v0.4.3-alpha.1"] })
   expect(parsed).toHaveProperty("concurrency", { group: "release", "cancel-in-progress": false })
   expect(parsed).toHaveProperty("permissions", { contents: "read" })
   const jobs = workflow.split("\njobs:\n")[1]!.split(/(?:^|\n)  ([\w-]+):\n/).slice(1)

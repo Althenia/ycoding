@@ -22,6 +22,54 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.4.3-alpha.1",
+    date: "2026-12-26",
+    title: "Pre-release: prompt cache in Projects",
+    tags: ["Fixed"],
+    changes: [
+      {
+        tag: "Fixed",
+        text: "In a Project, a Master, supervisor or member took Project information it had already sent out of its place, or removed it, when something changed. Everything after that place then missed the provider's prompt cache. What was sent now stays where it was, and a change is added after it.",
+      },
+      {
+        tag: "Fixed",
+        text: "In a Project, with a provider that doesn't store the model's reasoning, such as Codex, earlier reasoning was left out of a step that carried Project information. It is now sent the same way every step.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: Only Sessions that belong to a Project are affected by this repair. Outside a Project, the prompt cache behaves as in 0.4.6.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: How much quota this saves is not measured.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: The first step of a Project Session after you install or go back can miss the cache once.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: The known problems of 0.4.6 remain.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: No real provider account or paid request was used. The cache results come from a simulated provider and compare what YCoding sends from one step to the next; a provider's own cache hits were not measured.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: The Claude Agent and Antigravity ACP routes build their own requests, so what they send could not be checked.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: The Codex reasoning repair has no test of its own that fails on 0.4.6.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: The Mac app window was not opened, and the terminal, Mac and Web pages were not gone through; their source is that of 0.4.6.",
+      },
+    ],
+  },
+  {
     version: "0.4.6",
     date: "2026-12-24",
     title: "Pre-release: starting after a very large message, ChatGPT connectors and config update",
