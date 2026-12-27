@@ -189,6 +189,54 @@ test.each([
   expect(result.said).toContain(message)
 })
 
+const browserInstall = `
+import subprocess, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+version, mismatch = sys.argv[2:]
+sys.argv = ["journey.py", "browser"]
+import journey
+
+def command(args, **options):
+    if args == ["sh"]:
+        assert options["input"] == "mounted installer"
+        print("installer selection:", options["env"].get("YCODING_VERSION", "stable"))
+        return subprocess.CompletedProcess(args, 0, "", "")
+    if args in (["ycoding", "--version"], ["ycoding-runtime", "--version"]):
+        actual = "0.4.8" if args[0] == mismatch else version
+        name = "ycoding-tui" if args[0] == "ycoding" else "ycoding-runtime"
+        return subprocess.CompletedProcess(args, 0, f"{name} {actual}", "")
+    assert args == ["ycoding", "service", "start"], args
+    print("service requested")
+    sys.exit(0)
+
+with patch.object(journey, "forward"), patch.object(Path, "read_text", return_value="mounted installer"), patch.object(subprocess, "run", command):
+    try:
+        journey.browser()
+    except AssertionError as error:
+        print(error)
+        sys.exit(1)
+`
+
+test.each([
+  ["0.4.3-alpha.2", "0.4.3-alpha.2", "none"],
+  ["0.4.3-alpha.3", "0.4.3-alpha.3", "none"],
+  ["0.4.7", "stable", "none"],
+  ["0.4.3-alpha.3", "0.4.3-alpha.3", "ycoding"],
+  ["0.4.3-alpha.3", "0.4.3-alpha.3", "ycoding-runtime"],
+] as const)("the browser journey for %s uses %s selection before starting the service (mismatch: %s)", (version, selection, mismatch) => {
+  const result = Bun.spawnSync(["python3", "-B", "-c", browserInstall, import.meta.dir, version, mismatch], {
+    env: { PATH: process.env.PATH, BUILD_VERSION: version, RELAY_PORT: "3000", YCODING_VERSION: "0.4.8" },
+    stdout: "pipe", stderr: "pipe", timeout: 30_000,
+  })
+  const output = result.stdout.toString()
+  expect(output).toContain(`installer selection: ${selection}\n`)
+  expect(output.includes("service requested")).toBe(mismatch === "none")
+  if (mismatch !== "none") expect(output).toContain(`${mismatch} does not match ${version}`)
+  expect(result.exitCode, result.stderr.toString()).toBe(mismatch === "none" ? 0 : 1)
+})
+
 const secret = "planted-secret-7f3a"
 
 test.each([

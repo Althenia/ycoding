@@ -63,6 +63,15 @@ def install(script=INSTALLER, expect=0, **extra):
     return run("sh", expect=expect, env={**ENV, **extra}, stdin=script.read_text(), cwd=HOME, timeout=600)
 
 
+def install_from_mirror():
+    if VERSION in {"0.4.3-alpha.2", "0.4.3-alpha.3"}:
+        install(YCODING_VERSION=VERSION)
+    else:
+        install()
+    assert run("ycoding", "--version") == f"ycoding-tui {VERSION}", f"ycoding does not match {VERSION}"
+    assert run("ycoding-runtime", "--version") == f"ycoding-runtime {VERSION}", f"ycoding-runtime does not match {VERSION}"
+
+
 def api(operation, session=None, body=None, request=None):
     args = ["ycoding", "api", operation]
     if session:
@@ -268,7 +277,7 @@ def browser():
     port = int(os.environ["RELAY_PORT"])
     origin = f"http://127.0.0.1:{port}"
     forward(port)
-    install()
+    install_from_mirror()
     run("ycoding", "service", "start")
     session = turn("Say hello.")[0]
     enrolled = run("ycoding", "remote", "enroll", os.environ["ENROLLMENT_ID"], "--relay", origin, stdin=os.environ["ENROLLMENT_CODE"] + "\n")
@@ -314,12 +323,7 @@ def main():
     assert not (BIN / "ycoding").exists()
     passed("an older version is refused and the first Linux version is named")
 
-    if VERSION in {"0.4.3-alpha.2", "0.4.3-alpha.3"}:
-        install(YCODING_VERSION=VERSION)
-    else:
-        install()
-    assert run("ycoding", "--version") == f"ycoding-tui {VERSION}"
-    assert run("ycoding-runtime", "--version") == f"ycoding-runtime {VERSION}"
+    install_from_mirror()
     assert os.access(BIN / "ycoding-chrome-host", os.X_OK)
     assert json.loads(HOST_MANIFEST.read_text())["path"] == str(BIN / "ycoding-chrome-host")
     assert list((HOME / ".ycoding").rglob("manifest.json")), "no Chrome extension was installed"
