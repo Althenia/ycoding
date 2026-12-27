@@ -520,6 +520,69 @@ exit 0
     expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
   })
 
+  test.each([5, 6, 7, 8, 9, 10, 11, 12, 13])("an interrupted alpha update at move %d guards its store but can finish", async (move) => {
+    const f = await desktopFixture("0.4.7")
+    const first = await f.invoke([])
+    expect(first.exitCode, first.stderr).toBe(0)
+    await installedAs(f.install, "0.4.3-alpha.3")
+    await killAfterMoves(f)
+    const cut = await f.invoke([], { KILL_AFTER: String(move) })
+    expect(cut.exitCode).not.toBe(0)
+    const requests = await releaseRequests(f)
+    const before = (await readdir(f.install)).sort()
+    const denied = await f.invoke([], { YCODING_VERSION: "0.4.6" })
+    expect(denied.stderr).toContain("ycoding 0.4.3-alpha.3 cannot go back to 0.4.6")
+    expect(denied.exitCode).toBe(1)
+    expect(await releaseRequests(f)).toEqual(requests)
+    expect((await readdir(f.install)).sort()).toEqual(before)
+    const retry = await f.invoke([])
+    expect(retry.exitCode, retry.stderr).toBe(0)
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript("0.4.7"))
+    expect(await Bun.file(path.join(f.desktop, "Contents/Info.plist")).exists()).toBe(true)
+  }, 60_000)
+
+  test.each(["0.4.2", "0.4.6"])("an interrupted alpha reinstall refuses %s despite a higher backup", async (target) => {
+    const f = await desktopFixture(target)
+    await mkdir(f.install, { recursive: true })
+    const receipt = (version: string) => `${version} ${digest(prior)} ${digest(prior)}\n`
+    const staged = path.join(f.install, ".ycoding-native-receipt.New123")
+    await writeFile(staged, receipt("0.4.3-alpha.3"))
+    await writeFile(path.join(f.install, ".ycoding-native-receipt-backup.Old123"), receipt("0.4.6"))
+    await writeExecutable(path.join(f.install, "ycoding-runtime"), prior)
+    const denied = await f.invoke([])
+    expect(denied.exitCode, denied.stdout + denied.stderr).toBe(1)
+    expect(denied.stderr).toContain(`ycoding 0.4.3-alpha.3 cannot go back to ${target}`)
+    expect(await releaseRequests(f)).toEqual([])
+    expect(await readFile(staged, "utf8")).toBe(receipt("0.4.3-alpha.3"))
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(prior)
+  })
+
+  test("legacy migration cannot hide the alpha owner of an interrupted install", async () => {
+    const f = await setup({ version: "0.4.6" })
+    await installedAs(path.join(f.home, ".local/bin"), "0.4.6")
+    const install = path.join(f.home, ".ycoding/bin")
+    await mkdir(install, { recursive: true })
+    const alpha = `0.4.3-alpha.3 ${digest(prior)} ${digest(prior)}\n`
+    await writeFile(path.join(install, ".ycoding-native-receipt-backup.Old123"), alpha)
+    await writeFile(path.join(install, ".ycoding-native-receipt.New123"), `0.4.7 ${digest(nativeExecutable)} ${digest(runtimeExecutable)}\n`)
+    const denied = await runInstaller(f)
+    expect(denied.stderr).toContain("ycoding 0.4.3-alpha.3 cannot go back to 0.4.6")
+    expect(await releaseRequests(f)).toEqual([])
+    expect(await readFile(path.join(install, ".ycoding-native-receipt-backup.Old123"), "utf8")).toBe(alpha)
+  })
+
+  test("a committed 0.4.7 with an unrelated alpha backup can still roll back to 0.4.6", async () => {
+    const f = await desktopFixture("0.4.6")
+    await installedAs(f.install, "0.4.7")
+    const backup = path.join(f.install, ".ycoding-native-receipt-backup.Old123")
+    const receipt = `0.4.3-alpha.3 ${digest(prior)} ${digest(prior)}\n`
+    await writeFile(backup, receipt)
+    const result = await f.invoke(["--cli-only"])
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await readFile(backup, "utf8")).toBe(receipt)
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript("0.4.6"))
+  })
+
   test("an older release is refused when it is not named or the data cannot go back to it", async () => {
     const cases = [
       { installed: "0.4.7", selected: "0.4.6", named: false },

@@ -5,9 +5,7 @@ on:
     tags:
       - v*
       - web-v*
-      - '!v0.4.3-alpha.2'
-      - '!v0.4.3-alpha.3'
-      - '!v0.4.7'
+      - '!v*-alpha.*'
   workflow_dispatch:
     inputs:
       version:

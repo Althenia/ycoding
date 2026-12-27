@@ -521,7 +521,8 @@ interrupted_native_install() {
   done
   installed_version=
   reached=
-  for recorded in $(printf '%s\n' "$records" | awk '{ print $1 }'); do
+  recovery_versions=$(printf '%s\n' "$records" | awk '{ print $1 }')
+  for recorded in $recovery_versions; do
     printf '%s\n' "$recorded" | valid_version || return 1
     if [ "$check" = true ] && [ "$recorded" = "$version" ]; then
       reached=$recorded
@@ -530,6 +531,7 @@ interrupted_native_install() {
     fi
   done
   installed_version=${installed_version:-$reached}
+  data_versions=$recovery_versions
 }
 
 stable_rust_version() {
@@ -1091,6 +1093,7 @@ chrome_host_required=false
 if layout_at_least "$version" 14; then runtime_required=true; fi
 if layout_at_least "$version" 15; then chrome_host_required=true; fi
 recognized_native=false
+data_versions=
 interrupted_install=false
 managed_runtime=false
 migrating_legacy_install=false
@@ -1098,9 +1101,17 @@ cleaning_legacy_install=false
 if installed_native_in "$install_dir"; then
   recognized_native=true
   if layout_at_least "$installed_version" 14; then managed_runtime=true; fi
+  data_versions=$installed_version
+elif interrupted_native_install; then
+  recognized_native=true
+  interrupted_install=true
+  if [ -f "$install_dir/ycoding-runtime" ]; then managed_runtime=true; fi
+fi
+if [ "$recognized_native" = true ]; then
   current_version=$installed_version
   if ! same_directory "$legacy_install_dir" "$install_dir" && installed_native_in "$legacy_install_dir"; then
     if [ "$pinned" = true ] && [ "$check" = false ]; then reject_downgrade "$installed_version"; fi
+    data_versions="$data_versions $installed_version"
     cleaning_legacy_install=true
   fi
   installed_version=$current_version
@@ -1108,11 +1119,7 @@ elif [ ! -e "$install_dir/ycoding" ] && [ ! -L "$install_dir/ycoding" ] && insta
   recognized_native=true
   migrating_legacy_install=true
   cleaning_legacy_install=true
-elif interrupted_native_install; then
-  recognized_native=true
-  interrupted_install=true
-  if [ -f "$install_dir/ycoding-runtime" ]; then managed_runtime=true; fi
-  current_version=$installed_version
+  data_versions=$installed_version
 fi
 # `ycoding update` runs this embedded installer with --check to compare the verified
 # installed release with the selected one before it installs anything.
@@ -1127,13 +1134,15 @@ fi
 is_linux_alpha() {
   [ "$1" = 0.4.3-alpha.2 ] || [ "$1" = 0.4.3-alpha.3 ]
 }
-if [ "$recognized_native" = true ] && is_linux_alpha "$installed_version"; then
+for owner in $data_versions; do
+  is_linux_alpha "${owner%%+*}" || continue
   case "${version%%+*}" in
-    0.4.3 | 0.4.4 | 0.4.5 | 0.4.6) fail "ycoding $installed_version cannot go back to $version; it cannot read the newer data." ;;
+    0.4.3 | 0.4.4 | 0.4.5 | 0.4.6) ;;
+    *) newer_than_selected "$owner" || continue ;;
   esac
-fi
+  fail "ycoding $owner cannot go back to $version; it cannot read the newer data."
+done
 if [ "$recognized_native" = true ] && newer_than_selected "$installed_version"; then
-  ! is_linux_alpha "$installed_version" || fail "ycoding $installed_version cannot go back to $version; it cannot read the newer data."
   [ -n "${YCODING_VERSION:-}" ] ||
     fail "ycoding $installed_version is newer than the latest release $version. To install an older version, name it with YCODING_VERSION."
   case "${installed_version%%[-+]*} $version" in

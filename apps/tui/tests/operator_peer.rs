@@ -1886,6 +1886,38 @@ fn update_brings_a_stale_desktop_to_the_installed_release() {
 }
 
 #[test]
+fn update_refuses_an_incompatible_retry_before_downloading_after_an_alpha_interruption() {
+    let install = Install::new("0.4.7");
+    let directory = install.dir();
+    std::fs::rename(
+        directory.join(".ycoding-native-release"),
+        directory.join(".ycoding-native-receipt.New123"),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join(".ycoding-native-receipt-backup.Old123"),
+        format!(
+            "0.4.3-alpha.3 {} {}\n",
+            sha256(b"previous CLI"),
+            sha256(b"previous runtime")
+        ),
+    )
+    .unwrap();
+    let before = install.snapshot();
+    let output = install.update(&["--version", "0.4.6", "--force"]);
+    let stderr = text(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("ycoding 0.4.3-alpha.3 cannot go back to 0.4.6"),
+        "{stderr}"
+    );
+    assert!(install.requests().is_empty());
+    assert!(install.log().is_empty());
+    assert_eq!(install.snapshot(), before);
+    install.assert_no_recorded_install();
+}
+
+#[test]
 fn update_finishes_the_interrupted_desktop_swap_in_either_direction() {
     if !pinned_signing() {
         return;

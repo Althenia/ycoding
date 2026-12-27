@@ -22,7 +22,7 @@ const jobStep = (job: string, name: string) => {
   expect(steps, `${job}: ${name}`).toHaveLength(1)
   return steps[0]!
 }
-const localReleaseTags = ["v*", "web-v*", "!v0.4.3-alpha.2", "!v0.4.3-alpha.3", "!v0.4.7"]
+const localReleaseTags = ["v*", "web-v*", "!v*-alpha.*"]
 const fullSuites = ["types", "web", "cli", "tui-project", "tui-runtime"]
 const webOptIn = "needs.release-tui.outputs.web-deploy == 'true'"
 const targetIs = (target: string) => `needs.release-target.outputs.target == '${target}'`
@@ -801,17 +801,19 @@ test("local release tags and the main branch push do not invoke another workflow
 })
 
 test.each([
-  ["v0.4.3-alpha.1", true],
+  ["v0.4.3-alpha.1", false],
   ["v0.4.3", true],
   ["v0.4.4", true],
   ["v0.4.5", true],
   ["v0.4.6", true],
   ["v0.4.3-alpha.2", false],
-  ["v0.4.3-alpha.20", true],
+  ["v0.4.3-alpha.20", false],
   ["v0.4.3-alpha.3", false],
-  ["v0.4.3-alpha.30", true],
+  ["v0.4.3-alpha.30", false],
+  ["v1.2.0-alpha.4", false],
+  ["v1.2.0-beta.4", true],
   ["web-v0.4.3-alpha.3", true],
-  ["v0.4.7", false],
+  ["v0.4.7", true],
   ["web-v0.4.3-alpha.2", true],
   ["v0.4.8", true],
   ["v0.4.70", true],
