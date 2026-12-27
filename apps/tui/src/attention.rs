@@ -142,10 +142,7 @@ impl Sessions {
                     *delivered = effect(Effect::Notify(body.clone()));
                 }
                 if settings["sound"] != false {
-                    effect(Effect::Sound(
-                        "default",
-                        settings["volume"].as_f64().unwrap_or(0.4).clamp(0.0, 1.0),
-                    ));
+                    effect(cue(settings, "default"));
                 }
             }
         }
@@ -156,7 +153,6 @@ impl Sessions {
 pub(crate) struct State {
     session: String,
     pub(crate) location: Value,
-    pub(crate) child: bool,
     pub(crate) masters: Option<Vec<String>>,
     pub(crate) quiet: Vec<(String, &'static str)>,
     requests: BTreeMap<(String, String), Request>,
@@ -468,7 +464,12 @@ impl State {
             && external_allowed(settings, self.masters.as_deref(), &self.session, "failure")
             && !self.quieted("failure")
         {
-            dispatch(settings, event, focused, effect);
+            let status = if event["data"]["error"]["message"] == "Session interrupted" {
+                "Session interrupted"
+            } else {
+                "Session failed"
+            };
+            deliver(settings, session, focused, "error", status, effect);
         }
     }
 
@@ -479,7 +480,7 @@ impl State {
         snapshot: &Value,
         settings: &Value,
         focused: bool,
-        mut effect: impl FnMut(Effect) -> bool,
+        effect: impl FnMut(Effect) -> bool,
     ) {
         if generation != self.generation || self.terminal {
             return;
@@ -530,18 +531,14 @@ impl State {
         {
             return;
         }
-        if settings["enabled"] == false {
-            return;
-        }
-        if settings["notifications"] != false && !focused {
-            effect(Effect::Notify(message.into()));
-        }
-        if settings["sound"] != false {
-            effect(Effect::Sound(
-                sound,
-                settings["volume"].as_f64().unwrap_or(0.4).clamp(0.0, 1.0),
-            ));
-        }
+        deliver(
+            settings,
+            &snapshot["session"],
+            focused,
+            sound,
+            message,
+            effect,
+        );
     }
 
     pub(crate) fn checks(&mut self) -> Vec<(String, String, Value, u64)> {
@@ -585,13 +582,13 @@ impl State {
     pub(crate) fn confirm(
         &mut self,
         session: &str,
-        check: (&str, &str, &Value, u64),
-        pending: bool,
+        check: (&str, &str, u64),
+        pending: Option<&Value>,
         settings: &Value,
         focused: bool,
         mut effect: impl FnMut(Effect) -> bool,
     ) {
-        let (category, id, event, serial) = check;
+        let (category, id, serial) = check;
         let key = (category.to_owned(), id.to_owned());
         if self.session != session
             || self
@@ -601,10 +598,14 @@ impl State {
         {
             return;
         }
-        if pending {
+        if let Some(owner) = pending {
             let request = self.requests.get_mut(&key).expect("request exists");
             request.checking = false;
-            if settings["enabled"] == false {
+            let global = request.event["data"]["form"]["sessionID"] == "global";
+            if !global && owner["id"] != session {
+                return;
+            }
+            if !alert_enabled(settings, "question") {
                 if request.available_at != self.availability {
                     request.checking = true;
                     request.available_at = self.availability;
@@ -623,16 +624,17 @@ impl State {
                 "guardrail" => ("permission", "Guardrail approval needed"),
                 _ => ("permission", "Permission needs input"),
             };
-            let child = self.child && event["data"]["form"]["sessionID"] != "global";
+            let child = !global && owner["parentID"].is_string();
             request.notified = !child
                 && settings["notifications"] != false
                 && !focused
-                && effect(Effect::Notify(message.into()));
-            if settings["sound"] != false && !request.sound_delivered {
-                request.sound_delivered = effect(Effect::Sound(
-                    sound,
-                    settings["volume"].as_f64().unwrap_or(0.4).clamp(0.0, 1.0),
+                && effect(notification(
+                    settings,
+                    if global { &Value::Null } else { owner },
+                    message,
                 ));
+            if settings["sound"] != false && !request.sound_delivered {
+                request.sound_delivered = effect(cue(settings, sound));
             }
             if child {
                 request.notified = request.sound_delivered;
@@ -653,6 +655,62 @@ impl State {
     }
 }
 
+fn alert_enabled(settings: &Value, sound: &str) -> bool {
+    let key = match sound {
+        "error" => "task_failed",
+        "done" | "subagent_done" => "task_complete",
+        _ => "needs_input",
+    };
+    settings["enabled"] != false && settings[key] != false
+}
+
+fn notification(settings: &Value, owner: &Value, status: &str) -> Effect {
+    if settings["show_session_title"] == true
+        && owner["time"]["removed"].is_null()
+        && let Some(title) = owner["title"].as_str()
+        && !title.trim().is_empty()
+        && !crate::terminal_text::needs_escape(title)
+    {
+        return Effect::Notify(format!("{} · {status}", title.trim()));
+    }
+    Effect::Notify(status.into())
+}
+
+fn cue(settings: &Value, sound: &'static str) -> Effect {
+    use ycoding_client::voice_device::{Cue, CueKind};
+    let volume = settings["volume"].as_f64().unwrap_or(0.4).clamp(0.0, 1.0);
+    let selected = match settings["cue"].as_str() {
+        Some("glass") => Cue::Glass,
+        Some("felt") => Cue::Felt,
+        _ => return Effect::Sound(sound, volume),
+    };
+    let kind = match sound {
+        "done" | "subagent_done" => CueKind::Done,
+        "error" => CueKind::Pause,
+        _ => CueKind::Listen,
+    };
+    Effect::Cue(selected, kind, volume)
+}
+
+fn deliver(
+    settings: &Value,
+    owner: &Value,
+    focused: bool,
+    sound: &'static str,
+    message: &str,
+    mut effect: impl FnMut(Effect) -> bool,
+) {
+    if !alert_enabled(settings, sound) {
+        return;
+    }
+    if settings["notifications"] != false && !focused {
+        effect(notification(settings, owner, message));
+    }
+    if settings["sound"] != false {
+        effect(cue(settings, sound));
+    }
+}
+
 pub(crate) fn dispatch(
     settings: &Value,
     event: &Value,
@@ -668,10 +726,7 @@ pub(crate) fn dispatch(
             effect(Effect::Notify(body.to_owned()));
         }
         if settings["enabled"] != false && settings["sound"] != false {
-            effect(Effect::Sound(
-                "default",
-                settings["volume"].as_f64().unwrap_or(0.4).clamp(0.0, 1.0),
-            ));
+            effect(cue(settings, "default"));
         }
         return;
     }
@@ -687,24 +742,13 @@ pub(crate) fn dispatch(
         Some("permission.asked") => ("permission", "Permission needs input"),
         Some("guardrail.asked") => ("permission", "Guardrail approval needed"),
         Some("session.execution.succeeded") => ("done", "Session done"),
-        Some("session.execution.failed") => (
-            "error",
-            event["data"]["error"]["message"]
-                .as_str()
-                .unwrap_or("Session failed"),
-        ),
+        Some("session.execution.failed") => ("error", "Session failed"),
         Some("session.task.updated") if event["data"]["change"]["type"] == "completed" => {
             ("subagent_done", "Subagent done")
         }
         _ => return,
     };
-    if settings["notifications"] != false && !focused {
-        effect(Effect::Notify(message.to_owned()));
-    }
-    if settings["sound"] != false {
-        let volume = settings["volume"].as_f64().unwrap_or(0.4).clamp(0.0, 1.0);
-        effect(Effect::Sound(sound, volume));
-    }
+    deliver(settings, &Value::Null, focused, sound, message, effect);
 }
 
 #[derive(Default)]
@@ -923,6 +967,192 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn per_event_switches_mute_only_the_selected_category_and_never_hide_in_app_requests() {
+        for (off, event, enabled) in [
+            ("needs_input", "question.asked", false),
+            ("needs_input", "permission.asked", false),
+            ("needs_input", "guardrail.asked", false),
+            ("needs_input", "form.created", false),
+            ("needs_input", "session.execution.succeeded", true),
+            ("task_complete", "session.execution.succeeded", false),
+            ("task_complete", "session.task.updated", false),
+            ("task_complete", "session.execution.failed", true),
+            ("task_failed", "session.execution.failed", false),
+            ("task_failed", "permission.asked", true),
+            ("task_failed", "provider.quota.pace", true),
+        ] {
+            let mut effects = Vec::new();
+            dispatch(
+                &json!({(off):false}),
+                &json!({"type":event,"data":{"body":"Quota","change":{"type":"completed"}}}),
+                false,
+                |e| {
+                    effects.push(e);
+                    true
+                },
+            );
+            assert_eq!(
+                effects.len(),
+                if enabled { 2 } else { 0 },
+                "{off}: {event} {effects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn confirmed_input_uses_current_preferences_and_the_matching_title_once() {
+        let mut state = State::default();
+        let asked = json!({"type":"question.asked","data":{"sessionID":"s1","id":"q"}});
+        state.event("s1", &json!({}), &asked, false, |_| true);
+        let mut effects = Vec::new();
+        confirm(
+            &mut state,
+            "s1",
+            &json!({"needs_input":false}),
+            &mut effects,
+        );
+        assert!(effects.is_empty());
+        let settings = json!({"show_session_title":true,"cue":"felt","volume":0.21});
+        state.available();
+        let owner = json!({"id":"s1","title":"Planning"});
+        for _ in 0..2 {
+            for (kind, id, _, serial) in state.checks() {
+                state.confirm(
+                    "s1",
+                    (&kind, &id, serial),
+                    Some(&owner),
+                    &settings,
+                    false,
+                    |e| {
+                        effects.push(e);
+                        true
+                    },
+                );
+            }
+            state.event("s1", &settings, &asked, false, |_| true);
+        }
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Notify("Planning · Question needs input".into()),
+                Effect::Cue(
+                    ycoding_client::voice_device::Cue::Felt,
+                    ycoding_client::voice_device::CueKind::Listen,
+                    0.21
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn notification_content_never_forwards_errors_or_unverified_titles() {
+        let event = json!({"type":"session.execution.failed","data":{"sessionID":"s1","error":{"message":"private error"}}});
+        for (detail, session, expected) in [
+            (
+                false,
+                json!({"id":"s1","title":"Planning"}),
+                Some("Session failed"),
+            ),
+            (
+                true,
+                json!({"id":"s1","title":"Planning"}),
+                Some("Planning · Session failed"),
+            ),
+            (true, json!({"id":"s1","title":" "}), Some("Session failed")),
+            (
+                true,
+                json!({"id":"s1","title":"unsafe\u{1b}"}),
+                Some("Session failed"),
+            ),
+            (
+                true,
+                json!({"id":"s1","title":"Gone","time":{"removed":1}}),
+                Some("Session failed"),
+            ),
+            (true, json!({"id":"s2","title":"Wrong session"}), None),
+        ] {
+            let settings = json!({"show_session_title":detail,"cue":"glass"});
+            let mut state = State::default();
+            state.event("s1", &settings, &event, false, |_| true);
+            let (generation, failure) = state.failure().unwrap();
+            let mut effects = Vec::new();
+            state.confirm_failure(generation, &failure, &session, &settings, false, |e| {
+                effects.push(e);
+                true
+            });
+            let wanted = expected
+                .map(|text| {
+                    vec![
+                        Effect::Notify(text.into()),
+                        Effect::Cue(
+                            ycoding_client::voice_device::Cue::Glass,
+                            ycoding_client::voice_device::CueKind::Pause,
+                            0.4,
+                        ),
+                    ]
+                })
+                .unwrap_or_default();
+            assert_eq!(effects, wanted);
+            state.confirm_failure(
+                generation,
+                &failure,
+                &session,
+                &json!({"task_failed":false}),
+                false,
+                |_| panic!("muted failure alerted"),
+            );
+        }
+    }
+
+    #[test]
+    fn completed_work_and_stopped_goals_respect_separate_choices_after_settlement() {
+        for (goal, settings, message) in [
+            ("completed", json!({"task_complete":false}), None),
+            ("stopped", json!({"task_failed":false}), None),
+            (
+                "completed",
+                json!({"task_failed":false,"show_session_title":true,"cue":"glass"}),
+                Some("Plan · Session done"),
+            ),
+            (
+                "stopped",
+                json!({"task_complete":false,"cue":"felt"}),
+                Some("Goal stopped"),
+            ),
+        ] {
+            let mut state = State::default();
+            state.event(
+                "s1",
+                &settings,
+                &json!({"type":"session.execution.succeeded","data":{"sessionID":"s1"}}),
+                false,
+                |_| true,
+            );
+            let (generation, completed) = state.settlement().unwrap();
+            let snapshot = json!({"session":{"id":"s1","title":"Plan"},"initial":{"goal":{"status":"active"}},"final":{"goal":{"status":goal}},"subagents":{"summary":{"active":0}},"shells":[]});
+            let mut effects = Vec::new();
+            for _ in 0..2 {
+                state.finish(generation, completed, &snapshot, &settings, false, |e| {
+                    effects.push(e);
+                    true
+                });
+            }
+            let expected = message
+                .map(|text| {
+                    use ycoding_client::voice_device::{Cue, CueKind};
+                    let (cue, kind) = if goal == "completed" {
+                        (Cue::Glass, CueKind::Done)
+                    } else {
+                        (Cue::Felt, CueKind::Pause)
+                    };
+                    vec![Effect::Notify(text.into()), Effect::Cue(cue, kind, 0.4)]
+                })
+                .unwrap_or_default();
+            assert_eq!(effects, expected);
+        }
+    }
+
+    #[test]
     fn sessions_keep_independent_request_episodes() {
         let mut state = Sessions::default();
         let settings = json!({"enabled":true,"notifications":true,"sound":true});
@@ -1048,11 +1278,11 @@ mod tests {
     }
 
     fn confirm(state: &mut State, session: &str, settings: &Value, effects: &mut Vec<Effect>) {
-        for (category, id, event, serial) in state.checks() {
+        for (category, id, _, serial) in state.checks() {
             state.confirm(
                 session,
-                (&category, &id, &event, serial),
-                true,
+                (&category, &id, serial),
+                Some(&json!({"id":session})),
                 settings,
                 false,
                 |effect| {
@@ -1200,7 +1430,7 @@ mod tests {
             vec![
                 Effect::Notify("Question needs input".into()),
                 Effect::Sound("question", 0.3),
-                Effect::Notify("failed".into()),
+                Effect::Notify("Session failed".into()),
                 Effect::Sound("error", 0.3)
             ]
         );
@@ -1367,8 +1597,8 @@ mod tests {
         });
         state.confirm(
             "s1",
-            (&old.0, &old.1, &old.2, old.3),
-            true,
+            (&old.0, &old.1, old.3),
+            Some(&json!({"id":"s1"})),
             &settings,
             false,
             |effect| {
@@ -1392,8 +1622,8 @@ mod tests {
         let check = state.checks().pop().unwrap();
         state.confirm(
             "s1",
-            (&check.0, &check.1, &check.2, check.3),
-            true,
+            (&check.0, &check.1, check.3),
+            Some(&json!({"id":"s1"})),
             &settings,
             true,
             |effect| {
@@ -1408,8 +1638,8 @@ mod tests {
         let check = state.checks().pop().unwrap();
         state.confirm(
             "s1",
-            (&check.0, &check.1, &check.2, check.3),
-            true,
+            (&check.0, &check.1, check.3),
+            Some(&json!({"id":"s1"})),
             &settings,
             false,
             |effect| {
@@ -1429,17 +1659,25 @@ mod tests {
     #[test]
     fn child_request_plays_sound_without_notification() {
         let settings = json!({"enabled":true,"notifications":true,"sound":true});
-        let mut state = State {
-            child: true,
-            ..State::default()
-        };
+        let mut state = State::default();
         let mut effects = Vec::new();
         let event = json!({"type":"question.asked","data":{"sessionID":"s1","id":"q"}});
         state.event("s1", &settings, &event, false, |effect| {
             effects.push(effect);
             true
         });
-        confirm(&mut state, "s1", &settings, &mut effects);
+        let (kind, id, _, serial) = state.checks().pop().unwrap();
+        state.confirm(
+            "s1",
+            (&kind, &id, serial),
+            Some(&json!({"id":"s1","parentID":"root"})),
+            &settings,
+            false,
+            |effect| {
+                effects.push(effect);
+                true
+            },
+        );
         assert_eq!(effects, vec![Effect::Sound("question", 0.4)]);
     }
 

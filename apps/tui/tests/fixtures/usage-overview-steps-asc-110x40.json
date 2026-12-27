@@ -13,6 +13,7 @@
      "asOf": 1790000000000,
      "revision": "rev-1",
      "summary": {
+      "cacheWriteReported": true,
       "logical": 1234,
       "physical": 1301,
       "helpers": 9,
@@ -31,6 +32,7 @@
       },
       "models": [
        {
+        "cacheWriteReported": true,
         "model": {
          "id": "claude-opus-4-1",
          "providerID": "anthropic",
@@ -52,6 +54,7 @@
         "costProvenance": "recorded"
        },
        {
+        "cacheWriteReported": true,
         "model": {
          "id": "gpt-5.6",
          "providerID": "openai"
@@ -71,6 +74,7 @@
         "costProvenance": "current_catalog"
        },
        {
+        "cacheWriteReported": true,
         "model": {
          "id": "qwen3-coder",
          "providerID": "ollama"

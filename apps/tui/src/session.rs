@@ -31,12 +31,14 @@ mod member_execution;
 mod tool_pages;
 
 struct JoinSet<T> {
+    recovery: wire::Recovery,
     tasks: FuturesUnordered<compio::runtime::JoinHandle<Result<T, Aborted>>>,
 }
 
 impl<T: 'static> JoinSet<T> {
     fn new() -> Self {
         Self {
+            recovery: wire::Recovery::default(),
             tasks: FuturesUnordered::new(),
         }
     }
@@ -52,6 +54,14 @@ impl<T: 'static> JoinSet<T> {
         let (future, handle) = abortable(future);
         self.tasks.push(compio::runtime::spawn(future));
         handle
+    }
+
+    fn spawn_read(&mut self, read: impl Future<Output = T> + 'static) -> AbortHandle {
+        let recovery = self.recovery.clone();
+        self.spawn(async move {
+            recovery.wait().await;
+            read.await
+        })
     }
 
     fn spawn_blocking<F>(&mut self, f: F) -> AbortHandle
@@ -185,6 +195,7 @@ pub(crate) struct App {
     pub notice: String,
     pub danger: bool,
     list_retry: wire::Backoff,
+    pub(crate) sessions_loaded: bool,
     pub(crate) session_list_error: Option<String>,
     pub(crate) catalog_asked: bool,
     autonomy_defaults_asked: bool,
@@ -313,7 +324,7 @@ pub(crate) struct App {
     autonomy_writes: BTreeMap<Identity, AutonomyFence>,
     read_autonomy_defaults: bool,
     saved: BTreeMap<String, Editor>,
-    saved_composers: BTreeMap<String, (crate::composer::State, crate::sheet::View)>,
+    saved_composers: BTreeMap<String, (crate::composer::State, crate::sheet::View, bool)>,
     saved_previews: BTreeMap<String, Value>,
     views: Views,
     selection: Selection,
@@ -1160,7 +1171,7 @@ impl Discovery {
             *state = DiscoveryState::Reading;
             let client = client.clone();
             let location = location.clone();
-            jobs.spawn(async move {
+            jobs.spawn_read(async move {
                 let result = wire::read(
                     &client,
                     operation,
@@ -1272,11 +1283,12 @@ struct Chrome {
     default: Option<Value>,
 }
 
-async fn chrome(client: &Client, location: &Location) -> Chrome {
+async fn chrome(client: &Client, location: &Location, recovery: &wire::Recovery) -> Chrome {
     let list = |operation: &'static str| {
         let client = client.clone();
         let location = location.clone();
         async move {
+            recovery.wait().await;
             wire::read(
                 &client,
                 operation,
@@ -1290,7 +1302,7 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
     let (branch, agents, catalog, default) = futures_util::join!(
         list("vcs.branch"),
         list("agent.list"),
-        crate::model::refresh_provider_catalog(client, location),
+        crate::model::catalog_reads(client, location, recovery),
         list("model.default"),
     );
     let items = |value: Option<Value>| {
@@ -1305,11 +1317,19 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
     }
 }
 
-async fn accounting(client: &Client, session_gen: u64, id: String, revision: u64) -> Reply {
+async fn accounting(
+    client: &Client,
+    session_gen: u64,
+    id: String,
+    revision: u64,
+    own: bool,
+    recovery: &wire::Recovery,
+) -> Reply {
     let read = |operation: &'static str, query: Option<Value>| {
         let client = client.clone();
         let id = id.clone();
         async move {
+            recovery.wait().await;
             let mut input = json!({"params":{"sessionID":id}});
             if let Some(query) = query {
                 input["query"] = query;
@@ -1321,7 +1341,13 @@ async fn accounting(client: &Client, session_gen: u64, id: String, revision: u64
         }
     };
     let (diagnostics, usage, tree) = futures_util::join!(
-        read("session.diagnostics", None),
+        async {
+            if own {
+                read("session.diagnostics", None).await
+            } else {
+                None
+            }
+        },
         read("session.usage", Some(json!({"scope":"session"}))),
         read("session.usage", Some(json!({"scope":"subtree"})))
     );
@@ -1581,6 +1607,7 @@ const STILL_SENDING: &str = "Still sending your choice…";
 const STILL_OPEN: &str = "The request is still open. Choose again to send your choice.";
 const PACE: Duration = Duration::from_secs(1);
 const CHANGED_FILES_PACE: Duration = Duration::from_secs(5);
+const BACKGROUND_TASK_PACE: Duration = Duration::from_secs(5);
 const SHELL_CHANGES: usize = 256;
 
 #[derive(Clone, Copy)]
@@ -1594,6 +1621,7 @@ enum Paced {
     Changes,
     Accounting,
     Tasks,
+    BackgroundTasks,
     Operations,
     Swarm,
     Usage,
@@ -1703,6 +1731,7 @@ enum Action {
     Undo(crate::undo::Op),
     Switch(String),
     List,
+    SideSessions,
     Models,
     Autonomy,
     Terminals,
@@ -3004,6 +3033,7 @@ impl App {
             notice: "Connecting".into(),
             danger: false,
             list_retry: Default::default(),
+            sessions_loaded: false,
             session_list_error: None,
             catalog_asked: false,
             autonomy_defaults_asked: false,
@@ -3511,6 +3541,7 @@ impl App {
         match result {
             Ok(items) => {
                 self.list_retry.succeeded();
+                self.sessions_loaded = true;
                 self.session_list_error = None;
                 crate::switcher::reload(self, items);
             }
@@ -3728,7 +3759,7 @@ impl App {
             self.park_view(previous);
         }
         let saved = self.saved_composers.remove(&id);
-        let (composer, view) = saved.unwrap_or_default();
+        let (composer, view, classic) = saved.unwrap_or_default();
         self.composer = composer;
         if let Some((page, cache)) = warm_composer {
             crate::composer::seed_warm(&mut self.composer, page, cache);
@@ -3738,6 +3769,7 @@ impl App {
             self.draft = draft;
         }
         self.reset();
+        self.sheets.classic = classic;
         self.sheets.view = if created || conversation {
             crate::sheet::View::Focus
         } else {
@@ -3776,6 +3808,9 @@ impl App {
         self.voice.load_preferences(&self.location.directory);
         self.branch = None;
         self.list.clear();
+        self.sessions_loaded = false;
+        self.session_list_error = None;
+        self.side_meetings = None;
         self.catalog = crate::target::Catalog::default();
         self.agents.clear();
         self.models.clear();
@@ -3820,7 +3855,11 @@ impl App {
     fn park_view(&mut self, id: String) {
         self.saved_composers.insert(
             id.clone(),
-            (std::mem::take(&mut self.composer), self.sheets.view),
+            (
+                std::mem::take(&mut self.composer),
+                self.sheets.view,
+                self.sheets.classic,
+            ),
         );
         if wire::field(&self.transcript.info, "id") != Some(id.as_str()) {
             return;
@@ -3881,11 +3920,15 @@ impl App {
 
     fn project_event(&mut self, event: &Value) -> ProjectReads {
         let kind = wire::field(event, "type").unwrap_or_default();
-        if kind == "session.task.updated"
-            && let Some(parent) = wire::field(&event["data"], "parentID")
-            && crate::composer::parent(self).as_deref() == Some(parent)
-        {
-            self.composer.dirty = true;
+        if kind == "session.task.updated" {
+            if let Modal::Operations(page) = &mut self.modal {
+                page.mark();
+            }
+            if let Some(parent) = wire::field(&event["data"], "parentID")
+                && crate::composer::parent(self).as_deref() == Some(parent)
+            {
+                self.composer.dirty = true;
+            }
         }
         if kind == "coordination.subagent.request.blocked" {
             if self.rail_blockers.remember(event)
@@ -4158,11 +4201,30 @@ impl App {
     }
 
     fn due_shells(&mut self, now: Instant) -> Option<(String, u64)> {
-        if !self.fresh {
+        let id = self.id.as_ref()?;
+        if !self.fresh
+            && !(self.online
+                && wire::field(&self.transcript.info, "id") == Some(id.as_str())
+                && self.session_sync_error.is_none())
+        {
             return None;
         }
-        let id = self.id.clone()?;
-        self.shell_sync.due(now).map(|generation| (id, generation))
+        self.shell_sync
+            .due(now)
+            .map(|generation| (id.clone(), generation))
+    }
+
+    pub(crate) fn confirm_shell_stop(&mut self, owner: &str, id: &str) {
+        if self
+            .shells
+            .iter()
+            .any(|shell| shell.owner == owner && shell.id == id && shell.status() == "running")
+        {
+            self.shell_sync.mark();
+            if let Modal::Operations(page) = &mut self.modal {
+                page.mark();
+            }
+        }
     }
 
     fn settle_shells(&mut self, generation: u64, result: io::Result<shell::Listing>, now: Instant) {
@@ -4232,6 +4294,7 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        self.shell_sync.invalidate();
         if let Modal::Operations(page) = &mut self.modal {
             page.disconnected();
         }
@@ -4439,7 +4502,13 @@ impl App {
                 Action::Switch(id)
             }
             crate::operations::Outcome::Send(crate::operations::Request::Run(_)) if !writable => {
-                page.refuse();
+                page.refuse(if !self.online {
+                    "Offline"
+                } else if !self.fresh {
+                    "Synchronizing; retry when the Session is ready"
+                } else {
+                    "Another change is in progress; retry when it finishes"
+                });
                 Action::None
             }
             crate::operations::Outcome::Send(request) => Action::Operations(request),
@@ -4470,6 +4539,21 @@ impl App {
                 self.office_selected = Some(id.clone());
                 self.modal = Modal::Swarm(page);
                 return Action::Switch(id);
+            }
+            crate::swarm::Outcome::Output(id) => {
+                self.modal = Modal::Swarm(page);
+                let action = self.compose(crate::composer::Next::Output(id));
+                if let Modal::ShellOutput { shell, .. } = &self.modal {
+                    self.office_selected = Some(shell.owner.clone());
+                }
+                return action;
+            }
+            crate::swarm::Outcome::Stop(kind, id, owner) => {
+                let mut tasks = crate::operations::Page::open(crate::operations::View::Tasks);
+                tasks.confirm_stop(&self.operations, kind, &id, &owner);
+                self.office_selected = page.selected_id().map(str::to_owned);
+                self.modal = Modal::Operations(Box::new(tasks));
+                return Action::None;
             }
             crate::swarm::Outcome::Processes => {
                 self.modal = Modal::Operations(Box::new(crate::operations::Page::open(
@@ -5983,6 +6067,12 @@ impl App {
                     return Action::None;
                 }
                 if up { Key::Up } else { Key::Down }
+            }
+            Key::Click { row, col } if matches!(self.modal, Modal::Operations(_)) => {
+                match crate::atelier::page_row(row, dimensions, 0) {
+                    Some(row) => Key::Click { row, col },
+                    None => return Action::None,
+                }
             }
             Key::Click { row, col } if matches!(self.modal, Modal::Projects(_)) => {
                 match crate::atelier::page_row(row, dimensions, crate::projects::PAGE_SKIP) {
@@ -8446,7 +8536,11 @@ impl App {
             Command::Shells => {
                 self.modal = Modal::Shells(0);
                 self.shell_serial += 1;
-                self.shell_notice = "Loading shell data…".into();
+                self.shell_notice = if self.shells.is_empty() {
+                    "Loading shell data…".into()
+                } else {
+                    String::new()
+                };
                 Action::Shells
             }
             Command::Changes => {
@@ -9183,6 +9277,9 @@ impl App {
                     crate::answer::open_scenario(self, row);
                     Action::None
                 }
+                Some(crate::sheet::Saved::Document(file)) => {
+                    crate::files::open_document(self, file).map_or(Action::None, Action::Files)
+                }
                 Some(crate::sheet::Saved::File { .. }) => self.run(Command::Diff),
                 None => Action::None,
             },
@@ -9415,7 +9512,16 @@ impl App {
                     return None;
                 }
                 let spots = view::hotspots(self, size);
-                let intent = crate::atelier::at(&spots, *row, *col)?.clone();
+                let intent = crate::atelier::at(&spots, *row, *col);
+                if (matches!(pressed, Some(crate::atelier::Intent::RemoveSession(_)))
+                    || self.pointer.is_some()
+                        && matches!(intent, Some(crate::atelier::Intent::RemoveSession(_))))
+                    && pressed.as_ref() != intent
+                {
+                    self.pointer = None;
+                    return Some(Action::None);
+                }
+                let intent = intent?.clone();
                 pressed
                     .is_none_or(|pressed| pressed == intent)
                     .then(|| self.perform_intent(intent, size))
@@ -9439,7 +9545,7 @@ impl App {
 
     fn side_reads(&mut self) -> Action {
         if self.rail.tab == crate::rail::side::Tab::Sessions {
-            return Action::Service(vec![crate::controls::side_meetings(self)]);
+            return Action::SideSessions;
         }
         if self.rail.tab != crate::rail::side::Tab::Usage {
             return Action::None;
@@ -9677,6 +9783,19 @@ impl App {
                 self.open_event(&message);
                 Action::None
             }
+            Intent::Document(index, file) => {
+                self.sheets.composing = false;
+                self.sheets.column = 2;
+                self.sheets.focus = Some(Sheet::Saved(index));
+                crate::files::open_document(self, &file).map_or(Action::None, Action::Files)
+            }
+            Intent::Scenario(index, row) => {
+                self.sheets.composing = false;
+                self.sheets.column = 2;
+                self.sheets.focus = Some(Sheet::Saved(index));
+                crate::answer::open_scenario(self, &row);
+                Action::None
+            }
             Intent::Gate(id, label) => self.gate_decide(&id, &label, size),
             Intent::Run(command) => self.run(command),
             Intent::Classic => {
@@ -9711,7 +9830,21 @@ impl App {
             Intent::Older if self.transcript.before.is_some() && !self.paging => Action::Older,
             Intent::Older => Action::None,
             Intent::Switch(id) => Action::Switch(id),
+            Intent::Office => {
+                self.open_office();
+                Action::None
+            }
+            Intent::RemoveSession(id) => {
+                crate::switcher::remove_from_side(self, id);
+                Action::None
+            }
             Intent::Prefill(text) => {
+                if self.id.is_some() {
+                    if !self.draft.text().is_empty() || !self.draft.images().is_empty() {
+                        return Action::None;
+                    }
+                    self.sheets.composing = self.sheets.view != crate::sheet::View::Focus;
+                }
                 self.home_focus = None;
                 self.draft.clear();
                 self.draft.insert(&text);
@@ -9988,6 +10121,21 @@ impl App {
             let step = if has("board_right") { 1 } else { 2 };
             self.sheets.column = (self.sheets.column + step) % 3;
             return Some(Action::None);
+        }
+        if let Some(index) = crate::sheet_view::pages::saved_selection(self, board) {
+            use crate::sheet::Key::Saved;
+            if has("board_open") {
+                return Some(self.open_sheet(Some(Saved(index)), board));
+            }
+            if has("board_up") || has("board_down") {
+                let next = if has("board_up") {
+                    index.saturating_sub(1)
+                } else {
+                    (index + 1).min(board.saved.len() - 1)
+                };
+                self.sheets.focus = Some(Saved(next));
+                return Some(Action::None);
+            }
         }
         let last = board.units.len().checked_sub(1)?;
         let current = if timeline {
@@ -10754,12 +10902,19 @@ impl App {
         self.transcript.sample_execution(controls.running);
         self.reconcile_receipt(true);
         self.fresh = true;
+        if self.shell_coverage == shell::Coverage::Unread
+            || self
+                .uncertain
+                .iter()
+                .any(|key| matches!(key, Identity::KillShell(..)))
+        {
+            self.shell_sync.mark();
+        }
         self.forget_unconfirmed_stops();
         if self.notice == "Synchronizing Session" || self.notice.starts_with("Connection lost") {
             self.status("Connected", false);
         }
         crate::composer::invalidate(self);
-        self.shell_sync.invalidate();
     }
 
     fn establish_decisions(&mut self, kind: decision::Kind, decisions: Vec<decision::Pending>) {
@@ -11410,13 +11565,14 @@ pub(crate) async fn run(
                 continue;
             }
         };
+        let recovery = wire::Recovery::new(connected_once);
         let requested = app.location.clone();
         let exact = app.id.clone();
         let latest = app.selection == Selection::Latest;
         let mut opened = while_waiting(
             &mut terminal,
             &mut app,
-            open(&client, requested.clone(), exact.clone(), latest),
+            open(&client, requested.clone(), exact.clone(), latest, &recovery),
         )
         .await;
         let mut refused = None;
@@ -11430,7 +11586,7 @@ pub(crate) async fn run(
             opened = while_waiting(
                 &mut terminal,
                 &mut app,
-                open(&client, requested, None, false),
+                open(&client, requested, None, false, &recovery),
             )
             .await;
         }
@@ -11478,6 +11634,9 @@ pub(crate) async fn run(
             }
         }
         app.apply_launch_view();
+        if let (Some(id), Some(info)) = (app.id.as_deref(), preview.as_ref()) {
+            app.shell_sync.observe_root(id, info);
+        }
         if app.id.is_some() && !app.transcript.info.is_object() {
             app.session_preview = preview;
         }
@@ -11508,7 +11667,7 @@ pub(crate) async fn run(
         if let Some(refused) = refused {
             app.status(refused, true);
         }
-        let flow = connected(&mut terminal, &mut app, &client, feed).await;
+        let flow = connected(&mut terminal, &mut app, &client, feed, recovery).await;
         if matches!(&flow, Ok(Flow::Lost(_))) {
             app.voice.disconnect();
         } else {
@@ -11618,7 +11777,7 @@ fn read_autonomy(
     asked: bool,
 ) {
     let client = client.clone();
-    jobs.spawn(async move {
+    jobs.spawn_read(async move {
         let read = wire::read(
             &client,
             "session.autonomy.get",
@@ -11632,6 +11791,37 @@ fn read_autonomy(
     });
 }
 
+fn read_session_list(state: &mut LiveState, jobs: &mut JoinSet<Reply>, client: &Client, app: &App) {
+    if state.listing {
+        return;
+    }
+    state.listing = true;
+    let location_gen = state.location_gen;
+    let client = client.clone();
+    let location = app.location.clone();
+    jobs.spawn_read(async move {
+        let read = sessions(&client, &location, None);
+        Reply::List(location_gen, wire::logged("session.list", read).await)
+    });
+}
+
+fn read_side_sessions(
+    state: &mut LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    app: &mut App,
+) {
+    read_session_list(state, jobs, client, app);
+    if !matches!(app.side_meetings, Some((_, None))) {
+        let request = crate::controls::side_meetings(app);
+        let client = client.clone();
+        let location = app.location.clone();
+        jobs.spawn_read(async move {
+            Reply::Service(crate::services::perform(&client, &location, request).await)
+        });
+    }
+}
+
 fn refresh_switcher(
     state: &mut LiveState,
     jobs: &mut JoinSet<Reply>,
@@ -11639,15 +11829,8 @@ fn refresh_switcher(
     app: &mut App,
     reload: bool,
 ) {
-    if reload && !state.listing {
-        state.listing = true;
-        let location_gen = state.location_gen;
-        let client = client.clone();
-        let location = app.location.clone();
-        jobs.spawn(async move {
-            let read = sessions(&client, &location, None);
-            Reply::List(location_gen, wire::logged("session.list", read).await)
-        });
+    if reload {
+        read_session_list(state, jobs, client, app);
     }
     for op in crate::switcher::follow(app) {
         if op == crate::switcher::Op::Activity {
@@ -11658,16 +11841,34 @@ fn refresh_switcher(
             state.activity_reading = true;
             crate::switcher::begin_activity(app);
         }
-        let location_gen = state.location_gen;
-        let client = client.clone();
-        let location = app.location.clone();
-        let known = crate::switcher::known_roots(app);
-        jobs.spawn(async move {
-            Reply::Switcher(
-                location_gen,
-                crate::switcher::perform(&client, &location, op, known).await,
-            )
-        });
+        read_switcher(state, jobs, client, app, op);
+    }
+}
+
+fn read_switcher(
+    state: &LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    app: &mut App,
+    op: crate::switcher::Op,
+) {
+    let location_gen = state.location_gen;
+    let client = client.clone();
+    let location = app.location.clone();
+    let search = matches!(op, crate::switcher::Op::Search { .. });
+    let known = if search {
+        Vec::new()
+    } else {
+        crate::switcher::known_roots(app)
+    };
+    let read = jobs.spawn_read(async move {
+        Reply::Switcher(
+            location_gen,
+            crate::switcher::perform(&client, &location, op, known).await,
+        )
+    });
+    if search {
+        app.switcher.reading_search(read);
     }
 }
 
@@ -11989,15 +12190,19 @@ async fn open(
     location: Location,
     mut id: Option<String>,
     latest: bool,
+    recovery: &wire::Recovery,
 ) -> io::Result<(Location, Option<String>, Option<Value>, EventFeed)> {
     let (location, mut preview) = if let Some(id) = id.as_deref() {
+        recovery.wait().await;
         let (location, session) = resolve_session_location(client, id).await?;
         (location, Some(session))
     } else {
         (location, None)
     };
+    recovery.wait().await;
     let backend = resolve_location(client, &location).await?;
     if latest {
+        recovery.wait().await;
         let selected = sessions(client, &backend, None)
             .await?
             .into_iter()
@@ -12165,15 +12370,26 @@ async fn after_snapshot<T>(
     read.await
 }
 
-async fn session_controls(client: &Client, id: &str) -> io::Result<SessionControls> {
+async fn session_controls(
+    client: &Client,
+    id: &str,
+    recovery: &wire::Recovery,
+) -> io::Result<SessionControls> {
     let (pending, running) = futures_util::try_join!(
-        wire::read(
-            client,
-            "session.pending.list",
-            Scope::Session(id.into()),
-            json!({"params":{"sessionID":id}})
-        ),
-        wire::read(client, "session.active", Scope::Machine, json!({})),
+        async {
+            recovery.wait().await;
+            wire::read(
+                client,
+                "session.pending.list",
+                Scope::Session(id.into()),
+                json!({"params":{"sessionID":id}}),
+            )
+            .await
+        },
+        async {
+            recovery.wait().await;
+            wire::read(client, "session.active", Scope::Machine, json!({})).await
+        },
     )?;
     let pending = crate::transcript::decode_pending_list(&pending)?;
     let running = running["data"]
@@ -12464,18 +12680,25 @@ fn begin_session_creation(
 }
 
 fn server_settlement(mutation: &Mutation, type_name: &str, value: &Value) -> Settlement {
+    if *mutation == Mutation::SwitchModel {
+        return wire::field(value, "message")
+            .filter(|message| !message.trim().is_empty())
+            .map_or(Settlement::Unknown, |message| {
+                Settlement::Rejected(terminal::safe(message))
+            });
+    }
     let prompt = matches!(mutation, Mutation::Admitted | Mutation::Woken);
-    if ((prompt || *mutation == Mutation::SwitchModel)
-        && (type_name == "ycoding.v5.ServiceUnavailableError" || value["kind"] == "unavailable"))
-        || (prompt
-            && matches!(
+    if (prompt
+        && (value["kind"] == "unavailable"
+            || matches!(
                 type_name,
-                "ycoding.v5.SessionBusyError" | "ycoding.v5.UnknownError"
-            ))
+                "ycoding.v5.ServiceUnavailableError"
+                    | "ycoding.v5.SessionBusyError"
+                    | "ycoding.v5.UnknownError"
+            )))
         || (matches!(
             mutation,
-            Mutation::SwitchModel
-                | Mutation::Control(Identity::Autonomy(..) | Identity::AutonomyDefault(..), _)
+            Mutation::Control(Identity::Autonomy(..) | Identity::AutonomyDefault(..), _)
         ) && matches!(
             type_name,
             "ycoding.v5.UnknownError" | "ycoding.v5.ServiceUnavailableError"
@@ -12850,11 +13073,33 @@ impl SyncRetry {
 struct AccountingRead {
     dirty: bool,
     active: bool,
+    own: bool,
+    last: Option<Instant>,
 }
 
 impl AccountingRead {
     fn published(&mut self, current: Option<&str>, notice: Option<&str>) {
+        self.own |= current.is_some() && current == notice;
         self.dirty |= current.is_some() && (notice.is_none() || notice == current);
+    }
+
+    fn due(&mut self, pace: &mut Pace, now: Instant) -> bool {
+        if self.active || !self.dirty {
+            return false;
+        }
+        let interval = if self.own {
+            PACE
+        } else {
+            Duration::from_secs(10)
+        };
+        if let Some(last) = self.last {
+            pace.next[Paced::Accounting as usize] = Some(last + interval);
+        }
+        if !pace.ready(Paced::Accounting as usize, now) {
+            return false;
+        }
+        self.last = Some(now);
+        self.start()
     }
 
     fn start(&mut self) -> bool {
@@ -12862,6 +13107,7 @@ impl AccountingRead {
             return false;
         }
         self.dirty = false;
+        self.own = false;
         self.active = true;
         true
     }
@@ -12892,6 +13138,7 @@ struct LiveState {
     bound_location: Location,
     frontend_specs: VecDeque<String>,
     needs_sync: bool,
+    needs_baseline: bool,
     sync_serial: u64,
     sync: Option<SessionSync>,
     sync_retry: SyncRetry,
@@ -12912,6 +13159,7 @@ struct LiveState {
     needs_mcp: bool,
     reading_mcp: bool,
     needs_capabilities: bool,
+    needs_diagnostics: bool,
     reading_capabilities: bool,
     swarm_read: u64,
     project_reads: u64,
@@ -13127,6 +13375,7 @@ fn settle_session_sync(app: &mut App, state: &mut LiveState) -> SyncSettle {
         }
         None => {
             app.transcript.reset_execution_observation();
+            state.needs_baseline = true;
             state.needs_sync = true;
         }
     }
@@ -13177,7 +13426,7 @@ fn next_frontend_manifest(
         return;
     };
     let (client, location, cache) = (client.clone(), location.clone(), cache.to_owned());
-    jobs.spawn(async move {
+    jobs.spawn_read(async move {
         let manifest = load_frontend_manifest(&client, &location, &cache, &spec).await;
         Reply::FrontendManifest(location_gen, location, manifest)
     });
@@ -13213,7 +13462,7 @@ fn on_location_changed(
     state.reading_chrome = false;
     state.needs_mcp = true;
     state.reading_mcp = false;
-    state.needs_capabilities = true;
+    state.invalidate_capabilities();
     state.reading_capabilities = false;
     state.needs_forms = true;
     state.reading_forms = false;
@@ -13247,11 +13496,11 @@ fn start_history_reads(
     let session_gen = state.session_gen;
     let (ahead, session) = (client.clone(), id.clone());
     let client = client.clone();
-    state.history_reads.0.push(jobs.spawn(async move {
+    state.history_reads.0.push(jobs.spawn_read(async move {
         let rows = crate::recall::newest_rows(&ahead, &session).await;
         Reply::RecallNewest(session_gen, session, rows)
     }));
-    state.history_reads.0.push(jobs.spawn(async move {
+    state.history_reads.0.push(jobs.spawn_read(async move {
         let recall = crate::recall::load(&client, &id).await;
         Reply::Recall(session_gen, id, recall)
     }));
@@ -13276,6 +13525,7 @@ fn on_session_switched(
     app.scenarios_read = None;
     state.accounting = AccountingRead::default();
     state.pace = Pace::default();
+    state.needs_baseline = true;
     state.needs_sync = app.id.is_some();
     app.fresh = app.id.is_none();
     app.status(
@@ -13319,10 +13569,14 @@ fn on_session_covered(
         state.sync_retry.reset();
         state.buffered = Backlog::default();
         state.needs_sync = true;
+        state.needs_baseline = true;
         for (_, read) in &mut state.decision_reads {
             read.invalidate();
         }
         state.changes_dirty = true;
+        if jobs.recovery.active() {
+            read_shells(app, jobs, client, Instant::now(), false);
+        }
         start_history_reads(app, state, jobs, client);
     } else if app.decision_draft.as_ref().is_some_and(|draft| {
         draft.request.identity.owner_session() == Some(id)
@@ -13484,6 +13738,8 @@ async fn apply_transition(
             state.sync = None;
             state.sync_retry.reset();
             state.buffered = Backlog::default();
+            state.needs_baseline = true;
+            app.shell_sync.invalidate();
             state.needs_sync = app.id.is_some();
             state.decision_reads = decision::Kind::ALL.map(|kind| (kind, DecisionRead::default()));
             state.pace = Pace::default();
@@ -13506,6 +13762,11 @@ async fn apply_transition(
 }
 
 impl LiveState {
+    fn invalidate_capabilities(&mut self) {
+        self.needs_capabilities = true;
+        self.needs_diagnostics = true;
+    }
+
     fn initial(app: &App) -> Self {
         Self {
             session_gen: 0,
@@ -13514,6 +13775,7 @@ impl LiveState {
             bound_location: app.location.clone(),
             frontend_specs: VecDeque::from(app.settings.frontend_manifest_specs()),
             needs_sync: app.id.is_some(),
+            needs_baseline: true,
             sync_serial: 0,
             sync: None,
             sync_retry: SyncRetry::default(),
@@ -13534,6 +13796,7 @@ impl LiveState {
             needs_mcp: true,
             reading_mcp: false,
             needs_capabilities: true,
+            needs_diagnostics: false,
             reading_capabilities: false,
             swarm_read: 0,
             project_reads: 0,
@@ -13598,9 +13861,9 @@ fn first_shell_change(app: &mut App, command: Option<(String, String)>) -> bool 
     true
 }
 
-fn shell_notice(app: &mut App, notice: &Value) {
+fn shell_notice(app: &mut App, notice: &Value) -> bool {
     let Some(id) = wire::field(notice, "request_id") else {
-        return;
+        return false;
     };
     let root = view_root(app);
     let family = root.is_some() && root.as_deref() == wire::field(notice, "root_session_id");
@@ -13610,7 +13873,7 @@ fn shell_notice(app: &mut App, notice: &Value) {
     match strip_event_version(wire::field(notice, "event_type").unwrap_or_default()) {
         "shell.created" if family => {
             let (Some(owner), Some(command)) = (wire::field(notice, "session_id"), detail) else {
-                return;
+                return false;
             };
             let label = if root.as_deref() == Some(owner) {
                 "Main chat".into()
@@ -13636,21 +13899,31 @@ fn shell_notice(app: &mut App, notice: &Value) {
             let shell = shell::Shell {
                 id: id.into(),
                 owner: owner.into(),
-                session: "Release plan".into(),
+                session: wire::field(notice, "title")
+                    .unwrap_or("Untitled Session")
+                    .into(),
                 label,
                 location: None,
                 info,
             };
             app.shell_sync.started(&mut app.shells, shell);
-        }
-        "shell.exited" if family || shown => {
-            if let Some(status) = detail {
-                app.shell_sync.ended(&mut app.shells, id, status, at);
+            if !app.shells.is_empty() && app.shell_coverage == shell::Coverage::Unread {
+                app.shell_coverage = shell::Coverage::Partial;
+            }
+            if app.shell_notice == "Loading shell data…" && !app.shells.is_empty() {
+                app.shell_notice.clear();
             }
         }
+        "shell.exited" if family || shown => {
+            let Some(status) = detail else {
+                return false;
+            };
+            app.shell_sync.ended(&mut app.shells, id, status, at);
+        }
         "shell.deleted" if family || shown => app.shell_sync.deleted(&mut app.shells, id),
-        _ => {}
+        _ => return false,
     }
+    true
 }
 
 fn index_record(app: &mut App, state: &mut LiveState, raw: Value) -> Result<bool, &'static str> {
@@ -13659,9 +13932,9 @@ fn index_record(app: &mut App, state: &mut LiveState, raw: Value) -> Result<bool
     }
     let descendant_attention =
         is_index_notice(&raw) && descendant_attention(&raw, app.id.as_deref());
-    if is_index_notice(&raw) && wire::field(&raw, "kind") == Some("INDEX_NOTICE_SHELL_CHANGED") {
-        shell_notice(app, &raw);
-    }
+    let shell_changed = is_index_notice(&raw)
+        && wire::field(&raw, "kind") == Some("INDEX_NOTICE_SHELL_CHANGED")
+        && shell_notice(app, &raw);
     let (event, notice_kind, notice_session, notice_root, notice_command) = if is_index_notice(&raw)
     {
         let owned = |name| wire::field(&raw, name).map(str::to_owned);
@@ -13676,9 +13949,31 @@ fn index_record(app: &mut App, state: &mut LiveState, raw: Value) -> Result<bool
     } else {
         (raw, None, None, None, None)
     };
+    if notice_kind.as_deref() == Some("INDEX_NOTICE_TASK")
+        && let Some(parent) = wire::field(&event["data"], "parentID")
+        && crate::composer::parent(app).as_deref() == Some(parent)
+        && wire::field(&event["data"]["change"], "type")
+            .is_some_and(|name| name.starts_with("question_"))
+    {
+        state.pace.next[Paced::BackgroundTasks as usize] = None;
+        if app.id.as_deref() == Some(parent)
+            && let Some((_, read)) = state
+                .decision_reads
+                .iter_mut()
+                .find(|(kind, _)| *kind == decision::Kind::ChildQuestion)
+        {
+            read.invalidate();
+        }
+    }
     if descendant_attention {
+        let name = wire::field(&event, "type").unwrap_or_default();
+        let source = match name {
+            "guardrail.decided" => None,
+            name if name.starts_with("session.guardrail.") => Some(decision::Kind::Guardrail),
+            _ => decision::Kind::for_event(name),
+        };
         for (kind, read) in &mut state.decision_reads {
-            if matches!(kind, decision::Kind::Permission | decision::Kind::Guardrail) {
+            if Some(*kind) == source {
                 read.invalidate();
             }
         }
@@ -13698,13 +13993,12 @@ fn index_record(app: &mut App, state: &mut LiveState, raw: Value) -> Result<bool
     }
     state.switcher_due |= crate::switcher::observe(app, &event);
     let reads = app.project_event(&event);
-    if matches!(
-        notice_kind.as_deref(),
-        Some("INDEX_NOTICE_CHROME_INVALIDATED" | "INDEX_NOTICE_PROJECT_INVALIDATED")
-    ) || matches!(
-        wire::field(&event, "type"),
-        Some("vcs.branch.updated" | "agent.updated" | "command.updated" | "skill.updated")
-    ) {
+    if notice_kind.as_deref() == Some("INDEX_NOTICE_PROJECT_INVALIDATED")
+        || matches!(
+            wire::field(&event, "type"),
+            Some("vcs.branch.updated" | "agent.updated" | "command.updated" | "skill.updated")
+        )
+    {
         state.needs_chrome = true;
         app.discovery.invalidate();
     }
@@ -13722,7 +14016,7 @@ fn index_record(app: &mut App, state: &mut LiveState, raw: Value) -> Result<bool
             Some("config.updated" | "integration.updated" | "integration.connection.updated")
         )
     {
-        state.needs_capabilities = true;
+        state.invalidate_capabilities();
     }
     if notice_kind.as_deref() == Some("INDEX_NOTICE_SHELL_CHANGED") {
         if first_shell_change(app, notice_command) {
@@ -13730,7 +14024,16 @@ fn index_record(app: &mut App, state: &mut LiveState, raw: Value) -> Result<bool
                 .zip(view_root(app))
                 .is_none_or(|(notice, view)| notice == view)
             {
-                app.shell_sync.mark();
+                if shell_changed
+                    && matches!(
+                        app.shell_coverage,
+                        shell::Coverage::Complete | shell::Coverage::History
+                    )
+                {
+                    app.shell_sync.confirm_later(Instant::now());
+                } else {
+                    app.shell_sync.mark();
+                }
             }
             if let Modal::Operations(page) = &mut app.modal {
                 page.mark();
@@ -13763,7 +14066,7 @@ fn index_record(app: &mut App, state: &mut LiveState, raw: Value) -> Result<bool
         state.project_reads = state.project_reads.wrapping_add(1);
         state.project_read_due = true;
     }
-    Ok(coalesce)
+    Ok(coalesce || shell_changed)
 }
 
 fn session_work(app: &mut App, state: &mut LiveState, event: &Value) {
@@ -13802,9 +14105,9 @@ fn read_changes(
         if app.changes.is_empty() {
             app.changes_status = "Loading captured changes".into();
         }
-        jobs.spawn(
-            async move { Reply::Changes(session_gen, captured_changes(&client, &id).await) },
-        );
+        jobs.spawn_read(async move {
+            Reply::Changes(session_gen, captured_changes(&client, &id).await)
+        });
         state.changes_dirty = false;
         state.reading_changes = true;
     }
@@ -13822,15 +14125,32 @@ fn read_tasks(
     client: &Client,
     now: Instant,
 ) {
+    let background = app.composer.dirty
+        && app.composer.tab.is_none()
+        && !crate::composer::worker(app)
+        && !app.rail.expanded.contains(&crate::rail::Section::Subagents)
+        && !matches!(
+            app.rail.tab,
+            crate::rail::Tab::Running | crate::rail::Tab::Activity
+        )
+        && !matches!(
+            app.modal,
+            Modal::Operations(_) | Modal::Decision | Modal::Decisions(_)
+        )
+        && app.composer.page.as_ref().is_some_and(|page| {
+            app.id.as_ref() == Some(&page.parent) && page.summary["waiting"] == 0
+        });
     if (!app.composer.dirty || state.pace.ready(Paced::Tasks as usize, now))
+        && (!background || state.pace.ready(Paced::BackgroundTasks as usize, now))
         && let Some(op) = crate::composer::due(app)
     {
         if matches!(op, crate::composer::Op::Tasks { .. }) {
             state.pace.spend(Paced::Tasks as usize, now);
+            state.pace.next[Paced::BackgroundTasks as usize] = Some(now + BACKGROUND_TASK_PACE);
         }
         let client = client.clone();
         let session_gen = state.session_gen;
-        jobs.spawn(async move {
+        jobs.spawn_read(async move {
             Reply::Composer(session_gen, crate::composer::perform(&client, op).await)
         });
     }
@@ -13850,8 +14170,9 @@ fn read_shells(
     {
         let client = client.clone();
         let known = app.shell_sync.known.clone();
+        let recovery = jobs.recovery.clone();
         let read = jobs.spawn(async move {
-            let read = shell::list(&client, &id, &known);
+            let read = shell::list(&client, &id, &known, &recovery);
             Reply::Shells(
                 generation,
                 wire::logged("session.team.shell.list", read).await,
@@ -13866,8 +14187,10 @@ async fn connected(
     app: &mut App,
     client: &Client,
     mut feed: EventFeed,
+    recovery: wire::Recovery,
 ) -> io::Result<Flow> {
     let mut jobs = JoinSet::new();
+    jobs.recovery = recovery;
     let mut render_telemetry = RenderTelemetry::default();
     app.services.telemetry = false;
     app.frontend_route = None;
@@ -13900,19 +14223,15 @@ async fn connected(
             Reply::EditorSocketClosed
         });
     }
-    let requests = crate::services::startup(app);
-    service_jobs(&mut jobs, client, &app.location, requests);
+    let mut startup = Some(crate::services::startup(app));
     let mut remote_poll = interval(Duration::from_secs(2));
     remote_poll.tick().await;
-    {
-        let client = client.clone();
-        jobs.spawn(async move {
-            Reply::System(crate::system::perform(&client, crate::system::startup()).await)
-        });
-    }
-    start_history_reads(app, &mut state, &mut jobs, client);
     if matches!(app.modal, Modal::Sessions(_)) {
         refresh_switcher(&mut state, &mut jobs, client, app, true);
+    }
+    if app.rail.tab == crate::rail::Tab::Sessions && crate::rail::visible(app) {
+        app.side_meetings = None;
+        read_side_sessions(&mut state, &mut jobs, client, app);
     }
     if let Modal::Usage(usage) = &mut app.modal {
         usage_jobs(&mut jobs, client, &app.location, usage.reconnect());
@@ -13969,7 +14288,7 @@ async fn connected(
             let revision = app.autonomy_defaults_revision;
             let asked = std::mem::take(&mut app.autonomy_defaults_asked);
             let client = client.clone();
-            jobs.spawn(async move {
+            jobs.spawn_read(async move {
                 let value = wire::logged(
                     "autonomyDefaults.get",
                     wire::read(&client, "autonomyDefaults.get", Scope::Machine, json!({})),
@@ -13990,9 +14309,24 @@ async fn connected(
             SyncSettle::Lost(reason) => return Ok(Flow::Lost(reason)),
         }
         app.dock_live_decision();
-        let defer_cold_reads = awaiting_initial_session_snapshot(app);
+        if jobs.recovery.settled() {
+            jobs.recovery = wire::Recovery::default();
+        }
+        let synchronizing =
+            jobs.recovery.active() && !app.fresh && app.session_sync_error.is_none();
+        if !synchronizing && let Some(requests) = startup.take() {
+            service_jobs(&mut jobs, client, &app.location, requests);
+            let client = client.clone();
+            jobs.spawn_read(async move {
+                Reply::System(crate::system::perform(&client, crate::system::startup()).await)
+            });
+        }
+        let defer_cold_reads = synchronizing || awaiting_initial_session_snapshot(app);
         let now = Instant::now();
         state.pace.held = None;
+        if let Some(search) = crate::switcher::take_search(app, now) {
+            read_switcher(&state, &mut jobs, client, app, search);
+        }
         if state.switcher_due && !state.listing && state.pace.take(Paced::Sessions as usize, now) {
             state.switcher_due = false;
             refresh_switcher(&mut state, &mut jobs, client, app, true);
@@ -14025,8 +14359,10 @@ async fn connected(
             let client = client.clone();
             let read = state.project_reads;
             let old = app.settings.coordination_takeover();
+            let full = old.is_some() || matches!(app.modal, Modal::Projects(_));
+            let recovery = jobs.recovery.clone();
             jobs.spawn(async move {
-                let mut snapshot = crate::projects::load(&client).await;
+                let mut snapshot = crate::projects::load(&client, &recovery, full).await;
                 if let (Some(old), Ok(snapshot)) = (old, snapshot.as_mut()) {
                     crate::projects::take_over(&client, &old, snapshot).await;
                 }
@@ -14065,7 +14401,7 @@ async fn connected(
                 swarm.owner.clone(),
             );
             let client = client.clone();
-            jobs.spawn(async move {
+            jobs.spawn_read(async move {
                 let result = crate::board::read_snapshot(&client, &group).await;
                 Reply::RailSwarm(read, group, master, owner, result)
             });
@@ -14100,7 +14436,7 @@ async fn connected(
                     .retain(|(session, _), _| session != owner);
                 app.attention_initial
                     .insert((owner.clone(), generation), receive);
-                jobs.spawn(async move {
+                jobs.spawn_read(async move {
                     let result = wire::read(
                         &client,
                         "session.autonomy.get",
@@ -14118,7 +14454,7 @@ async fn connected(
                 let id = owner.clone();
                 let client = client.clone();
                 let epoch = app.epoch.clone();
-                jobs.spawn(async move {
+                jobs.spawn_read(async move {
                     let result = wire::read(
                         &client,
                         "session.get",
@@ -14139,6 +14475,7 @@ async fn connected(
                 let id = owner.clone();
                 let client = client.clone();
                 let epoch = app.epoch.clone();
+                let recovery = jobs.recovery.clone();
                 jobs.spawn(async move {
                 let result = async {
                     while initial.borrow_and_update().is_none() {
@@ -14151,17 +14488,28 @@ async fn connected(
                         .clone()
                         .ok_or_else(|| io::Error::other("initial autonomy unavailable"))?
                         .map_err(io::Error::other)?;
+                    recovery.wait().await;
                     client.call("session.wait", Scope::Session(id.clone()), wire::encode(json!({"params":{"sessionID":id}}))).await.map_err(|error| io::Error::other(format!("session.wait failed: {error}")))?;
                     let params = json!({"params":{"sessionID":id}});
+                    let read = |operation: &'static str, request| {
+                        let scope = Scope::Session(id.clone());
+                        let recovery = &recovery;
+                        let client = &client;
+                        async move {
+                            recovery.wait().await;
+                            wire::read(client, operation, scope, request).await
+                        }
+                    };
                     let (session, final_state, subagents) = futures_util::try_join!(
-                        wire::read(&client,"session.get",Scope::Session(id.clone()),params.clone()),
-                        wire::read(&client,"session.autonomy.get",Scope::Session(id.clone()),params),
-                        wire::read(&client,"session.subagent.list",Scope::Session(id.clone()),crate::composer::tasks_request(&id,None)),
+                        read("session.get",params.clone()),
+                        read("session.autonomy.get",params),
+                        read("session.subagent.list",crate::composer::tasks_request(&id,None)),
                     )?;
                     let location = Location {
                         directory: session["data"]["location"]["directory"].as_str().ok_or_else(|| io::Error::other("session location unavailable"))?.to_owned(),
                         workspace_id: session["data"]["location"]["workspaceID"].as_str().map(str::to_owned),
                     };
+                    recovery.wait().await;
                     let shells = wire::read(&client,"shell.list",Scope::Location(location),json!({"query":{}})).await?;
                     Ok(json!({"initial":initial,"session":session["data"],"final":final_state["data"],"subagents":subagents["data"],"shells":shells["data"]}))
                 }.await;
@@ -14172,8 +14520,10 @@ async fn connected(
                 let id = owner.clone();
                 let epoch = app.epoch.clone();
                 let client = client.clone();
+                let recovery = jobs.recovery.clone();
                 jobs.spawn(async move {
                     compio::time::sleep(Duration::from_millis(500)).await;
+                    recovery.wait().await;
                     if event["data"]["form"]["sessionID"] == "global" {
                         let Some(directory) = event["location"]["directory"].as_str() else {
                             return Reply::Attention(
@@ -14215,6 +14565,7 @@ async fn connected(
                     let result = wire::read(&client, operation, scope, input).await;
                     let result = match result {
                         Ok(mut value) => {
+                            recovery.wait().await;
                             match wire::read(
                                 &client,
                                 "session.get",
@@ -14254,8 +14605,9 @@ async fn connected(
             let location = app.location.clone();
             let location_gen = state.location_gen;
             let asked = std::mem::take(&mut app.catalog_asked);
+            let recovery = jobs.recovery.clone();
             jobs.spawn(async move {
-                let mut data = chrome(&client, &location).await;
+                let mut data = chrome(&client, &location, &recovery).await;
                 data.asked = asked;
                 Reply::Chrome(location_gen, data)
             });
@@ -14271,13 +14623,13 @@ async fn connected(
             let listing = client.clone();
             let location = app.location.clone();
             let location_gen = state.location_gen;
-            jobs.spawn(async move {
+            jobs.spawn_read(async move {
                 Reply::Mcp(location_gen, crate::mcp::list(&listing, &location).await)
             });
             if matches!(app.modal, Modal::Mcp(_)) {
                 let client = client.clone();
                 let location = app.location.clone();
-                jobs.spawn(async move {
+                jobs.spawn_read(async move {
                     Reply::McpCatalog(location_gen, crate::mcp::catalog(&client, &location).await)
                 });
             }
@@ -14293,16 +14645,18 @@ async fn connected(
             && !state.reading_capabilities
             && state.pace.take(Paced::Capabilities as usize, now)
         {
-            service_jobs(
-                &mut jobs,
-                client,
-                &app.location,
-                vec![crate::services::Request::Diagnostics],
-            );
+            if std::mem::take(&mut state.needs_diagnostics) {
+                service_jobs(
+                    &mut jobs,
+                    client,
+                    &app.location,
+                    vec![crate::services::Request::Diagnostics],
+                );
+            }
             let client = client.clone();
             let location = app.location.clone();
             let location_gen = state.location_gen;
-            jobs.spawn(async move {
+            jobs.spawn_read(async move {
                 let result = wire::read(
                     &client,
                     "meeting.capabilities",
@@ -14327,17 +14681,19 @@ async fn connected(
                 Reply::RepairTold(result.err().map(|error| error.to_string()))
             });
         }
-        if let Some(id) = app.id.as_ref()
-            && state.accounting.dirty
-            && !state.accounting.active
-            && state.pace.take(Paced::Accounting as usize, now)
-            && state.accounting.start()
+        let own = state.accounting.own;
+        if !synchronizing
+            && let Some(id) = app.id.as_ref()
+            && state.accounting.due(&mut state.pace, now)
         {
             let client = client.clone();
             let revision = app.diagnostics_revision;
             let id = id.clone();
             let session_gen = state.session_gen;
-            jobs.spawn(async move { accounting(&client, session_gen, id, revision).await });
+            let recovery = jobs.recovery.clone();
+            jobs.spawn(async move {
+                accounting(&client, session_gen, id, revision, own, &recovery).await
+            });
         }
         if let Some(completion) = &mut app.completion
             && completion.trigger.mode == crate::completion::Mode::Mention
@@ -14380,7 +14736,7 @@ async fn connected(
         {
             app.scenarios_read = Some(id.clone());
             let client = client.clone();
-            jobs.spawn(async move {
+            jobs.spawn_read(async move {
                 let result = crate::answer::read_scenarios(&client, &id).await;
                 Reply::Scenarios(id, result)
             });
@@ -14404,7 +14760,16 @@ async fn connected(
                 Reply::Composer(session_gen, crate::composer::perform(&client, op).await)
             });
         }
-        read_shells(app, &mut jobs, client, Instant::now(), defer_background);
+        let recovering = jobs.recovery.active();
+        if !recovering || app.id.as_deref().is_some_and(|id| feed.covers_session(id)) {
+            read_shells(
+                app,
+                &mut jobs,
+                client,
+                Instant::now(),
+                defer_background && !recovering,
+            );
+        }
         if app.online
             && let Modal::Operations(page) = &mut app.modal
             && state.pace.ready(Paced::Operations as usize, now)
@@ -14425,7 +14790,7 @@ async fn connected(
             let client = client.clone();
             let location = state.bound_location.clone();
             let location_gen = state.location_gen;
-            jobs.spawn(async move {
+            jobs.spawn_read(async move {
                 let result = decision::read_location(&client, &location)
                     .await
                     .and_then(|value| decision::location_forms(&location, &value));
@@ -14454,7 +14819,7 @@ async fn connected(
                 let head = bounded.then(|| head.to_owned());
                 let cache = app.snapshot_cache.clone();
                 let coverage = app.transcript.coverage(&id, &app.epoch);
-                jobs.spawn(async move {
+                jobs.spawn_read(async move {
                     let snapshot = wire::logged(
                         "session.snapshot",
                         recover_snapshot(&client, &cache, &id, head.as_deref(), coverage),
@@ -14467,12 +14832,16 @@ async fn connected(
             {
                 let client = client.clone();
                 let id = id.clone();
+                let recovery = jobs.recovery.clone();
                 jobs.spawn(async move {
                     Reply::SyncControls(
                         serial,
                         after_snapshot(
                             snapshot_done,
-                            wire::logged("session.controls", session_controls(&client, &id)),
+                            wire::logged(
+                                "session.controls",
+                                session_controls(&client, &id, &recovery),
+                            ),
                         )
                         .await,
                     )
@@ -14481,7 +14850,7 @@ async fn connected(
             {
                 let client = client.clone();
                 let id = id.clone();
-                jobs.spawn(async move {
+                jobs.spawn_read(async move {
                     Reply::SyncAutonomy(
                         serial,
                         wire::logged(
@@ -14498,9 +14867,9 @@ async fn connected(
                     )
                 });
             }
-            {
+            if state.needs_baseline || state.sync_retry.asked {
                 let client = client.clone();
-                jobs.spawn(async move {
+                jobs.spawn_read(async move {
                     let result = wire::read(
                         &client,
                         "session.todo.list",
@@ -14527,7 +14896,7 @@ async fn connected(
                     && read.start()
                 {
                     let (client, id, kind) = (client.clone(), id.clone(), *kind);
-                    jobs.spawn(async move {
+                    jobs.spawn_read(async move {
                         Reply::Decisions(
                             session_gen,
                             kind,
@@ -14603,7 +14972,13 @@ async fn connected(
         }
         if let Some(job) = crate::interaction::due(app) {
             let client = client.clone();
-            jobs.spawn(async move { Reply::Interaction(job.perform(&client).await) });
+            let read = job.is_read();
+            let request = async move { Reply::Interaction(job.perform(&client).await) };
+            if read {
+                jobs.spawn_read(request);
+            } else {
+                jobs.spawn(request);
+            }
         }
         if let Some(op) = crate::dot_thread::due(app, dispatch_at) {
             let client = client.clone();
@@ -14740,6 +15115,7 @@ async fn connected(
             crate::meeting::refresh_at(app),
             crate::meeting::watch_at(app),
             app.shell_sync.wake_at().filter(|at| *at > dispatch_at),
+            crate::switcher::search_at(app),
             state.pace.held,
             app.list_retry.at(),
             app.autonomy_retry.at(),
@@ -14789,7 +15165,7 @@ async fn connected(
                             Feed::IndexGap => {
                                 app.forms_fresh = false;
                                 state.needs_forms = true;
-                                state.needs_capabilities = true;
+                                state.invalidate_capabilities();
                             }
                             Feed::IndexResubscribed => {
                                 crate::switcher::disconnected(app);
@@ -14800,10 +15176,13 @@ async fn connected(
                                 state.needs_forms = true;
                                 state.needs_mcp = true;
                                 state.needs_chrome = true;
-                                state.needs_capabilities = true;
+                                state.invalidate_capabilities();
                                 app.discovery.invalidate();
                                 app.attention.reconnect();
                                 app.shell_sync.invalidate();
+                                if let Modal::Operations(page) = &mut app.modal {
+                                    page.mark();
+                                }
                                 if let Some(swarm) = &mut app.rail_swarm {
                                     swarm.invalidate();
                                 }
@@ -14835,6 +15214,7 @@ async fn connected(
                                     state.sync = None;
                                     state.sync_retry.reset();
                                     state.buffered = Backlog::default();
+                                    state.needs_baseline = true;
                                     state.needs_sync = true;
                                 }
                                 continue;
@@ -14958,7 +15338,9 @@ async fn connected(
                                 if autonomy {
                                     app.fresh = false;
                                 }
-                                state.accounting.dirty |= app.accounting_event(&event);
+                                if app.accounting_event(&event) {
+                                    state.accounting.published(app.id.as_deref(), app.id.as_deref());
+                                }
                                 if wire::field(&event["data"], "sessionID") == app.id.as_deref()
                                     && wire::field(&event, "type") == Some("todo.updated")
                                     && let Some(todos) = event["data"]["todos"].as_array()
@@ -15041,6 +15423,7 @@ async fn connected(
                             Action::List=>{
                                 refresh_switcher(&mut state,&mut jobs,client,app,true);
                             }
+                            Action::SideSessions=>read_side_sessions(&mut state,&mut jobs,client,app),
                             Action::Manage(op)=>{
                                 let client=client.clone(); let location=app.location.clone();
                                 let location_gen=state.location_gen;
@@ -15200,6 +15583,7 @@ async fn connected(
                             Action::Refresh=>{
                                 state.sync_retry.reset();
                                 state.sync_retry.asked=true;
+                                app.shell_sync.mark();
                                 state.needs_sync|=app.id.is_some();
                                 crate::interaction::invalidate(app, None);
                                 for (_, read) in &mut state.decision_reads {read.invalidate();}
@@ -15570,10 +15954,16 @@ async fn connected(
                     },
                     Reply::Attention(id,epoch,category,request,event,serial,result)=>{
                         if app.epoch==epoch && let Some(attention)=app.attention.states.get_mut(&id) {
-                            let pending=result.ok().and_then(|value|{attention.child=value["attentionSession"]["parentID"].is_string();value["data"].as_array().map(|items|items.iter().any(|item|item["id"]==request && (event["data"]["form"]["sessionID"]!="global" || item["sessionID"]=="global")))});
-                            if let Some(pending)=pending {
-                                let session=if id.starts_with("global\0") {"global"} else {&id};
-                                attention.confirm(session,(&category,&request,&event,serial),pending,app.settings.attention(),app.terminal_focused,|effect|app.attention_player.apply(effect));
+                            let checked = result.as_ref().ok().and_then(|value| {
+                                let items = value["data"].as_array()?;
+                                let pending = items.iter().any(|item| {
+                                    item["id"] == request && (event["data"]["form"]["sessionID"] != "global" || item["sessionID"] == "global")
+                                });
+                                Some(pending.then_some(&value["attentionSession"]))
+                            });
+                            if let Some(pending) = checked {
+                                let session = if id.starts_with("global\0") {"global"} else {&id};
+                                attention.confirm(session, (&category, &request, serial), pending, app.settings.attention(), app.terminal_focused, |effect| app.attention_player.apply(effect));
                             } else {
                                 attention.check_failed(&category,&request,serial);
                             }
@@ -15670,9 +16060,20 @@ async fn connected(
                     },
                     Reply::Shells(owner,result)=>app.settle_shells(owner,result,Instant::now()),
                     Reply::RepairTold(problem)=>if let Some(problem)=problem {app.status(format!("The model was not told this is a repair Session: {problem}"),true)},
-                    Reply::Operations(response)=>match &mut app.modal {
-                        Modal::Operations(page)=>page.settle(&mut app.operations,response),
-                        _=>crate::operations::settle_closed(&mut app.operations,response),
+                    Reply::Operations(response)=>{
+                        if let crate::operations::Response::Ran(results) = &response {
+                            for (act, result) in results {
+                                if let crate::operations::Act::Stop(row) = act
+                                    && row.kind == crate::operations::Kind::Shell && result.is_ok()
+                                {
+                                    app.confirm_shell_stop(&row.owner, &row.id);
+                                }
+                            }
+                        }
+                        match &mut app.modal {
+                            Modal::Operations(page)=>page.settle(&mut app.operations,response),
+                            _=>crate::operations::settle_closed(&mut app.operations,response),
+                        }
                     },
                     Reply::VerifyKill(session_gen,owner,shell,result)=>{
                         if session_gen!=state.session_gen || owner!=app.shell_serial || !matches!(&app.modal,Modal::ShellOutput{shell:current,..} if current.id==shell.id && current.owner==shell.owner) {continue;}
@@ -15731,7 +16132,9 @@ async fn connected(
                         match result {
                             Ok(())=>{
                                 state.sync_retry.answered();
-                                state.accounting.dirty=true;
+                                if std::mem::take(&mut state.needs_baseline) || state.sync_retry.asked {
+                                    state.accounting.published(app.id.as_deref(), app.id.as_deref());
+                                }
                                 if let Some(sync)=SessionSync::accepts(&mut state.sync, serial) {
                                     sync.snapshot=true;
                                     if !state.buffered.gap
@@ -15849,7 +16252,7 @@ async fn connected(
                             &mut jobs, client, state.location_gen, &app.location, app.frontend_package_cache.as_deref(), &mut state.frontend_specs,
                         );
                     }
-                    Reply::System(outcome)=>if crate::system::apply(app,outcome) {state.needs_chrome=true; state.needs_capabilities=true; app.discovery.invalidate();},
+                    Reply::System(outcome)=>if crate::system::apply(app,outcome) {state.needs_chrome=true; state.invalidate_capabilities(); app.discovery.invalidate();},
                     Reply::RenderTelemetry => render_telemetry.pending = false,
                     Reply::Skills(location_gen,outcome)=>if location_gen==state.location_gen {crate::skills::apply(app,outcome);},
                     Reply::Switcher(location_gen,outcome)=>{
@@ -16022,6 +16425,9 @@ async fn connected(
                                 state.needs_sync |= app.settle_prompt(matches!(mutation,Mutation::Woken),result);
                             }
                             (Mutation::Control(identity,label),Ok(result))=>{
+                                if let Identity::KillShell(owner, id) = &identity {
+                                    app.confirm_shell_stop(owner, id);
+                                }
                                 let pending_edit_handled = matches!(&identity, Identity::PendingEdit(..));
                                 if pending_edit_handled {
                                     state.needs_sync |= app.settle_pending_edit(&identity, Ok(&result));
@@ -16152,9 +16558,9 @@ fn usage_jobs(
     for request in requests {
         let client = client.clone();
         let location = location.clone();
-        jobs.spawn(
-            async move { Reply::Usage(crate::usage::read(&client, &location, request).await) },
-        );
+        jobs.spawn_read(async move {
+            Reply::Usage(crate::usage::read(&client, &location, request).await)
+        });
     }
 }
 
@@ -16183,9 +16589,20 @@ fn service_jobs(
     for request in requests {
         let client = client.clone();
         let location = location.clone();
-        jobs.spawn(async move {
+        let read = matches!(
+            request,
+            crate::services::Request::Remote(_, None)
+                | crate::services::Request::KeepAwakeGet
+                | crate::services::Request::Diagnostics
+        );
+        let task = async move {
             Reply::Service(crate::services::perform(&client, &location, request).await)
-        });
+        };
+        if read {
+            jobs.spawn_read(task);
+        } else {
+            jobs.spawn(task);
+        }
     }
 }
 
@@ -16630,6 +17047,180 @@ mod tests {
             info["parentID"] = json!(parent);
         }
         json!({"data": info})
+    }
+
+    #[test]
+    fn inline_removal_confirms_only_the_named_session_and_never_deletes() {
+        let mut app = family_view("ses_root", None);
+        let size = (140, 42);
+        app.rail.changes = Some(true);
+        app.rail.tab = crate::rail::Tab::Sessions;
+        app.draft.insert("draft stays");
+        let list = vec![
+            json!({"id":"ses_root","title":"First chat"}),
+            json!({"id":"ses_second","title":"Second chat"}),
+        ];
+        app.settle_sessions(Ok(list.clone()));
+        let target = |app: &App, label: &str| {
+            let frame = view::frame(app, size);
+            let (row, line) = frame
+                .lines
+                .iter()
+                .enumerate()
+                .find(|(_, line)| line.text.contains(label) && line.text.contains("Remove"))
+                .unwrap();
+            let pos = line.text.rfind("Remove").unwrap();
+            (row, terminal::cell_width(&line.text[..pos]))
+        };
+        let (row, col) = target(&app, "Second chat");
+        assert!(
+            matches!(app.edit(Key::Click{row,col:col-3},size),Action::Switch(id) if id=="ses_second")
+        );
+        app.edit(Key::MouseDown { row, col }, size);
+        app.settle_sessions(Ok(list.iter().rev().cloned().collect()));
+        assert!(matches!(
+            app.edit(Key::Click { row, col }, size),
+            Action::None
+        ));
+        assert!(matches!(app.modal, Modal::None));
+        let (row, col) = target(&app, "Second chat");
+        for cancel in [true, false] {
+            app.edit(Key::MouseDown { row, col }, size);
+            assert!(matches!(
+                app.edit(Key::Click { row, col }, size),
+                Action::None
+            ));
+            let dialog = view::frame(&app, size)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                dialog.contains("Second chat") && dialog.contains("Remove from workspace"),
+                "{dialog}"
+            );
+            if cancel {
+                assert!(matches!(app.edit(Key::Escape, size), Action::None));
+                assert!(matches!(app.modal, Modal::None));
+            } else {
+                app.settle_sessions(Ok(list.clone()));
+                assert!(
+                    matches!(app.edit(Key::Enter,size),Action::Manage(crate::switcher::Op::RemoveWorkspace(id)) if id=="ses_second")
+                );
+            }
+        }
+        let shown = |app: &App| {
+            view::frame(app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Second chat"))
+        };
+        assert!(!shown(&app));
+        crate::switcher::apply(
+            &mut app,
+            crate::switcher::Outcome::Changed(
+                crate::switcher::Op::RemoveWorkspace("ses_second".into()),
+                Ok(()),
+            ),
+        );
+        app.settle_sessions(Ok(list.clone()));
+        assert!(!shown(&app));
+        crate::switcher::apply(
+            &mut app,
+            crate::switcher::Outcome::Changed(
+                crate::switcher::Op::Unarchive("ses_second".into()),
+                Ok(()),
+            ),
+        );
+        app.settle_sessions(Ok(list));
+        assert!(shown(&app));
+        let (row, col) = target(&app, "Second chat");
+        app.edit(Key::MouseDown { row, col }, size);
+        app.edit(Key::Click { row, col }, size);
+        app.fresh = false;
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(shown(&app));
+        assert_eq!(app.draft.text(), "draft stays");
+    }
+
+    #[compio::test]
+    async fn opening_the_sessions_side_panel_reads_sessions_and_meetings_without_the_library() {
+        let mut app = family_view("ses_root", None);
+        app.rail.tab = crate::rail::Tab::Review;
+        app.rail.changes = Some(true);
+        app.draft.insert("draft stays");
+        let shown = |app: &App| {
+            crate::rail::render(app, 42, 42.0, 36)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        assert!(matches!(
+            app.edit(Key::Function(9, false), (140, 42)),
+            Action::SideSessions
+        ));
+        read_side_sessions(&mut state, &mut jobs, &client, &mut app);
+        read_side_sessions(&mut state, &mut jobs, &client, &mut app);
+        assert_eq!(jobs.tasks.len(), 2);
+        let mut sent = BTreeMap::new();
+        for _ in 0..2 {
+            let (name, request) = timeout(Duration::from_secs(3), peer.ignore())
+                .await
+                .unwrap();
+            assert!(sent.insert(name, request).is_none());
+        }
+        assert_eq!(sent["session.list"]["query"]["background"], "exclude");
+        assert_eq!(sent["session.list"]["query"]["directory"], "/workspace");
+        assert_eq!(sent["meeting.list"]["limit"], 5);
+        drop(jobs);
+        let serial = app.side_meetings.as_ref().unwrap().0;
+        crate::controls::settle(
+            &mut app,
+            serial,
+            crate::controls::Topic::Recaps,
+            Ok(json!([{"title":"Release sync","status":"stopped"}])),
+        );
+        let pending = shown(&app);
+        assert!(
+            pending.contains("Loading sessions")
+                && pending.contains("Release sync")
+                && !pending.contains("No sessions found"),
+            "{pending}"
+        );
+        app.settle_sessions(Ok(vec![member("ses_root", None)["data"].clone()]));
+        let ready = shown(&app);
+        assert!(
+            ready.contains("Family") && ready.contains("Release sync"),
+            "{ready}"
+        );
+        app.settle_sessions(Err(io::Error::other("Session list offline")));
+        assert!(shown(&app).contains("Family"));
+        app.settle_sessions(Ok(Vec::new()));
+        assert!(shown(&app).contains("No sessions found"));
+        app.settle_sessions(Err(io::Error::other("Session list offline")));
+        assert!(shown(&app).contains("Session list offline"));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.draft.text(), "draft stays");
+    }
+
+    #[test]
+    fn the_classic_timeline_survives_a_session_round_trip_and_reconnection() {
+        let mut app = family_view("ses_root", None);
+        app.sheets.view = crate::sheet::View::Timeline;
+        app.sheets.classic = true;
+        app.switch("ses_other".into());
+        assert!(!app.sheets.classic);
+        app.switch("ses_root".into());
+        app.disconnected("disconnected");
+        app.bind_connection(app.location.clone(), "epoch_a");
+        assert_eq!(app.sheets.view, crate::sheet::View::Timeline);
+        assert!(app.sheets.classic);
     }
 
     fn command_notices(
@@ -20323,31 +20914,16 @@ mod tests {
         lines[row].chars().nth(col).unwrap_or(' ')
     }
 
-    /// The row and column of `title` in the Team page's list pane.
-    fn swarm_at(lines: &[String], title: &str, width: usize) -> (usize, usize) {
-        (0..lines.len())
-            .find_map(|row| {
-                let list = swarm_list(lines, row, width);
-                list.find(title)
-                    .map(|byte| (row, list[..byte].chars().count()))
+    fn swarm_at(lines: &[String], title: &str) -> (usize, usize) {
+        lines
+            .iter()
+            .enumerate()
+            .skip(3)
+            .find_map(|(row, line)| {
+                let (prefix, _) = line.split_once(title)?;
+                Some((row, terminal::cell_width(prefix)))
             })
             .unwrap_or_else(|| panic!("{title} is not drawn:\n{}", lines.join("\n")))
-    }
-
-    /// The cells of a Team page row left of the list pane's right edge, where each entry's
-    /// state word ends.
-    fn swarm_list(lines: &[String], row: usize, width: usize) -> String {
-        let edge = if width >= 110 {
-            (width - 6) / 2
-        } else {
-            width - 4
-        };
-        lines[row]
-            .chars()
-            .take(edge)
-            .collect::<String>()
-            .trim_end()
-            .to_owned()
     }
 
     #[compio::test]
@@ -20427,27 +21003,39 @@ mod tests {
 
     #[test]
     fn team_activity_and_attention_are_visible_beside_the_roster() {
-        let mut app = swarm_app();
-        app.run(Command::Swarm);
-        app.edit(Key::Char('t'), (140, 42));
         for size in [(160, 48), (110, 40)] {
+            let mut app = swarm_app();
+            app.run(Command::Swarm);
+            app.edit(Key::Char('t'), size);
             let lines = swarm_lines(&app, size);
-            let summary = lines[3..6].join(" ");
-            for fact in ["8 sessions", "1 waiting", "1 blocked", "1 failed"] {
-                assert!(summary.contains(fact), "{fact}: {summary}");
+            let page = lines.join("\n");
+            for fact in [
+                "8 sessions",
+                "1 waiting",
+                "1 blocked",
+                "1 failed",
+                "Tab · Needs attention",
+            ] {
+                assert!(page.contains(fact), "{fact}: {page}");
             }
-            let edge = (size.0 - 6) / 2;
-            let inspector = lines
-                .iter()
-                .skip(7)
-                .map(|line| line.chars().skip(edge).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(
-                inspector.contains("Which layout?") && inspector.contains("Slots full"),
-                "{inspector}"
-            );
-            assert!(inspector.contains("Lint"));
+            for (title, detail) in [
+                ("Lint", "failed"),
+                ("UI member", "Which layout?"),
+                ("Reviewer", "Slots full"),
+            ] {
+                app.edit(Key::Tab, size);
+                let lines = swarm_lines(&app, size);
+                let selected = lines
+                    .iter()
+                    .filter(|line| line.contains('▌'))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    selected.contains(title) && selected.contains(detail),
+                    "{title}: {selected}"
+                );
+            }
         }
     }
 
@@ -20479,133 +21067,97 @@ mod tests {
             app.run(Command::Swarm);
             app.edit(Key::Char('t'), (140, 42));
             let frame = view::frame(&app, size);
-            let lines = swarm_lines(&app, size);
+            let mut lines = swarm_lines(&app, size);
             let page = lines.join("\n");
-            let top = if size.0 >= 110 { 7 } else { 5 };
-            assert!(
-                lines[1].starts_with(" YCoding / Team"),
-                "the page bar names the page: {page}"
-            );
+            if !page.contains("Reviewer") {
+                app.edit(Key::End, size);
+                let ending = swarm_lines(&app, size);
+                let start = swarm_at(&ending, "UI member").0;
+                let through = swarm_at(&lines, "UI member").0;
+                lines.truncate(through);
+                lines.extend_from_slice(&ending[start..]);
+                app.edit(Key::Home, size);
+            }
+            assert!(lines[1].starts_with(" YCoding / Team"), "{page}");
             assert!(
                 lines[2].contains("Projects") && lines[2].contains("Shells"),
-                "a page links to the pages beside the conversation: {page}"
-            );
-            assert!(
-                page.contains("8 sessions") && page.contains("1 waiting"),
                 "{page}"
             );
-            assert!(
-                swarm_list(&lines, top, size.0).contains(&crate::chrome::small_caps("sessions")),
-                "the list pane opens with its small-caps heading: {page}"
-            );
-            assert!(
-                swarm_list(&lines, top + 1, size.0).contains("────"),
-                "a hairline rules off the heading: {page}"
-            );
-            let lead = swarm_at(&lines, "Lead", size.0);
-            assert_eq!(lead, (top + 2, 6), "{size:?}\n{page}");
+            for label in [
+                "8 sessions",
+                "1 waiting",
+                "f All projects",
+                "m All machines",
+                "← Focus",
+                "Team lead",
+                "master · current Session",
+            ] {
+                assert!(page.contains(label), "{label}: {page}");
+            }
+            let left = (size.0 - (size.0 - 4).min(112)) / 2;
+            let lead = swarm_at(&lines, "Lead");
+            assert_eq!(lead.1, left + 4, "{page}");
             let mut previous = None;
             for (title, depth, state) in order {
-                let at = swarm_at(&lines, title, size.0);
-                assert_eq!(
-                    at.1,
-                    lead.1 + 3 * depth,
-                    "{size:?}: {title} indents three cells per level\n{page}"
-                );
+                let at = swarm_at(&lines, title);
+                assert_eq!(at.1, lead.1 + 3 * depth, "{size:?}: {title}\n{page}");
                 assert!(
                     previous.is_none_or(|row| at.0 > row),
-                    "{size:?}: {title} follows in reading order\n{page}"
+                    "{size:?}: {title}\n{page}"
                 );
                 previous = Some(at.0);
                 assert!(
-                    swarm_list(&lines, at.0, size.0).ends_with(state),
-                    "{size:?}: {title} ends its row on its state word\n{page}"
+                    lines[at.0].contains(state),
+                    "{size:?}: {title} {state}\n{page}"
                 );
             }
             for (title, twig) in twigs {
-                let at = swarm_at(&lines, title, size.0);
+                let at = swarm_at(&lines, title);
                 assert_eq!(swarm_cell(&lines, at.0, at.1 - 5), twig, "{title}\n{page}");
                 assert_eq!(swarm_cell(&lines, at.0, at.1 - 4), '─', "{title}\n{page}");
             }
-            let scout = swarm_at(&lines, "Scout", size.0);
-            assert_eq!(
-                swarm_cell(&lines, scout.0 + 1, lead.1 - 2),
-                '│',
-                "the rail runs on under the parent's glyph\n{page}"
-            );
-            assert!(
-                lines[lead.0 + 1].contains("master · current Session"),
-                "{page}"
-            );
+            let scout = swarm_at(&lines, "Scout");
+            assert_eq!(swarm_cell(&lines, scout.0 + 1, lead.1 - 2), '│', "{page}");
             assert!(lines[scout.0 + 1].contains("subagent"), "{page}");
-            let ui = swarm_at(&lines, "UI member", size.0);
-            assert!(lines[ui.0 + 2].contains("Which layout?"), "{page}");
-            let reviewer = swarm_at(&lines, "Reviewer", size.0);
+            assert!(page.contains("Which layout?"), "{page}");
+            app.edit(Key::End, size);
+            let bottom = swarm_lines(&app, size).join("\n");
             assert!(
-                lines[reviewer.0 + 2].contains("concurrency-ceiling · Slots full"),
-                "{page}"
+                bottom.contains("concurrency-ceiling · Slots full"),
+                "{bottom}"
             );
             let cells = crate::terminal::cells(&frame.lines[lead.0], size.0);
-            assert_eq!(cells[2].1, "▌", "{page}");
-            assert_eq!(cells[2].0.foreground_color, Some(crate::projects::INFO));
+            assert_eq!(cells[left].1, "▌", "{page}");
+            assert_eq!(cells[left].0.foreground_color, Some(crate::projects::INFO));
             assert!(
-                cells[2..lead.1]
+                cells[left..lead.1]
                     .iter()
                     .all(|cell| cell.0.background_color == Some(crate::projects::SELECTED)),
-                "the selected entry sits on the raised band"
+                "{page}"
             );
             let scout_cells = crate::terminal::cells(&frame.lines[scout.0], size.0);
             assert_ne!(
-                scout_cells[2].0.background_color,
-                Some(crate::projects::SELECTED),
-                "only the selected entry is banded"
+                scout_cells[left].0.background_color,
+                Some(crate::projects::SELECTED)
             );
-            if size.0 >= 110 {
-                let edge = (size.0 - 6) / 2;
-                let heading = lines[top].chars().skip(edge).collect::<String>();
-                assert!(
-                    heading.contains("Lead") && heading.contains("running"),
-                    "the detail pane names the selected Session beside the list: {page}"
-                );
-                assert!(
-                    lines.iter().any(|line| line
-                        .chars()
-                        .skip(edge)
-                        .collect::<String>()
-                        .contains(&crate::chrome::small_caps("role"))),
-                    "{page}"
-                );
-                assert!(
-                    !page.contains("▸ Lead"),
-                    "no detail rows under the list: {page}"
-                );
-            } else {
-                assert!(lines[size.1 - 6].contains("▸ Lead"), "{page}");
-                assert!(
-                    lines[size.1 - 5].contains("master · running · current Session"),
-                    "{page}"
-                );
-            }
-            assert!(lines[size.1 - 4].contains("esc back"), "{page}");
-            assert!(lines[size.1 - 4].contains("enter open"), "{page}");
+            assert!(
+                page.contains("esc back") && page.contains("enter open"),
+                "{page}"
+            );
         }
         let size = (48, 24);
         let mut app = swarm_app();
         app.run(Command::Swarm);
-        app.edit(Key::Char('t'), (140, 42));
+        app.edit(Key::Char('t'), size);
         let lines = swarm_lines(&app, size);
-        let page = lines.join("\n");
-        let lead = swarm_at(&lines, "Lead", size.0);
-        assert_eq!(
-            lead,
-            (5, 6),
-            "a terminal under 60 columns keeps only the top bar: {page}"
-        );
+        let lead = swarm_at(&lines, "Lead");
+        assert_eq!(lead, (4, 6), "{}", lines.join("\n"));
         for (title, depth, _) in &order[..5] {
             assert_eq!(
-                swarm_at(&lines, title, size.0).1,
+                swarm_at(&lines, title).1,
                 lead.1 + 3 * depth,
-                "{title}\n{page}"
+                "{}",
+                lines.join("\n")
             );
         }
     }
@@ -20902,7 +21454,7 @@ mod tests {
             .iter()
             .map(|line| line.text.trim_end().to_owned())
             .collect::<Vec<_>>();
-        let scout = swarm_at(&lines, "Scout", size.0);
+        let scout = swarm_at(&lines, "Scout");
         assert_eq!(swarm_cell(&lines, scout.0, scout.1 - 2), '●');
         assert_eq!(
             crate::terminal::cells(&still.lines[scout.0], size.0)[scout.1 - 2]
@@ -20929,63 +21481,85 @@ mod tests {
     }
 
     #[test]
+    fn a_team_command_opens_its_exact_output_without_switching_session_or_losing_the_draft() {
+        let size = (140, 42);
+        let mut app = swarm_app();
+        app.draft.insert("keep the draft");
+        let mut command = running_shell("sh_linked");
+        command.owner = "ses_scout".into();
+        command.info["command"] = json!("echo linked-output");
+        let mut sibling = running_shell("sh_peer");
+        sibling.owner = "ses_sup".into();
+        app.shells = vec![sibling, command];
+        app.run(Command::Swarm);
+        app.edit(Key::Char('t'), size);
+        app.edit(Key::Down, size);
+        app.edit(Key::Down, size);
+        assert!(matches!(app.edit(Key::Enter, size), Action::Output));
+        assert!(
+            matches!(&app.modal, Modal::ShellOutput {shell,..} if shell.id == "sh_linked" && shell.owner == "ses_scout")
+        );
+        assert_eq!(app.id.as_deref(), Some("ses_lead"));
+        app.edit(Key::Escape, size);
+        assert_eq!(app.draft.text(), "keep the draft");
+        assert_eq!(app.office_selected.as_deref(), Some("ses_scout"));
+    }
+
+    #[test]
     fn swarm_page_opens_from_the_palette_and_navigates_sessions() {
         let size = (120, 40);
-        let edge = (size.0 - 6) / 2;
         let mut app = swarm_app();
         app.draft.insert("keep the draft");
         let background = view::frame(&app, size);
         assert_eq!(crate::palette::slash(&app, "swarm"), Some(Command::Swarm));
         assert!(matches!(app.run(Command::Swarm), Action::None));
         app.edit(Key::Char('t'), size);
-        let details = |app: &App| {
-            swarm_lines(app, size)[7]
-                .chars()
-                .skip(edge)
-                .collect::<String>()
+        let selected = |app: &App, title: &str| {
+            let lines = swarm_lines(app, size);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(title) && line.contains('▌')),
+                "{title}: {}",
+                lines.join("\n")
+            );
         };
-        assert!(swarm_lines(&app, size)[1].contains("Team"));
-        assert!(swarm_lines(&app, size)[4].contains("8 sessions"));
-        assert!(details(&app).contains("Lead"));
+        selected(&app, "Lead");
+        let page = swarm_lines(&app, size).join("\n");
         assert!(
-            !details(&app).contains("Open Session"),
-            "the current Session is already open"
+            page.contains("Team") && page.contains("8 sessions") && !page.contains("Open Session"),
+            "{page}"
         );
         app.edit(Key::Down, size);
-        assert!(details(&app).contains("Scout"));
-        assert!(details(&app).contains("Open Session"));
-        assert!(matches!(app.edit(Key::Enter, size), Action::Switch(id) if id == "ses_scout"));
-        let lines = swarm_lines(&app, size);
-        let byte = lines[7].find("Open Session").expect("the open action");
-        let col = lines[7][..byte].chars().count();
+        selected(&app, "Scout");
+        assert!(matches!(app.edit(Key::Enter,size), Action::Switch(id) if id=="ses_scout"));
+        let (row, col) = swarm_at(&swarm_lines(&app, size), "Open Session");
         assert!(
-            matches!(app.edit(Key::Click { row: 7, col }, size), Action::Switch(id) if id == "ses_scout"),
-            "clicking Open Session opens the selected Session"
+            matches!(app.edit(Key::Click {row,col},size),Action::Switch(id) if id=="ses_scout")
         );
         app.edit(Key::Left, size);
-        assert!(details(&app).contains("Lead"));
+        selected(&app, "Lead");
         app.edit(Key::Right, size);
-        assert!(details(&app).contains("Scout"));
+        selected(&app, "Scout");
         app.edit(Key::End, size);
-        assert!(details(&app).contains("Reviewer"));
-        assert!(
-            !details(&app).contains("Open Session"),
-            "a blocked request cannot open"
-        );
+        selected(&app, "Reviewer");
         let page = swarm_lines(&app, size).join("\n");
-        assert!(page.contains("concurrency-ceiling · Slots full"), "{page}");
-        assert!(!swarm_lines(&app, size)[size.1 - 4].contains("enter open"));
+        assert!(
+            page.contains("concurrency-ceiling · Slots full")
+                && !page.contains("Open Session")
+                && !page.contains("enter open"),
+            "{page}"
+        );
         assert!(matches!(app.edit(Key::Enter, size), Action::None));
-        let lines = swarm_lines(&app, size);
-        let (row, col) = swarm_at(&lines, "API member", size.0);
+        let (row, col) = swarm_at(&swarm_lines(&app, size), "API member");
         assert!(matches!(
             app.edit(Key::Click { row, col }, size),
             Action::None
         ));
-        assert!(details(&app).contains("API member"));
+        selected(&app, "API member");
+        let (row, col) = swarm_at(&swarm_lines(&app, size), "API member");
         assert!(
-            matches!(app.edit(Key::Click { row: row + 1, col }, size), Action::Switch(id) if id == "ses_api"),
-            "any row of the selected entry opens it"
+            matches!(app.edit(Key::Click {row:row+1,col},size), Action::Switch(id) if id=="ses_api")
         );
         app.edit(Key::Escape, size);
         assert!(matches!(app.modal, Modal::None));
@@ -21823,7 +22397,12 @@ mod tests {
         let delayed = client.clone();
         let mut jobs = JoinSet::new();
         app.discovery.start(&mut jobs, &client, &app.location, 1);
-        jobs.spawn(async move { Reply::Chrome(1, chrome(&delayed, &place).await) });
+        jobs.spawn(async move {
+            Reply::Chrome(
+                1,
+                chrome(&delayed, &place, &wire::Recovery::default()).await,
+            )
+        });
         let request = timeout(
             Duration::from_secs(2),
             peer.answer_only("command.list", response),
@@ -24150,6 +24729,89 @@ mod tests {
         app.edit(Key::Escape, (80, 24));
         app.transcript.running = true;
         assert!(app.due_stop().is_none());
+    }
+
+    #[test]
+    fn custom_model_shows_the_runtime_refusal_without_inventing_one_on_transport_loss() {
+        let reason =
+            "Target model is unavailable. Refresh the model catalog and select an available model.";
+        let size = (160, 48);
+        for (result, expected) in [
+            (
+                server_settlement(
+                    &Mutation::SwitchModel,
+                    "ycoding.v5.UnknownError",
+                    &json!({"message":reason,"ref":"err_12345678"}),
+                ),
+                reason,
+            ),
+            (
+                server_settlement(
+                    &Mutation::SwitchModel,
+                    "ycoding.v5.UnknownError",
+                    &json!({"message":"No profile\u{1b}here"}),
+                ),
+                "No profile\\u{1b}here",
+            ),
+            (
+                server_settlement(
+                    &Mutation::SwitchModel,
+                    "ycoding.v5.ModelSwitchBlockedError",
+                    &json!({"message":"Context does not fit"}),
+                ),
+                "Context does not fit",
+            ),
+            (
+                server_settlement(
+                    &Mutation::SwitchModel,
+                    "ycoding.v5.UnknownError",
+                    &json!({"message":"  "}),
+                ),
+                "Not confirmed. Check the model shown for this Session.",
+            ),
+            (
+                Settlement::Unknown,
+                "Not confirmed. Check the model shown for this Session.",
+            ),
+            (Settlement::Unsent, "Not sent. Nothing changed."),
+        ] {
+            let mut app = transcript_app("ses_model", Vec::new());
+            app.modal = Modal::Models {
+                selected: 0,
+                filter: Default::default(),
+                stage: crate::model::Stage::Custom(Default::default()),
+            };
+            app.draft.insert("keep this draft");
+            for key in [
+                Key::Paste("nope".into()),
+                Key::Tab,
+                Key::Paste("no-model".into()),
+                Key::Enter,
+            ] {
+                app.edit(key, size);
+            }
+            let call = app.take_custom_switch().expect("one switch");
+            assert_eq!(
+                call.request["payload"]["model"],
+                json!({"providerID":"nope","id":"no-model"})
+            );
+            app.settle_model_switch(Err(result));
+            let shown = view::frame(&app, size)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(shown.contains(expected), "{shown}");
+            assert_eq!(
+                shown.contains("Not confirmed."),
+                expected.starts_with("Not confirmed.")
+            );
+            assert!(!shown.contains("err_12345678"));
+            assert_eq!(app.draft.text(), "keep this draft");
+            assert!(app.take_custom_switch().is_none());
+            assert!(!app.preferred_models.contains_key(&app.id));
+        }
     }
 
     #[test]
@@ -28001,6 +28663,475 @@ mod tests {
         (app, state)
     }
 
+    #[compio::test]
+    async fn an_opened_root_needs_one_shell_request_and_a_routine_snapshot_does_not_repeat_it() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_root", None);
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        app.shell_sync
+            .observe_root("ses_root", &member("ses_root", None)["data"]);
+        app.shell_sync.mark();
+        read_shells(&mut app, &mut jobs, &client, Instant::now(), false);
+        assert_eq!(
+            peer.answer(read_reply("session.team.shell.list")).await.0,
+            "session.team.shell.list"
+        );
+        settle_reads(&mut app, &mut state, &mut jobs, Instant::now()).await;
+        app.establish_controls(SessionControls {
+            pending: Vec::new(),
+            running: true,
+        });
+        assert!(app.due_shells(later()).is_none());
+        app.resubscribed();
+        assert!(app.due_shells(later()).is_some());
+        client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn applied_family_changes_show_at_once_and_confirm_together_but_missing_detail_is_urgent() {
+        let (mut app, mut state) = listed_family(Vec::new());
+        assert!(app.shell_sync.wake_at().is_none());
+        for order in 0..3 {
+            let id = format!("sh_{order}");
+            let notice = command_notice(
+                "shell.created",
+                &id,
+                "ses_worker",
+                "ses_root",
+                Some("echo confirmed"),
+            );
+            assert!(index_record(&mut app, &mut state, notice).unwrap());
+            assert_eq!(app.shells.len(), order + 1);
+            assert!(app.shell_sync.wake_at().is_some());
+        }
+        let first = app.due_shells(later()).unwrap().1;
+        app.settle_shells(
+            first,
+            Ok(Vec::new().into()),
+            Instant::now() - Duration::from_secs(2),
+        );
+        let notice = command_notice(
+            "shell.created",
+            "sh_new",
+            "ses_worker",
+            "ses_root",
+            Some("echo new"),
+        );
+        assert!(index_record(&mut app, &mut state, notice).unwrap());
+        assert_eq!(app.shells[0].id, "sh_new");
+        assert!(app.due_shells(Instant::now()).is_none());
+        let missing = command_notice(
+            "shell.created",
+            "sh_unknown",
+            "ses_worker",
+            "ses_root",
+            None,
+        );
+        assert!(!index_record(&mut app, &mut state, missing).unwrap());
+        assert!(app.due_shells(Instant::now()).is_some());
+    }
+
+    #[test]
+    fn a_session_interaction_change_does_not_reload_workspace_catalogs() {
+        let (mut app, mut state) = listed_family(Vec::new());
+        state.needs_chrome = false;
+        app.discovery.skills = DiscoveryState::Ready;
+        for session in ["ses_child", "ses_root"] {
+            let notice = json!({"kind":"INDEX_NOTICE_CHROME_INVALIDATED", "session_id":session,
+                "event_type":"session.interaction.changed"});
+            index_record(&mut app, &mut state, notice).unwrap();
+            assert!(!state.needs_chrome);
+            assert!(matches!(app.discovery.skills, DiscoveryState::Ready));
+        }
+        index_record(
+            &mut app,
+            &mut state,
+            json!({"kind":"INDEX_NOTICE_PROJECT_INVALIDATED"}),
+        )
+        .unwrap();
+        assert!(state.needs_chrome);
+        assert!(matches!(app.discovery.skills, DiscoveryState::Cold));
+    }
+
+    #[compio::test]
+    async fn a_covered_family_gets_the_next_paced_read_ahead_of_reconnect_backlog() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_root", None);
+        app.shell_sync
+            .observe_root("ses_root", &member("ses_root", None)["data"]);
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        jobs.recovery = wire::Recovery::new(true);
+        for _ in 0..12 {
+            let client = client.clone();
+            jobs.spawn_read(async move {
+                Reply::Changes(0, captured_changes(&client, "ses_root").await)
+            });
+        }
+        assert_eq!(
+            peer.answer(read_reply("session.capturedChanges.list"))
+                .await
+                .0,
+            "session.capturedChanges.list"
+        );
+        assert!(matches!(
+            jobs.join_next().await,
+            Some(Ok(Reply::Changes(0, Ok(_))))
+        ));
+        on_session_covered(&mut app, &mut state, &mut jobs, &client, "ses_root");
+        state.history_reads.stop();
+        assert!(
+            timeout(Duration::from_millis(50), peer.ignore())
+                .await
+                .is_err()
+        );
+        let (name, _) = timeout(Duration::from_secs(1), peer.ignore())
+            .await
+            .unwrap();
+        assert_eq!(name, "session.team.shell.list");
+        assert!(
+            timeout(Duration::from_millis(50), peer.ignore())
+                .await
+                .is_err()
+        );
+        let (name, _) = timeout(Duration::from_secs(1), peer.ignore())
+            .await
+            .unwrap();
+        assert_eq!(name, "session.capturedChanges.list");
+        drop(jobs);
+        client.shutdown().await.unwrap();
+    }
+
+    #[compio::test]
+    async fn a_reconnecting_child_spaces_ancestor_lookups_and_the_family_list() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_child", Some("ses_root"));
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        jobs.recovery = wire::Recovery::new(true);
+        app.shell_sync.mark();
+        read_shells(&mut app, &mut jobs, &client, Instant::now(), false);
+        for (id, parent) in [("ses_child", Some("ses_root")), ("ses_root", None)] {
+            let (name, request) = peer.answer(member(id, parent)).await;
+            assert_eq!(name, "session.get");
+            assert_eq!(request["params"]["sessionID"], id);
+            assert!(
+                timeout(Duration::from_millis(50), peer.ignore())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            peer.answer(read_reply("session.team.shell.list")).await.0,
+            "session.team.shell.list"
+        );
+        settle_reads(&mut app, &mut state, &mut jobs, Instant::now()).await;
+        assert!(app.due_shells(later()).is_none());
+        client.shutdown().await.unwrap();
+    }
+
+    #[compio::test]
+    async fn cancelling_a_queued_command_read_keeps_the_next_paced_slot_available() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_root", None);
+        app.shell_sync
+            .observe_root("ses_root", &member("ses_root", None)["data"]);
+        let mut jobs = JoinSet::new();
+        jobs.recovery = wire::Recovery::new(true);
+        jobs.recovery.wait().await;
+        app.shell_sync.mark();
+        read_shells(&mut app, &mut jobs, &client, Instant::now(), false);
+        assert!(
+            timeout(Duration::from_millis(30), peer.ignore())
+                .await
+                .is_err()
+        );
+        app.shell_sync.invalidate();
+        let next = client.clone();
+        jobs.spawn_read(
+            async move { Reply::Changes(1, captured_changes(&next, "ses_next").await) },
+        );
+        let (name, _) = timeout(
+            Duration::from_secs(1),
+            peer.answer(read_reply("session.capturedChanges.list")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(name, "session.capturedChanges.list");
+        let mut cancelled = 0;
+        let mut completed = 0;
+        while let Some(result) = jobs.join_next().await {
+            match result {
+                Ok(Reply::Changes(1, Ok(_))) => completed += 1,
+                Err(compio::runtime::JoinError::Cancelled) => cancelled += 1,
+                _ => panic!("unexpected recovery result"),
+            }
+        }
+        assert_eq!((cancelled, completed), (1, 1));
+        client.shutdown().await.unwrap();
+    }
+
+    #[compio::test]
+    async fn reconnect_reads_share_spacing_after_a_stall_without_replaying_cancelled_work() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut jobs = JoinSet::new();
+        jobs.recovery = wire::Recovery::new(true);
+        let send = |id: &'static str| {
+            let client = client.clone();
+            async move { resolve_session_location(&client, id).await }
+        };
+        jobs.spawn_read(send("ses_first"));
+        let reply = member("ses_first", None);
+        assert_eq!(peer.answer(reply).await.0, "session.get");
+        jobs.join_next().await.unwrap().unwrap().unwrap();
+        let cancelled = jobs.spawn_read(send("ses_cancelled"));
+        cancelled.abort();
+        jobs.spawn_read(send("ses_second"));
+        jobs.spawn_read(send("ses_third"));
+        assert!(
+            timeout(Duration::from_millis(50), peer.ignore())
+                .await
+                .is_err()
+        );
+        let (operation, input) = peer.ignore().await;
+        assert_eq!(operation, "session.get");
+        assert_ne!(input["params"]["sessionID"], "ses_cancelled");
+        assert!(
+            timeout(Duration::from_millis(50), peer.ignore())
+                .await
+                .is_err()
+        );
+        let (operation, next) = peer.ignore().await;
+        assert_eq!(operation, "session.get");
+        assert_ne!(input["params"]["sessionID"], next["params"]["sessionID"]);
+        assert_ne!(next["params"]["sessionID"], "ses_cancelled");
+        drop(jobs);
+        client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn verified_family_commands_paint_before_the_confirmation_read_settles() {
+        let mut app = family_view("ses_root", None);
+        let mut state = LiveState::initial(&app);
+        assert!(matches!(app.run(Command::Shells), Action::Shells));
+        app.shell_sync.ask();
+        let (_, read) = app.due_shells(Instant::now()).unwrap();
+        for (id, owner, root) in [
+            ("stranger-cmd", "ses_foreign", "ses_foreign"),
+            ("own-cmd", "ses_root", "ses_root"),
+            ("near-cmd", "ses_worker", "ses_root"),
+            ("far-cmd", "ses_worker", "ses_root"),
+        ] {
+            let mut notice = command_notice("shell.created", id, owner, root, Some(id));
+            notice["secondary_detail"] = json!(if id == "far-cmd" {
+                "/elsewhere"
+            } else {
+                "/workspace"
+            });
+            let paint = index_record(&mut app, &mut state, notice).unwrap();
+            assert_eq!(paint, root == "ses_root");
+        }
+        let shown = crate::testing::grid(&view::frame(&app, (200, 80)))
+            .rows()
+            .join("\n");
+        for text in [
+            "own-cmd",
+            "near-cmd",
+            "far-cmd",
+            "elsewhere",
+            "list is partial",
+            "shells 3+",
+        ] {
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
+        assert!(
+            !shown.contains("Loading shell data") && !shown.contains("stranger-cmd"),
+            "{shown}"
+        );
+        app.settle_shells(read, Ok(Vec::new().into()), Instant::now());
+        assert_eq!(crate::composer::running_label(&app), "3");
+        assert!(
+            index_record(
+                &mut app,
+                &mut state,
+                command_notice(
+                    "shell.exited",
+                    "far-cmd",
+                    "ses_worker",
+                    "ses_root",
+                    Some("exited")
+                )
+            )
+            .unwrap()
+        );
+        assert_eq!(crate::composer::running_label(&app), "2");
+    }
+
+    #[test]
+    fn automatic_child_checks_leave_pending_decisions_alone_but_real_requests_refresh() {
+        let mut app = family_view("ses_root", None);
+        let mut state = LiveState::initial(&app);
+        for (event, expected) in [
+            ("guardrail.decided", None),
+            ("permission.asked", Some(decision::Kind::Permission)),
+            ("guardrail.asked", Some(decision::Kind::Guardrail)),
+            ("guardrail.replied", Some(decision::Kind::Guardrail)),
+            ("session.review.deferred.1", Some(decision::Kind::Review)),
+        ] {
+            for (_, read) in &mut state.decision_reads {
+                read.result = Some(Ok(()));
+            }
+            index_record(&mut app, &mut state, json!({"kind":"INDEX_NOTICE_ATTENTION", "event_type":event, "root_session_id":"ses_root", "session_id":"ses_worker"})).unwrap();
+            let reads = state
+                .decision_reads
+                .iter()
+                .filter_map(|(kind, read)| read.due().then_some(*kind))
+                .collect::<Vec<_>>();
+            assert_eq!(reads, expected.into_iter().collect::<Vec<_>>(), "{event}");
+        }
+    }
+
+    #[compio::test]
+    async fn quiet_task_bursts_keep_a_trailing_read_and_never_hide_a_question_or_open_picker() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_root", None);
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        let start = Instant::now();
+        let mut reads = Vec::new();
+        for second in 0..=17 {
+            let now = start + Duration::from_secs(second);
+            if !(13..=15).contains(&second) {
+                let change = if second == 16 {
+                    "question_asked"
+                } else {
+                    "completed"
+                };
+                index_record(
+                    &mut app,
+                    &mut state,
+                    json!({
+                        "kind":"INDEX_NOTICE_TASK", "event_type":"session.task.updated.1",
+                        "session_id":format!("ses_worker_{second}"), "parent_id":"ses_root",
+                        "root_session_id":"ses_root", "detail":change
+                    }),
+                )
+                .unwrap();
+            }
+            if second == 17 {
+                app.composer.tab = Some(crate::composer::Tab::Subagents);
+            }
+            state.pace.held = None;
+            read_tasks(&mut app, &mut state, &mut jobs, &client, now);
+            if jobs.is_empty() {
+                if second == 12 {
+                    assert_eq!(state.pace.held, Some(start + Duration::from_secs(15)));
+                }
+                continue;
+            }
+            let (op, request) = peer.answer(read_reply("session.subagent.list")).await;
+            assert_eq!(op, "session.subagent.list");
+            assert_eq!(request["params"]["parentID"], "ses_root");
+            settle_reads(&mut app, &mut state, &mut jobs, now).await;
+            reads.push(second);
+        }
+        assert_eq!(reads, [0, 5, 10, 15, 16, 17]);
+        client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn a_task_question_during_a_burst_gets_an_authoritative_read_only_for_its_parent() {
+        let mut app = family_view("ses_root", None);
+        let mut state = LiveState::initial(&app);
+        for (parent, change, read) in [
+            ("ses_elsewhere", "question_asked", false),
+            ("ses_root", "progressed", false),
+            ("ses_root", "question_asked", true),
+            ("ses_root", "question_answered", true),
+            ("ses_root", "question_deferred", true),
+            ("ses_root", "question_timed_out", true),
+        ] {
+            for (_, read) in &mut state.decision_reads {
+                read.result = Some(Ok(()));
+            }
+            index_record(
+                &mut app,
+                &mut state,
+                json!({
+                    "kind":"INDEX_NOTICE_TASK", "session_id":"ses_child", "parent_id":parent,
+                    "detail":change, "root_session_id":parent
+                }),
+            )
+            .unwrap();
+            let due: Vec<_> = state
+                .decision_reads
+                .iter()
+                .filter_map(|(kind, source)| source.due().then_some(*kind))
+                .collect();
+            assert_eq!(
+                due,
+                if read {
+                    vec![decision::Kind::ChildQuestion]
+                } else {
+                    Vec::new()
+                }
+            );
+            assert!(app.decisions.is_empty());
+        }
+    }
+
+    #[compio::test]
+    async fn a_machine_usage_notice_refreshes_both_costs_without_rereading_local_context() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let recovery = wire::Recovery::default();
+        let (reply, ()) = futures_util::join!(
+            accounting(&client, 0, "ses_root".into(), 1, false, &recovery),
+            async {
+                for scope in ["session", "subtree"] {
+                    let (op, request) = peer.answer(json!({"data":{
+                    "scope":scope, "logical":1, "physical":1, "helpers":0, "continued":0, "fallback":0,
+                    "tokens":{"input":2,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}
+                }})).await;
+                    assert_eq!(op, "session.usage");
+                    assert_eq!(request["query"]["scope"], scope);
+                    assert_eq!(request["params"]["sessionID"], "ses_root");
+                }
+            }
+        );
+        let Reply::Accounting(_, _, _, None, Some(own), Some(tree)) = reply else {
+            panic!("the machine publication did not deliver both totals alone")
+        };
+        assert_eq!(own["scope"], "session");
+        assert_eq!(tree["scope"], "subtree");
+        client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn machine_usage_bursts_coalesce_without_delaying_own_usage_or_losing_the_last_refresh() {
+        let mut app = family_view("ses_root", None);
+        let mut state = LiveState::initial(&app);
+        let now = Instant::now();
+        let mut sent = Vec::new();
+        for second in 0..=60 {
+            if second < 51 {
+                let mut notice = json!({"kind":"INDEX_NOTICE_USAGE_UPDATED"});
+                if second == 3 {
+                    notice["session_id"] = json!("ses_root");
+                }
+                index_record(&mut app, &mut state, notice).unwrap();
+            }
+            if state
+                .accounting
+                .due(&mut state.pace, now + Duration::from_secs(second))
+            {
+                sent.push(second);
+                state.accounting.active = false;
+            }
+        }
+        assert_eq!(sent, [0, 3, 13, 23, 33, 43, 53]);
+    }
+
     #[test]
     fn sixty_commands_are_each_drawn_at_their_start_and_their_end_before_any_read() {
         let (mut app, mut state) = listed_family(Vec::new());
@@ -28108,6 +29239,27 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_shell_read_retires_at_disconnect_not_at_new_coverage() {
+        let (mut app, _) = listed_family(vec![running_shell("sh_known")]);
+        app.shell_sync.ask();
+        let before = app.due_shells(later()).unwrap().1;
+        let (pending, _registration) = AbortHandle::new_pair();
+        app.shell_sync.reading(pending.clone());
+        app.disconnected("Connection lost");
+        assert!(pending.is_aborted());
+        let due = app.shell_sync.wake_at().unwrap();
+        app.settle_shells(before, Ok(Vec::new().into()), Instant::now());
+        assert_eq!(app.shells[0].id, "sh_known");
+        assert!(app.due_shells(due).is_none());
+        app.online = true;
+        app.resubscribed();
+        assert_eq!(app.shell_sync.wake_at(), Some(due));
+        assert!(app.due_shells(due - Duration::from_millis(1)).is_none());
+        assert!(app.due_shells(due).is_some());
+        assert!(app.due_shells(later()).is_none());
+    }
+
+    #[test]
     fn a_reconnect_reads_once_and_drops_the_reply_from_before_it() {
         let (mut app, _) = listed_family(vec![running_shell("sh_old")]);
         app.shell_sync.ask();
@@ -28134,6 +29286,33 @@ mod tests {
         static STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let step = STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Instant::now() + Duration::from_secs(step * 60)
+    }
+
+    #[test]
+    fn a_confirmed_shell_stop_reconciles_missing_notices_once_without_touching_other_owners() {
+        let (mut app, _) =
+            listed_family(vec![running_shell("sh_watcher"), running_shell("sh_keep")]);
+        let now = Instant::now();
+        let stop = |owner: &str| {
+            crate::drafting::Outcome::Killed(owner.into(), "sh_watcher".into(), Ok(()))
+        };
+        crate::drafting::apply(&mut app, stop("ses_elsewhere"));
+        assert!(app.due_shells(now + Duration::from_secs(2)).is_none());
+        crate::drafting::apply(&mut app, stop("ses_root"));
+        crate::drafting::apply(&mut app, stop("ses_root"));
+        assert!(app.due_shells(now).is_none());
+        let at = now + Duration::from_secs(2);
+        let (_, read) = app.due_shells(at).unwrap();
+        let mut ended = running_shell("sh_watcher");
+        ended.info["status"] = json!("killed");
+        app.settle_shells(read, Ok(vec![ended, running_shell("sh_keep")].into()), at);
+        assert_eq!(crate::composer::running(&app), 1);
+        let shown = footer(&app);
+        assert!(
+            shown.contains("shells 1") || shown.contains("1 shell"),
+            "{shown}"
+        );
+        assert!(app.due_shells(at + Duration::from_secs(2)).is_none());
     }
 
     fn running_shell(id: &str) -> shell::Shell {
@@ -28599,17 +29778,21 @@ mod tests {
             {"id":"sh_child","ownerID":"ses_child","ownerAgent":"explore","ownerTitle":"Read docs","command":"ls","status":"exited","startedAt":1,"completedAt":2},
             {"id":"sh_nested","ownerID":"ses_grandchild","ownerAgent":"build","ownerTitle":"Run tests","command":"cargo test","status":"running","startedAt":1}
         ], "truncated": false});
-        let (shells, ()) = futures_util::join!(shell::list(&client, "ses_child", &known), async {
-            assert_eq!(
-                peer.answer(info("ses_child", Some("ses_root"))).await.0,
-                "session.get"
-            );
-            assert_eq!(peer.answer(info("ses_root", None)).await.0, "session.get");
-            assert_eq!(
-                peer.answer(listed.clone()).await.0,
-                "session.team.shell.list"
-            );
-        });
+        let recovery = wire::Recovery::default();
+        let (shells, ()) = futures_util::join!(
+            shell::list(&client, "ses_child", &known, &recovery),
+            async {
+                assert_eq!(
+                    peer.answer(info("ses_child", Some("ses_root"))).await.0,
+                    "session.get"
+                );
+                assert_eq!(peer.answer(info("ses_root", None)).await.0, "session.get");
+                assert_eq!(
+                    peer.answer(listed.clone()).await.0,
+                    "session.team.shell.list"
+                );
+            }
+        );
         let shells = shells.unwrap().shells;
         assert_eq!(
             shells
@@ -28619,12 +29802,15 @@ mod tests {
             ["Main chat", "explore · Read docs", "build · Run tests"]
         );
         assert_eq!(shells[2].owner, "ses_grandchild");
-        let (again, ()) = futures_util::join!(shell::list(&client, "ses_child", &known), async {
-            assert_eq!(
-                peer.answer(listed.clone()).await.0,
-                "session.team.shell.list"
-            );
-        });
+        let (again, ()) = futures_util::join!(
+            shell::list(&client, "ses_child", &known, &recovery),
+            async {
+                assert_eq!(
+                    peer.answer(listed.clone()).await.0,
+                    "session.team.shell.list"
+                );
+            }
+        );
         assert_eq!(again.unwrap().shells.len(), 3);
 
         let shell = shells[1].clone();
@@ -30538,6 +31724,136 @@ mod tests {
 
         app.home("/other".into());
         assert!(app.mcp.is_empty());
+    }
+
+    #[test]
+    fn completing_run_two_refreshes_the_open_agent_detail_and_its_badge_together() {
+        use crate::operations::{Data, Kind, Request, Response, Row, Session};
+
+        let mut app = family_view("ses_lead", None);
+        let mut state = LiveState::initial(&app);
+        let size = (140, 42);
+        app.subagents = 1;
+        app.run(Command::Running);
+        let Modal::Operations(page) = &mut app.modal else {
+            panic!("missing Running page");
+        };
+        page.filtered(1);
+        let Some(Request::Load { generation, .. }) = page.due() else {
+            panic!("missing initial task read");
+        };
+        let mut data = Data {
+            sessions: vec![Session {
+                id: "ses_lead".into(),
+                title: "Lead".into(),
+                project: "workspace".into(),
+                ..Session::default()
+            }],
+            rows: vec![Row {
+                kind: Kind::Agent,
+                id: "ses_worker".into(),
+                owner: "ses_lead".into(),
+                root: "ses_lead".into(),
+                title: "Review handler 09".into(),
+                agent: "zeus".into(),
+                model: "fixture/scripted".into(),
+                state: "running".into(),
+                progress: String::new(),
+                project: "workspace".into(),
+                directory: "/workspace".into(),
+                cwd: None,
+                workspace: None,
+                started: 1000,
+                ended: None,
+                pid: None,
+                exit: None,
+                run: Some(2),
+            }],
+            ..Data::default()
+        };
+        page.settle(
+            &mut app.operations,
+            Response::Loaded(generation, Ok(data.clone())),
+        );
+        let (row, col) = locate(&app, size, "enter Detail");
+        assert!(matches!(
+            app.edit(Key::Click { row, col }, size),
+            Action::None
+        ));
+        let before = swarm_lines(&app, size).join("\n");
+        for text in [
+            "Subagents 1",
+            "Agent detail",
+            "Review handler 09",
+            "Run 2 · ses_worker",
+            "● running",
+        ] {
+            assert!(before.contains(text), "{before}");
+        }
+        index_record(
+            &mut app,
+            &mut state,
+            json!({"kind":"INDEX_NOTICE_USAGE_UPDATED","session_id":"ses_worker"}),
+        )
+        .unwrap();
+        let Modal::Operations(page) = &mut app.modal else {
+            unreachable!()
+        };
+        assert!(page.due().is_none());
+        let notice = json!({
+            "kind":"INDEX_NOTICE_TASK", "event_type":"session.task.updated.1",
+            "session_id":"ses_worker", "parent_id":"ses_lead", "root_session_id":"ses_lead",
+            "detail":"completed", "task_completed":true, "durable_seq":7
+        });
+        index_record(&mut app, &mut state, notice.clone()).unwrap();
+        index_record(&mut app, &mut state, notice).unwrap();
+        let Some(crate::composer::Op::Tasks {
+            parent,
+            top,
+            generation,
+            ..
+        }) = crate::composer::due(&mut app)
+        else {
+            panic!("the lead needs a fresh count");
+        };
+        let summary = json!({"data":[{"sessionID":"ses_worker","state":"completed","run":2}],"summary":{"active":0}});
+        crate::composer::apply(
+            &mut app,
+            crate::composer::Outcome::Tasks(
+                parent,
+                top,
+                generation,
+                Ok((summary, BTreeMap::new())),
+            ),
+        );
+        let Modal::Operations(page) = &mut app.modal else {
+            unreachable!()
+        };
+        let Some(Request::Load { generation, .. }) = page.due() else {
+            panic!("the badge cleared without refreshing the open Run 2 detail");
+        };
+        assert!(page.due().is_none());
+        data.rows[0].state = "completed".into();
+        data.rows[0].ended = Some(4000);
+        page.settle(&mut app.operations, Response::Loaded(generation, Ok(data)));
+        assert!(page.due().is_none());
+        let after = swarm_lines(&app, size).join("\n");
+        for text in [
+            "Agent detail",
+            "Review handler 09",
+            "Run 2 · ses_worker",
+            "✓ completed",
+        ] {
+            assert!(after.contains(text), "{after}");
+        }
+        assert!(after.contains("Subagents   Shells"), "{after}");
+        assert!(!after.contains("● running"), "{after}");
+        app.edit(Key::Escape, size);
+        let list = swarm_lines(&app, size).join("\n");
+        assert!(
+            list.contains("Matching: 1 agent · 0 active") && list.contains("completed"),
+            "{list}"
+        );
     }
 
     #[test]

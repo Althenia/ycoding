@@ -34,6 +34,7 @@ export type ParticipantView = {
   readonly sessionID: string
   readonly title: string
   readonly directory: string
+  readonly workspaceID?: string
   readonly state: MemberState
   readonly lastActivity: number
   readonly pending: readonly PendingView[]
@@ -120,9 +121,13 @@ function readParticipant(value: unknown): ParticipantView | undefined {
   if (!record(value) || !sessionID(value.sessionID) || typeof value.title !== "string" || !member(memberStates, value.state) || !count(value.lastActivity) || !Array.isArray(value.pending) || value.pending.length > 50) return undefined
   const pending = value.pending.map(readPending)
   if (!pending.every((item) => item !== undefined)) return undefined
-  const directory = record(value.location) && typeof value.location.directory === "string" ? value.location.directory : ""
+  const location = record(value.location) ? value.location : undefined
+  const directory = typeof location?.directory === "string" ? location.directory : ""
+  const workspaceID = location?.workspaceID
+  if (workspaceID !== undefined && typeof workspaceID !== "string") return undefined
   if (value.drivenBy !== undefined && (!record(value.drivenBy) || !sessionID(value.drivenBy.sessionID) || !text(value.drivenBy.title, 256))) return undefined
   return { sessionID: value.sessionID, title: value.title, directory, state: value.state, lastActivity: value.lastActivity, pending,
+    ...(workspaceID === undefined ? {} : { workspaceID }),
     ...(value.drivenBy === undefined ? {} : { drivenBy: value.drivenBy as { sessionID: string; title: string } }) }
 }
 

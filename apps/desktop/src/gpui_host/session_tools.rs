@@ -751,6 +751,7 @@ impl Desktop {
         let Some(editor) = self.tools.take() else {
             return;
         };
+        self.restoring_footer = None;
         if let Some(token) = editor.last_token {
             self.write(Intent::CloseSessionTool(token));
             if editor

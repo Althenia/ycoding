@@ -3382,7 +3382,7 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        for value in ["Step read", "Step write", "12.5k", "no counts"] {
+        for value in ["Step read", "Step write", "12.5k", "not reported"] {
             assert!(text.contains(value), "missing {value}: {text}");
         }
         assert!(!text.contains("145k") && !text.contains("32k"), "{text}");
@@ -3799,10 +3799,20 @@ mod tests {
             &mut app,
             json!([task("ses_a", "completed", 5), task("ses_b", "running", 3)]),
         );
-        app.react(Key::Char('f'), SIZE);
-        app.react(Key::Char('f'), SIZE);
+        assert_eq!(app.react(Key::Char('f'), SIZE), Some(Next::None));
+        let running = text(&app, SIZE).join("\n");
+        assert!(
+            running.contains("· Task ses_b") && !running.contains("· Task ses_a"),
+            "{running}"
+        );
+        assert!(running.contains("running only"), "{running}");
+        assert_eq!(running.matches("· Task ses_b").count(), 1, "{running}");
+        assert_eq!(app.react(Key::Char('f'), SIZE), Some(Next::None));
         let lines = text(&app, SIZE).join("\n");
-        assert!(lines.contains("· Task ses_a") && !lines.contains("· Task ses_b"));
+        assert!(
+            lines.contains("· Task ses_a") && !lines.contains("· Task ses_b"),
+            "{lines}"
+        );
         assert!(lines.contains("stopped only"));
         let parent = String::from("ses_palette_keyboard");
         assert_eq!(

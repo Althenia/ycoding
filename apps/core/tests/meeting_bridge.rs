@@ -29,6 +29,7 @@ type AskHandler = Box<dyn Fn(String) -> Result<Value, CallbackFailed> + Send + S
 type OwnerUpdateHandler = Box<dyn Fn(&Update) -> Result<Outcome, CallbackFailed> + Send + Sync>;
 
 struct Recorder {
+    host_key: Option<String>,
     controls: Mutex<Vec<Value>>,
     captures: Mutex<Vec<CaptureMessage>>,
     disconnects: AtomicUsize,
@@ -49,6 +50,7 @@ struct Recorder {
 impl Recorder {
     fn new() -> Self {
         Self {
+            host_key: None,
             controls: Mutex::new(Vec::new()),
             captures: Mutex::new(Vec::new()),
             disconnects: AtomicUsize::new(0),
@@ -73,6 +75,9 @@ impl Recorder {
 }
 
 impl Handlers for Recorder {
+    fn host_key(&self) -> Option<String> {
+        self.host_key.clone()
+    }
     fn associate_meet(
         &self,
         code: Option<String>,
@@ -1749,4 +1754,34 @@ async fn live_page_meet_links_are_canonicalised_and_every_refusal_is_defined() {
         }
     })
     .await;
+}
+
+#[compio::test]
+async fn only_the_private_view_can_answer_a_capture_offer_with_the_exact_source_and_mic() {
+    timed(async {
+        use ycoding_core::meeting::participant::CaptureSource;
+        let mut recorder = Recorder::new();
+        let host_key = "f".repeat(64);
+        recorder.host_key = Some(host_key.clone());
+        let f = Fixture::start(recorder).await;
+        let host_post = async |body: &Value| f.post("/view/capture", body, Some(&host_key), Some(f.url())).await.status();
+        let confirm = json!({ "type":"confirm", "captureID":"one", "source":"meet-tab", "microphone":false });
+        let decline = json!({ "type":"decline", "captureID":"two", "unavailable":true });
+        for invalid in [
+            json!({ "type":"confirm", "captureID":"one", "source":"invalid", "microphone":false }),
+            json!({ "type":"confirm", "captureID":"one", "source":"meet-tab" }),
+            json!({ "type":"confirm", "captureID":"one", "source":"meet-tab", "microphone":false, "grant":true }),
+            json!({ "type":"decline", "captureID":"two", "unavailable":"false" }),
+        ] {
+            assert_eq!(host_post(&invalid).await, 400);
+        }
+        assert_eq!(f.post("/view/capture", &confirm, Some(CONTROL), Some(f.url())).await.status(), 401);
+        assert_eq!(f.view_post("/view/capture", &confirm).await.status(), 403);
+        assert_eq!(f.view_post("/view/capture", &decline).await.status(), 403);
+        assert!(f.recorder.received().is_empty());
+        assert_eq!(host_post(&confirm).await, 200);
+        assert_eq!(host_post(&decline).await, 200);
+        assert_eq!(f.recorder.received(), vec![CaptureMessage::Confirm { capture_id: "one".into(), source: CaptureSource::MeetTab, microphone: false }, CaptureMessage::Decline { capture_id: "two".into(), unavailable: true }]);
+        f.bridge.close().await;
+    }).await;
 }

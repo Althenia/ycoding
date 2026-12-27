@@ -17,7 +17,7 @@ import type {
 import type { OperationName as RemoteOperation } from "./wire-views"
 import { readCentralPolicy, readProject, readProjects, readSessionCandidates, type CentralPolicy, type ProjectBundle, type ProjectDetail, type SessionCandidate } from "./coordination"
 import { restartMessage } from "./team-read"
-import { readUsageForecast } from "./usage-read"
+import { readUsageForecast, usageNumber, validReportPrice } from "./usage-read"
 import { keepAwakeAnswer, readKeepAwakeStatus, type KeepAwakeState } from "./keep-awake"
 import { machineUpdateAnswer, type MachineUpdateState } from "./update-state"
 import { readSessionDefaults, type SessionDefaultsChange, type SessionDefaultsState } from "./session-defaults"
@@ -1319,7 +1319,6 @@ function readUsageProviders(value: unknown): readonly UsageProvider[] | undefine
 }
 
 const usageRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
-const usageNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value)
 const usageAmount = (value: unknown): value is number => usageNumber(value) && value >= 0
 const usageLiteral = <const T extends string>(value: unknown, values: readonly T[]): value is T => values.some((literal) => literal === value)
 
@@ -1360,8 +1359,7 @@ function validUsageTokens(value: unknown): value is RemoteUsageTokens {
 
 function validUsageMetrics(value: unknown): value is RemoteUsageMetrics & Record<string, unknown> {
   return usageRecord(value) && [value.logical, value.physical, value.helpers, value.continued, value.fallback].every(usageAmount) &&
-    validUsageTokens(value.tokens) && (value.cost === undefined || usageAmount(value.cost)) &&
-    (value.costProvenance === undefined || usageLiteral(value.costProvenance, ["recorded", "current_catalog"])) &&
+    validUsageTokens(value.tokens) &&
     (value.cacheReadReported === undefined || typeof value.cacheReadReported === "boolean") && (value.cacheWriteReported === undefined || typeof value.cacheWriteReported === "boolean") && (value.cacheReportedInput === undefined || usageNumber(value.cacheReportedInput)) && validOutcomes(value.outcomes) &&
     (value.costCoverage === undefined || usageRecord(value.costCoverage) && count(value.costCoverage.pricedRequests) && count(value.costCoverage.unpricedRequests))
 }
@@ -1373,6 +1371,8 @@ function validUsageModel(value: unknown): value is NonNullable<UsageSummary["mod
 
 function validUsageSummary(value: unknown): value is UsageSummary {
   return usageRecord(value) && validUsageMetrics(value) &&
+    (value.cost === undefined || usageNumber(value.cost)) &&
+    (value.costProvenance === undefined || usageLiteral(value.costProvenance, ["recorded", "current_catalog"])) &&
     (value.latestInvalidation === undefined || typeof value.latestInvalidation === "string") &&
     (value.latestNamespace === undefined || typeof value.latestNamespace === "string") &&
     (value.latestTiming === undefined || usageRecord(value.latestTiming) &&
@@ -1380,9 +1380,7 @@ function validUsageSummary(value: unknown): value is UsageSummary {
     (value.models === undefined || Array.isArray(value.models) && value.models.every((model: unknown) => usageRecord(model) &&
       validUsageModel(model.model) && count(model.requests) && validUsageTokens(model.tokens) &&
       (model.cacheReadReported === undefined || typeof model.cacheReadReported === "boolean") && (model.cacheWriteReported === undefined || typeof model.cacheWriteReported === "boolean") && (model.cacheReportedInput === undefined || usageNumber(model.cacheReportedInput)) &&
-      (model.cost === undefined || usageAmount(model.cost)) &&
-      (model.costProvenance === undefined || usageLiteral(model.costProvenance, ["recorded", "current_catalog"])) &&
-      (model.cost === undefined) === (model.costProvenance === undefined)))
+      validReportPrice(model)))
 }
 
 const liveRate = (value: unknown) => value === undefined || typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -1439,10 +1437,10 @@ function validUsageReport(value: unknown, group: UsageReportInput["group"]): val
   if (!usageRecord(value) || value.group !== group || !Array.isArray(value.rows) ||
     !Number.isInteger(value.rowCount) || !usageAmount(value.rowCount) ||
     (value.nextOffset !== undefined && (!Number.isInteger(value.nextOffset) || !usageAmount(value.nextOffset))) ||
-    !validUsageMetrics(value.total) || !validSpeed(value.speed)) return false
+    !validUsageMetrics(value.total) || !validReportPrice(value.total) || !validSpeed(value.speed)) return false
   const typed = ["provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"].includes(group)
   return value.rows.every((row: unknown) => usageRecord(row) && typeof row.key === "string" && typeof row.label === "string" &&
-    validUsageMetrics(row) && (row.cost === undefined) === (row.costProvenance === undefined) &&
+    validUsageMetrics(row) && validReportPrice(row) &&
     validSpeed(row.speed) && (row.concurrency === undefined || usageAmount(row.concurrency)) &&
     (row.model === undefined || usageRecord(row.model) && validUsageModel(row.model) && (row.model.profile === undefined || typeof row.model.profile === "string")) &&
     (row.dimensions === undefined || validUsageDimensions(row.dimensions)) &&

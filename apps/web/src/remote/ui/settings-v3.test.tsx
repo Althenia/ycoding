@@ -77,6 +77,17 @@ describe("v3 settings pages", () => {
     })
   })
 
+  test("notification delivery offers a real sound and lock-screen choice while quota scheduling remains machine-only", () => {
+    const notice = text(renderPage("notice"))
+    expect(notice).toContain('aria-label="Attention sound"')
+    expect(notice).toContain('aria-label="Notification content"')
+    for (const label of ["None", "Glass", "Felt", "Session title and status", "Hide details"]) expect(notice).toContain(`>${label}<`)
+    const models = text(renderPage("models"))
+    expect(models).toContain("provider_usage.refresh_interval_seconds")
+    expect(models).toContain("5 minutes by default")
+    expect(models).not.toContain('aria-label="Quota refresh interval"')
+  })
+
   test("takeover reads Always on and the control page offers no dead control", () => {
     const html = renderPage("control")
     expect(text(html)).toContain("Always on")

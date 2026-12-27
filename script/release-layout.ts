@@ -30,8 +30,12 @@ function layoutLevel(version: string) {
 
 export const firstLinuxVersion = "0.4.3-alpha.2"
 
+export function isLinuxAlpha(version: string) {
+  return version === firstLinuxVersion || version === "0.4.3-alpha.3"
+}
+
 export function predatesLinuxRelease(version: string) {
-  if (version === firstLinuxVersion) return false
+  if (isLinuxAlpha(version)) return false
   const match = /^0[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
   if (!match) return false
   const minor = Number(match[1])

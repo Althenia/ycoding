@@ -127,7 +127,9 @@ impl Factory {
             agents: agents.clone(),
             models: helper_models.clone(),
             executor: self.executor.clone(),
-            flights: Default::default(),
+            flights: ycoding_core::resources::decision::Flights::new(
+                self.globals.decision_limits.clone(),
+            ),
             feedback: Default::default(),
         });
         services.questions.set_reviewer(decisions.clone());

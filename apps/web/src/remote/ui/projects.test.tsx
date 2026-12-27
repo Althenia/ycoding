@@ -711,67 +711,54 @@ test("projects.css references only defined --yc-* tokens and styles the Outcome 
   expect(css).toMatch(/\.project-home__section\[data-section="outcome"\][^}]*border-radius:var\(--yc-radius-sheet\)/)
 })
 
-test("Screen 07 project card keeps session count beside machine name, includes branch in path tooltip, and prefers matching master directory branch", () => {
-  const html = renderToString(() => (
-    <ProjectsPage
-      data={projectData([{
-        detail: project,
-        summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
-      }])}
-      work={() => () => ({
-        families: [{
-          rootID: "ses_master",
-          tasks: [
-            {
-              sessionID: "ses_foreign",
-              parentID: "ses_master",
-              description: "Foreign worktree",
-              agent: "worker",
-              state: "completed",
-              revision: 1,
-              updatedAt: 1_000,
-              startedAt: 500,
-              directory: "/other/repo",
-              branch: "other-branch",
-            },
-            {
-              sessionID: "ses_blank",
-              parentID: "ses_master",
-              description: "Blank branch",
-              agent: "worker",
-              state: "running",
-              revision: 1,
-              updatedAt: 1_500,
-              startedAt: 700,
-              directory: "/workspace/master",
-              branch: "   ",
-            },
-            {
-              sessionID: "ses_match",
-              parentID: "ses_master",
-              description: "Master dir task",
-              agent: "explorer",
-              state: "running",
-              revision: 1,
-              updatedAt: 2_000,
-              startedAt: 1_000,
-              directory: "/workspace/master",
-              branch: " release/v3 ",
-            },
-          ],
-          shells: [],
-        }],
-        machineName: "MacBook Pro",
-      })}
-      onOpenTeam={() => {}}
-      onStopProjectTasks={async () => ({ status: "ok" })}
-      onRestartProjectTasks={async () => ({ status: "ok" })}
-    />
-  ))
-  expect(html).toContain("title=\"/workspace/master · release/v3\"")
-  expect(html).toContain("release/v3")
+const masterWorkspace = { id: "ws_master", projectID: "repo_shared", directory: project.master.directory, workspaceID: "wsp_a", branch: "release/v3" }
+
+function projectOverview(workspaces: NonNullable<Parameters<typeof ProjectsPage>[0]["workspaces"]>, connected = true, directory = project.master.directory) {
+  const detail = { ...project, master: { ...project.master, directory, workspaceID: "wsp_a" } }
+  return renderToString(() => <ProjectsPage data={projectData([{
+    detail,
+    summary: { id: detail.id, name: detail.name, revision: detail.revision, active: detail.active, created: detail.created, updated: detail.updated, masterSessionID: detail.master.sessionID, memberCount: detail.members.length, settings: detail.settings },
+  }], connected)} workspaces={workspaces} work={() => () => ({
+    machineName: "MacBook Pro",
+    families: [{ rootID: project.master.sessionID, tasks: [
+      { sessionID: "ses_other", parentID: project.master.sessionID, description: "Other checkout", state: "running", revision: 1, updatedAt: 2_000, directory: "/other", branch: "other-branch" },
+      { sessionID: "ses_bare", parentID: project.master.sessionID, description: "Build API", state: "running", revision: 1, updatedAt: 2_000 },
+    ], shells: [] }],
+  })} />)
+}
+
+test("Screen 07 uses the Master’s exact workspace for the path and tooltip, not the running child’s branch", () => {
+  const html = projectOverview([
+    { ...masterWorkspace, id: "ws_other", workspaceID: "wsp_b", branch: "wrong-workspace" },
+    masterWorkspace,
+  ])
+  expect(html).toContain('title="/workspace/master · release/v3"')
+  expect(html).toContain("<span> · release/v3</span>")
   expect(html).not.toContain("other-branch")
+  expect(html).not.toContain("wrong-workspace")
   expect(html).toContain("MacBook Pro · 2 sessions")
+  expect(html).toContain("2 running")
+})
+
+test("Screen 07 shows distinct folder tails for long paths with a common prefix and keeps the full path and branch accessible", () => {
+  for (const name of ["payments-app", "payments-api"]) {
+    const directory = `/Users/dev/work/checkouts/release/services/${name}`
+    const html = projectOverview([{ ...masterWorkspace, directory }], true, directory)
+    const row = html.match(/<[^>]+class="project-box__path"[^>]*>/)?.[0] ?? ""
+    expect(row).toContain(`title="${directory} · release/v3"`)
+    expect(row).toContain(`aria-label="${directory} · release/v3"`)
+    expect(html).toContain(`<span>/Users/…/services/${name}</span>`)
+    expect(html).toContain("<span> · release/v3</span>")
+  }
+})
+
+test("Screen 07 keeps the path alone without a unique connected Master branch observation", () => {
+  for (const rows of [[], [{ ...masterWorkspace, workspaceID: undefined }], [{ ...masterWorkspace, directory: "/workspace/master " }],
+    [{ ...masterWorkspace, branch: "  " }], [{ ...masterWorkspace, branch: undefined }],
+    [masterWorkspace, { ...masterWorkspace, id: "duplicate", branch: "other" }]]) {
+    expect(projectOverview(rows)).toContain('title="/workspace/master"')
+  }
+  expect(projectOverview([masterWorkspace], false)).toContain('title="/workspace/master"')
 })
 
 test("ProjectDetails hides Restart tasks until a confirmed stop is reported in work", () => {

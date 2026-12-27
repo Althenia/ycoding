@@ -40,7 +40,8 @@ export function createDelivery(options) {
           response?.status === 200 &&
           result?.accepted === false &&
           typeof result.reason === "string" &&
-          result.reason.startsWith("native_")
+          (result.reason.startsWith("native_") ||
+            ["transcription_unavailable", "capture_unavailable"].includes(result.reason))
         ) {
           fail(result.reason)
           break

@@ -71,6 +71,22 @@ export function preferredComposerModel(catalog: CatalogView | undefined, preferr
 
 export const NOTIFICATION_STORAGE_KEY = "ycoding.notifications"
 
+export const ATTENTION_SOUND_KEY = "ycoding.notifications.sound"
+export const CONTENT_CHANGED_KEY = "ycoding.notifications.content-changed"
+export type AttentionSound = "off" | "glass" | "felt"
+
+export function readAttentionSound(): AttentionSound {
+  return readStored(browserStorage(), ATTENTION_SOUND_KEY, raw => raw === "glass" || raw === "felt" ? raw : undefined) ?? "off"
+}
+
+export function writeAttentionSound(sound: AttentionSound) {
+  return writeStored(browserStorage(), ATTENTION_SOUND_KEY, sound)
+}
+
+export function announceContentChange() {
+  writeStored(browserStorage(), CONTENT_CHANGED_KEY, crypto.randomUUID())
+}
+
 export const NOTIFICATION_CATEGORIES = [
   { id: "agent-completed", label: "Work finished", detail: "Get notified when a Session and everything it started, including subagents, shells and goals, has finished. Useful for long-running work." },
   { id: "approval-requested", label: "Needs your attention", detail: "Get notified when a Session needs your decision, a guardrail blocks an action, or a run fails." },
@@ -154,12 +170,17 @@ export function createNotificationPreferences(storage: StorageLike | null | unde
   }
 }
 
-export function pushCategoriesFor(preferences: NotificationPreferences): PushCategories {
+export type PushChoices = PushCategories & { readonly only?: "failure" | "input" }
+
+export function pushCategoriesFor(preferences: NotificationPreferences): PushChoices {
+  const input = preferences["approval-requested"].desktop
+  const failure = preferences["task-failed"].desktop
   return {
     "agent-completed": preferences["agent-completed"].desktop,
-    "approval-requested": preferences["approval-requested"].desktop,
+    "approval-requested": input || failure,
     "machine-offline": preferences["machine-offline"].desktop,
     "quota-pace": preferences["quota-pace"].desktop,
+    ...(failure === input ? {} : { only: failure ? "failure" : "input" }),
   }
 }
 

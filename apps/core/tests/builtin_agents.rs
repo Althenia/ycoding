@@ -66,7 +66,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/agents/GSD.md"),
-            "bfbd3f34aca07365309d00c74ea37fe6178d182aa58267ab7362396c15c78e6e",
+            "1a9c2a35c9aa185e13f088b7c5b8d7bf3caddf7cf133636b2dff97676d4483ac",
         ),
         (
             "architech",
@@ -75,7 +75,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/agents/architech.md"),
-            "419bdcebcb67ec024e1cb00748f5d1b422738be9cdb4eed673a8d13b955a30dd",
+            "868775860607612593df104cd2bfcd450c2d622708ca2c5f8f0d59b5f8bc3c10",
         ),
         (
             "god",
@@ -84,7 +84,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/agents/god.md"),
-            "6da46cb229804ca80be756c4f22954c754e240a6d3dcf398592d63c8271dbc2f",
+            "6bc77cfaf92ac6d36b5fb1db705315af9877c82ccd5369f8cd01345e20bf7fab",
         ),
         (
             "yangi",
@@ -93,7 +93,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/agents/yangi.md"),
-            "5741156c19c8fc903f7c8216d7124e160bf268c5a6adc88ffe9cdc04c7aede08",
+            "83ae816b21a2e8e92af0735131cb5573e58ff6277027c5fc808794fd983d61fa",
         ),
         (
             "occam",
@@ -102,7 +102,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#2ecc71",
             include_str!("../src/resources/agent/agents/occam.md"),
-            "ee37a503b2a3b5eeb3ed31396c478add220c37e5ac17d7bd519570f97f6d2d4b",
+            "7d23892b68fdf4907440368b88786ef2e2613af0b5e0b860af5457bc7bca8e6d",
         ),
         (
             "omoikane",
@@ -111,7 +111,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/agents/omoikane.md"),
-            "4cc0928493652f7f3c942b1f451a7e5ee852058b9f337b524c86a9b82f4416ab",
+            "2491da5d0e207d9a7ef144c550b1d0ec5434ea42f53469849432d9ecfe0fe465",
         ),
         (
             "wittgenstein",
@@ -120,7 +120,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#95a5a6",
             include_str!("../src/resources/agent/agents/wittgenstein.md"),
-            "10bac086a8b4c95daf970c94ada0dfbf668d328b4681ebf1262a57be07ea4a42",
+            "74035993c183b19778561117ea56fd8c9cd5a2dd6988a22a6a3a4835f1b2f498",
         ),
         (
             "zeus",
@@ -129,7 +129,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/agents/zeus.md"),
-            "8ee2ebc0a725f8df347c27de73a14bf26928855db5dff8658989da9a263fd5b2",
+            "8a139b7161a769862f0f5bdf34edc92a7c13923cec6c0a10a85b94089730dac1",
         ),
     ];
     for (id, name, mode, temperature, color, source, digest) in fixtures {
@@ -1065,7 +1065,7 @@ fn every_model_family_and_base_prompt_limits_escalation_and_uses_plain_prose() {
         let rules = if id == "llama-3.3" {
             assert_eq!(
                 hash(&text),
-                "ee6a49bbdaf2c1dc40ffe03c168a085b97885ef9a160778889cdbf7d4bc83b8f"
+                "7b55f7c7c0634ba08fd8a25a66f2746e92f887653e1abae02aa8b15a7ff2bde4"
             );
             &base_rules[..]
         } else {

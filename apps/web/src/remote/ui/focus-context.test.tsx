@@ -353,3 +353,9 @@ test("the Context source select names an untitled Session the way the rest of th
   expect(text(options)).toContain("New session")
   expect(options).not.toContain("2026-12-26T")
 })
+
+test("compact Context preserves space for the first category after the open tool results", async () => {
+  const css = await Bun.file(`${import.meta.dir}/focus-context.css`).text()
+  expect(css).toMatch(/#focus-context-group-tools\s*\{[^}]*scroll-margin-block-end:\s*var\(--yc-space-10\)/)
+  expect(css).toMatch(/@media\s*\(max-height:\s*845px\)[\s\S]*\.focus-context__plot-wrap\s*\{[^}]*block-size:\s*var\(--yc-space-12\)/)
+})

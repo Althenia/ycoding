@@ -293,32 +293,35 @@ pub(super) fn render(
     let palette = buttons.palette;
     let mut body = column().gap_3();
 
+    let notice = |text: &'static str| {
+        card(palette).child(crate::gpui_view::says(
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(palette.secondary_ink)),
+            gpui::Role::Status,
+            text,
+        ))
+    };
     match collect_recall(state, page) {
         RecallState::Loading => {
-            body = body.child(card(palette).child("Reading Cue & Recall history…"));
+            body = body.child(crate::gpui_view::says(
+                card(palette),
+                gpui::Role::Status,
+                "Reading Cue & Recall history…",
+            ));
         }
         RecallState::Failed(error) => {
             body = body.child(read_failed(&error, palette));
         }
         RecallState::Unloaded => {
-            body = body.child(
-                card(palette).child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(rgb(palette.secondary_ink))
-                        .child("Refresh Session state to load Cue & Recall history."),
-                ),
-            );
+            body = body.child(notice(
+                "Refresh Session state to load Cue & Recall history.",
+            ));
         }
         RecallState::Empty => {
-            body = body.child(
-                card(palette).child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(rgb(palette.secondary_ink))
-                        .child("No Cue & Recall receipts are recorded for this Session."),
-                ),
-            );
+            body = body.child(notice(
+                "No Cue & Recall receipts are recorded for this Session.",
+            ));
         }
         RecallState::Ready {
             entries,
@@ -334,7 +337,7 @@ pub(super) fn render(
                     div()
                         .id(note)
                         .role(gpui::Role::Label)
-                        .aria_label(note)
+                        .aria_label(crate::gpui_view::said(note))
                         .text_size(px(12.5))
                         .text_color(rgb(palette.secondary_ink))
                         .child(note),
@@ -925,6 +928,7 @@ mod tests {
         }
         impl Render for View {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::gpui_view::spoken_log::take();
                 render(
                     &self.state,
                     &[],
@@ -938,12 +942,52 @@ mod tests {
             }
         }
         crate::gpui_view::spoken_log::take();
-        let (_, cx) = cx.add_window_view(move |_, _| View { state });
+        let (view, cx) = cx.add_window_view(move |_, _| View { state });
         cx.run_until_parked();
         let names = crate::gpui_view::spoken_log::names();
         for text in ["Read failed", "The Cue & Recall history could not be read"] {
             assert!(names.iter().any(|name| name == text), "{names:?}");
         }
+        let statuses = [
+            (
+                Read::Unavailable,
+                "Refresh Session state to load Cue & Recall history.",
+            ),
+            (Read::Loading, "Reading Cue & Recall history…"),
+            (
+                Read::Ready(Vec::new()),
+                "No Cue & Recall receipts are recorded for this Session.",
+            ),
+        ];
+        let labels = statuses.each_ref().map(|(_, label)| *label);
+        for (notices, text) in statuses {
+            view.update(cx, |panel, cx| {
+                panel.state = state_with_history(notices);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(crate::gpui_view::spoken_log::names(), [text]);
+        }
+        view.update(cx, |panel, cx| {
+            panel.state = state_with_history(Read::Ready(vec![
+                TranscriptNotice::Recall(std::sync::Arc::new(serde_json::json!({"loading": true}))),
+                TranscriptNotice::Recall(std::sync::Arc::new(sample_recall())),
+            ]));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("recall-card-rec_1").is_some());
+        let names = crate::gpui_view::spoken_log::names();
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "Older recalls are still loading."),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().all(|name| !labels.contains(&name.as_str())),
+            "{names:?}"
+        );
     }
 
     #[gpui::test]

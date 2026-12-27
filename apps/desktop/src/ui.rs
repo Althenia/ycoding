@@ -1575,6 +1575,7 @@ pub struct SessionRow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chat {
     pub selected_session: Option<String>,
+    pub(crate) restoring_origin: Option<url::Url>,
     pub session: Option<SessionRow>,
     pub tool_session: Option<crate::session_tools::Session>,
     pub revert: Read<AtRevision<Option<String>>>,

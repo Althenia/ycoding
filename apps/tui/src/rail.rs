@@ -810,6 +810,10 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     header.put(2, app.rail.tab.title(), INFO, true);
     if app.rail.tab == Tab::Changes {
         header.put(cols.saturating_sub(11), "Diff   ›", INFO, true);
+    } else {
+        for (col, text, _) in side::header_controls(cols) {
+            header.put(col, text, INFO, true);
+        }
     }
     lines.insert(0, header.line());
     lines.insert(1, side::tab_row(app.rail.tab, cols).line());

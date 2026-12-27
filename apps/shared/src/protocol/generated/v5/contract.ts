@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "f213ae37da7059e47269f30802a389beca01f8c0222d645782d9dfe0b91bd25d"
+export const CONTRACT_DIGEST = "7515f93d2ed9c7621355f82ecdabdef56e5a11740ff17091ef1394509e1da6fb"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -70464,6 +70464,26 @@ export const messages = {
           utf16Max: 128,
         },
       },
+      {
+        tag: 9,
+        name: "capture_source",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 32,
+        },
+      },
+      {
+        tag: 10,
+        name: "include_mic",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
     ],
   },
   "ycoding.v5.MeetingJoinRequest": {
@@ -70646,6 +70666,26 @@ export const messages = {
           utf16Min: 1,
           utf16Max: 32,
         },
+      },
+      {
+        tag: 6,
+        name: "capture_source",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 32,
+        },
+      },
+      {
+        tag: 7,
+        name: "include_mic",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
       },
     ],
   },
@@ -71417,6 +71457,18 @@ export const messages = {
         target: "",
         constraints: {
           integerMax: "9007199254740991",
+        },
+      },
+      {
+        tag: 25,
+        name: "capture_state",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 32,
         },
       },
     ],

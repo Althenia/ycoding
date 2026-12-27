@@ -714,11 +714,12 @@ pub(super) fn render_home(
                 .child(link_input),
         );
     }
-    if let Some(notice) = data.start_notice {
+    if let Some(notice) = data.start_notice.or(data.notice) {
         hero = hero.child(
             div()
                 .id("meeting-home-start-alert")
                 .role(Role::Alert)
+                .aria_label(notice.to_owned())
                 .text_size(px(12.))
                 .text_color(rgb(p.danger_ink))
                 .child(notice.to_owned()),
@@ -737,21 +738,19 @@ pub(super) fn render_home(
             " only"
         }
     );
-    let hint_text = if data.readiness.trim().is_empty()
-        || data.readiness.eq_ignore_ascii_case("ready")
-        || data.readiness.starts_with("Send a Google Meet link")
-    {
-        source_hint
-    } else {
-        format!("{source_hint} · {}", data.readiness)
-    };
+    let hint_text =
+        if data.readiness.trim().is_empty() || data.readiness.eq_ignore_ascii_case("ready") {
+            source_hint
+        } else {
+            format!("{source_hint} · {}", data.readiness)
+        };
     hero = hero
         .child(
             div()
                 .text_size(px(14.))
                 .line_height(px(21.))
                 .text_color(rgb(p.tertiary_ink))
-                .child(hint_text),
+                .child(meeting_words(hint_text)),
         )
         .when_some(data.pref_notice, |b, notice| {
             b.child(caption(notice.to_owned(), p))
@@ -932,23 +931,11 @@ fn source_menu(data: &IdleData<'_>, controls: &Controls<'_>) -> gpui::Deferred {
             let selected = data.prefs.source == source;
             let tx = controls.tx.clone();
             let ink = if selected { p.accent_graphic } else { p.ink };
-            div()
-                .id(match source {
-                    SourceKind::SystemAudio => "meeting-pick-system",
-                    SourceKind::MeetTab => "meeting-pick-tab",
-                })
-                .role(Role::MenuItem)
-                .aria_label(source.label())
-                .aria_selected(selected)
+            let body = div()
                 .flex()
+                .w_full()
                 .items_center()
                 .gap(px(12.))
-                .p(px(10.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .text_size(px(14.))
-                .text_color(rgb(ink))
-                .hover(move |style| style.bg(rgb(p.hover)))
                 .child(super::super::icons::icon(
                     visuals::source_icon(source),
                     16.,
@@ -961,10 +948,27 @@ fn source_menu(data: &IdleData<'_>, controls: &Controls<'_>) -> gpui::Deferred {
                         15.,
                         p.accent_graphic,
                     ))
-                })
-                .on_click(move |_, _, _| {
+                });
+            crate::gpui_view::action_button_with_body(
+                match source {
+                    SourceKind::SystemAudio => "meeting-pick-system",
+                    SourceKind::MeetTab => "meeting-pick-tab",
+                }
+                .into(),
+                body,
+                source.label().into(),
+                None,
+                Rc::new(move || {
                     let _ = tx.try_send(super::super::Action::Meeting(Action::Source(source)));
-                })
+                }),
+            )
+            .role(Role::MenuItem)
+            .aria_selected(selected)
+            .p(px(10.))
+            .rounded(px(8.))
+            .text_size(px(14.))
+            .text_color(rgb(ink))
+            .hover(move |style| style.bg(rgb(p.hover)))
         }));
     gpui::deferred(menu).with_priority(1)
 }

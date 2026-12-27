@@ -83,7 +83,11 @@ export function describeView(view) {
   const degraded = !!view.health?.warning || (typeof view.audio?.backlog === "number" && view.audio.backlog > 1)
   const status =
     meeting?.status === "recording"
-      ? "REC · Recording"
+      ? view.audio?.captureState === "paused"
+        ? "Paused"
+        : view.audio?.captureState === "flowing"
+          ? "REC · Recording"
+          : "Waiting for audio"
       : audioFailed
         ? "Capture stopped · audio failed"
         : analysisFailed
@@ -141,7 +145,7 @@ export function describeView(view) {
         ? `${view.audio.backlog} chunks`
         : "Unreported",
     lag: "Unreported",
-    remote: view.audio?.sources?.remote || "Unreported",
+    remote: view.audio?.captureState || view.audio?.sources?.remote || "Unreported",
     microphone: view.audio?.sources?.microphone || "Unreported",
   }
 }
@@ -171,8 +175,7 @@ export function formatQuestionSources(sources) {
   const parts = ["Context"]
   for (const ref of refs) {
     if (!ref || typeof ref !== "object" || typeof ref.id !== "string" || !ref.id) continue
-    const prefix =
-      typeof ref.kind === "string" && ref.kind ? (sourcePrefix[ref.kind] ?? ref.kind) : "ref"
+    const prefix = typeof ref.kind === "string" && ref.kind ? (sourcePrefix[ref.kind] ?? ref.kind) : "ref"
     parts.push(`${prefix}:${ref.id}`)
   }
   return parts.join(" · ")
@@ -209,7 +212,14 @@ export function questionError(error) {
 }
 
 export function startPlan(view, microphone) {
-  const native = view?.audio?.native === true && !microphone
+  const offer = view?.audio?.offer
+  const native = offer ? offer.source === "system-audio" : view?.audio?.native === true && !microphone
+  if (offer)
+    return {
+      native,
+      label: native ? "Start · capture system audio" : "Start · choose Meet tab",
+      hint: `Start shares ${native ? "this Mac’s system audio, including other apps" : "audio from the tab you choose"} ${offer.microphone ? "and your microphone" : "without your microphone"} for this meeting only. Keep this page open.`,
+    }
   return native
     ? {
         native,

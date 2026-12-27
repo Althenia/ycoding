@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import type { VoiceEvent, VoiceOptions, VoiceStream } from "@ycoding-ai/remote"
 import { cloudPreviewEngine, type PcmOutputHandlers } from "./voice-preview"
 
-function fixture(events: readonly VoiceEvent[]) {
+function fixture(events: readonly VoiceEvent[], ready?: Promise<void>) {
   const starts: VoiceOptions[] = []
   const log: string[] = []
   let handlers: PcmOutputHandlers | undefined
@@ -16,7 +16,7 @@ function fixture(events: readonly VoiceEvent[]) {
   }
   const engine = cloudPreviewEngine({ sessionID: "ses_open", start: (input) => { starts.push(input); return Promise.resolve(stream) } }, (next) => {
     handlers = next
-    return { play: (pcm) => log.push(`play ${pcm.byteLength}`), close: () => log.push("output closed") }
+    return { ...(ready ? { ready } : {}), play: (pcm) => log.push(`play ${pcm.byteLength}`), close: () => log.push("output closed") }
   }, () => "epoch_preview")
   const outcome: string[] = []
   const reported = { position: (progress: number, duration: number) => outcome.push(`position ${progress} ${duration}`), ended: () => outcome.push("ended"), interrupted: () => outcome.push("interrupted"), failed: (message: string) => outcome.push(`failed ${message}`) }
@@ -91,6 +91,26 @@ test("a preview names the selected API-key profile only when one was chosen", as
   await Bun.sleep(0)
   expect(named.starts[0]).toMatchObject({ provider: "openaiRealtime", profile: "work", preview: true })
   expect("profile" in active.starts[0]!).toBe(false)
+})
+
+test("pending output, rejection or cancellation cannot start a billable provider preview", async () => {
+  const ready = Promise.withResolvers<void>()
+  const stopped = fixture([], ready.promise)
+  const blocked = fixture([], ready.promise)
+  const live = fixture([{ type: "end" }], ready.promise)
+  const stop = stopped.engine(request, stopped.reported)
+  blocked.engine(request, blocked.reported)
+  live.engine(request, live.reported)
+  expect(live.starts).toHaveLength(0)
+  stop.stop()
+  blocked.handlers().blocked?.()
+  ready.resolve()
+  await Bun.sleep(0)
+  expect(stopped.starts).toHaveLength(0)
+  expect(stopped.outcome).toEqual([])
+  expect(blocked.starts).toHaveLength(0)
+  expect(blocked.outcome).toEqual(["failed Audio output is blocked. Allow audio in this browser, then retry the preview."])
+  expect(live.starts).toHaveLength(1)
 })
 
 test("a blocked audio output closes the preview once and ignores late progress", async () => {

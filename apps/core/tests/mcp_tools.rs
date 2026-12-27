@@ -125,6 +125,10 @@ struct Asking {
 
 impl Asking {
     async fn new(arguments: &[&str]) -> Self {
+        Self::with_host(arguments, None).await
+    }
+
+    async fn with_host(arguments: &[&str], host: Option<Background>) -> Self {
         let mut command = vec![
             "python3".to_owned(),
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mcp_elicit.py").to_owned(),
@@ -150,7 +154,7 @@ impl Asking {
             world.service.clone(),
             world.registry.clone(),
             world.fixture.policy.clone(),
-            None,
+            host,
             Some(forms.clone()),
         );
         world.until(true, "demo_ask").await;
@@ -334,6 +338,66 @@ async fn a_cancelled_call_withdraws_its_question_and_ignores_a_later_answer() {
     let report = asking.call("ses_tool", json!({"bind": "report"})).await;
     assert!(!report.contains("late"), "{report}");
     asking.world.finish(asking.tools).await;
+}
+
+#[compio::test]
+async fn dropping_a_hosted_call_withdraws_only_its_form_and_refuses_late_replies() {
+    for arguments in [&[][..], &["modern"][..]] {
+        let (host, received) = background();
+        let jobs = host.jobs.clone();
+        let asking = Asking::with_host(arguments, Some(host)).await;
+        let other = ycoding_core::tools::context::Context::new(
+            "ses_other",
+            "test",
+            "msg_other",
+            "call_other",
+        )
+        .unwrap();
+        let (reply, ()) = futures_util::join!(
+            asking.world.invoke_as(
+                "demo_ask",
+                json!({"who":"keep","bind":"related","together":2}),
+                other,
+            ),
+            async {
+                let questions = {
+                    let stop = asking.call(
+                        "ses_tool",
+                        json!({"who":"stop","bind":"related","together":2}),
+                    );
+                    let waiting = asking.questions(2);
+                    futures_util::pin_mut!(stop, waiting);
+                    match futures_util::future::select(stop, waiting).await {
+                        futures_util::future::Either::Left((result, _)) => {
+                            panic!("the call ended before interruption: {result}")
+                        }
+                        futures_util::future::Either::Right((questions, _)) => questions,
+                    }
+                };
+                let stopped = questions
+                    .iter()
+                    .find(|q| title(q).contains("stop"))
+                    .unwrap();
+                let kept = questions
+                    .iter()
+                    .find(|q| title(q).contains("keep"))
+                    .unwrap();
+                assert_eq!(jobs.get("call_tool").unwrap().status, Status::Cancelled);
+                assert_eq!(asking.settled(&stopped.id).await, form::State::Cancelled);
+                refuses_a_late_answer(&asking, &stopped.id);
+                assert_eq!(asking.forms.list(None), [kept.clone()]);
+                asking
+                    .forms
+                    .reply(&kept.id, answer(json!({"answer":"still here"})))
+                    .unwrap();
+            }
+        );
+        assert!(format!("{:?}", reply.result).contains("still here"));
+        assert_eq!(jobs.get("call_other").unwrap().status, Status::Completed);
+        assert!(asking.forms.list(None).is_empty());
+        assert!(received.try_recv().is_err());
+        asking.world.finish(asking.tools).await;
+    }
 }
 
 #[compio::test]

@@ -375,11 +375,12 @@ describe("page structure", () => {
   test("the remote guide describes family-finished and attention categories", () => {
     const section = findDocPage("usage/remote")?.sections.find((entry) => entry.heading === "Notifications and availability")
     const text = JSON.stringify(section?.blocks)
-    expect(section?.blocks.flatMap((block) => block.kind === "table" ? block.rows.map((row) => row[0]) : [])).toEqual(["Work finished", "Needs your attention", "Machine offline"])
+    expect(section?.blocks.flatMap((block) => block.kind === "table" ? block.rows.map((row) => row[0]) : [])).toEqual(["Work finished", "Needs your attention", "Machine offline", "Quota pace"])
     expect(section?.blocks.flatMap((block) => block.kind === "table" ? block.rows.map((row) => row[1]) : [])).toEqual([
       "Get notified after the agent declares its requested work finished and verified, its final reply settles, and no input, subagent, shell or goal work remains pending. An ordinary reply or idle status alone does not trigger an alert. Reconnecting does not repeat an accepted completion.",
       "Get notified when a Session needs your decision, a guardrail blocks an action, a run fails, or a background-work result is lost. Lost results are identified separately from requests for your input. Each Session keeps one unread stored attention notice. While it stays unread, the Session alerts again on that notice only when it needs something different or at least 10 minutes after its last alert. A later run clears failure attention.",
       "Get notified when a paired machine stays disconnected from the relay for 40 seconds, so a routine reconnect raises no alert. An open workspace alerts for its selected machine, and Push to this device alerts a closed browser or app; each browser shows one System alert per outage. A browser-only relay disconnect does not establish that the machine is offline.",
+      "Get notified when a provider quota is almost out or on pace to run out before it resets.",
     ])
     expect(text).toContain("System switch also decides whether Push to this device")
     expect(text).not.toContain("stops running")
@@ -388,6 +389,38 @@ describe("page structure", () => {
     expect(JSON.stringify(DOC_PAGES.filter((page) => page.group === "Configuration"))).not.toMatch(/ntfy/i)
     expect(findDocPage("configuration/notifications")?.sections.some((section) => section.heading === "Terminal attention")).toBe(true)
   })
+  test("notification help keeps the three clients’ privacy defaults and speaker controls distinct", () => {
+    const notices = findDocPage("configuration/notifications")
+    const section = (title: string) => JSON.stringify(notices?.sections.find((item) => item.heading === title)?.blocks)
+    const terminal = section("Terminal attention")
+    for (const name of ["needs_input", "task_complete", "task_failed", "cue", "show_session_title"]) expect(terminal).toContain(`attention.${name}`)
+    expect(terminal).toContain("Status only")
+    expect(terminal).toContain("Include text")
+    const mac = section("Mac app")
+    expect(mac).toContain("Status only")
+    expect(mac).toContain("Title + status")
+    expect(mac).toContain("Request access")
+    const web = section("Web app")
+    expect(web).toContain("Session title and status")
+    expect(web).toContain("Hide details")
+    expect(web).toContain("closed")
+    const remote = JSON.stringify(findDocPage("usage/remote")?.sections)
+    for (const text of ["Attention sound", "Task failed", "Output device", "System default", "without opening the microphone"]) expect(remote).toContain(text)
+  })
+
+  test("both Web guides explain which alert details this browser saves and what happens if the choice cannot be read", () => {
+    for (const slug of ["configuration/notifications", "usage/remote"]) {
+      const page = JSON.stringify(findDocPage(slug)?.sections)
+      expect(page).toContain("all YCoding tabs in this browser")
+      expect(page).toContain("Only Settings saves")
+      expect(page).toContain("no personal data or notifications")
+      expect(page).toMatch(/invalid or unreadable.{0,50}generic alert/)
+      expect(page).toContain("signed-in account")
+      expect(page).toContain("two seconds")
+      expect(page).toContain("sign out or switch accounts")
+    }
+  })
+
   test("gives every page a group, description, and content", () => {
     const slugs = new Set<string>()
     for (const page of DOC_PAGES) {

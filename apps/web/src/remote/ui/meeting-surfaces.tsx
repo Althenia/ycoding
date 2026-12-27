@@ -3,6 +3,10 @@ import { Icon } from "../../ui/icon"
 import {
   advanceRecordingClock,
   buildMeetingExport,
+  canJoinMeeting,
+  canRetryCapture,
+  captureNotice,
+  captureStateOf,
   chooseMeetingPreferences,
   describeSegmentSource,
   filterMeetingSegments,
@@ -10,7 +14,7 @@ import {
   formatSegmentStamp,
   hasMeetingAudio,
   inCall,
-  isCaptureMeeting,
+  isAgentCapture,
   isDisconnectedSnapshot,
   isPausedSnapshot,
   MEETING_PREFERENCES_KEY,
@@ -102,7 +106,7 @@ export type MeetingSurfaceProps = {
 
 const sourceOptions: readonly { readonly value: MeetingSource; readonly label: string; readonly detail: string }[] = [
   { value: "system-audio", label: "System audio", detail: "Native system audio requires macOS 14.2 or newer on the runtime." },
-  { value: "meet-tab", label: "Meet tab", detail: "Browser tab audio sharing via Chrome extension." },
+  { value: "meet-tab", label: "Meet tab", detail: "Share a browser tab with audio on the connected computer." },
 ]
 
 function downloadText(filename: string, content: string): void {
@@ -167,8 +171,12 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     return current
   }
   const activeSnapshot = () => {
-    if (props.snapshot !== undefined) return props.snapshot
     const current = room()
+    const supplied = props.snapshot
+    if (supplied !== undefined) {
+      if (current && current.meetingID === textOf(supplied.meetingId) && current.sessionID === textOf(supplied.sessionId) && current.snapshot.revision > supplied.revision) return current.snapshot
+      return supplied
+    }
     if (!current) return undefined
     if (props.notes !== undefined) {
       const notesID = textOf(props.notes.meetingId)
@@ -190,8 +198,10 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     if (snapID && roomNotesID && snapID !== roomNotesID) return undefined
     return current.notes
   }
+  const phase = () => activeSnapshot() ? phaseOf(activeSnapshot()!) : "idle"
   const currentReadiness = () => props.readiness ?? meetingReadiness()
-  const setupIssue = () => activeSnapshot() && isCaptureMeeting(activeSnapshot()!) ? undefined : meetingGate(currentReadiness())
+  const agentCapture = () => !!activeSnapshot() && isAgentCapture(activeSnapshot()!) && (phase() === "ready" || inCall(phase()))
+  const setupIssue = () => agentCapture() ? undefined : meetingGate(currentReadiness())
 
   const initial = props.initialScreen ?? (() => {
       const snap = activeSnapshot()
@@ -207,11 +217,13 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   }
   const [prefs, setPrefs] = createSignal(initialPrefs)
   const draft = props.draft ?? createMeetingDraft()
-  const [source, setSource] = draft.source
+  const [draftSource, setSource] = draft.source
   const [sourceMenuOpen, setSourceMenuOpen] = createSignal(props.initialScreen === "sources")
-  const [micEnabled, setMicEnabled] = draft.mic
-  const [meetLink, setMeetLink] = draft.link
-  const [linkOpen, setLinkOpen] = createSignal(false)
+  const [draftMic, setMicEnabled] = draft.mic
+  const [attachedLink, setAttachedLink] = draft.link
+  const [editingLink, setEditingLink] = createSignal<string>()
+  const linkOpen = () => editingLink() !== undefined
+  const meetLink = () => editingLink() ?? attachedLink()
   const [recentQuery, setRecentQuery] = createSignal("")
   const [recentSearchOpen, setRecentSearchOpen] = createSignal(false)
   const [transcriptQuery, setTranscriptQuery] = createSignal("")
@@ -287,19 +299,29 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     if (next === "recap") setRecapTab("transcript")
   }, { defer: true }))
 
-  createEffect(on(activeMeetingID, () => {
+  createEffect(on(screen, () => {
+    setEditingLink(undefined)
+    setStartStatus("")
+  }, { defer: true }))
+
+  createEffect(on(activeMeetingID, id => {
+    const current = room()
+    if (current?.selection && id === current.meetingID) {
+      setSource(prefs().source)
+      setMicEnabled(prefs().includeMic)
+    }
     setCustomTitle(undefined)
     setSelectedSegment("")
     setCopyNotice("")
     setAskDraft("")
     setAsked("")
-    setMeetLink("")
+    setAttachedLink("")
     setStartStatus("")
     setRenamePending(false)
     setRenameError("")
     setRenameOpen(false)
     setExportOpen(false)
-    setLinkOpen(false)
+    setEditingLink(undefined)
     setTranscriptQuery("")
     setOnlyBookmarks(false)
     setRecapTab("transcript")
@@ -382,15 +404,50 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   })
 
   const meetingTitle = () => props.titleOverride ?? customTitle() ?? (activeSnapshot() ? textOf(activeSnapshot()!.title) : undefined) ?? "New meeting"
-  const phase = () => activeSnapshot() ? phaseOf(activeSnapshot()!) : "idle"
-  const matchesActiveRoom = () => Boolean(room() && activeMeetingID() && activeMeetingID() === room()!.meetingID)
+  const matchesActiveRoom = () => {
+    const current = room()
+    const snapshot = activeSnapshot()
+    return !!current && current.meetingID === activeMeetingID() && (!snapshot || textOf(snapshot.sessionId) === current.sessionID)
+  }
   const pausing = () => props.meeting.pausing() && matchesActiveRoom()
   const paused = () => activeSnapshot() ? isPausedSnapshot(activeSnapshot()!) : false
   const disconnected = () => activeSnapshot() ? isDisconnectedSnapshot(activeSnapshot()!) : false
-  const armedCapture = () => phase() === "ready" && isCaptureMeeting(activeSnapshot()!)
+  const captureState = () => captureStateOf(activeSnapshot())
+  const hostCapture = () => !agentCapture() && (captureState() !== undefined || !!(matchesActiveRoom() && room()?.hostOffer && (phase() === "ready" || inCall(phase()))))
+  const armedCapture = () => phase() === "ready" && !canJoinMeeting(activeSnapshot()!)
   const live = () => inCall(phase()) || armedCapture()
+  const ready = () => phase() === "ready" && !armedCapture()
+  const readyRoom = () => ready() && matchesActiveRoom() ? room() : undefined
+  const controlsDisabled = () => !props.connected || props.meeting.pending() || !props.meeting.verified() || setupIssue() !== undefined
+  const source = () => hostCapture() ? snapshotCaptureSource(activeSnapshot()!) ?? room()?.selection?.source ?? draftSource() : readyRoom()?.selection?.source ?? draftSource()
+  const micEnabled = () => hostCapture() ? snapshotIncludeMic(activeSnapshot()!) ?? room()?.selection?.includeMic ?? false : readyRoom()?.selection?.includeMic ?? draftMic()
+  const sourceDisabled = () => props.meeting.pending() || hostCapture() && (controlsDisabled() || !matchesActiveRoom())
+  const toggleSources = () => !sourceDisabled() && setSourceMenuOpen(open => !open)
+  const requestSource = (next: MeetingSource, includeMic: boolean) => {
+    if (controlsDisabled() || !matchesActiveRoom()) return
+    void props.meeting.act({ operation: "meeting.control", input: { action: "capture", capture_source: next, include_mic: includeMic } })
+  }
+  const selectAudio = (next: MeetingSource, includeMic: boolean) => {
+    if (sourceDisabled() || next === source() && includeMic === micEnabled()) return
+    if (hostCapture()) {
+      requestSource(next, includeMic)
+      return
+    }
+    const current = readyRoom()
+    if (current) {
+      props.meeting.selectAudio(current.meetingID, { source: next, includeMic })
+      return
+    }
+    setSource(next)
+    setMicEnabled(includeMic)
+  }
   const listening = createMemo(() => {
     const snapshot = activeSnapshot()
+    if (hostCapture() || agentCapture()) {
+      const current = room()
+      if (!current || !matchesActiveRoom() || current.scope.generation !== props.generation || props.meeting.pending()) return false
+      if (current.snapshot.revision !== snapshot?.revision || captureStateOf(current.snapshot) !== "flowing") return false
+    }
     return !!snapshot && phase() === "listening" && props.connected && !pausing() && !paused() && !disconnected() &&
       (!room() || props.meeting.verified()) && hasMeetingAudio(snapshot, activeNotes(), matchesActiveRoom() ? room()?.beforeGap : undefined)
   })
@@ -399,12 +456,13 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     if (phase() === "leaving") return "Stopping…"
     if (phase() === "joining") return "Joining meeting…"
     if (phase() === "waiting") return "Waiting for admission"
-    if (phase() === "ready") return armedCapture() ? "Press Start on the capture page to record" : "Ready to join"
+    if (agentCapture() && phase() === "ready") return "Press Start on the capture page to record"
+    if (hostCapture() || agentCapture() && captureState()) return !props.connected || !props.meeting.verified() ? "Checking audio status…" : captureNotice(captureState()) ?? "Waiting for audio…"
+    if (phase() === "ready") return "Ready to join"
     if (phase() === "listening") return props.connected ? "Waiting for audio…" : "Checking audio status…"
     return "No active meeting"
   }
   const canStop = () => live() || phase() === "ready"
-  const controlsDisabled = () => !props.connected || props.meeting.pending() || !props.meeting.verified() || setupIssue() !== undefined
   const interrupted = () => phase() === "failed" || phase() === "denied" || /interrupt|fail|denied|disconnect/i.test(props.historyStatus ?? "")
   const notesUnavailable = () => interrupted() || Boolean(props.meeting.readError() && matchesActiveRoom())
   const recapSaved = () => !notesUnavailable() && !live() && hasRecapContent(activeNotes())
@@ -541,6 +599,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   const displayElapsedMs = () => {
     const clock = matchesActiveRoom() ? room()?.clock : undefined
     if (props.elapsedMs !== undefined) return props.elapsedMs
+    if (hostCapture() || agentCapture() || matchesActiveRoom() && room()?.hostOffer) return clock ? advanceRecordingClock(clock, false, Math.min(clockNow(), room()?.audioUntil ?? Infinity)).elapsed : 0
     if (!clock || (!live() && !clock.elapsed)) return latestStartMs()
     return advanceRecordingClock(clock, false, clockNow()).elapsed
   }
@@ -575,11 +634,11 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
 
   const boundSource = () => {
     const snap = activeSnapshot()
-    return snap && inCall(phase()) ? snapshotCaptureSource(snap) : source()
+    return snap && (inCall(phase()) || hostCapture() || agentCapture()) ? snapshotCaptureSource(snap) : source()
   }
   const boundMic = () => {
     const snap = activeSnapshot()
-    return snap && inCall(phase()) ? snapshotIncludeMic(snap) : micEnabled()
+    return snap && (inCall(phase()) || hostCapture() || agentCapture()) ? snapshotIncludeMic(snap) : micEnabled()
   }
   const sourceLabel = () => boundSource() === "system-audio" ? "System audio" : boundSource() === "meet-tab" ? "Meet tab" : "Source not reported"
   const micLabel = () => boundMic() === undefined ? "Mic not reported" : boundMic() ? "Mic on" : "Mic off"
@@ -587,6 +646,12 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   const languageLabel = () => prefs().language === "th" ? "Thai" : "English"
   const linkValid = () => !meetLink().trim() || validMeet(meetLink().trim())
   const meetAttached = () => Boolean(meetLink().trim() && validMeet(meetLink().trim()))
+
+  const readyInstructions = () => {
+    if (!props.meeting.verified()) return "Checking audio status…"
+    if (meetAttached()) return "Not recording. Choose Join meeting to request admission."
+    return captureNotice(captureState()) ?? "Not recording. Start requests permission to share audio on the connected computer."
+  }
 
   const answers = createMemo(() => meetingEvidence(segments(), asked()))
   const submitAsk = (event: Event) => {
@@ -627,6 +692,23 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     exportButton?.focus({ preventScroll: true })
   }
 
+  const closeLink = () => {
+    setEditingLink(undefined)
+    setStartStatus("")
+    linkButton?.focus({ preventScroll: true })
+  }
+  const toggleLink = () => {
+    if (linkOpen()) return closeLink()
+    setSourceMenuOpen(false)
+    setEditingLink(attachedLink())
+    setAttachedLink("")
+    linkInput?.focus({ preventScroll: true })
+  }
+  const confirmLink = () => {
+    setAttachedLink(meetLink().trim())
+    closeLink()
+  }
+
   const handleSurfaceKeyDown = (event: KeyboardEvent) => {
     if (event.key !== "Escape" || event.defaultPrevented) return
     if (exportOpen()) {
@@ -646,8 +728,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     if (linkOpen()) {
       event.preventDefault()
       event.stopPropagation()
-      setLinkOpen(false)
-      linkButton?.focus({ preventScroll: true })
+      closeLink()
       return
     }
     if (renameOpen()) {
@@ -712,22 +793,30 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     )
   }
 
+  const startDisabled = () => phase() === "leaving" || !live() && (props.meeting.pending() || !props.connected || !!setupIssue() ||
+    ready() && (!readyRoom() || !props.meeting.verified() || captureState() === "pending" && !meetLink().trim()))
   const startRecording = () => {
     if (live()) {
       setScreen(paused() ? "paused" : disconnected() ? "disconnected" : "live")
       return
     }
-    if (props.meeting.pending() || !props.connected || setupIssue() || phase() === "leaving") return
+    if (startDisabled()) return
     const trimmed = meetLink().trim()
-    if (!validMeet(trimmed)) {
-      setLinkOpen(true)
-      setStartStatus("Enter a Google Meet link or code to join from this browser.")
+    if (trimmed && !validMeet(trimmed)) {
+      setStartStatus("Correct the Meet link or clear it to continue without joining.")
       queueMicrotask(() => linkInput?.focus())
       return
     }
     setStartStatus("")
-    const joinPayload: Join = { meet: trimmed, mode: "when-addressed", speaking_enabled: false, source: source(), include_mic: micEnabled() }
-    if (phase() === "ready" && matchesActiveRoom() && props.connected && !setupIssue()) {
+    const joinPayload: Join | undefined = trimmed ? { meet: trimmed, mode: "when-addressed", speaking_enabled: false, source: source(), include_mic: micEnabled() } : undefined
+    if (ready()) {
+      const current = readyRoom()
+      if (!current) return
+      if (!joinPayload) {
+        if (canRetryCapture(captureState())) sendControl("retry")
+        else requestSource(source(), micEnabled())
+        return
+      }
       void props.meeting.act({ operation: "meeting.join", input: joinPayload }).then(ok => {
         if (ok) setScreen("live")
       })
@@ -740,12 +829,12 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     setStartStatus(
       source() === "system-audio"
         ? "System audio requires the native desktop runtime. Switch to Meet tab or open the desktop app."
-        : "Start recording is not wired on this view. Use the Meeting panel or send a Meet link in chat.",
+        : "Open New meeting on the connected computer to request audio sharing.",
     )
   }
 
   const sourcePicker = () => (
-    <Show when={sourceMenuOpen()}>
+    <Show when={sourceMenuOpen() && !agentCapture()}>
       <div class="meeting-source-popover" role="dialog" aria-label="Meeting sources">
         <For each={sourceOptions}>{option => (
           <button
@@ -753,8 +842,9 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
             ref={element => { if (source() === option.value) selectedSource = element }}
             class={`meeting-source-option${source() === option.value ? " meeting-source-option--active" : ""}`}
             aria-pressed={source() === option.value}
+            disabled={sourceDisabled()}
             onClick={() => {
-              setSource(option.value)
+              selectAudio(option.value, micEnabled())
               setSourceMenuOpen(false)
               sourceButton?.focus({ preventScroll: true })
             }}
@@ -772,10 +862,10 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   )
 
   const linkEditor = () => (
-    <Show when={linkOpen()}>
+    <Show when={linkOpen() && !agentCapture() && (!hostCapture() || ready())}>
       <div class="meeting-link-editor" role="group" aria-label="Google Meet link">
         <label class="field">
-          <span class="field__label">Google Meet link or code</span>
+          <span class="field__label">Google Meet link or code (optional)</span>
           <input
             class="input"
             type="text"
@@ -784,13 +874,13 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
             autocomplete="off"
             spellcheck={false}
             value={meetLink()}
-            onInput={event => { setMeetLink(event.currentTarget.value); setStartStatus("") }}
+            onInput={event => { setEditingLink(event.currentTarget.value); setStartStatus("") }}
           />
           <Show when={!linkValid()}>
             <span class="field__error">Use a Meet code like abc-defg-hij or an exact HTTPS Meet URL.</span>
           </Show>
         </label>
-        <button type="button" class="button button--secondary button--small" onClick={() => setLinkOpen(false)}>Done</button>
+        <button type="button" class="button button--secondary button--small" disabled={!linkValid()} onClick={confirmLink}>Done</button>
       </div>
     </Show>
   )
@@ -817,10 +907,12 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
           <Icon name="edit" size={16} />
         </button>
         <Show when={!ended}>
-          <button ref={linkButton} type="button" class={`button button--ghost button--small${meetAttached() ? " meeting-chip--active" : ""}`} onClick={() => setLinkOpen(open => !open)}>
-            <Icon name="external" size={15} />
-            <span class="meeting-action-label">{meetAttached() ? "Meet attached" : "Add Meet link"}</span>
-          </button>
+          <Show when={!agentCapture() && (!hostCapture() || ready())}>
+            <button ref={linkButton} type="button" class={`button button--ghost button--small${meetAttached() ? " meeting-chip--active" : ""}`} aria-expanded={linkOpen()} onClick={toggleLink}>
+              <Icon name="external" size={15} />
+              <span class="meeting-action-label">{meetAttached() ? "Meet attached" : "Add Meet link"}</span>
+            </button>
+          </Show>
           <button type="button" class="button button--ghost button--small meeting-bookmark" disabled={!segments().length} onClick={bookmarkActiveSegment}>
             <Icon name="bookmark" size={15} />
             <span class="meeting-action-label">Bookmark</span>
@@ -1064,44 +1156,61 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
         <div class="meeting-home">
           <div class="meeting-home__sky" aria-hidden="true" />
           <div class="meeting-home__hero">
-            <MeetingRibbon paused={pausing() || paused() || disconnected()} />
-            <h1>{live() ? meetingTitle() : "New meeting"}</h1>
+            <MeetingRibbon paused={pausing() || paused() || disconnected() || (hostCapture() || agentCapture()) && !listening()} />
+            <h1>{live() ? meetingTitle() : ready() ? "Meeting ready" : "New meeting"}</h1>
             <Show when={live()}>
               <p class="meeting-meta">{`Current source: ${sourceLabel()} · ${micLabel()}`}</p>
-              <p class="meeting-meta">Changes below apply to the next meeting.</p>
+              <Show when={!agentCapture()}><p class="meeting-meta">{hostCapture() ? "Changing the source or microphone requires new permission on the connected computer." : "Changes below apply to the next meeting."}</p></Show>
             </Show>
-            <div class="meeting-source-row" role="group" aria-label="Meeting capture sources">
-              <button ref={sourceButton} type="button" class="button button--ghost button--small" aria-expanded={sourceMenuOpen()} onClick={() => setSourceMenuOpen(open => !open)}>
-                <Icon name={source() === "system-audio" ? "monitor" : "panel-left"} size={16} />
-                {nextSource()}
-                <Icon name="chevron-down" size={14} />
-              </button>
-              <span class="meeting-divider" aria-hidden="true" />
-              <button type="button" class={`button button--ghost button--small${micEnabled() ? " meeting-chip--active" : ""}`} aria-pressed={micEnabled()} onClick={() => setMicEnabled(on => !on)}>
-                <Icon name={micEnabled() ? "microphone" : "microphone-off"} size={16} />
-                {micEnabled() ? "Mic on" : "Mic off"}
-              </button>
-              <span class="meeting-divider" aria-hidden="true" />
-              <button ref={linkButton} type="button" class={`button button--ghost button--small${meetAttached() ? " meeting-chip--active" : ""}`} onClick={() => setLinkOpen(open => !open)}>
-                <Icon name="external" size={16} />
-                {meetAttached() ? "Meet attached" : "Add Meet link"}
-              </button>
-            </div>
+            <Show when={!agentCapture()}>
+              <div class="meeting-source-row" role="group" aria-label="Meeting capture sources">
+                <button ref={sourceButton} type="button" class="button button--ghost button--small" aria-disabled={sourceDisabled()} aria-expanded={sourceMenuOpen()} onClick={toggleSources}>
+                  <Icon name={source() === "system-audio" ? "monitor" : "panel-left"} size={16} />
+                  {nextSource()}
+                  <Icon name="chevron-down" size={14} />
+                </button>
+                <span class="meeting-divider" aria-hidden="true" />
+                <button type="button" class={`button button--ghost button--small${micEnabled() ? " meeting-chip--active" : ""}`} aria-disabled={sourceDisabled()} aria-pressed={micEnabled()} onClick={() => selectAudio(source(), !micEnabled())}>
+                  <Icon name={micEnabled() ? "microphone" : "microphone-off"} size={16} />
+                  {micEnabled() ? "Mic on" : "Mic off"}
+                </button>
+                <Show when={!hostCapture() || ready()}>
+                  <span class="meeting-divider" aria-hidden="true" />
+                  <button ref={linkButton} type="button" class={`button button--ghost button--small${meetAttached() ? " meeting-chip--active" : ""}`} aria-expanded={linkOpen()} onClick={toggleLink}>
+                    <Icon name="external" size={16} />
+                    {meetAttached() ? "Meet attached" : "Add Meet link"}
+                  </button>
+                </Show>
+              </div>
+            </Show>
             {sourcePicker()}
             {linkEditor()}
-            <button type="button" class="button button--primary meeting-record-cta" disabled={phase() === "leaving" || !live() && (props.meeting.pending() || !props.connected || !!setupIssue())} onClick={startRecording}>
-              <span class="meeting-record-dot" aria-hidden="true" />
-              {live() ? "Return to meeting" : "Start recording"}
-            </button>
+            <div class="meeting-actions">
+              <button type="button" class="button button--primary meeting-record-cta" disabled={startDisabled()} onClick={startRecording}>
+                <Show when={!live() && !ready()}><span class="meeting-record-dot" aria-hidden="true" /></Show>
+                {live() ? "Return to meeting" : ready() && meetLink().trim() ? "Join meeting" : captureState() === "pending" ? "Waiting for permission" : canRetryCapture(captureState()) ? "Retry" : "Start recording"}
+              </button>
+              <Show when={(hostCapture() || agentCapture()) && disconnected()}>
+                <button type="button" class="button button--secondary button--small" disabled={controlsDisabled()} onClick={() => sendControl("retry")}>Retry</button>
+              </Show>
+              <Show when={readyRoom() || (hostCapture() || agentCapture()) && matchesActiveRoom() && canStop()}>
+                <button type="button" class="button button--danger button--small" disabled={!props.connected || props.meeting.pending()} onClick={leave}>Stop</button>
+              </Show>
+            </div>
             <Show when={props.meeting.error()}><p class="meeting-alert" role="alert">{props.meeting.error()}</p></Show>
+            {readErrorBanner()}
             <p class="meeting-meta" role="status">
               {!props.connected ? "Connect to the runtime before starting a meeting." : setupIssue()
                 ? setupIssue()
                 : startStatus()
                   ? startStatus()
-                  : source() === "system-audio"
-                    ? `${nextSource()}${micEnabled() ? " and microphone" : " only"} · Native capture requires macOS 14.2 or newer. Browser capture uses Meet tab.`
-                    : `${nextSource()}${micEnabled() ? " and microphone" : " only"} · A Meet link alone does not confirm capture.`}
+                  : ready()
+                    ? readyInstructions()
+                    : hostCapture() || agentCapture()
+                      ? listening() ? "Listening" : inactiveLabel()
+                    : source() === "system-audio"
+                      ? `${nextSource()}${micEnabled() ? " and microphone" : " only"} · Native capture requires macOS 14.2 or newer. Browser capture uses Meet tab.`
+                      : `${nextSource()}${micEnabled() ? " and microphone" : " only"} · A Meet link alone does not confirm capture.`}
             </p>
           </div>
           <section class="meeting-recent" aria-label="Recent meetings">
@@ -1156,7 +1265,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
               <time class="meeting-clock" title="Observed recording time">{formatElapsedClock(displayElapsedMs())}</time>
             </div>
             <div class="meeting-meter-area" role="status">
-              <Show when={disconnected()}><span class="meeting-state-word"><Icon name="refresh" size={16} class="meeting-spin" /> Reconnecting…</span></Show>
+              <Show when={disconnected()}><span class="meeting-state-word">{hostCapture() || agentCapture() ? "Audio source lost" : <><Icon name="refresh" size={16} class="meeting-spin" /> Reconnecting…</>}</span></Show>
               <Show when={!disconnected() && paused()}><span class="meeting-state-word">Paused</span></Show>
               <Show when={listening()}>
                 <div class="meeting-live-meter">
@@ -1168,20 +1277,22 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
             </div>
             <span class="meeting-divider meeting-divider--tall" aria-hidden="true" />
             <div class="meeting-source-row meeting-source-row--compact">
-              <button ref={sourceButton} type="button" class="button button--ghost button--small" aria-expanded={sourceMenuOpen()} onClick={() => setSourceMenuOpen(open => !open)}>
-                <Icon name={boundSource() === "system-audio" ? "monitor" : "panel-left"} size={15} />
-                {sourceLabel()}
-              </button>
-              <button type="button" class={`button button--ghost button--small${boundMic() ? " meeting-chip--active" : ""}`} aria-pressed={boundMic()} onClick={() => setMicEnabled(on => !on)}>
-                <Icon name={boundMic() ? "microphone" : "microphone-off"} size={15} />
-                {micLabel()}
-              </button>
-              <Show when={live()}>
-                <span class="meeting-meta">Next meeting: {nextSource()} · {micEnabled() ? "Mic on" : "Mic off"}</span>
+              <Show when={!agentCapture()} fallback={<span class="meeting-meta">{sourceLabel()} · {micLabel()}</span>}>
+                <button ref={sourceButton} type="button" class="button button--ghost button--small" aria-disabled={sourceDisabled()} aria-expanded={sourceMenuOpen()} onClick={toggleSources}>
+                  <Icon name={boundSource() === "system-audio" ? "monitor" : "panel-left"} size={15} />
+                  {sourceLabel()}
+                </button>
+                <button type="button" class={`button button--ghost button--small${boundMic() ? " meeting-chip--active" : ""}`} aria-disabled={sourceDisabled()} aria-pressed={boundMic()} onClick={() => selectAudio(source(), !micEnabled())}>
+                  <Icon name={boundMic() ? "microphone" : "microphone-off"} size={15} />
+                  {micLabel()}
+                </button>
+                <Show when={live() && !hostCapture()}>
+                  <span class="meeting-meta">Next meeting: {nextSource()} · {micEnabled() ? "Mic on" : "Mic off"}</span>
+                </Show>
               </Show>
             </div>
             <div class="meeting-control-actions">
-              <Show when={disconnected()} fallback={
+              <Show when={disconnected() || canRetryCapture(captureState())} fallback={
                 <Show when={live()}>
                   <button type="button" class="button button--secondary button--small" disabled={controlsDisabled()} onClick={() => sendControl(paused() ? "resume" : "pause")}>
                     {paused() ? "Resume" : "Pause"}
@@ -1201,9 +1312,15 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
             </div>
           </div>
           {sourcePicker()}
+          <Show when={ready()}>
+            <Show when={!hostCapture() || meetAttached()}>
+              <p class="meeting-meta" role="status">{readyInstructions()}</p>
+              <button type="button" class="button button--primary button--small" disabled={startDisabled()} onClick={startRecording}>{meetAttached() ? "Join meeting" : "Start recording"}</button>
+            </Show>
+          </Show>
           <Show when={disconnected()}>
             <p class="meeting-alert" role="alert">
-              {textOf(activeSnapshot()?.reason) ?? "Audio source disconnected."} Audio gap · Earlier transcript entries are preserved.
+              {captureNotice(captureState()) ?? textOf(activeSnapshot()?.reason) ?? "Audio source disconnected."} Audio gap · Earlier transcript entries are preserved.
             </p>
           </Show>
           <Show when={!disconnected() && screen() === "disconnected"}>
@@ -1260,7 +1377,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
               </Show>
               <Show when={disconnected()}>
                 <div class="meeting-listening" role="status">Waiting for audio…</div>
-                <div class="meeting-listening" role="status">Meeting audio paused. Reconnecting…</div>
+                <Show when={!hostCapture() && !agentCapture()}><div class="meeting-listening" role="status">Meeting audio paused. Reconnecting…</div></Show>
               </Show>
               <Show when={!disconnected() && paused()}>
                 <div class="meeting-listening" role="status">Paused</div>

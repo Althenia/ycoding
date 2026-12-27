@@ -314,7 +314,7 @@ def main():
     assert not (BIN / "ycoding").exists()
     passed("an older version is refused and the first Linux version is named")
 
-    if VERSION == "0.4.3-alpha.2":
+    if VERSION in {"0.4.3-alpha.2", "0.4.3-alpha.3"}:
         install(YCODING_VERSION=VERSION)
     else:
         install()

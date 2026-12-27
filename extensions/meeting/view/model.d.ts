@@ -6,7 +6,9 @@ export default source
 export type ViewInput = {
   meeting?: Partial<NonNullable<MeetingView["meeting"]>>
   health?: Partial<MeetingView["health"]>
-  audio?: Partial<MeetingView["audio"]>
+  audio?: Partial<MeetingView["audio"]> & {
+    captureState?: "pending" | "denied" | "unavailable" | "silent" | "flowing" | "paused" | "lost"
+  }
   analysis?: Partial<MeetingView["analysis"]>
   summary?: Partial<NonNullable<MeetingView["summary"]>>
 }

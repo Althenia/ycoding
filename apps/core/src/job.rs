@@ -317,7 +317,15 @@ impl Jobs {
     }
 
     pub async fn block(&self, input: BlockInput) -> Option<BlockResult> {
-        let (done, backgrounded) = {
+        self.block_inner(input, false).await
+    }
+
+    pub(crate) async fn block_owned(&self, input: BlockInput) -> Option<BlockResult> {
+        self.block_inner(input, true).await
+    }
+
+    async fn block_inner(&self, input: BlockInput, owned: bool) -> Option<BlockResult> {
+        let (done, backgrounded, token) = {
             let mut state = self.0.lock();
             let job = state.jobs.get_mut(&input.id)?;
             if job.info.status != Status::Running {
@@ -330,12 +338,18 @@ impl Jobs {
                 });
             }
             *job.blocking.entry(input.session_id.clone()).or_default() += 1;
-            (job.done.subscribe(), job.backgrounded.subscribe())
+            (
+                job.done.subscribe(),
+                job.backgrounded.subscribe(),
+                job.token,
+            )
         };
         let _release = Release {
             inner: self.0.clone(),
             id: input.id.clone(),
             session_id: input.session_id.clone(),
+            token,
+            owned,
         };
         let finished = async {
             let Some(info) = watched(done).await else {
@@ -597,6 +611,8 @@ struct Release {
     inner: Arc<Inner>,
     id: String,
     session_id: session::Id,
+    token: u64,
+    owned: bool,
 }
 
 impl Drop for Release {
@@ -605,7 +621,7 @@ impl Drop for Release {
         let Some(job) = state.jobs.get_mut(&self.id) else {
             return;
         };
-        if job.info.status != Status::Running || job.is_backgrounded {
+        if job.token != self.token || job.info.status != Status::Running || job.is_backgrounded {
             return;
         }
         match job.blocking.get_mut(&self.session_id) {
@@ -614,6 +630,11 @@ impl Drop for Release {
                 job.blocking.remove(&self.session_id);
             }
             None => {}
+        }
+        if self.owned && job.blocking.is_empty() {
+            let task = job.finish(Status::Cancelled);
+            drop(state);
+            drop(task);
         }
     }
 }

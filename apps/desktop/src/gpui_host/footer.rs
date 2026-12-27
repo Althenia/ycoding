@@ -183,7 +183,9 @@ fn auto_model_suffix(value: &str) -> Option<&str> {
         .filter(|rest| rest.starts_with('·'))
 }
 
-pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
+pub(crate) type Items = (Vec<Item>, Vec<Item>);
+
+pub(crate) fn items(facts: &Facts<'_>) -> Items {
     let mut left = vec![Item::new(
         "composer-agent",
         None,
@@ -383,6 +385,67 @@ fn fit_with_compact(
 #[cfg(test)]
 fn fit_with(left: Vec<Item>, right: &[Item], width: f32, gap: f32, inset: f32) -> Vec<Item> {
     fit_with_compact(left, right, width, gap, inset, false)
+}
+
+fn tool_items(state: &State, mut fresh: Items, previous: Option<&Items>) -> Items {
+    if state.chat.selected_session.is_none() {
+        return fresh;
+    }
+    if state.chat.session.is_none() {
+        let failed = matches!(state.chat.transcript, Read::Failed(_));
+        if !failed && let Some(items) = previous {
+            return items.clone();
+        }
+        let label = if failed {
+            "Session unavailable"
+        } else {
+            "Reading Session…"
+        };
+        fresh.0 = vec![Item::new("footer-session", None, label, Tone::Plain)];
+    } else if let Some((left, right)) = previous {
+        let snapshot = state.companion.as_ref();
+        if snapshot.is_none_or(|data| matches!(data.context, Read::Loading | Read::Unavailable)) {
+            let at = fresh
+                .0
+                .iter()
+                .position(|item| matches!(item.id, "companion-context" | "footer-cache"))
+                .unwrap_or(fresh.0.len());
+            fresh.0.splice(
+                at..at,
+                left.iter()
+                    .filter(|item| matches!(item.id, "composer-approval" | "composer-execution"))
+                    .cloned(),
+            );
+            let at = usize::from(
+                fresh
+                    .1
+                    .first()
+                    .is_some_and(|item| item.id == "footer-update"),
+            );
+            fresh.1.splice(
+                at..at,
+                right
+                    .iter()
+                    .filter(|item| matches!(item.id, "composer-goal" | "footer-defer"))
+                    .cloned(),
+            );
+        }
+        if snapshot.is_none_or(|data| matches!(data.activity, Read::Loading | Read::Unavailable)) {
+            let at = fresh
+                .1
+                .iter()
+                .position(|item| item.id == "footer-usage")
+                .unwrap_or(fresh.1.len());
+            fresh.1.splice(
+                at..at,
+                right
+                    .iter()
+                    .filter(|item| matches!(item.id, "footer-subagents" | "footer-shells"))
+                    .cloned(),
+            );
+        }
+    }
+    fresh
 }
 
 fn activity_facts(state: &State) -> Facts<'_> {
@@ -732,8 +795,48 @@ impl Desktop {
         button.into_any_element()
     }
 
+    pub(super) fn follow_tool_footer(&mut self, next: &State) {
+        let prior = &self.state;
+        let Some(origin) = &next.chat.restoring_origin else {
+            self.restoring_footer = None;
+            return;
+        };
+        if !self.tool_page_open()
+            || next.page != Page::Chat
+            || prior.settings != next.settings
+            || prior.chat.selected_session != next.chat.selected_session
+            || matches!(next.chat.transcript, Read::Failed(_))
+            || next.companion.as_ref().is_some_and(|data| {
+                matches!(data.context, Read::Ready(_) | Read::Failed(_))
+                    && matches!(data.activity, Read::Ready(_) | Read::Failed(_))
+            })
+        {
+            self.restoring_footer = None;
+        } else if prior.connection.revision() != next.connection.revision() {
+            self.restoring_footer = prior
+                .chat
+                .transcript_pages
+                .as_ref()
+                .filter(|history| {
+                    history.page.origin.as_ref() == Some(origin)
+                        && Some(&history.page.session) == next.chat.selected_session.as_ref()
+                        && prior
+                            .chat
+                            .session
+                            .as_ref()
+                            .is_some_and(|row| row.id == history.page.session)
+                })
+                .map(|_| items(&self.footer_facts()));
+        }
+    }
+
     pub(super) fn status_footer(&self, palette: ShellPalette, width: f32) -> Stateful<Div> {
-        let (mut left, right) = items(&self.footer_facts());
+        let fresh = items(&self.footer_facts());
+        let (mut left, right) = if self.tool_page_open() {
+            tool_items(&self.state, fresh, self.restoring_footer.as_ref())
+        } else {
+            fresh
+        };
         if self.state.page == Page::Chat && self.state.dot_thread.is_none() {
             let current = self.state.chat.selected_session.as_ref();
             let changing = current.is_some_and(|id| self.state.model_changes.contains_key(id));
@@ -1245,6 +1348,87 @@ mod tests {
                 "Commands",
             ]
         );
+    }
+
+    #[test]
+    fn a_reloading_session_tool_never_substitutes_draft_access_or_masks_a_failure() {
+        let prior = policy(ui::ExecutionMode::Sandboxed, false);
+        let known = items(&Facts {
+            agent: Some("reviewer".into()),
+            model: Some("fixture/scripted".into()),
+            policy: Some(&prior),
+            subagents: Some(2),
+            ..Facts::default()
+        });
+        let mut state = State::default();
+        state.chat.selected_session = Some("ses_a".into());
+        state.chat.transcript = Read::Loading;
+        let pending = || {
+            items(&Facts {
+                draft_approval: Some("Default"),
+                ..Facts::default()
+            })
+        };
+        let restoring = tool_items(&state, pending(), Some(&known));
+        assert_eq!(restoring, known);
+        assert_eq!(
+            texts(&restoring.0),
+            [
+                "reviewer",
+                "ϟ fixture/scripted",
+                "Approval: Always Ask",
+                "Sandboxed"
+            ]
+        );
+        let untrusted = tool_items(&state, pending(), None);
+        assert_eq!(texts(&untrusted.0), ["Reading Session…"]);
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_a".into(),
+            title: "Session".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 1,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: false,
+            running: false,
+            waiting: false,
+        });
+        let current = || {
+            items(&Facts {
+                agent: Some("new agent".into()),
+                context: Some(12),
+                cache_tenths: Some(None),
+                ..Facts::default()
+            })
+        };
+        let partly = tool_items(&state, current(), Some(&known));
+        assert_eq!(
+            texts(&partly.0),
+            ["new agent", "Approval: Always Ask", "Sandboxed", "ctx 12%"]
+        );
+        assert_eq!(
+            texts(&partly.1),
+            ["Goal off", "defer off", "subagents 2", "Usage", "Commands"]
+        );
+        let mut snapshot = crate::companion::Snapshot::new(crate::companion::Owner {
+            session: "ses_a".into(),
+            revision: 2,
+            generation: 3,
+        });
+        snapshot.context = Read::Failed("Could not read policy".into());
+        snapshot.activity = Read::Failed("Could not read activity".into());
+        state.companion = Some(snapshot);
+        assert_eq!(tool_items(&state, current(), Some(&known)), current());
+        state.chat.session = None;
+        state.chat.transcript = Read::Failed("Disconnected".into());
+        let failed = tool_items(&state, pending(), Some(&known));
+        assert_eq!(texts(&failed.0), ["Session unavailable"]);
+        state.chat.selected_session = None;
+        assert_eq!(tool_items(&state, pending(), None), pending());
     }
 
     #[test]

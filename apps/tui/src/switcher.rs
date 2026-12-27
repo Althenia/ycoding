@@ -114,9 +114,13 @@ pub(crate) struct State {
     deleting_in_flight: BTreeSet<String>,
     active_close: Option<ActiveClose>,
     archiving: Option<(String, String, u8)>,
+    from_side: bool,
+    removing: BTreeSet<String>,
     renaming: Option<String>,
     search: Option<(String, Result<Vec<Value>, String>)>,
     search_serial: u64,
+    search_at: Option<Instant>,
+    searching: Option<futures_util::future::AbortHandle>,
     tab: u8,
     pub(crate) managing: Option<String>,
     pinned: Vec<Value>,
@@ -182,6 +186,7 @@ pub(crate) enum Next {
 }
 
 pub(crate) fn open(app: &mut App) {
+    app.switcher.cancel_search();
     app.modal = Modal::Sessions(Select::default());
     let dot_threads = std::mem::take(&mut app.switcher.dot_threads);
     let dot_threads_loading = app.switcher.dot_threads_loading;
@@ -200,6 +205,8 @@ pub(crate) fn open(app: &mut App) {
     }
     app.switcher = State {
         search_serial: app.switcher.search_serial,
+        removing: std::mem::take(&mut app.switcher.removing),
+        active_close: app.switcher.active_close.take(),
         running,
         live_running,
         dot_threads,
@@ -211,8 +218,10 @@ pub(crate) fn open(app: &mut App) {
 }
 
 pub(crate) fn disconnected(app: &mut App) {
+    app.switcher.cancel_search();
     app.switcher.activity_changes = None;
     app.switcher.deleting_in_flight.clear();
+    app.switcher.removing.clear();
     app.switcher.live_running.clear();
     app.switcher.running.clear();
     app.switcher.waiting.clear();
@@ -243,6 +252,11 @@ pub(crate) fn observe(app: &mut App, event: &Value) -> bool {
     let session_id = field(data, "sessionID");
     let target = root_id.or(session_id);
     let is_child = root_id.is_some() && session_id.is_some() && root_id != session_id;
+    if matches!(kind, "session.unarchived" | "session.deleted")
+        && let Some(id) = session_id
+    {
+        app.switcher.removing.remove(id);
+    }
     enum Change {
         Started,
         Stopped,
@@ -460,6 +474,41 @@ pub(crate) fn parse_dot_threads(value: &Value) -> Vec<DotThreadSummary> {
 }
 
 pub(crate) fn sessions<'a>(app: &'a App, filter: &str) -> Vec<(&'a Value, &'static str)> {
+    grouped(app, filter, app.switcher.tab)
+}
+
+pub(crate) fn side_sessions(app: &App) -> Vec<(&Value, &'static str)> {
+    grouped(app, "", 0)
+        .into_iter()
+        .filter(|(session, _)| {
+            session["time"]["archived"].is_null()
+                && !is_removed(session)
+                && field(session, "id").is_some_and(|id| !app.switcher.removing.contains(id))
+        })
+        .collect()
+}
+
+pub(crate) fn remove_from_side(app: &mut App, id: String) {
+    if !app.can_write() || app.session_list_error.is_some() {
+        app.status(
+            "Wait for the Session list to sync before removing a Session",
+            true,
+        );
+        return;
+    }
+    let Some(name) = side_sessions(app)
+        .into_iter()
+        .find(|(s, _)| field(s, "id") == Some(id.as_str()))
+        .map(|(s, _)| terminal::safe(title(s)))
+    else {
+        return;
+    };
+    app.modal = Modal::Sessions(Select::default());
+    app.switcher.from_side = true;
+    app.switcher.archiving = Some((id, name, 2));
+}
+
+fn grouped<'a>(app: &'a App, filter: &str, tab: u8) -> Vec<(&'a Value, &'static str)> {
     let query = filter.trim().to_lowercase();
     let matches = |session: &Value| title(session).to_lowercase().contains(&query);
     let searched = app
@@ -552,7 +601,7 @@ pub(crate) fn sessions<'a>(app: &'a App, filter: &str) -> Vec<(&'a Value, &'stat
     })
     .filter(|(_, category)| {
         !filter.is_empty()
-            || match app.switcher.tab {
+            || match tab {
                 0 => !matches!(*category, "Archived" | "Removed"),
                 1 => *category == "Archived",
                 _ => *category == "Removed",
@@ -729,6 +778,11 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         )
     });
     match (action, target, id) {
+        (Some("session_archive"), Some(session), Some(id))
+            if app.switcher.removing.contains(&id) && !is_removed(&session) =>
+        {
+            Next::None
+        }
         (Some("session_delete"), Some(_), Some(id)) => {
             if app.switcher.deleting_in_flight.contains(&id) {
                 return Next::None;
@@ -772,16 +826,19 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             };
             match select.bound_key(key, &app.keymap, &view, viewport) {
                 dialog::Outcome::Close => {
+                    app.switcher.cancel_search();
                     app.modal = Modal::None;
                     Next::None
                 }
                 dialog::Outcome::Submit(index) => Next::Submit(index),
                 dialog::Outcome::None if select.filter.text() != filter => {
-                    if select.filter.text().is_empty() {
-                        return Next::None;
+                    app.switcher.cancel_search();
+                    app.switcher.search = None;
+                    app.switcher.search_serial = app.switcher.search_serial.wrapping_add(1);
+                    if !select.filter.text().is_empty() {
+                        app.switcher.search_at = Some(Instant::now() + Duration::from_millis(120));
                     }
-                    let query = select.filter.text();
-                    Next::Op(issue_search(&mut app.switcher, query))
+                    Next::None
                 }
                 dialog::Outcome::None => Next::None,
             }
@@ -790,6 +847,28 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
 }
 
 fn confirm(app: &mut App, key: Key) -> Next {
+    if app.switcher.from_side && matches!(key, Key::Escape | Key::Enter) {
+        app.switcher.from_side = false;
+        app.modal = Modal::None;
+        if key == Key::Enter
+            && (!app.can_write()
+                || app.session_list_error.is_some()
+                || !app.switcher.archiving.as_ref().is_some_and(|(id, _, _)| {
+                    side_sessions(app)
+                        .iter()
+                        .any(|(s, _)| field(s, "id") == Some(id.as_str()))
+                }))
+        {
+            app.switcher.archiving = None;
+            app.status("Session list changed; nothing was removed", true);
+            return Next::None;
+        }
+        if key == Key::Enter
+            && let Some((id, _, 2)) = &app.switcher.archiving
+        {
+            app.switcher.removing.insert(id.clone());
+        }
+    }
     let Some((id, _, choice)) = app.switcher.archiving.as_mut() else {
         return Next::None;
     };
@@ -847,20 +926,55 @@ pub(crate) fn click(
     Some(Key::Enter)
 }
 
-fn issue_search(state: &mut State, query: String) -> Op {
-    state.search_serial = state.search_serial.wrapping_add(1);
-    Op::Search {
-        query,
-        serial: state.search_serial,
+impl State {
+    fn cancel_search(&mut self) {
+        self.search_at = None;
+        if let Some(read) = self.searching.take() {
+            read.abort();
+        }
     }
+
+    pub(crate) fn reading_search(&mut self, read: futures_util::future::AbortHandle) {
+        self.searching = Some(read);
+    }
+}
+
+pub(crate) fn search_at(app: &App) -> Option<Instant> {
+    if matches!(app.modal, Modal::Sessions(_)) {
+        app.switcher.search_at
+    } else {
+        None
+    }
+}
+
+pub(crate) fn take_search(app: &mut App, now: Instant) -> Option<Op> {
+    let Modal::Sessions(select) = &app.modal else {
+        app.switcher.cancel_search();
+        return None;
+    };
+    if now < app.switcher.search_at? {
+        return None;
+    }
+    app.switcher.search_at = None;
+    let query = select.filter.text();
+    (!query.is_empty()).then_some(Op::Search {
+        query,
+        serial: app.switcher.search_serial,
+    })
 }
 
 pub(crate) fn follow(app: &mut App) -> Vec<Op> {
     let mut ops = vec![Op::Activity];
     if let Modal::Sessions(select) = &app.modal
+        && app.switcher.search_at.is_none()
+        && app.switcher.searching.is_none()
         && !select.filter.text().is_empty()
     {
-        ops.push(issue_search(&mut app.switcher, select.filter.text()));
+        app.switcher.search_serial = app.switcher.search_serial.wrapping_add(1);
+        ops.push(Op::Search {
+            query: select.filter.text(),
+            serial: app.switcher.search_serial,
+        });
     }
     ops
 }
@@ -1165,6 +1279,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
             {
                 return false;
             }
+            app.switcher.searching = None;
             app.switcher.search = Some((query, result));
             false
         }
@@ -1219,9 +1334,23 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
         Outcome::Changed(op, Ok(())) => {
             match &op {
                 Op::Archive(id) | Op::RemoveWorkspace(id) => {
+                    if app.switcher.removing.contains(id) {
+                        app.list.retain(|s| field(s, "id") != Some(id.as_str()));
+                        app.switcher
+                            .pinned
+                            .retain(|s| field(s, "id") != Some(id.as_str()));
+                        app.switcher
+                            .roots
+                            .retain(|s| field(s, "id") != Some(id.as_str()));
+                        app.status(
+                            "Session removed · restore in Session library › Removed",
+                            false,
+                        );
+                    }
                     ack_active_close(app, id);
                 }
                 Op::Unarchive(id) => {
+                    app.switcher.removing.remove(id);
                     if active_close_matches(app, id) {
                         clear_active_close(app);
                     }
@@ -1253,6 +1382,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
                     "archive session"
                 }
                 Op::RemoveWorkspace(id) => {
+                    app.switcher.removing.remove(&id);
                     fail_active_close(app, &id);
                     "remove session from workspace"
                 }
@@ -2075,6 +2205,55 @@ mod tests {
         ];
         open(&mut app);
         app
+    }
+
+    #[test]
+    fn library_search_coalesces_typing_and_ignores_old_replies_even_when_the_text_returns() {
+        let mut app = open_with_two();
+        let size = (110, 50);
+        for ch in "Other".chars() {
+            assert!(matches!(key(&mut app, Key::Char(ch), size), Next::None));
+        }
+        assert_eq!(chosen(&app, "Other", 0).as_deref(), Some("other"));
+        let due = search_at(&app).expect("search wake");
+        assert!(take_search(&mut app, due - Duration::from_millis(1)).is_none());
+        assert_eq!(follow(&mut app), [Op::Activity]);
+        let Some(Op::Search { query, serial }) = take_search(&mut app, due) else {
+            panic!("one final search")
+        };
+        assert_eq!(query, "Other");
+        assert!(take_search(&mut app, due).is_none());
+        key(&mut app, Key::Char('x'), size);
+        key(&mut app, Key::Backspace, size);
+        let found = |serial, title: &str| Outcome::Searched {
+            query: query.clone(),
+            serial,
+            result: Ok(vec![json!({"id":"remote","title":title})]),
+        };
+        apply(&mut app, found(serial, "Other stale"));
+        assert_eq!(chosen(&app, "Other", 0).as_deref(), Some("other"));
+        let due = search_at(&app).unwrap();
+        let Some(Op::Search { serial: latest, .. }) = take_search(&mut app, due) else {
+            panic!("changed query")
+        };
+        apply(&mut app, found(latest, "Other fresh"));
+        apply(&mut app, found(serial, "Other stale"));
+        let shown = options(&app, "Other", 10);
+        assert!(shown.iter().any(|item| item.title == "Other fresh"));
+        assert!(!shown.iter().any(|item| item.title == "Other stale"));
+        key(&mut app, Key::Char('x'), size);
+        key(&mut app, Key::Backspace, size);
+        assert_eq!(chosen(&app, "Other", 0).as_deref(), Some("other"));
+        for _ in 0..5 {
+            key(&mut app, Key::Backspace, size);
+        }
+        assert!(search_at(&app).is_none());
+        key(&mut app, Key::Paste("new".into()), size);
+        let due = search_at(&app).unwrap();
+        key(&mut app, Key::Escape, size);
+        assert!(take_search(&mut app, due).is_none());
+        open(&mut app);
+        assert!(search_at(&app).is_none());
     }
 
     #[test]

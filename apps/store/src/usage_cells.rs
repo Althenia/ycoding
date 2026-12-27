@@ -145,7 +145,7 @@ impl Cell {
             || self.counts.iter().any(|value| *value < 0)
             || !self.generation_rate.is_finite()
             || self.generation_rate < 0.0
-            || self.amounts[6..].iter().any(Decimal::is_negative)
+            || self.amounts[6..=10].iter().any(Decimal::is_negative)
             || self.counts[16] > self.counts[6]
             || self.counts[USAGE_REPORTED] > self.counts[0]
             || (self.counts[16] == 0 && self.amounts[10] != Decimal::default())
@@ -527,22 +527,21 @@ fn projection(request: Measures<'_>, dimensions: Dimensions) -> Result<Projectio
             .cost
             .filter(|cost| cost.is_finite() && *cost >= 0.0)
             .unwrap_or(0.0),
-        if request.cache_read_reported == Some(1) {
-            tokens.input.get() + tokens.cache.read.get() + tokens.cache.write.get()
-        } else {
-            0.0
-        },
+        0.0,
     ];
     if counts.iter().any(|value| *value < 0) || amounts.iter().any(|value| !value.is_finite()) {
         return Err(Error::Rejected("invalid prepared Usage contribution"));
     }
-    let amounts = amounts
+    let mut amounts = amounts
         .into_iter()
         .map(Decimal::from_f64)
         .collect::<Result<Vec<_>, _>>()?;
     let context = amounts[1]
         .checked_add(&amounts[4])?
         .checked_add(&amounts[5])?;
+    if request.cache_read_reported == Some(1) {
+        amounts[11] = context.clone();
+    }
     Ok(Projection {
         time: request.time_created,
         dimensions,
@@ -1438,6 +1437,14 @@ mod tests {
         let mut bytes = vec![CODEC_V3];
         Field::encode(&legacy, &mut bytes).unwrap();
         assert_eq!(CellTable::decode(&bytes).unwrap(), row);
+        row.counts[0] = 1;
+        row.counts[6] = 1;
+        row.counts[16] = 1;
+        for (index, name) in AMOUNTS.iter().enumerate().take(11).skip(6) {
+            row.amounts[index] = Decimal::from_i64(-1);
+            assert!(CellTable::encode(&row).is_err(), "{name}");
+            row.amounts[index] = Decimal::default();
+        }
         row.generation_rate = f64::NAN;
         assert!(CellTable::encode(&row).is_err());
     }

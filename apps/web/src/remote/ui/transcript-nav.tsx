@@ -81,7 +81,12 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const [clearance, setClearance] = createSignal(0)
   const [heldActivityHeight, setHeldActivityHeight] = createSignal<number>()
   const targets = () => navigationTargets(scrollTop(), !away())
-  const placed = createMemo(() => props.position)
+  const [match, setMatch] = createSignal<TranscriptPosition>()
+  const placed = createMemo(() => match() ?? props.position)
+  const positioned = () => {
+    if (match() !== undefined) setMatch(undefined)
+    else props.onPositioned?.()
+  }
   const activeSession = createMemo(() => remote.state().activeSessionID)
   const status = createMemo(() => remote.state().view?.status)
   const messages = createMemo(() => props.messages())
@@ -131,6 +136,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   let jumping = false
   let jumpingTop = false
   let selecting = false
+  let searchRevision = 0
+  let searching = false
   let draggingSelection = false
   let dragOrigin: { readonly x: number; readonly y: number } | undefined
   let dragPointerY: number | undefined
@@ -157,7 +164,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const distance = () => scrollRoot ? Math.max(0, scrollRoot.scrollHeight - scrollRoot.clientHeight - scrollRoot.scrollTop) : 0
   /** Tells the store which rows to keep loaded: those around the first message in view, or the newest ones. */
   const reportReader = (viewport: DOMRect) => {
-    if (placed() !== undefined || jumping || jumpingTop || selecting) return
+    if (placed() !== undefined || jumping || jumpingTop || selecting || searching) return
     if (following()) return remote.store.readAt(undefined)
     for (const element of list?.querySelectorAll<HTMLElement>(":scope > [data-message-id]") ?? []) {
       const bounds = element.getBoundingClientRect()
@@ -188,7 +195,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   }
   const visibility = createThrottler(showPromptsInView, { wait: 100 })
   const settle = createDebouncer(() => {
-    if (jumpingTop && loadingOlder() || !jumping && !jumpingTop && !selecting) return
+    if (jumpingTop && remote.state().history?.status === "loading" || !jumping && !jumpingTop && !selecting) return
     const landed = selecting
     jumping = false
     jumpingTop = false
@@ -274,7 +281,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       }
       setFollowing(true)
       pin()
-      props.onPositioned?.()
+      positioned()
       return
     }
     virtual.measureLayout()
@@ -308,7 +315,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
         if (step.done) {
           pinnedTop = root.scrollTop
           if (position.back && position.key) openMapAt(position.key)
-          props.onPositioned?.()
+          positioned()
           return
         }
         settle(frames - 1, step.stable)
@@ -356,7 +363,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     }
     if (jumpingTop) {
       setScrollTop(scrollRoot.scrollTop)
-      if (scrollRoot.scrollTop <= 8) jumpingTop = false
+      if (scrollRoot.scrollTop <= 8 && remote.state().history?.status !== "loading") jumpingTop = false
       visibility.maybeExecute()
       return
     }
@@ -378,7 +385,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
         cancelAnimationFrame(settling)
         settling = undefined
       }
-      props.onPositioned?.()
+      positioned()
     }
     if (event instanceof WheelEvent && event.deltaY < 0 && !event.ctrlKey && !event.metaKey) setIntent("leaving")
     if (event.type === "touchstart" && event instanceof TouchEvent) touchY = event.touches.length === 1 ? event.touches[0]?.clientY : undefined
@@ -393,10 +400,14 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   }
   const jumpToBottom = () => {
     if (!scrollRoot) return
+    const separated = gap() !== undefined
+    setMatch(undefined)
+    setFinding(false)
+    selecting = false
     setFollowing(followState(following(), { kind: "jump", distance: distance() }))
     jumpingTop = false
     remote.store.followLatest()
-    if (gap() !== undefined) {
+    if (separated) {
       jumping = false
       queueMicrotask(pin)
       return
@@ -418,7 +429,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   }, { defer: true }))
   const openBeginning = async () => {
     if (await remote.store.openHistoryAt()) return
-    for (let before = remote.state().history?.before, previous: string | undefined; before !== undefined && before !== previous && mounted && active() && jumpingTop;) {
+    for (let before = remote.state().history?.before, previous: string | undefined; before !== undefined && before !== previous;) {
+      if (!mounted || !active() || !jumpingTop) return
       remote.store.readAt(messages()[0]?.id)
       await remote.store.loadOlderMessages()
       previous = before
@@ -426,7 +438,10 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     }
   }
   const jumpToTop = () => {
-    if (!scrollRoot) return
+    if (!scrollRoot || jumpingTop && remote.state().history?.status === "loading") return
+    setMatch(undefined)
+    setFinding(false)
+    selecting = false
     setFollowing(followState(following(), { kind: "top", distance: distance() }))
     jumping = false
     jumpingTop = true
@@ -434,7 +449,6 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       virtual.virtualizer.scrollToOffset(0, { behavior: jumpBehavior() })
       return
     }
-    if (loadingOlder()) return
     setLoadingOlder(true)
     void openBeginning().finally(() => {
       setLoadingOlder(false)
@@ -490,6 +504,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     setReturnAnchor(undefined)
     setScreenNotice(undefined)
     pendingFocus = undefined
+    setMatch(undefined)
   }, { defer: true }))
   const selectPrompt = (id: string) => {
     const index = virtual.indexByKey().get(id)
@@ -522,12 +537,32 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     if (findOrigin?.isConnected && !findOrigin.closest("[inert]")) findOrigin.focus({ preventScroll: true })
     findOrigin = undefined
   }
+  const cancelFind = () => {
+    searchRevision += 1
+    searching = false
+    remote.store.cancelHistoryJump()
+  }
+  const find = async (query: string, before?: string) => {
+    const revision = ++searchRevision
+    jumpingTop = false
+    searching = true
+    const result = await remote.store.findInHistory(query, before)
+    if (revision !== searchRevision) return undefined
+    if (result?.status !== "found") searching = false
+    return result
+  }
   const showFound = (messageID: string) => {
     const row = rows().find((item) => item.kind === "message" && item.message.id === messageID)
-    if (row === undefined) return
-    selectPrompt(row.id)
+    searching = false
+    if (row === undefined || !scrollRoot) return
+    jumping = false
+    jumpingTop = false
+    selecting = false
     pendingFocus = undefined
-    wrapper?.querySelector<HTMLInputElement>(".conversation-find__field")?.focus({ preventScroll: true })
+    setFollowing(false)
+    const bar = wrapper?.querySelector<HTMLElement>(".conversation-find")
+    setMatch({ key: row.id, top: scrollRoot.scrollTop, offset: (bar?.offsetHeight ?? 0) + 12 })
+    bar?.querySelector<HTMLInputElement>(".conversation-find__field")?.focus({ preventScroll: true })
   }
   onMount(() => {
     window.addEventListener(CONVERSATION_FIND_EVENT, openFind)
@@ -881,7 +916,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   }
   return <div class="transcript-navigation" classList={{ "transcript-navigation--empty": ids().length === 0 && !screenNotice() }} ref={wrapper} data-running={status() === "running" ? "" : undefined} data-waiting={props.waiting ? "" : undefined} data-live={live() ? "" : undefined} onFocusIn={readComponent} onPointerDown={readComponent}>
     <PromptRail prompts={ticks()} visible={visible()} onSelect={selectPrompt} actions={promptActions} />
-    <Show when={finding() && active()}><ConversationFind find={remote.store.findInHistory} cancel={remote.store.cancelHistoryJump} show={showFound} close={closeFind} /></Show>
+    <Show when={finding() && active()}><ConversationFind find={find} cancel={cancelFind} show={showFound} close={closeFind} /></Show>
     <Show when={screenNotice()}>{(message) => <p class="transcript-navigation__history-error" role="status">{message()}</p>}</Show>
     <Show when={historyHeader() === "loading"}><div class="transcript-navigation__history-loading"><LoadingPlaceholder kind="history" label="Loading older messages…" /></div></Show>
     <Show when={historyHeader() === "beginning"}><p class="transcript-navigation__beginning">Beginning of conversation</p></Show>
@@ -902,7 +937,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
         const first = () => { const current = message(); return current !== undefined && current.id === id }
         const prompt = () => { const current = message(); return current !== undefined && (current.kind === "user" || dotSteerDisplay(current) !== undefined) }
         return <li class="transcript-navigation__item" classList={{ "motion-enter": !settled }} data-message-id={id} data-index={row.index()} data-settled={settled ? "" : undefined} data-prompt-id={prompt() ? id : undefined} data-spine={spine()?.kind} data-last={row.index() === ids().length - 1 ? "" : undefined} tabindex={prompt() ? -1 : undefined} style={{ "inset-block-start": `${row.top()}px`, "--yc-enter-step": String(step) }}
-          onFocusOut={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) virtual.release(id) }}
+          onFocusOut={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) virtual.release(id) }}
           ref={(element) => {
             row.measure(element)
             const hasComposition = createMemo(() => {

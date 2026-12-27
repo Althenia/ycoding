@@ -50,6 +50,7 @@ pub struct Start {
     pub title: String,
     pub engineering_model: Option<model::Ref>,
     pub live: Overrides,
+    pub capture: Option<CaptureChoice>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +76,65 @@ impl CaptureSource {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureChoice {
+    pub source: CaptureSource,
+    pub include_mic: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureState {
+    Pending,
+    Denied,
+    Unavailable,
+    Silent,
+    Flowing,
+    Paused,
+    Lost,
+}
+
+impl CaptureState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Denied => "denied",
+            Self::Unavailable => "unavailable",
+            Self::Silent => "silent",
+            Self::Flowing => "flowing",
+            Self::Paused => "paused",
+            Self::Lost => "lost",
+        }
+    }
+
+    pub(super) fn phase(self) -> Phase {
+        match self {
+            Self::Pending | Self::Denied | Self::Unavailable => Phase::Ready,
+            Self::Silent | Self::Flowing | Self::Paused => Phase::Listening,
+            Self::Lost => Phase::Reconnecting,
+        }
+    }
+
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Pending => Some(
+                "Waiting for Start on the runtime machine’s private capture page. Open it with Retry there.",
+            ),
+            Self::Denied => Some(
+                "Sharing was declined. Retry to request fresh permission on the runtime machine.",
+            ),
+            Self::Unavailable => Some(
+                "Capture unavailable. Check the host browser, source and transcription settings, then retry.",
+            ),
+            Self::Silent => Some("Waiting for audio from the selected source"),
+            Self::Flowing => None,
+            Self::Paused => Some("Paused"),
+            Self::Lost => {
+                Some("Capture interrupted. Retry to share again or Stop to end the meeting.")
+            }
+        }
+    }
+}
+
 pub struct Join {
     pub meet: String,
     pub speaking_enabled: bool,
@@ -84,6 +144,7 @@ pub struct Join {
 }
 
 pub enum Control {
+    Capture(CaptureChoice),
     Mute(bool),
     Pause,
     Resume,
@@ -116,9 +177,30 @@ pub struct Snapshot {
     pub partial_start_ms: Option<u64>,
     pub source: Option<CaptureSource>,
     pub include_mic: Option<bool>,
+    pub capture_state: Option<CaptureState>,
 }
 
 impl Snapshot {
+    fn sync_capture(&mut self, runtime: &MeetingRuntime) {
+        let Some((choice, state)) = runtime.host_status(&self.meeting_id) else {
+            return;
+        };
+        if self.capture_state == state
+            && (state.is_none()
+                || (self.source == Some(choice.source)
+                    && self.include_mic == Some(choice.include_mic)))
+        {
+            return;
+        }
+        self.phase = state.map_or(Phase::Left, CaptureState::phase);
+        self.muted = state == Some(CaptureState::Paused);
+        self.reason = state.and_then(CaptureState::reason);
+        self.capture_state = state;
+        self.source = state.map(|_| choice.source);
+        self.include_mic = state.map(|_| choice.include_mic);
+        self.revision += 1;
+    }
+
     fn clear_partial(&mut self) {
         self.partial_transcript = None;
         self.partial_segment_id = None;
@@ -227,6 +309,7 @@ impl State {
             return Err(Error::Conflict("Join before changing voice controls"));
         }
         match action {
+            Control::Capture(_) => return Err(STALE),
             Control::Mute(value) => self.snapshot.muted = value,
             Control::Pause => {
                 self.paused = true;
@@ -382,7 +465,11 @@ impl Coordinator {
 
     pub fn snapshot(&self, id: Option<&str>) -> Result<Option<Snapshot>, Error> {
         let current = lock(&self.current);
-        let result = current.as_ref().map(|c| lock(&c.state).snapshot.clone());
+        let result = current.as_ref().map(|c| {
+            let mut guard = lock(&c.state);
+            guard.snapshot.sync_capture(&self.runtime);
+            guard.snapshot.clone()
+        });
         if id.is_some() && result.as_ref().map(|s| s.meeting_id.as_str()) != id {
             return Err(STALE);
         }
@@ -410,6 +497,11 @@ impl Coordinator {
                 return Err(BUSY);
             }
             revision = snapshot.revision + 1;
+        }
+        if start.capture.is_some() && self.runtime.capturing() {
+            return Err(Error::Conflict(
+                "Stop the other capture before sharing this meeting",
+            ));
         }
         let db = self.runtime.database().clone();
         let check = id.clone();
@@ -500,6 +592,7 @@ impl Coordinator {
             partial_start_ms: None,
             source: None,
             include_mic: None,
+            capture_state: None,
         };
         let state = State {
             snapshot: snapshot.clone(),
@@ -514,6 +607,12 @@ impl Coordinator {
             state: Arc::new(Mutex::new(state)),
             task: None,
         });
+        if let Some(choice) = start.capture {
+            self.runtime
+                .request_capture(&snapshot.meeting_id, &start.request_id, choice, false)
+                .await?;
+            return self.snapshot(Some(&snapshot.meeting_id))?.ok_or(STALE);
+        }
         Ok(snapshot)
     }
 
@@ -543,7 +642,8 @@ impl Coordinator {
         }
         let state = self.state(id)?;
         let selection = {
-            let s = lock(&state);
+            let mut s = lock(&state);
+            s.snapshot.sync_capture(&self.runtime);
             if s.seen.contains(request) {
                 return Ok(s.snapshot.clone());
             }
@@ -571,8 +671,14 @@ impl Coordinator {
         let binding = exec::spawn_blocking(move || selection.bind(&credentials))
             .await
             .map_err(|_| CLOSED)??;
+        self.runtime.supersede_capture(id).await?;
         let (wake, woken) = async_channel::bounded(1);
         let mut guard = lock(&state);
+        if guard.snapshot.capture_state.take().is_some() {
+            guard.snapshot.source = None;
+            guard.snapshot.include_mic = None;
+            guard.snapshot.reason = None;
+        }
         if guard.snapshot.phase != Phase::Ready {
             return Err(STALE);
         }
@@ -610,13 +716,60 @@ impl Coordinator {
         request: &str,
         action: Control,
     ) -> Result<Snapshot, Error> {
-        let _gate = if matches!(action, Control::Leave) {
-            Some(self.gate.lock().await)
-        } else {
-            None
-        };
+        let closed = self.gate.lock().await;
+        if *closed && !matches!(action, Control::Leave) {
+            return Err(CLOSED);
+        }
         let state = self.state(id)?;
-        if matches!(action, Control::Leave) && lock(&state).snapshot.phase == Phase::Ready {
+        let snapshot = self.snapshot(Some(id))?.ok_or(STALE)?;
+        if snapshot.capture_state.is_some() || matches!(action, Control::Capture(_)) {
+            {
+                let state = lock(&state);
+                if state.seen.contains(request) && !matches!(action, Control::Leave) {
+                    return Ok(snapshot);
+                }
+                if !matches!(action, Control::Leave) && state.seen.len() >= 4096 {
+                    return Err(Error::Conflict(
+                        "Meeting control limit reached; leave this meeting",
+                    ));
+                }
+            }
+            match action {
+                Control::Capture(choice)
+                    if snapshot.phase == Phase::Ready || snapshot.capture_state.is_some() =>
+                {
+                    self.runtime
+                        .request_capture(id, request, choice, false)
+                        .await?;
+                }
+                Control::Retry => {
+                    let choice = CaptureChoice {
+                        source: snapshot.source.ok_or(STALE)?,
+                        include_mic: snapshot.include_mic.unwrap_or(false),
+                    };
+                    self.runtime
+                        .request_capture(id, request, choice, true)
+                        .await?;
+                }
+                Control::Pause | Control::Resume => {
+                    self.runtime
+                        .pause_host(id, matches!(action, Control::Pause))
+                        .await?
+                }
+                Control::Leave => self.runtime.leave_host(id).await?,
+                _ => {
+                    return Err(Error::Conflict(
+                        "This control is not available for the current capture",
+                    ));
+                }
+            }
+            let mut guard = lock(&state);
+            guard.seen.insert(request.to_owned());
+            guard.snapshot.revision += 1;
+            guard.snapshot.sync_capture(&self.runtime);
+            return Ok(guard.snapshot.clone());
+        }
+        if matches!(action, Control::Leave) && snapshot.phase == Phase::Ready {
             self.runtime
                 .database()
                 .update_meeting(id, Some("stopped"), Change::Keep, Change::Keep)

@@ -560,6 +560,9 @@ pub trait EngineBackend: Send + Sync {
     ) -> Option<model::Ref> {
         None
     }
+    fn ranking_model(&self, _session_id: &session::Id) -> Option<model::Ref> {
+        None
+    }
     fn session_directory(&self, _session_id: &session::Id) -> Option<PathBuf> {
         None
     }
@@ -631,6 +634,19 @@ impl EngineBackend for ServiceEngineBackend {
         self.service.system2_candidate(session_id, system1)
     }
 
+    fn ranking_model(&self, session_id: &session::Id) -> Option<model::Ref> {
+        let session = self.service.store.get_cached(session_id).ok()??;
+        super::selection(
+            &self.service.models,
+            &self.service.agents.snapshot(),
+            &session.info,
+            &EvalOptions {
+                progression: self.progression,
+                ..EvalOptions::default()
+            },
+        )
+    }
+
     fn session_directory(&self, session_id: &session::Id) -> Option<PathBuf> {
         self.service.session_directory(session_id)
     }
@@ -670,8 +686,20 @@ impl DecisionEngine {
         }
     }
 
-    pub(crate) fn ranking_off(&self, request: &DecisionRequest) -> bool {
-        self.feedback.off(request.component, &request.version())
+    pub(crate) async fn ranking_off(&self, session: &session::Id, basis: &Basis) -> bool {
+        if !self
+            .feedback
+            .has_disabled_ranking(basis.component, &basis.version)
+        {
+            return false;
+        }
+        let backend = self.backend.clone();
+        let id = session.clone();
+        let model = crate::exec::spawn_read_blocking(move || backend.ranking_model(&id)).await;
+        match model {
+            Ok(model) => self.feedback.off(&basis.cohort(model.as_ref())),
+            Err(_) => true,
+        }
     }
 
     pub(crate) fn ranks(
@@ -941,7 +969,12 @@ impl DecisionEngine {
                 let uncertain = needs_escalation(&s1_answers);
 
                 let mut escalation_failure = None;
-                let mut tokens_complete = s1.usage_complete && !stale;
+                let mut usage = observed_usage(&s1);
+                let mut cached = s1.cached;
+                if let Some((known, complete)) = budget.take_usage() {
+                    usage = merge_usage(usage, Usage { known, complete });
+                    cached = false;
+                }
                 if request.escalation == EscalationPolicy::OnUncertainty
                     && uncertain
                     && let Some(s2_candidate) =
@@ -954,7 +987,7 @@ impl DecisionEngine {
                     let s2 = if budget.exhausted() {
                         Err(Error::Unavailable)
                     } else {
-                        let answered = backend
+                        backend
                             .evaluate(BackendCall {
                                 input: envelope,
                                 session_id: session_owned,
@@ -968,26 +1001,22 @@ impl DecisionEngine {
                                 bypass_cache,
                                 budget: budget.clone(),
                             })
-                            .await;
-                        tokens_complete &= answered.is_ok();
-                        answered
+                            .await
                     };
+                    if let Ok(stage) = &s2 {
+                        usage = merge_usage(usage, observed_usage(stage));
+                    } else if let Some((known, complete)) = budget.take_usage() {
+                        usage = merge_usage(usage, Usage { known, complete });
+                        cached = false;
+                    } else {
+                        usage.complete = false;
+                    }
                     let s2 = s2.and_then(|s2| {
                         parse_typed_answers(&contract, &s2.output).map(|answers| (s2, answers))
                     });
                     match s2 {
                         Ok((s2, s2_answers)) => {
                             let abstained = any_abstained(&s2_answers);
-                            let usage = merge_usage(
-                                Usage {
-                                    known: s1.usage,
-                                    complete: tokens_complete,
-                                },
-                                Usage {
-                                    known: s2.usage,
-                                    complete: s2.usage_complete,
-                                },
-                            );
                             let outcome = DecisionOutcome {
                                 answers: s2_answers,
                                 path: ExecutionPath::System2Escalated,
@@ -996,7 +1025,7 @@ impl DecisionEngine {
                                 latency_ms: started.elapsed().as_millis() as u64,
                                 tokens: usage.known,
                                 tokens_complete: usage.complete,
-                                cached: s1.cached && s2.cached,
+                                cached: cached && s2.cached,
                                 escalated: true,
                                 validation_failures: total_validation_failures
                                     + s2.validation_failures,
@@ -1024,9 +1053,9 @@ impl DecisionEngine {
                     model: s1.model,
                     system2_model: None,
                     latency_ms: started.elapsed().as_millis() as u64,
-                    tokens: s1.usage,
-                    tokens_complete,
-                    cached: s1.cached,
+                    tokens: usage.known,
+                    tokens_complete: usage.complete,
+                    cached,
                     escalated: false,
                     validation_failures: total_validation_failures,
                     abstained,
@@ -1066,15 +1095,12 @@ impl Basis {
 
 impl DecisionRequest {
     pub(crate) fn basis(&self) -> Basis {
+        let version = self.version();
+        let evidence = ycoding_schema::stringify_json(&build_envelope(self));
         Basis {
-            identity: sha256(&format!(
-                "{}\n{}\n{}",
-                self.component,
-                self.version(),
-                ycoding_schema::stringify_json(&self.state)
-            )),
+            identity: sha256(&format!("{}\n{version}\n{evidence}", self.component)),
             component: self.component,
-            version: self.version(),
+            version,
         }
     }
 
@@ -1084,7 +1110,11 @@ impl DecisionRequest {
             .iter()
             .chain(&self.constraints)
             .map(String::as_str)
-            .chain(self.questions.iter().map(TypedQuestion::instructions))
+            .chain(
+                self.questions
+                    .iter()
+                    .flat_map(|q| [q.kind_label(), q.name(), q.instructions()]),
+            )
             .collect::<Vec<_>>()
             .join("\n");
         sha256(&text)[..8].to_owned()
@@ -1099,19 +1129,47 @@ fn model_label(model: &model::Ref) -> String {
     )
 }
 
-fn total_tokens(usage: &JsonValue) -> Option<u64> {
+fn token_counts(usage: &JsonValue) -> Option<[Option<u64>; 5]> {
     let JsonValue::Object(usage) = usage else {
         return None;
     };
     let number = |usage: &JsonObject, key: &str| match usage.get(&key.into()) {
-        Some(JsonValue::Number(value)) => *value as u64,
-        _ => 0,
+        Some(JsonValue::Number(value))
+            if *value >= 0.0 && value.fract() == 0.0 && *value <= 9_007_199_254_740_991.0 =>
+        {
+            Some(*value as u64)
+        }
+        _ => None,
     };
-    let cache = match usage.get(&"cache".into()) {
-        Some(JsonValue::Object(cache)) => number(cache, "read") + number(cache, "write"),
-        _ => 0,
+    let cache = |key| match usage.get(&"cache".into()) {
+        Some(JsonValue::Object(cache)) => number(cache, key),
+        _ => None,
     };
-    Some(number(usage, "input") + number(usage, "output") + number(usage, "reasoning") + cache)
+    Some([
+        number(usage, "input"),
+        number(usage, "output"),
+        number(usage, "reasoning"),
+        cache("read"),
+        cache("write"),
+    ])
+}
+
+fn total_tokens(usage: &JsonValue) -> Option<u64> {
+    token_counts(usage)?
+        .into_iter()
+        .flatten()
+        .reduce(u64::saturating_add)
+}
+
+fn observed_usage(stage: &BackendResponse) -> Usage {
+    let counts = stage.usage.as_ref().and_then(token_counts);
+    let reported = counts.is_some_and(|values| values.iter().any(Option::is_some));
+    Usage {
+        known: stage.usage.clone().filter(|_| reported),
+        complete: stage.usage_complete
+            && (stage.cached && stage.usage.is_none()
+                || counts.is_some_and(|values| values.iter().all(Option::is_some))),
+    }
 }
 
 fn log_outcome(component: &str, decision_types: &str, outcome: &DecisionOutcome) {

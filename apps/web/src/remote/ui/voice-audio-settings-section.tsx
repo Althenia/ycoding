@@ -27,6 +27,7 @@ import {
   cloudPreviewIssue,
   createVoicePreviewController,
 } from "./voice-audio-settings"
+import { createVoiceOutput } from "./voice-output"
 import "./voice-audio-settings-section.css"
 
 const meterBars = 37
@@ -269,7 +270,12 @@ export function VoiceAudioSettingsSection(props: {
     ...(props.onSaved ? { onSaved: props.onSaved } : {}),
   })
 
-  props.registerReset?.(model.reset)
+  const output = createVoiceOutput(model.cancel)
+  const reset = () => {
+    model.reset()
+    output.reset()
+  }
+  props.registerReset?.(reset)
   onCleanup(() => props.registerReset?.(undefined))
   onMount(() => {
     model.refreshDevices()
@@ -312,7 +318,7 @@ export function VoiceAudioSettingsSection(props: {
       <Show when={!props.registerReset}>
         <header class="voice-sec__head">
           <h1 tabindex="-1">Voice &amp; audio</h1>
-          <button type="button" class="voice-sec__reset" onClick={model.reset}>
+          <button type="button" class="voice-sec__reset" onClick={reset}>
             <Icon name="refresh" size={15} />
             Reset
           </button>
@@ -451,9 +457,9 @@ export function VoiceAudioSettingsSection(props: {
         <div class="voice-sec__row" data-pid="out">
           <div class="voice-sec__label">
             <strong>Output device</strong>
-            <small>Uses the system audio route.</small>
+            <small role="status">{output.hint()}</small>
           </div>
-          <span class="voice-sec__value">System default</span>
+          {output.control()}
         </div>
       </div>
 

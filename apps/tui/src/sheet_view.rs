@@ -110,6 +110,13 @@ fn saved(app: &App, board: &Board) -> Vec<sheet::Saved> {
     if items.is_empty() && app.sheets.classic {
         return items;
     }
+    if app.sheets.view == View::Board && !app.sheets.classic && app.id.is_some() {
+        items.extend(
+            crate::files::documents(app)
+                .into_iter()
+                .map(sheet::Saved::Document),
+        );
+    }
     let files = board
         .units
         .iter()
@@ -460,6 +467,12 @@ fn body(
                     ),
                     None,
                     "explore",
+                ),
+                sheet::Saved::Document(file) => (
+                    "DOCUMENT".to_owned(),
+                    wrapped(&terminal::safe(&file.name), width, 2, TEXT, true),
+                    None,
+                    "open",
                 ),
                 sheet::Saved::File {
                     path,

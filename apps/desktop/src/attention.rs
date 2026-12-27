@@ -24,42 +24,189 @@ pub enum Effect {
     Stop,
 }
 
+impl Kind {
+    fn enabled(self, settings: crate::preferences::Attention) -> bool {
+        settings.enabled
+            && match self {
+                Self::Request => settings.needs_input,
+                Self::Complete => settings.task_complete,
+                Self::Failure => settings.task_failed,
+            }
+    }
+}
+
+impl Sound {
+    pub fn audio(self, cue: crate::preferences::AttentionCue) -> std::borrow::Cow<'static, [u8]> {
+        use crate::preferences::AttentionCue;
+        use crate::voice_audio::{CUE_RATE, Cue, CueKind, cue_samples, wav};
+        use std::borrow::Cow;
+        let voice = match cue {
+            AttentionCue::Event => {
+                return Cow::Borrowed(match self {
+                    Self::Permission => include_bytes!("../../tui/assets/audio/staplebops-06.mp3"),
+                    Self::Question => include_bytes!("../../tui/assets/audio/bip-bop-03.mp3"),
+                    Self::Complete => include_bytes!("../../tui/assets/audio/bip-bop-01.mp3"),
+                    Self::Failure => include_bytes!("../../tui/assets/audio/nope-03.mp3"),
+                });
+            }
+            AttentionCue::Glass => Cue::Glass,
+            AttentionCue::Felt => Cue::Felt,
+        };
+        let kind = match self {
+            Self::Question | Self::Permission => CueKind::Listen,
+            Self::Complete => CueKind::Done,
+            Self::Failure => CueKind::Pause,
+        };
+        Cow::Owned(wav(&cue_samples(voice, kind), CUE_RATE))
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Notification {
+    kind: Kind,
+    pub title: String,
+}
+
+impl Notification {
+    pub fn for_event(
+        kind: Kind,
+        settings: crate::preferences::Attention,
+        state: &crate::ui::State,
+        event: &Value,
+    ) -> Self {
+        let title = settings
+            .show_session_title
+            .then(|| {
+                let session = session_of(event).filter(|id| !id.is_empty())?;
+                let page = crate::view::visible(&state.sessions, state.connection.revision())?;
+                let title = page
+                    .items
+                    .iter()
+                    .find(|row| row.id == session && !row.removed)?
+                    .title
+                    .trim();
+                (!title.is_empty() && !title.chars().any(char::is_control))
+                    .then(|| crate::view::safe_text(title))
+            })
+            .flatten()
+            .unwrap_or_else(|| "YCoding".into());
+        Self { kind, title }
+    }
+
+    pub fn body(&self) -> &'static str {
+        match self.kind {
+            Kind::Request => "A Session is waiting for your decision.",
+            Kind::Complete => "A Session finished running.",
+            Kind::Failure => "A Session failed. Open YCoding to review it.",
+        }
+    }
+
+    pub fn eligible(&self, settings: crate::preferences::Attention, focused: bool) -> bool {
+        !focused
+            && settings.notifications
+            && self.kind.enabled(settings)
+            && (settings.show_session_title || self.title == "YCoding")
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Access {
+    #[default]
+    Unknown,
+    Undetermined,
+    Denied,
+    Allowed,
+    Failed,
+}
+
 #[derive(Default)]
 pub struct NotificationAuthorization {
-    requested: bool,
-    allowed: Option<bool>,
-    failed: bool,
+    access: Access,
+    checking: bool,
+    pending: Vec<Notification>,
 }
 
 impl NotificationAuthorization {
     pub fn begin(&mut self) -> bool {
-        if self.requested {
-            return false;
+        self.access == Access::Unknown && self.recheck()
+    }
+
+    pub fn recheck(&mut self) -> bool {
+        !std::mem::replace(&mut self.checking, true)
+    }
+
+    pub fn can_request(&self) -> bool {
+        self.access == Access::Undetermined && !self.checking
+    }
+
+    pub fn request(&mut self) -> bool {
+        self.can_request() && self.recheck()
+    }
+
+    pub fn schedule(&mut self, notification: Notification) -> Option<Notification> {
+        match self.allowed() {
+            Some(true) => Some(notification),
+            Some(false) => None,
+            None => {
+                self.pending.push(notification);
+                None
+            }
         }
-        self.requested = true;
-        true
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    pub fn finish(
+        &mut self,
+        access: Access,
+        settings: crate::preferences::Attention,
+        focused: bool,
+    ) -> Vec<Notification> {
+        self.checked(access);
+        let mut batch = std::mem::take(&mut self.pending);
+        batch.retain(|alert| access == Access::Allowed && alert.eligible(settings, focused));
+        batch
+    }
+
+    fn checked(&mut self, access: Access) {
+        self.access = access;
+        self.checking = false;
     }
 
     pub fn resolve(&mut self, allowed: bool) {
-        self.allowed = Some(allowed);
+        self.checked(if allowed {
+            Access::Allowed
+        } else {
+            Access::Denied
+        });
     }
 
     pub fn allowed(&self) -> Option<bool> {
-        self.allowed
+        if self.checking || self.access == Access::Unknown {
+            return None;
+        }
+        Some(self.access == Access::Allowed)
     }
 
     pub fn fail(&mut self) {
-        self.allowed = Some(false);
-        self.failed = true;
+        self.clear_pending();
+        self.checked(Access::Failed);
     }
 
     pub fn notice(&self) -> Option<&'static str> {
-        if self.failed {
-            return Some("Notification access could not be checked.");
+        if self.checking {
+            return Some("Checking notification access…");
         }
-        (self.allowed == Some(false)).then_some(
-            "Notifications are denied. Allow notifications for YCoding in System Settings.",
-        )
+        match self.access {
+            Access::Denied => Some(
+                "Notifications are denied. Allow notifications for YCoding in System Settings.",
+            ),
+            Access::Failed => Some("Notification access could not be checked."),
+            Access::Undetermined => Some("macOS needs permission to show alerts."),
+            Access::Unknown | Access::Allowed => None,
+        }
     }
 }
 
@@ -270,7 +417,7 @@ impl Attention {
         settings: crate::preferences::Attention,
         mut effect: impl FnMut(Effect),
     ) {
-        if !settings.enabled || !settings.sound {
+        if !settings.enabled || !settings.sound || settings.volume == 0. {
             effect(Effect::Stop);
         }
     }
@@ -300,18 +447,13 @@ impl Attention {
         if self.delivered.len() > 256 {
             self.delivered.pop_front();
         }
-        let wanted = match kind {
-            Kind::Request => settings.needs_input,
-            Kind::Complete => settings.task_complete,
-            Kind::Failure => settings.task_failed,
-        };
-        if !settings.enabled || !wanted {
+        if !kind.enabled(settings) {
             return;
         }
         if settings.notifications && !focused {
             effect(Effect::Notify(kind));
         }
-        if settings.sound {
+        if settings.sound && settings.volume > 0. {
             effect(Effect::Play(sound, settings.volume));
         }
     }
@@ -354,6 +496,220 @@ mod tests {
             Some("Notification access could not be checked.")
         );
         assert!(!failed.begin());
+    }
+
+    #[test]
+    fn notification_permission_recovers_without_replaying_a_denied_alert() {
+        let mut access = NotificationAuthorization::default();
+        let settings = crate::preferences::Attention {
+            enabled: true,
+            ..Default::default()
+        };
+        let request = || Notification {
+            kind: Kind::Request,
+            title: "YCoding".into(),
+        };
+        assert!(!access.request());
+        assert!(access.begin());
+        assert!(!access.recheck());
+        access.checked(Access::Undetermined);
+        assert!(access.request());
+        assert!(!access.request());
+        assert!(access.schedule(request()).is_none());
+        assert!(access.finish(Access::Denied, settings, false).is_empty());
+        assert!(access.schedule(request()).is_none());
+        assert!(!access.request());
+        assert!(access.notice().unwrap().contains("System Settings"));
+        assert!(access.recheck());
+        assert_eq!(access.allowed(), None);
+        assert!(access.finish(Access::Allowed, settings, false).is_empty());
+        assert_eq!(access.notice(), None);
+        assert_eq!(access.allowed(), Some(true));
+        assert_eq!(access.schedule(request()), Some(request()));
+        assert!(access.recheck());
+        assert!(access.schedule(request()).is_none());
+        assert!(access.finish(Access::Failed, settings, false).is_empty());
+        assert_eq!(access.allowed(), Some(false));
+        assert!(access.recheck());
+        assert!(access.schedule(request()).is_none());
+        assert_eq!(access.finish(Access::Allowed, settings, false), [request()]);
+        assert_eq!(access.notice(), None);
+        assert!(!access.request());
+    }
+
+    #[test]
+    fn delayed_permissions_drop_disabled_changed_and_foreground_notifications() {
+        let settings = crate::preferences::Attention {
+            enabled: true,
+            ..Default::default()
+        };
+        let request = || Notification {
+            kind: Kind::Request,
+            title: "YCoding".into(),
+        };
+        let mut access = NotificationAuthorization::default();
+        for (current, focused) in [
+            (settings, true),
+            (
+                crate::preferences::Attention {
+                    enabled: false,
+                    ..settings
+                },
+                false,
+            ),
+            (
+                crate::preferences::Attention {
+                    needs_input: false,
+                    ..settings
+                },
+                false,
+            ),
+            (
+                crate::preferences::Attention {
+                    notifications: false,
+                    ..settings
+                },
+                false,
+            ),
+        ] {
+            assert!(access.recheck());
+            assert!(access.schedule(request()).is_none());
+            assert!(access.finish(Access::Allowed, current, focused).is_empty());
+        }
+        assert!(access.recheck());
+        assert!(access.schedule(request()).is_none());
+        access.clear_pending();
+        assert!(access.finish(Access::Allowed, settings, false).is_empty());
+        let detailed = Notification {
+            kind: Kind::Request,
+            title: "Private workspace".into(),
+        };
+        assert!(!detailed.eligible(settings, false));
+        assert!(detailed.eligible(
+            crate::preferences::Attention {
+                show_session_title: true,
+                ..settings
+            },
+            false
+        ));
+    }
+
+    #[test]
+    fn lock_screen_text_uses_only_opted_in_matching_session_metadata_and_fixed_status() {
+        use crate::ui::{AtRevision, Read, SessionPage, SessionRow};
+        let request = json!({"type":"permission.asked","id":"ev1","data":{"sessionID":"s1","title":"approve secret", "text":"private prompt", "requestID":"private id"}});
+        let settings = crate::preferences::Attention {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut state = crate::ui::State {
+            sessions: Read::Ready(AtRevision {
+                revision: 1,
+                value: SessionPage {
+                    items: vec![SessionRow {
+                        id: "s1".into(),
+                        title: "Testing notifications".into(),
+                        directory: None,
+                        parent_id: None,
+                        origin: None,
+                        activity: 1,
+                        archived: false,
+                        removed: false,
+                        pinned: false,
+                        ordinary: true,
+                        status_known: true,
+                        running: false,
+                        waiting: true,
+                    }],
+                    next: None,
+                },
+            }),
+            connection: crate::ui::Connection {
+                phase: crate::ui::ConnectionPhase::Ready {
+                    revision: 1,
+                    version: "test".into(),
+                    pid: 1,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let make = |state: &crate::ui::State, event: &Value, settings| {
+            Notification::for_event(Kind::Request, settings, state, event)
+        };
+        let private = make(&state, &request, settings);
+        assert_eq!(private.title, "YCoding");
+        assert_eq!(private.body(), "A Session is waiting for your decision.");
+        let shown = crate::preferences::Attention {
+            show_session_title: true,
+            ..settings
+        };
+        let titled = make(&state, &request, shown);
+        assert_eq!(titled.title, "Testing notifications");
+        assert_eq!(titled.body(), private.body());
+        let wrong =
+            json!({"type":"question.asked","data":{"sessionID":"s2","title":"private prompt"}});
+        assert_eq!(make(&state, &wrong, shown), private);
+        state.connection.phase = crate::ui::ConnectionPhase::Ready {
+            revision: 2,
+            version: "test".into(),
+            pid: 1,
+        };
+        assert_eq!(make(&state, &request, shown), private);
+        assert_eq!(
+            Notification::for_event(Kind::Complete, shown, &state, &request).body(),
+            "A Session finished running."
+        );
+        assert_eq!(
+            Notification::for_event(Kind::Failure, shown, &state, &request).body(),
+            "A Session failed. Open YCoding to review it."
+        );
+    }
+
+    #[test]
+    fn a_quiet_or_muted_event_is_not_replayed_after_enabling_delivery() {
+        let mut attention = Attention::default();
+        let mut effects = Vec::new();
+        let quiet = crate::preferences::Attention {
+            enabled: true,
+            volume: 0.,
+            ..Default::default()
+        };
+        let event = named("permission.asked");
+        attention.event(&event, quiet, true, |effect| effects.push(effect));
+        let normal = crate::preferences::Attention {
+            volume: 0.5,
+            ..quiet
+        };
+        attention.event(&event, normal, false, |effect| effects.push(effect));
+        assert!(effects.is_empty());
+        Attention::settings_changed(quiet, |effect| effects.push(effect));
+        assert_eq!(effects, vec![Effect::Stop]);
+    }
+
+    #[test]
+    fn selected_attention_cue_reaches_distinct_playable_event_audio() {
+        use crate::preferences::AttentionCue;
+        for sound in [
+            Sound::Permission,
+            Sound::Question,
+            Sound::Complete,
+            Sound::Failure,
+        ] {
+            let bundled = sound.audio(AttentionCue::Event);
+            let glass = sound.audio(AttentionCue::Glass);
+            let felt = sound.audio(AttentionCue::Felt);
+            assert!(!bundled.is_empty());
+            assert!(glass.starts_with(b"RIFF") && felt.starts_with(b"RIFF"));
+            assert!(glass[44..].iter().any(|byte| *byte != 0));
+            assert!(felt[44..].iter().any(|byte| *byte != 0));
+            assert_ne!(glass, felt);
+            assert_ne!(glass, bundled);
+        }
+        for cue in [AttentionCue::Glass, AttentionCue::Felt] {
+            assert_ne!(Sound::Permission.audio(cue), Sound::Complete.audio(cue));
+            assert_ne!(Sound::Complete.audio(cue), Sound::Failure.audio(cue));
+        }
     }
 
     #[test]

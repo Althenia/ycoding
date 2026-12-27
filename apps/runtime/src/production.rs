@@ -153,6 +153,7 @@ pub(crate) struct Factory {
 }
 
 struct Bootstrap {
+    catalog_loaded: bool,
     global: Arc<config::Configuration>,
     client: Client,
     production: Production,
@@ -168,10 +169,71 @@ type ShutdownCompletion = Shared<crate::dispatch::Boxed<Result<(), Failure>>>;
 pub(crate) struct BootstrapOptions {
     pub recover: bool,
     pub ready: Option<watch::Receiver<bool>>,
-    pub bundled_models_raw: Option<&'static str>,
     pub roots_initialized: bool,
     pub operational_version: Option<String>,
     pub sign_ins: Option<std::path::PathBuf>,
+    pub pending: Option<LocalInputs>,
+}
+
+pub(crate) struct LocalInputs {
+    configuration: TaskHandle<Result<Arc<config::Configuration>, Failure>>,
+    catalog: TaskHandle<Result<(Arc<models_dev::Service>, bool), Failure>>,
+}
+
+impl LocalInputs {
+    pub(crate) fn start(production: &Production, bundled: &'static str) -> Self {
+        let configuration = prepare_configuration(production.configuration.clone());
+        let options = production.catalog.clone();
+        let catalog = ycoding_core::exec::spawn_on_pool(async move {
+            let cold = options.file.is_none()
+                && matches!(
+                    ycoding_core::exec::fs::symlink_metadata(&options.cache).await,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+            let service = model_catalog(options, Some(bundled))?;
+            if cold {
+                load_model_catalog(&service).await?;
+            }
+            Ok((service, cold))
+        });
+        Self {
+            configuration,
+            catalog,
+        }
+    }
+}
+
+fn prepare_configuration(
+    options: config::LoadOptions,
+) -> TaskHandle<Result<Arc<config::Configuration>, Failure>> {
+    ycoding_core::exec::spawn_blocking(move || {
+        let started = Instant::now();
+        let configuration = load_global_configuration(&options);
+        crate::launch::startup_stage("global_configuration", started);
+        configuration
+    })
+}
+
+fn model_catalog(
+    options: models_dev::Options,
+    bundled: Option<&'static str>,
+) -> Result<Arc<models_dev::Service>, Failure> {
+    let mut catalog =
+        models_dev::Service::new(options).map_err(|_| unavailable("model catalog"))?;
+    if let Some(raw) = bundled {
+        catalog = catalog.with_bundled_raw(raw);
+    }
+    Ok(Arc::new(catalog))
+}
+
+async fn load_model_catalog(catalog: &models_dev::Service) -> Result<(), Failure> {
+    let started = Instant::now();
+    catalog.get().await.map_err(|error| {
+        eprintln!("production composition diagnostic: stage=model catalog; category={error:?}");
+        unavailable("model catalog")
+    })?;
+    crate::launch::startup_stage("model_catalog", started);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -342,13 +404,21 @@ impl Core {
         let events = Feed::attach(&client);
         let git = Arc::new(git::Service::new(16 * 1024 * 1024));
         let globals_started = Instant::now();
-        let (globals, global) = match async {
-            let options_for_config = production.configuration.clone();
-            let global = ycoding_core::exec::spawn_blocking(move || {
-                load_global_configuration(&options_for_config)
-            })
-            .await
-            .map_err(|_| unavailable("global configuration"))??;
+        let (globals, global, catalog_loaded) = match async {
+            let (configuration, catalog) = match options.pending {
+                Some(inputs) => (inputs.configuration, Some(inputs.catalog)),
+                None => (
+                    prepare_configuration(production.configuration.clone()),
+                    None,
+                ),
+            };
+            let global = configuration
+                .await
+                .map_err(|_| unavailable("global configuration"))??;
+            let (catalog, catalog_loaded) = match catalog {
+                Some(task) => task.await.map_err(|_| unavailable("model catalog"))??,
+                None => (model_catalog(production.catalog.clone(), None)?, false),
+            };
             let accounts = globals::Globals::claude_accounts(
                 options
                     .sign_ins
@@ -363,7 +433,7 @@ impl Core {
                 options.ready.clone(),
                 options.operational_version.clone(),
             )?;
-            globals::Globals::start_with_bundled_models(
+            globals::Globals::start_with_catalog(
                 client.clone(),
                 &production,
                 credentials.clone(),
@@ -371,10 +441,10 @@ impl Core {
                 git.clone(),
                 composition,
                 accounts,
-                options.bundled_models_raw,
+                catalog,
                 &global,
             )
-            .map(|globals| (globals, global))
+            .map(|globals| (globals, global, catalog_loaded))
         }
         .await
         {
@@ -403,6 +473,7 @@ impl Core {
         };
         match Core::bootstrap(
             Bootstrap {
+                catalog_loaded,
                 global,
                 client,
                 production,
@@ -446,6 +517,7 @@ impl Core {
         context: &owner::Context,
     ) -> Result<Self, Failure> {
         let Bootstrap {
+            catalog_loaded,
             global,
             client,
             production,
@@ -475,16 +547,10 @@ impl Core {
             .map_err(|_| unavailable("integration switches"))?,
         );
         let catalog_fut = async {
-            let catalog_started = Instant::now();
-            globals.catalog.get().await.map_err(|error| {
-                eprintln!(
-                    "production composition diagnostic: stage=model catalog; category={error:?}"
-                );
-                Failure::Unavailable("model catalog unavailable".into())
-            })?;
-            globals.start_catalog_refresh()?;
-            crate::launch::startup_stage("model_catalog", catalog_started);
-            Ok::<(), Failure>(())
+            if !catalog_loaded {
+                load_model_catalog(&globals.catalog).await?;
+            }
+            globals.start_catalog_refresh()
         };
         let config_fut = async move {
             ycoding_core::exec::spawn_blocking(move || {
@@ -2481,7 +2547,7 @@ impl Factory {
                 agents: agents.clone(),
                 models: helper_models.clone(),
                 executor: self.executor.clone(),
-                flights: Default::default(),
+                flights: ycoding_core::resources::decision::Flights::new(self.globals.decision_limits.clone()),
                 feedback: self.globals.decision_feedback.clone(),
             });
             services.permissions.set_reviewer(decisions.clone());

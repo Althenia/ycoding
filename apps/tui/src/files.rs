@@ -113,11 +113,23 @@ enum Place {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct FileRef {
+pub(crate) struct FileRef {
     session: String,
     path: String,
-    name: String,
+    pub name: String,
     digest: Option<String>,
+}
+
+impl FileRef {
+    pub(crate) fn source(&self) -> &str {
+        if self.digest.is_some() {
+            "Attachment"
+        } else {
+            self.path
+                .rsplit_once(['/', '\\'])
+                .map_or("Written file", |(dir, _)| dir)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -276,24 +288,31 @@ pub(crate) fn open(app: &mut App) {
 }
 
 pub(crate) fn open_path(app: &mut App, path: &str) -> Option<Op> {
-    open(app);
-    match std::mem::take(&mut app.modal) {
-        Modal::Files(mut state) => {
-            let file = FileRef {
-                session: session_id(app),
-                name: base_name(path),
-                path: path.to_owned(),
-                digest: None,
-            };
-            let op = state.resolve(app, file, Purpose::View);
-            app.modal = Modal::Files(state);
-            op
-        }
-        other => {
-            app.modal = other;
-            None
-        }
+    let file = FileRef {
+        session: session_id(app),
+        name: base_name(path),
+        path: path.to_owned(),
+        digest: None,
+    };
+    open_file(app, file)
+}
+
+pub(crate) fn open_document(app: &mut App, file: &FileRef) -> Option<Op> {
+    if app.id.as_ref() != Some(&file.session) || !documents(app).contains(file) {
+        app.status("That document is no longer in this Session", true);
+        return None;
     }
+    open_file(app, file.clone())
+}
+
+fn open_file(app: &mut App, file: FileRef) -> Option<Op> {
+    open(app);
+    let Modal::Files(mut state) = std::mem::take(&mut app.modal) else {
+        unreachable!()
+    };
+    let op = state.resolve(app, file, Purpose::View);
+    app.modal = Modal::Files(state);
+    op
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -310,8 +329,8 @@ fn size_label(size: Option<u64>) -> String {
 }
 
 fn base_name(path: &str) -> String {
-    path.trim_end_matches('/')
-        .rsplit('/')
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
         .next()
         .filter(|name| !name.is_empty())
         .unwrap_or(path)
@@ -399,51 +418,58 @@ fn parts(messages: &[Value]) -> impl Iterator<Item = (&Value, &Value)> {
     })
 }
 
-fn artifact_entries(app: &App) -> Vec<Entry> {
+pub(crate) fn documents(app: &App) -> Vec<FileRef> {
     let session = session_id(app);
-    let mut entries: Vec<Entry> = crate::attachment::list(&app.transcript.messages)
+    let mut entries = crate::attachment::list(&app.transcript.messages)
         .into_iter()
-        .map(|(name, digest)| Entry {
-            name: name.clone(),
-            meta: "attachment".into(),
-            target: Target::File(FileRef {
-                session: session.clone(),
-                path: name.clone(),
-                name,
-                digest: Some(digest),
-            }),
+        .map(|(name, digest)| FileRef {
+            session: session.clone(),
+            path: name.clone(),
+            name,
+            digest: Some(digest),
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let mut paths = std::collections::BTreeSet::new();
     for (_, part) in parts(&app.transcript.messages) {
-        let written = matches!(
+        if !matches!(
             part["name"].as_str(),
             Some("write" | "edit" | "patch" | "apply_patch")
-        ) && part["state"]["status"] == "completed";
-        let input = &part["state"]["input"];
-        let Some(path) = text(input, "path")
-            .or_else(|| text(input, "filePath"))
-            .filter(|_| written)
-        else {
-            continue;
-        };
-        if entries
-            .iter()
-            .any(|entry| matches!(&entry.target, Target::File(file) if file.path == path))
+        ) || part["state"]["status"] != "completed"
         {
             continue;
         }
-        entries.push(Entry {
-            name: base_name(&path),
-            meta: "written by this Session".into(),
-            target: Target::File(FileRef {
-                session: session.clone(),
-                name: base_name(&path),
-                path,
-                digest: None,
-            }),
+        let input = &part["state"]["input"];
+        let Some(path) = input["path"]
+            .as_str()
+            .or_else(|| input["filePath"].as_str())
+            .filter(|path| !path.trim().is_empty() && paths.insert(*path))
+        else {
+            continue;
+        };
+        entries.push(FileRef {
+            session: session.clone(),
+            name: base_name(path),
+            path: path.to_owned(),
+            digest: None,
         });
     }
     entries
+}
+
+fn artifact_entries(app: &App) -> Vec<Entry> {
+    documents(app)
+        .into_iter()
+        .map(|file| Entry {
+            name: file.name.clone(),
+            meta: if file.digest.is_some() {
+                "attachment"
+            } else {
+                "written by this Session"
+            }
+            .into(),
+            target: Target::File(file),
+        })
+        .collect()
 }
 
 fn output(part: &Value) -> String {

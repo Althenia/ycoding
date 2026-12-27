@@ -1,3 +1,4 @@
+import { isSessionDirectoryPath } from "@ycoding-ai/remote"
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
 import { formatElapsedClock } from "../meeting"
 import { Icon, type IconName } from "../../ui/icon"
@@ -34,6 +35,7 @@ import {
   type TeamTreeNode,
 } from "./team-ops"
 import { KeyedRows } from "./keyed-rows"
+import { middlePath } from "./middle-path"
 import "./team-ops.css"
 
 const elapsed = (start: number | undefined, end: number | undefined) => start === undefined || end === undefined ? "—" : formatElapsedClock(end - start)
@@ -552,6 +554,22 @@ export function ShellsOpsView(props: {
   </section>
 }
 
+function WorkLocation(props: {
+  readonly label: "Location" | "Directory"
+  readonly machineName?: string
+  readonly machineLocation?: string
+  readonly directory?: string
+  readonly branch?: string
+}) {
+  const unknown = "Not reported by this machine"
+  const directory = () => isSessionDirectoryPath(props.directory) ? props.directory : undefined
+  return <>
+    <Show when={props.machineName}>{name => <div class="team-ops__info-row"><dt>Machine</dt><dd>{name()}<Show when={props.machineLocation}>{location => ` · ${location()}`}</Show></dd></div>}</Show>
+    <div class="team-ops__info-row"><dt>{props.label}</dt><dd title={directory()} aria-label={directory()}>{middlePath(directory() ?? unknown)}</dd></div>
+    <div class="team-ops__info-row"><dt>Branch</dt><dd>{props.branch?.trim() || unknown}</dd></div>
+  </>
+}
+
 export function AgentDetailView(props: {
   readonly task: TeamSubagent
   readonly branch?: string
@@ -658,10 +676,8 @@ export function AgentDetailView(props: {
       <Show when={props.task.projectID}>{(pid) => <div class="team-ops__info-row"><dt>Project</dt><dd><Show when={props.onOpenProject} fallback={projectNameOf(props.projects, pid())}>{open => <button type="button" class="team-ops__inline-link" onClick={() => open()(pid())}>{projectNameOf(props.projects, pid())}</button>}</Show></dd></div>}</Show>
       <div class="team-ops__info-row"><dt>Owner</dt><dd><button type="button" class="team-ops__inline-link" onClick={() => (props.onOpenParent ?? props.onOpenSession)(props.task.parentID)}>{props.parentName ?? (props.task.parentID === props.rootID ? "Team lead" : props.task.parentID)}<Icon name="arrow-up-right" size={14} /></button></dd></div>
       <div class="team-ops__info-row"><dt>Session</dt><dd><button type="button" class="team-ops__inline-link" aria-label={`Open session ${props.task.sessionID}`} onClick={() => props.onOpenSession(props.task.sessionID)}>{props.task.sessionID}<Icon name="arrow-up-right" size={14} /></button></dd></div>
-      <Show when={props.task.machineID ?? props.task.machineName}><div class="team-ops__info-row"><dt>Machine</dt><dd>{machineNameOf(props.machines, props.task.machineID, props.task.machineName)}</dd></div></Show>
-      <div class="team-ops__info-row"><dt>Location</dt><dd>{machineLocation() ?? "Not reported by this machine"}</dd></div>
-      <div class="team-ops__info-row"><dt>Directory</dt><dd>{props.task.directory ?? props.directory ?? "Not reported by this machine"}</dd></div>
-      <div class="team-ops__info-row"><dt>Branch</dt><dd>{props.branch ?? props.task.branch ?? "Not reported by this machine"}</dd></div>
+      <WorkLocation label="Location" machineName={machineNameOf(props.machines, props.task.machineID, props.task.machineName)} machineLocation={machineLocation()}
+        directory={props.task.directory ?? props.directory} branch={props.branch ?? props.task.branch} />
       <div class="team-ops__info-row"><dt>Model</dt><dd>{props.task.modelLabel ?? "Not reported by this machine"}</dd></div>
       <For each={props.linkedShells.filter(shell => shell.pid !== undefined)}>{shell => <div class="team-ops__info-row"><dt>Process</dt><dd><button type="button" class="team-ops__inline-link" onClick={() => props.onSelectShell(shell.id)}>PID {shell.pid}</button></dd></div>}</For>
     </dl>
@@ -715,15 +731,28 @@ export function ShellOutputView(props: {
   const command = () => props.output.command ?? props.shell.command
   let following = true
   createEffect(on(() => shellExecution(props.shell), () => { following = true }, { defer: true }))
+  const followTail = () => {
+    if (following && preRef) preRef.scrollTop = preRef.scrollHeight
+  }
+  const bindOutput = (element: HTMLPreElement) => {
+    preRef = element
+    const resize = new ResizeObserver(followTail)
+    resize.observe(element)
+    onCleanup(() => {
+      resize.disconnect()
+      preRef = undefined
+    })
+  }
   const jumpToLatest = () => {
     following = true
-    if (preRef) preRef.scrollTop = preRef.scrollHeight
+    followTail()
+    preRef?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" })
   }
   const text = createMemo(() => props.output.text)
   createEffect((previous: number) => {
     text()
     const evicted = props.output.evictedLines ?? 0
-    if (following) queueMicrotask(() => { if (following) jumpToLatest() })
+    if (following) queueMicrotask(followTail)
     if (!following && preRef && evicted > previous) {
       const lineHeight = Number.parseFloat(getComputedStyle(preRef).lineHeight)
       if (Number.isFinite(lineHeight) && lineHeight > 0) {
@@ -762,10 +791,7 @@ export function ShellOutputView(props: {
       <Show when={props.projectName}>{name => <div class="team-ops__info-row"><dt>Project</dt><dd><Show when={props.onOpenProject} fallback={name()}>{open => <button type="button" class="team-ops__inline-link" onClick={() => open()()}>{name()}<Icon name="arrow-up-right" size={14} /></button>}</Show></dd></div>}</Show>
       <div class="team-ops__info-row"><dt>Owner</dt><dd><button type="button" class="team-ops__inline-link" onClick={props.onOpenOwner}>{props.ownerLabel}<Icon name="arrow-up-right" size={14} /></button></dd></div>
       <div class="team-ops__info-row"><dt>Session</dt><dd><Show when={props.onOpenSession} fallback={props.sessionName}>{open => <button type="button" class="team-ops__inline-link" onClick={() => open()(props.shell.ownerID)}>{props.sessionName}<Icon name="arrow-up-right" size={14} /></button>}</Show></dd></div>
-      <Show when={props.machineName}>{(name) => <div class="team-ops__info-row"><dt>Machine</dt><dd>{name()}</dd></div>}</Show>
-      <div class="team-ops__info-row"><dt>Location</dt><dd>{props.machineLocation ?? "Not reported by this machine"}</dd></div>
-      <Show when={props.shell.cwd}>{(cwd) => <div class="team-ops__info-row"><dt>Directory</dt><dd>{cwd()}</dd></div>}</Show>
-      <div class="team-ops__info-row"><dt>Branch</dt><dd>{props.branch ?? "Not reported by this machine"}</dd></div>
+      <WorkLocation label="Directory" machineName={props.machineName} machineLocation={props.machineLocation} directory={props.shell.cwd} branch={props.branch} />
       <div class="team-ops__info-row"><dt>Command</dt><dd>{command()}</dd></div>
       <Show when={props.shell.pid !== undefined}><div class="team-ops__info-row"><dt>Process</dt><dd>PID {props.shell.pid}</dd></div></Show>
       <Show when={props.shell.exit !== undefined}><div class="team-ops__info-row"><dt>Exit status</dt><dd>Exit {props.shell.exit}</dd></div></Show>
@@ -776,7 +802,7 @@ export function ShellOutputView(props: {
     </dl></details>
     <div class="team-ops__output-heading"><h3>Output</h3><button type="button" class="team-view__button" disabled={!props.output.text} onClick={jumpToLatest}>Jump to latest</button></div>
     <Show when={props.output.hasLoaded && props.output.text.length > 0}>
-      <pre ref={preRef} class="team-ops__logs" tabindex="0" onScroll={event => {
+      <pre ref={bindOutput} class="team-ops__logs" tabindex="0" onScroll={event => {
         const box = event.currentTarget
         following = box.scrollHeight - box.clientHeight - box.scrollTop <= 2
       }}>{text()}</pre>

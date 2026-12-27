@@ -2,11 +2,17 @@ import type { RemoteUsageBreakdown, RemoteUsageCost, RemoteUsageForecast, Remote
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-const amount = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0
+export const usageNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value)
+const amount = (value: unknown) => usageNumber(value) && value >= 0
+
+export function validReportPrice(value: Record<string, unknown>) {
+  return value.cost === undefined ? value.costProvenance === undefined
+    : usageNumber(value.cost) && (value.costProvenance === "recorded" || value.costProvenance === "current_catalog")
+}
 
 export function readUsageCost(value: unknown): RemoteUsageCost | undefined {
   if (!record(value) || !count(value.pricedRequests) || !count(value.unpricedRequests) ||
-    value.known !== undefined && !amount(value.known) || value.total !== undefined && !amount(value.total) ||
+    value.known !== undefined && !usageNumber(value.known) || value.total !== undefined && !usageNumber(value.total) ||
     (value.known === undefined) !== (value.pricedRequests === 0) ||
     (value.known === undefined) !== (value.provenance === undefined) ||
     value.provenance !== undefined && value.provenance !== "recorded" && value.provenance !== "current_catalog" ||
@@ -15,8 +21,8 @@ export function readUsageCost(value: unknown): RemoteUsageCost | undefined {
 }
 
 function breakdown(value: unknown): value is RemoteUsageBreakdown {
-  return record(value) && count(value.requests) && record(value.tokens) && [value.tokens.input, value.tokens.output, value.tokens.reasoning].every(count) &&
-    record(value.tokens.cache) && [value.tokens.cache.read, value.tokens.cache.write].every(count) && readUsageCost(value.cost) !== undefined
+  return record(value) && count(value.requests) && record(value.tokens) && [value.tokens.input, value.tokens.output, value.tokens.reasoning].every(usageNumber) &&
+    record(value.tokens.cache) && [value.tokens.cache.read, value.tokens.cache.write].every(usageNumber) && readUsageCost(value.cost) !== undefined
 }
 
 function unit(value: unknown) {
@@ -51,18 +57,18 @@ export function readSessionUsageResult(value: unknown): SessionUsageReadResult {
     return { status: "invalid", failure: { code: "unexpected_scope", message: "The device returned usage for a different scope." } }
   }
   const cost = value.data.total.cost, coverage = value.data.total.costCoverage
-  if (cost !== undefined && !amount(cost) || coverage !== undefined && !(record(coverage) && count(coverage.pricedRequests) && count(coverage.unpricedRequests))) {
+  if (!validReportPrice(value.data.total) || coverage !== undefined && !(record(coverage) && count(coverage.pricedRequests) && count(coverage.unpricedRequests))) {
     return { status: "invalid", failure: { code: "invalid_metrics", message: "The device returned unreadable Session usage metrics." } }
   }
   const total = value.data.total
-  const tokens = record(total.tokens) && record(total.tokens.cache) && [total.tokens.input, total.tokens.output, total.tokens.reasoning, total.tokens.cache.read, total.tokens.cache.write].every(count)
+  const tokens = record(total.tokens) && record(total.tokens.cache) && [total.tokens.input, total.tokens.output, total.tokens.reasoning, total.tokens.cache.read, total.tokens.cache.write].every(usageNumber)
     ? Number(total.tokens.input) + Number(total.tokens.output) + Number(total.tokens.reasoning) + Number(total.tokens.cache.read) + Number(total.tokens.cache.write) : undefined
   return {
     status: "ok",
     total: {
       ...(typeof cost === "number" ? { cost } : {}),
       ...(record(coverage) ? { costCoverage: { pricedRequests: Number(coverage.pricedRequests), unpricedRequests: Number(coverage.unpricedRequests) } } : {}),
-      ...(tokens === undefined ? {} : { tokens }),
+      ...(usageNumber(tokens) ? { tokens } : {}),
       ...(count(total.logical) ? { logical: total.logical } : {}),
       ...(count(total.usageReportedRequests) ? { usageReportedRequests: total.usageReportedRequests } : {}),
     },

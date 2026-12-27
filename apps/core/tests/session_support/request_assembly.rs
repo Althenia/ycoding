@@ -1766,12 +1766,15 @@ async fn context_hooks_cannot_resurrect_denied_step_limited_or_recovery_tools() 
         let first = bounded(constraint, "first request", requests.recv())
             .await
             .unwrap();
-        let mut last = first;
+        let mut body = wire(first);
         if constraint == "recovery" {
-            for _recovery in 0..3 {
-                last = bounded(constraint, "recovery request", requests.recv())
+            for attempt in 1..=3 {
+                let next = bounded(constraint, "recovery request", requests.recv())
                     .await
                     .unwrap();
+                let next = wire(next);
+                assert_eq!(next["tools"], body["tools"], "recovery {attempt}");
+                body = next;
             }
         }
         bounded(constraint, "server drain", server).await.unwrap();
@@ -1785,15 +1788,20 @@ async fn context_hooks_cannot_resurrect_denied_step_limited_or_recovery_tools() 
         })
         .await;
         fixture.cleanup();
-        let body = wire(last);
         let disabled = ["step-limit", "recovery"].contains(&constraint);
         if disabled || constraint == "restore" {
-            assert_eq!(
-                body["tools"].as_array().unwrap().len(),
-                1,
-                "{constraint}: {body}"
-            );
-            assert_eq!(body["tools"][0]["function"]["name"], "demo_echo");
+            let names = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            let expected: &[&str] = if disabled {
+                &["demo_echo", "execute"]
+            } else {
+                &["demo_echo"]
+            };
+            assert_eq!(names, expected, "{constraint}");
         } else {
             assert!(body["tools"].is_null(), "{constraint}: {body}");
         }

@@ -1420,6 +1420,42 @@ async fn waiting_questions_restore_unchanged_while_other_active_states_settle_wi
 }
 
 #[compio::test]
+async fn an_interrupted_child_cannot_complete_from_a_rejected_answer_draft() {
+    let harness = harness();
+    let child = running(&harness, "call_draft").await;
+    let assistant = assistant_id(&child);
+    event(
+        &harness,
+        &child,
+        "session.text.started",
+        "draft_start",
+        &format!(r#","assistantMessageID":"{assistant}","ordinal":0"#),
+    )
+    .await;
+    event(
+        &harness,
+        &child,
+        "session.text.ended",
+        "draft_text",
+        &format!(r#","assistantMessageID":"{assistant}","ordinal":0,"text":"Here it is: [80]""#),
+    )
+    .await;
+    event(&harness,&child,"session.step.ended","draft_end",&format!(r#","assistantMessageID":"{assistant}","finish":"unknown","cost":0,"tokens":{{"input":0,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}}"#)).await;
+    dead_owner(&harness, &child).await;
+    crash(&harness).await;
+    assert_eq!(recover(&harness).await, 1);
+    assert_ne!(state(&harness, &child), State::Completed);
+    assert!(
+        events(&harness.store, &child, "session.task.updated.1")
+            .iter()
+            .all(
+                |(_, data)| string(field(data, &["change", "type"])).as_deref()
+                    != Some("completed")
+            )
+    );
+}
+
+#[compio::test]
 async fn an_interrupted_child_with_a_final_answer_and_no_pending_work_completes_without_a_step() {
     let harness = harness();
     let child = running(&harness, "call_final").await;

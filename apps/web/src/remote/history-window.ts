@@ -14,6 +14,7 @@ export const messagePart = 48 * 1024
 /** How far the newest rows may pass their limit while no row offers a cursor to read on from. */
 const SLACK: Limit = { rows: FOLLOWING.rows * 3 / 2, bytes: FOLLOWING.bytes * 3 / 2 }
 const REMEMBERED = 512
+const READER_NEIGHBORS = 32
 
 /** Messages in order. `gap` names the last message above rows that are not loaded. */
 export type HistoryWindow = {
@@ -53,6 +54,7 @@ function stored(message: RemoteMessageView): boolean {
   if (message.kind === "user") return message.state !== "pending"
   if (message.kind === "synthetic") return message.pending !== true
   if (message.kind === "oversized") return message.projected
+  if (message.kind === "notice") return message.notice === "skill" || message.notice === "agent-switched" || message.notice === "model-switched"
   return message.kind === "assistant" || message.kind === "shell" || message.kind === "system"
 }
 
@@ -65,18 +67,29 @@ export function shortenRows(messages: readonly RemoteMessageView[]): readonly Re
   return messages.map((message) => weight(message) > ROW && stored(message) ? inParts(message) : message)
 }
 
+function shortenTo(rows: readonly RemoteMessageView[], budget: number, anchor?: number): readonly RemoteMessageView[] {
+  let excess = rows.reduce((sum, message) => sum + weight(message), 0) - budget
+  if (excess <= 0) return rows
+  const candidates = rows.flatMap((message, index) => {
+    if (index === anchor || message.kind === "oversized" || !stored(message)) return []
+    if (anchor !== undefined && message.kind !== "user" && !(message.kind === "assistant" && message.completed !== undefined)) return []
+    const part = inParts(message)
+    const saved = weight(message) - weight(part) - (anchor === undefined ? 0 : 2 * messagePart)
+    return saved > 0 ? [{ index, part, saved }] : []
+  })
+  if (candidates.length === 0) return rows
+  const result = [...rows]
+  for (const item of candidates.toSorted((a, b) => b.saved - a.saved)) {
+    result[item.index] = item.part
+    excess -= item.saved
+    if (excess <= 0) break
+  }
+  return result
+}
+
 /** The page with its heaviest rows replaced until it fits the page limit. */
 export function shortenPage(messages: readonly RemoteMessageView[]): readonly RemoteMessageView[] {
-  const rows = shortenRows(messages)
-  let excess = rows.reduce((sum, message) => sum + weight(message), 0) - PAGE
-  if (excess <= 0) return rows
-  const heavy = new Set<string>()
-  for (const message of rows.filter(stored).toSorted((a, b) => weight(b) - weight(a))) {
-    if (excess <= 0) break
-    heavy.add(message.id)
-    excess -= weight(message)
-  }
-  return rows.map((message) => heavy.has(message.id) ? inParts(message) : message)
+  return shortenTo(shortenRows(messages), PAGE)
 }
 
 /** The readable text of one message in order, for a device that can only send it whole. */
@@ -110,8 +123,10 @@ export function textPart(text: string, offset: number, limit: number) {
   return { text: text.slice(start, end), offset: start, ...(end < text.length ? { next: end } : {}), total: text.length }
 }
 
+const anchor = (message: RemoteMessageView) => message.kind === "compaction" ? message.id.startsWith("msg_") : stored(message)
+
 /** A device with the current contract reads on from any message it has stored. */
-export const storedEdges: HistoryEdges = { before: (message) => stored(message) ? message.id : undefined, after: stored }
+export const storedEdges: HistoryEdges = { before: (message) => anchor(message) ? message.id : undefined, after: anchor }
 
 const place = (messages: readonly RemoteMessageView[], id?: string) => id === undefined ? -1 : messages.findIndex((message) => message.id === id)
 
@@ -167,17 +182,29 @@ function around(messages: readonly RemoteMessageView[], reader: number, limit: L
   return pageStart === undefined || pageEnd === undefined || !within(pageStart, pageEnd) ? undefined : { start: pageStart, end: pageEnd }
 }
 
+function fitReader(history: HistoryWindow, reader: number, first: number, last: number): HistoryWindow {
+  if (reader < 0 || fits(history.messages.slice(first, last), READING)) return history
+  const start = Math.max(first, Math.min(reader - READER_NEIGHBORS / 2, last - READER_NEIGHBORS - 1))
+  const end = Math.min(last, start + READER_NEIGHBORS + 1)
+  const near = history.messages.slice(start, end)
+  const lighter = shortenTo(near, READING.bytes * 3 / 4, reader - start)
+  if (lighter === near) return history
+  return { ...history, messages: [...history.messages.slice(0, start), ...lighter, ...history.messages.slice(end)] }
+}
+
 /**
  * Keeps the rows around the reader and the newest rows, and leaves out what lies between or above
  * them once they pass their limits. Without a reader only the newest rows stay.
  */
-export function boundHistory(history: HistoryWindow, readerID?: string, edges = storedEdges): HistoryWindow {
-  const { messages } = history
-  const hole = place(messages, history.gap)
-  const reader = place(messages, readerID)
+export function boundHistory(input: HistoryWindow, readerID?: string, edges = storedEdges): HistoryWindow {
+  const hole = place(input.messages, input.gap)
+  const reader = place(input.messages, readerID)
   const above = reader >= 0 && reader <= hole
   const first = above ? 0 : hole + 1
-  const run = above ? messages.slice(0, hole + 1) : messages.slice(first)
+  const last = above ? hole + 1 : input.messages.length
+  const history = fitReader(input, reader, first, last)
+  const { messages } = history
+  const run = messages.slice(first, last)
   const live = above ? messages.slice(hole + 1) : run
   if (live.length === 0) return history
   const newest = around(live, live.length - 1, FOLLOWING, edges) ?? (fits(live, SLACK) ? { start: 0 } : around(live, live.length - 1, FOLLOWING, anyEdge))

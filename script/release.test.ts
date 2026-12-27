@@ -22,7 +22,7 @@ const jobStep = (job: string, name: string) => {
   expect(steps, `${job}: ${name}`).toHaveLength(1)
   return steps[0]!
 }
-const localReleaseTags = ["v*", "web-v*", "!v0.4.3-alpha.2"]
+const localReleaseTags = ["v*", "web-v*", "!v0.4.3-alpha.2", "!v0.4.3-alpha.3", "!v0.4.7"]
 const fullSuites = ["types", "web", "cli", "tui-project", "tui-runtime"]
 const webOptIn = "needs.release-tui.outputs.web-deploy == 'true'"
 const targetIs = (target: string) => `needs.release-target.outputs.target == '${target}'`
@@ -789,7 +789,7 @@ test("source verification legs start in parallel with the native builds", () => 
   expect(build).not.toMatch(/smoke:|service-smoke|isolated-browser-smoke|test:integration:/)
 })
 
-test("the Ubuntu alpha push and main branch push do not invoke another workflow", async () => {
+test("local release tags and the main branch push do not invoke another workflow", async () => {
   const directory = path.join(import.meta.dir, "../.github/workflows")
   for (const file of fs.readdirSync(directory).filter((name) => /\.ya?ml$/.test(name))) {
     const triggers = Bun.YAML.parse(await Bun.file(path.join(directory, file)).text()).on
@@ -808,8 +808,10 @@ test.each([
   ["v0.4.6", true],
   ["v0.4.3-alpha.2", false],
   ["v0.4.3-alpha.20", true],
-  ["v0.4.3-alpha.3", true],
-  ["v0.4.7", true],
+  ["v0.4.3-alpha.3", false],
+  ["v0.4.3-alpha.30", true],
+  ["web-v0.4.3-alpha.3", true],
+  ["v0.4.7", false],
   ["web-v0.4.3-alpha.2", true],
   ["v0.4.8", true],
   ["v0.4.70", true],

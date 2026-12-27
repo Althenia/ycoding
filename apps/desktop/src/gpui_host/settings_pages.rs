@@ -125,6 +125,16 @@ const SEARCH_ITEMS: &[SearchItem] = &[
     },
     SearchItem {
         page_id: 51,
+        label: "Audio cue",
+        detail: "event glass felt alert sounds",
+    },
+    SearchItem {
+        page_id: 51,
+        label: "Notification access",
+        detail: "macOS permissions system settings check access",
+    },
+    SearchItem {
+        page_id: 51,
         label: "Sound volume",
         detail: "playback level 0 25 50 75 100",
     },
@@ -136,12 +146,12 @@ const SEARCH_ITEMS: &[SearchItem] = &[
     SearchItem {
         page_id: 51,
         label: "Notification content",
-        detail: "external status only include text lock screen",
+        detail: "external status only session title and status lock screen",
     },
     SearchItem {
         page_id: 51,
         label: "Voice & audio",
-        detail: "preview or change alert sounds",
+        detail: "voice chat and Live Control sounds",
     },
     SearchItem {
         page_id: 52,
@@ -1417,6 +1427,9 @@ impl Desktop {
             Navigation::Settings(page) => page,
         };
         self.access_card = None;
+        if page == 51 {
+            self.attention_output.check_access(false);
+        }
         let prev_page = self.settings_page;
         let window_id = window.window_handle().window_id();
         let restored = if page != prev_page {
@@ -2318,6 +2331,8 @@ mod tests {
             (50, "collapse long pastes", "Collapse long pastes"),
             (50, "defer unresolved", "Defer unresolved decisions"),
             (51, "attention sound", "Attention sound"),
+            (51, "felt", "Audio cue"),
+            (51, "session title", "Notification content"),
             (52, "stop immediately", "Stop immediately"),
             (53, "speech bubbles", "Speech bubbles"),
             (54, "refresh provider quotas", "Refresh provider quotas"),

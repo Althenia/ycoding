@@ -151,6 +151,9 @@ async fn run_action(input: JsonValue, starter: MeetingStarter) -> Result<Value, 
         }
         _ => unreachable!("action validated before starting meeting runtime"),
     };
+    if output["meeting"]["engineeringSessionID"].is_string() {
+        return Err("Manage this private meeting in the Meeting controls".into());
+    }
     if let Some(obj) = output.as_object_mut() {
         obj.insert("viewUrl".into(), json!(started.view_url));
     }
@@ -236,6 +239,77 @@ mod tests {
         .await
         .unwrap();
         (dir, runtime)
+    }
+
+    #[compio::test]
+    async fn status_never_returns_a_page_or_controls_for_a_private_new_meeting() {
+        use crate::meeting::participant::{
+            CaptureChoice, CaptureSource, Coordinator, Overrides, Start,
+        };
+        use crate::resources::credential;
+        use ycoding_schema::session;
+        use ycoding_store::{Catalog, Metadata, Options as StoreOptions, Store, resources};
+        let (directory, runtime) = make_runtime("private-room").await;
+        let store = Store::disposable(
+            StoreOptions::core(),
+            Catalog::new(1, resources::TABLES),
+            Metadata::new([8; 16], 1),
+        )
+        .unwrap();
+        let owner = Coordinator::new(
+            runtime.clone(),
+            directory,
+            credential::Service::new(store.client()),
+        )
+        .await;
+        let private = session::Id::new("ses_private_meeting").unwrap();
+        let room = owner
+            .start(
+                Start {
+                    request_id: "private".into(),
+                    session_id: private.clone(),
+                    title: "Private".into(),
+                    engineering_model: None,
+                    live: Overrides::default(),
+                    capture: Some(CaptureChoice {
+                        source: CaptureSource::MeetTab,
+                        include_mic: false,
+                    }),
+                },
+                async { Ok(private) },
+            )
+            .await
+            .unwrap();
+        let starter: MeetingStarter = Arc::new({
+            let runtime = runtime.clone();
+            move || {
+                let runtime = runtime.clone();
+                Box::pin(async move {
+                    Ok(StartedMeeting {
+                        runtime,
+                        view_url: "ordinary".into(),
+                    })
+                })
+            }
+        });
+        let offer = runtime.host_offer().unwrap();
+        for input in [
+            json!({"action":"status"}),
+            json!({"action":"status", "meetingID":room.meeting_id}),
+            json!({"action":"stop"}),
+            json!({"action":"start"}),
+        ] {
+            assert!(
+                run_action(to_store(&input).unwrap(), starter.clone())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(runtime.host_offer(), Some(offer.clone()));
+        }
+        owner.shutdown().await.unwrap();
+        runtime.close().await.unwrap();
+        drop(owner);
+        store.shutdown().unwrap();
     }
 
     #[compio::test]

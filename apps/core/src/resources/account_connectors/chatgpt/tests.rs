@@ -110,9 +110,13 @@ async fn while_held(flag: &Mutex<bool>) {
 }
 
 fn secret(access: &str, account: &str) -> ycoding_store::resources::Secret {
+    expiring_secret(access, account, 9_007_199_254_740_000)
+}
+
+fn expiring_secret(access: &str, account: &str, expires: i64) -> ycoding_store::resources::Secret {
     ycoding_store::resources::Secret::new(
         parse_json(&format!(
-            r#"{{"type":"oauth","methodID":"chatgpt-browser","access":"{access}","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{{"accountID":"{account}"}}}}"#
+            r#"{{"type":"oauth","methodID":"chatgpt-browser","access":"{access}","refresh":"synthetic-refresh","expires":{expires},"metadata":{{"accountID":"{account}"}}}}"#
         ))
         .unwrap(),
     )
@@ -699,6 +703,19 @@ struct TestHarness {
 
 impl TestHarness {
     async fn new(config_json: &str) -> Self {
+        Self::with_account(
+            config_json,
+            secret("synthetic-token-1", "acct-synthetic-1"),
+            Arc::default(),
+        )
+        .await
+    }
+
+    async fn with_account(
+        config_json: &str,
+        initial: ycoding_store::resources::Secret,
+        refresh: Arc<ReplyGate>,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!(
             "ycoding-chatgpt-connectors-{}",
             crate::cca::encoding::uuid_v4()
@@ -748,7 +765,7 @@ impl TestHarness {
                 "cred-chatgpt-1".into(),
                 "openai".into(),
                 Some("work".into()),
-                secret("synthetic-token-1", "acct-synthetic-1"),
+                initial,
                 1,
             )
             .await
@@ -756,7 +773,8 @@ impl TestHarness {
         credentials.activate(cred.id().clone(), 2).await.unwrap();
         let integration = auth::integration::Registry::new(credentials, BTreeMap::new());
         let registration = integration
-            .transform(|draft| {
+            .transform(move |draft| {
+                let refresh = refresh.clone();
                 draft.update("openai".into(), |_| {});
                 draft.oauth(auth::integration::OAuthImplementation {
                     integration: "openai".into(),
@@ -772,8 +790,12 @@ impl TestHarness {
                     authorize: Arc::new(|_, _| {
                         Box::pin(async { Err(credential::Error::Rejected) })
                     }),
-                    refresh: Some(Arc::new(|_| {
-                        Box::pin(async { Ok(secret("synthetic-token-2", "acct-synthetic-1")) })
+                    refresh: Some(Arc::new(move |_| {
+                        let refresh = refresh.clone();
+                        Box::pin(async move {
+                            refresh.respond().await;
+                            Ok(secret("synthetic-token-2", "acct-synthetic-1"))
+                        })
                     })),
                     label: None,
                 });
@@ -1324,6 +1346,55 @@ async fn a_slow_list_holds_a_prompt_three_seconds_once_and_arrives_without_chang
     let _ = tools.stop().await;
     server_task.abort();
     let _ = std::fs::remove_dir_all(&harness.root);
+}
+
+#[compio::test]
+async fn a_delayed_account_lookup_cannot_restart_discovery_for_another_prompt_or_rebuilt_location()
+{
+    use futures_util::FutureExt as _;
+    use std::time::{Duration, Instant};
+
+    let (base, server, mut server_task) = start_mock_chatgpt_server().await;
+    let budget = FirstWait::new();
+    for rebuilt in [false, true] {
+        let refresh = Arc::new(ReplyGate::default());
+        let (started, release) = refresh.hold_next();
+        let harness = TestHarness::with_account(
+            GATEWAY_AND_PLUGIN,
+            expiring_secret("synthetic-token-1", "acct-synthetic-1", 0),
+            refresh,
+        )
+        .await;
+        let tools = ChatGptTools::start(
+            harness.service(base.clone()),
+            harness.registry.clone(),
+            harness.leaf_policy.clone(),
+        );
+        crate::exec::timeout(Duration::from_secs(10), started)
+            .await
+            .expect("discovery never requested the expired account refresh")
+            .unwrap();
+        let listing = tools.listing();
+        if !rebuilt {
+            let begin = Instant::now();
+            crate::exec::timeout(Duration::from_secs(4), listing.wait(&budget))
+                .await
+                .expect("the initial lookup exceeded the shared discovery window");
+            assert!(begin.elapsed() >= Duration::from_millis(2900));
+        }
+        let immediate = listing.wait(&budget).now_or_never();
+        assert!(harness.registry.connectors_pending());
+        let (definitions, connectors) = model_input(&harness);
+        assert!(definitions.is_empty() && connectors.is_empty());
+        release.send(()).unwrap();
+        until_listed(&harness, "google_sheets").await;
+        assert_eq!(listing.wait(&budget).now_or_never(), Some(()));
+        assert!(server.gateway_tool_calls.lock().unwrap().is_empty());
+        assert!(server.plugin_tool_calls.lock().unwrap().is_empty());
+        tools.stop().await.unwrap();
+        assert_eq!(immediate, Some(()), "rebuilt={rebuilt}");
+    }
+    server_task.abort();
 }
 
 #[compio::test]

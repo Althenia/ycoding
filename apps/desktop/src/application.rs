@@ -5230,51 +5230,7 @@ async fn window_loop(
                                         crate::pending::from_live_event(value, selected)
                                 {
                                     update(&snapshot, |state| {
-                                        if state.chat.selected_session.as_deref() != Some(selected)
-                                        {
-                                            return;
-                                        }
-                                        if let ui::Read::Ready(requests) = &mut state.chat.requests
-                                            && requests.revision == revision
-                                        {
-                                            match change {
-                                                crate::pending::LiveRequestEvent::Upsert(item) => {
-                                                    if let Some(existing) =
-                                                        requests.value.iter_mut().find(|row| {
-                                                            row.id == item.id
-                                                                && row.owner_session_id
-                                                                    == item.owner_session_id
-                                                        })
-                                                    {
-                                                        *existing = item;
-                                                    } else {
-                                                        requests.value.push(item);
-                                                    }
-                                                    requests.value.sort_by_key(|row| {
-                                                        row.created.unwrap_or(u64::MAX)
-                                                    });
-                                                    crate::view::prune_suppressed_requests(
-                                                        &mut requests.value,
-                                                    );
-                                                }
-                                                crate::pending::LiveRequestEvent::Remove {
-                                                    owner_session_id,
-                                                    id,
-                                                } => {
-                                                    requests.value.retain(|row| {
-                                                        !(row.id == id
-                                                            && owner_session_id
-                                                                .as_deref()
-                                                                .is_none_or(|owner| {
-                                                                    owner == row.owner_session_id
-                                                                }))
-                                                    });
-                                                }
-                                            }
-                                            if let Some(session) = &mut state.chat.session {
-                                                session.waiting = !requests.value.is_empty();
-                                            }
-                                        }
+                                        apply_live_request(state, selected, revision, change)
                                     });
                                 }
                                 if let Some(value) = value
@@ -7605,6 +7561,25 @@ fn connection_ready(
                     .as_ref()
                     .is_none_or(|history| history.page.matches_source(id, source))
         });
+        let restoring_origin = source.and_then(|(origin, _)| {
+            let id = view.selected.as_ref()?;
+            let previous = &state.chat.transcript_pages.as_ref()?.page;
+            let local = match origin.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => false,
+            };
+            (local
+                && reconnecting
+                && !same_session
+                && state.connection.mode == Some(mode)
+                && state.settings.mode == mode
+                && (mode == ui::Mode::Own || state.settings.shared_endpoint.is_none())
+                && state.chat.selected_session.as_ref() == Some(id)
+                && previous.session == *id
+                && previous.origin.as_ref() == Some(origin))
+            .then(|| origin.clone())
+        });
         if !same_session {
             state.companion = None;
         }
@@ -7648,6 +7623,7 @@ fn connection_ready(
         } else {
             state.chat = ui::Chat {
                 selected_session: view.selected.clone(),
+                restoring_origin,
                 outbox: previous.outbox,
                 ..Default::default()
             };
@@ -10001,6 +9977,52 @@ fn publish_stream(
         && let ui::Read::Ready(messages) = &mut snapshot.edit(&mut state).chat.transcript
     {
         overlay.apply_to_messages(id, &mut messages.value);
+    }
+}
+
+fn apply_live_request(
+    state: &mut ui::State,
+    selected: &str,
+    revision: Revision,
+    change: crate::pending::LiveRequestEvent,
+) {
+    if state.chat.selected_session.as_deref() != Some(selected) {
+        return;
+    }
+    if let ui::Read::Ready(requests) = &mut state.chat.requests
+        && requests.revision == revision
+    {
+        match change {
+            crate::pending::LiveRequestEvent::Upsert(item) => {
+                if let Some(existing) = requests
+                    .value
+                    .iter_mut()
+                    .find(|row| row.id == item.id && row.owner_session_id == item.owner_session_id)
+                {
+                    *existing = item;
+                } else {
+                    requests.value.push(item);
+                }
+                requests
+                    .value
+                    .sort_by_key(|row| row.created.unwrap_or(u64::MAX));
+                crate::view::prune_suppressed_requests(&mut requests.value);
+            }
+            crate::pending::LiveRequestEvent::Remove {
+                owner_session_id,
+                id,
+            } => {
+                requests.value.retain(|row| {
+                    !(row.id == id
+                        && owner_session_id
+                            .as_deref()
+                            .is_none_or(|owner| owner == row.owner_session_id))
+                });
+            }
+        }
+        if let Some(session) = &mut state.chat.session {
+            session.waiting = !requests.value.is_empty();
+        }
     }
 }
 
@@ -16021,6 +16043,81 @@ mod workspace_page_tests {
             state.project_changes.failure.as_deref(),
             Some("Not confirmed: kept")
         );
+    }
+
+    #[test]
+    fn only_a_reconnecting_local_session_on_the_same_origin_keeps_its_display_binding() {
+        let origin = url::Url::parse("http://127.0.0.1:57201/").unwrap();
+        let other = url::Url::parse("http://127.0.0.1:57202/").unwrap();
+        let remote = url::Url::parse("https://other.invalid/").unwrap();
+        for (next, selected, explicit, reconnect, expected) in [
+            (&remote, "ses_a", false, true, false),
+            (&origin, "ses_a", false, true, true),
+            (&other, "ses_a", false, true, false),
+            (&origin, "ses_b", false, true, false),
+            (&origin, "ses_a", true, true, false),
+            (&origin, "ses_a", false, false, false),
+        ] {
+            let snapshot = Snapshot::default();
+            update(&snapshot, |state| {
+                state.settings.shared_endpoint = explicit.then(|| origin.to_string());
+                state.chat.selected_session = Some("ses_a".into());
+                let mut page = workspace::transcript_paging::Page::parse(
+                    &json!({
+                        "session":{"id":"ses_a"},"sourceEpoch":"old",
+                        "watermark":{"aggregateID":"ses_a","seq":1},"messages":[]
+                    }),
+                    "ses_a",
+                )
+                .unwrap();
+                page.origin = Some(if next == &remote {
+                    remote.clone()
+                } else {
+                    origin.clone()
+                });
+                state.chat.transcript_pages = Some(ui::TranscriptPages {
+                    revision: 1,
+                    generation: 1,
+                    page,
+                    loading: false,
+                    error: None,
+                    prepend: 0,
+                    reading: Default::default(),
+                });
+            });
+            if reconnect {
+                mark_connection(
+                    &snapshot,
+                    connection::State::Reconnecting {
+                        mode: Mode::Shared,
+                        cause: connection::LifecycleError::Stream,
+                    },
+                );
+            }
+            let mut view = View {
+                selected: Some(selected.into()),
+                ..View::default()
+            };
+            connection_ready(
+                &mut view,
+                &snapshot,
+                2,
+                "test".into(),
+                2,
+                ui::Mode::Shared,
+                Some((next, "new")),
+            );
+            let state = lock(&snapshot);
+            assert_eq!(state.chat.selected_session.as_deref(), Some(selected));
+            assert_eq!(
+                state.chat.restoring_origin.as_ref(),
+                expected.then_some(&origin)
+            );
+            assert!(state.chat.transcript_pages.is_none());
+            assert!(state.chat.tool_session.is_none());
+            assert!(state.companion.is_none());
+            assert!(matches!(state.chat.requests, ui::Read::Unavailable));
+        }
     }
 
     #[compio::test]
@@ -23427,6 +23524,100 @@ mod workspace_page_tests {
         let unrelated = invalidation(Some(&task), Some("ses_other"));
         assert!(!unrelated.page);
         assert!(!unrelated.chat);
+    }
+
+    #[compio::test]
+    async fn an_expired_guardrail_retires_the_exact_pending_prompt_and_refuses_a_late_answer() {
+        use crate::view::{RequestKey, decide, dockable_requests};
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 9,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_root".into());
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_root".into(),
+            title: "Release".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 1,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: true,
+            waiting: false,
+        });
+        state.chat.requests = ui::Read::Ready(ui::AtRevision {
+            revision: 9,
+            value: Vec::new(),
+        });
+        let asked = json!({"type":"guardrail.asked","data":{
+            "id":"grq_live", "rootSessionID":"ses_root", "sessionID":"ses_child",
+            "action":"shell", "resources":["build"], "ruleIDs":["confirm"],
+            "reason":"Confirm build", "created":1
+        }});
+        let apply = |state: &mut ui::State, revision, event: &Value| {
+            let change = crate::pending::from_live_event(event, "ses_root").unwrap();
+            apply_live_request(state, "ses_root", revision, change);
+        };
+        apply(&mut state, 9, &asked);
+        let key = RequestKey::new(9, dockable_requests(&state)[0]);
+        let answer = ui::Decision::Guardrail(ui::Allow::Once);
+        assert!(decide(&state, &key, answer.clone()).is_some());
+        let expiry = |session| {
+            json!({"type":"guardrail.cancelled","data":{
+                "requestID":"grq_live", "rootSessionID":"ses_root", "sessionID": session,
+                "reason":"expired"
+            }})
+        };
+        let expired = expiry("ses_child");
+        assert!(invalidation(Some(&expired), Some("ses_root")).chat);
+        apply(&mut state, 8, &expired);
+        apply(&mut state, 9, &expiry("ses_sibling"));
+        assert_eq!(dockable_requests(&state).len(), 1);
+        assert!(key.current(&state).is_some());
+        assert!(state.chat.session.as_ref().unwrap().waiting);
+        for _ in 0..2 {
+            apply(&mut state, 9, &expired);
+            assert!(dockable_requests(&state).is_empty());
+            assert!(!state.chat.session.as_ref().unwrap().waiting);
+            assert!(key.current(&state).is_none());
+            assert!(decide(&state, &key, answer.clone()).is_none());
+            assert!(!crate::view::child_answer_blocked(&state));
+        }
+        let script = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "session.guardrail.request.list"
+                );
+                workspace_support::assert_request_data(
+                    &request,
+                    json!({"params":{"sessionID":"ses_root"}}),
+                );
+                Ok(workspace_support::success(request, json!({"data":[]})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(9, script.clone()).unwrap();
+        let late = crate::pending::PendingAnswer {
+            revision: key.revision,
+            selected_session_id: "ses_root".into(),
+            owner_session_id: key.owner_session_id,
+            request_id: key.id,
+            decision: answer,
+        };
+        assert!(matches!(
+            workspace.answer(late).await,
+            Err(WorkspaceError::NotSent(
+                "This request is no longer pending for the listed Session."
+            ))
+        ));
+        assert_eq!(script.calls().len(), 1);
     }
 
     #[test]

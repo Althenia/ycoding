@@ -515,6 +515,7 @@ pub(crate) fn settle(app: &mut App, serial: u64, result: Result<Value, String>) 
 }
 
 pub(crate) enum Body<'a> {
+    HeaderReset(bool),
     Heading(&'static str),
     Field(&'static str, String),
     Choice(String, String, bool),
@@ -778,6 +779,13 @@ fn paint(app: &App, account: &Account, size: (usize, usize)) -> (Panel, usize) {
     )
 }
 
+const RESET: &str = "↺ Reset";
+
+pub(crate) fn reset_columns(width: usize) -> std::ops::Range<usize> {
+    let end = width.saturating_sub(7);
+    end.saturating_sub(terminal::cell_width(RESET))..end
+}
+
 pub(crate) fn sheet_within(
     title: &str,
     body: Vec<Body<'_>>,
@@ -787,11 +795,22 @@ pub(crate) fn sheet_within(
     height: usize,
 ) -> (Panel, usize) {
     let blank = || row(width, Vec::new());
+    let mut header = vec![(2, title.to_owned(), style(TEXT, PANEL, true))];
     let mut lines = Vec::new();
     let mut cursor = None;
     let mut focus = None;
     for item in body {
         match item {
+            Body::HeaderReset(selected) => {
+                let column = reset_columns(width).start;
+                header[0].1 = terminal::trim_cells(title, column.saturating_sub(3));
+                let (text, ink) = if selected {
+                    ("› Reset", crate::chrome::INFO)
+                } else {
+                    (RESET, SUBDUED)
+                };
+                header.push((column, text.to_owned(), style(ink, PANEL, selected)));
+            }
             Body::Gap => lines.push(blank()),
             Body::Heading(text) => lines.push(row(
                 width,
@@ -917,21 +936,12 @@ pub(crate) fn sheet_within(
         .or(focus)
         .map_or(scroll, |at| at.saturating_sub(room - 1));
     let skip = skip.min(overflow);
-    let mut painted = vec![
-        blank(),
-        row(
-            width,
-            vec![
-                (2, title.to_owned(), style(TEXT, PANEL, true)),
-                (
-                    width.saturating_sub(5),
-                    "esc".into(),
-                    style(SUBDUED, PANEL, false),
-                ),
-            ],
-        ),
-        blank(),
-    ];
+    header.push((
+        width.saturating_sub(5),
+        "esc".into(),
+        style(SUBDUED, PANEL, false),
+    ));
+    let mut painted = vec![blank(), row(width, header), blank()];
     painted.extend(lines.into_iter().skip(skip).take(room));
     painted.resize_with(height.saturating_sub(2).max(painted.len()), blank);
     painted.push(row(

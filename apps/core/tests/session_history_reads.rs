@@ -1781,6 +1781,58 @@ async fn a_compaction_removes_no_earlier_instruction_notice() {
 }
 
 #[compio::test]
+async fn an_instruction_notice_is_a_history_anchor_only_where_it_is_displayed() {
+    use ycoding_core::{generation_activity, session::history::Position};
+
+    let store = support::store();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let name = "ses_notice_anchor";
+    checkpoint::session(&client, name);
+    checkpoint::session(&client, "ses_other_anchor");
+    let first = checkpoint::user(&service, name, "first", 1).await;
+    for hash in ["a", "b"] {
+        checkpoint::publish(
+            &service,
+            name,
+            "session.instructions.updated.2",
+            2,
+            &format!(r#","delta":{{"core/key":"{}"}}"#, hash.repeat(64)),
+        )
+        .await;
+    }
+    let last = checkpoint::user(&service, name, "last", 3).await;
+    let activity = generation_activity::Service::new(0, 0);
+    let owner = checkpoint::id(name);
+    let all = service.snapshot(&owner, 3, None, &activity).unwrap();
+    assert_eq!(all.messages.len(), 3);
+    let notice = all.messages[1].id().clone();
+    let anchor = message_id(&all.messages[1]);
+    for (position, expected) in [
+        (Position::Before(anchor.clone()), first),
+        (Position::After(anchor.clone()), last),
+        (Position::Around(notice.clone()), anchor),
+    ] {
+        let (page, _) = service
+            .snapshot_conditional_async(&owner, 1, position, &activity, None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&page.messages), [expected]);
+    }
+    let other = checkpoint::id("ses_other_anchor");
+    let denied = service
+        .snapshot_conditional_async(&other, 1, Position::Around(notice), &activity, None)
+        .await;
+    assert!(matches!(
+        denied,
+        Err(ycoding_store::Error::Domain {
+            kind: "invalid_cursor",
+            ..
+        })
+    ));
+}
+
+#[compio::test]
 async fn the_transcript_of_a_compacted_session_starts_with_its_first_message() {
     let store = support::store();
     let client = store.client();

@@ -718,6 +718,8 @@ fn native_decimal_addition_preserves_signed_finite_values() {
     assert_eq!(number(&result, "rows.0.cost"), -0.5);
     assert_eq!(number(&result, "total.tokens.input"), -0.25);
     assert_eq!(number(&result, "rows.0.tokens.input"), -0.25);
+    assert_eq!(number(&result, "total.cacheReportedInput"), -0.25);
+    assert_eq!(number(&result, "rows.0.cacheReportedInput"), -0.25);
 }
 
 #[test]
@@ -3266,6 +3268,18 @@ fn a_total_counts_cache_reported_input_only_from_requests_that_reported_reads() 
         ),
         (vec![cache_row(1, 1000, 0, 0, 0)], None, false, false),
         (vec![cache_row(1, 1000, 0, 0, 1)], Some(1000.0), true, true),
+        (
+            vec![cache_row(
+                1,
+                -9_007_199_254_740_994,
+                1,
+                9_007_199_254_740_992,
+                1,
+            )],
+            Some(-1.0),
+            true,
+            true,
+        ),
     ] {
         let (store, service) = setup();
         insert_rows(&store, rows);
@@ -3366,6 +3380,12 @@ fn published_before_a_stop(
 #[test]
 fn a_restarted_runtime_serves_the_last_published_figures_until_it_publishes_again() {
     let (kept, service, directory) = published_before_a_stop("retained", None, true);
+    let summary = service.usage_all().unwrap();
+    assert_eq!(summary.cache_write_reported, Some(false));
+    assert_eq!(
+        summary.cache_reported_input.map(|value| value.get()),
+        Some(10.0)
+    );
     let input = report_input(r#"{"group":"model"}"#);
     let before = service
         .usage_report(&id("ses_one"), None, &input)
@@ -3383,6 +3403,7 @@ fn a_restarted_runtime_serves_the_last_published_figures_until_it_publishes_agai
 
     let next = restarted(None, store.client());
     next.restore().unwrap();
+    assert_eq!(service.usage_all().unwrap(), summary);
     let after = service
         .usage_report(&id("ses_one"), None, &input)
         .unwrap()

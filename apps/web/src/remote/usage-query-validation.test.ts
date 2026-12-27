@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test"
-import type { RemoteUsageProvider, RemoteUsageSummaryValue } from "@ycoding-ai/remote"
+import { remotePayloadCodecs, type RemoteUsageProvider, type RemoteUsageSummaryValue } from "@ycoding-ai/remote"
 import { createRemoteQueries, createRemoteQueryClient, readUsageReport, type QueryScope } from "./queries"
+import { reportCostText } from "./ui/usage-model"
+import { readWireMessage, writeWireMessage } from "./wire"
 
 const scope: QueryScope = { deviceID: "device_fixture", generation: 1 }
 const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }
@@ -23,6 +25,44 @@ async function readAnswer(operation: "usage.providers" | "usage.summary", answer
 test("Usage reports reject a string cache flag instead of exposing it as a boolean", () => {
   expect(readUsageReport(report({ cacheReadReported: "not-a-boolean" }), "day")).toBeUndefined()
   expect(readUsageReport({ ...report(), total: { ...metrics, cacheReadReported: "not-a-boolean" } }, "day")).toBeUndefined()
+})
+
+test("v5 credits stay readable in the Usage summary, per-model spend, report rows and totals", async () => {
+  const price = { cost: -0.5, costProvenance: "recorded" as const, costCoverage: { pricedRequests: 1, unpricedRequests: 0 } }
+  const summary = { ...metrics, cost: price.cost, costCoverage: price.costCoverage, cacheWriteReported: false, cacheReportedInput: 0,
+    models: [{ model: { providerID: "fixture", id: "model" }, requests: 1, tokens, cost: price.cost, costProvenance: price.costProvenance }] }
+  const daily = { ...report(price), total: { ...metrics, ...price } }
+  const client = createRemoteQueryClient()
+  const queries = createRemoteQueries({ recoveries: () => 0, recovered: async () => false,
+    request: async (owner, operation, request) => {
+      expect(owner).toEqual(scope)
+      expect(["usage.get", "usage.report"]).toContain(operation)
+      expect(request?.input).toEqual(operation === "usage.get" ? undefined : { group: "day" })
+      const codec = remotePayloadCodecs.get(operation)!.result
+      const bytes = codec.encode(writeWireMessage(codec.schema, { data: operation === "usage.get" ? summary : daily }))
+      return { status: "ok", value: readWireMessage(codec.schema, codec.decode(bytes)) }
+    },
+  }, client)
+  const result = await Promise.all([
+    client.fetchQuery(queries.usageSummary(scope, true)),
+    client.fetchQuery(queries.usageReport(scope, true, { group: "day" })),
+  ]).finally(() => client.clear())
+  expect(result[0]).toEqual({ status: "ready", data: summary })
+  expect(result[1]).toEqual({ status: "ready", data: daily })
+  if (result[1].status === "ready") expect(reportCostText(result[1].data.total)).toBe("-$0.50")
+})
+
+test("Usage credits do not admit invalid prices, missing row provenance or negative counts", async () => {
+  const model = { model: { providerID: "fixture", id: "model" }, requests: 1, tokens, costProvenance: "recorded" }
+  for (const cost of [NaN, Infinity, -Infinity, "-0.5", null]) {
+    expect(readUsageReport(report({ cost, costProvenance: "recorded" }), "day")).toBeUndefined()
+    expect(await readAnswer("usage.summary", { ...metrics, models: [{ ...model, cost }] })).toMatchObject({ status: "rejected" })
+  }
+  expect(readUsageReport(report({ cost: -1 }), "day")).toBeUndefined()
+  expect(readUsageReport({ ...report(), total: { ...metrics, cost: -1 } }, "day")).toBeUndefined()
+  expect(await readAnswer("usage.summary", { ...metrics, models: [{ ...model, cost: -1, costProvenance: "other" }] })).toMatchObject({ status: "rejected" })
+  expect(readUsageReport(report({ cost: -1, costProvenance: "recorded", physical: -1 }), "day")).toBeUndefined()
+  expect(await readAnswer("usage.providers", [{ ...provider, windows: [{ ...provider.windows[0], used: -1 }] }])).toMatchObject({ status: "rejected" })
 })
 
 test.each([undefined, false, true])("Usage reports preserve an optional cache flag %j", (cacheReadReported) => {

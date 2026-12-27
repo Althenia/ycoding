@@ -115,6 +115,33 @@ async fn invoke<Q: Message, R: Message + Name + Default>(
     decode_strict(&payload.payload).unwrap()
 }
 
+async fn advertised_workspace(env: &Arc<Environment>, path: &str) -> v5::Scope {
+    exec::timeout(Duration::from_secs(5), async {
+        loop {
+            let workspaces: v5::WorkspaceListResult = invoke(
+                env,
+                "workspace.list",
+                support::machine(),
+                v5::WorkspaceListRequest::default(),
+            )
+            .await;
+            if let Some(workspace) = workspaces
+                .data
+                .items
+                .into_iter()
+                .find(|w| units(&w.directory) == path)
+            {
+                return v5::Scope {
+                    target: Some(v5::scope::Target::Workspace(units(&workspace.id))),
+                };
+            }
+            exec::yield_now().await;
+        }
+    })
+    .await
+    .expect("Meeting workspace was not advertised")
+}
+
 #[test]
 fn owner_prompt_is_admitted_once_at_its_location_and_stays_private_after_leave() {
     production_owner::run(|host| {
@@ -416,31 +443,7 @@ async fn flow(host: &production_owner::Host) {
         invoke(&env, "meeting.join", scope.clone(), join.clone()).await;
     assert!(attempts.is_empty());
     assert!(requests.is_empty());
-    let workspace = exec::timeout(Duration::from_secs(5), async {
-        loop {
-            let workspaces: v5::WorkspaceListResult = invoke(
-                &env,
-                "workspace.list",
-                support::machine(),
-                v5::WorkspaceListRequest::default(),
-            )
-            .await;
-            if let Some(workspace) = workspaces
-                .data
-                .items
-                .into_iter()
-                .find(|w| units(&w.directory) == path)
-            {
-                break workspace.id;
-            }
-            exec::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let remote = v5::Scope {
-        target: Some(v5::scope::Target::Workspace(units(&workspace))),
-    };
+    let remote = advertised_workspace(&env, path).await;
     let connected: v5::MeetingSnapshot = invoke(
         &env,
         "meeting.snapshot",
@@ -474,6 +477,7 @@ async fn flow(host: &production_owner::Host) {
             request_id: text("bad-mode"),
             action: text("mode"),
             mode: Some(text("always-on")),
+            ..Default::default()
         },
     )
     .await;
@@ -540,7 +544,7 @@ async fn flow(host: &production_owner::Host) {
     let notes: v5::MeetingIntelligence = invoke(
         &env,
         "meeting.intelligence",
-        remote,
+        remote.clone(),
         v5::MeetingIntelligenceRequest {
             query: Default::default(),
             meeting_id: meeting,
@@ -585,6 +589,22 @@ async fn flow(host: &production_owner::Host) {
     let path = configured_path.to_str().unwrap();
     let query = support::wire::query(path, None);
     let scope = location_scope(path);
+    let opened: v5::WorkspaceOpenResult = invoke(
+        &env,
+        "workspace.open",
+        support::machine(),
+        v5::WorkspaceOpenRequest {
+            payload: v5::WorkspaceOpenRequestPayload {
+                directory: Some(text(path)),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    assert_eq!(units(&opened.data.workspace.directory), path);
+    let other_workspace = remote;
+    let remote = advertised_workspace(&env, path).await;
+    assert_ne!(remote, other_workspace);
     for opt_in in [None, Some(false), Some(true)] {
         let history: v5::MeetingIntelligence = invoke(
             &env,
@@ -614,17 +634,100 @@ async fn flow(host: &production_owner::Host) {
         assert_eq!(paired.provider, opted.then(|| text("google")));
         assert_eq!(paired.model, opted.then(|| text("gemini-4-live-translate")));
     }
-    let ready: v5::MeetingSnapshot = invoke(
-        &env,
-        "meeting.start",
-        scope.clone(),
+    let remote_start = v5::MeetingStartRequest {
+        query: Default::default(),
+        request_id: text("configured"),
+        capture_source: Some(text("meet-tab")),
+        ..Default::default()
+    };
+    for invalid in [
         v5::MeetingStartRequest {
-            query: query.clone(),
-            request_id: text("configured"),
-            ..Default::default()
+            capture_source: Some(text("window")),
+            ..remote_start.clone()
+        },
+        v5::MeetingStartRequest {
+            capture_source: None,
+            include_mic: Some(true),
+            ..remote_start.clone()
+        },
+    ] {
+        let _: v5::InvalidRequestError =
+            invoke(&env, "meeting.start", remote.clone(), invalid).await;
+    }
+    let ready: v5::MeetingSnapshot =
+        invoke(&env, "meeting.start", remote.clone(), remote_start.clone()).await;
+    let again: v5::MeetingSnapshot =
+        invoke(&env, "meeting.start", remote.clone(), remote_start).await;
+    assert_eq!(again, ready);
+    assert_eq!(ready.capture_state, Some(text("pending")));
+    assert_eq!(ready.source, Some(text("meet-tab")));
+    assert_eq!(ready.include_mic, Some(false));
+    let capture = v5::MeetingControlRequest {
+        query: Default::default(),
+        meeting_id: ready.meeting_id.clone().unwrap(),
+        request_id: text("switch"),
+        action: text("capture"),
+        mode: None,
+        capture_source: Some(text("meet-tab")),
+        include_mic: Some(true),
+    };
+    for invalid in [
+        v5::MeetingControlRequest {
+            action: text("retry"),
+            ..capture.clone()
+        },
+        v5::MeetingControlRequest {
+            mode: Some(text("listen")),
+            ..capture.clone()
+        },
+        v5::MeetingControlRequest {
+            capture_source: None,
+            ..capture.clone()
+        },
+        v5::MeetingControlRequest {
+            action: text("confirm"),
+            ..capture.clone()
+        },
+    ] {
+        let _: v5::InvalidRequestError =
+            invoke(&env, "meeting.control", remote.clone(), invalid).await;
+    }
+    let changed: v5::MeetingSnapshot =
+        invoke(&env, "meeting.control", remote.clone(), capture.clone()).await;
+    let replay: v5::MeetingSnapshot =
+        invoke(&env, "meeting.control", remote.clone(), capture).await;
+    assert_eq!(replay, changed);
+    assert_eq!(changed.capture_state, Some(text("pending")));
+    assert_eq!(changed.meeting_id, ready.meeting_id);
+    assert_eq!(changed.session_id, ready.session_id);
+    assert_eq!(changed.include_mic, Some(true));
+    let _: v5::ConflictError = invoke(
+        &env,
+        "meeting.join",
+        other_workspace,
+        v5::MeetingJoinRequest {
+            query: Default::default(),
+            meeting_id: ready.meeting_id.clone().unwrap(),
+            ..join.clone()
         },
     )
     .await;
+    let remote_read: v5::MeetingSnapshot = invoke(
+        &env,
+        "meeting.snapshot",
+        remote,
+        v5::MeetingSnapshotRequest {
+            query: Default::default(),
+            meeting_id: ready.meeting_id.clone(),
+            include_transcript_channels: None,
+        },
+    )
+    .await;
+    assert_eq!(remote_read.meeting_id, ready.meeting_id);
+    assert_eq!(remote_read.session_id, ready.session_id);
+    assert_eq!(remote_read.capture_state, Some(text("pending")));
+    assert_eq!(remote_read.include_mic, Some(true));
+    assert!(!units(remote_read.reason.as_ref().unwrap()).contains("127.0.0.1"));
     assert_eq!(units(&ready.phase), "ready");
     assert!(!ready.speaking_enabled && attempts.is_empty());
     let meeting = ready.meeting_id.unwrap();
@@ -636,6 +739,10 @@ async fn flow(host: &production_owner::Host) {
     let joining: v5::MeetingSnapshot =
         invoke(&env, "meeting.join", scope.clone(), join.clone()).await;
     assert_eq!(units(&joining.phase), "joining");
+    assert_eq!(joining.meeting_id, Some(meeting.clone()));
+    assert_eq!(joining.session_id, ready.session_id);
+    assert!(joining.capture_state.is_none());
+    assert!(joining.source.is_none() && joining.include_mic.is_none());
     assert_eq!(units(&joining.mode), "when-addressed");
     assert!(!joining.speaking_enabled && !joining.speaking);
     let repeated: v5::MeetingSnapshot =

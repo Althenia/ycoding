@@ -1124,13 +1124,16 @@ if [ "$check" = true ]; then
   fi
   exit 0
 fi
-if [ "$recognized_native" = true ] && [ "$installed_version" = 0.4.3-alpha.2 ]; then
+is_linux_alpha() {
+  [ "$1" = 0.4.3-alpha.2 ] || [ "$1" = 0.4.3-alpha.3 ]
+}
+if [ "$recognized_native" = true ] && is_linux_alpha "$installed_version"; then
   case "${version%%+*}" in
     0.4.3 | 0.4.4 | 0.4.5 | 0.4.6) fail "ycoding $installed_version cannot go back to $version; it cannot read the newer data." ;;
   esac
 fi
 if [ "$recognized_native" = true ] && newer_than_selected "$installed_version"; then
-  [ "$installed_version" != 0.4.3-alpha.2 ] || fail "ycoding $installed_version cannot go back to $version; it cannot read the newer data."
+  ! is_linux_alpha "$installed_version" || fail "ycoding $installed_version cannot go back to $version; it cannot read the newer data."
   [ -n "${YCODING_VERSION:-}" ] ||
     fail "ycoding $installed_version is newer than the latest release $version. To install an older version, name it with YCODING_VERSION."
   case "${installed_version%%[-+]*} $version" in
@@ -1196,7 +1199,7 @@ if [ "$version" = 0.4.3-alpha.2 ] && [ "$target" != linux-x64 ]; then
   fail "YCoding $version is available only for Linux x64."
 fi
 
-if [ "$target" = linux-x64 ] && [ "$version" != 0.4.3-alpha.2 ] && printf '%s\n' "${version%%[-+]*}" | LC_ALL=C awk -F . '
+if [ "$target" = linux-x64 ] && ! is_linux_alpha "$version" && printf '%s\n' "${version%%[-+]*}" | LC_ALL=C awk -F . '
   { before_linux = $1 == 0 && ($2 < 4 || ($2 == 4 && $3 < 7)) }
   END { exit !before_linux }
 '; then

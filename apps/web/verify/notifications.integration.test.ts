@@ -558,11 +558,25 @@ describe("notification center and live toasts", () => {
     }
   }, 15_000)
 
-  test("explains blocked System alerts in the panel without offering an action", async () => {
+  test("a blocked panel recovers on return without a second permission prompt or registration", async () => {
     if (!browser) throw new Error("Browser not started")
     const page = await browser.openPage()
     try {
-      await page.injectOnNewDocument(`Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'denied' })`)
+      await page.injectOnNewDocument(`(() => {
+        window.permission = 'denied'; window.prompts = 0; window.alertRequests = []
+        Object.defineProperty(Notification, 'permission', { configurable: true, get: () => window.permission })
+        Notification.requestPermission = async () => { window.prompts++; return window.permission }
+        const registration = { pushManager: { getSubscription: async () => null } }
+        Object.defineProperty(ServiceWorkerContainer.prototype, 'ready', { configurable: true, get: () => Promise.resolve(registration) })
+        const network = window.fetch.bind(window)
+        window.fetch = async (input, init) => {
+          const url = new URL(typeof input === 'string' ? input : input.url, location.href)
+          if (!url.pathname.startsWith('/api/push/')) return network(input, init)
+          window.alertRequests.push([init?.method ?? 'GET',url.pathname])
+          if (url.pathname === '/api/push/key' && !url.search) return Response.json({ publicKey: 'BA' + 'A'.repeat(85) })
+          throw new Error('Unexpected registration')
+        }
+      })()`)
       await page.setViewport(1440, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/notifications-fixture.html?theme=light`)
       for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('.yc-notification-center__trigger') !== null`); attempt += 1) await Bun.sleep(50)
@@ -570,6 +584,10 @@ describe("notification center and live toasts", () => {
       for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('.yc-notification-panel__alerts') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`({ text: document.querySelector('.yc-notification-panel__alerts').textContent, buttons: document.querySelectorAll('.yc-notification-panel__alerts button').length })`))
         .toEqual({ text: "System alerts are blocked. Allow notifications for this site in your browser settings.", buttons: 0 })
+      await page.evaluate(`window.permission = 'granted'; window.dispatchEvent(new Event('focus')); window.dispatchEvent(new Event('focus'))`)
+      for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('.yc-notification-panel__alerts button') !== null`); attempt++) await Bun.sleep(50)
+      expect(await page.evaluate(`({ action: document.querySelector('.yc-notification-panel__alerts button')?.textContent, requests: window.alertRequests, prompts: window.prompts })`))
+        .toEqual({ action: "Re-enable", requests: [["GET", "/api/push/key"]], prompts: 0 })
     } finally { await page.close() }
   })
 

@@ -569,15 +569,15 @@ async fn side_chat_agent_child_keeps_sent_input_between_questions() {
         .await
         .unwrap();
     initial_context_for(&store, "ses_side");
-    let roots = ycoding_core::resources::config::Roots::development(std::path::Path::new(env!(
-        "CARGO_TARGET_TMPDIR"
-    )))
-    .unwrap();
+    let fixture = tool_fixture::ToolFixture::new();
+    let roots = ycoding_core::resources::config::Roots::development(&fixture.root).unwrap();
+    roots.seed_user_prompts().unwrap();
     let side = agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound)
         .unwrap()
         .into_iter()
         .find(|agent| agent.id == "btw".into())
         .unwrap();
+    fixture.cleanup();
     let service = Service::new(store.client());
     let (endpoint, requests, server) = server(vec![RESPONSES_TEXT; 2]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_mode(
@@ -599,6 +599,52 @@ async fn side_chat_agent_child_keeps_sent_input_between_questions() {
     let first = requests.recv().await.unwrap();
     let second = requests.recv().await.unwrap();
     assert_prefix(&first, &second, "second side question");
+    assert_order(
+        to_serde(&second)["input"].as_array().unwrap(),
+        &["What runs now?", "And after that?"],
+        "second side question",
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn correcting_an_invalid_json_draft_preserves_the_prefix_without_replaying_the_draft() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit_input(
+        &service,
+        "format",
+        "List the ports. Return only JSON.",
+        "steer",
+    )
+    .await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls.clone());
+    let first = Box::leak(
+        RESPONSES_TEXT
+            .replace("Answer", "UNSETTLED_DRAFT")
+            .into_boxed_str(),
+    );
+    let fixed = Box::leak(RESPONSES_TEXT.replace("Answer", "[80]").into_boxed_str());
+    let (endpoint, requests, server) = server(vec![first, fixed]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store, &endpoint, tools,
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let before = requests.try_recv().unwrap();
+    let after = requests.try_recv().unwrap();
+    assert_prefix(&before, &after, "answer correction");
+    let text = ycoding_schema::stringify_json(&after);
+    assert!(!text.contains("UNSETTLED_DRAFT"));
+    assert!(text.contains("not valid JSON"));
+    assert!(text.contains(r#""tool_choice":"none""#));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(requests.try_recv().is_err());
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }

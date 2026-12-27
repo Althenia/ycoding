@@ -20,9 +20,11 @@ test("Meeting requests use the advertised workspace only, never a caller-selecte
   for (const [operation, input] of [
     ["meeting.capabilities", {}],
     ["meeting.start", { request_id: "request_a", engineering_model: { providerID: "openai", id: "engineering" }, live_provider: "google" }],
+    ["meeting.start", { request_id: "request_capture", capture_source: "meet-tab", include_mic: false }],
     ["meeting.join", { ...identity, meet: "https://meet.google.com/abc-defg-hij", mode: "when-addressed", speaking_enabled: false }],
     ["meeting.snapshot", { meeting_id: "meeting_a" }],
     ["meeting.control", { ...identity, action: "mute" }],
+    ["meeting.control", { ...identity, action: "capture", capture_source: "system-audio", include_mic: true }],
     ["meeting.prompt", { ...identity, text: "Private question" }],
     ["meeting.speak", { ...identity, text: "Reviewed text", reviewed: true }],
     ["meeting.leave", identity],

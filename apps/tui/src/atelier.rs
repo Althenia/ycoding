@@ -23,6 +23,8 @@ pub(crate) enum Intent {
     Panel(crate::rail::Panel),
     View(View),
     Sheet(sheet::Key),
+    Scenario(usize, Box<crate::answer::SavedScenario>),
+    Document(usize, Box<crate::files::FileRef>),
     Lane(usize),
     Unit(String),
     Gate(crate::decision::Identity, String),
@@ -40,6 +42,8 @@ pub(crate) enum Intent {
     Tick(String),
     Event(String),
     Prefill(String),
+    Office,
+    RemoveSession(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -960,7 +964,7 @@ pub(crate) fn footer(
         items.extend(status_items(app));
         items
     };
-    if app.id.is_some() && app.meeting.active() {
+    if crate::meeting::live_audio(app) {
         left.insert(
             0,
             vec![seg(

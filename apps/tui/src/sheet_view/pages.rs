@@ -66,6 +66,18 @@ pub(super) fn region(
     };
     let top = gate(&mut page, app, board);
     let more = "More ›";
+    if app.sheets.view == View::Board && width >= 32 && app.id.is_some() {
+        let sessions_at = width.saturating_sub(22);
+        if let Some(title) = crate::atelier::title_of(app) {
+            page.put((1, top, sessions_at.saturating_sub(2)), &title, TEXT, true);
+        }
+        page.link(
+            (sessions_at, top, width),
+            "▦ Sessions",
+            INFO,
+            Intent::Run(Command::Sessions),
+        );
+    }
     page.link(
         (
             width.saturating_sub(terminal::cell_width(more) + 2),
@@ -191,15 +203,31 @@ fn columns(page: &mut Page, app: &App, board: &Board, chosen: usize, top: usize)
             page.link((x, top + 1, width), name, ink, Intent::Column(index));
             x += name.len() + 3;
         }
-        column(page, app, board, chosen, shown, (1, top + 3, width - 1));
+        column(
+            page,
+            app,
+            board,
+            chosen,
+            shown,
+            (1, top + 3, width.saturating_sub(1)),
+        );
         return;
     }
     let first = width * 28 / 100;
-    let third = width - width * 22 / 100;
+    let third = width - (width * 22 / 100).max(24);
     for (index, (from, to)) in [(1, first), (first + 2, third), (third + 2, width - 1)]
         .into_iter()
         .enumerate()
     {
+        page.canvas.sheet(
+            (
+                from.saturating_sub(1),
+                top + 1,
+                to + 1 - from,
+                page.height.saturating_sub(top + 1),
+            ),
+            ("", TEXT),
+        );
         page.put(
             (from, top + 1, to),
             &COLUMNS[index].to_uppercase(),
@@ -251,27 +279,55 @@ fn conversation(
     if board.units.is_empty() {
         page.put((x, y, limit), "No messages yet", SUBDUED, false);
     }
-    let room = page.height.saturating_sub(y) / 2;
-    let first = chosen.saturating_sub(room.saturating_sub(1));
-    for (offset, (index, unit)) in board
+    let width = limit.saturating_sub(x);
+    let room = page.height.saturating_sub(y);
+    if room == 0 || width < 2 {
+        return;
+    }
+    let wrapped = |(index, unit): (usize, &Unit)| {
+        (
+            index,
+            wrap(&terminal::trim_cells(title(unit), width * room), width),
+        )
+    };
+    let mut visible = Vec::new();
+    let mut used = 0;
+    for (index, lines) in board
         .units
         .iter()
         .enumerate()
-        .skip(first)
-        .take(room.max(1))
-        .enumerate()
+        .take(chosen + 1)
+        .rev()
+        .map(wrapped)
     {
-        let ink = if index == chosen { TEXT } else { SUBDUED };
-        if index == chosen {
-            page.canvas
-                .band(x, y + offset * 2, limit.saturating_sub(x), SELECTED);
+        if used > 0 && used + lines.len() > room {
+            break;
         }
-        page.link(
-            (x, y + offset * 2, limit),
-            &terminal::trim_cells(title(unit), limit.saturating_sub(x)),
-            ink,
-            Intent::Unit(unit.id.clone()),
-        );
+        used += lines.len() + 1;
+        visible.push((index, lines));
+        if used >= room {
+            break;
+        }
+    }
+    let mut row = y;
+    let following = board.units.iter().enumerate().skip(chosen + 1).map(wrapped);
+    for (index, lines) in visible.into_iter().rev().chain(following) {
+        let unit = &board.units[index];
+        let ink = if index == chosen { TEXT } else { SUBDUED };
+        for line in lines {
+            if row >= page.height {
+                return;
+            }
+            if index == chosen {
+                page.canvas.band(x, row, width, SELECTED);
+            }
+            page.link((x, row, limit), &line, ink, Intent::Unit(unit.id.clone()));
+            row += 1;
+        }
+        row += 1;
+        if row >= page.height {
+            break;
+        }
     }
 }
 
@@ -285,33 +341,18 @@ fn outcome(unit: &Unit) -> Color {
 }
 
 fn running_work(page: &mut Page, app: &App, (x, y, limit): (usize, usize, usize)) -> bool {
-    use crate::rail::side::Summary;
-    let lines = crate::rail::side::live_summary(app, limit.saturating_sub(x));
-    let shown = !lines.is_empty();
-    for (row, line) in (y..page.height).zip(lines) {
-        let area = (x, row, limit);
-        match line {
-            Summary::Sky(stars, sun) => {
-                page.put(area, &stars, INFO, false);
-                page.put((x + sun, row, limit), "☀", WARNING, true);
-            }
-            Summary::Landscape(text) => page.put(area, &text, INFO, false),
-            Summary::Title(text) => page.put(area, &text, SUCCESS, true),
-            Summary::Text(text) => page.put(area, &text, TEXT, false),
-            Summary::Heading(text) => page.put(area, &text, LABEL, true),
-            Summary::Detail(text) => page.put(area, &text, SUBDUED, false),
-            Summary::Links => {
-                page.link(area, "↳ Team", INFO, Intent::Run(Command::Swarm));
-                page.link(
-                    (x + 10, row, limit),
-                    "↳ Review",
-                    INFO,
-                    Intent::Run(Command::Reviews),
-                );
-            }
-        }
+    let width = limit.saturating_sub(x);
+    let lines = crate::rail::side::live_summary(app, width);
+    if lines.is_empty() {
+        return false;
     }
-    shown
+    crate::live::draw_summary(
+        &mut page.canvas,
+        &mut page.spots,
+        lines,
+        (x, y, width, page.height),
+    );
+    true
 }
 
 fn result(
@@ -321,6 +362,19 @@ fn result(
     latest: bool,
     (x, mut y, limit): (usize, usize, usize),
 ) {
+    if app.sheets.view == View::Timeline
+        && let Some(unit) = unit
+    {
+        let width = limit.saturating_sub(x).max(2);
+        let room = page.height.saturating_sub(y + 2).max(1);
+        for line in wrap(&terminal::trim_cells(title(unit), width * room), width)
+            .into_iter()
+            .take(room)
+        {
+            page.put((x, y, limit), &line, TEXT, true);
+            y += 1;
+        }
+    }
     if latest && running_work(page, app, (x, y, limit)) {
         return;
     }
@@ -328,10 +382,13 @@ fn result(
         page.put((x, y, limit), "No result yet", SUBDUED, false);
         return;
     };
-    page.put((x, y, limit), title(unit), TEXT, true);
+    if app.sheets.view != View::Timeline {
+        page.put((x, y, limit), title(unit), TEXT, true);
+        y += 1;
+    }
     let steps = format!("{} · {}", unit.outcome.word(), plural(unit.steps, "step"));
-    page.put((x, y + 1, limit), &steps, outcome(unit), false);
-    y += 3;
+    page.put((x, y, limit), &steps, outcome(unit), false);
+    y += 2;
     if let Some(reason) = &unit.reason {
         page.put((x, y, limit), reason, ERROR, false);
         y += 1;
@@ -343,7 +400,7 @@ fn result(
         .unwrap_or("No answer yet");
     for line in body
         .split('\n')
-        .flat_map(|line| wrap(&terminal::safe(line), limit.saturating_sub(x)))
+        .flat_map(|line| wrap(&terminal::safe(line), limit.saturating_sub(x).max(2)))
         .take(page.height.saturating_sub(y) / 2)
     {
         page.put((x, y, limit), &line, TEXT, false);
@@ -390,6 +447,30 @@ fn result(
     }
 }
 
+pub(crate) fn saved_selection(app: &App, board: &Board) -> Option<usize> {
+    if app.sheets.view != View::Board
+        || app.sheets.column != 2
+        || !matches!(
+            board.saved.first(),
+            Some(Saved::Scenario(_) | Saved::Document(_))
+        )
+    {
+        return None;
+    }
+    Some(match app.sheets.focus {
+        Some(crate::sheet::Key::Saved(index)) => index.min(board.saved.len() - 1),
+        _ => 0,
+    })
+}
+
+fn saved_intent(index: usize, item: &Saved) -> Intent {
+    match item {
+        Saved::Scenario(row) => Intent::Scenario(index, Box::new(row.clone())),
+        Saved::Document(file) => Intent::Document(index, Box::new(file.clone())),
+        Saved::File { .. } => Intent::Run(Command::Diff),
+    }
+}
+
 fn saved(page: &mut Page, app: &App, board: &Board, (x, mut y, limit): (usize, usize, usize)) {
     let Some(last) = page.height.checked_sub(1).filter(|last| *last >= y) else {
         return;
@@ -406,31 +487,67 @@ fn saved(page: &mut Page, app: &App, board: &Board, (x, mut y, limit): (usize, u
     } else {
         room.saturating_sub(3) / 2
     };
-    for item in board.saved.iter().take(listed) {
-        let (text, command) = match item {
-            Saved::Scenario(scenario) => (
-                format!(
+    let selection = saved_selection(app, board);
+    let start = (selection.unwrap_or_default() + 1)
+        .saturating_sub(listed)
+        .min(total - listed);
+    let visible = &board.saved[start..start + listed];
+    let titles = crate::answer::saved_titles(
+        app,
+        visible
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| match item {
+                Saved::Scenario(row) => Some((index, row)),
+                _ => None,
+            }),
+    );
+    for (offset, item) in visible.iter().enumerate() {
+        let index = start + offset;
+        let (text, detail) = match item {
+            Saved::Scenario(scenario) => {
+                let revision = format!(
                     "{} · revision {}",
                     terminal::safe(&scenario.label),
                     scenario.revision
-                ),
-                Command::Files,
+                );
+                match titles.get(&offset) {
+                    Some(title) => (format!("◇ {title}"), Some(revision)),
+                    None => (revision, None),
+                }
+            }
+            Saved::Document(file) => (
+                format!("▤ {}", terminal::safe(&file.name)),
+                Some(terminal::safe(file.source())),
             ),
-            Saved::File { path, .. } => (terminal::safe(path), Command::Diff),
+            Saved::File { path, .. } => (terminal::safe(path), None),
         };
-        page.link((x, y, limit), &text, TEXT, Intent::Run(command));
+        let ink = if selection == Some(index) { INFO } else { TEXT };
+        let intent = saved_intent(index, item);
+        page.link((x, y, limit), &text, ink, intent.clone());
+        if let Some(detail) = detail {
+            page.link((x, y + 1, limit), &detail, SUBDUED, intent);
+        }
         y += 2;
     }
     if listed < total && (y < last || !linked) {
-        let opens = match board.saved.last() {
-            Some(Saved::File { .. }) => Command::Diff,
-            _ => Command::Files,
-        };
+        let visible = start..start + listed;
+        let mut hidden = board
+            .saved
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !visible.contains(index));
+        let (index, item) = hidden
+            .clone()
+            .next_back()
+            .filter(|(_, item)| matches!(item, Saved::File { .. }))
+            .or_else(|| hidden.next())
+            .expect("the remainder is nonempty");
         page.link(
             (x, y, limit),
             &format!("{} more", total - listed),
             INFO,
-            Intent::Run(opens),
+            saved_intent(index, item),
         );
         y += 2;
     }
@@ -447,7 +564,11 @@ fn saved(page: &mut Page, app: &App, board: &Board, (x, mut y, limit): (usize, u
 fn timeline(page: &mut Page, app: &App, board: &Board, chosen: usize, top: usize) {
     let width = page.width;
     let wide = width >= WIDE;
-    let list = if wide { 36 } else { width - 1 };
+    let list = if wide {
+        (width * 31 / 100).clamp(36, 52)
+    } else {
+        width.saturating_sub(1)
+    };
     page.put((2, top + 1, list), "Timeline", TEXT, true);
     if board.units.is_empty() {
         page.put((2, top + 3, list), "No events yet", SUBDUED, false);
@@ -475,18 +596,41 @@ fn timeline(page: &mut Page, app: &App, board: &Board, chosen: usize, top: usize
             }
         }
         page.put((2, y, list), "●", outcome(unit), false);
-        page.put((4, y, list), &at, SUBDUED, false);
+        if index + 1 < board.units.len().min(first + room) {
+            for at in y + 1..y + 4 {
+                page.put((2, at, list), "│", SEPARATOR, false);
+            }
+        }
+        let when = format!(
+            "{at} · {} · {}",
+            unit.outcome.word(),
+            plural(unit.steps, "step")
+        );
+        page.put((4, y, list), &when, SUBDUED, false);
         page.link(
             (4, y + 1, list),
             &terminal::trim_cells(title(unit), list.saturating_sub(4)),
             TEXT,
             Intent::Unit(unit.id.clone()),
         );
-        let steps = format!("{} · {}", unit.outcome.word(), plural(unit.steps, "step"));
-        page.put((4, y + 2, list), &steps, LABEL, false);
+        page.link(
+            (4, y + 2, list),
+            unit.preview(),
+            LABEL,
+            Intent::Unit(unit.id.clone()),
+        );
         y += 4;
     }
     let (x, start) = if wide {
+        page.canvas.sheet(
+            (
+                list + 2,
+                top + 1,
+                width.saturating_sub(list + 3),
+                page.height.saturating_sub(top + 1),
+            ),
+            ("", TEXT),
+        );
         for row in top + 1..page.height {
             page.put((list + 1, row, list + 2), "│", SEPARATOR, false);
         }
@@ -506,7 +650,7 @@ fn timeline(page: &mut Page, app: &App, board: &Board, chosen: usize, top: usize
             app,
             board.units.get(chosen),
             chosen + 1 >= board.units.len(),
-            (x, start, width - 1),
+            (x, start, width.saturating_sub(1)),
         );
     }
 }

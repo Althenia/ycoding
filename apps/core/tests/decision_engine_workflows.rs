@@ -24,7 +24,7 @@ use ycoding_core::{
         decision::{
             self,
             engine::{DecisionEngine, ExecutionPath},
-            feedback::Feedback,
+            feedback::{Contest, Feedback, Policy},
         },
         domain_state::DomainState,
         memory::{Limits, Options as MemoryOptions, Repository, Scope, Service as MemoryService},
@@ -167,10 +167,13 @@ impl Drop for World {
 
 impl World {
     async fn new(replies: Vec<Reply>) -> Self {
-        Self::drawn(replies, true).await
+        Self::drawn(replies, |_| true).await
     }
 
-    async fn drawn(replies: Vec<Reply>, ranked: bool) -> Self {
+    async fn drawn(
+        replies: Vec<Reply>,
+        draw: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let provider = Arc::new(Provider {
@@ -268,7 +271,7 @@ impl World {
         decision_agent.hidden = true;
         decision_agent.system = Some(ycoding_core::resources::agent::prompts::DECISION.into());
 
-        let feedback = Arc::new(Feedback::default().with_draw(move |_| ranked));
+        let feedback = Arc::new(Feedback::default().with_draw(draw));
         let service = Arc::new(decision::Service {
             generation: ycoding_core::generation_activity::Service::new(1, 1),
             clock: Arc::new(ycoding_core::session::runner::WallClock),
@@ -386,9 +389,34 @@ fn ranked(choices: &[&str], confidence: f64) -> Reply {
     Reply::from_ranking("recall", choices, confidence)
 }
 
+fn validate_ranking(world: &World, better: bool) {
+    let cohort = world.feedback.rows().pop().unwrap().cohort;
+    for index in 0..30 {
+        let session = format!("ses_label_{index}");
+        let active = world.feedback.ranks(Contest {
+            identity: "training".into(),
+            session: session.clone(),
+            cohort: cohort.clone(),
+            ranked_out: vec!["first".into()],
+            usual_out: vec!["second".into()],
+        });
+        assert!(!active);
+        assert!(world.feedback.needed(
+            &session,
+            &cohort.workflow,
+            if better { "second" } else { "first" }
+        ));
+    }
+    assert_eq!(
+        world.feedback.rows()[0].policy,
+        if better { Policy::On } else { Policy::Off }
+    );
+}
+
 #[compio::test]
 async fn recall_is_ranked_only_when_similar_matches_compete_for_the_budget() {
     let world = World::new(vec![
+        ranked(&["late", "early", "middle"], 0.9),
         ranked(&["late", "early", "middle"], 0.9),
         ranked(&["late", "early", "middle"], 0.3),
     ])
@@ -444,6 +472,15 @@ async fn recall_is_ranked_only_when_similar_matches_compete_for_the_budget() {
     }
     assert_eq!(world.calls(), 0);
 
+    let shadow = assess_recall_candidates(
+        &world.engine,
+        &session,
+        input("shadow", competing()),
+        &cancel,
+    )
+    .await;
+    assert_eq!(shadow.selected_ids, retrieved);
+    validate_ranking(&world, true);
     let sure =
         assess_recall_candidates(&world.engine, &session, input("sure", competing()), &cancel)
             .await;
@@ -458,7 +495,7 @@ async fn recall_is_ranked_only_when_similar_matches_compete_for_the_budget() {
     .await;
     assert_eq!(unsure.selected_ids, retrieved);
     assert!(unsure.abstained);
-    assert_eq!(world.calls(), 2);
+    assert_eq!(world.calls(), 3);
 }
 
 async fn recalled(
@@ -609,11 +646,19 @@ async fn recalled(
 
 #[compio::test]
 async fn a_prompt_receives_the_ranked_memories_and_keeps_the_usual_order_when_ranking_fails() {
-    let world = World::new(vec![ranked(&["2", "0", "1"], 0.9)]).await;
+    let world = World::new(vec![
+        ranked(&["2", "0", "1"], 0.9),
+        ranked(&["2", "0", "1"], 0.9),
+    ])
+    .await;
+    let (initial, _) = recalled(&world, "ses_shadow", "allow", 768, None).await;
+    assert_eq!(initial, ["alpha", "bravo"]);
+    assert_eq!(world.feedback.rows()[0].policy, Policy::Trial);
+    validate_ranking(&world, true);
     let (shown, items) = recalled(&world, "ses_ranked", "allow", 768, None).await;
     assert_eq!(shown, ["gamma", "alpha"], "{items:?}");
     assert!(items.contains(&("ops/bravo".to_owned(), Some(Rejection::OverBudget))));
-    assert_eq!(world.calls(), 1);
+    assert_eq!(world.calls(), 2);
 
     let world = World::new(vec![
         Reply::Http(500, r#"{"error":"boom"}"#),
@@ -633,8 +678,10 @@ async fn a_prompt_receives_the_ranked_memories_and_keeps_the_usual_order_when_ra
 
 #[compio::test]
 async fn a_memory_changed_or_forbidden_while_the_ranking_runs_is_never_shown() {
-    let order = || vec![ranked(&["2", "0", "1"], 0.9)];
+    let order = || vec![ranked(&["2", "0", "1"], 0.9), ranked(&["2", "0", "1"], 0.9)];
     let world = World::new(order()).await;
+    let _ = recalled(&world, "ses_unlabelled", "allow", 768, None).await;
+    validate_ranking(&world, true);
     let (shown, items) = recalled(
         &world,
         "ses_changed",
@@ -648,9 +695,11 @@ async fn a_memory_changed_or_forbidden_while_the_ranking_runs_is_never_shown() {
     )
     .await;
     assert!(shown.is_empty(), "{shown:?} {items:?}");
-    assert_eq!(world.calls(), 1);
+    assert_eq!(world.calls(), 2);
 
     let world = World::new(order()).await;
+    let _ = recalled(&world, "ses_unlabelled", "allow", 768, None).await;
+    validate_ranking(&world, true);
     let (shown, items) = recalled(
         &world,
         "ses_forbidden",
@@ -668,6 +717,8 @@ async fn a_memory_changed_or_forbidden_while_the_ranking_runs_is_never_shown() {
     assert!(shown.is_empty(), "{shown:?} {items:?}");
 
     let world = World::new(order()).await;
+    let _ = recalled(&world, "ses_unlabelled", "allow", 768, None).await;
+    validate_ranking(&world, true);
     let (shown, items) = recalled(
         &world,
         "ses_unrelated",
@@ -903,7 +954,16 @@ const EVERYTHING: &str = "return (await search({ query: 'invoice' })).items.map(
 
 #[compio::test]
 async fn tool_search_ranks_equal_matches_only_when_they_do_not_fit_the_page() {
-    let world = World::new(vec![Reply::from_ranking("tools", &["2", "0", "1"], 0.9)]).await;
+    let world = World::new(vec![
+        Reply::from_ranking("tools", &["2", "0", "1"], 0.9),
+        Reply::from_ranking("tools", &["2", "0", "1"], 0.9),
+    ])
+    .await;
+    assert_eq!(
+        searched(&world, "ses_shadow_tools", &[FIRST_PAGE]).await,
+        [json!(["tools.books.invoice", "tools.books.alpha"])]
+    );
+    validate_ranking(&world, true);
     let pages = searched(
         &world,
         "ses_tool_search",
@@ -923,7 +983,7 @@ async fn tool_search_ranks_equal_matches_only_when_they_do_not_fit_the_page() {
             json!(["tools.books.alpha", "tools.books.beta"]),
         ]
     );
-    assert_eq!(world.calls(), 1);
+    assert_eq!(world.calls(), 2);
     let sent = world.provider.seen.lock().unwrap()[0].to_string();
     assert!(!sent.contains("blocked"), "{sent}");
 }
@@ -947,7 +1007,13 @@ async fn a_control_session_keeps_the_usual_order_and_a_tool_it_left_out_counts_w
             1,
         ),
     ] {
-        let world = World::drawn(ranking(), ranked).await;
+        let world = World::drawn(
+            ranking().into_iter().chain(ranking()).collect(),
+            move |_| ranked,
+        )
+        .await;
+        let _ = searched(&world, "ses_initial", &[FIRST_PAGE]).await;
+        validate_ranking(&world, true);
         let pages = searched(
             &world,
             "ses_tool_feedback",
@@ -955,7 +1021,7 @@ async fn a_control_session_keeps_the_usual_order_and_a_tool_it_left_out_counts_w
         )
         .await;
         assert_eq!(pages[0], first);
-        assert_eq!(world.calls(), 1);
+        assert_eq!(world.calls(), 2);
         let rows = world.feedback.rows();
         let used = if ranked {
             rows[0].ranked
@@ -967,13 +1033,79 @@ async fn a_control_session_keeps_the_usual_order_and_a_tool_it_left_out_counts_w
         } else {
             rows[0].ranked
         };
-        assert_eq!((used.sessions, used.needed, other.sessions), (1, needed, 0));
+        assert_eq!(
+            (used.sessions, used.needed, other.sessions, other.needed),
+            (1, needed, 1, needed)
+        );
+    }
+}
+
+#[compio::test]
+async fn a_disabled_ranking_skips_only_the_decision_model_that_lost_the_comparison() {
+    let replies = || {
+        vec![
+            ranked(&["late", "early"], 0.95),
+            ranked(&["late", "early"], 0.95),
+        ]
+    };
+    for same_model in [true, false] {
+        let world = World::drawn(replies(), |session| !session.starts_with("ses_usual_")).await;
+        let session = world.session("ses_rank");
+        let input = || RecallAssessmentInput {
+            workflow: decision::workflows::RECALL,
+            query: "sandbox rules".into(),
+            candidates: vec![
+                recall_candidate("early", false, 200),
+                recall_candidate("late", false, 200),
+            ],
+            token_budget: 200,
+            max_items: 1,
+            invocation_key: None,
+        };
+        let cancel = Cancellation::default();
+        let initial = assess_recall_candidates(&world.engine, &session, input(), &cancel).await;
+        assert_eq!(initial.selected_ids, ["early", "late"]);
+        let mut cohort = world.feedback.rows().pop().unwrap().cohort;
+        if !same_model {
+            cohort.model = "anthropic/old-judge".into();
+        }
+        for index in 0..30 {
+            let name = format!("ses_comparison_{index}");
+            assert!(!world.feedback.ranks(Contest {
+                identity: "competition".into(),
+                session: name.clone(),
+                cohort: cohort.clone(),
+                ranked_out: vec!["useful".into()],
+                usual_out: vec!["unneeded".into()]
+            }));
+            assert!(
+                world
+                    .feedback
+                    .needed(&name, decision::workflows::RECALL, "useful")
+            );
+        }
+        assert!(world.feedback.off(&cohort));
+        let next = assess_recall_candidates(&world.engine, &session, input(), &cancel).await;
+        if same_model {
+            assert_eq!(world.feedback.rows()[0].policy, Policy::Off);
+            assert_eq!(next.selected_ids, ["early", "late"]);
+            assert_eq!(world.calls(), 1);
+        } else {
+            assert_eq!(next.selected_ids, ["early", "late"]);
+            assert_eq!(world.calls(), 2);
+        }
     }
 }
 
 #[compio::test]
 async fn a_memory_the_ranking_left_out_counts_when_it_is_read_later() {
-    let world = World::new(vec![ranked(&["2", "0", "1"], 0.9)]).await;
+    let world = World::new(vec![
+        ranked(&["2", "0", "1"], 0.9),
+        ranked(&["2", "0", "1"], 0.9),
+    ])
+    .await;
+    let _ = recalled(&world, "ses_unlabelled", "allow", 768, None).await;
+    validate_ranking(&world, true);
     let (shown, _) = recalled(&world, "ses_memory_feedback", "allow", 768, None).await;
     assert_eq!(shown, ["gamma", "alpha"]);
     let needed = || world.feedback.rows()[0].ranked.needed;
@@ -1003,6 +1135,9 @@ async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_
     let examples = set["examples"].as_array().unwrap();
     let mut counts = std::collections::BTreeMap::<bool, [usize; 3]>::new();
     let mut squared = 0.0;
+    let mut bins = [(0usize, 0usize, 0.0); 5];
+    let mut held_tasks = std::collections::BTreeSet::new();
+    let mut raw_hits = 0usize;
     for (index, example) in examples.iter().enumerate() {
         let names = example["candidates"].as_array().unwrap();
         let ranking = example["ranking"]
@@ -1012,7 +1147,29 @@ async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_
             .map(|place| names[place.as_u64().unwrap() as usize].as_str().unwrap())
             .collect::<Vec<_>>();
         let confidence = example["confidence"].as_f64().unwrap();
-        let world = World::new(vec![ranked(&ranking, confidence)]).await;
+        let world = World::new(vec![
+            ranked(&ranking, confidence),
+            ranked(&ranking, confidence),
+        ])
+        .await;
+        let _ = assess_recall_candidates(
+            &world.engine,
+            &world.session("ses_calibration"),
+            RecallAssessmentInput {
+                workflow: decision::workflows::RECALL,
+                query: "training only".into(),
+                candidates: names
+                    .iter()
+                    .map(|name| recall_candidate(name.as_str().unwrap(), false, 100))
+                    .collect(),
+                token_budget: 200,
+                max_items: 3,
+                invocation_key: Some("initial".into()),
+            },
+            &Cancellation::default(),
+        )
+        .await;
+        validate_ranking(&world, true);
         let outcome = assess_recall_candidates(
             &world.engine,
             &world.session(&format!("ses_example_{index}")),
@@ -1030,7 +1187,7 @@ async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_
             &Cancellation::default(),
         )
         .await;
-        assert_eq!(world.calls(), 1);
+        assert_eq!(world.calls(), 2);
         let useful = example["useful"].as_str().unwrap();
         let task = example["session"].as_str().unwrap();
         let held_out = task[1..].parse::<u32>().unwrap().is_multiple_of(2);
@@ -1039,15 +1196,37 @@ async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_
         count[1] += usize::from(names[..2].iter().any(|name| name == useful));
         count[2] += usize::from(outcome.selected_ids[..2].iter().any(|name| name == useful));
         if held_out {
+            held_tasks.insert(task);
+            let bin = &mut bins[((confidence * 5.0) as usize).min(4)];
+            bin.0 += 1;
+            bin.1 += usize::from(ranking[..2].contains(&useful));
+            bin.2 += confidence;
+            raw_hits += usize::from(ranking[..2].contains(&useful));
             let right = f64::from(u8::from(ranking[..2].contains(&useful)));
             squared += (confidence - right).powi(2);
         }
     }
     let [total, usual, ranking] = counts[&true];
     println!(
-        "held-out synthetic examples: {total}, usual order {usual}, ranking {ranking}, Brier {:.3}, uncalibrated below 30 labels",
+        "held-out synthetic recall: {} tasks, {total} labels, usual order {usual}, raw helper {raw_hits}, applied ranking {ranking}, Brier {:.3}, uncalibrated below 30 labels",
+        held_tasks.len(),
         squared / total as f64
     );
+    for (bin, (n, right, confidence)) in
+        bins.into_iter().enumerate().filter(|(_, (n, _, _))| *n > 0)
+    {
+        println!(
+            "confidence {}–{}%: mean {:.3}, observed {right}/{n}",
+            bin * 20,
+            (bin + 1) * 20,
+            confidence / n as f64
+        );
+    }
+    assert_eq!(
+        (held_tasks.len(), raw_hits, bins[4].0, bins[4].1),
+        (3, 6, 6, 6)
+    );
+    assert!((squared / total as f64 - 0.016_983_333_333_333_333).abs() < 1e-12);
     assert_eq!(counts[&true], [6, 3, 6]);
     assert_eq!(counts[&false], [6, 3, 5]);
 }

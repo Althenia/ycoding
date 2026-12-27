@@ -90,6 +90,63 @@ const status = `document.getElementById('push-device-status').textContent`
 const pushButton = `document.querySelector('[aria-label="Push to this device"]')`
 
 describe("Settings push to this device", () => {
+  test("attention sound and lock-screen details persist, reflect other tabs and recover after a browser permission change", async () => {
+    const page = await open({ permission: "granted", subscribed: false })
+    const selector = (name: string) => `document.querySelector('select[aria-label="${name}"]')`
+    const details = selector("Notification content")
+    const sound = selector("Attention sound")
+    const system = `document.querySelector('[role="switch"][aria-label="System alerts"]')`
+    const values = `[${sound}.value,${details}.value]`
+    const change = (selector: string, value: string) => `${selector}.value = "${value}"; ${selector}.dispatchEvent(new Event("change", { bubbles:true }))`
+    try {
+      await until(page, `!!${details} && !${details}.disabled`)
+      expect(await page.evaluate(values)).toEqual(["off", "full"])
+      expect(await page.evaluate(`caches.has('ycoding-notification-preferences')`)).toBe(false)
+      await page.evaluate(`window.__push.permission = 'denied'; window.dispatchEvent(new Event('focus'))`)
+      await until(page, `${system}.disabled && document.querySelector('#system-alerts-status').textContent.includes('blocked')`)
+      await page.evaluate(`window.__push.permission = 'granted'; window.dispatchEvent(new Event('focus'))`)
+      await until(page, `!${system}.disabled && document.querySelector('#system-alerts-status').textContent.includes('allowed')`)
+      await page.evaluate(change(details, "hidden"))
+      await until(page, `!${details}.disabled && ${details}.value === 'hidden'`)
+      await page.evaluate(change(sound, "felt"))
+      expect(await page.evaluate(`(async () => {
+        const cache = await caches.open('ycoding-notification-preferences')
+        return Promise.all((await cache.keys()).map(async key => [new URL(key.url).pathname, await (await cache.match(key)).text()]))
+      })()`)).toEqual([["/.ycoding/notification-content", "hidden"]])
+      const second = await open({ permission: "granted", subscribed: false }, true)
+      try {
+        await until(second, `!!${details} && !${details}.disabled && ${details}.value === 'hidden'`)
+        expect(await second.evaluate(values)).toEqual(["felt", "hidden"])
+        await second.evaluate(change(sound, "off"))
+        await until(page, `${sound}.value === 'off'`)
+        await second.evaluate(change(details, "full"))
+        await until(page, `${details}.value === 'full'`)
+      } finally { await second.close() }
+      expect(await page.evaluate(`window.__push.posts.length`)).toBe(0)
+      await page.evaluate(`${system}.click()`)
+      await until(page, `document.querySelector('[aria-label="Task failed"]').getAttribute('aria-checked') === 'false'`)
+      expect(await page.evaluate(`[...document.querySelectorAll('input[aria-label$="via System"]')].map(item => item.checked)`)).toEqual([false, false, false, false])
+      expect(await page.evaluate(`document.querySelector('[aria-label="Needs your input"]').getAttribute('aria-checked')`)).toBe("true")
+    } finally { await page.close() }
+  }, 30_000)
+
+  test("a failed privacy write cannot claim a saved change or replace a hidden choice", async () => {
+    const page = await open({ permission: "granted", subscribed: false })
+    const details = `document.querySelector('select[aria-label="Notification content"]')`
+    const select = (value: string) => page.evaluate(`${details}.value = "${value}"; ${details}.dispatchEvent(new Event("change", { bubbles: true }))`)
+    try {
+      await until(page, `!!${details} && !${details}.disabled`)
+      await select("hidden")
+      await until(page, `!${details}.disabled && ${details}.value === 'hidden'`)
+      await page.evaluate(`window.savedPut = Cache.prototype.put; Cache.prototype.put = async () => { throw new Error('storage blocked') }`)
+      await select("full")
+      await until(page, `!${details}.disabled && ${details}.value === 'hidden' && document.querySelector('[role="alert"]')?.textContent.includes('not saved')`)
+      await page.evaluate(`Cache.prototype.put = window.savedPut`)
+      await select("full")
+      await until(page, `!${details}.disabled && ${details}.value === 'full'`)
+    } finally { await page.close() }
+  })
+
   test("System switches changed during the permission prompt, key read, and registration all reach the relay in order", async () => {
     const page = await open({ permission: "default", subscribed: false })
     try {
@@ -109,8 +166,14 @@ describe("Settings push to this device", () => {
       expect(await page.evaluate(`window.__push.posts.length`)).toBe(1)
       await page.evaluate(`window.__push.gates.post1()`)
       await until(page, `window.__push.posts.length === 2`)
-      expect(await page.evaluate(lastCategories)).toEqual({ "agent-completed": false, "approval-requested": false, "machine-offline": false, "quota-pace": true })
+      expect(await page.evaluate(lastCategories)).toEqual({ "agent-completed": false, "approval-requested": true, "machine-offline": false, "quota-pace": true })
+      expect(await page.evaluate(`window.__push.posts[1].body.coordinationFilter`)).toEqual({ scope: "all", categories: ["failure", "completion"] })
       await page.evaluate(`window.__push.gates.post2()`)
+      await page.evaluate(`document.querySelector('[aria-label="Task failed"]').click()`)
+      await until(page, `window.__push.posts.length === 3`)
+      expect(await page.evaluate(lastCategories)).toEqual({ "agent-completed": false, "approval-requested": false, "machine-offline": false, "quota-pace": true })
+      expect(await page.evaluate(`window.__push.posts[2].body.coordinationFilter === undefined`)).toBe(true)
+      await page.evaluate(`window.__push.gates.post3()`)
       await until(page, `${pushButton}.textContent === 'Turn off'`)
       expect(await page.evaluate(status)).toBe("Push is registered on this device for the System alerts chosen above.")
     } finally { await page.close() }

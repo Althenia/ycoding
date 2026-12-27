@@ -142,10 +142,10 @@ pub async fn assess_recall_candidates(
         invocation_key: input.invocation_key,
         cache_policy: CachePolicy::UseSessionCache,
     };
-    if engine.ranking_off(&request) {
+    let basis = request.basis();
+    if engine.ranking_off(session_id, &basis).await {
         return settled(ExecutionPath::Deterministic, false);
     }
-    let basis = request.basis();
     let Ok(outcome) = engine.evaluate(request, session_id, cancellation).await else {
         return settled(ExecutionPath::Abstained, true);
     };
@@ -180,7 +180,7 @@ pub async fn assess_recall_candidates(
             .filter_map(|id| borderline.iter().find(|item| item.id == *id)),
     );
     let usual_out = left_out(&mut borderline.iter());
-    if borderline.iter().any(|item| !item.keys.is_empty())
+    if input.workflow == RECALL
         && !engine.ranks(session_id, &basis, &outcome, ranked_out, usual_out)
     {
         return settled(ExecutionPath::Deterministic, false);
@@ -210,7 +210,7 @@ pub(crate) async fn within_ranking_limit<T>(
         _ = crate::exec::sleep(RANKING_LIMIT).fuse() => {
             cancellation.cancel();
             futures_util::select_biased! {
-                outcome = assessment => Some(outcome),
+                _ = assessment => None,
                 _ = crate::exec::sleep(RANKING_GRACE).fuse() => None,
             }
         }
@@ -277,11 +277,8 @@ async fn rank(
         invocation_key: None,
         cache_policy: CachePolicy::UseSessionCache,
     };
-    if engine.ranking_off(&request) {
-        return None;
-    }
     let basis = request.basis();
-    let outcome = settle(engine, session_id, request).await?;
+    let outcome = settle(engine, session_id, request, &basis).await?;
     let answer = outcome.answers.get(candidates.question)?;
     let TypedAnswer::Ranking(order) = &answer.value else {
         return None;
@@ -304,22 +301,25 @@ async fn settle(
     engine: &DecisionEngine,
     session_id: &session::Id,
     request: DecisionRequest,
+    basis: &Basis,
 ) -> Option<DecisionOutcome> {
     let request = DecisionRequest {
-        invocation_key: Some(format!(
-            "{}:{}",
-            request.component,
-            request.basis().identity()
-        )),
+        invocation_key: Some(format!("{}:{}", request.component, basis.identity())),
         ..request
     };
     let cancellation = Cancellation::default();
-    within_ranking_limit(
-        &cancellation,
-        engine.evaluate(request, session_id, &cancellation),
-    )
+    within_ranking_limit(&cancellation, async {
+        if matches!(request.component, TOOL_SEARCH | RECALL)
+            && engine.ranking_off(session_id, basis).await
+        {
+            return None;
+        }
+        engine
+            .evaluate(request, session_id, &cancellation)
+            .await
+            .ok()
+    })
     .await?
-    .ok()
 }
 
 pub(crate) async fn rank_tools(
@@ -540,7 +540,8 @@ async fn pick(engine: &DecisionEngine, session_id: &session::Id, pick: Pick<'_>)
         invocation_key: None,
         cache_policy: CachePolicy::UseSessionCache,
     };
-    let outcome = settle(engine, session_id, request).await?;
+    let basis = request.basis();
+    let outcome = settle(engine, session_id, request, &basis).await?;
     let answer = outcome.answers.get(pick.question)?;
     match &answer.value {
         TypedAnswer::Choice(JsonValue::String(value)) if !answer.uncertain() => {

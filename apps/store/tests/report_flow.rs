@@ -421,7 +421,11 @@ fn test_066_domain_bootstrap_overflow_crash_rebuild_delete_restore_match_canonic
     let store = root.open();
     delete_request(&store, &mut model, "bulk7");
     store.shutdown().unwrap();
-    kill_child(&root, "held", "NATIVE-QUERY-RUNNING");
+    kill_child(
+        &root,
+        "held",
+        &format!("NATIVE-QUERY-RUNNING {}", model.requests.len()),
+    );
 
     let store = root.open();
     delete_request(&store, &mut model, "bulk8");
@@ -657,11 +661,14 @@ fn test_066_report_row_boundary_n_minus_one_n_and_n_plus_one_follows_the_selecte
 
 fn kill_child(root: &Root, mode: &str, signal: &str) {
     let mut child = spawn_child(root, mode);
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let reached = lines.any(|line| line.unwrap() == signal);
+    let marker = signal.split_ascii_whitespace().next().unwrap();
+    let reached = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(Result::unwrap)
+        .find(|line| line.split_ascii_whitespace().next() == Some(marker));
     child.kill().unwrap();
     assert!(!child.wait().unwrap().success());
-    assert!(reached, "{mode} child reached {signal}");
+    assert_eq!(reached.as_deref(), Some(signal), "{mode} child");
 }
 
 fn spawn_child(root: &Root, mode: &str) -> std::process::Child {
@@ -693,12 +700,15 @@ fn report_flow_child() {
         std::thread::park();
     }
     engine.purge().unwrap();
-    engine.rebuild().unwrap();
-    read(
+    let active = delivery(&store);
+    assert!(active.valid && !active.rebuilding);
+    assert_eq!(active.applied, active.order);
+    let rows = read(
         &engine.handle(),
         "SELECT count(*) FROM session_provider_request",
         1,
     );
+    assert_eq!(delivery(&store).generation, active.generation);
     let handle = engine.handle();
     let hold = Cancellation::default();
     let running = hold.clone();
@@ -713,7 +723,7 @@ fn report_flow_child() {
         );
     });
     hold.wait_querying().unwrap();
-    println!("NATIVE-QUERY-RUNNING");
+    println!("NATIVE-QUERY-RUNNING {}", number(&rows[0][0]));
     std::io::stdout().flush().unwrap();
     std::thread::park();
 }

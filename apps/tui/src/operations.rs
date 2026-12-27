@@ -9,7 +9,9 @@ use crate::{
 use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
     time::Duration,
 };
 use ycoding_client::{Client, Location, Scope};
@@ -19,7 +21,6 @@ const STATES: [&str; 5] = ["All states", "Active", "Stopped", "Failed", "Complet
 const KINDS: [&str; 3] = ["Agents and shells", "Agents", "Shells"];
 const MACHINES: [&str; 2] = ["All machines", "This machine"];
 const PAGES: usize = 50;
-const TAIL_PAGES: usize = 64;
 
 mod aside;
 
@@ -42,6 +43,7 @@ pub(crate) struct Row {
     pub progress: String,
     pub project: String,
     pub directory: String,
+    pub cwd: Option<String>,
     pub workspace: Option<String>,
     pub started: u64,
     pub ended: Option<u64>,
@@ -52,10 +54,25 @@ pub(crate) struct Row {
 
 impl Row {
     fn active(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "starting" | "running" | "waiting" | "supervising" | "cancelling"
+        active(&self.state)
+    }
+
+    fn execution(&self) -> (&str, &str, &str, &str, bool, Option<u64>, u64) {
+        (
+            &self.project,
+            &self.root,
+            &self.owner,
+            &self.id,
+            self.kind == Kind::Shell,
+            self.run,
+            self.started,
         )
+    }
+
+    fn same_execution(&self, other: &Self) -> bool {
+        self.execution() == other.execution()
+            && self.directory == other.directory
+            && self.workspace == other.workspace
     }
 
     fn matches_state(&self, state: usize) -> bool {
@@ -86,6 +103,13 @@ impl Row {
         );
         if text.is_empty() { "0s".into() } else { text }
     }
+}
+
+fn active(state: &str) -> bool {
+    matches!(
+        state,
+        "starting" | "running" | "waiting" | "supervising" | "cancelling"
+    )
 }
 
 #[derive(Clone, Default)]
@@ -119,7 +143,7 @@ impl Data {
         self.session(id)
             .map(|session| safe(&session.title))
             .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| id.to_owned())
+            .unwrap_or_else(|| safe(id))
     }
 
     fn project(&self, id: &str) -> String {
@@ -130,7 +154,7 @@ impl Data {
             .iter()
             .find(|session| session.project == id)
             .map(|session| safe(basename(&session.directory)))
-            .unwrap_or_else(|| id.to_owned())
+            .unwrap_or_else(|| safe(id))
     }
 
     fn branch(&self, directory: &str) -> String {
@@ -152,15 +176,52 @@ impl Data {
         self.session(&row.root).is_some_and(|root| root.standalone)
     }
 
+    fn project_sessions(&self, project: &str) -> Vec<&Session> {
+        let mut sessions = self
+            .sessions
+            .iter()
+            .filter(|session| session.parent.is_none() && session.project == project)
+            .collect::<Vec<_>>();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated));
+        sessions
+    }
+
+    fn project_roots(&self, project: &str) -> BTreeSet<String> {
+        self.sessions
+            .iter()
+            .filter(|session| {
+                session.parent.is_none() && session.project == project && !session.standalone
+            })
+            .map(|session| session.id.clone())
+            .collect()
+    }
+
+    fn task_stops(&self, row: &Row) -> Vec<Act> {
+        match row.kind {
+            Kind::Agent => self.subtree(row),
+            Kind::Shell => vec![row.clone()],
+        }
+        .into_iter()
+        .filter(Row::active)
+        .map(Act::Stop)
+        .collect()
+    }
+
     fn subtree(&self, row: &Row) -> Vec<Row> {
         let mut members = vec![row.id.clone()];
+        let mut seen = BTreeSet::from([row.id.clone()]);
         let mut index = 0;
         while index < members.len() {
             let owner = members[index].clone();
             members.extend(
                 self.rows
                     .iter()
-                    .filter(|item| item.kind == Kind::Agent && item.owner == owner)
+                    .filter(|item| {
+                        item.kind == Kind::Agent
+                            && item.root == row.root
+                            && item.owner == owner
+                            && seen.insert(item.id.clone())
+                    })
                     .map(|item| item.id.clone()),
             );
             index += 1;
@@ -169,16 +230,20 @@ impl Data {
             .iter()
             .rev()
             .filter_map(|id| {
-                self.rows
-                    .iter()
-                    .find(|item| item.kind == Kind::Agent && &item.id == id)
+                self.rows.iter().find(|item| {
+                    item.kind == Kind::Agent && item.root == row.root && &item.id == id
+                })
             })
             .cloned()
             .collect();
         agents.extend(
             self.rows
                 .iter()
-                .filter(|item| item.kind == Kind::Shell && members.contains(&item.owner))
+                .filter(|item| {
+                    item.kind == Kind::Shell
+                        && item.root == row.root
+                        && seen.contains(item.owner.as_str())
+                })
                 .cloned(),
         );
         agents
@@ -186,10 +251,20 @@ impl Data {
 }
 
 fn basename(path: &str) -> &str {
-    path.trim_end_matches('/')
-        .rsplit('/')
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(path)
+}
+
+fn directory_label(path: &str, width: usize) -> String {
+    let path = safe(path);
+    let shortened = crate::projects::middle(&path, width);
+    let name = basename(&path);
+    if shortened.ends_with(name) || width < 4 {
+        return shortened;
+    }
+    format!("…/{}", crate::projects::middle(name, width - 2))
 }
 
 pub(crate) fn project_name(entry: &Value) -> Option<&str> {
@@ -205,6 +280,14 @@ pub(crate) struct Memory {
     pub removed: Vec<Row>,
     pub stopped: BTreeMap<String, Vec<Row>>,
     pub shelved: Vec<(String, String, Vec<String>)>,
+}
+
+impl Memory {
+    fn hidden(&self, row: &Row) -> bool {
+        self.removed
+            .iter()
+            .any(|removed| removed.kind == row.kind && removed.id == row.id)
+    }
 }
 
 #[derive(Clone)]
@@ -309,16 +392,49 @@ impl Act {
     }
 }
 
+pub(crate) struct TailRead {
+    row: Arc<Row>,
+    cursor: u64,
+}
+
+pub(crate) struct TailPage {
+    output: String,
+    cursor: u64,
+    more: bool,
+}
+
+struct Tail {
+    row: Arc<Row>,
+    cursor: u64,
+    text: String,
+    ansi: shell::EscapeState,
+    error: Option<String>,
+    reading: bool,
+    reported: bool,
+    more: bool,
+}
+
+impl Tail {
+    fn read(&mut self) -> Request {
+        self.reading = true;
+        self.more = false;
+        Request::Tail(TailRead {
+            row: self.row.clone(),
+            cursor: self.cursor,
+        })
+    }
+}
+
 pub(crate) enum Request {
     Load { generation: u64, limit: usize },
     Run(Vec<Act>),
-    Tail(Box<Row>),
+    Tail(TailRead),
 }
 
 pub(crate) enum Response {
     Loaded(u64, Result<Data, String>),
     Ran(Vec<(Act, Result<(), String>)>),
-    Tail(String, Result<String, String>),
+    Tail(TailRead, Result<TailPage, String>),
 }
 
 pub(crate) async fn respond(client: &Client, view: Option<String>, request: Request) -> Response {
@@ -327,14 +443,39 @@ pub(crate) async fn respond(client: &Client, view: Option<String>, request: Requ
             Response::Loaded(generation, load(client, view.as_deref(), limit).await)
         }
         Request::Run(acts) => Response::Ran(perform(client, acts).await),
-        Request::Tail(row) => {
-            let result = tail(client, &row).await;
-            Response::Tail(row.id, result)
+        Request::Tail(read) => {
+            let result = tail(client, &read).await;
+            Response::Tail(read, result)
         }
     }
 }
 
-pub(crate) async fn perform(client: &Client, acts: Vec<Act>) -> Vec<(Act, Result<(), String>)> {
+pub(crate) async fn perform(client: &Client, mut acts: Vec<Act>) -> Vec<(Act, Result<(), String>)> {
+    let Some(at) = acts
+        .iter()
+        .position(|act| matches!(act, Act::Archive { .. }))
+    else {
+        return execute(client, acts).await;
+    };
+    let archives = acts.split_off(at);
+    let mut results = Vec::new();
+    let mut ready = verify_removal(client, &archives, &acts).await;
+    if ready.is_ok() && !acts.is_empty() {
+        results = execute(client, acts).await;
+        ready = if results.iter().any(|(_, result)| result.is_err()) {
+            Err("Not removed because a task could not be stopped".into())
+        } else {
+            verify_removal(client, &archives, &[]).await
+        };
+    }
+    match ready {
+        Ok(()) => results.extend(execute(client, archives).await),
+        Err(error) => results.extend(archives.into_iter().map(|act| (act, Err(error.clone())))),
+    }
+    results
+}
+
+async fn execute(client: &Client, acts: Vec<Act>) -> Vec<(Act, Result<(), String>)> {
     let mut results = Vec::with_capacity(acts.len());
     let mut stopped = Vec::new();
     for act in acts {
@@ -377,36 +518,32 @@ fn ended_with_owner(
     }
 }
 
-async fn tail(client: &Client, row: &Row) -> Result<String, String> {
+async fn tail(client: &Client, read: &TailRead) -> Result<TailPage, String> {
+    let row = &read.row;
     let mut place = json!({"directory":row.directory});
     if let Some(workspace) = &row.workspace {
         place["workspace"] = json!(workspace);
     }
-    let mut cursor = 0;
-    let mut text = String::new();
-    let mut ansi = shell::EscapeState::default();
-    for _ in 0..TAIL_PAGES {
-        let page = wire::read(
-            client,
-            "shell.output",
-            Scope::Location(row.location()),
-            json!({"params":{"id":row.id},"query":{"location":place,"cursor":cursor,"limit":65536}}),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        let body = &page["data"];
-        let next = body["cursor"].as_u64().ok_or("Invalid shell output")?;
-        shell::append_tail(
-            &mut text,
-            &ansi.plain(body["output"].as_str().ok_or("Invalid shell output")?),
-        );
-        let size = body["size"].as_u64().ok_or("Invalid shell output")?;
-        if next <= cursor || next >= size {
-            break;
-        }
-        cursor = next;
+    let page = wire::read(
+        client,
+        "shell.output",
+        Scope::Location(row.location()),
+        json!({"params":{"id":row.id},"query":{"location":place,"cursor":read.cursor,"limit":65536}}),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let body = &page["data"];
+    let cursor = body["cursor"].as_u64().ok_or("Invalid shell output")?;
+    let size = body["size"].as_u64().ok_or("Invalid shell output")?;
+    let output = body["output"].as_str().ok_or("Invalid shell output")?;
+    if cursor < read.cursor || cursor > size || (cursor == read.cursor && !output.is_empty()) {
+        return Err("Invalid shell output cursor".into());
     }
-    Ok(text)
+    Ok(TailPage {
+        output: output.to_owned(),
+        cursor,
+        more: cursor > read.cursor && cursor < size,
+    })
 }
 
 async fn pages(
@@ -423,6 +560,9 @@ async fn pages(
             .await
             .map_err(|error| error.to_string())?;
         let page = &mut reply["data"];
+        if page["stale"] == true {
+            return Err(format!("Stale {operation} reply"));
+        }
         let found = if page["data"].is_array() {
             page["data"].as_array_mut()
         } else {
@@ -453,6 +593,13 @@ fn parse_session(info: &Value) -> Option<Session> {
         updated: number(&info["time"]["updated"]).unwrap_or_default(),
         standalone: field(info, "scope") == Some("standalone"),
     })
+}
+
+fn listed_root(info: &Value) -> Option<Session> {
+    if crate::switcher::is_removed(info) || !info["time"]["archived"].is_null() {
+        return None;
+    }
+    parse_session(info).filter(|session| session.parent.is_none())
 }
 
 fn number(value: &Value) -> Option<u64> {
@@ -489,6 +636,7 @@ fn agent_row(task: &Value, root: &str, child: &Session) -> Option<Row> {
             .to_owned(),
         project: child.project.clone(),
         directory: child.directory.clone(),
+        cwd: None,
         workspace: child.workspace.clone(),
         started: number(&task["time"]["created"]).unwrap_or_default(),
         ended: None,
@@ -517,6 +665,9 @@ fn shell_row(item: &Value, root: &str, owner: &Session) -> Option<Row> {
             .unwrap_or(&owner.project)
             .to_owned(),
         directory: owner.directory.clone(),
+        cwd: field(item, "cwd")
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_owned),
         workspace: owner.workspace.clone(),
         started: number(&item["startedAt"]).unwrap_or_default(),
         ended: number(&item["completedAt"]),
@@ -548,7 +699,7 @@ async fn standalone(client: &Client, root: Session) -> (Vec<Session>, Vec<Row>, 
                 }
                 let item = json!({
                     "id": info["id"], "command": info["command"], "status": info["status"],
-                    "pid": info["pid"], "exit": info["exit"],
+                    "pid": info["pid"], "exit": info["exit"], "cwd": info["cwd"],
                     "startedAt": info["time"]["started"], "completedAt": info["time"]["completed"],
                 });
                 rows.extend(shell_row(&item, &root.id, &root));
@@ -582,8 +733,15 @@ async fn family(client: &Client, root: Session) -> (Vec<Session>, Vec<Row>, Vec<
         )
         .await;
         let tasks = match tasks {
-            Ok((tasks, _)) if tasks.is_empty() => continue,
-            Ok((tasks, _)) => tasks,
+            Ok((tasks, more)) => {
+                if more {
+                    unread.push(format!("Incomplete task list for {parent}"));
+                }
+                if tasks.is_empty() {
+                    continue;
+                }
+                tasks
+            }
             Err(error) => {
                 unread.push(format!("Agents of {parent}: {error}"));
                 continue;
@@ -598,12 +756,22 @@ async fn family(client: &Client, root: Session) -> (Vec<Session>, Vec<Row>, Vec<
         )
         .await;
         let children = match children {
-            Ok((children, _)) => children,
+            Ok((children, more)) => {
+                if more {
+                    unread.push(format!("Incomplete child list for {parent}"));
+                }
+                children
+            }
             Err(error) => {
                 unread.push(format!("Agents of {parent}: {error}"));
                 continue;
             }
         };
+        let mut running = tasks
+            .iter()
+            .filter(|task| active(field(task, "state").unwrap_or_default()))
+            .filter_map(|task| field(task, "sessionID"))
+            .collect::<BTreeSet<_>>();
         for info in &children {
             if !info["time"]["archived"].is_null() {
                 continue;
@@ -618,9 +786,17 @@ async fn family(client: &Client, root: Session) -> (Vec<Session>, Vec<Row>, Vec<
             else {
                 continue;
             };
+            if row.owner != parent || child.parent.as_ref() != Some(&parent) {
+                unread.push(format!("Unverified owner of {}", row.id));
+                continue;
+            }
+            running.remove(row.id.as_str());
             queue.push_back(child.id.clone());
             sessions.push(child);
             rows.push(row);
+        }
+        if !running.is_empty() {
+            unread.push(format!("Unverified running tasks of {parent}"));
         }
     }
     match wire::read(
@@ -632,17 +808,82 @@ async fn family(client: &Client, root: Session) -> (Vec<Session>, Vec<Row>, Vec<
     .await
     {
         Ok(reply) => {
+            if shell::running_partial(&reply) {
+                unread.push(format!("Incomplete running shell list for {id}"));
+            }
             for item in wire::rows(&reply) {
                 let owner = field(item, "ownerID")
                     .and_then(|owner| sessions.iter().find(|session| session.id == owner));
                 if let Some(row) = owner.and_then(|owner| shell_row(item, &id, owner)) {
                     rows.push(row);
+                } else if field(item, "status") == Some("running") {
+                    unread.push(format!("Unverified running shell owner in {id}"));
                 }
             }
         }
         Err(error) => unread.push(format!("Shells of {id}: {error}")),
     }
     (sessions, rows, unread)
+}
+
+async fn verify_removal(client: &Client, archives: &[Act], stops: &[Act]) -> Result<(), String> {
+    let Some(Act::Archive { project, .. }) = archives.first() else {
+        return Err("No project to remove".into());
+    };
+    let roots = archives
+        .iter()
+        .filter_map(|act| match act {
+            Act::Archive {
+                project: selected,
+                session,
+                ..
+            } if selected == project => Some(session.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let (list, more) = pages(
+        client,
+        "session.list",
+        Scope::Machine,
+        json!({"query":{"parentID":null,"project":project,"background":"exclude","limit":200}}),
+        usize::MAX,
+    )
+    .await?;
+    let current = list
+        .iter()
+        .filter_map(listed_root)
+        .filter(|root| !root.standalone)
+        .collect::<Vec<_>>();
+    if more
+        || roots.len() != archives.len()
+        || roots.len() != current.len()
+        || current
+            .iter()
+            .any(|root| root.project != *project || !roots.contains(root.id.as_str()))
+    {
+        return Err("Project Sessions changed or incomplete; g refreshes, n loads more".into());
+    }
+    let data = families(client, current).await;
+    if let Some(error) = data.unread.first() {
+        return Err(error.clone());
+    }
+    let confirmed = stops
+        .iter()
+        .filter_map(|act| match act {
+            Act::Stop(row) if &row.project == project => Some(row.execution()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let running = data
+        .rows
+        .iter()
+        .filter(|row| row.active())
+        .map(Row::execution)
+        .collect::<BTreeSet<_>>();
+    if confirmed.len() != stops.len() || confirmed != running {
+        return Err("Running tasks changed; check the list and confirm again".into());
+    }
+    Ok(())
 }
 
 async fn load(client: &Client, view: Option<&str>, limit: usize) -> Result<Data, String> {
@@ -654,7 +895,7 @@ async fn load(client: &Client, view: Option<&str>, limit: usize) -> Result<Data,
         limit,
     )
     .await?;
-    let mut roots: Vec<Session> = roots.iter().filter_map(parse_session).collect();
+    let mut roots: Vec<Session> = roots.iter().filter_map(listed_root).collect();
     let mut current = view.map(str::to_owned);
     let mut seen = BTreeSet::new();
     while let Some(id) = current.take() {
@@ -677,20 +918,8 @@ async fn load(client: &Client, view: Option<&str>, limit: usize) -> Result<Data,
             None => roots.insert(0, session),
         }
     }
-    let mut data = Data {
-        more,
-        ..Data::default()
-    };
-    let families = futures_util::stream::iter(roots)
-        .map(|root| family(client, root))
-        .buffered(4)
-        .collect::<Vec<_>>()
-        .await;
-    for (sessions, rows, unread) in families {
-        data.sessions.extend(sessions);
-        data.rows.extend(rows);
-        data.unread.extend(unread);
-    }
+    let mut data = families(client, roots).await;
+    data.more = more;
     match pages(
         client,
         "project.inventory",
@@ -720,6 +949,19 @@ async fn load(client: &Client, view: Option<&str>, limit: usize) -> Result<Data,
     Ok(data)
 }
 
+async fn families(client: &Client, roots: Vec<Session>) -> Data {
+    let mut data = Data::default();
+    let mut families = futures_util::stream::iter(roots)
+        .map(|root| family(client, root))
+        .buffered(4);
+    while let Some((sessions, rows, unread)) = families.next().await {
+        data.sessions.extend(sessions);
+        data.rows.extend(rows);
+        data.unread.extend(unread);
+    }
+    data
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum View {
     #[default]
@@ -733,6 +975,15 @@ pub(crate) enum Outcome {
     Open(String),
     Send(Request),
     Projects,
+}
+
+enum Confirmation {
+    Stop(String, Vec<Act>),
+    TaskStop(Box<Row>, Vec<Act>),
+    Remove {
+        project: String,
+        roots: BTreeSet<String>,
+    },
 }
 
 enum Item {
@@ -756,17 +1007,22 @@ pub(crate) struct Page {
     view: View,
     selected: Option<(Kind, String)>,
     card: usize,
+    project_session: Option<String>,
     detail: Option<(Kind, String)>,
     project: Option<String>,
     machine: usize,
     state: usize,
     kind: usize,
     input: Option<String>,
-    confirm: Option<(String, Vec<Act>)>,
+    confirm: Option<Confirmation>,
     pub transcript: Option<String>,
     notes: Vec<(String, bool)>,
-    tail: Option<(String, Result<String, String>)>,
+    tail: Option<Tail>,
+    visible_output: Cell<Option<usize>>,
+    hits: RefCell<Vec<aside::Hit>>,
+    pending_stop: Option<(Kind, String, String)>,
     back: usize,
+    max_back: Cell<usize>,
     pub busy: bool,
 }
 
@@ -787,6 +1043,16 @@ impl Page {
     pub(crate) fn disconnected(&mut self) {
         self.loading = None;
         self.dirty = true;
+        self.hits.get_mut().clear();
+        self.visible_output.set(None);
+        self.tail = None;
+        self.pending_stop = None;
+        if matches!(
+            self.confirm,
+            Some(Confirmation::Remove { .. } | Confirmation::TaskStop(..))
+        ) {
+            self.confirm = None;
+        }
         if self.busy {
             self.busy = false;
             self.notes = vec![(
@@ -796,14 +1062,57 @@ impl Page {
         }
     }
 
-    pub(crate) fn refuse(&mut self) {
+    pub(crate) fn refuse(&mut self, reason: &str) {
         self.busy = false;
-        self.notes = vec![("Offline or read-only; nothing was sent".into(), true)];
+        self.dirty = true;
+        self.notes = vec![(format!("{reason}; nothing was sent"), true)];
+    }
+
+    fn begin_tail(&mut self, index: usize) -> Option<Request> {
+        let row = self.data.as_ref()?.rows.get(index)?;
+        self.visible_output.set(Some(index));
+        self.back = 0;
+        let mut tail = Tail {
+            row: Arc::new(row.clone()),
+            cursor: 0,
+            text: String::new(),
+            ansi: shell::EscapeState::default(),
+            error: None,
+            reading: false,
+            reported: false,
+            more: false,
+        };
+        let request = tail.read();
+        self.tail = Some(tail);
+        Some(request)
+    }
+
+    fn due_tail(&mut self) -> Option<Request> {
+        let index = self.visible_output.get()?;
+        let row = self.data.as_ref()?.rows.get(index)?;
+        let Some(tail) = self
+            .tail
+            .as_mut()
+            .filter(|tail| tail.row.same_execution(row))
+        else {
+            return self.begin_tail(index);
+        };
+        if tail.reading || tail.error.is_some() {
+            return None;
+        }
+        if tail.row.active() && !row.active() {
+            tail.row = Arc::new(row.clone());
+            return Some(tail.read());
+        }
+        (tail.more || row.active()).then(|| tail.read())
     }
 
     pub(crate) fn due(&mut self) -> Option<Request> {
-        if !self.dirty || self.loading.is_some() || self.busy {
+        if self.loading.is_some() || self.busy {
             return None;
+        }
+        if !self.dirty {
+            return self.due_tail();
         }
         self.dirty = false;
         self.generation += 1;
@@ -821,26 +1130,72 @@ impl Page {
                     return;
                 }
                 self.loading = None;
+                self.hits.get_mut().clear();
+                self.visible_output.set(None);
                 match result {
                     Ok(data) => {
+                        let selected_project = match &self.confirm {
+                            Some(Confirmation::Remove { project, .. }) => Some(project),
+                            _ => self
+                                .project_session
+                                .as_ref()
+                                .and_then(|id| data.session(id))
+                                .map(|session| &session.project),
+                        };
+                        if let Some(project) = selected_project
+                            && let Some(index) = data.projects().iter().position(|id| id == project)
+                        {
+                            self.card = index;
+                        }
                         self.data = Some(data);
                         self.error = None;
                     }
                     Err(error) => self.error = Some(error),
                 }
+                if let Some((kind, id, owner)) = self.pending_stop.take() {
+                    self.confirm_stop(memory, kind, &id, &owner);
+                }
             }
-            Response::Tail(id, result) => self.tail = Some((id, result)),
+            Response::Tail(read, result) => {
+                let Some(tail) = self.tail.as_mut().filter(|tail| {
+                    tail.reading && Arc::ptr_eq(&tail.row, &read.row) && tail.cursor == read.cursor
+                }) else {
+                    return;
+                };
+                tail.reading = false;
+                match result {
+                    Ok(page) => {
+                        let text = tail.ansi.plain(&page.output);
+                        if self.back > 0 {
+                            self.back = self
+                                .back
+                                .saturating_add(text.bytes().filter(|b| *b == b'\n').count());
+                        }
+                        shell::append_tail(&mut tail.text, &text);
+                        tail.cursor = page.cursor;
+                        tail.reported = true;
+                        tail.more = page.more;
+                    }
+                    Err(error) => tail.error = Some(error),
+                }
+            }
             Response::Ran(results) => {
+                self.hits.get_mut().clear();
+                self.visible_output.set(None);
                 self.busy = false;
                 self.notes.clear();
                 let total = results.len();
                 let mut done = 0;
                 let mut verb = "Request";
+                let mut removed = BTreeSet::new();
                 for (act, result) in results {
                     verb = act.verb();
                     match result {
                         Ok(()) => {
                             done += 1;
+                            if let Act::Archive { session, .. } = &act {
+                                removed.insert(session.clone());
+                            }
                             remember(memory, act);
                         }
                         Err(error) => self.notes.push((
@@ -853,6 +1208,19 @@ impl Page {
                             true,
                         )),
                     }
+                }
+                if !removed.is_empty()
+                    && let Some(data) = &mut self.data
+                {
+                    data.rows.retain(|row| {
+                        let keep = !removed.contains(&row.root);
+                        if !keep && row.kind == Kind::Agent {
+                            removed.insert(row.id.clone());
+                        }
+                        keep
+                    });
+                    data.sessions
+                        .retain(|session| !removed.contains(&session.id));
                 }
                 self.notes
                     .insert(0, (format!("{verb}: {done} of {total} done"), done < total));
@@ -885,12 +1253,7 @@ impl Page {
         let Some(data) = &self.data else {
             return Vec::new();
         };
-        let hidden = |row: &Row| {
-            memory
-                .removed
-                .iter()
-                .any(|removed| removed.kind == row.kind && removed.id == row.id)
-        };
+        let hidden = |row: &Row| memory.hidden(row);
         let mut items = Vec::new();
         for root in data
             .sessions
@@ -960,17 +1323,32 @@ impl Page {
         items
             .iter()
             .filter_map(|item| match item {
-                Item::Row { index, .. } => {
+                Item::Row {
+                    index,
+                    matched: true,
+                    ..
+                } => {
                     let row = &data.rows[*index];
                     Some((row.kind, row.id.clone()))
                 }
-                Item::Lead(_) => None,
+                _ => None,
             })
             .collect()
     }
 
     fn current(&self, memory: &Memory) -> Option<(Kind, String)> {
         let keys = self.keys(&self.items(memory));
+        if let Some(Confirmation::TaskStop(row, _)) = &self.confirm
+            && keys.iter().any(|key| {
+                key.0 == row.kind
+                    && key.1 == row.id
+                    && self
+                        .row(key)
+                        .is_some_and(|current| current.same_execution(row))
+            })
+        {
+            return Some((row.kind, row.id.clone()));
+        }
         self.selected
             .as_ref()
             .and_then(|selected| keys.iter().find(|key| *key == selected))
@@ -978,7 +1356,114 @@ impl Page {
             .cloned()
     }
 
+    fn stop_target(&self, memory: &Memory, kind: Kind, id: &str, owner: &str) -> Option<&Row> {
+        let data = self.data.as_ref()?;
+        if self.error.is_some() || self.busy || self.loading.is_some() || self.dirty {
+            return None;
+        }
+        let mut matches = data
+            .rows
+            .iter()
+            .filter(|row| row.kind == kind && row.id == id);
+        let row = matches.next()?;
+        if matches.next().is_some()
+            || row.owner != owner
+            || data.fixed(row)
+            || !row.active()
+            || memory.hidden(row)
+        {
+            return None;
+        }
+        data.session(owner)?;
+        if kind == Kind::Agent && data.session(id)?.parent.as_deref() != Some(owner) {
+            return None;
+        }
+        Some(row)
+    }
+
+    fn stop_changed(&mut self) {
+        self.notes = vec![("Task or owner not verified; nothing was sent".into(), true)];
+    }
+
+    pub(crate) fn confirm_stop(&mut self, memory: &Memory, kind: Kind, id: &str, owner: &str) {
+        if self.data.is_none() && self.error.is_none() && (self.loading.is_some() || self.dirty) {
+            self.pending_stop = Some((kind, id.to_owned(), owner.to_owned()));
+            return;
+        }
+        let Some(row) = self.stop_target(memory, kind, id, owner).cloned() else {
+            self.stop_changed();
+            return;
+        };
+        self.act(&Key::Char('x'), row);
+    }
+
+    fn approve_stop(&mut self, memory: &Memory, row: &Row, acts: Vec<Act>) -> Outcome {
+        let valid = self
+            .stop_target(memory, row.kind, &row.id, &row.owner)
+            .filter(|current| current.same_execution(row))
+            .zip(self.data.as_ref())
+            .is_some_and(|(current, data)| {
+                let fresh = data.task_stops(current);
+                fresh.len() == acts.len()
+                    && acts.iter().all(|act| {
+                        let Act::Stop(expected) = act else {
+                            return false;
+                        };
+                        self.stop_target(memory, expected.kind, &expected.id, &expected.owner)
+                        .is_some_and(|actual| actual.same_execution(expected))
+                        && fresh.iter().any(
+                            |new| matches!(new, Act::Stop(child) if child.same_execution(expected)),
+                        )
+                    })
+            });
+        if !valid {
+            self.stop_changed();
+            return Outcome::None;
+        }
+        self.run(acts)
+    }
+
+    fn click(&mut self, memory: &mut Memory, y: usize, x: usize) -> Outcome {
+        let Some(hit) = self
+            .hits
+            .get_mut()
+            .iter()
+            .rev()
+            .find(|hit| hit.y == y && hit.cols.contains(&x))
+            .cloned()
+        else {
+            return Outcome::None;
+        };
+        let Some(row) = self
+            .row(&hit.target)
+            .filter(|row| !memory.hidden(row))
+            .cloned()
+        else {
+            return Outcome::None;
+        };
+        self.hits.get_mut().clear();
+        if hit.key == Key::Enter {
+            self.selected = Some(hit.target);
+            self.detail = None;
+            return self.task_key(memory, &Key::Enter);
+        }
+        if matches!(hit.key, Key::Char('x' | 'r' | 'd')) {
+            return self.act(&hit.key, row);
+        }
+        if self.detail.as_ref() == Some(&hit.target) {
+            return self.detail_key(memory, &hit.key);
+        }
+        Outcome::None
+    }
+
     pub(crate) fn key(&mut self, memory: &mut Memory, key: &Key, viewing: Option<&str>) -> Outcome {
+        if self.pending_stop.is_some() {
+            if *key == Key::Escape {
+                self.pending_stop = None;
+                return Outcome::Close;
+            }
+            return Outcome::None;
+        }
         if let Some(text) = &mut self.input {
             match key {
                 Key::Escape => self.input = None,
@@ -1000,25 +1485,32 @@ impl Page {
             }
             return Outcome::None;
         }
-        if let Some((question, acts)) = self.confirm.take() {
-            return match key {
-                Key::Enter => self.run(acts),
-                Key::Escape => Outcome::None,
-                _ => {
-                    self.confirm = Some((question, acts));
+        if let Some(confirm) = self.confirm.take() {
+            return match (key, confirm) {
+                (Key::Enter, Confirmation::Stop(_, acts)) => self.run(acts),
+                (Key::Enter, Confirmation::TaskStop(row, acts)) => {
+                    self.approve_stop(memory, &row, acts)
+                }
+                (Key::Enter, Confirmation::Remove { project, roots }) => {
+                    self.remove_project(project, Some(roots), viewing)
+                }
+                (Key::Escape, _) => Outcome::None,
+                (_, confirm) => {
+                    self.confirm = Some(confirm);
                     Outcome::None
                 }
             };
         }
         match key {
+            Key::Click { row, col } => return self.click(memory, *row, *col),
             Key::Char('g') => {
                 self.dirty = true;
-                return match self.detail.as_ref().and_then(|key| self.row(key)) {
-                    Some(row) if row.kind == Kind::Shell => {
-                        Outcome::Send(Request::Tail(Box::new(row.clone())))
-                    }
-                    _ => Outcome::None,
-                };
+                if let Some(index) = self.visible_output.get()
+                    && self.tail.as_ref().is_none_or(|tail| !tail.reading)
+                {
+                    return self.begin_tail(index).map_or(Outcome::None, Outcome::Send);
+                }
+                return Outcome::None;
             }
             Key::Char('n') if self.data.as_ref().is_some_and(|data| data.more) => {
                 self.limit += BATCH;
@@ -1033,6 +1525,8 @@ impl Page {
         match key {
             Key::Escape => Outcome::Close,
             Key::Tab => {
+                self.visible_output.set(None);
+                self.hits.get_mut().clear();
                 self.view = match self.view {
                     View::Tasks => View::Projects,
                     View::Projects => View::Tasks,
@@ -1049,12 +1543,15 @@ impl Page {
         if acts.is_empty() || self.busy {
             return Outcome::None;
         }
+        self.loading = None;
         self.busy = true;
         self.notes = vec![(format!("{}…", acts[0].verb()), false)];
         Outcome::Send(Request::Run(acts))
     }
 
     fn task_key(&mut self, memory: &mut Memory, key: &Key) -> Outcome {
+        self.visible_output.set(None);
+        self.hits.get_mut().clear();
         let keys = self.keys(&self.items(memory));
         let current = self.current(memory);
         let at = current
@@ -1091,11 +1588,14 @@ impl Page {
                 self.selected = Some(current.clone());
                 self.detail = Some(current.clone());
                 self.back = 0;
-                self.tail = None;
-                if let Some(row) = self.row(&current)
-                    && row.kind == Kind::Shell
+                if current.0 == Kind::Shell
+                    && let Some(index) = self.data.as_ref().and_then(|data| {
+                        data.rows
+                            .iter()
+                            .position(|row| row.kind == Kind::Shell && row.id == current.1)
+                    })
                 {
-                    return Outcome::Send(Request::Tail(Box::new(row.clone())));
+                    return self.begin_tail(index).map_or(Outcome::None, Outcome::Send);
                 }
             }
             Key::Char('x' | 'r' | 'd') => {
@@ -1121,27 +1621,11 @@ impl Page {
                 let Some(data) = &self.data else {
                     return Outcome::None;
                 };
-                let targets: Vec<Row> = if row.kind == Kind::Agent {
-                    data.subtree(&row)
-                } else {
-                    vec![row.clone()]
-                };
-                let targets: Vec<Act> = targets
-                    .into_iter()
-                    .filter(Row::active)
-                    .map(Act::Stop)
-                    .collect();
+                let targets = data.task_stops(&row);
                 if targets.is_empty() {
                     self.notes = vec![("Nothing here is running".into(), false)];
                 } else {
-                    self.confirm = Some((
-                        format!(
-                            "Stop {} and what it owns ({} tasks)? enter stops · esc keeps",
-                            truncate(&safe(&row.title), 30),
-                            targets.len()
-                        ),
-                        targets,
-                    ));
+                    self.confirm = Some(Confirmation::TaskStop(Box::new(row), targets));
                 }
                 Outcome::None
             }
@@ -1173,11 +1657,17 @@ impl Page {
             return Outcome::None;
         };
         match key {
-            Key::Escape => self.detail = None,
-            Key::Up => self.back += 1,
-            Key::PageUp => self.back += 10,
-            Key::Down => self.back = self.back.saturating_sub(1),
-            Key::PageDown => self.back = self.back.saturating_sub(10),
+            Key::Escape => {
+                self.detail = None;
+                self.hits.get_mut().clear();
+                self.back = 0;
+                self.visible_output.set(None);
+            }
+            Key::Home => self.back = usize::MAX,
+            Key::Up => self.back = self.back.saturating_add(1),
+            Key::PageUp => self.back = self.back.saturating_add(10),
+            Key::Down => self.back = self.back.min(self.max_back.get()).saturating_sub(1),
+            Key::PageDown => self.back = self.back.min(self.max_back.get()).saturating_sub(10),
             Key::End => self.back = 0,
             Key::Char('o') => {
                 return Outcome::Open(match row.kind {
@@ -1198,8 +1688,16 @@ impl Page {
         Outcome::None
     }
 
+    fn session_index(&self, sessions: &[&Session]) -> usize {
+        sessions
+            .iter()
+            .position(|session| Some(&session.id) == self.project_session.as_ref())
+            .unwrap_or(0)
+    }
+
     fn project_key(&mut self, memory: &mut Memory, key: &Key, viewing: Option<&str>) -> Outcome {
         let projects = self.data.as_ref().map(Data::projects).unwrap_or_default();
+        let previous = self.card;
         self.card = self.card.min(projects.len().saturating_sub(1));
         match key {
             Key::Up | Key::Char('k') => self.card = self.card.saturating_sub(1),
@@ -1222,6 +1720,9 @@ impl Page {
             }
             _ => {}
         }
+        if previous != self.card {
+            self.project_session = None;
+        }
         let (Some(data), Some(project)) = (&self.data, projects.get(self.card).cloned()) else {
             return Outcome::None;
         };
@@ -1233,14 +1734,19 @@ impl Page {
                 self.selected = None;
             }
             Key::Char('h') => return Outcome::Projects,
-            Key::Char('o') => {
-                if let Some(session) = data
-                    .sessions
-                    .iter()
-                    .filter(|session| session.parent.is_none() && session.project == project)
-                    .max_by_key(|session| session.updated)
-                {
-                    return Outcome::Open(session.id.clone());
+            Key::Left | Key::Right | Key::Char('o') => {
+                let sessions = data.project_sessions(&project);
+                let index = self.session_index(&sessions);
+                let next = match key {
+                    Key::Left => index.saturating_sub(1),
+                    Key::Right => (index + 1).min(sessions.len().saturating_sub(1)),
+                    _ => index,
+                };
+                if let Some(session) = sessions.get(next) {
+                    if *key == Key::Char('o') {
+                        return Outcome::Open(session.id.clone());
+                    }
+                    self.project_session = Some(session.id.clone());
                 }
             }
             Key::Char('x') => {
@@ -1253,7 +1759,7 @@ impl Page {
                         targets.len()
                     );
                     memory.stopped.remove(&project);
-                    self.confirm = Some((question, targets));
+                    self.confirm = Some(Confirmation::Stop(question, targets));
                 }
             }
             Key::Char('r') => {
@@ -1272,47 +1778,62 @@ impl Page {
                     return self.run(set);
                 }
             }
-            Key::Char('d') => {
-                let roots: Vec<String> = data
-                    .sessions
-                    .iter()
-                    .filter(|session| {
-                        session.parent.is_none()
-                            && session.project == project
-                            && !session.standalone
-                    })
-                    .map(|session| session.id.clone())
-                    .collect();
-                if let Some(viewing) = viewing
-                    && data
-                        .session(viewing)
-                        .is_some_and(|session| session.project == project)
-                {
-                    self.notes = vec![(
-                        format!("{name} holds the open Session; open another Session first"),
-                        true,
-                    )];
-                    return Outcome::None;
-                }
-                let running = data
-                    .rows
-                    .iter()
-                    .filter(|row| row.project == project && row.active())
-                    .count();
-                let question = format!(
-                    "Remove {name}: stop {running} tasks, keep its files? enter removes · esc keeps"
-                );
-                let mut acts = stops(data, &project);
-                acts.extend(roots.into_iter().map(|session| Act::Archive {
-                    project: project.clone(),
-                    name: name.clone(),
-                    session,
-                }));
-                self.confirm = Some((question, acts));
-            }
+            Key::Char('d') => return self.remove_project(project, None, viewing),
             _ => {}
         }
         Outcome::None
+    }
+
+    fn remove_project(
+        &mut self,
+        project: String,
+        confirmed: Option<BTreeSet<String>>,
+        viewing: Option<&str>,
+    ) -> Outcome {
+        let Some(data) = &self.data else {
+            return Outcome::None;
+        };
+        let name = data.project(&project);
+        if let Some(id) = viewing {
+            let Some(open) = data.session(id) else {
+                self.notes = vec![(
+                    "Cannot verify the open Session; refresh and confirm again".into(),
+                    true,
+                )];
+                return Outcome::None;
+            };
+            if open.project == project {
+                self.notes = vec![(
+                    format!("{name} holds the open Session; open another Session first"),
+                    true,
+                )];
+                return Outcome::None;
+            }
+        }
+        let roots = data.project_roots(&project);
+        if roots.is_empty()
+            || self.error.is_some()
+            || confirmed
+                .as_ref()
+                .is_some_and(|expected| *expected != roots)
+        {
+            self.notes = vec![(
+                format!("Cannot verify {name} Sessions; refresh and confirm again"),
+                true,
+            )];
+            return Outcome::None;
+        }
+        if confirmed.is_none() {
+            self.confirm = Some(Confirmation::Remove { project, roots });
+            return Outcome::None;
+        }
+        let mut acts = stops(data, &project);
+        acts.extend(roots.into_iter().map(|session| Act::Archive {
+            project: project.clone(),
+            name: name.clone(),
+            session,
+        }));
+        self.run(acts)
     }
 }
 
@@ -1411,6 +1932,7 @@ impl Page {
         match (self.view, self.kind) {
             (View::Tasks, 1) => "Subagents",
             (View::Tasks, 2) => "Shells",
+            (View::Projects, _) => "Projects",
             _ => "Running",
         }
     }
@@ -1418,6 +1940,8 @@ impl Page {
 
 pub(crate) fn render(page: &Page, memory: &Memory, size: (usize, usize), now: u64) -> Frame {
     let (width, height) = size;
+    page.hits.borrow_mut().clear();
+    page.visible_output.set(None);
     let mut canvas = Canvas::new(size);
     let right = width.saturating_sub(2);
     if width < 40 || height < 12 {
@@ -1432,11 +1956,9 @@ pub(crate) fn render(page: &Page, memory: &Memory, size: (usize, usize), now: u6
         );
         return canvas.frame(None);
     }
-    let title = match (&page.detail, page.view) {
-        (Some((Kind::Agent, _)), _) => "Agent detail",
-        (Some((Kind::Shell, _)), _) => "Shell detail",
-        (None, View::Tasks) => page.heading(),
-        (None, View::Projects) => "Projects · team and processes",
+    let title = match page.view {
+        View::Tasks => page.heading(),
+        View::Projects => "Projects · team and processes",
     };
     put(&mut canvas, 2, 0, right, title, TEXT, true);
     let footer = height - 1;
@@ -1458,8 +1980,29 @@ pub(crate) fn render(page: &Page, memory: &Memory, size: (usize, usize), now: u6
         return canvas.frame(None);
     };
     let mut note_row = height - 2;
-    if let Some((question, _)) = &page.confirm {
-        put(&mut canvas, 2, note_row, right, question, WARNING, true);
+    if let Some(confirm) = &page.confirm {
+        let question = match confirm {
+            Confirmation::Stop(question, _) => question.clone(),
+            Confirmation::TaskStop(row, targets) => format!(
+                "Stop {} and what it owns ({} tasks)? enter stops · esc keeps",
+                truncate(&safe(&row.title), 30),
+                targets.len()
+            ),
+            Confirmation::Remove { project, roots } => {
+                let name = data.project(project);
+                let running = data
+                    .rows
+                    .iter()
+                    .filter(|row| {
+                        roots.contains(&row.root) && &row.project == project && row.active()
+                    })
+                    .count();
+                format!(
+                    "Remove {name}: stop {running} tasks, keep its files? enter removes · esc keeps"
+                )
+            }
+        };
+        put(&mut canvas, 2, note_row, right, &question, WARNING, true);
     } else if let Some(text) = &page.input {
         put(
             &mut canvas,
@@ -1493,38 +2036,59 @@ pub(crate) fn render(page: &Page, memory: &Memory, size: (usize, usize), now: u6
         }
     }
     let bottom = note_row;
-    if let Some(row) = page.detail.as_ref().and_then(|key| page.row(key)) {
-        detail(&mut canvas, page, data, row, (right, bottom), now);
-        let owned = match row.kind {
-            _ if data.fixed(row) => "o open Session · esc",
-            Kind::Agent => {
-                "o open transcript · s steer · x stop · r restart · d remove · u undo · esc"
-            }
-            Kind::Shell => "o owner · x stop · r restart · d remove · u undo · End latest · esc",
-        };
-        put(&mut canvas, 2, footer, right, owned, QUIET, false);
-        return canvas.frame(None);
-    }
     match page.view {
         View::Tasks => {
-            let selected = page
-                .current(memory)
-                .and_then(|key| page.row(&key))
-                .filter(|_| width >= aside::FROM);
-            let list = if selected.is_some() {
-                right.saturating_sub(aside::WIDTH)
-            } else {
+            let detail = page
+                .detail
+                .as_ref()
+                .and_then(|key| page.row(key))
+                .filter(|row| !memory.hidden(row));
+            let selected = detail.or_else(|| {
+                if width < aside::FROM || page.kind == 2 {
+                    return None;
+                }
+                page.current(memory).and_then(|key| page.row(&key))
+            });
+            let list = if selected.is_none() {
                 right
+            } else if width >= aside::FROM {
+                right.saturating_sub((width * 2 / 5).clamp(56, 72))
+            } else {
+                0
             };
-            tasks(&mut canvas, page, memory, data, (list, bottom), now);
-            if let Some(row) = selected {
-                aside::draw(&mut canvas, data, row, (list + 2, right, bottom), now);
+            if list > 0 {
+                tasks(&mut canvas, page, memory, data, (list, bottom), now);
             }
-            let more = if data.more { " · n more" } else { "" };
-            let hint = format!(
-                "↑↓ · enter detail · x stop · r restart · d remove · u undo · tab projects{more} · esc"
-            );
-            put(&mut canvas, 2, footer, right, &hint, QUIET, false);
+            if let Some(row) = selected {
+                let left = if list == 0 { 0 } else { list + 2 };
+                aside::draw(
+                    &mut canvas,
+                    page,
+                    data,
+                    memory,
+                    row,
+                    (left, right, bottom),
+                    now,
+                );
+            }
+            if let Some(row) = detail {
+                let hint = match row.kind {
+                    _ if data.fixed(row) => "o open Session · End latest · esc back",
+                    Kind::Agent => {
+                        "esc back · ↑↓ scroll · g refresh · u undo · o transcript · s steer · x stop · r restart · d remove"
+                    }
+                    Kind::Shell => {
+                        "esc back · ↑↓ scroll · End latest · g refresh · u undo · o owner · x stop · r restart · d remove"
+                    }
+                };
+                put(&mut canvas, 2, footer, right, hint, QUIET, false);
+            } else {
+                let more = if data.more { " · n more" } else { "" };
+                let hint = format!(
+                    "↑↓ · enter detail · x stop · r restart · d remove · u undo · tab projects{more} · esc"
+                );
+                put(&mut canvas, 2, footer, right, &hint, QUIET, false);
+            }
         }
         View::Projects => {
             projects(&mut canvas, page, memory, data, (right, bottom), now);
@@ -1567,16 +2131,21 @@ fn tasks(
     let running = shown.iter().filter(|row| row.active()).count();
     let counted =
         |count: usize, word: &str| format!("{count} {word}{}", if count == 1 { "" } else { "s" });
+    let counts = match page.kind {
+        1 => format!("Matching: {}", counted(agents, "agent")),
+        2 => format!("Matching: {}", counted(shells, "shell")),
+        _ => format!(
+            "{} · {}",
+            counted(agents, "agent"),
+            counted(shells, "shell")
+        ),
+    };
     put(
         canvas,
         14,
         0,
         right,
-        &format!(
-            "{} · {} · {running} active",
-            counted(agents, "agent"),
-            counted(shells, "shell")
-        ),
+        &format!("{counts} · {running} active"),
         QUIET,
         false,
     );
@@ -1617,7 +2186,36 @@ fn tasks(
         put(canvas, 2, 4, right, text, QUIET, false);
         return;
     }
-    let current = page.current(memory);
+    let current = page
+        .selected
+        .as_ref()
+        .and_then(|key| {
+            shown
+                .iter()
+                .copied()
+                .find(|row| row.kind == key.0 && row.id == key.1)
+        })
+        .or_else(|| shown.first().copied());
+    let selected = match &page.confirm {
+        Some(Confirmation::TaskStop(row, _)) => shown
+            .iter()
+            .copied()
+            .find(|s| s.same_execution(row))
+            .or(current),
+        _ => current,
+    };
+    if page.kind != 0 {
+        filtered_tasks(
+            canvas,
+            page,
+            memory,
+            data,
+            (&shown, selected),
+            (right, bottom),
+            now,
+        );
+        return;
+    }
     let mut start = 0;
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for item in &items {
@@ -1626,9 +2224,9 @@ fn tasks(
         start += tall;
     }
     let is_current = |item: &Item| match item {
-        Item::Row { index, .. } => current
-            .as_ref()
-            .is_some_and(|key| key.0 == data.rows[*index].kind && key.1 == data.rows[*index].id),
+        Item::Row { index, .. } => {
+            selected.is_some_and(|row| std::ptr::eq(row, &data.rows[*index]))
+        }
         Item::Lead(_) => false,
     };
     let top = 4;
@@ -1649,24 +2247,7 @@ fn tasks(
                         2,
                         y,
                         right,
-                        &format!(
-                            "◇ {} · lead session · {} · {}",
-                            data.title(root),
-                            crate::sheet_view::plural(
-                                data.rows
-                                    .iter()
-                                    .filter(|row| row.root == *root && row.kind == Kind::Agent)
-                                    .count(),
-                                "agent"
-                            ),
-                            crate::sheet_view::plural(
-                                data.rows
-                                    .iter()
-                                    .filter(|row| row.root == *root && row.kind == Kind::Shell)
-                                    .count(),
-                                "shell"
-                            )
-                        ),
+                        &format!("◇ {}", lead_summary(data, memory, root)),
                         TEXT,
                         true,
                     );
@@ -1681,13 +2262,16 @@ fn tasks(
                 let row = &data.rows[*index];
                 let active = is_current(item);
                 let (symbol, ink) = glyph(row);
-                let word = format!("{} · {}", state_word(row), row.duration(now));
-                let word_at = right.saturating_sub(word.chars().count());
+                let word = format!("{} · {}", safe(&state_word(row)), row.duration(now));
+                let word_at = right.saturating_sub(crate::terminal::cell_width(&word));
                 let indent = 2 + branch.chars().count();
                 if let Some(y) = line(*offset) {
                     if active {
                         canvas.band(0, y, right, SELECTED);
                         put(canvas, 0, y, right, "▌", INFO, false);
+                    }
+                    if *matched {
+                        page.target(row, y, 2..right, Key::Enter);
                     }
                     put(canvas, 2, y, right, branch, QUIET, false);
                     put(canvas, indent, y, right, symbol, ink, false);
@@ -1701,7 +2285,7 @@ fn tasks(
                         indent + 2,
                         y,
                         word_at.saturating_sub(1),
-                        &format!("{kind} · {}", safe(&row.title)),
+                        &format!("{} · {}", safe(kind), safe(&row.title)),
                         if *matched { TEXT } else { QUIET },
                         active,
                     );
@@ -1711,6 +2295,9 @@ fn tasks(
                     if active {
                         canvas.band(0, y, right, SELECTED);
                         put(canvas, 0, y, right, "▌", INFO, false);
+                    }
+                    if *matched {
+                        page.target(row, y, 2..right, Key::Enter);
                     }
                     put(canvas, 2, y, right, rail, QUIET, false);
                     let mut meta = format!(
@@ -1730,102 +2317,126 @@ fn tasks(
     }
 }
 
-fn detail(
+fn lead_summary(data: &Data, memory: &Memory, root: &str) -> String {
+    let count = |kind, label| {
+        crate::sheet_view::plural(
+            data.rows
+                .iter()
+                .filter(|row| row.root == root && row.kind == kind && !memory.hidden(row))
+                .count(),
+            label,
+        )
+    };
+    format!(
+        "{} · lead session · {} · {} total",
+        data.title(root),
+        count(Kind::Agent, "agent"),
+        count(Kind::Shell, "shell")
+    )
+}
+
+fn filtered_tasks(
     canvas: &mut Canvas,
     page: &Page,
+    memory: &Memory,
     data: &Data,
-    row: &Row,
+    (rows, selected): (&[&Row], Option<&Row>),
     (right, bottom): (usize, usize),
     now: u64,
 ) {
-    let (symbol, ink) = glyph(row);
-    put(canvas, 2, 1, right, symbol, ink, false);
-    put(
-        canvas,
-        4,
-        1,
-        right,
-        &format!("{} · {}", state_word(row), row.duration(now)),
-        ink,
-        true,
-    );
-    let task = if row.kind == Kind::Agent {
-        "Task"
-    } else {
-        "Command"
-    };
-    let mut fields = vec![
-        (task, safe(&row.title)),
-        ("Project", data.project(&row.project)),
-        ("Session", data.title(&row.root)),
-        ("Parent", data.title(&row.owner)),
-        ("Worktree", safe(&row.directory)),
-        ("Branch", data.branch(&row.directory)),
-        ("Machine", "This machine".into()),
-    ];
-    if row.kind == Kind::Agent {
-        fields.push(("Model", safe(&row.model)));
-        fields.push((
-            "Execution",
-            row.run
-                .map_or_else(|| "unknown".into(), |run| format!("Run {run} · {}", row.id)),
-        ));
-        for linked in data.rows.iter().filter(|item| item.owner == row.id) {
-            let label = if linked.kind == Kind::Shell {
-                "Process"
+    use crate::terminal::cell_width;
+    let shell = page.kind == 2;
+    let heading = if shell { "Command" } else { "Subagent" };
+    put(canvas, 4, 3, right, heading, LABEL, true);
+    let available = bottom.saturating_sub(4);
+    let stride = if available >= 8 { 4 } else { 3 };
+    let slots = (available / stride).max(1);
+    let active = rows
+        .iter()
+        .position(|row| selected.is_some_and(|current| std::ptr::eq(*row, current)))
+        .unwrap_or(0);
+    let first = (active + 1).saturating_sub(slots);
+    let mut leads = BTreeMap::new();
+    for (index, row) in rows.iter().enumerate().skip(first).take(slots) {
+        let y = 4 + (index - first) * stride;
+        let mutable = row.active() && !data.fixed(row);
+        let stop_at = right.saturating_sub(6);
+        let end = if mutable {
+            stop_at.saturating_sub(2)
+        } else {
+            right
+        };
+        let state = format!("{} · {}", safe(&state_word(row)), row.duration(now));
+        let state_at = end.saturating_sub(cell_width(&state)).max(5);
+        let (symbol, tone) = glyph(row);
+        let title = format!(
+            "{} · {}",
+            if shell {
+                "shell".into()
             } else {
-                "Agent"
-            };
-            fields.push((
-                label,
-                format!("{} · {}", safe(&linked.title), state_word(linked)),
-            ));
+                safe(&row.agent)
+            },
+            safe(&row.title)
+        );
+        let name = if shell {
+            format!(">_ {symbol}")
+        } else {
+            format!("▙▟ {symbol}")
+        };
+        let chosen = index == active;
+        for line in y..(y + 3).min(bottom) {
+            if chosen {
+                canvas.band(0, line, right, SELECTED);
+                put(canvas, 0, line, right, "▌", INFO, false);
+            } else {
+                canvas.band(1, line, right.saturating_sub(1), crate::dialog::PANEL);
+            }
+            page.target(row, line, 1..right, Key::Enter);
         }
-    } else {
-        fields.push(("Execution", row.id.clone()));
-        fields.push((
-            "PID",
-            row.pid
-                .map_or_else(|| "unknown".into(), |pid| pid.to_string()),
-        ));
+        put(canvas, 2, y, right, &name, tone, true);
+        put(canvas, 7, y, state_at.saturating_sub(1), &title, TEXT, true);
+        put(canvas, state_at, y, end, &state, tone, false);
+        if mutable {
+            put(canvas, stop_at, y, right, "x Stop", ERROR, true);
+            page.target(row, y, stop_at..right, Key::Char('x'));
+        }
+        let project = data.project(&row.project);
+        let branch = data.branch(&row.directory);
+        let who = if shell {
+            let owner = data
+                .rows
+                .iter()
+                .find(|parent| {
+                    parent.kind == Kind::Agent
+                        && parent.id == row.owner
+                        && parent.root == row.root
+                        && !memory.hidden(parent)
+                })
+                .map_or_else(|| data.title(&row.owner), |parent| safe(&parent.title));
+            format!("owner {owner}")
+        } else {
+            safe(&row.model)
+        };
+        let meta = format!("{project} / This machine / {who} / {branch}");
+        put(canvas, 7, y + 1, right, &meta, QUIET, false);
+        let extra = if shell {
+            let pid = row
+                .pid
+                .map_or_else(|| "not reported".into(), |pid| pid.to_string());
+            let base = format!("PID {pid} · ");
+            let path = directory_label(
+                row.cwd.as_deref().unwrap_or(&row.directory),
+                right.saturating_sub(7 + cell_width(&base)),
+            );
+            format!("{base}{path}")
+        } else {
+            leads
+                .entry(&row.root)
+                .or_insert_with(|| lead_summary(data, memory, &row.root))
+                .clone()
+        };
+        put(canvas, 7, y + 2, right, &extra, LABEL, false);
     }
-    let mut y = 2;
-    for (label, value) in fields {
-        if y + 2 >= bottom {
-            break;
-        }
-        put(canvas, 2, y, 13, label, QUIET, false);
-        put(canvas, 13, y, right, &value, TEXT, false);
-        y += 1;
-    }
-    put(canvas, 2, y, right, "Output", LABEL, true);
-    y += 1;
-    let output = match (&row.kind, &page.tail) {
-        (Kind::Agent, _) if row.progress.is_empty() => {
-            "No progress reported; o opens the live transcript".into()
-        }
-        (Kind::Agent, _) => safe_lines(&row.progress),
-        (Kind::Shell, Some((id, Ok(text)))) if id == &row.id && text.is_empty() => {
-            "No output".into()
-        }
-        (Kind::Shell, Some((id, Ok(text)))) if id == &row.id => safe_lines(text),
-        (Kind::Shell, Some((id, Err(error)))) if id == &row.id => {
-            format!("Output could not be read: {} · g retry", safe(error))
-        }
-        (Kind::Shell, _) => "Loading output…".into(),
-    };
-    let lines: Vec<&str> = output.lines().collect();
-    let room = bottom.saturating_sub(y);
-    let back = page.back.min(lines.len().saturating_sub(room));
-    let end = lines.len() - back;
-    for line in &lines[end.saturating_sub(room)..end] {
-        put(canvas, 2, y, right, line, TEXT, false);
-        y += 1;
-    }
-}
-
-fn safe_lines(text: &str) -> String {
-    text.lines().map(safe).collect::<Vec<_>>().join("\n")
 }
 
 fn projects(
@@ -1836,17 +2447,21 @@ fn projects(
     (right, bottom): (usize, usize),
     now: u64,
 ) {
+    let columns = if canvas.width() >= 140 { 2 } else { 1 };
+    let stride = canvas.width() / columns;
+    let card_width = stride - 2;
+    let top = if memory.shelved.is_empty() { 2 } else { 3 };
+    let viewport = bottom.saturating_sub(top);
+    let projects = data.projects();
+    let chosen = page.card.min(projects.len().saturating_sub(1));
     let mut cards: Vec<Vec<(String, Color, bool)>> = Vec::new();
-    for project in data.projects() {
-        let sessions: Vec<&Session> = data
-            .sessions
-            .iter()
-            .filter(|session| session.parent.is_none() && session.project == project)
-            .collect();
+    for project in projects {
+        let sessions = data.project_sessions(&project);
+        let selected = page.session_index(&sessions);
         let rows: Vec<&Row> = data
             .rows
             .iter()
-            .filter(|row| row.project == project)
+            .filter(|row| row.project == project && !memory.hidden(row))
             .collect();
         let running = rows.iter().filter(|row| row.active()).count();
         let directory = data
@@ -1854,66 +2469,89 @@ fn projects(
             .iter()
             .find(|session| session.project == project)
             .map_or_else(String::new, |session| session.directory.clone());
+        let room = card_width.saturating_sub(2 + "This machine ·  · ".chars().count());
+        let branch = crate::projects::middle(
+            &data.branch(&directory),
+            room.saturating_sub((room / 2).min(32)),
+        );
+        let path = directory_label(
+            &directory,
+            room.saturating_sub(crate::terminal::cell_width(&branch)),
+        );
         let mut card = vec![
             (
                 format!("{} · {running} running", data.project(&project)),
                 TEXT,
                 true,
             ),
-            (
-                format!(
-                    "This machine · {} · {}",
-                    data.branch(&directory),
-                    safe(&directory)
-                ),
-                QUIET,
-                false,
-            ),
-            (
-                format!(
-                    "Sessions {}: {}",
-                    sessions.len(),
-                    sessions
-                        .iter()
-                        .take(3)
-                        .map(|session| data.title(&session.id))
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                ),
-                QUIET,
-                false,
-            ),
+            (format!("This machine · {branch} · {path}"), QUIET, false),
         ];
-        for row in rows.iter().take(3) {
+        let slots = viewport.saturating_sub(5);
+        let listed = sessions
+            .len()
+            .min((slots / 2).max(slots.saturating_sub(rows.len())));
+        let tasks = rows.len().min(slots.saturating_sub(listed));
+        let heading = |text: &str, total: usize, shown: usize, action: &str| {
+            let more = if shown < total {
+                format!("  +{} more · {action}", total - shown)
+            } else {
+                String::new()
+            };
+            (format!("{text}  {total}{more}"), INFO, true)
+        };
+        card.push(heading("SESSIONS", sessions.len(), listed, "←→"));
+        let first = (selected + 1).saturating_sub(listed);
+        for (index, session) in sessions.iter().enumerate().skip(first).take(listed) {
+            let active = index == selected && cards.len() == chosen;
+            let mark = if active { "›" } else { "·" };
+            let title = data.title(&session.id);
             card.push((
-                format!(
-                    "{} {} · {} · {}",
-                    glyph(row).0,
-                    safe(&row.title),
-                    state_word(row),
-                    row.duration(now)
-                ),
-                glyph(row).1,
-                false,
+                format!("  {mark} {title}"),
+                if active { SUCCESS } else { TEXT },
+                active,
             ));
         }
-        if rows.len() > 3 {
-            card.push((
-                format!("+{} more · enter shows all", rows.len() - 3),
-                QUIET,
-                false,
-            ));
+        card.push(heading("TEAM & PROCESSES", rows.len(), tasks, "enter"));
+        let expanded = viewport >= 22 && listed + 2 * tasks <= slots;
+        for row in rows.iter().take(tasks) {
+            let (mark, tone) = glyph(row);
+            let icon = if row.kind == Kind::Agent {
+                "▙▟"
+            } else {
+                ">_"
+            };
+            let title = if row.kind == Kind::Agent {
+                format!("{}  {}", safe(&row.agent), safe(&row.title))
+            } else {
+                safe(&row.title)
+            };
+            let status = format!("{} · {}", safe(&state_word(row)), row.duration(now));
+            let owner = data.title(&row.owner);
+            if expanded {
+                card.push((format!("{icon} {title}"), TEXT, true));
+                let owner = crate::projects::middle(
+                    &owner,
+                    card_width.saturating_sub(16 + crate::terminal::cell_width(&status)),
+                );
+                card.push((format!(" {mark} Owner {owner} · {status}"), tone, false));
+            } else {
+                let room = card_width.saturating_sub(10 + crate::terminal::cell_width(&status));
+                let owner = crate::projects::middle(&owner, room / 2);
+                let title = truncate(
+                    &title,
+                    room.saturating_sub(crate::terminal::cell_width(&owner)),
+                );
+                card.push((format!("{mark} {title} / {owner} · {status}"), tone, false));
+            }
         }
         card.push((
-            "enter Team   x Stop tasks   o Open   h Project Home".to_owned(),
+            "enter Team   x Stop tasks   ←→ o Open   h Project Home".to_owned(),
             INFO,
             false,
         ));
         cards.push(card);
     }
-    let chosen = page.card.min(cards.len().saturating_sub(1));
     let removed: Vec<&str> = memory.shelved.iter().map(|item| item.1.as_str()).collect();
-    let mut top = 2;
     if !removed.is_empty() {
         put(
             canvas,
@@ -1924,7 +2562,6 @@ fn projects(
             WARNING,
             false,
         );
-        top = 3;
     }
     if cards.is_empty() {
         put(
@@ -1938,33 +2575,44 @@ fn projects(
         );
         return;
     }
-    let viewport = bottom.saturating_sub(top);
+    let height = |pair: &[Vec<(String, Color, bool)>]| pair.iter().map(Vec::len).max().unwrap_or(0);
+    let selected_top = cards
+        .chunks(columns)
+        .take(chosen / columns)
+        .map(|pair| height(pair) + 1)
+        .sum::<usize>();
+    let scroll = (selected_top + cards[chosen].len()).saturating_sub(viewport);
     let mut start = 0;
-    let mut spans = Vec::new();
-    for card in &cards {
-        spans.push(start);
-        start += card.len() + 1;
-    }
-    let scroll = (spans[chosen] + cards[chosen].len()).saturating_sub(viewport);
-    for (index, card) in cards.iter().enumerate() {
-        for (offset, (text, color, bold)) in card.iter().enumerate() {
-            let at = spans[index] + offset;
-            if at < scroll || at >= scroll + viewport {
-                continue;
-            }
-            let y = top + at - scroll;
-            if index == chosen {
-                canvas.band(0, y, right, SELECTED);
-                put(canvas, 0, y, right, "▌", INFO, false);
-            }
-            put(canvas, 2, y, right, text, *color, *bold);
+    for (line, pair) in cards.chunks(columns).enumerate() {
+        if start >= scroll + viewport {
+            break;
         }
+        for (col, card) in pair.iter().enumerate() {
+            let selected = line * columns + col == chosen;
+            let x = col * stride;
+            for (offset, (text, color, bold)) in card.iter().enumerate() {
+                let at = start + offset;
+                if at < scroll || at >= scroll + viewport {
+                    continue;
+                }
+                let y = top + at - scroll;
+                if selected {
+                    canvas.band(x, y, card_width, SELECTED);
+                    put(canvas, x, y, x + card_width, "▌", INFO, false);
+                } else {
+                    canvas.band(x, y, card_width, crate::dialog::PANEL);
+                }
+                put(canvas, x + 2, y, x + card_width, text, *color, *bold);
+            }
+        }
+        start += height(pair) + 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod inspectors;
 
     fn row(kind: Kind, id: &str, owner: &str, project: &str, state: &str) -> Row {
         Row {
@@ -1980,6 +2628,7 @@ mod tests {
             project: project.into(),
             directory: format!("/work/{project}"),
             workspace: None,
+            cwd: None,
             started: 1_000,
             ended: (state != "running").then_some(4_000),
             pid: (kind == Kind::Shell).then_some(41),
@@ -2119,6 +2768,258 @@ mod tests {
     }
 
     #[test]
+    fn project_cards_pair_at_the_dock_and_keep_the_selected_actions_on_resize() {
+        let (mut page, mut memory) = loaded(View::Projects);
+        assert_eq!(page.heading(), "Projects");
+        for width in [139, 140, 160, 80] {
+            let shown = text(&page, &memory, (width, 30));
+            let row = |name: &str| shown.lines().position(|line| line.contains(name)).unwrap();
+            assert_eq!(
+                row("Alpha · 2 running") == row("Beta · 1 running"),
+                width >= 140,
+                "{shown}"
+            );
+            assert_eq!(shown.matches("x Stop tasks").count(), 2, "{shown}");
+        }
+        press(&mut page, &mut memory, Key::Down);
+        for width in [140, 80, 140] {
+            assert!(text(&page, &memory, (width, 14)).contains("Beta · 1 running"));
+            assert!(
+                matches!(press(&mut page,&mut memory,Key::Char('o')),Outcome::Open(id) if id=="ses_b")
+            );
+        }
+        press(&mut page, &mut memory, Key::Char('x'));
+        assert_eq!(
+            targets(&acts(press(&mut page, &mut memory, Key::Enter))),
+            ["title-other"]
+        );
+    }
+
+    #[test]
+    fn project_cards_list_sessions_and_each_task_with_its_actual_owner() {
+        let (mut page, memory) = loaded(View::Projects);
+        let data = page.data.as_mut().unwrap();
+        for id in ["two", "three", "four", "five"] {
+            data.sessions.push(session(id, None, "prj_a"));
+        }
+        for id in ["fourth-command", "fifth-command"] {
+            data.rows
+                .push(row(Kind::Shell, id, "two", "prj_a", "running"));
+        }
+        let frame = render(&page, &memory, (140, 36), 9_000);
+        let lines = frame
+            .lines
+            .iter()
+            .map(|line| line.text.chars().take(68).collect::<String>())
+            .collect::<Vec<_>>();
+        let shown = lines.join("\n");
+        let at = |word: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains(word))
+                .unwrap_or_else(|| panic!("{word}\n{shown}"))
+        };
+        assert!(at("SESSIONS") < at("lead-ses_a"));
+        assert!(at("lead-ses_a") < at("lead-two"));
+        assert!(at("lead-four") < at("lead-five"));
+        assert!(at("lead-five") < at("TEAM & PROCESSES"));
+        for (label, owner) in [
+            ("title-kid", "lead-ses_a"),
+            ("title-sh_kid", "lead-kid"),
+            ("title-fourth-command", "lead-two"),
+            ("title-fifth-command", "lead-two"),
+        ] {
+            let row = at(label);
+            assert!(
+                lines[row + 1].contains(owner)
+                    && lines[row + 1].contains("running")
+                    && lines[row + 1].contains("8s"),
+                "{shown}"
+            );
+        }
+        assert!(!shown.contains("more · enter"), "{shown}");
+        let compact = text(&page, &memory, (80, 14));
+        for word in [
+            "Alpha",
+            "SESSIONS",
+            "TEAM & PROCESSES",
+            "x Stop tasks",
+            "more",
+        ] {
+            assert!(compact.contains(word), "{word}\n{compact}");
+        }
+    }
+
+    #[test]
+    fn a_project_opens_the_chosen_session_across_refresh_and_resize() {
+        let (mut page, mut memory) = loaded(View::Projects);
+        let mut second = session("second", None, "prj_a");
+        second.updated = 20;
+        page.data.as_mut().unwrap().sessions.push(second);
+        assert!(
+            matches!(press(&mut page, &mut memory, Key::Char('o')), Outcome::Open(id) if id == "second")
+        );
+        press(&mut page, &mut memory, Key::Right);
+        let mut latest = page.data.clone().unwrap();
+        latest.sessions[0].updated = 30;
+        latest.sessions.swap(0, 2);
+        page.mark();
+        let Some(Request::Load { generation, .. }) = page.due() else {
+            panic!()
+        };
+        page.settle(&mut memory, Response::Loaded(generation, Ok(latest)));
+        for width in [140, 80] {
+            let shown = text(&page, &memory, (width, 20));
+            assert!(shown.contains("› lead-ses_a"), "{shown}");
+            assert!(
+                matches!(press(&mut page, &mut memory, Key::Char('o')), Outcome::Open(id) if id == "ses_a")
+            );
+        }
+        press(&mut page, &mut memory, Key::Up);
+        assert!(
+            matches!(press(&mut page, &mut memory, Key::Char('o')), Outcome::Open(id) if id == "ses_b")
+        );
+    }
+
+    #[test]
+    fn long_directories_keep_the_folder_on_cards_and_both_task_inspectors() {
+        let (mut page, mut memory) = loaded(View::Projects);
+        let data = page.data.as_mut().unwrap();
+        let path = format!("/root/{}/東京-workspace", "working-copy/".repeat(18));
+        for session in &mut data.sessions {
+            session.directory = if session.project == "prj_a" {
+                path.clone()
+            } else {
+                path.replace("東京-workspace", "second-root")
+            };
+        }
+        data.rows[0].directory = path.clone();
+        data.branches.insert(path, "feature-row81".into());
+        for size in [(80, 24), (100, 30), (140, 42)] {
+            let shown = text(&page, &memory, size);
+            for (name, branch) in [
+                ("東京-workspace", "feature-row81"),
+                ("second-root", "branch unknown"),
+            ] {
+                assert!(
+                    shown.lines().any(|line| line
+                        .split("This machine")
+                        .skip(1)
+                        .any(|card| card.contains(branch) && card.trim_end().ends_with(name))),
+                    "{shown}"
+                );
+            }
+        }
+        press(&mut page, &mut memory, Key::Tab);
+        let shown = text(&page, &memory, (140, 42));
+        assert!(
+            shown
+                .lines()
+                .any(|line| line.contains("Directory")
+                    && line.trim_end().ends_with("東京-workspace")),
+            "{shown}"
+        );
+        press(&mut page, &mut memory, Key::Enter);
+        let shown = text(&page, &memory, (80, 24));
+        assert!(
+            shown.lines().any(
+                |line| line.contains("Worktree") && line.trim_end().ends_with("東京-workspace")
+            ),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn filtered_counts_distinguish_matches_from_retained_work_and_exclude_removed_shells() {
+        let (mut page, mut memory) = loaded(View::Tasks);
+        press(&mut page, &mut memory, Key::Char('f'));
+        press(&mut page, &mut memory, Key::Char('t'));
+        let shown = text(&page, &memory, (140, 42));
+        assert!(shown.contains("Matching: 2 agents · 2 active"), "{shown}");
+        assert!(
+            shown.contains("lead session · 1 agent · 2 shells total"),
+            "{shown}"
+        );
+        memory
+            .removed
+            .push(row(Kind::Shell, "sh_lead", "ses_a", "prj_a", "killed"));
+        let shown = text(&page, &memory, (80, 24));
+        assert!(
+            shown.contains("lead session · 1 agent · 1 shell total"),
+            "{shown}"
+        );
+        press(&mut page, &mut memory, Key::Char('t'));
+        let shown = text(&page, &memory, (140, 42));
+        assert!(shown.contains("Matching: 1 shell · 1 active"), "{shown}");
+        assert!(
+            shown.contains("title-kid") && shown.contains("title-sh_kid"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn the_shell_filter_keeps_ancestors_visible_but_opens_only_a_matching_shell() {
+        let (mut page, mut memory) = loaded(View::Tasks);
+        page.filtered(2);
+        press(&mut page, &mut memory, Key::Char('f'));
+        let shown = text(&page, &memory, (140, 42));
+        assert!(
+            shown.contains("title-kid") && shown.contains("title-sh_kid"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Command") && !shown.contains("Linked shells"),
+            "{shown}"
+        );
+        assert!(
+            matches!(press(&mut page, &mut memory, Key::Enter), Outcome::Send(Request::Tail(read)) if read.row.id == "sh_kid")
+        );
+    }
+
+    #[test]
+    fn linked_commands_keep_their_complete_state_in_the_inspector() {
+        let (mut page, memory) = loaded(View::Tasks);
+        page.data.as_mut().unwrap().rows[1].title =
+            "cargo test --locked --package widget verify-final-case".into();
+        let shown = text(&page, &memory, (140, 42));
+        let (_, linked) = shown.split_once("Linked shells").unwrap();
+        assert!(
+            linked.contains("running") && linked.contains("verify-final-case"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_shell_cannot_be_restarted_during_sync_and_can_be_retried_when_fresh() {
+        let (mut page, mut memory) = loaded(View::Tasks);
+        press(&mut page, &mut memory, Key::End);
+        press(&mut page, &mut memory, Key::Up);
+        let mut app = crate::session::App::new(
+            Location {
+                directory: "/work/prj_a".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_a".into()),
+        );
+        app.online = true;
+        app.fresh = false;
+        app.modal = crate::session::Modal::Operations(Box::new(page));
+        app.press(Key::Char('r'), (140, 42));
+        let crate::session::Modal::Operations(page) = &app.modal else {
+            panic!("expected tasks")
+        };
+        let shown = text(page, &app.operations, (140, 42));
+        assert!(
+            shown.contains("Synchronizing") && shown.contains("nothing was sent"),
+            "{shown}"
+        );
+        assert!(!page.busy);
+        app.fresh = true;
+        app.press(Key::Char('r'), (140, 42));
+        assert!(matches!(&app.modal, crate::session::Modal::Operations(page) if page.busy));
+    }
+
+    #[test]
     fn an_agents_transcript_opens_on_the_focus_sheet_of_a_wide_terminal() {
         let (mut page, _) = loaded(View::Tasks);
         page.detail = Some((Kind::Agent, "kid".into()));
@@ -2250,6 +3151,199 @@ mod tests {
     }
 
     #[test]
+    fn a_live_refresh_during_project_removal_updates_the_count_and_keeps_the_confirmed_project() {
+        let (mut page, mut memory) = loaded(View::Projects);
+        page.data
+            .as_mut()
+            .unwrap()
+            .rows
+            .retain(|row| row.project != "prj_a");
+        page.mark();
+        let Some(Request::Load { generation, .. }) = page.due() else {
+            panic!("expected refresh")
+        };
+        press(&mut page, &mut memory, Key::Char('d'));
+        let mut latest = data();
+        latest.sessions.rotate_right(1);
+        page.settle(&mut memory, Response::Loaded(generation, Ok(latest)));
+        page.settle(
+            &mut memory,
+            Response::Loaded(generation - 1, Ok(Data::default())),
+        );
+        let shown = text(&page, &memory, (140, 42));
+        assert!(
+            shown.contains("Remove Alpha: stop 2 tasks, keep its files?"),
+            "{shown}"
+        );
+        let sent = acts(press(&mut page, &mut memory, Key::Enter));
+        assert_eq!(targets(&sent), ["title-sh_kid", "title-kid", "ses_a"]);
+        assert_eq!(sent[1].call().unwrap().2["params"]["expectedRun"], 2);
+        assert_eq!(sent[2].call().unwrap().2["payload"]["removed"], true);
+    }
+
+    #[test]
+    fn removing_a_project_never_redirects_to_another_owner_or_the_open_session() {
+        for moved in [true, false] {
+            let (mut page, mut memory) = loaded(View::Projects);
+            press(&mut page, &mut memory, Key::Char('d'));
+            if moved {
+                page.mark();
+                let Some(Request::Load { generation, .. }) = page.due() else {
+                    panic!("expected refresh")
+                };
+                let mut latest = data();
+                latest.sessions[0].project = "prj_b".into();
+                page.settle(&mut memory, Response::Loaded(generation, Ok(latest)));
+            }
+            assert!(matches!(
+                page.key(&mut memory, &Key::Enter, (!moved).then_some("kid")),
+                Outcome::None
+            ));
+            assert!(memory.shelved.is_empty());
+        }
+        let (mut page, mut memory) = loaded(View::Projects);
+        press(&mut page, &mut memory, Key::Char('d'));
+        assert!(matches!(
+            page.key(&mut memory, &Key::Enter, Some("missing")),
+            Outcome::None
+        ));
+        assert!(text(&page, &memory, (140, 42)).contains("Cannot verify the open Session"));
+    }
+
+    #[test]
+    fn an_inflight_refresh_cannot_restore_tasks_after_a_mutation() {
+        let (mut page, mut memory) = loaded(View::Projects);
+        page.mark();
+        let Some(Request::Load { generation, .. }) = page.due() else {
+            panic!("missing load")
+        };
+        press(&mut page, &mut memory, Key::Char('x'));
+        let stopped = acts(press(&mut page, &mut memory, Key::Enter));
+        page.settle(
+            &mut memory,
+            Response::Ran(stopped.into_iter().map(|act| (act, Ok(()))).collect()),
+        );
+        page.settle(
+            &mut memory,
+            Response::Loaded(generation, Ok(Data::default())),
+        );
+        assert!(text(&page, &memory, (140, 42)).contains("Beta · 1 running"));
+        assert!(
+            matches!(page.due(), Some(Request::Load { generation: fresh, .. }) if fresh > generation)
+        );
+    }
+
+    #[compio::test]
+    async fn removal_verifies_live_owners_and_stops_before_archive_and_undo_never_restarts() {
+        async fn inventory(peer: &mut crate::testing::Peer, shells: Value) {
+            let root = json!({"id":"ses_a","projectID":"prj_a","scope":"bound","title":"Alpha",
+                "location":{"directory":"/work/prj_a"},"time":{"created":1,"updated":1},"cost":0,
+                "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}});
+            let (op, body) = peer
+                .answer(json!({"data":{"data":[root],"cursor":{}}}))
+                .await;
+            assert_eq!(op, "session.list");
+            assert_eq!(body["query"]["project"], "prj_a");
+            let (op, body) = peer.answer(json!({"data":{"data":[],"summary":{"total":0,"active":0,"running":0,"waiting":0},"cursor":{}}})).await;
+            assert_eq!(op, "session.subagent.list");
+            assert_eq!(body["params"]["parentID"], "ses_a");
+            assert_eq!(peer.answer(shells).await.0, "session.team.shell.list");
+        }
+        for case in [
+            "changed owner",
+            "partial",
+            "failed stop",
+            "new work",
+            "success",
+        ] {
+            let (mut page, mut memory) = loaded(View::Projects);
+            let data = page.data.as_mut().unwrap();
+            data.rows.retain(|row| row.project != "prj_a");
+            data.rows
+                .push(row(Kind::Shell, "sh_lead", "ses_a", "prj_a", "running"));
+            press(&mut page, &mut memory, Key::Char('d'));
+            let sent = acts(press(&mut page, &mut memory, Key::Enter));
+            let (client, mut peer) = crate::testing::peer().await;
+            let ((), ()) = futures_util::join!(
+                async {
+                    let results = perform(&client, sent).await;
+                    page.settle(&mut memory, Response::Ran(results));
+                    if case == "failed stop" {
+                        let shown = text(&page, &memory, (140, 42));
+                        assert!(shown.contains("Stop failed · title-sh_lead"), "{shown}");
+                        assert!(shown.contains("Not removed"), "{shown}");
+                    }
+                    let undo = press(&mut page, &mut memory, Key::Char('u'));
+                    if case == "success" {
+                        let results = perform(&client, acts(undo)).await;
+                        page.settle(&mut memory, Response::Ran(results));
+                        assert!(text(&page, &memory, (140, 42)).contains("Restore: 1 of 1 done"));
+                    } else {
+                        assert!(matches!(undo, Outcome::None), "{case}");
+                    }
+                    assert!(memory.shelved.is_empty());
+                    wire::read(
+                        &client,
+                        "session.team.shell.list",
+                        Scope::Session("ses_b".into()),
+                        json!({}),
+                    )
+                    .await
+                    .unwrap();
+                },
+                async {
+                    let shell = |id: &str, owner: &str| json!({"id":id,"ownerID":owner,"projectID":"prj_a","command":"work","status":"running","startedAt":1000});
+                    let owner = if case == "changed owner" {
+                        "ses_b"
+                    } else {
+                        "ses_a"
+                    };
+                    inventory(
+                        &mut peer,
+                        json!({"data":[shell("sh_lead",owner)],"truncated":case == "partial"}),
+                    )
+                    .await;
+                    if case != "partial" && case != "changed owner" {
+                        let (op, body) = if case == "failed stop" {
+                            peer.reject("ycoding.v5.Connector_Error", json!({"code":"outcome_unknown","message":"Shell stop outcome is unknown"})).await
+                        } else {
+                            peer.answer(json!({})).await
+                        };
+                        assert_eq!(op, "session.team.shell.control");
+                        assert_eq!(
+                            body["payload"],
+                            json!({"shellID":"sh_lead","action":"stop"})
+                        );
+                        if case != "failed stop" {
+                            let after = if case == "new work" {
+                                vec![shell("sh_next", "ses_a")]
+                            } else {
+                                vec![]
+                            };
+                            inventory(&mut peer, json!({"data":after,"truncated":false})).await;
+                        }
+                        if case == "success" {
+                            for expected in ["session.archive", "session.unarchive"] {
+                                let (op, body) = peer.answer(json!({"data":{}})).await;
+                                assert_eq!(op, expected);
+                                assert_eq!(body["params"]["sessionID"], "ses_a");
+                                if expected == "session.archive" {
+                                    assert_eq!(body["payload"]["removed"], true);
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        peer.answer(json!({"data":[],"truncated":false})).await.0,
+                        "session.team.shell.list",
+                        "unexpected extra action: {case}"
+                    );
+                }
+            );
+        }
+    }
+
+    #[test]
     fn project_stop_restart_remove_and_restore_never_touch_another_project() {
         for size in [(80, 24), (140, 42)] {
             let (mut page, mut memory) = loaded(View::Projects);
@@ -2281,6 +3375,8 @@ mod tests {
                 Response::Ran(removed.into_iter().map(|act| (act, Ok(()))).collect()),
             );
             assert!(text(&page, &memory, size).contains("Removed from list: Alpha"));
+            assert!(!text(&page, &memory, size).contains("Alpha · 2 running"));
+            assert!(text(&page, &memory, size).contains("Beta · 1 running"));
             let restored = acts(press(&mut page, &mut memory, Key::Char('u')));
             assert!(
                 matches!(&restored[..], [Act::Unarchive { session, .. }] if session == "ses_a")
@@ -2293,17 +3389,14 @@ mod tests {
         let (mut page, mut memory) = loaded(View::Tasks);
         press(&mut page, &mut memory, Key::End);
         press(&mut page, &mut memory, Key::Up);
-        assert!(matches!(
-            press(&mut page, &mut memory, Key::Enter),
-            Outcome::Send(Request::Tail(ref row)) if row.id == "sh_lead"
-        ));
+        let Outcome::Send(Request::Tail(read)) = press(&mut page, &mut memory, Key::Enter) else {
+            panic!("missing output request")
+        };
+        assert_eq!(read.row.id, "sh_lead");
         let lines = (1..=80)
             .map(|line| format!("line-{line}"))
             .collect::<Vec<_>>();
-        page.settle(
-            &mut memory,
-            Response::Tail("sh_lead".into(), Ok(lines.join("\n"))),
-        );
+        inspectors::output(&mut page, &mut memory, read, &lines.join("\n"), false);
         assert!(text(&page, &memory, (80, 24)).contains("line-80"));
         press(&mut page, &mut memory, Key::PageUp);
         assert!(!text(&page, &memory, (80, 24)).contains("line-80"));

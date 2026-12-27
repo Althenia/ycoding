@@ -84,7 +84,17 @@ pub const ROW_BYTES: u64 = 2 * 1024 * 1024;
 pub fn stored(message: &serde_json::Value) -> bool {
     matches!(
         message["type"].as_str(),
-        Some("user" | "assistant" | "synthetic" | "shell" | "system")
+        Some(
+            "user"
+                | "assistant"
+                | "synthetic"
+                | "shell"
+                | "system"
+                | "skill"
+                | "agent-switched"
+                | "model-switched"
+                | "compaction"
+        )
     ) && message["id"]
         .as_str()
         .is_some_and(|id| id.starts_with("msg_"))

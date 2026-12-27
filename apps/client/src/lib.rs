@@ -271,6 +271,16 @@ impl Client {
         scope: Scope,
         mut request: Domain,
     ) -> Result<Domain, Error> {
+        if matches!(operation, "meeting.start" | "meeting.control")
+            && !self.has_matching_contract()
+            && (wire::field(&request, "capture_source").is_some()
+                || wire::field(&request, "include_mic").is_some()
+                || wire::field(&request, "action") == Some(&wire::text("capture")))
+        {
+            return Err(Error::Domain(
+                "Meeting audio sharing requires a matching runtime; update both before sharing",
+            ));
+        }
         if operation == "session.pending.edit" && !self.has_matching_contract() {
             return Err(Error::UnknownOperation(operation.into()));
         }

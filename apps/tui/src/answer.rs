@@ -2104,6 +2104,25 @@ fn text_parts(message: &Json) -> impl Iterator<Item = &str> {
         .map(|part| field(part, "text").unwrap_or_default())
 }
 
+pub(crate) fn saved_titles<'a>(
+    app: &App,
+    rows: impl Iterator<Item = (usize, &'a SavedScenario)>,
+) -> BTreeMap<usize, String> {
+    let mut sources = BTreeMap::new();
+    rows.filter_map(|(index, row)| {
+        let source = sources
+            .entry((row.message.as_str(), row.part))
+            .or_insert_with(|| {
+                let message = app.transcript.find(&row.message)?;
+                compiled(text_parts(message).nth(row.part)?, live(message))
+            });
+        let block = source.as_ref()?.block(&row.block)?;
+        (block.revision == row.revision && !matches!(block.state, BlockState::Invalid(_)))
+            .then(|| (index, terminal::safe(&block.spec.title)))
+    })
+    .collect()
+}
+
 pub(crate) fn live(message: &Json) -> bool {
     message["time"]["completed"].is_null()
 }

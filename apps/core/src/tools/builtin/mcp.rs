@@ -491,7 +491,7 @@ impl Call {
         }
         let blocked = futures_util::select_biased! {
             () = context.cancellation.cancelled().fuse() => None,
-            blocked = hosted.jobs.block(BlockInput {
+            blocked = hosted.jobs.block_owned(BlockInput {
                 id: id.clone(),
                 session_id: context.session_id.clone(),
                 background_after: None,

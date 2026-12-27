@@ -307,6 +307,45 @@ impl LocationMeeting {
             .map(|started| started.participant.clone())
     }
 
+    pub(crate) async fn present_capture_page(&self, key: String) -> bool {
+        let Some(url) = self
+            .started
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(|started| {
+                started
+                    .view_url
+                    .split_once('#')
+                    .map(|(base, _)| format!("{base}#key={key}"))
+            })
+        else {
+            return false;
+        };
+        exec::spawn_blocking(move || {
+            use std::process::{Command, Stdio};
+            let program = if cfg!(target_os = "macos") {
+                "/usr/bin/open"
+            } else if cfg!(target_os = "linux")
+                && (std::env::var_os("DISPLAY").is_some()
+                    || std::env::var_os("WAYLAND_DISPLAY").is_some())
+            {
+                "xdg-open"
+            } else {
+                return false;
+            };
+            Command::new(program)
+                .arg(url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub async fn settings(&self) -> MeetingSettings {
         let configuration = self.configuration.clone();
         if let Ok(Ok(snapshot)) = exec::spawn_blocking(move || configuration.snapshot()).await {

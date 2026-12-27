@@ -442,6 +442,57 @@ test("screen 30 preserves unsaved persona and cue Off across initial runtime att
   } finally { await page.close() }
 }, 30_000)
 
+test("the browser output choice routes the next local cue, survives reload and does not fall back silently on loss", async () => {
+  const page = await browser!.openPage()
+  const input = `document.querySelector('select[aria-label="Output device"]')`
+  const wait = async (condition: string) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await page.evaluate(condition)) return
+      await Bun.sleep(30)
+    }
+    throw new Error(`Waiting for ${condition}`)
+  }
+  try {
+    await page.injectOnNewDocument(`(() => {
+      window.routeProbe = { available:true, routes:[], microphones:0, sent:[] }
+      navigator.mediaDevices.enumerateDevices = async () => window.routeProbe.available ? [
+        { kind:'audioinput', deviceId:'not-output', label:'Mic' }, { kind:'audiooutput', deviceId:'', label:'' },
+        { kind:'audiooutput', deviceId:'private-speaker', label:'Test headphones' }
+      ] : []
+      navigator.mediaDevices.getUserMedia = async () => { window.routeProbe.microphones++; throw new Error('unexpected') }
+      const routes = new WeakMap()
+      Object.defineProperty(AudioContext.prototype,'sinkId',{ configurable:true, get() { return routes.get(this) ?? '' } })
+      AudioContext.prototype.setSinkId = async function(id) {
+        if (!window.routeProbe.available && id) throw new Error('Disconnected')
+        routes.set(this,id); window.routeProbe.routes.push(id)
+      }
+      const start = AudioBufferSourceNode.prototype.start
+      AudioBufferSourceNode.prototype.start = function(...args) {
+        window.routeProbe.sent.push(routes.get(this.context) || 'default')
+        this.disconnect()
+        return start.apply(this,args)
+      }
+    })()`)
+    await page.navigate(url + "?surface=page")
+    await wait(`!!${input} && [...${input}.options].some(option => option.label === 'Test headphones')`)
+    expect(await page.evaluate(`[...${input}.options].some(option => option.label === 'Mic')`)).toBe(false)
+    await page.evaluate(`${input}.value = 'private-speaker'; ${input}.dispatchEvent(new Event('change',{bubbles:true}))`)
+    await page.navigate(url + "?surface=page")
+    await wait(`${input}?.value === 'private-speaker'`)
+    await press(page, 'button[aria-label="Preview Glass cue"]')
+    await wait(`window.routeProbe.sent.length > 0`)
+    expect(await page.evaluate(`window.routeProbe.routes`)).toEqual(["private-speaker"])
+    expect(await page.evaluate(`window.routeProbe.sent`)).toEqual(["private-speaker"])
+    await page.evaluate(`window.routeProbe.available = false; navigator.mediaDevices.dispatchEvent(new Event('devicechange'))`)
+    await wait(`document.querySelector('.voice-page__output').textContent.includes('unavailable')`)
+    expect(await page.evaluate(`window.routeProbe.microphones`)).toBe(0)
+    expect(await page.evaluate(`JSON.stringify(window.voiceSaved()).includes('private-speaker')`)).toBe(false)
+    await page.evaluate(`${input}.value = ''; ${input}.dispatchEvent(new Event('change',{bubbles:true}))`)
+    await wait(`!document.querySelector('.voice-page__output').textContent.includes('unavailable')`)
+    expect(await page.evaluate(`window.routeProbe.sent`)).toEqual(["private-speaker"])
+  } finally { await page.close() }
+}, 30_000)
+
 test("screen 30 restores the earlier persona and sound cue after a saved change and a reload", async () => {
   const page = await browser!.openPage()
   const address = url + "?surface=page"

@@ -165,6 +165,7 @@ function App() {
       <div class="workspace__scroll">
         <ProjectsPage
           data={data}
+          workspaces={deviceID() === "mac_a" ? [{ id: "ws_a", projectID: "repo_alpha", directory: groups().find(group => group.detail.id === "cgrp_a")?.detail.master.directory, branch: "main" }] : []}
           projectID={projectID()}
           initialTab={params.get("tab") || undefined}
           onSelectProject={(id) => { record("select:" + String(id)); setProjectID(id) }}
@@ -177,7 +178,7 @@ function App() {
               rootID: getProject().master.sessionID,
               tasks: [
                 { sessionID: "t_other", parentID: getProject().master.sessionID, description: "Other dir", agent: "worker", state: "completed", revision: 1, updatedAt: 1000, startedAt: 500, directory: "/elsewhere", branch: "wrong-branch" },
-                { sessionID: "t_match", parentID: getProject().master.sessionID, description: "Main dir", agent: "explorer", state: "running", revision: 1, updatedAt: 2000, startedAt: 1000, directory: getProject().master.directory, branch: " main " },
+                { sessionID: "t_match", parentID: getProject().master.sessionID, description: "Main dir", agent: "explorer", state: "running", revision: 1, updatedAt: 2000, startedAt: 1000 },
               ],
               shells: [],
             }],
@@ -268,12 +269,41 @@ async function openScenario(scenario: string, width = 1363, height = 936) {
   return page
 }
 
+test("Screen 07 retains distinguishing folder tails, full accessible paths and branch at all three widths", async () => {
+  const page = await openScenario("scenario=overview")
+  try {
+    await waitFor(page, `document.querySelectorAll('.project-box').length === 2`)
+    await page.evaluate(`(() => {
+      for (const [id, folder] of [["cgrp_a", "billing-api"], ["cgrp_b", "billing-app"]]) {
+        window.__projectsV3.updateProject(id, { master: { sessionID: "ses_" + id, title: folder, directory: "/Users/dev/data/tasks/long-shared-prefix/services/" + folder, state: "idle", pending: [], lastActivity: 1 } })
+      }
+    })()`)
+    for (const [width, height] of [[950, 816], [1363, 936], [375, 812]] as const) {
+      await page.setViewport(width, height)
+      expect(await page.evaluate(`(() => ["billing-api", "billing-app"].every((name, i) => {
+        const path = document.querySelector(i === 0 ? '[data-project-id="cgrp_a"] .project-box__path' : '[data-project-id="cgrp_b"] .project-box__path')
+        const expected = "/Users/dev/data/tasks/long-shared-prefix/services/" + name + (i === 0 ? " · main" : "")
+        const shown = path?.firstElementChild
+        return path?.title === expected && path.getAttribute("aria-label") === expected && shown.textContent.includes("…") &&
+          shown.textContent.endsWith(name) && shown.scrollWidth <= shown.clientWidth + 1 && path.scrollWidth <= path.clientWidth + 1
+      }))()`, decodeBoolean), String(width)).toBe(true)
+    }
+  } finally {
+    await page.close()
+  }
+}, 60_000)
+
 test("Screen 07 overview resolves matching branch, keeps session count, filters/Escape-closes search, and updates activeCount on archive", async () => {
   const page = await openScenario("scenario=overview", 1363, 936)
   try {
     await waitFor(page, `document.querySelectorAll('.project-box').length === 2`)
     expect(await page.evaluate(`document.querySelector('[data-project-id="cgrp_a"] .project-box__path').getAttribute('title')`, decodeString)).toBe("/workspace/alpha · main")
     expect(await page.evaluate(`document.querySelector('[data-project-id="cgrp_a"] .project-box__status').textContent`, decodeString)).toContain("MacBook Pro · 2 sessions")
+    expect(await page.evaluate(`document.querySelector('[data-project-id="cgrp_b"] .project-box__path').title`, decodeString)).toBe("/workspace/beta")
+    await page.evaluate(`window.__projectsV3.setDeviceID("win_b")`)
+    await waitFor(page, `document.querySelector('[data-project-id="cgrp_a"] .project-box__path').title === "/workspace/alpha"`)
+    await page.evaluate(`window.__projectsV3.setDeviceID("mac_a")`)
+    await waitFor(page, `document.querySelector('[data-project-id="cgrp_a"] .project-box__path').title === "/workspace/alpha · main"`)
 
     expect(await page.evaluate(`document.querySelector('.project-pagehead details') === null`, decodeBoolean)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.project-overview__actions').getBoundingClientRect().top >= Math.max(...[...document.querySelectorAll('.project-box')].map((box) => box.getBoundingClientRect().bottom))`, decodeBoolean)).toBe(true)

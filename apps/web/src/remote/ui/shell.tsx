@@ -27,7 +27,7 @@ import { isAlertDeviceID, readSessionSearch, sessionSearch } from "../alert"
 import { AnswerLinkNotice, connectAnswers } from "./intelligent/answer-link"
 import { useRemote } from "../context"
 import { createVoiceSession, playVoiceTransitionCue, voiceScope, type VoiceSessionState } from "../voice-session"
-import { createMeetingWorkspace, isMeetingJumpScreen, meetingUnreadable, phaseOf, readMeetingReadiness, readMeetingScreen, readVoiceReadiness, setMeetingReadiness, type MeetingScreen } from "../meeting"
+import { captureWatchDelay, createMeetingWorkspace, isMeetingJumpScreen, meetingUnreadable, phaseOf, readMeetingReadiness, readMeetingScreen, readVoiceReadiness, setMeetingReadiness, type MeetingScreen } from "../meeting"
 import { MeetingBar } from "./meeting"
 import { MeetingScreenHost } from "./meeting-jump"
 import { createMeetingDraft } from "./meeting-surfaces"
@@ -1243,6 +1243,9 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     closeTeam()
     openSession(target && roots.includes(target) ? target : group.master.sessionID)
   }
+  const projectWorkspaces = createRemoteQuery(remote.store.queryClient, () => remote.queries.workspaces(
+    remote.scope(), projects.connected() && projectsActive() && projectsOverview() && projects.groups().length > 0,
+  ))
   const projectWork = (project: () => ProjectDetail) => {
     const work = createRemoteQuery(remote.store.queryClient, () => remote.queries.projectWork(remote.scope(), project(), projects.connected() && projectsActive()))
     return () => ({ ...work().data, error: work().error?.message, machineName: opsMachines().find(machine => machine.id === state().activeDeviceID)?.name })
@@ -1451,7 +1454,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     let timer: ReturnType<typeof setTimeout> | undefined
     const watch = async () => {
       if (!document.hidden) await meeting.follow(target.scope, target.workspaceID, controller.signal)
-      if (!controller.signal.aborted) timer = setTimeout(watch, 3000)
+      if (!controller.signal.aborted) timer = setTimeout(watch, document.hidden ? 3000 : captureWatchDelay(meeting.room()?.snapshot))
     }
     void watch()
     onCleanup(() => {
@@ -2304,7 +2307,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                   <RoutePanel active={audioScreen() === undefined && !suitePageActive() && view() === "/remote/projects" && !projectsActive()}><Show when={routeError()} fallback={<LoadingPlaceholder kind="screen" label="Finding the Project’s machine…" />}><p class="notice-strip" role="alert">{routeError()} <Link to="/remote/projects">Back to Projects</Link></p></Show></RoutePanel>
                   <RoutePanel active={audioScreen() === undefined && !suitePageActive() && projectsActive()}>
                     <SuitePages screen={activeProjectScreen()} group="Project coordination" wide hideHeading centered bare={projectsOverview()} active={audioScreen() === undefined && !suitePageActive() && projectsActive() && !projectsOverview()} onNavigate={screen => handleScreenJump(screen, reviewAt() !== undefined)} onIndex={openScreenIndex} onCommands={openCommandPalette}>
-                      <ProjectsPage data={projects} onFocus={() => handleScreenJump(1, reviewAt() !== undefined)} phoneLayout={phoneLayout()} active={projectsActive()} projectID={projectID()} onSelectProject={openProjectHome} work={projectWork} onOpenTeam={openProjectTeam} onRemoveProject={id => controlProject(id, "remove")} onStopProjectTasks={id => controlProject(id, "stop")} onRestartProjectTasks={id => controlProject(id, "restart")} />
+                      <ProjectsPage data={projects} workspaces={projectWorkspaces().isSuccess ? projectWorkspaces().data : undefined} onFocus={() => handleScreenJump(1, reviewAt() !== undefined)} phoneLayout={phoneLayout()} active={projectsActive()} projectID={projectID()} onSelectProject={openProjectHome} work={projectWork} onOpenTeam={openProjectTeam} onRemoveProject={id => controlProject(id, "remove")} onStopProjectTasks={id => controlProject(id, "stop")} onRestartProjectTasks={id => controlProject(id, "restart")} />
                     </SuitePages>
                   </RoutePanel>
                   <RoutePanel active={audioScreen() === undefined && !suitePageActive() && view() === "/remote/workspaces"}>

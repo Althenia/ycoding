@@ -11,6 +11,49 @@ struct MenuItem {
     action: Action,
 }
 
+pub(super) fn preview_wave(
+    lab: &Lab,
+    bars: &[f32],
+    palette: presentation::ShellPalette,
+) -> gpui::Stateful<Div> {
+    let progress = lab.playback_progress().2;
+    let played = lab.played_bars();
+    div()
+        .id("voice-lab-bars")
+        .scene_probe("voice-lab-bars")
+        .debug_selector(|| "voice-lab-bars".into())
+        .relative()
+        .h(px(80.))
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .overflow_hidden()
+        .children((0..model::BARS).map(|index| {
+            let level = bars.get(index).copied().unwrap_or(0.);
+            div()
+                .flex_1()
+                .min_w_0()
+                .rounded(px(2.))
+                .h(px(4. + level * 72.))
+                .bg(rgb(if index < played {
+                    palette.accent_graphic
+                } else {
+                    palette.field_edge
+                }))
+        }))
+        .child(
+            div()
+                .scene_probe("voice-lab-playhead")
+                .debug_selector(|| "voice-lab-playhead".into())
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(gpui::relative(progress))
+                .w(px(2.))
+                .bg(rgb(palette.accent_graphic)),
+        )
+}
+
 impl Desktop {
     pub(super) fn lab_button(
         &self,
@@ -577,7 +620,7 @@ impl Desktop {
 
         let playing = lab.playing().is_some();
         let current = lab.current();
-        let (elapsed, total, progress) = lab.playback_progress();
+        let (elapsed, total, _) = lab.playback_progress();
         let clock = |seconds: f64| {
             let whole = seconds.max(0.).floor() as u64;
             format!("{}:{:02}", whole / 60, whole % 60)
@@ -598,39 +641,7 @@ impl Desktop {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        let played = lab.played_bars();
-        let wave = div()
-            .id("voice-lab-bars")
-            .scene_probe("voice-lab-bars")
-            .relative()
-            .h(px(80.))
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .overflow_hidden()
-            .children((0..model::BARS).map(|index| {
-                let level = bars.get(index).copied().unwrap_or(0.);
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .rounded(px(2.))
-                    .h(px(4. + level * 72.))
-                    .bg(rgb(if index < played {
-                        palette.accent_graphic
-                    } else {
-                        palette.field_edge
-                    }))
-            }))
-            .child(
-                div()
-                    .scene_probe("voice-lab-playhead")
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(gpui::relative(progress))
-                    .w(px(2.))
-                    .bg(rgb(palette.accent_graphic)),
-            );
+        let wave = preview_wave(lab, &bars, palette);
         let primary = if playing {
             self.lab_button(
                 "voice-lab-play",

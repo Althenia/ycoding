@@ -21,6 +21,8 @@ mod install;
 mod staging;
 #[cfg(all(test, unix))]
 mod transaction;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use install::Error as InstallError;
 #[cfg(all(
     target_os = "macos",
     target_arch = "aarch64",

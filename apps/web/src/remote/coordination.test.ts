@@ -94,6 +94,14 @@ describe("readers", () => {
     expect(readProjects(null)).toBeUndefined()
   })
 
+  test("the Master keeps its own workspace identity even when a Member uses the same directory", () => {
+    const location = { directory: "/work/shared", workspaceID: "wsp_a" }
+    const details = readProject({ data: { ...info, master: participant("lead", { location }),
+      members: [participant("member", { location: { ...location, workspaceID: "wsp_b" } })] } })
+    expect(details?.master).toMatchObject(location)
+    expect(details?.members[0]).toMatchObject({ directory: location.directory, workspaceID: "wsp_b" })
+  })
+
   test("reads a project with its master, members in roster order, live state, pending requests and optional driver", () => {
     const project = detail()
     expect(project).toMatchObject({ id: "cgrp_1", name: "Billing migration", revision: 4, active: true, settings: { concurrency: 3 }, created: 1, updated: 9 })

@@ -621,9 +621,10 @@
   font-size: var(--yc-size-xs);
 }
 
-.voice-page__output-value {
-  font-size: var(--yc-size-sm);
-  color: var(--vp-soft);
+.voice-page__output > div {
+  flex: 1 1 14rem;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 
 .voice-page__footer {

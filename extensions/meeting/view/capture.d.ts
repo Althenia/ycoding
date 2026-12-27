@@ -49,6 +49,7 @@ export function createCapture(environment: {
     captureID: string
     microphone: boolean
     native?: boolean
+    source?: "meet-tab" | "system-audio"
   }) => Promise<void>
   stop: (reason?: string) => Promise<void>
   heartbeat: () => Promise<void>

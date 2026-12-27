@@ -404,7 +404,7 @@ function ActivityTasks(props: ActivityProps & { readonly data: TeamPanelData }) 
           const name = () => task()?.description ?? shell()?.command
           const state = () => task()?.state ?? shell()!.status
           const running = () => task() ? isActiveSubagent(task()!.state) : shell()?.status === "running"
-          const metadata = () => [projectNameOf(props.projects, resolveOpsProjectID(props.projects, props.data.rootID, row().projectID)), machineNameOf(props.machines, row().machineID, row().machineName), shell() && shellOwnerLabel(shell()!, props.data)].filter(Boolean).join(" / ")
+          const metadata = () => [projectNameOf(props.projects, resolveOpsProjectID(props.projects, props.data.rootID, row().projectID)), machineNameOf(props.machines, row().machineID ?? (!row().machineName && task()?.parentID === props.data.rootID ? remote.state().activeDeviceID : undefined), row().machineName), shell() && shellOwnerLabel(shell()!, props.data)].filter(Boolean).join(" / ")
           const inspect = () => {
             const owner = shell()?.ownerID
             if (owner && owner !== props.data.rootID && !props.data.tasks.some(item => item.sessionID === owner)) return props.openOwner(owner)

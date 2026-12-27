@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -136,10 +136,30 @@ fn ask_helper(arguments: &[&str]) -> Option<String> {
     report.filter(|_| finished)
 }
 
+pub(super) fn observe_window_return<T: 'static>(
+    window: &mut Window,
+    cx: &Context<T>,
+    mut on_return: impl FnMut(&mut T) + 'static,
+) {
+    cx.observe_window_activation(window, move |host, window, cx| {
+        if window.is_window_active() {
+            on_return(host);
+        }
+        cx.notify();
+    })
+    .detach();
+}
+
+#[derive(Default)]
+struct GrantRead {
+    grants: Option<MacGrants>,
+    reading: bool,
+    recheck: bool,
+}
+
 pub(super) struct MacAccess {
     source: Arc<dyn PermissionSource>,
-    grants: Arc<Mutex<Option<MacGrants>>>,
-    reading: Arc<AtomicBool>,
+    state: Arc<Mutex<GrantRead>>,
 }
 
 impl Default for MacAccess {
@@ -167,30 +187,65 @@ impl MacAccess {
     fn new(source: Arc<dyn PermissionSource>) -> Self {
         Self {
             source,
-            grants: Arc::default(),
-            reading: Arc::default(),
+            state: Arc::default(),
         }
     }
 
     pub(super) fn grants(&self) -> Option<MacGrants> {
-        self.grants.lock().ok().and_then(|grants| *grants)
+        self.state.lock().ok().and_then(|state| state.grants)
+    }
+
+    pub(super) fn refresh_on_return(
+        &self,
+        card: Option<Card>,
+        settings: Option<usize>,
+        surface: Option<live_control::ScreenTarget>,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        if card != Some(Card::MacSetup)
+            && settings != Some(61)
+            && !matches!(
+                surface,
+                Some(
+                    live_control::ScreenTarget::MacSetup | live_control::ScreenTarget::MacAccessOff
+                )
+            )
+        {
+            return None;
+        }
+        self.read(true, wake)
     }
 
     fn refresh(&self, wake: impl FnOnce() + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
-        if self.reading.swap(true, Ordering::AcqRel) {
-            return None;
-        }
-        let (source, grants, reading) = (
-            self.source.clone(),
-            self.grants.clone(),
-            self.reading.clone(),
-        );
-        Some(std::thread::spawn(move || {
-            let read = source.read();
-            if let Ok(mut grants) = grants.lock() {
-                *grants = Some(read);
+        self.read(false, wake)
+    }
+
+    fn read(
+        &self,
+        recheck: bool,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        {
+            let mut state = self.state.lock().ok()?;
+            if state.reading {
+                state.recheck |= recheck;
+                return None;
             }
-            reading.store(false, Ordering::Release);
+            state.reading = true;
+        }
+        let source = self.source.clone();
+        let shared = self.state.clone();
+        Some(std::thread::spawn(move || {
+            loop {
+                let grants = source.read();
+                let Ok(mut state) = shared.lock() else { return };
+                if std::mem::take(&mut state.recheck) {
+                    continue;
+                }
+                state.grants = Some(grants);
+                state.reading = false;
+                break;
+            }
             wake();
         }))
     }
@@ -1569,6 +1624,120 @@ mod mac_access_tests {
             *fake.requests.lock().unwrap(),
             [Capability::ScreenRecording]
         );
+    }
+
+    #[gpui::test]
+    fn returning_to_mac_setup_rereads_revoked_access_without_prompting(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Setup {
+            access: MacAccess,
+            card: Option<Card>,
+            read: Option<std::thread::JoinHandle<()>>,
+        }
+        impl gpui::Render for Setup {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                div().child(self.access.label(Capability::ScreenRecording))
+            }
+        }
+        let source = Arc::new(Fake {
+            grants: Mutex::new(all(Access::Granted)),
+            requests: Mutex::default(),
+        });
+        let access = MacAccess::new(source.clone());
+        assert_eq!(read(&access), ["Available"; 3]);
+        let (setup, cx) = cx.add_window_view(move |window, cx| {
+            observe_window_return(window, cx, |setup: &mut Setup| {
+                setup.read = setup
+                    .access
+                    .refresh_on_return(setup.card, None, None, || {});
+            });
+            Setup {
+                access,
+                card: None,
+                read: None,
+            }
+        });
+        cx.run_until_parked();
+        cx.deactivate_window();
+        setup.update(cx, |setup, _| setup.card = Some(Card::MacSetup));
+        source.grants.lock().unwrap().screen_recording = Access::Missing;
+        setup.update(cx, |setup, _| {
+            assert!(setup.read.is_none());
+            assert_eq!(setup.access.label(Capability::ScreenRecording), "Available");
+        });
+        for (grant, expected) in [(Access::Missing, "Off"), (Access::Granted, "Available")] {
+            source.grants.lock().unwrap().screen_recording = grant;
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            setup.update(cx, |setup, _| {
+                setup
+                    .read
+                    .take()
+                    .expect("missing focus-return read")
+                    .join()
+                    .unwrap();
+                assert_eq!(setup.access.label(Capability::ScreenRecording), expected);
+                assert_eq!(setup.access.label(Capability::Accessibility), "Available");
+            });
+            cx.deactivate_window();
+            setup.update(cx, |setup, _| assert!(setup.read.is_none()));
+        }
+        setup.update(cx, |setup, _| setup.card = Some(Card::Start));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        setup.update(cx, |setup, _| assert!(setup.read.is_none()));
+        assert!(source.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn returning_during_a_grant_read_discards_the_old_answer_and_coalesces_rechecks() {
+        use std::sync::mpsc;
+        struct Delayed {
+            started: mpsc::Sender<()>,
+            answers: Mutex<mpsc::Receiver<Access>>,
+        }
+        impl PermissionSource for Delayed {
+            fn read(&self) -> MacGrants {
+                self.started.send(()).unwrap();
+                all(self
+                    .answers
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap())
+            }
+            fn request(&self, _: Capability) {
+                panic!("an activation must not ask macOS")
+            }
+        }
+        let (started, reads) = mpsc::channel();
+        let (send, answers) = mpsc::channel();
+        let access = MacAccess::new(Arc::new(Delayed {
+            started,
+            answers: Mutex::new(answers),
+        }));
+        let read = access.refresh(|| {}).unwrap();
+        reads.recv_timeout(Duration::from_secs(2)).unwrap();
+        for _ in 0..2 {
+            assert!(
+                access
+                    .refresh_on_return(
+                        None,
+                        None,
+                        Some(live_control::ScreenTarget::MacSetup),
+                        || {}
+                    )
+                    .is_none()
+            );
+        }
+        send.send(Access::Granted).unwrap();
+        reads.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(access.grants().is_none());
+        send.send(Access::Missing).unwrap();
+        read.join().unwrap();
+        assert_eq!(access.label(Capability::ScreenRecording), "Off");
+        assert!(reads.try_recv().is_err());
     }
 
     #[test]

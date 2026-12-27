@@ -174,6 +174,36 @@ test("an event for another Session never borrows the selected Session title", ()
 })
 
 describe("createNotificationDelivery", () => {
+  test("a new enabled notice cues once, never on reload, a duplicate, a quiet category or a local and synced copy of one block", () => {
+    const cues: string[] = []
+    const delivery = createNotificationDelivery({ preferences: () => mute("agent-completed", "in-app"), cue: category => cues.push(category) })
+    const item = { id: "ntc_9", at: 9, category: "approval-requested" as const, sessionID: "ses_active" }
+    delivery.receive(item, "dev_1")
+    delivery.receive(item, "dev_1")
+    delivery.replaceSynced([item], "dev_1")
+    delivery.appendSynced([{ ...item, id: "ntc_1" }], "dev_1")
+    delivery.receive({ ...item, id: "ntc_10", category: "agent-completed" }, "dev_1")
+    expect(cues).toEqual(["approval-requested"])
+    delivery.deliver("approval-requested", { sessionID: "ses_guarded" })
+    delivery.receive({ ...item, id: "ntc_11", sessionID: "ses_guarded" }, "dev_1")
+    expect(cues).toEqual(["approval-requested", "approval-requested"])
+    delivery.offline("dev_1", 1000)
+    delivery.offline("dev_1", 1000)
+    expect(cues).toEqual(["approval-requested", "approval-requested", "machine-offline"])
+  })
+
+  test("the failure switch controls failure alone, even with attention notices on", () => {
+    const recorder = desktopRecorder()
+    const delivery = createNotificationDelivery({ desktop: recorder.notifier, preferences: () => normalizeNotificationPreferences({ "task-failed": { desktop: false } }) })
+    const notice = { id: "ntc_1", category: "approval-requested" as const, sessionID: "ses_a", createdAt: 1 }
+    const approval = { kind: "notice" as const, notice: { ...notice, id: "ntc_2" }, detail: { need: "permission" as const } }
+    delivery.present([{ kind: "notice", notice, detail: { need: "failed" } }, approval, { kind: "notice", notice: { ...notice, id: "ntc_3" }, detail: { need: "lost" } }], "dev_1")
+    delivery.present([approval], "dev_1")
+    expect(recorder.alerts.map(item => item.title)).toEqual(["YCoding — approval needed"])
+    delivery.present([{ ...approval, detail: { ...approval.detail, repeat: true } }], "dev_1")
+    expect(recorder.alerts.map(item => item.renotify)).toEqual([undefined, true])
+  })
+
   test("fills retained notices for one Session without changing IDs or desktop copy", () => {
     const test = deliveryWith({})
     test.delivery.deliver("agent-completed", { sessionID: "ses_a" })
@@ -558,6 +588,40 @@ describe("createNotificationDelivery", () => {
 })
 
 describe("createDesktopNotifier", () => {
+  test("an open tab reads lock-screen privacy after registration is ready and keeps only the safe click target", async () => {
+    await withFakeNotificationAsync("granted", async () => {
+      const worker = fakeWorkerRegistration()
+      const ready = Promise.withResolvers<typeof worker.registration>()
+      const notifier = createDesktopNotifier(() => ready.promise)
+      notifier.show({ title: "YCoding — approval needed", body: "Private plan", tag: "ycoding-dev_1-ntc_5", sessionID: "ses_a", notice: { deviceID: "dev_1", noticeID: "ntc_5" } })
+      Reflect.set(globalThis, "caches", { match: async () => new Response("hidden") })
+      ready.resolve(worker.registration)
+      await Bun.sleep(0)
+      expect(worker.shown).toHaveLength(1)
+      expect(worker.shown[0]).toMatchObject({ title: "YCoding", options: { body: "Open YCoding to view this update.", tag: "v5-ycoding-dev_1-ntc_5", data: { sessionID: "ses_a", deviceID: "dev_1", noticeID: "ntc_5" } } })
+      expect(JSON.stringify(worker.shown)).not.toContain("Private plan")
+    })
+  })
+
+  test("late reads for a signed-out account or a dismissed notice cannot post into another account", async () => {
+    await withFakeNotificationAsync("granted", async () => {
+      const worker = fakeWorkerRegistration()
+      const pending = Promise.withResolvers<Response | undefined>()
+      Reflect.set(globalThis, "caches", { match: () => pending.promise })
+      const notifier = createDesktopNotifier(async () => worker.registration)
+      const previous = { title: "Old owner", body: "Private", tag: "ycoding-old-ntc_1" }
+      notifier.show(previous)
+      await Bun.sleep(0)
+      notifier.dispose()
+      notifier.show({ ...previous, tag: "ycoding-new-ntc_2" })
+      notifier.close?.(["ycoding-new-ntc_2"])
+      notifier.show({ title: "Current owner", body: "New work", tag: "ycoding-new-ntc_3" })
+      pending.resolve(undefined)
+      await Bun.sleep(0)
+      expect(worker.shown.map(entry => entry.title)).toEqual(["Current owner"])
+    })
+  })
+
   test("canonical and legacy pages identify relay alerts consistently", async () => {
     await withFakeNotificationAsync("granted", async () => {
       const original = Reflect.get(globalThis, "location")
@@ -795,11 +859,14 @@ describe("createDesktopNotifier", () => {
 async function withFakeNotificationAsync(permission: NotificationPermission, run: () => Promise<void>): Promise<void> {
   const scope = globalThis as NotificationGlobal
   const original = scope.Notification
+  const cache = Reflect.get(globalThis, "caches")
+  Reflect.set(globalThis, "caches", { match: async () => undefined })
   FakeNotification.reset(permission)
   scope.Notification = FakeNotification as unknown as typeof Notification
   try {
     await run()
   } finally {
+    Reflect.set(globalThis, "caches", cache)
     if (original === undefined) delete scope.Notification
     else scope.Notification = original
   }

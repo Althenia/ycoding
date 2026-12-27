@@ -107,28 +107,193 @@ test("Idle transcript has no recording signal and fits wide, tablet and phone wi
   }
 }, 45_000)
 
-test("Start needs a link, waits for admission, and Stop ends the fixture meeting once", async () => {
+const meetingMutations = `window.remoteMutationReport().filter(x => x.operation.startsWith('meeting.'))`
+const inputLink = (page: Page, link: string) => page.evaluate(`(() => {
+  const input = document.querySelector('.meeting-link-editor input')
+  input.value = ${JSON.stringify(link)}
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+})()`)
+const startTwice = (page: Page) => page.evaluate(`(() => {
+  const start = document.querySelector('.meeting-record-cta')
+  start.click()
+  start.click()
+})()`)
+
+const linkButton = `document.querySelector('.meeting-source-row button:last-child')`
+const doneButton = `document.querySelector('.meeting-link-editor button')`
+
+for (const dismiss of ["toggle", "Escape", "remove", "navigate"] as const) {
+  test(`Meet privacy: ${dismiss} discards the link and Start requests host consent only`, async () => {
+    const page = await openMeeting(dismiss === "toggle" ? 42 : 23, 950, 816)
+    try {
+      await until(page, `!!document.querySelector('.meeting-record-cta:enabled')`, "start available")
+      await page.evaluate(`${linkButton}.click()`)
+      await inputLink(page, "abc-defg-hij")
+      if (dismiss === "toggle") await page.evaluate(`${linkButton}.click()`)
+      if (dismiss === "Escape") {
+        await page.evaluate(`document.querySelector('.meeting-link-editor input').focus()`)
+        await page.pressEscape()
+      }
+      if (dismiss === "remove") {
+        await page.evaluate(`${doneButton}.click(); ${linkButton}.click()`)
+        await inputLink(page, "")
+        await page.evaluate(`${doneButton}.click()`)
+      }
+      if (dismiss === "navigate") {
+        await page.evaluate(`document.querySelector('.audio-bar [aria-label="Voice & audio"]').click()`)
+        await until(page, `!!document.querySelector('.audio-voices')`, "voice page")
+        await page.pressEscape()
+        await until(page, `!!document.querySelector('.meeting-record-cta:enabled')`, "meeting restored")
+      }
+      expect(await page.evaluate(`!!document.querySelector('.meeting-link-editor')`)).toBe(false)
+      await startTwice(page)
+      await until(page, `${meetingMutations}.length > 0`, "Start sent")
+      expect(await page.evaluate(meetingMutations)).toMatchObject([{ operation: "meeting.start", input: { capture_source: "meet-tab", include_mic: false } }])
+      await until(page, `document.querySelector('.meeting-home h1')?.textContent === 'Meeting ready'`, "waiting for host")
+      expect(await page.evaluate(`${meetingMutations}.map(x => x.operation)`)).toEqual(["meeting.start"])
+    } finally { await page.close() }
+  }, 45_000)
+}
+
+test("Meet privacy: Done keeps a corrected attachment visible and joins only the confirmed room", async () => {
+  const page = await openMeeting(23, 375, 812)
+  try {
+    await until(page, `!!document.querySelector('.meeting-record-cta:enabled')`, "start available")
+    await page.evaluate(`${linkButton}.click()`)
+    await inputLink(page, "invalid")
+    await page.evaluate(`${doneButton}.click()`)
+    expect(await page.evaluate(`!!document.querySelector('.meeting-link-editor .field__error')`)).toBe(true)
+    await inputLink(page, "xyz-abcd-efg")
+    await page.evaluate(`${doneButton}.click()`)
+    expect(await page.evaluate(`${linkButton}.textContent.trim()`)).toBe("Meet attached")
+    expect(await page.evaluate(meetingMutations)).toEqual([])
+    await startTwice(page)
+    await until(page, `${meetingMutations}.length === 2`, "one join")
+    expect(await page.evaluate(`${meetingMutations}.map(x => [x.operation, x.input.meet ?? ''])`)).toEqual([["meeting.start", ""], ["meeting.join", "xyz-abcd-efg"]])
+  } finally { await page.close() }
+}, 45_000)
+
+for (const [screen, width, height] of [[23, 375, 812], [42, 950, 816]] as const) {
+  test(`#${screen} a single blank Start requests the chosen host source and waits for consent in the same room`, async () => {
+    const page = await openMeeting(screen, width, height)
+    try {
+      await until(page, `!!document.querySelector('.meeting-record-cta:enabled')`, "ready to start")
+      const mic = `document.querySelector('.meeting-source-row button[aria-pressed]')`
+      const attach = `document.querySelector('.meeting-source-row button:last-child')`
+      expect(await page.evaluate(`${mic}.textContent.trim()`)).toBe("Mic off")
+      if (screen === 42) {
+        await page.evaluate(`(() => {
+          if (!document.querySelector('.meeting-source-option')) document.querySelector('.meeting-source-row button').click()
+          const option = [...document.querySelectorAll('.meeting-source-option')].find(button => button.textContent.includes('System audio'))
+          option.click()
+        })()`)
+        await page.evaluate(`${mic}.click()`)
+        await page.evaluate(`${attach}.click()`)
+        await inputLink(page, "   ")
+      }
+      expect(await page.evaluate(meetingMutations)).toEqual([])
+      await startTwice(page)
+      await until(page, `document.querySelector('.meeting-home h1')?.textContent === 'Meeting ready'`, "one unjoined meeting")
+      expect(await page.evaluate(`${meetingMutations}.map(x => x.operation)`)).toEqual(["meeting.start"])
+      expect(await page.evaluate(`${meetingMutations}[0].input`)).toEqual({ request_id: expect.any(String), capture_source: screen === 42 ? "system-audio" : "meet-tab", include_mic: screen === 42 })
+      const ready = await meetingState(page)
+      expect(ready.text).toContain("Not recording")
+      expect(ready.text).toContain("connected computer")
+      expect(ready.text).not.toContain("Open private chat")
+      expect(ready.text).not.toContain("Start recording")
+      expect(ready.text).toContain(screen === 42 ? "System audio" : "Meet tab")
+      expect(ready.text).toContain(screen === 42 ? "Mic on" : "Mic off")
+      expect(ready.text).not.toContain("Listening")
+      expect(ready.winOverflowX).toBeLessThanOrEqual(0)
+      expect(ready.scrollOverflowX).toBeLessThanOrEqual(0)
+      expect(await page.evaluate(`document.querySelector('.meeting-link-editor, .meeting-live-meter, .meeting-led:not(.meeting-led--idle)') === null`)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('.meeting-home .button--danger')?.textContent.trim()`)).toBe("Stop")
+      if (screen === 23) {
+        await page.evaluate(`document.querySelector('.meeting-home .button--danger').click()`)
+        await until(page, `${meetingMutations}.length === 2`, "stopped before sharing")
+        expect(await page.evaluate(`${meetingMutations}.map(x => x.operation)`)).toEqual(["meeting.start", "meeting.leave"])
+        return
+      }
+      await page.evaluate(`document.querySelector('.meeting-source-row button').click()`)
+      await page.evaluate(`[...document.querySelectorAll('.meeting-source-option')].find(button => button.textContent.includes('Meet tab')).click()`)
+      await until(page, `${meetingMutations}.length === 2 && ${mic}.getAttribute('aria-disabled') !== 'true' && document.querySelector('.meeting-source-row button').textContent.includes('Meet tab')`, "fresh source offer")
+      expect(await page.evaluate(`document.activeElement === document.querySelector('.meeting-source-row button')`)).toBe(true)
+      expect(await page.evaluate(`${meetingMutations}[1].input`)).toEqual({ request_id: expect.any(String), meeting_id: "meeting_fixture", action: "capture", capture_source: "meet-tab", include_mic: true })
+      await page.evaluate(`${mic}.click()`)
+      await until(page, `${meetingMutations}.length === 3 && ${mic}.textContent.trim() === 'Mic off'`, "fresh offer without mic")
+      expect(await page.evaluate(`${meetingMutations}[2].input`)).toEqual({ request_id: expect.any(String), meeting_id: "meeting_fixture", action: "capture", capture_source: "meet-tab", include_mic: false })
+      await page.evaluate(`window.reportHostCapture('denied')`)
+      await until(page, `document.querySelector('.meeting-home')?.textContent.includes('declined')`, "denied host consent")
+      expect((await meetingState(page)).text).toContain("Meeting ready")
+      await page.evaluate(`document.querySelector('.meeting-record-cta').click()`)
+      await until(page, `${meetingMutations}.length === 4 && document.querySelector('.meeting-home')?.textContent.includes('connected computer')`, "same-room retry")
+      expect(await page.evaluate(`${meetingMutations}[3].input`)).toEqual({ request_id: expect.any(String), meeting_id: "meeting_fixture", action: "retry" })
+      await page.evaluate(`${attach}.click()`)
+      await inputLink(page, "https://meet.google.com/abc-defg-hij")
+      await startTwice(page)
+      await until(page, `document.querySelector('.meeting-meter-area')?.textContent.includes('Waiting for admission')`, "joining the ready meeting")
+      expect(await page.evaluate(`${meetingMutations}.map(x => x.operation)`)).toEqual(["meeting.start", "meeting.control", "meeting.control", "meeting.control", "meeting.join"])
+      expect(await page.evaluate(`${meetingMutations}[4].input`)).toMatchObject({ meeting_id: "meeting_fixture", source: "meet-tab", include_mic: false, speaking_enabled: false })
+      expect(await page.evaluate(`!!document.querySelector('.meeting-led--idle') && !document.querySelector('.meeting-live-meter')`)).toBe(true)
+    } finally {
+      await page.close()
+    }
+  }, 45_000)
+}
+
+test("a silent host stays idle until accepted audio, then a lost track and Retry preserve the room without another Start", async () => {
+  const page = await openMeeting(23, 1363, 936)
+  try {
+    await until(page, `!!document.querySelector('.meeting-record-cta:enabled')`, "ready to request host capture")
+    await startTwice(page)
+    await until(page, `document.querySelector('.meeting-home h1')?.textContent === 'Meeting ready'`, "ready host offer")
+    await page.evaluate(`window.reportHostCapture('silent')`)
+    await until(page, `document.querySelector('.meeting-home')?.textContent.includes('No audio')`, "inline silence")
+    await page.evaluate(`document.querySelector('.meeting-record-cta').click()`)
+    await until(page, `!!document.querySelector('.meeting-led--idle') && document.querySelector('.meeting-page')?.textContent.includes('No audio')`, "silence is not recording")
+    expect(await page.evaluate(`!!document.querySelector('.meeting-live-meter')`)).toBe(false)
+    await page.evaluate(`window.reportHostCapture('flowing')`)
+    await until(page, `!!document.querySelector('.meeting-live-meter')`, "host accepted samples")
+    await page.evaluate(`window.holdHostSnapshot()`)
+    await until(page, `!!document.querySelector('.meeting-led--idle') && !document.querySelector('.meeting-live-meter') && document.querySelector('.meeting-alert')?.textContent.includes('Checking audio status')`, "stale host audio expires")
+    expect(await page.evaluate(`document.querySelector('.meeting-control-actions .button--danger')?.disabled`)).toBe(false)
+    await page.evaluate(`window.releaseHostSnapshot()`)
+    await until(page, `!!document.querySelector('.meeting-live-meter') && !document.querySelector('.meeting-alert')`, "current host signal restores the meter")
+    await page.evaluate(`document.querySelector('.meeting-control-actions .button--secondary').click()`)
+    await until(page, `!document.querySelector('.meeting-live-meter') && document.querySelector('.meeting-control-actions')?.textContent.includes('Resume')`, "paused capture")
+    expect(await page.evaluate(`${meetingMutations}[1].input`)).toEqual({ request_id: expect.any(String), meeting_id: "meeting_fixture", action: "pause" })
+    await page.evaluate(`document.querySelector('.meeting-control-actions .button--secondary').click()`)
+    await until(page, `!document.querySelector('.meeting-live-meter') && document.querySelector('.meeting-page')?.textContent.includes('No audio')`, "resume awaits fresh samples")
+    expect(await page.evaluate(`${meetingMutations}[2].input`)).toEqual({ request_id: expect.any(String), meeting_id: "meeting_fixture", action: "resume" })
+    await page.evaluate(`window.reportHostCapture('lost')`)
+    await until(page, `!document.querySelector('.meeting-live-meter') && document.querySelector('.meeting-alert')?.textContent.includes('Audio gap')`, "track loss")
+    await page.evaluate(`document.querySelector('.meeting-control-actions .button--secondary').click()`)
+    await until(page, `document.querySelector('.meeting-page')?.textContent.includes('Not recording')`, "new host consent required")
+    expect(await page.evaluate(`${meetingMutations}[3].input`)).toEqual({ request_id: expect.any(String), meeting_id: "meeting_fixture", action: "retry" })
+    await page.evaluate(`document.querySelector('.meeting-control-actions .button--danger').click()`)
+    await until(page, `!!document.querySelector('.meeting-recap')`, "ended host capture")
+    expect(await page.evaluate(`${meetingMutations}.map(x => x.operation)`)).toEqual(["meeting.start", "meeting.control", "meeting.control", "meeting.control", "meeting.leave"])
+  } finally {
+    await page.close()
+  }
+}, 45_000)
+
+test("An invalid link starts nothing; correcting it starts and joins once, then Stop ends the fixture meeting", async () => {
   const activePage = await openMeeting(23, 1363, 936)
   try {
     await until(activePage, `!!document.querySelector(".meeting-record-cta:enabled")`, "meeting ready")
-    const clicked = await activePage.evaluate(`(() => {
-      const btn = [...document.querySelectorAll(".meeting-page-host button")].find((b) => b.textContent?.includes("Start recording"))
-      if (!btn) return false
-      btn.click()
-      return true
-    })()`, decodeBoolean)
-    expect(clicked).toBe(true)
-    const mutations = `window.remoteMutationReport().filter(x => x.operation.startsWith('meeting.'))`
+    const mutations = meetingMutations
+    await activePage.evaluate(`document.querySelector('.meeting-source-row button:last-child').click()`)
+    await inputLink(activePage, "https://meet.google.com.attendee.test/abc-defg-hij")
+    await startTwice(activePage)
     expect(await activePage.evaluate(mutations)).toEqual([])
     expect(await activePage.evaluate(`document.activeElement.matches(".meeting-link-editor input")`)).toBe(true)
-    await activePage.evaluate(`(() => {
-      const input = document.activeElement
-      input.value = "abc-defg-hij"
-      input.dispatchEvent(new Event("input", { bubbles: true }))
-      document.querySelector(".meeting-record-cta").click()
-    })()`)
+    expect(await activePage.evaluate(`document.querySelector('.meeting-link-editor .field__error')?.textContent`)).toContain("exact HTTPS Meet URL")
+    await inputLink(activePage, " abc-defg-hij ")
+    await startTwice(activePage)
     await until(activePage, `document.querySelector(".meeting-meter-area")?.textContent.includes("Waiting for admission")`, "waiting for admission")
     expect(await activePage.evaluate(`${mutations}.map(x => x.operation)`)).toEqual(["meeting.start", "meeting.join"])
+    expect(await activePage.evaluate(`${mutations}[0].input`)).toEqual({ request_id: expect.any(String) })
     expect(await activePage.evaluate(`${mutations}[1].input`)).toMatchObject({ meet: "abc-defg-hij", source: "meet-tab", include_mic: false })
     expect(await activePage.evaluate(`document.querySelector(".meeting-led--idle") !== null && !document.querySelector(".meeting-meter--moving")`)).toBe(true)
     expect(await activePage.evaluate(`document.querySelector(".meeting-control-actions").innerText`)).toContain("Stop")

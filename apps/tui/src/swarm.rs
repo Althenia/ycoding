@@ -1,22 +1,19 @@
 mod floor;
 mod lanes;
+mod team;
 
 use crate::style::Color;
 use crate::{
     board::{RailRow, SWARM_BUCKETS, rail_rows},
     chrome::{LABEL, small_caps},
-    projects::{
-        BORDER, Canvas, ERROR, INFO, QUIET, SELECTED, SPINNER, SUCCESS, TEXT, WARNING, truncate,
-    },
+    projects::{Canvas, ERROR, INFO, QUIET, SELECTED, SPINNER, SUCCESS, TEXT, WARNING, truncate},
     session::App,
     terminal::{Frame, Key},
 };
 use unicode_width::UnicodeWidthStr;
 
-/// The first width at which the selected Session's detail pane sits beside the list.
 const SPLIT: usize = 110;
 const FOUR_LANES: usize = 140;
-const OPEN: &str = "Open Session";
 
 #[derive(Default)]
 pub(crate) struct Page {
@@ -27,12 +24,15 @@ pub(crate) struct Page {
     collapsed_buckets: Vec<&'static str>,
     collapsed_rows: std::collections::BTreeSet<String>,
     machines: crate::machine_menu::Menu,
+    team: Box<team::State>,
 }
 
 pub(crate) enum Outcome {
     None,
     Close,
     Open(String),
+    Output(String),
+    Stop(crate::operations::Kind, String, String),
     Processes,
     Retry,
 }
@@ -51,19 +51,9 @@ struct Node<'a> {
     children: Vec<usize>,
 }
 
-/// The page's panes: the list's and the detail pane's left column and width, and the row the
-/// panes end above.
-struct Panes {
-    top: usize,
-    list: (usize, usize),
-    detail: Option<(usize, usize)>,
-    bottom: usize,
-}
-
 enum Hit {
     Entry(usize),
     Bucket(&'static str),
-    Open,
 }
 
 impl Page {
@@ -71,11 +61,7 @@ impl Page {
         Self {
             selected,
             office,
-            lanes: false,
-            card: None,
-            collapsed_buckets: Vec::new(),
-            collapsed_rows: Default::default(),
-            machines: Default::default(),
+            ..Self::default()
         }
     }
 
@@ -107,47 +93,16 @@ impl Page {
     }
 
     fn visible_indices(&self, nodes: &[Node<'_>]) -> Vec<usize> {
-        if self.office {
-            let rooms = office_rooms(nodes);
-            let visible: Vec<usize> = rooms
-                .iter()
-                .filter(|(bucket, _)| !self.is_collapsed(bucket))
-                .flat_map(|(_, members)| members.iter().copied())
-                .collect();
-            if !visible.is_empty() {
-                return visible;
-            }
-            return rooms.into_iter().flat_map(|(_, members)| members).collect();
+        let rooms = office_rooms(nodes);
+        let visible: Vec<usize> = rooms
+            .iter()
+            .filter(|(bucket, _)| !self.is_collapsed(bucket))
+            .flat_map(|(_, members)| members.iter().copied())
+            .collect();
+        if !visible.is_empty() {
+            return visible;
         }
-        (0..nodes.len()).collect()
-    }
-
-    fn shown<'a>(&self, nodes: Vec<Node<'a>>) -> Vec<Node<'a>> {
-        if self.office {
-            return nodes;
-        }
-        let mut kept = Vec::<Node<'a>>::new();
-        let mut places = vec![None; nodes.len()];
-        for (index, node) in nodes.into_iter().enumerate() {
-            let parent = node.parent.and_then(|parent| places[parent]);
-            if node.parent.is_some()
-                && parent
-                    .is_none_or(|parent: usize| self.collapsed_rows.contains(kept[parent].row.id))
-            {
-                continue;
-            }
-            places[index] = Some(kept.len());
-            if let Some(parent) = parent {
-                let at = kept.len();
-                kept[parent].children.push(at);
-            }
-            kept.push(Node {
-                row: node.row,
-                parent,
-                children: Vec::new(),
-            });
-        }
-        kept
+        rooms.into_iter().flat_map(|(_, members)| members).collect()
     }
 
     pub(crate) fn key(&mut self, app: &App, key: &Key, size: (usize, usize)) -> Outcome {
@@ -162,6 +117,16 @@ impl Page {
         if self.lanes && !self.office {
             return self.board_key(app, &nodes, key, size);
         }
+        if !self.office {
+            if size.0 < 24 || size.1 < 8 {
+                return if *key == Key::Escape {
+                    Outcome::Close
+                } else {
+                    Outcome::None
+                };
+            }
+            return team::key(app, self, &nodes, key);
+        }
         if self.machines.key(key) {
             return Outcome::None;
         }
@@ -173,7 +138,6 @@ impl Page {
             self.office = false;
             return Outcome::None;
         }
-        let nodes = self.shown(nodes);
         let visible = self.visible_indices(&nodes);
         let selected = self.index(app, &nodes);
         let pos = visible.iter().position(|&i| i == selected).unwrap_or(0);
@@ -185,14 +149,6 @@ impl Page {
                     self.selected = Some(nodes[selected].row.id.to_owned());
                 }
                 self.office = !self.office;
-                return Outcome::None;
-            }
-            Key::Char(' ') if !self.office => {
-                let node = &nodes[visible[pos]];
-                if !self.collapsed_rows.remove(node.row.id) && !node.children.is_empty() {
-                    self.collapsed_rows.insert(node.row.id.to_owned());
-                }
-                self.selected = Some(node.row.id.to_owned());
                 return Outcome::None;
             }
             Key::Char(' ') => {
@@ -223,7 +179,6 @@ impl Page {
             Key::Home => visible[0],
             Key::End => visible[visible.len() - 1],
             Key::Click { row, col } => match hit(app, self, &nodes, selected, size, *row, *col) {
-                Some(Hit::Open) => return open(app, &nodes[selected]),
                 Some(Hit::Entry(hit)) if hit == selected => return open(app, &nodes[selected]),
                 Some(Hit::Entry(hit)) => hit,
                 Some(Hit::Bucket(bucket)) => {
@@ -272,7 +227,6 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
         );
         return canvas.frame(None);
     }
-    let panes = panes(size);
     let footer = height - 1;
     let state = |canvas: &mut Canvas, lines: &[(&str, Color, bool)], hint: &str| {
         let row = height.saturating_sub(5) / 3;
@@ -330,93 +284,64 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
     if page.lanes && !page.office {
         return lanes::render(app, page, &nodes, size);
     }
-    let suspended = page.office && app.terminal_hidden();
-    let battery = page.office && app.settings.office_quality() == "battery";
-    if panes.top == 4 && !page.office {
-        activity(&mut canvas, &nodes, width);
-    } else {
-        let heading = if page.office {
-            if suspended {
-                "Team · Office floor · paused"
-            } else if battery {
-                "Team · Office floor · battery saver"
-            } else {
-                "Team · Office floor"
-            }
-        } else {
-            "Team"
-        };
-        let at = canvas.text(3, 0, right, heading, TEXT, true);
-        canvas.text(at, 0, right, &summary(&nodes, right - at), QUIET, false);
+    if !page.office {
+        team::draw(&mut canvas, app, page, &nodes, size, now);
+        return canvas.frame(None);
     }
-    let nodes = page.shown(nodes);
+    let suspended = app.terminal_hidden();
+    let battery = app.settings.office_quality() == "battery";
+    let heading = if suspended {
+        "Team · Office floor · paused"
+    } else if battery {
+        "Team · Office floor · battery saver"
+    } else {
+        "Team · Office floor"
+    };
+    let at = canvas.text(3, 0, right, heading, TEXT, true);
+    canvas.text(at, 0, right, &summary(&nodes, right - at), QUIET, false);
     let selected = page.index(app, &nodes);
     let tick =
         (app.settings.animations() && !suspended && !battery).then_some(crate::ink::step(now));
-    if page.office {
-        if suspended {
-            let row = height.saturating_sub(6) / 3;
-            let w = width.saturating_sub(4).min(62);
-            let x = (width - w) / 2;
-            canvas.sheet((x, row.max(2), w, 4), ("", TEXT));
-            for y in row.max(2)..row.max(2) + 4 {
-                canvas.text(x, y, x + w, "▌", INFO, false);
-            }
-            canvas.text(
-                x + 3,
-                row.max(2) + 1,
-                x + w - 1,
-                "Office rendering paused while hidden",
-                INFO,
-                true,
-            );
-            canvas.text(
-                x + 3,
-                row.max(2) + 2,
-                x + w - 1,
-                "Focus the terminal to resume Office updates.",
-                QUIET,
-                false,
-            );
-        } else {
-            office_floor(&mut canvas, app, page, &nodes, selected, size, tick);
+    if suspended {
+        let row = height.saturating_sub(6) / 3;
+        let w = width.saturating_sub(4).min(62);
+        let x = (width - w) / 2;
+        canvas.sheet((x, row.max(2), w, 4), ("", TEXT));
+        for y in row.max(2)..row.max(2) + 4 {
+            canvas.text(x, y, x + w, "▌", INFO, false);
         }
-        selected_footer(
-            &mut canvas,
-            app,
-            &nodes[selected],
-            width,
-            height,
-            right,
-            app.settings.office_labels(),
+        canvas.text(
+            x + 3,
+            row.max(2) + 1,
+            x + w - 1,
+            "Office rendering paused while hidden",
+            INFO,
+            true,
+        );
+        canvas.text(
+            x + 3,
+            row.max(2) + 2,
+            x + w - 1,
+            "Focus the terminal to resume Office updates.",
+            QUIET,
+            false,
         );
     } else {
-        list(&mut canvas, app, page, &nodes, selected, &panes, tick);
-        if let Some(pane) = panes.detail {
-            detail(&mut canvas, app, &nodes, selected, pane, &panes, tick);
-        } else {
-            selected_footer(
-                &mut canvas,
-                app,
-                &nodes[selected],
-                width,
-                height,
-                right,
-                true,
-            );
-        }
+        office_floor(&mut canvas, app, page, &nodes, selected, size, tick);
     }
-    let node = &nodes[selected];
-    let openable = node.row.bucket != "blocked";
-    let mode_hint = if page.office { "o tree" } else { "o office" };
-    let board_hint = if page.office { "" } else { " · b board" };
-    let wide_hint = format!(
-        "↑↓ move · {mode_hint}{board_hint} · space collapse · enter open · p processes · esc back"
+    selected_footer(
+        &mut canvas,
+        app,
+        &nodes[selected],
+        width,
+        height,
+        right,
+        app.settings.office_labels(),
     );
-    let mid_hint = format!("↑↓ move · {mode_hint} · enter open · esc back");
+    let openable = nodes[selected].row.bucket != "blocked";
     let hint = [
-        wide_hint.as_str(),
-        mid_hint.as_str(),
+        "↑↓ move · o tree · space collapse · enter open · p processes · esc back",
+        "↑↓ move · o tree · enter open · esc back",
         "enter open · esc back",
         "esc back",
     ]
@@ -431,12 +356,7 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
     .find(|hint| hint.width() <= right - 3)
     .unwrap_or_default();
     canvas.text(3, footer, right, &hint, QUIET, false);
-    let filter_row = if page.office {
-        1
-    } else {
-        panes.top.saturating_sub(1).max(1)
-    };
-    page.machines.draw(&mut canvas, filter_row, size);
+    page.machines.draw(&mut canvas, 1, size);
     canvas.frame(None)
 }
 
@@ -847,367 +767,11 @@ fn office_floor(
     }
 }
 
-fn panes((width, height): (usize, usize)) -> Panes {
-    if width >= SPLIT {
-        let list = (width - 6) / 2;
-        let x = 2 + list + 2;
-        Panes {
-            top: if height >= 24 { 4 } else { 2 },
-            list: (2, list),
-            detail: Some((x, width - 2 - x)),
-            bottom: height - 1,
-        }
-    } else {
-        Panes {
-            top: 2,
-            list: (2, width - 4),
-            detail: None,
-            bottom: height - 3,
-        }
-    }
-}
-
-/// Each node's first row below the list heading and its height: the title row, the role row and
-/// the reported question or blocker, with a blank row when there is no detail.
-fn entries(nodes: &[Node<'_>]) -> Vec<(usize, usize)> {
-    let mut at = 0;
-    nodes
-        .iter()
-        .map(|node| {
-            let rows = 2 + usize::from(node.row.detail.is_some());
-            let entry = (at, rows);
-            at += 3;
-            entry
-        })
-        .collect()
-}
-
-fn scroll(entries: &[(usize, usize)], selected: usize, viewport: usize) -> usize {
-    let (top, rows) = entries[selected];
-    (top + rows).saturating_sub(viewport).min(top)
-}
-
-/// The column of a node's state glyph: three cells further in per level, up to the depth that
-/// still leaves its title room.
-fn glyph_column(left: usize, room: usize, depth: usize) -> usize {
-    left + 3 * depth.min(room.saturating_sub(14) / 3)
-}
-
 fn alert(row: &RailRow<'_>) -> Color {
     if matches!(row.bucket, "waiting" | "failed" | "blocked") {
         WARNING
     } else {
         QUIET
-    }
-}
-
-/// The open action the detail pane offers for a node: none for the current Session or a blocked
-/// request.
-fn action(app: &App, node: &Node<'_>) -> Option<&'static str> {
-    (node.row.bucket != "blocked" && app.id.as_deref() != Some(node.row.id)).then_some(OPEN)
-}
-
-/// Draws the Session list: a `panel` sheet whose small-caps heading sits over a hairline, then
-/// one entry per node in reading order, indented by depth on `├─`/`└─` twigs and a `│` rail,
-/// with the selected entry on the raised band behind a cobalt `▌`.
-fn list(
-    canvas: &mut Canvas,
-    app: &App,
-    page: &Page,
-    nodes: &[Node<'_>],
-    selected: usize,
-    panes: &Panes,
-    tick: Option<usize>,
-) {
-    let (x, width) = panes.list;
-    let (left, right) = (x + 2, x + width - 2);
-    canvas.sheet((x, panes.top, width, panes.bottom - panes.top), ("", TEXT));
-    canvas.text(
-        left,
-        panes.top,
-        right,
-        &small_caps("sessions"),
-        LABEL,
-        false,
-    );
-    canvas.text(
-        left,
-        panes.top + 1,
-        right,
-        &"─".repeat(right - left),
-        BORDER,
-        false,
-    );
-    let top = panes.top + 2;
-    let viewport = panes.bottom.saturating_sub(top);
-    let entries = entries(nodes);
-    let scroll = scroll(&entries, selected, viewport);
-    let shown = |offset: usize| (scroll..scroll + viewport).contains(&offset);
-    let column = |index: usize| glyph_column(left, right - left, nodes[index].row.depth);
-    let (start, rows) = entries[selected];
-    for offset in start..start + rows {
-        if shown(offset) {
-            canvas.band(x, top + offset - scroll, width, SELECTED);
-            canvas.text(x, top + offset - scroll, right, "▌", INFO, false);
-        }
-    }
-    for (index, node) in nodes.iter().enumerate() {
-        let Some(parent) = node.parent else {
-            continue;
-        };
-        let rail = column(parent);
-        let siblings = &nodes[parent].children;
-        let at = siblings
-            .iter()
-            .position(|child| *child == index)
-            .unwrap_or(0);
-        let from = at
-            .checked_sub(1)
-            .map_or(entries[parent].0, |before| entries[siblings[before]].0);
-        for offset in from + 1..entries[index].0 {
-            if shown(offset) {
-                canvas.text(rail, top + offset - scroll, right, "│", BORDER, false);
-            }
-        }
-        if shown(entries[index].0) {
-            let twig = if at + 1 == siblings.len() {
-                "└─"
-            } else {
-                "├─"
-            };
-            canvas.text(
-                rail,
-                top + entries[index].0 - scroll,
-                right,
-                twig,
-                BORDER,
-                false,
-            );
-        }
-    }
-    for (index, node) in nodes.iter().enumerate() {
-        let (offset, rows) = entries[index];
-        let glyph = column(index);
-        let text = glyph + 2;
-        let (symbol, ink) = state_glyph(&node.row, tick);
-        let current = app.id.as_deref() == Some(node.row.id);
-        if shown(offset) {
-            let y = top + offset - scroll;
-            canvas.text(glyph, y, right, symbol, ink, false);
-            let word = node.row.state;
-            let room = right.saturating_sub(text);
-            let keeps = room >= word.width() + 1 + 8;
-            let end = if keeps {
-                right - word.width() - 1
-            } else {
-                right
-            };
-            let mut title = crate::terminal::safe(node.row.title);
-            if page.collapsed_rows.contains(node.row.id) {
-                title = format!("▸ {title}");
-            }
-            canvas.text(text, y, end, &truncate(&title, end - text), TEXT, current);
-            if keeps {
-                canvas.text(right - word.width(), y, right, word, ink, false);
-            }
-        }
-        if shown(offset + 1) {
-            let mut meta = node.row.role.to_owned();
-            if current {
-                meta.push_str(" · current Session");
-            }
-            for shell in app
-                .shells
-                .iter()
-                .filter(|shell| shell.owner == node.row.id && shell.status() == "running")
-            {
-                let elapsed = crate::shell::elapsed(&shell.info, app.presentation_time());
-                meta.push_str(&format!(
-                    " · $ {} {elapsed}",
-                    crate::terminal::safe(shell.command())
-                ));
-            }
-            canvas.text(
-                text,
-                top + offset + 1 - scroll,
-                right,
-                &truncate(&meta, right.saturating_sub(text)),
-                QUIET,
-                false,
-            );
-        }
-        if let Some(detail) = node.row.detail.filter(|_| rows > 2 && shown(offset + 2)) {
-            canvas.text(
-                text,
-                top + offset + 2 - scroll,
-                right,
-                &truncate(&crate::terminal::safe(detail), right.saturating_sub(text)),
-                alert(&node.row),
-                false,
-            );
-        }
-    }
-    if nodes.len() == 1 && shown(3) {
-        canvas.text(
-            left,
-            top + 3 - scroll,
-            right,
-            "No subagents, supervisors or members yet",
-            QUIET,
-            false,
-        );
-    }
-}
-
-/// Draws the selected Session's detail pane: its glyph, bold title and state word over a
-/// hairline with the open action at the right, its labelled role, state and parent, the reported
-/// question or blocker, and the Sessions beneath it.
-fn detail(
-    canvas: &mut Canvas,
-    app: &App,
-    nodes: &[Node<'_>],
-    selected: usize,
-    (x, width): (usize, usize),
-    panes: &Panes,
-    tick: Option<usize>,
-) {
-    let bottom = panes.bottom;
-    let (left, right) = (x + 2, x + width - 2);
-    canvas.sheet((x, panes.top, width, bottom - panes.top), ("", TEXT));
-    let node = &nodes[selected];
-    let (symbol, ink) = state_glyph(&node.row, tick);
-    let current = app.id.as_deref() == Some(node.row.id);
-    let tail = action(app, node).or(current.then_some("current Session"));
-    let end = tail.map_or(right, |tail| right.saturating_sub(tail.width() + 2));
-    canvas.text(left, panes.top, end, symbol, ink, false);
-    let title = crate::terminal::safe(node.row.title);
-    let word = format!("  {}", node.row.state);
-    let at = canvas.text(
-        left + 2,
-        panes.top,
-        end,
-        &truncate(&title, end.saturating_sub(left + 2 + word.width())),
-        TEXT,
-        true,
-    );
-    canvas.text(at, panes.top, end, &word, ink, false);
-    match tail {
-        Some(OPEN) => {
-            canvas.text(right - OPEN.width(), panes.top, right, OPEN, INFO, true);
-        }
-        Some(tail) => {
-            canvas.text(right - tail.width(), panes.top, right, tail, QUIET, false);
-        }
-        None => {}
-    }
-    canvas.text(
-        left,
-        panes.top + 1,
-        right,
-        &"─".repeat(right - left),
-        BORDER,
-        false,
-    );
-    let parent = node
-        .parent
-        .map(|parent| crate::terminal::safe(nodes[parent].row.title));
-    let mut at = left;
-    for (label, value) in [
-        ("role", Some(node.row.role.to_owned())),
-        ("state", Some(node.row.state.to_owned())),
-        ("parent", parent),
-    ] {
-        let Some(value) = value.filter(|value| !value.is_empty()) else {
-            continue;
-        };
-        let label = small_caps(label);
-        if at + label.width() + 2 + value.width() > right {
-            break;
-        }
-        let next = canvas.text(at, panes.top + 3, right, &label, LABEL, false);
-        at = canvas.text(next + 2, panes.top + 3, right, &value, TEXT, false) + 3;
-    }
-    let mut row = panes.top + 5;
-    if bottom >= panes.top + 16 && attention(nodes).next().is_some() {
-        canvas.text(
-            left,
-            row,
-            right,
-            &small_caps("needs attention"),
-            WARNING,
-            true,
-        );
-        for index in attention(nodes).take(4) {
-            row += 1;
-            let issue = &nodes[index].row;
-            let (mark, color) = state_glyph(issue, tick);
-            canvas.band(left, row, right - left, crate::chrome::BAND);
-            let title = crate::terminal::safe(issue.title);
-            let detail = crate::terminal::safe(issue.detail.unwrap_or(issue.state));
-            let at = canvas.text(left, row, right, &format!("{mark} "), color, true);
-            let at = canvas.text(
-                at,
-                row,
-                right,
-                &truncate(&title, (right - left) / 3),
-                TEXT,
-                true,
-            );
-            canvas.text(
-                at + 2,
-                row,
-                right,
-                &truncate(&detail, right.saturating_sub(at + 2)),
-                color,
-                false,
-            );
-        }
-        row += 2;
-    }
-    if let Some(text) = node.row.detail {
-        let label = match node.row.bucket {
-            "waiting" => "pending question",
-            "blocked" => "blocked request",
-            _ => "detail",
-        };
-        canvas.text(left, row, right, &small_caps(label), LABEL, false);
-        for line in crate::rail::words(&crate::terminal::safe(text), right - left)
-            .iter()
-            .take(4)
-        {
-            row += 1;
-            canvas.text(left, row, right, line, alert(&node.row), false);
-        }
-        row += 2;
-    }
-    if row >= bottom {
-        return;
-    }
-    canvas.text(left, row, right, &small_caps("beneath"), LABEL, false);
-    if node.children.is_empty() {
-        canvas.text(left, row + 1, right, "No Sessions beneath it", QUIET, false);
-        return;
-    }
-    for (index, child) in node.children.iter().enumerate() {
-        let y = row + 1 + index;
-        if y >= bottom {
-            break;
-        }
-        let child = &nodes[*child].row;
-        let (symbol, ink) = state_glyph(child, tick);
-        canvas.text(left, y, right, symbol, ink, false);
-        let word = child.state;
-        let end = right.saturating_sub(word.width() + 1);
-        let title = crate::terminal::safe(child.title);
-        canvas.text(
-            left + 2,
-            y,
-            end,
-            &truncate(&title, end - left - 2),
-            TEXT,
-            false,
-        );
-        canvas.text(right - word.width(), y, right, word, ink, false);
     }
 }
 
@@ -1223,118 +787,87 @@ fn hit(
     if size.0 < 24 || size.1 < 8 {
         return None;
     }
-    if page.office {
-        let (width, height) = size;
-        let rooms = office_rooms(nodes);
-        let top = 2 + floor::rows(size, nodes.len());
-        let bottom = office_bottom(height);
-        if bottom <= top || rooms.is_empty() {
-            return None;
-        }
-        if width >= SPLIT {
-            let cols = 2usize;
-            let gap = 2usize;
-            let card_w = (width.saturating_sub(4 + gap)) / cols;
-            let rows_needed = rooms.len().div_ceil(cols).max(1);
-            let card_h = ((bottom - top) / rows_needed).max(4);
-            for (idx, (bucket, members)) in rooms.iter().enumerate() {
-                let c = idx % cols;
-                let r = idx / cols;
-                let x = 2 + c * (card_w + gap);
-                let y = top + r * card_h;
-                if y >= bottom {
-                    break;
-                }
-                let h = card_h.min(bottom - y).saturating_sub(1).max(2);
-                if !(x..x + card_w).contains(&col) || !(y..y + h).contains(&row) {
-                    continue;
-                }
-                if row == y {
-                    return Some(Hit::Bucket(bucket));
-                }
-                let collapsed = page.is_collapsed(bucket);
-                if collapsed {
-                    if members.contains(&selected) && row == y + 2 && y + 2 < y + h {
-                        return Some(Hit::Entry(selected));
-                    }
-                    return Some(Hit::Bucket(bucket));
-                }
-                let cap = h.saturating_sub(1);
-                let start = if app.settings.office_follow() {
-                    members
-                        .iter()
-                        .position(|&idx| idx == selected)
-                        .map_or(0, |pos| pos.saturating_sub(cap.saturating_sub(1)))
-                } else {
-                    0
-                };
-                let offset = row.checked_sub(y + 1)?;
-                return members
-                    .iter()
-                    .skip(start)
-                    .take(cap)
-                    .nth(offset)
-                    .copied()
-                    .map(Hit::Entry);
-            }
-            return None;
-        }
-        let x = 2;
-        let w = width.saturating_sub(4);
-        if !(top..bottom).contains(&row) || !(x..x + w).contains(&col) {
-            return None;
-        }
-        let rows = office_narrow_rows(page, &rooms, selected);
-        let viewport = bottom - top;
-        let selected_row = rows
-            .iter()
-            .position(|entry| matches!(entry, OfficeRow::Member(idx) if *idx == selected))
-            .unwrap_or(0);
-        let scroll = if app.settings.office_follow() {
-            (selected_row + 1)
-                .saturating_sub(viewport)
-                .min(selected_row)
-        } else {
-            0
-        };
-        return rows
-            .iter()
-            .skip(scroll)
-            .take(viewport)
-            .nth(row - top)
-            .map(|entry| match entry {
-                OfficeRow::Header { bucket, .. } => Hit::Bucket(bucket),
-                OfficeRow::Member(node_idx) => Hit::Entry(*node_idx),
-            });
-    }
-    let panes = panes(size);
-    if let Some((x, width)) = panes.detail {
-        if panes.bottom >= panes.top + 16
-            && (x + 2..x + width - 2).contains(&col)
-            && let Some(offset) = row.checked_sub(panes.top + 6)
-            && let Some(index) = attention(nodes).take(4).nth(offset)
-        {
-            return Some(Hit::Entry(index));
-        }
-        let right = x + width - 2;
-        if row == panes.top
-            && let Some(action) = action(app, &nodes[selected])
-            && (right - action.width()..right).contains(&col)
-        {
-            return Some(Hit::Open);
-        }
-    }
-    let (x, width) = panes.list;
-    let top = panes.top + 2;
-    if !(top..panes.bottom).contains(&row) || !(x..x + width).contains(&col) {
+    let (width, height) = size;
+    let rooms = office_rooms(nodes);
+    let top = 2 + floor::rows(size, nodes.len());
+    let bottom = office_bottom(height);
+    if bottom <= top || rooms.is_empty() {
         return None;
     }
-    let entries = entries(nodes);
-    let offset = row - top + scroll(&entries, selected, panes.bottom - top);
-    entries
+    if width >= SPLIT {
+        let cols = 2usize;
+        let gap = 2usize;
+        let card_w = (width.saturating_sub(4 + gap)) / cols;
+        let rows_needed = rooms.len().div_ceil(cols).max(1);
+        let card_h = ((bottom - top) / rows_needed).max(4);
+        for (idx, (bucket, members)) in rooms.iter().enumerate() {
+            let c = idx % cols;
+            let r = idx / cols;
+            let x = 2 + c * (card_w + gap);
+            let y = top + r * card_h;
+            if y >= bottom {
+                break;
+            }
+            let h = card_h.min(bottom - y).saturating_sub(1).max(2);
+            if !(x..x + card_w).contains(&col) || !(y..y + h).contains(&row) {
+                continue;
+            }
+            if row == y {
+                return Some(Hit::Bucket(bucket));
+            }
+            let collapsed = page.is_collapsed(bucket);
+            if collapsed {
+                if members.contains(&selected) && row == y + 2 && y + 2 < y + h {
+                    return Some(Hit::Entry(selected));
+                }
+                return Some(Hit::Bucket(bucket));
+            }
+            let cap = h.saturating_sub(1);
+            let start = if app.settings.office_follow() {
+                members
+                    .iter()
+                    .position(|&idx| idx == selected)
+                    .map_or(0, |pos| pos.saturating_sub(cap.saturating_sub(1)))
+            } else {
+                0
+            };
+            let offset = row.checked_sub(y + 1)?;
+            return members
+                .iter()
+                .skip(start)
+                .take(cap)
+                .nth(offset)
+                .copied()
+                .map(Hit::Entry);
+        }
+        return None;
+    }
+    let x = 2;
+    let w = width.saturating_sub(4);
+    if !(top..bottom).contains(&row) || !(x..x + w).contains(&col) {
+        return None;
+    }
+    let rows = office_narrow_rows(page, &rooms, selected);
+    let viewport = bottom - top;
+    let selected_row = rows
         .iter()
-        .position(|(start, rows)| (*start..start + rows).contains(&offset))
-        .map(Hit::Entry)
+        .position(|entry| matches!(entry, OfficeRow::Member(idx) if *idx == selected))
+        .unwrap_or(0);
+    let scroll = if app.settings.office_follow() {
+        (selected_row + 1)
+            .saturating_sub(viewport)
+            .min(selected_row)
+    } else {
+        0
+    };
+    rows.iter()
+        .skip(scroll)
+        .take(viewport)
+        .nth(row - top)
+        .map(|entry| match entry {
+            OfficeRow::Header { bucket, .. } => Hit::Bucket(bucket),
+            OfficeRow::Member(node_idx) => Hit::Entry(*node_idx),
+        })
 }
 
 fn source(app: &App) -> Source<'_> {
@@ -1392,66 +925,6 @@ fn open(app: &App, node: &Node<'_>) -> Outcome {
     Outcome::Open(node.row.id.to_owned())
 }
 
-fn activity(canvas: &mut Canvas, nodes: &[Node<'_>], width: usize) {
-    let sessions = nodes
-        .iter()
-        .filter(|node| node.row.bucket != "blocked")
-        .count();
-    let buckets = std::iter::once("sessions").chain(SWARM_BUCKETS);
-    let columns = SWARM_BUCKETS.len() + 1;
-    let room = width - 13;
-    for (i, bucket) in buckets.enumerate() {
-        let x = 2 + room * i / columns;
-        let right = 1 + room * (i + 1) / columns;
-        let count = if i == 0 {
-            sessions
-        } else {
-            nodes
-                .iter()
-                .filter(|node| node.row.bucket == bucket)
-                .count()
-        };
-        let ink = match bucket {
-            _ if count == 0 => LABEL,
-            "sessions" => TEXT,
-            "waiting" => WARNING,
-            "failed" | "blocked" => ERROR,
-            "running" => INFO,
-            "finished" => SUCCESS,
-            _ => QUIET,
-        };
-        canvas.sheet((x, 0, right - x, 3), ("", TEXT));
-        let noun = if i == 0 && count == 1 {
-            "session"
-        } else {
-            bucket
-        };
-        canvas.text(x + 1, 1, right, &format!("{count} {noun}"), ink, count > 0);
-        let span = right - x - 2;
-        let total = if bucket == "blocked" {
-            nodes.len()
-        } else {
-            sessions
-        };
-        let filled = (span * count).div_ceil(total.max(1));
-        canvas.text(x + 1, 2, right, &"━".repeat(filled), ink, false);
-        canvas.text(
-            x + 1 + filled,
-            2,
-            right,
-            &"─".repeat(span - filled),
-            BORDER,
-            false,
-        );
-    }
-}
-
-fn attention<'a>(nodes: &'a [Node<'_>]) -> impl Iterator<Item = usize> + 'a {
-    nodes.iter().enumerate().filter_map(|(index, node)| {
-        matches!(node.row.bucket, "waiting" | "failed" | "blocked").then_some(index)
-    })
-}
-
 fn summary(nodes: &[Node<'_>], room: usize) -> String {
     let sessions = nodes
         .iter()
@@ -1502,15 +975,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_count_tiles_leave_room_for_the_back_link() {
+    fn the_team_heading_leaves_room_for_the_back_link() {
         let frame = render(&app_with_board(), &Page::open(false, None), (140, 36), 0);
-        for line in &frame.lines[..3] {
-            assert!(
-                line.text.chars().skip(129).all(char::is_whitespace),
-                "{}",
-                line.text
-            );
-        }
+        assert!(
+            frame.lines[0]
+                .text
+                .chars()
+                .skip(129)
+                .all(char::is_whitespace)
+        );
     }
 
     fn app_with_board() -> App {
@@ -1555,25 +1028,406 @@ mod tests {
         app
     }
 
+    fn live_team() -> App {
+        let mut app = app_with_board();
+        app.fresh = true;
+        app.id = Some("api".into());
+        app.transcript.info = json!({"id":"api","projectID":"repo-a","projectName":"Checkout"});
+        app.list = vec![
+            json!({"id":"lead","projectID":"repo-a","projectName":"Checkout"}),
+            json!({"id":"docs","projectID":"repo-b","projectName":"Handbook"}),
+        ];
+        let mut swarm = RailSwarm::new("proj-1".into(), "lead".into(), "api".into());
+        swarm.dirty = false;
+        swarm.settle(Ok(json!({"groupID":"proj-1","nodes":[
+            {"sessionID":"lead","title":"Release master","role":"master","state":"idle","model":{"providerID":"team","id":"lead-model"}},
+            {"sessionID":"api","title":"API worker","parentSessionID":"lead","role":"member","state":"running","model":{"providerID":"api","id":"worker-model"}},
+            {"sessionID":"review","title":"Review the API handler","parentSessionID":"api","role":"subagent","state":"running","agentID":"Atlas","model":{"providerID":"fixture","id":"scripted","variant":"high"}},
+            {"sessionID":"docs","title":"Docs writer","parentSessionID":"lead","role":"member","state":"idle"}
+        ]})));
+        app.rail_swarm = Some(swarm);
+        app.composer.page = Some(crate::composer::Page::listing(
+            "api",
+            vec![
+                json!({"sessionID":"review","parentID":"api","state":"running","time":{"created":1000}}),
+            ],
+        ));
+        app.shell_coverage = crate::shell::Coverage::Complete;
+        app.shells = [
+            ("sh-watch", "api", "watch --release"),
+            ("sh-test", "review", "cargo test --workspace"),
+            ("sh-wrong", "foreign", "unrelated output"),
+        ]
+        .into_iter()
+        .map(|(id, owner, command)| crate::shell::Shell {
+            id: id.into(),
+            owner: owner.into(),
+            session: owner.into(),
+            label: owner.into(),
+            location: None,
+            info: json!({"command":command,"status":"running","time":{"started":3000}}),
+        })
+        .collect();
+        app
+    }
+
+    fn team_text(app: &App, page: &Page, size: (usize, usize)) -> String {
+        let frame = render(app, page, size, 26000);
+        assert_eq!(frame.lines.len(), size.1);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .all(|line| crate::terminal::cell_width(&line.text) <= size.0)
+        );
+        frame
+            .lines
+            .iter()
+            .map(|line| line.text.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
-    fn a_team_row_names_the_shells_its_session_is_running() {
+    fn team_card_links_each_live_shell_to_its_owner_and_exposes_only_targeted_controls() {
+        let app = live_team();
+        let page = Page::open(false, Some("api".into()));
+        for size in [(140, 36), (110, 36), (80, 32)] {
+            let shown = team_text(&app, &page, size);
+            for fact in [
+                "All projects",
+                "All machines",
+                "Team lead",
+                "4 sessions",
+                "1 active subagent",
+                "2 shells",
+                "team/lead-model",
+                "api/worker-model",
+                "fixture/scripted",
+                "high",
+                "Atlas",
+                "25s",
+                "23s",
+                "current Session",
+                "model unknown",
+            ] {
+                assert!(shown.contains(fact), "{fact}: {shown}");
+            }
+            assert_eq!(shown.matches("This machine").count(), 6, "{shown}");
+            assert!(
+                !shown.contains(&small_caps("beneath")) && !shown.contains("unrelated output"),
+                "{shown}"
+            );
+            let lines = shown.lines().collect::<Vec<_>>();
+            let at = |text: &str| {
+                lines
+                    .iter()
+                    .position(|line| line.contains(text))
+                    .unwrap_or_else(|| panic!("missing {text}: {shown}"))
+            };
+            let review = at("Review the API handler");
+            let command = at("cargo test --workspace");
+            let watch = at("watch --release");
+            assert!(
+                at("API worker") < review
+                    && review < command
+                    && command < watch
+                    && watch < at("Docs writer"),
+                "{shown}"
+            );
+            for row in [review, command, watch] {
+                assert!(
+                    lines[row].contains("Stop") && lines[row].contains("running"),
+                    "{shown}"
+                );
+                assert!(
+                    lines[row].contains("└─") || lines[row].contains("├─"),
+                    "{shown}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_team_names_the_connected_machine_and_excludes_unidentified_processes() {
+        let mut app = live_team();
+        app.remote_runtime = true;
+        app.shells[0].id.clear();
+        let mut page = Page::open(false, Some("api".into()));
+        let size = (110, 32);
+        page.key(&app, &Key::Char('m'), size);
+        let menu = team_text(&app, &page, size);
+        assert!(
+            menu.contains("Connected machine") && !menu.contains("This machine"),
+            "{menu}"
+        );
+        page.key(&app, &Key::Down, size);
+        page.key(&app, &Key::Enter, size);
+        let text = team_text(&app, &page, size);
+        assert!(
+            text.contains("m Connected machine") && !text.contains("This machine"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 shell") && !text.contains("watch --release"),
+            "{text}"
+        );
+        assert!(text.contains("cargo test --workspace"), "{text}");
+    }
+
+    #[test]
+    fn team_navigation_keeps_session_order_and_never_opens_a_reassigned_shell() {
+        let mut app = live_team();
+        let mut page = Page::open(false, Some("api".into()));
+        let size = (140, 36);
+        page.key(&app, &Key::Down, size);
+        assert!(matches!(page.key(&app, &Key::Enter, size), Outcome::Open(id) if id == "review"));
+        page.key(&app, &Key::Down, size);
+        assert!(
+            matches!(page.key(&app, &Key::Enter, (48, 18)), Outcome::Output(id) if id == "sh-test")
+        );
+        page.key(&app, &Key::Left, size);
+        assert!(matches!(page.key(&app, &Key::Enter, size), Outcome::Open(id) if id == "review"));
+        page.key(&app, &Key::Right, size);
+        app.shells.reverse();
+        assert!(
+            matches!(page.key(&app, &Key::Enter, size), Outcome::Output(id) if id == "sh-test")
+        );
+        app.shells
+            .iter_mut()
+            .find(|shell| shell.id == "sh-test")
+            .unwrap()
+            .owner = "api".into();
+        assert!(matches!(page.key(&app, &Key::Enter, size), Outcome::None));
+        assert!(matches!(
+            page.key(&app, &Key::Char('x'), size),
+            Outcome::None
+        ));
+    }
+
+    #[test]
+    fn stop_and_output_target_the_exact_active_row_by_key_or_click() {
+        use crate::operations::Kind;
+        let mut app = live_team();
+        let mut page = Page::open(false, Some("api".into()));
+        for size in [(140, 36), (80, 24)] {
+            page.key(&app, &Key::Home, size);
+            assert!(matches!(
+                page.key(&app, &Key::Char('x'), size),
+                Outcome::None
+            ));
+            page.key(&app, &Key::Down, size);
+            page.key(&app, &Key::Down, size);
+            assert!(matches!(page.key(&app, &Key::Char('x'), size),
+                Outcome::Stop(Kind::Agent, id, parent) if id == "review" && parent == "api"));
+            let text = team_text(&app, &page, size);
+            let (row, line) = text
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.contains("cargo test --workspace"))
+                .unwrap();
+            let col = crate::terminal::cell_width(&line[..line.find("Stop").unwrap()]);
+            assert!(matches!(page.key(&app, &Key::Click { row, col }, size),
+                Outcome::Stop(Kind::Shell, id, owner) if id == "sh-test" && owner == "review"));
+            app.fresh = false;
+            assert!(matches!(
+                page.key(&app, &Key::Char('x'), size),
+                Outcome::None
+            ));
+            app.fresh = true;
+        }
+    }
+
+    #[test]
+    fn attention_reveals_folded_questions_and_controls_ignore_stale_ownership() {
+        let mut app = live_team();
+        let mut page = Page::open(false, Some("api".into()));
+        let size = (110, 32);
+        app.rail_swarm.as_mut().unwrap().data["nodes"][2]["state"] = json!("waiting");
+        app.rail_swarm.as_mut().unwrap().data["nodes"][2]["detail"] = json!("Approve the change?");
+        page.key(&app, &Key::Char(' '), size);
+        assert!(!team_text(&app, &page, size).contains("Approve the change?"));
+        page.key(&app, &Key::Tab, size);
+        assert_eq!(page.selected_id(), Some("review"));
+        let text = team_text(&app, &page, size);
+        assert!(text.contains("Approve the change?"), "{text}");
+        let (row, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("Atlas"))
+            .unwrap();
+        let col = crate::terminal::cell_width(&line[..line.find("Stop").unwrap()]);
+        let mut restored = Page::open(false, Some("review".into()));
+        assert!(team_text(&app, &restored, size).contains("Approve the change?"));
+        app.rail_swarm.as_mut().unwrap().data["nodes"][2]["parentSessionID"] = json!("docs");
+        assert!(matches!(
+            restored.key(&app, &Key::Char('x'), size),
+            Outcome::None
+        ));
+        assert!(matches!(
+            page.key(&app, &Key::Click { row, col }, size),
+            Outcome::None
+        ));
+        assert!(matches!(
+            page.key(&app, &Key::Char('x'), size),
+            Outcome::None
+        ));
+        app.fresh = false;
+        assert!(!team_text(&app, &page, size).contains("Stop"));
+    }
+
+    #[test]
+    fn a_filter_click_selects_the_displayed_project_and_preserves_the_draft() {
+        let mut app = live_team();
+        app.draft.insert("keep my draft");
+        let mut page = Page::open(false, Some("api".into()));
+        let size = (80, 24);
+        let click = |page: &mut Page, label: &str| {
+            let text = team_text(&app, page, size);
+            let (row, line) = text
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line.contains(label))
+                .min_by_key(|(row, _)| row.abs_diff(size.1 / 2))
+                .unwrap_or_else(|| panic!("{text}"));
+            let col = crate::terminal::cell_width(&line[..line.find(label).unwrap()]);
+            assert!(matches!(
+                page.key(&app, &Key::Click { row, col }, size),
+                Outcome::None
+            ));
+        };
+        click(&mut page, "All projects");
+        click(&mut page, "Handbook");
+        assert!(matches!(page.key(&app, &Key::Enter, size), Outcome::Open(id) if id == "docs"));
+        click(&mut page, "All machines");
+        click(&mut page, "This machine");
+        assert!(team_text(&app, &page, size).contains("m This machine"));
+        assert!(matches!(page.key(&app, &Key::Escape, size), Outcome::Close));
+        assert_eq!(app.draft.text(), "keep my draft");
+    }
+
+    #[test]
+    fn the_team_card_retains_counts_while_folding_commands_and_skips_other_families() {
+        let mut app = live_team();
+        let mut page = Page::open(false, Some("api".into()));
+        let size = (140, 36);
+        page.key(&app, &Key::Char(' '), size);
+        let folded = team_text(&app, &page, size);
+        assert!(
+            folded.contains("▸ API worker")
+                && folded.contains("1 active subagent")
+                && folded.contains("2 shells"),
+            "{folded}"
+        );
+        assert!(
+            !folded.contains("Review the API handler")
+                && !folded.contains("cargo test")
+                && !folded.contains("watch --release")
+        );
+        page.key(&app, &Key::Char(' '), size);
+        app.shells[1].info["status"] = json!("exited");
+        let current = team_text(&app, &page, size);
+        assert!(
+            current.contains("1 shell")
+                && !current.contains("1 shells")
+                && current.contains("watch --release")
+                && !current.contains("cargo test"),
+            "{current}"
+        );
+        app.shell_coverage = crate::shell::Coverage::Partial;
+        assert!(team_text(&app, &page, size).contains("1+ shells"));
+    }
+
+    #[test]
+    fn project_choice_keeps_ancestors_and_escape_dismisses_only_the_menu() {
+        let app = live_team();
+        let mut page = Page::open(false, Some("api".into()));
+        let size = (110, 34);
+        page.key(&app, &Key::Char('f'), size);
+        let menu = team_text(&app, &page, size);
+        assert!(
+            menu.contains("Checkout") && menu.contains("Handbook"),
+            "{menu}"
+        );
+        page.key(&app, &Key::End, size);
+        assert!(matches!(page.key(&app, &Key::Escape, size), Outcome::None));
+        assert_eq!(page.selected_id(), Some("api"));
+        page.key(&app, &Key::Char('f'), size);
+        page.key(&app, &Key::End, size);
+        page.key(&app, &Key::Enter, size);
+        let filtered = team_text(&app, &page, size);
+        assert!(
+            filtered.contains("Release master")
+                && filtered.contains("Docs writer")
+                && !filtered.contains("API worker")
+                && !filtered.contains("watch --release"),
+            "{filtered}"
+        );
+        page.key(&app, &Key::Home, size);
+        assert!(matches!(page.key(&app, &Key::Enter, size), Outcome::Open(id) if id == "docs"));
+        page.key(&app, &Key::Char('f'), size);
+        page.key(&app, &Key::Home, size);
+        page.key(&app, &Key::Enter, size);
+        assert!(team_text(&app, &page, size).contains("watch --release"));
+        for narrow in [(24, 8), (36, 14), (59, 18), (80, 22)] {
+            page.key(&app, &Key::End, narrow);
+            let text = team_text(&app, &page, narrow);
+            assert!(text.contains("Docs") && text.contains("esc back"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_long_running_command_wraps_without_cutting_its_end_or_moving_the_next_hit() {
         let mut app = app_with_board();
         app.shells = vec![crate::shell::Shell {
             id: "sh_one".into(),
-            owner: "ses-worker".into(),
-            session: "Release plan".into(),
-            label: "Builder".into(),
+            owner: "ses-master".into(),
+            session: "Master".into(),
+            label: "Master".into(),
             location: None,
-            info: json!({"command":"cargo test","status":"running"}),
+            info: json!({"command":"cargo test --locked --package widget --features imagery --test workspace_navigation --no-fail-fast -- --exact verify-final-case","status":"running"}),
         }];
-        let frame = render(&app, &Page::open(false, None), (120, 30), 0);
-        let text = frame
-            .lines
-            .iter()
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("worker · $ cargo test"), "{text}");
+        for size in [(80, 24), (140, 42)] {
+            let mut page = Page::open(false, None);
+            let frame = render(&app, &page, size, 0);
+            let shown = frame
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                shown.contains("current Session") && shown.contains("verify-final-case"),
+                "{shown}"
+            );
+            let row = frame
+                .lines
+                .iter()
+                .position(|l| {
+                    l.text.contains("Builder") && (l.text.contains("└─") || l.text.contains("├─"))
+                })
+                .unwrap();
+            let (tail, command) = frame
+                .lines
+                .iter()
+                .enumerate()
+                .find(|(_, line)| line.text.contains("verify-final-case"))
+                .unwrap();
+            assert!(!command.text.contains("cargo test"));
+            let end = crate::terminal::cell_width(
+                &command.text[..command.text.find("verify-final-case").unwrap()],
+            );
+            let click = Key::Click {
+                row: tail,
+                col: end,
+            };
+            assert!(matches!(page.key(&app, &click, size), Outcome::None));
+            assert!(matches!(page.key(&app, &click, size), Outcome::Output(id) if id == "sh_one"));
+            let line = &frame.lines[row].text;
+            let col = crate::terminal::cell_width(&line[..line.find("Builder").unwrap()]);
+            page.key(&app, &Key::Click { row, col }, size);
+            assert_eq!(page.selected_id(), Some("ses-worker"));
+        }
     }
 
     #[test]
@@ -1591,7 +1445,7 @@ mod tests {
             };
             page.key(&app, &Key::Down, size);
             let before = page.selected_id().map(str::to_owned);
-            assert!(text(&page).contains("m Machine: All machines · this project"));
+            assert!(text(&page).contains("All machines"));
             page.key(&app, &Key::Char('m'), size);
             assert!(text(&page).contains("Only the connected runtime is known."));
             assert!(matches!(page.key(&app, &Key::Escape, size), Outcome::None));
@@ -1599,10 +1453,7 @@ mod tests {
             page.key(&app, &Key::Down, size);
             page.key(&app, &Key::Enter, size);
             let filtered = text(&page);
-            assert!(
-                filtered.contains("m Machine: This machine · this project"),
-                "{filtered}"
-            );
+            assert!(filtered.contains("m This machine"), "{filtered}");
             assert!(filtered.contains("Builder") && filtered.contains("Verifier"));
             assert_eq!(page.selected_id().map(str::to_owned), before);
             assert!(matches!(page.key(&app, &Key::Escape, size), Outcome::Close));

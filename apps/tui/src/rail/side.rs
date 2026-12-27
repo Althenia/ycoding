@@ -161,13 +161,39 @@ fn fitted(builder: &mut Builder, label: &str, value: &str, ink: crate::style::Co
     builder.row(&label, value, ink);
 }
 
+const REMOVE: &str = "Remove";
+
+pub(crate) fn remove_column(cols: usize) -> Option<std::ops::Range<usize>> {
+    let end = cols.saturating_sub(3);
+    (end >= REMOVE.len() + 7).then(|| end - REMOVE.len()..end)
+}
+
+pub(crate) fn header_controls(
+    cols: usize,
+) -> impl Iterator<Item = (usize, &'static str, super::Panel)> {
+    [
+        (10, "▦", super::Panel::Menu),
+        (4, "×", super::Panel::Evidence),
+    ]
+    .into_iter()
+    .filter_map(move |(offset, label, target)| {
+        cols.checked_sub(offset)
+            .filter(|col| *col > 10)
+            .map(|col| (col, label, target))
+    })
+}
+
 fn sessions(builder: &mut Builder, app: &App) {
     link(builder, "Session library", Command::Sessions);
     link(builder, "+ New session", Command::New);
     builder.blank();
-    let found = crate::switcher::sessions(app, "");
+    let found = crate::switcher::side_sessions(app);
     if found.is_empty() {
-        line(builder, "No sessions found", SUBDUED, false);
+        match &app.session_list_error {
+            Some(reason) => line(builder, reason, WARNING, false),
+            None if !app.sessions_loaded => line(builder, "Loading sessions…", SUBDUED, false),
+            None => line(builder, "No sessions found", SUBDUED, false),
+        }
     }
     for (item, _) in found {
         let id = field(item, "id");
@@ -177,17 +203,41 @@ fn sessions(builder: &mut Builder, app: &App) {
                 .push((builder.rows.len(), Target::Child(id.to_owned())));
         }
         let current = id == app.id.as_deref();
-        line(
-            builder,
-            crate::switcher::title(item),
-            if current { SUCCESS } else { TEXT },
-            current,
-        );
+        let ink = if current { SUCCESS } else { TEXT };
+        let title = crate::switcher::title(item);
+        if let Some(column) = remove_column(builder.cols) {
+            let mut row = Canvas::new(builder.cols);
+            if current {
+                for (style, _) in row.cells.iter_mut().take(column.start - 1).skip(1) {
+                    style.background_color = Some(chrome::RAISED);
+                }
+                row.put(1, "▌", chrome::ACTIVE, false);
+            }
+            let start = if column.start >= 12 {
+                row.put(3, "□", ink, false);
+                5
+            } else {
+                3
+            };
+            row.put(
+                start,
+                &terminal::trim_cells(
+                    &terminal::safe(title),
+                    column.start.saturating_sub(start + 1),
+                ),
+                ink,
+                current,
+            );
+            row.put(column.start, REMOVE, SUBDUED, false);
+            builder.rows.push(row);
+        } else {
+            line(builder, title, ink, current);
+        }
     }
     builder.blank();
     link(builder, "Meetings", Command::Meetings);
     match app.side_meetings.as_ref().and_then(|read| read.1.as_ref()) {
-        None => line(builder, "Recorded meetings not read", SUBDUED, false),
+        None => line(builder, "Loading meetings…", SUBDUED, false),
         Some(Err(message)) => line(builder, message, WARNING, false),
         Some(Ok(rows)) if rows.is_empty() => {
             line(builder, "No meetings recorded here yet", SUBDUED, false)
@@ -214,30 +264,69 @@ fn activity(builder: &mut Builder, app: &App) {
     link(builder, "Side chats", Command::Btw);
     builder.blank();
     line(builder, "RECENT ACTIVITY", INFO, true);
-    let prompts = app
-        .transcript
-        .messages
+    let messages = &app.transcript.messages;
+    let start = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, message)| message["type"] == "user")
+        .nth(5)
+        .map_or(0, |(index, _)| index);
+    let recent = crate::sheet::units(&crate::sheet::Input {
+        messages: &messages[start..],
+        tasks: &[],
+        changes: &[],
+        gates: Vec::new(),
+        session: app.id.as_deref().unwrap_or_default(),
+        running: app.transcript.running && !app.transcript.away(),
+        older: false,
+    });
+    let mut units = recent
         .iter()
         .rev()
-        .filter(|message| field(message, "type") == Some("user"))
-        .take(6)
-        .collect::<Vec<_>>();
-    if prompts.is_empty() {
+        .filter(|unit| unit.title.is_some())
+        .peekable();
+    if units.peek().is_none() {
         line(builder, "No activity yet", SUBDUED, false);
     }
-    for message in prompts {
-        builder.blank();
-        let at = message["time"]["created"]
-            .as_i64()
+    let room = width(builder).saturating_sub(2);
+    while let Some(unit) = units.next() {
+        let at = unit
+            .started
+            .and_then(|ms| i64::try_from(ms).ok())
             .map(|ms| crate::fork::clock(ms, crate::fork::local_offset(ms)));
-        line(
-            builder,
-            at.as_deref().unwrap_or(NOT_REPORTED),
-            SUBDUED,
+        let mut header = Canvas::new(builder.cols);
+        header.put(
+            3,
+            "●",
+            if unit.reason.is_some() {
+                WARNING
+            } else {
+                SUCCESS
+            },
             false,
         );
-        let text = field(message, "text").unwrap_or_default();
-        line(builder, text.lines().next().unwrap_or_default(), TEXT, true);
+        header.put(5, at.as_deref().unwrap_or(NOT_REPORTED), SUBDUED, false);
+        builder.rows.push(header);
+        let mut event = |text: &str, color, bold| {
+            let mut row = Canvas::new(builder.cols);
+            if units.peek().is_some() {
+                row.put(3, "│", chrome::BORDER, false);
+            }
+            row.put(5, text, color, bold);
+            builder.rows.push(row);
+        };
+        let title = unit.title.as_deref().unwrap_or_default();
+        let preview = terminal::trim_cells(title, room * 4);
+        let parts = terminal::wrap_words(&preview, room);
+        for (index, part) in parts.iter().take(4).enumerate() {
+            if index == 3 && parts.len() > 4 {
+                event(&terminal::trim_cells(&format!("{part}…"), room), TEXT, true);
+            } else {
+                event(part, TEXT, true);
+            }
+        }
+        event(&terminal::trim_cells(unit.preview(), room), SUBDUED, false);
     }
     builder.blank();
     line(builder, "BACKGROUND TASKS", INFO, true);
@@ -278,8 +367,7 @@ fn running(builder: &mut Builder, app: &App) {
 }
 
 pub(crate) enum Summary {
-    Sky(String, usize),
-    Landscape(String),
+    Work(&'static str, crate::style::Color, String),
     Title(String),
     Text(String),
     Heading(String),
@@ -287,7 +375,14 @@ pub(crate) enum Summary {
     Links,
 }
 
+pub(crate) fn has_running_work(app: &App) -> bool {
+    app.subagents > 0
+        || crate::composer::running(app) > 0
+        || subagent_page(app).is_some_and(|page| page.tasks.iter().any(live))
+}
+
 pub(crate) fn live_summary(app: &App, width: usize) -> Vec<Summary> {
+    let roster = crate::composer::visible(app) == Some(crate::composer::Tab::Subagents);
     let now = app.presentation_time();
     let tasks = subagent_page(app)
         .map_or(&[][..], |page| page.tasks.as_slice())
@@ -300,10 +395,11 @@ pub(crate) fn live_summary(app: &App, width: usize) -> Vec<Summary> {
         .filter(|shell| shell.status() == "running")
         .collect::<Vec<_>>();
     let subagents = tasks.len().max(app.subagents);
-    if subagents + shells.len() == 0 {
+    if shells.is_empty() && (roster || subagents == 0) {
         return Vec::new();
     }
     let row = |label: &str, value: &str| {
+        let width = width.saturating_sub(3);
         let value = crate::terminal::safe(value);
         let used = crate::terminal::cell_width(&value);
         let label = crate::terminal::trim_cells(
@@ -314,10 +410,7 @@ pub(crate) fn live_summary(app: &App, width: usize) -> Vec<Summary> {
         format!("{label}{}{value}", " ".repeat(gap))
     };
     let title = field(&app.transcript.info, "title").unwrap_or_default();
-    let (stars, sun) = sky(width);
     let mut lines = vec![
-        Summary::Sky(stars, sun),
-        Summary::Landscape(landscape(width)),
         Summary::Title(format!("YCODING / {}", crate::terminal::safe(title))),
         Summary::Text(format!(
             "{} · {} · {}",
@@ -330,7 +423,7 @@ pub(crate) fn live_summary(app: &App, width: usize) -> Vec<Summary> {
         )),
         Summary::Links,
     ];
-    if !tasks.is_empty() {
+    if !roster && !tasks.is_empty() {
         lines.push(Summary::Heading(row(
             &format!("SUBAGENTS {}", tasks.len()),
             "ELAPSED",
@@ -340,7 +433,12 @@ pub(crate) fn live_summary(app: &App, width: usize) -> Vec<Summary> {
             let name = field(task, "description").unwrap_or(child);
             let owner = field(task, "agent").filter(|value| !value.is_empty());
             let title = owner.map_or_else(|| name.to_owned(), |agent| format!("{agent} · {name}"));
-            lines.push(Summary::Text(row(&title, &age(task, now))));
+            lines.push(Summary::Work(
+                "▙▟",
+                crate::ink::hue_of(app, child),
+                row(&title, &age(task, now)),
+            ));
+            lines.push(Summary::Detail(place(app, child, None)));
         }
     }
     if !shells.is_empty() {
@@ -349,17 +447,62 @@ pub(crate) fn live_summary(app: &App, width: usize) -> Vec<Summary> {
             "ELAPSED",
         )));
         for shell in shells {
-            lines.push(Summary::Text(row(
-                shell.command(),
-                &crate::shell::elapsed(&shell.info, now),
+            lines.push(Summary::Work(
+                ">_",
+                crate::ink::hue_of(app, &shell.owner),
+                row(shell.command(), &crate::shell::elapsed(&shell.info, now)),
+            ));
+            lines.push(Summary::Detail(format!(
+                "{} / {}",
+                place(app, &shell.owner, Some(shell)),
+                terminal::safe(&shell.label)
             )));
-            lines.push(Summary::Detail(crate::terminal::safe(&shell.label)));
         }
     }
     lines
 }
 
-fn sky(width: usize) -> (String, usize) {
+fn place(app: &App, owner: &str, shell: Option<&crate::shell::Shell>) -> String {
+    let shell = shell.or_else(|| {
+        app.shells
+            .iter()
+            .find(|entry| entry.owner == owner && entry.status() == "running")
+    });
+    let directory = shell
+        .and_then(|shell| {
+            field(&shell.info, "cwd").or_else(|| {
+                shell
+                    .location
+                    .as_ref()
+                    .map(|location| location.directory.as_str())
+            })
+        })
+        .or_else(|| {
+            if app.id.as_deref() == Some(owner) {
+                return Some(app.session_directory());
+            }
+            app.list
+                .iter()
+                .find(|row| field(row, "id") == Some(owner))
+                .and_then(|row| field(&row["location"], "directory"))
+        });
+    let leaf = directory
+        .and_then(|path| {
+            path.trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+        })
+        .filter(|leaf| !leaf.is_empty())
+        .unwrap_or(NOT_REPORTED);
+    let machine = if app.remote_runtime {
+        "Remote machine"
+    } else {
+        "This machine"
+    };
+    format!("{} / {machine}", terminal::safe(leaf))
+}
+
+pub(crate) fn sky(width: usize) -> (String, usize) {
     let sun = width * 4 / 5;
     let stars = "  ✦       ·     ✧          ·   "
         .chars()
@@ -371,7 +514,7 @@ fn sky(width: usize) -> (String, usize) {
     (stars, sun)
 }
 
-fn landscape(width: usize) -> String {
+pub(crate) fn landscape(width: usize) -> String {
     "▁▁▂▃▂▁▁▃▅▆▅▃▂▁▂▂▁▃▄▃▂▁▁"
         .chars()
         .cycle()
@@ -386,8 +529,24 @@ fn live(task: &Value) -> bool {
     )
 }
 
+fn timed(builder: &mut Builder, title: &str, elapsed: &str, color: crate::style::Color) {
+    let end = builder.cols.saturating_sub(3);
+    let room = width(builder);
+    let text = terminal::safe(title);
+    let right = terminal::cell_width(elapsed);
+    let lines = crate::projects::wrap(&text, room.saturating_sub(right + 1).max(2));
+    for (index, part) in lines.iter().enumerate() {
+        let mut row = Canvas::new(builder.cols);
+        row.put(3, part, color, false);
+        if index == 0 {
+            row.put(end.saturating_sub(right), elapsed, SUBDUED, false);
+        }
+        builder.rows.push(row);
+    }
+}
+
 fn tasks(builder: &mut Builder, app: &App) {
-    let now = crate::session::epoch_millis();
+    let now = app.presentation_time();
     let tasks = subagent_page(app).map_or(&[][..], |page| page.tasks.as_slice());
     fitted(
         builder,
@@ -397,25 +556,28 @@ fn tasks(builder: &mut Builder, app: &App) {
     );
     for task in tasks {
         let child = field(task, "sessionID").unwrap_or_default();
-        if !child.is_empty() {
-            builder
-                .targets
-                .push((builder.rows.len(), Target::Child(child.to_owned())));
-        }
-        fitted(
+        let start = builder.rows.len();
+        let agent = field(task, "agent").unwrap_or("Agent");
+        let name = field(task, "description").unwrap_or(child);
+        timed(
             builder,
-            field(task, "description").unwrap_or(child),
+            &format!("▙▟ {agent} · {name}"),
             &age(task, now),
             TEXT,
         );
         let state = field(task, "state").unwrap_or(NOT_REPORTED);
-        line(builder, state, SUBDUED, false);
+        builder.text(
+            &format!("{} · {}", terminal::safe(state), place(app, child, None)),
+            SUBDUED,
+            false,
+            width(builder),
+        );
+        if !child.is_empty() {
+            builder
+                .targets
+                .extend((start..builder.rows.len()).map(|n| (n, Target::Child(child.to_owned()))));
+        }
     }
-    let running = app
-        .shells
-        .iter()
-        .filter(|shell| shell.status() == "running")
-        .collect::<Vec<_>>();
     builder.blank();
     fitted(
         builder,
@@ -423,15 +585,24 @@ fn tasks(builder: &mut Builder, app: &App) {
         "ELAPSED",
         INFO,
     );
-    for shell in running {
+    for shell in app
+        .shells
+        .iter()
+        .filter(|shell| shell.status() == "running")
+    {
         let command = field(&shell.info, "command").unwrap_or(&shell.id);
-        fitted(
+        timed(
             builder,
-            command,
+            &format!(">_ {command}"),
             &crate::shell::elapsed(&shell.info, now),
             TEXT,
         );
-        line(builder, &shell.label, SUBDUED, false);
+        let label = format!(
+            "{} / {}",
+            place(app, &shell.owner, Some(shell)),
+            terminal::safe(&shell.label)
+        );
+        builder.text(&label, SUBDUED, false, width(builder));
     }
 }
 
@@ -579,7 +750,8 @@ mod tests {
         let text = super::live_summary(&app, 60)
             .into_iter()
             .filter_map(|line| match line {
-                super::Summary::Text(text)
+                super::Summary::Work(_, _, text)
+                | super::Summary::Text(text)
                 | super::Summary::Heading(text)
                 | super::Summary::Detail(text) => Some(text),
                 _ => None,

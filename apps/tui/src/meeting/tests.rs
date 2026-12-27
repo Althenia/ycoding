@@ -131,8 +131,17 @@ fn captured(phase: &str, revision: u64) -> Value {
     snap
 }
 
+fn offer(phase: &str, state: &str, revision: u64) -> Value {
+    let mut value = room(phase, revision);
+    value["capture_state"] = json!(state);
+    value["source"] = json!("meet-tab");
+    value["include_mic"] = json!(false);
+    value["speaking_enabled"] = json!(false);
+    value
+}
+
 #[test]
-fn start_starts_capture_without_consent_or_setup_form_and_preserves_draft() {
+fn start_requests_local_consent_once_without_a_link_and_preserves_draft() {
     let mut app = idle();
     assert!(due(&mut app, Instant::now()).is_none());
     let text = frame(&app);
@@ -141,16 +150,260 @@ fn start_starts_capture_without_consent_or_setup_form_and_preserves_draft() {
     assert!(!text.contains("Join Google Meet"), "{text}");
     press(&mut app, Item::Start);
     let job = take(&mut app, "meeting.start");
+    app.press(Key::Enter, SIZE);
+    assert!(due(&mut app, Instant::now()).is_none());
     let id = job.call.request["request_id"].clone();
-    assert_eq!(job.call.request, json!({"request_id":id,"query":{}}));
     assert_eq!(
-        reply(&mut app, job, room("waiting", 2)).as_deref(),
+        job.call.request,
+        json!({"request_id":id,"query":{},"capture_source":"meet-tab","include_mic":false})
+    );
+    assert_eq!(
+        reply(&mut app, job, offer("ready", "pending", 2)).as_deref(),
         Some("ses_room")
     );
+    assert!(!app.meeting.has_audio());
+    assert!(refresh_at(&app).is_some());
+    assert!(frame(&app).contains("Waiting for local consent"));
     app.press(Key::Escape, SIZE);
     let text = frame(&app);
-    assert!(text.contains("Private · /meetings · waiting"), "{text}");
+    assert!(text.contains("Waiting for local consent"), "{text}");
+    assert!(!text.contains("Meeting: live"), "{text}");
     assert_eq!(app.draft.text(), "private code review");
+}
+
+#[test]
+fn linkless_start_sends_the_selected_source_and_mic_and_never_replaces_a_ready_room() {
+    let mut app = idle();
+    press(&mut app, Item::Source);
+    press(&mut app, Item::Mic);
+    assert!(frame(&app).contains("System audio"));
+    press(&mut app, Item::Start);
+    let start = take(&mut app, "meeting.start");
+    assert_eq!(start.call.request["capture_source"], "system-audio");
+    assert_eq!(start.call.request["include_mic"], true);
+    assert!(start.call.request.get("meet").is_none());
+    let mut denied = offer("ready", "denied", 1);
+    denied["source"] = json!("system-audio");
+    denied["include_mic"] = json!(true);
+    reply(&mut app, start, denied);
+    let text = frame(&app);
+    assert!(
+        text.contains("Permission denied") && text.contains("Retry"),
+        "{text}"
+    );
+    assert!(!presentation::items(&app.meeting).contains(&Item::Start));
+    assert!(due(&mut app, Instant::now()).is_none());
+    press(&mut app, Item::Pause);
+    let retry = take(&mut app, "meeting.control");
+    assert_eq!(
+        retry.call.request,
+        json!({"query":{},"meeting_id":"meet_1","request_id":retry.call.request["request_id"],"action":"retry"})
+    );
+    let mut unavailable = offer("ready", "unavailable", 2);
+    unavailable["source"] = json!("system-audio");
+    unavailable["include_mic"] = json!(true);
+    reply(&mut app, retry, unavailable);
+    assert!(frame(&app).contains("Source unavailable"));
+    press(&mut app, Item::Source);
+    let switch = take(&mut app, "meeting.control");
+    assert_eq!(
+        switch.call.request,
+        json!({"query":{},"meeting_id":"meet_1","request_id":switch.call.request["request_id"],"action":"capture","capture_source":"meet-tab","include_mic":true})
+    );
+    let mut pending = offer("ready", "pending", 3);
+    pending["include_mic"] = json!(true);
+    assert!(reply(&mut app, switch, pending).is_none());
+    assert_eq!(app.meeting.id(), Some("meet_1"));
+    assert_eq!(app.meeting.room["session_id"], "ses_room");
+    assert!(!app.meeting.has_audio());
+}
+
+#[test]
+fn only_fresh_flowing_audio_lights_the_footer_and_switching_requires_new_consent() {
+    let mut app = idle();
+    press(&mut app, Item::Start);
+    let start = take(&mut app, "meeting.start");
+    reply(&mut app, start, offer("ready", "pending", 1));
+    app.meeting.notes = json!({"meeting_id":"meet_1","segments":[{"id":"old","source":"remote","text":"Past words"}]});
+    for (index, (state, label)) in [
+        ("silent", "No audio detected"),
+        ("flowing", "Audio flowing"),
+        ("paused", "Paused"),
+        ("flowing", "Audio flowing"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = refresh_at(&app).unwrap();
+        let read = due(&mut app, at).unwrap();
+        assert_eq!(read.call.request["meeting_id"], "meet_1");
+        reply(&mut app, read, offer("listening", state, index as u64 + 2));
+        assert_eq!(app.meeting.has_audio(), state == "flowing");
+        assert!(!presentation::items(&app.meeting).contains(&Item::Join));
+        let shown = frame(&app);
+        assert!(shown.contains(label), "{shown}");
+        app.modal = Modal::None;
+        let footer = capture(&app, state, (140, 42));
+        assert_eq!(
+            footer.contains("Meeting: live"),
+            state == "flowing",
+            "{footer}"
+        );
+        app.modal = Modal::Meeting;
+    }
+    press(&mut app, Item::Mic);
+    let switch = take(&mut app, "meeting.control");
+    assert_eq!(switch.call.request["action"], "capture");
+    assert_eq!(switch.call.request["capture_source"], "meet-tab");
+    assert_eq!(switch.call.request["include_mic"], true);
+    assert!(!app.meeting.has_audio());
+    reply(&mut app, switch, offer("ready", "pending", 6));
+    let at = refresh_at(&app).unwrap();
+    let read = due(&mut app, at).unwrap();
+    reply(&mut app, read, offer("reconnecting", "lost", 7));
+    let shown = frame(&app);
+    assert!(
+        shown.contains("Source lost") && shown.contains("Retry") && shown.contains("Stop"),
+        "{shown}"
+    );
+    assert!(!app.meeting.has_audio());
+    press(&mut app, Item::Leave);
+    let stop = take(&mut app, "meeting.leave");
+    assert_eq!(stop.call.request["meeting_id"], "meet_1");
+    reply(&mut app, stop, room("left", 8));
+    assert!(!app.meeting.has_audio());
+    assert_eq!(app.meeting.room["session_id"], "ses_room");
+    assert_eq!(app.meeting.notes["segments"][0]["text"], "Past words");
+    assert!(frame(&app).contains("left"));
+}
+
+#[test]
+fn a_ready_offer_can_be_superseded_by_one_join_but_not_by_a_stale_grant() {
+    for status in ["pending", "denied", "unavailable"] {
+        let mut app = idle();
+        press(&mut app, Item::Start);
+        let start = take(&mut app, "meeting.start");
+        reply(&mut app, start, offer("ready", status, 2));
+        let at = refresh_at(&app).unwrap();
+        let stale = due(&mut app, at).unwrap();
+        join_link(&mut app, "abc-defg-hij");
+        let join = take(&mut app, "meeting.join");
+        assert_eq!(join.call.request["meeting_id"], "meet_1");
+        assert_eq!(join.call.request["speaking_enabled"], false);
+        assert!(join.call.request.get("capture_source").is_none());
+        reply(&mut app, join, room("waiting", 3));
+        reply(&mut app, stale, offer("listening", "flowing", 4));
+        assert_eq!(app.meeting.phase(), "waiting");
+        assert!(!app.meeting.has_audio());
+        assert!(due(&mut app, Instant::now()).is_none());
+    }
+}
+
+#[test]
+fn remote_pending_offer_needs_a_deliberate_local_reoffer_on_the_same_participant() {
+    let mut app = idle();
+    let at = watch_at(&app).unwrap();
+    let read = due(&mut app, at).unwrap();
+    let mut pending = offer("ready", "pending", 3);
+    pending["source"] = json!("system-audio");
+    reply(&mut app, read, pending.clone());
+    let rendered = frame(&app);
+    assert!(rendered.contains("Share on this computer"), "{rendered}");
+    assert!(rendered.contains("System audio"), "{rendered}");
+    let at = refresh_at(&app).unwrap();
+    let poll = due(&mut app, at).unwrap();
+    assert_eq!(poll.call.operation, "meeting.snapshot");
+    assert_eq!(poll.call.request["meeting_id"], "meet_1");
+    reply(&mut app, poll, pending.clone());
+    press(&mut app, Item::Share);
+    let share = take(&mut app, "meeting.control");
+    assert_eq!(
+        share.call.request,
+        json!({"query":{},"meeting_id":"meet_1","request_id":share.call.request["request_id"],"action":"capture","capture_source":"system-audio","include_mic":false})
+    );
+    app.press(Key::Enter, SIZE);
+    assert!(due(&mut app, Instant::now()).is_none());
+    assert!(reply(&mut app, share, pending).is_none());
+    assert!(!app.meeting.has_audio());
+    assert_eq!(app.meeting.room["session_id"], "ses_room");
+}
+
+#[test]
+fn a_ready_response_without_a_capture_report_is_not_recording_or_an_automatic_retry() {
+    let mut app = idle();
+    press(&mut app, Item::Start);
+    let start = take(&mut app, "meeting.start");
+    reply(&mut app, start, room("ready", 1));
+    let shown = frame(&app);
+    assert!(shown.contains("Audio sharing was not confirmed"), "{shown}");
+    assert!(!app.meeting.has_audio());
+    assert!(due(&mut app, Instant::now()).is_none());
+    assert_eq!(app.meeting.room["session_id"], "ses_room");
+}
+
+#[test]
+fn ready_participant_starts_sharing_in_place_without_a_second_private_session() {
+    let mut app = idle();
+    let at = watch_at(&app).unwrap();
+    let read = due(&mut app, at).unwrap();
+    reply(&mut app, read, room("ready", 1));
+    press(&mut app, Item::Start);
+    let share = take(&mut app, "meeting.control");
+    assert_eq!(
+        share.call.request,
+        json!({"query":{},"meeting_id":"meet_1","request_id":share.call.request["request_id"],"action":"capture","capture_source":"meet-tab","include_mic":false})
+    );
+    assert!(reply(&mut app, share, offer("ready", "pending", 2)).is_none());
+    assert_eq!(app.meeting.room["session_id"], "ses_room");
+}
+
+#[test]
+fn an_agent_capture_with_an_audio_report_keeps_its_own_controls_and_unscoped_watch() {
+    let mut app = idle();
+    let at = watch_at(&app).unwrap();
+    let read = due(&mut app, at).unwrap();
+    let mut pending = captured("ready", 1);
+    pending["capture_state"] = json!("pending");
+    reply(&mut app, read, pending);
+    let rows = presentation::items(&app.meeting);
+    for hidden in [Item::Share, Item::Source, Item::Mic, Item::Join] {
+        assert!(!rows.contains(&hidden));
+    }
+    assert!(rows.contains(&Item::Pause) && rows.contains(&Item::Leave));
+    let at = refresh_at(&app).unwrap();
+    let poll = due(&mut app, at).unwrap();
+    assert!(poll.call.request.get("meeting_id").is_none());
+    let mut flowing = captured("listening", 2);
+    flowing["capture_state"] = json!("flowing");
+    reply(&mut app, poll, flowing);
+    assert!(app.meeting.has_audio());
+    let at = refresh_at(&app).unwrap();
+    let poll = due(&mut app, at).unwrap();
+    reply(&mut app, poll, idle_room());
+    assert!(!app.meeting.has_audio());
+    assert!(app.meeting.room["capture_state"].is_null());
+    let read = take(&mut app, "meeting.intelligence");
+    assert_eq!(read.call.request["meeting_id"], "meet_1");
+}
+
+#[test]
+fn a_foreign_offer_cannot_confirm_audio_or_redirect_retry() {
+    let mut app = idle();
+    press(&mut app, Item::Start);
+    let start = take(&mut app, "meeting.start");
+    reply(&mut app, start, offer("ready", "pending", 1));
+    let at = refresh_at(&app).unwrap();
+    let read = due(&mut app, at).unwrap();
+    let mut foreign = offer("listening", "flowing", 2);
+    foreign["meeting_id"] = json!("other");
+    reply(&mut app, read, foreign);
+    assert!(!app.meeting.has_audio());
+    let at = refresh_at(&app).unwrap();
+    let read = due(&mut app, at).unwrap();
+    assert_eq!(read.call.request["meeting_id"], "meet_1");
+    reply(&mut app, read, offer("ready", "denied", 3));
+    assert!(frame(&app).contains("Permission denied"));
+    assert!(due(&mut app, Instant::now()).is_none());
 }
 
 #[test]
@@ -533,7 +786,7 @@ async fn lost_start() {
     assert_eq!(name, "meeting.start");
     assert_eq!(
         body,
-        json!({"query":location_query(),"request_id":body["request_id"]})
+        json!({"query":location_query(),"request_id":body["request_id"],"capture_source":"meet-tab","include_mic":false})
     );
     app.meeting.disconnected();
     let (client, mut peer) = testing::peer().await;
@@ -594,7 +847,7 @@ fn workspace_setup_refuses_small_terminal_and_starts_with_selected_model() {
     let start = take(&mut app, "meeting.start");
     assert_eq!(
         start.call.request,
-        json!({"query":{},"request_id":start.call.request["request_id"]})
+        json!({"query":{},"request_id":start.call.request["request_id"],"capture_source":"meet-tab","include_mic":false})
     );
 }
 
@@ -1272,6 +1525,8 @@ fn joining_a_link_starts_once_sends_saved_source_and_mic_and_retries_the_same_me
         app.press(Key::Escape, SIZE);
         join_link(&mut app, "abc-defg-hij");
         let start = take(&mut app, "meeting.start");
+        assert!(start.call.request.get("capture_source").is_none());
+        assert!(start.call.request.get("include_mic").is_none());
         reply(&mut app, start, room("ready", 1));
         let join = take(&mut app, "meeting.join");
         let first = join.call.request["request_id"].clone();
@@ -1347,7 +1602,9 @@ fn a_wide_silent_meeting_says_so_once_without_splitting_words() {
     app.meeting.room = room("left", 2);
     app.meeting.notes = json!({"meeting_id":"meet_1","segments":[],"findings":[],"proposals":[]});
     app.meeting.screen = Screen::Transcript;
-    let shown = frame(&app);
+    let shown = testing::grid(&view::frame(&app, (140, 42)))
+        .rows()
+        .join("\n");
     assert!(shown.contains("LIVE NOTES"), "{shown}");
     assert_eq!(shown.matches("No speech detected").count(), 1, "{shown}");
     for word in ["transcript", "created", "defaults"] {

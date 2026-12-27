@@ -1533,25 +1533,30 @@ pub(crate) async fn subscribe(client: &Client) -> Option<ycoding_client::Subscri
         .ok()
 }
 
-pub(crate) async fn load(client: &Client) -> Result<Snapshot, String> {
-    let global = read(client, "coordination.settings", Scope::Machine, json!({}))
+pub(crate) async fn load(
+    client: &Client,
+    recovery: &wire::Recovery,
+    full: bool,
+) -> Result<Snapshot, String> {
+    let request = |operation: &'static str, input| async move {
+        recovery.wait().await;
+        read(client, operation, Scope::Machine, input).await
+    };
+    let list = request("coordination.list", json!({})).await?;
+    if !full && list["data"].as_array().is_some_and(Vec::is_empty) {
+        return Ok(Snapshot::default());
+    }
+    let global = request("coordination.settings", json!({}))
         .await
         .ok()
         .map(|value| value["data"].clone())
         .filter(|value| value.is_object());
-    let list = read(client, "coordination.list", Scope::Machine, json!({})).await?;
     let mut projects = Vec::new();
     for summary in list["data"].as_array().into_iter().flatten() {
         let Some(id) = wire::field(summary, "id") else {
             continue;
         };
-        let detail = read(
-            client,
-            "coordination.get",
-            Scope::Machine,
-            json!({"params":{"groupID":id}}),
-        )
-        .await?;
+        let detail = request("coordination.get", json!({"params":{"groupID":id}})).await?;
         projects.push(
             Project::parse(&detail["data"])
                 .filter(|project| project.id == id)
@@ -1565,13 +1570,7 @@ pub(crate) async fn load(client: &Client) -> Result<Snapshot, String> {
         if let Some(cursor) = &cursor {
             query["cursor"] = json!(cursor);
         }
-        let page = read(
-            client,
-            "session.list",
-            Scope::Machine,
-            json!({"query":query}),
-        )
-        .await?;
+        let page = request("session.list", json!({"query":query})).await?;
         for session in page["data"]["data"].as_array().into_iter().flatten() {
             if let Some(choice) = parse_choice(session) {
                 roots.push(choice);
@@ -1594,10 +1593,8 @@ pub(crate) async fn load(client: &Client) -> Result<Snapshot, String> {
     }
     let mut recipients = std::collections::BTreeMap::new();
     for project in &projects {
-        if let Ok(value) = read(
-            client,
+        if let Ok(value) = request(
             "coordination.recipients.get",
-            Scope::Machine,
             json!({"params":{"groupID":project.id}}),
         )
         .await

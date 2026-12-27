@@ -22,7 +22,16 @@ function device(total: number) {
   const large = new Map<string, string>()
   const words = new Map<string, string>()
   const slice = 250
-  const row = (messageID: string) => ({ id: messageID, type: "user", text: words.get(messageID) ?? `text of ${messageID}`, files: [], agents: [], time: { created: Number(messageID.slice(4)) + 1 } })
+  const notices = new Map<string, "skill" | "agent-switched" | "model-switched" | "compaction">()
+  const row = (messageID: string) => {
+    const base = { id: messageID, time: { created: Number(messageID.slice(4)) + 1 } }
+    const type = notices.get(messageID)
+    if (type === "compaction") return { ...base, type, status: "pending", trigger: "manual", jobID: "cmp_test" }
+    if (type === "skill") return { ...base, type, skill: "review", name: "Review", text: "Review the changes" }
+    if (type === "agent-switched") return { ...base, type, agent: "reviewer" }
+    if (type === "model-switched") return { ...base, type, model: { providerID: "openai", id: "gpt-6" } }
+    return { ...base, type: "user", text: words.get(messageID) ?? `text of ${messageID}`, files: [], agents: [] }
+  }
   const page = (place: Place) => {
     const at = (value: unknown) => messages.indexOf(String(value))
     const range = place.oldest === true ? [0, PAGE] : typeof place.before === "string" ? [at(place.before) - PAGE, at(place.before)] :
@@ -67,7 +76,7 @@ function device(total: number) {
     return true
   }
   return {
-    places, respond, large, words,
+    places, respond, large, words, notices,
     refuse: (value: boolean) => { refuse = value },
     newestOnly: () => { newestOnly = true },
     hold: (value: typeof hold) => { hold = value },
@@ -123,6 +132,29 @@ describe("a long conversation in the browser", () => {
       expect(down.has(id(1_500))).toBe(true)
       const last = shown(store).map((messageID) => Number(messageID.slice(4)))
       expect(last.every((value, index) => index === 0 || value === last[index - 1]! + 1)).toBe(true)
+    } finally { f.cleanup() }
+  })
+
+  for (const kind of ["skill", "agent-switched", "model-switched", "compaction"] as const) test(`forward paging past ${kind} at a page boundary reaches every intervening message before the live tail`, async () => {
+    const { f, store, peer } = await opened(400, { prepare: (peer) => peer.notices.set(id(99), kind) })
+    try {
+      expect(await store.openHistoryAt()).toBe(true)
+      const seen = new Set(shown(store))
+      expect(store.state().history?.gap?.after).toBe(id(99))
+      for (let step = 0; step < 6 && store.state().history?.gap !== undefined; step += 1) {
+        const end = store.state().history!.gap!.after
+        store.readAt(end)
+        await store.loadNewerMessages()
+        expect(peer.places.at(-1)).toEqual({ after: end })
+        const ids = shown(store)
+        expect(ids).toContain(end)
+        expect(ids[ids.indexOf(end) + 1]).toBe(id(Number(end.slice(4)) + 1))
+        expect(ids).toEqual([...new Set(ids)].sort())
+        expect(ids.length).toBeLessThanOrEqual(READING.rows + FOLLOWING.rows)
+        ids.forEach((entry) => seen.add(entry))
+      }
+      expect(store.state().history?.gap).toBeUndefined()
+      expect(seen.size).toBe(400)
     } finally { f.cleanup() }
   })
 

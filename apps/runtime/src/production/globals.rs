@@ -48,6 +48,7 @@ pub(super) struct Globals {
     pub interaction: Arc<ycoding_core::platform::interaction::Authority>,
     pub live_planners: LivePlanners,
     pub decision_feedback: Arc<ycoding_core::resources::decision::feedback::Feedback>,
+    pub decision_limits: Arc<ycoding_core::resources::decision::Limits>,
     _interaction_observation: ycoding_core::ycoding_store::ProjectionObservation,
     pub isolated_executor: Arc<dyn browser::isolated::Executor>,
     pub admission: Arc<browser::admission::Admission>,
@@ -84,7 +85,7 @@ impl Globals {
         composition: Composition,
         accounts: auth::claude::Store,
     ) -> Result<Arc<Self>, Failure> {
-        Self::start_with_bundled_models(
+        Self::start_with_catalog(
             client,
             production,
             credentials,
@@ -92,13 +93,13 @@ impl Globals {
             git,
             composition,
             accounts,
-            None,
+            super::model_catalog(production.catalog.clone(), None)?,
             super::load_global_configuration(&production.configuration)?.as_ref(),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn start_with_bundled_models(
+    pub fn start_with_catalog(
         client: Client,
         production: &Production,
         credentials: credential::Service,
@@ -106,15 +107,9 @@ impl Globals {
         git: Arc<git::Service>,
         composition: Composition,
         accounts: auth::claude::Store,
-        bundled_models_raw: Option<&'static str>,
+        catalog: Arc<catalog::models_dev::Service>,
         global: &ycoding_core::resources::config::Configuration,
     ) -> Result<Arc<Self>, Failure> {
-        let mut catalog = catalog::models_dev::Service::new(production.catalog.clone())
-            .map_err(|_| unavailable("model catalog"))?;
-        if let Some(raw) = bundled_models_raw {
-            catalog = catalog.with_bundled_raw(raw);
-        }
-        let catalog = Arc::new(catalog);
         catalog
             .event_source
             .bind(events.clone(), None)
@@ -280,6 +275,7 @@ impl Globals {
         ));
         let globals = Arc::new(Self {
             decision_feedback: Arc::new(decision_feedback),
+            decision_limits: Arc::default(),
             composition,
             clock,
             generation,

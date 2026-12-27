@@ -24,6 +24,7 @@ import {
 } from "../voice-preference"
 import { VoiceAccountPicker, cloudPreviewDisclosure, cloudPreviewIssue, createVoicePreviewController, parseScreenEvent, voiceSummary } from "./voice-audio-settings"
 import { voicePreviewRoute, voiceSessionlessPreviewRoute } from "../voice-preference"
+import { createVoiceOutput } from "./voice-output"
 import "./voice-audio-page.css"
 
 export type VoicePageScreen = 28 | 29 | 30 | 46 | 56
@@ -130,6 +131,7 @@ export function VoiceAudioPage(props: {
     isCueMode: cueMode,
     onCueMode: setCueMode,
   })
+  const output = createVoiceOutput(preview.cancel)
   let draftRuntime = voiceConnection()?.runtime
   createEffect(on(() => voiceConnection()?.runtime, (runtime) => {
     preview.cancel()
@@ -775,9 +777,9 @@ export function VoiceAudioPage(props: {
           <div class="voice-page__output">
             <div>
               <strong>Output device</strong>
-              <small>Uses the system audio route.</small>
+              <small role="status">{output.hint()}</small>
             </div>
-            <span class="voice-page__output-value">System default</span>
+            {output.control()}
           </div>
         </section>
       </div>
@@ -802,6 +804,7 @@ export function VoiceAudioPage(props: {
                 preview.cancel()
                 preview.resetVisuals()
                 setCueMode(false)
+                output.reset()
                 setDraft(clampVoicePreferences(defaultVoicePreferences, serverReadiness()))
                 setNotice("")
                 refreshDevices()

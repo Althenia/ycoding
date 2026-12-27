@@ -58,6 +58,7 @@ enum Reply {
     ToolCall,
     Disconnect,
     Hold,
+    Gated(Cancellation, Box<Reply>),
 }
 
 fn document(answers: Value) -> String {
@@ -177,7 +178,17 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, mode: Mode, shutd
         .pop_front()
         .expect("unexpected physical attempt");
     provider.arrived.wake();
+    let reply = match reply {
+        Reply::Gated(release, next) => {
+            futures_util::select_biased! {
+                _ = shutdown.cancelled().fuse() => return,
+                _ = release.cancelled().fuse() => *next,
+            }
+        }
+        next => next,
+    };
     let (status, kind, body) = match reply {
+        Reply::Gated(..) => panic!("nested provider barrier"),
         Reply::Stream { text, finish, usage } => (200, "text/event-stream", frames(mode, &text, finish, usage)),
         Reply::Http(status, body) => (status, "application/json", body.to_owned()),
         Reply::ProviderError => (200, "text/event-stream", "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"synthetic internal failure\"}}\n\n".to_owned()),
@@ -1496,12 +1507,52 @@ async fn at_once(
     .expect("decisions made at once did not settle")
 }
 
+const PROVIDER_SLOTS: usize = 8;
+
+async fn under_pressure(
+    world: &World,
+    input: &JsonValue,
+    keys: &[String],
+    release: &Cancellation,
+) -> Vec<Result<JsonValue, decision::Error>> {
+    let before = world.seen().len();
+    let (admitted, overflow) = keys.split_at(PROVIDER_SLOTS);
+    let (mut results, ()) = futures_util::join!(at_once(world, input, admitted), async {
+        bounded(async {
+            while world.provider.seen.lock().unwrap().len() < before + PROVIDER_SLOTS {
+                world.provider.arrived.wait().await.unwrap();
+            }
+            let declined = at_once(world, input, overflow).await;
+            assert_eq!(
+                declined,
+                vec![Err(decision::Error::Unavailable); overflow.len()]
+            );
+            assert_eq!(world.seen().len(), before + PROVIDER_SLOTS);
+        })
+        .await;
+        release.cancel();
+    });
+    for group in overflow.chunks(PROVIDER_SLOTS) {
+        results.extend(at_once(world, input, group).await);
+    }
+    results
+}
+
 #[compio::test]
-async fn forty_eight_decisions_at_once_are_answered_and_an_outage_leaves_nothing_waiting() {
+async fn forty_eight_decisions_enforce_backpressure_and_an_outage_leaves_nothing_waiting() {
     const CALLERS: usize = 48;
+    let available = Cancellation::default();
+    let down = Cancellation::default();
+    let gate = |index: usize, release: &Cancellation, reply: Reply| {
+        if index < PROVIDER_SLOTS {
+            Reply::Gated(release.clone(), Box::new(reply))
+        } else {
+            reply
+        }
+    };
     let replies = (0..=CALLERS)
-        .map(|_| valid())
-        .chain((0..CALLERS * 2).map(|_| Reply::ProviderError))
+        .map(|i| gate(i, &available, valid()))
+        .chain((0..CALLERS * 2).map(|i| gate(i, &down, Reply::ProviderError)))
         .chain([valid()])
         .collect();
     let mut world = World::new(Mode::Anthropic, 16384, replies).await;
@@ -1513,8 +1564,9 @@ async fn forty_eight_decisions_at_once_are_answered_and_an_outage_leaves_nothing
     };
 
     let began = std::time::Instant::now();
-    let separate = at_once(&world, &input, &keys("separate")).await;
+    let separate = under_pressure(&world, &input, &keys("separate"), &available).await;
     let separate_time = began.elapsed();
+    assert_eq!(separate.len(), CALLERS);
     assert!(separate.iter().all(Result::is_ok), "{separate:?}");
     assert_eq!(world.seen().len(), CALLERS);
 
@@ -1523,9 +1575,9 @@ async fn forty_eight_decisions_at_once_are_answered_and_an_outage_leaves_nothing
     assert_eq!(world.seen().len(), CALLERS + 1);
 
     let began = std::time::Instant::now();
-    let outage = at_once(&world, &input, &keys("outage")).await;
+    let outage = under_pressure(&world, &input, &keys("outage"), &down).await;
     let outage_time = began.elapsed();
-    assert!(outage.iter().all(Result::is_err), "{outage:?}");
+    assert_eq!(outage, vec![Err(decision::Error::ProviderFailed); CALLERS]);
     assert_eq!(world.seen().len(), CALLERS * 3 + 1);
 
     let recovered = at_once(&world, &input, &["recovered".to_owned()]).await;
@@ -1534,7 +1586,7 @@ async fn forty_eight_decisions_at_once_are_answered_and_an_outage_leaves_nothing
     assert_eq!(world.started.load(Ordering::SeqCst), CALLERS * 3 + 2);
     assert_eq!(world.settled.load(Ordering::SeqCst), CALLERS * 3 + 2);
     println!(
-        "decision load: {CALLERS} at once={}us | {CALLERS} during an outage={}us",
+        "decision load: {CALLERS} under pressure, {PROVIDER_SLOTS} concurrent, including resubmission={}us | outage with resubmission={}us",
         separate_time.as_micros(),
         outage_time.as_micros()
     );

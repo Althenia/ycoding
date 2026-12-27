@@ -732,6 +732,29 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_at_the_end_of_the_next_page_keeps_the_gap_ahead_of_the_reader() {
+        let newest = long(10..12, Some("msg_00010"));
+        let mut shown = newest.place(long(0..1, None)).unwrap();
+        for (index, kind) in ["skill", "agent-switched", "model-switched", "compaction"]
+            .into_iter()
+            .enumerate()
+        {
+            let end = 2 * (index + 1);
+            let mut next = long(end - 1..end + 1, None);
+            Arc::make_mut(&mut next.messages)[1]["type"] = json!(kind);
+            shown = shown.newer(next).unwrap();
+            assert_eq!(shown.gap, Some(format!("msg_{end:05}")));
+            assert_eq!(shown.above_gap().len(), end + 1);
+        }
+        shown = shown.newer(long(9..12, None)).unwrap();
+        assert!(shown.gap.is_none());
+        assert_eq!(shown.messages.len(), 12);
+        for (index, message) in shown.messages.iter().enumerate() {
+            assert_eq!(message["id"], format!("msg_{index:05}"));
+        }
+    }
+
+    #[test]
     fn large_rows_leave_by_size_and_following_drops_the_rows_above_the_gap() {
         let mut large = long(0..60, Some("older"));
         for message in Arc::make_mut(&mut large.messages) {

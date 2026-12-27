@@ -214,8 +214,22 @@ const toolNavigation: readonly RemoteMessageView[] = [
   ...initial.filter(message => message.kind === "assistant"),
   ...new URLSearchParams(location.search).has("olderTools") ? longMessages("later", 50) : [],
 ]
-const [messages, setMessages] = createSignal(new URLSearchParams(location.search).has("sessionTools") ? toolNavigation : markdown ? markdownMessages : dotSteerMode ? dotSteerMessages : longMode ? longMessages("long", 150) : synthetic ? syntheticMessages(synthetic === "compacted") : fileChangesMode ? fileChangeMessages : costsMode ? costMessages : toolOutput === "long-lines" ? shellLayoutMessages : toolOutput !== null ? outputMessages : historyMode ? navigationMessages.slice(12) : imagesMode ? imageMessages : oversizedMode ? [{ kind: "oversized", id: "msg_big", projected: !pendingOversized, state: pendingOversized ? "pending" : "loading" }] as const : navigation ? navigationMessages : runningStep ? runningMessages : visibility ? visibilityMessages : notification ? notificationMessages : compactionMode ? compactionMessages : initial)
-const [history, setHistory] = createSignal<{ readonly status: "idle" | "loading"; readonly before?: string }>(historyMode || longMode ? { status: "idle", before: "older" } : { status: "idle" })
+const checkpoint = new URLSearchParams(location.search).has("checkpoint") ? readSnapshot({ session: {}, before: "covered", messages: [
+  { id: "msg_covered_old", type: "user", text: "covered old", time: { created: 1 } },
+  { id: "msg_old_compaction", type: "compaction", jobID: "cmp_old", status: "completed", boundary: { messageID: "msg_covered_old", seq: 1 }, metrics: compressionMetrics, time: { created: 2 } },
+  { id: "msg_covered_new", type: "user", text: "covered new", time: { created: 3 } },
+  { id: "msg_checkpoint", type: "compaction", jobID: "cmp_latest", status: "completed", boundary: { messageID: "msg_covered_new", seq: 3 }, metrics: compressionMetrics, time: { created: 4 } },
+  ...Array.from({ length: 20 }, (_, i) => ({ id: `msg_after_${i}`, type: "user", text: `Retained message ${i}`, time: { created: i + 5 } })),
+] }) : undefined
+const checkpointView: SessionView | undefined = checkpoint && {
+  ...createSessionView("ses_a"), messages: checkpoint.messages,
+  compactionHistory: { data: [
+    { jobID: "cmp_old", trigger: "auto", status: "completed", created: 2, metrics: compressionMetrics },
+    { jobID: "cmp_latest", trigger: "manual", status: "completed", created: 4, metrics: compressionMetrics },
+  ], truncated: false, completedBefore: 0, completedCount: 2, totalSavedTokens: 1_200 },
+}
+const [messages, setMessages] = createSignal(checkpoint ? checkpoint.messages : new URLSearchParams(location.search).has("sessionTools") ? toolNavigation : markdown ? markdownMessages : dotSteerMode ? dotSteerMessages : longMode ? longMessages("long", 150) : synthetic ? syntheticMessages(synthetic === "compacted") : fileChangesMode ? fileChangeMessages : costsMode ? costMessages : toolOutput === "long-lines" ? shellLayoutMessages : toolOutput !== null ? outputMessages : historyMode ? navigationMessages.slice(12) : imagesMode ? imageMessages : oversizedMode ? [{ kind: "oversized", id: "msg_big", projected: !pendingOversized, state: pendingOversized ? "pending" : "loading" }] as const : navigation ? navigationMessages : runningStep ? runningMessages : visibility ? visibilityMessages : notification ? notificationMessages : compactionMode ? compactionMessages : initial)
+const [history, setHistory] = createSignal<{ readonly status: "idle" | "loading"; readonly before?: string }>(checkpoint ? { status: "idle", before: checkpoint.before } : historyMode || longMode ? { status: "idle", before: "older" } : { status: "idle" })
 
 function syntheticMessages(compacted: boolean): readonly RemoteMessageView[] {
   const raw = Array.from({ length: 1_200 }, (_, index) => ({ id: `msg_${index}`, type: "assistant", agent: "god", content: [{ type: "reasoning", text: "**Check context** with `code` and *verify the next step*." }, { type: "text", text: `Answer ${index}` }], time: { created: index } }))
@@ -248,10 +262,16 @@ const store = createRemoteStore({
 })
 if (imagesMode) store.connect("dev_1")
 const fixtureState = { ...store.state(), activeSessionID: "ses_a", activeDeviceID: "dev_1", live: { sessionID: "ses_a", status: "live", verified: true } as const }
-const fixtureSnapshot = () => ({ ...fixtureState, history: history(), view: costsMode ? { ...createSessionView("ses_a"), messages: messages(), promptCosts: [costUnit("msg_cost_known", false), costUnit("msg_cost_partial", true)], promptCostState: "ready" as const } : fileChangesMode ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages(), capturedChanges } : fileChangeStatus() === "running" ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages() } : fixtureState.view })
+const fixtureSnapshot = () => ({ ...fixtureState, history: history(), view: checkpointView ?? (costsMode ? { ...createSessionView("ses_a"), messages: messages(), promptCosts: [costUnit("msg_cost_known", false), costUnit("msg_cost_partial", true)], promptCostState: "ready" as const } : fileChangesMode ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages(), capturedChanges } : fileChangeStatus() === "running" ? { ...createSessionView("ses_a"), status: fileChangeStatus(), messages: messages() } : fixtureState.view) })
 Object.defineProperty(store, "container", { value: new Store(fixtureSnapshot()) })
 createRoot(() => createEffect(() => store.container.setState(() => fixtureSnapshot())))
+const checkpointReads = { olderRequests: 0 }
+if (checkpoint) Object.defineProperty(window, "olderRequests", { get: () => checkpointReads.olderRequests })
 Object.defineProperty(store, "loadOlderMessages", { value: async () => {
+  if (checkpoint) {
+    checkpointReads.olderRequests++
+    return
+  }
   if (!history().before) return
   if (longMode) {
     setHistory({ status: "loading", before: "older" })

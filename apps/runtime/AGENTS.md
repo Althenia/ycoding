@@ -30,7 +30,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | `src/monitoring.rs`, `src/monitoring_provider.rs` | Machine-scoped read of live health and prepared operational, provider and consented client diagnostics |
 | `src/*_convert.rs`, `src/convert.rs`, `src/log.rs` | Domain to wire conversion and the `session.log` item mapping |
 | `src/coordination.rs` | Project operations, including the local user-only member execution control, member event delivery and periodic checks for due Master reviews. Core owns work state and wake eligibility. |
-| `src/meeting.rs`, `src/production/meeting.rs` | Owner-only Meeting handlers, Location composition and participant shutdown. |
+| `src/meeting.rs`, `src/production/meeting.rs` | Owner-only Meeting handlers, host-local capture consent requests, Location composition and participant shutdown. Never send bridge URLs, keys or audio over the participant API. |
 | `src/locations.rs` | Per-Location service sets and generation lifecycle |
 | `src/connector/` | Outbound relay connection ([guide](./src/connector/AGENTS.md)) |
 | `src/remote_derived/` | Operations derived from a Session or the workspace inventory (`workspace.list`, `catalog.get`, `session.status`, family and team reads) and `target::verify`, the placement check for remote callers |

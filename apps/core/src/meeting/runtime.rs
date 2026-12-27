@@ -1,3 +1,5 @@
+mod host;
+
 use super::BoxFuture;
 use super::audio::{
     AudioError, AudioInput, AudioProcessor, Options as AudioOptions, reconcile_overlap,
@@ -9,6 +11,7 @@ use super::capture::{
 use super::config::{AnalysisModel, ConfigError, MeetingConfig, TranscriptionConfig};
 use super::intelligence::{Generate, Intelligence, Mcp, Settings};
 use super::owner::Update;
+use super::participant::CaptureChoice;
 use super::pcm::{AudioChunk, AudioSource};
 use super::store::{CaptureMeeting, Change, MeetingDatabase, StoreError, now, to_store, uuid};
 use super::transcription::{
@@ -139,6 +142,9 @@ struct State {
     config: MeetingConfig,
     selected: Option<String>,
     active: Option<String>,
+    active_capture_id: Option<String>,
+    audible: Option<(Instant, u64)>,
+    host: Option<host::HostCapture>,
     audio: Option<AudioProcessor>,
     audio_meeting_id: Option<String>,
     native_capture: Option<NativeCapture>,
@@ -221,6 +227,9 @@ impl MeetingRuntime {
                 config: options.config,
                 selected,
                 active: None,
+                active_capture_id: None,
+                audible: None,
+                host: None,
                 audio: None,
                 audio_meeting_id: None,
                 native_capture: None,
@@ -274,6 +283,13 @@ impl MeetingRuntime {
                 meeting.paused = paused && matches!(meeting.phase, Phase::Ready | Phase::Listening);
                 meeting.revision = meeting.revision.max(changed);
             }
+            if meeting.phase == Phase::Listening {
+                let state = self.state();
+                meeting.capture_state = state.capture_status(&meeting.meeting_id);
+                if let Some(revision) = state.audio_revision() {
+                    meeting.revision = meeting.revision.max(revision);
+                }
+            }
             meeting
         }))
     }
@@ -305,14 +321,20 @@ impl MeetingRuntime {
         if meeting.paused == paused {
             return Ok(meeting);
         }
+        self.set_paused(id, paused).await?;
+        self.capture_meeting(Some(id))?
+            .ok_or_else(|| RuntimeError("Meeting not found".into()))
+    }
+
+    async fn set_paused(self: &Arc<Self>, id: &str, paused: bool) -> Result<(), RuntimeError> {
         let audio = {
             let mut state = self.state();
+            state.host_paused(id, paused);
             state.pause = Some((
                 id.to_owned(),
                 paused,
                 chrono::Utc::now().timestamp_millis().max(0) as u64,
             ));
-            state.last_heartbeat = Instant::now();
             state
                 .audio
                 .clone()
@@ -323,8 +345,7 @@ impl MeetingRuntime {
             let fresh = AudioProcessor::new(self.audio_options(id, &self.config()))?;
             self.state().audio = Some(fresh);
         }
-        self.capture_meeting(Some(id))?
-            .ok_or_else(|| RuntimeError("Meeting not found".into()))
+        Ok(())
     }
 
     fn paused(&self, id: &str) -> bool {
@@ -391,6 +412,9 @@ impl MeetingRuntime {
         view.insert("proposals".into(), json!(proposals));
         view.insert("health".into(), health);
         audio_view["native"] = json!(native_capture_supported());
+        if let Some(current) = id.as_deref().and_then(|id| self.state().capture_status(id)) {
+            audio_view["captureState"] = json!(current.as_str());
+        }
         view.insert("audio".into(), audio_view);
         view.insert(
             "analysis".into(),
@@ -492,6 +516,14 @@ impl MeetingRuntime {
                 let Some(id) = id.filter(|id| self.exists(id)) else {
                     return fail("Meeting not found");
                 };
+                if self
+                    .state()
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| host.live() && host.meeting != id)
+                {
+                    return fail("Leave the current host capture before selecting another meeting");
+                }
                 self.state().selected = Some(id);
                 return self.status(None);
             }
@@ -537,6 +569,9 @@ impl MeetingRuntime {
         ) && self.database.get_meeting(&id)?.is_some_and(|row| {
             row["engineeringSessionID"].is_string()
                 && (row["participantAttempt"].is_string()
+                    || self
+                        .host_status(&id)
+                        .is_some_and(|(_, status)| status.is_some())
                     || matches!(
                         row["status"].as_str(),
                         Some("starting" | "ready" | "recording" | "stopping")
@@ -611,7 +646,7 @@ impl MeetingRuntime {
         let (active, backlog) = {
             let state = self.state();
             (
-                state.active.is_some(),
+                state.active.is_some() || state.host.as_ref().is_some_and(host::HostCapture::live),
                 state
                     .audio
                     .as_ref()
@@ -878,48 +913,69 @@ impl MeetingRuntime {
     pub async fn capture_with<T: TapSource>(
         self: &Arc<Self>,
         input: CaptureMessage,
-        open: impl FnOnce() -> Result<T, String>,
+        open: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> Result<Value, RuntimeError> {
         let capture_id = input.capture_id().to_owned();
-        let failed = {
-            let state = self.state();
+        let _turn = if matches!(
+            input,
+            CaptureMessage::Audio { .. } | CaptureMessage::Heartbeat { .. }
+        ) {
+            None
+        } else {
+            Some(self.control_turn.lock().await)
+        };
+        let active = {
+            let mut state = self.state();
             if state.shutdown {
                 return Ok(json!({ "stop": true }));
             }
-            state
+            if state
                 .failed_capture
+                .as_ref()
+                .is_some_and(|(failed, _)| *failed == capture_id)
+            {
+                return Ok(json!({ "stop": true, "reason": "inference_failed" }));
+            }
+            let active = state
+                .active
                 .clone()
-                .filter(|(failed, _)| *failed == capture_id)
+                .filter(|_| state.active_capture_id.as_deref() == Some(&capture_id));
+            if matches!(input, CaptureMessage::Heartbeat { .. }) {
+                return Ok(if active.is_some() {
+                    state.last_heartbeat = Instant::now();
+                    json!({ "accepted": true })
+                } else {
+                    json!({ "stop": true })
+                });
+            }
+            if state.changing {
+                return Ok(json!({ "busy": true }));
+            }
+            active
         };
-        if let Some((_, meeting_id)) = failed {
-            if matches!(input, CaptureMessage::Stop { .. }) {
-                self.stop(&meeting_id).await?;
-            }
-            return Ok(json!({ "stop": true, "reason": "inference_failed" }));
-        }
-        if matches!(input, CaptureMessage::Heartbeat { .. }) {
-            let active = self.state().active.clone();
-            let live = match active {
-                Some(active) => self.database.get_meeting(&active)?.is_some_and(|meeting| {
-                    meeting["status"] == "recording" && meeting["captureID"] == capture_id.as_str()
-                }),
-                None => false,
-            };
-            if !live {
-                return Ok(json!({ "stop": true }));
-            }
-            self.state().last_heartbeat = Instant::now();
-            return Ok(json!({ "accepted": true }));
-        }
-        if self.state().changing {
-            return Ok(json!({ "busy": true }));
-        }
         match input {
-            CaptureMessage::Start { microphone, .. } => {
-                self.begin_capture(&capture_id, microphone).await
+            CaptureMessage::Confirm {
+                source, microphone, ..
+            } => {
+                self.confirm_host(
+                    &capture_id,
+                    CaptureChoice {
+                        source,
+                        include_mic: microphone,
+                    },
+                    open,
+                )
+                .await
             }
-            CaptureMessage::StartNative { .. } => Ok(
-                match self.start_native_capture_with(&capture_id, open).await {
+            CaptureMessage::Decline { unavailable, .. } => {
+                self.decline_capture(&capture_id, unavailable);
+                Ok(json!({ "stop": true }))
+            }
+            CaptureMessage::Start { microphone, .. } => {
+                self.begin_capture(&capture_id, microphone, false).await
+            }
+            CaptureMessage::StartNative { .. } => {
+                Ok(match self.begin_native(&capture_id, open, None).await {
                     Ok(started) => started,
                     Err(error) => json!({
                         "accepted": false,
@@ -927,16 +983,11 @@ impl MeetingRuntime {
                         "reason": native_failure_reason(&error.0),
                         "message": error.0,
                     }),
-                },
-            ),
+                })
+            }
             CaptureMessage::Stop { reason, .. } => {
-                let Some(id) = self.owner_of(&capture_id)? else {
-                    return Ok(json!({ "stop": true }));
-                };
-                if reason == "user" {
-                    self.stop(&id).await?;
-                } else {
-                    self.interrupt(&id).await?;
+                if let Some(id) = active {
+                    self.finish_active(&id, reason != "user").await?;
                 }
                 Ok(json!({ "stop": true }))
             }
@@ -948,7 +999,7 @@ impl MeetingRuntime {
                 samples,
                 ..
             } => {
-                let Some(id) = self.owner_of(&capture_id)? else {
+                let Some(id) = active else {
                     return Ok(json!({ "stop": true }));
                 };
                 self.accept_audio(
@@ -972,21 +1023,11 @@ impl MeetingRuntime {
         self.state().microphone = enabled;
     }
 
-    fn owner_of(&self, capture_id: &str) -> Result<Option<String>, RuntimeError> {
-        let Some(id) = self.state().active.clone() else {
-            return Ok(None);
-        };
-        let owned = self
-            .database
-            .get_meeting(&id)?
-            .is_some_and(|meeting| meeting["captureID"] == capture_id);
-        Ok(owned.then_some(id))
-    }
-
     async fn begin_capture(
         self: &Arc<Self>,
         capture_id: &str,
         microphone: bool,
+        confirmed: bool,
     ) -> Result<Value, RuntimeError> {
         let (config, active, selected, ready) = {
             let state = self.state();
@@ -1015,7 +1056,9 @@ impl MeetingRuntime {
             None => None,
         };
         let Some(meeting) = meeting.filter(|meeting| {
-            meeting["status"] == "ready" && ready && meeting["engineeringSessionID"].is_null()
+            meeting["status"] == "ready"
+                && ready
+                && meeting["engineeringSessionID"].is_string() == confirmed
         }) else {
             return fail("Arm a ready meeting in YCoding before capture");
         };
@@ -1031,6 +1074,11 @@ impl MeetingRuntime {
             .await?;
         let mut state = self.state();
         state.active = Some(id.clone());
+        state.active_capture_id = Some(capture_id.to_owned());
+        state.audible = None;
+        if confirmed {
+            state.host_started(capture_id);
+        }
         state.audio_meeting_id = Some(id);
         state.failed_capture = None;
         state.microphone = microphone;
@@ -1050,8 +1098,19 @@ impl MeetingRuntime {
     pub async fn start_native_capture_with<T: TapSource>(
         self: &Arc<Self>,
         capture_id: &str,
-        open: impl FnOnce() -> Result<T, String>,
+        open: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> Result<Value, RuntimeError> {
+        let _turn = self.control_turn.lock().await;
+        self.begin_native(capture_id, open, None).await
+    }
+
+    async fn begin_native<T: TapSource>(
+        self: &Arc<Self>,
+        capture_id: &str,
+        open: impl FnOnce() -> Result<T, String> + Send + 'static,
+        microphone: Option<bool>,
+    ) -> Result<Value, RuntimeError> {
+        let confirmed = microphone.is_some();
         if capture_id.is_empty()
             || capture_id.len() > 128
             || !capture_id
@@ -1086,13 +1145,19 @@ impl MeetingRuntime {
             None => None,
         };
         if !meeting.is_some_and(|meeting| {
-            meeting["status"] == "ready" && ready && meeting["engineeringSessionID"].is_null()
+            meeting["status"] == "ready"
+                && ready
+                && meeting["engineeringSessionID"].is_string() == confirmed
         }) {
             return fail("Arm a ready meeting in YCoding before capture");
         }
-        let tap = open().map_err(RuntimeError)?;
+        let tap = crate::exec::spawn_blocking(open)
+            .await
+            .map_err(|_| RuntimeError("Unable to open the system audio source".into()))?
+            .map_err(RuntimeError)?;
         let sample_rate = tap.sample_rate();
-        self.begin_capture(capture_id, false).await?;
+        self.begin_capture(capture_id, microphone.unwrap_or(false), confirmed)
+            .await?;
         let Some(meeting_id) = self.state().active.clone() else {
             return fail("Capture did not start");
         };
@@ -1116,6 +1181,7 @@ impl MeetingRuntime {
             if state.shutdown
                 || state.changing
                 || state.active.as_deref() != Some(meeting_id)
+                || state.active_capture_id.as_ref() != Some(&input.capture_id)
                 || state.failed_capture.is_some()
             {
                 return Ok(NativeAudioOutcome::Stopped);
@@ -1128,24 +1194,8 @@ impl MeetingRuntime {
         if self.paused(meeting_id) {
             return Ok(NativeAudioOutcome::Accepted);
         }
-        match audio.accept(input) {
-            Ok(accepted) => {
-                if !accepted.duplicate {
-                    let (runtime, id, audio) = (self.clone(), meeting_id.to_owned(), audio.clone());
-                    self.schedule(async move {
-                        if audio.drain(false).await.is_err() {
-                            let stoppable = {
-                                let state = runtime.state();
-                                state.active.as_deref() == Some(&id) && !state.changing
-                            };
-                            if stoppable {
-                                let _ = runtime.stop(&id).await;
-                            }
-                        }
-                    });
-                }
-                Ok(NativeAudioOutcome::Accepted)
-            }
+        match self.admit_audio(meeting_id, &audio, input) {
+            Ok(_) => Ok(NativeAudioOutcome::Accepted),
             Err(AudioError::Backpressure) => Ok(NativeAudioOutcome::Backpressure),
             Err(_) if audio.stats().error.is_some() => Ok(NativeAudioOutcome::Stopped),
             Err(error) => {
@@ -1204,6 +1254,36 @@ impl MeetingRuntime {
         }
     }
 
+    fn admit_audio(
+        self: &Arc<Self>,
+        id: &str,
+        audio: &AudioProcessor,
+        input: AudioInput,
+    ) -> Result<bool, AudioError> {
+        let capture = input.capture_id.clone();
+        let audible = input.source == AudioSource::Remote && super::audio::speech(&input.samples);
+        let accepted = audio.accept(input)?;
+        if !accepted.duplicate {
+            if audible {
+                self.note_audio(&capture);
+            }
+            let (runtime, id, audio) = (self.clone(), id.to_owned(), audio.clone());
+            self.schedule(async move {
+                if audio.drain(false).await.is_err() {
+                    let _turn = runtime.control_turn.lock().await;
+                    let stoppable = {
+                        let state = runtime.state();
+                        state.active_capture_id.as_ref() == Some(&capture) && !state.changing
+                    };
+                    if stoppable {
+                        let _ = runtime.stop(&id).await;
+                    }
+                }
+            });
+        }
+        Ok(accepted.duplicate)
+    }
+
     async fn accept_audio(
         self: &Arc<Self>,
         id: &str,
@@ -1211,6 +1291,12 @@ impl MeetingRuntime {
     ) -> Result<Value, RuntimeError> {
         let (audio, microphone) = {
             let state = self.state();
+            if state.active_capture_id.as_ref() != Some(&input.capture_id) {
+                return Ok(json!({"stop": true}));
+            }
+            if input.source == AudioSource::Remote && state.native_capture.is_some() {
+                return fail("System audio is supplied only by the native capture");
+            }
             (state.audio.clone(), state.microphone)
         };
         let Some(audio) = audio else {
@@ -1222,24 +1308,8 @@ impl MeetingRuntime {
         if self.paused(id) {
             return Ok(json!({ "accepted": true, "duplicate": false }));
         }
-        match audio.accept(input) {
-            Ok(accepted) => {
-                if !accepted.duplicate {
-                    let (runtime, id, audio) = (self.clone(), id.to_owned(), audio.clone());
-                    self.schedule(async move {
-                        if audio.drain(false).await.is_err() {
-                            let stoppable = {
-                                let state = runtime.state();
-                                state.active.as_deref() == Some(&id) && !state.changing
-                            };
-                            if stoppable {
-                                let _ = runtime.stop(&id).await;
-                            }
-                        }
-                    });
-                }
-                Ok(json!({ "accepted": true, "duplicate": accepted.duplicate }))
-            }
+        match self.admit_audio(id, &audio, input) {
+            Ok(duplicate) => Ok(json!({ "accepted": true, "duplicate": duplicate })),
             Err(AudioError::Backpressure) => Ok(json!({ "busy": true })),
             Err(_) if audio.stats().error.is_some() => {
                 Ok(json!({ "stop": true, "reason": "inference_failed" }))
@@ -1591,8 +1661,12 @@ impl MeetingRuntime {
             }
             return Ok(());
         }
+        self.finish_active(id, false).await
+    }
+
+    async fn finish_active(&self, id: &str, interrupted: bool) -> Result<(), RuntimeError> {
         self.state().changing = true;
-        let outcome = self.stop_active(id, false).await;
+        let outcome = self.stop_active(id, interrupted).await;
         self.state().changing = false;
         outcome
     }
@@ -1613,8 +1687,16 @@ impl MeetingRuntime {
             return Err(error.into());
         }
         self.finalize_provisional().await?;
-        self.state().active = None;
         let detail = audio.and_then(|audio| audio.stats().error);
+        {
+            let mut state = self.state();
+            state.active = None;
+            state.active_capture_id = None;
+            state.audible = None;
+            if let Some(host) = state.host.as_mut().filter(|host| host.meeting == id) {
+                host.ended(interrupted || detail.is_some());
+            }
+        }
         self.database
             .update_meeting(
                 id,
@@ -1641,6 +1723,7 @@ impl MeetingRuntime {
     }
 
     pub async fn expire_capture(&self, now: Instant) -> Result<(), RuntimeError> {
+        let _turn = self.control_turn.lock().await;
         let id = {
             let state = self.state();
             match &state.active {
@@ -1655,18 +1738,7 @@ impl MeetingRuntime {
                 _ => return Ok(()),
             }
         };
-        self.interrupt(&id).await
-    }
-
-    async fn interrupt(&self, id: &str) -> Result<(), RuntimeError> {
-        let _turn = self.control_turn.lock().await;
-        if self.state().active.as_deref() != Some(id) {
-            return Ok(());
-        }
-        self.state().changing = true;
-        let outcome = self.stop_active(id, true).await;
-        self.state().changing = false;
-        outcome
+        self.finish_active(&id, true).await
     }
 
     async fn configure(&self, next: MeetingConfig) -> Result<(), RuntimeError> {

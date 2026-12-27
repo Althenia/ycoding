@@ -752,3 +752,33 @@
     transition: none;
   }
 }
+
+#focus-context-group-tools {
+  scroll-margin-block-end: var(--yc-space-10);
+}
+
+@media (max-height: 845px) {
+  .focus-context .focus-row {
+    padding-block: var(--yc-space-1);
+  }
+
+  .focus-context__ring-row {
+    padding-block: var(--yc-space-1);
+  }
+
+  .focus-context .focus-context__ring-wrap,
+  .focus-context .focus-context__ring-svg:is(.focus-ring, .focus-context__ring-svg--empty) {
+    inline-size: 6rem;
+    block-size: 6rem;
+    min-inline-size: 6rem;
+    min-block-size: 6rem;
+  }
+
+  .focus-context__plot-wrap {
+    block-size: var(--yc-space-12);
+  }
+
+  .focus-context__plot-head {
+    margin-block-end: var(--yc-space-1);
+  }
+}

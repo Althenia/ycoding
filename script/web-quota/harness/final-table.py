@@ -36,10 +36,10 @@ for name, windows in runs.items():
     for w in windows:
         if w['step'] == 'drops':
             print(f"\n{name}: {w['gate']}, {len(w['drops'])} drops, first new word over 5 s: {w['over5s']}, complete through newest over 5 s or not observed: {w.get('completeOver5s')}, final {w['final']} of {w['expected']}")
-            print('| Drop | At second | Closed / reopened | Seconds to new words | Seconds from return | Words missing then | Seconds to all in order |')
-            print('| ---: | ---: | ---: | ---: | ---: | ---: | ---: |')
+            print('| Drop | At second | Closed / reopened | Socket error | Seconds to new words | Seconds from return | Words missing then | Seconds to all in order |')
+            print('| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |')
             for d in w['drops']:
-                print(f"| {d['drop']} | {d['atSecond']:.2f} | {d.get('closed')} / {d.get('reopened')} | {d['secondsFromDrop']} | {d['secondsFromReturn']} | {d['missingThen']} | {d.get('completeSeconds')} |")
+                print(f"| {d['drop']} | {d['atSecond']:.2f} | {d.get('closed')} / {d.get('reopened')} | {d.get('socketError', 'not recorded')} | {d['secondsFromDrop']} | {d['secondsFromReturn']} | {d['missingThen']} | {d.get('completeSeconds')} |")
             if name.startswith('after') and (w['gate'] != 'pass' or w['expected'] != 18000 or len(w['drops']) != 19):
                 problems.append('Final drops or text did not pass')
         if w['step'] == 'isolation':

@@ -1001,19 +1001,23 @@ pub fn output_schema() -> JsonValue {
         ),
         answer("refusal", None, zero()),
     ];
-    let number = || type_schema("number");
+    let number = || {
+        bounded(
+            "integer",
+            &[("minimum", 0.0), ("maximum", 9_007_199_254_740_991.0)],
+        )
+    };
     let string = || type_schema("string");
     let usage = closed_schema(
+        vec![(
+            "cache",
+            closed_schema(vec![], vec![("read", number()), ("write", number())]),
+        )],
         vec![
             ("input", number()),
             ("output", number()),
             ("reasoning", number()),
-            (
-                "cache",
-                closed_schema(vec![("read", number()), ("write", number())], vec![]),
-            ),
         ],
-        vec![],
     );
     let model = closed_schema(
         vec![("id", string()), ("providerID", string())],
@@ -1041,7 +1045,7 @@ pub fn output_schema() -> JsonValue {
                             ),
                         ),
                     ],
-                    vec![("usage", usage)],
+                    vec![("usage", usage), ("usageComplete", type_schema("boolean"))],
                 ),
             ),
         ],

@@ -22,6 +22,82 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.4.3-alpha.3",
+    date: "2026-12-27",
+    title: "Pre-release: Apple Silicon and Linux x64, command filters and team views",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Open the Swarm board to see who owns each task, then press `t` for the team tree.",
+      },
+      {
+        tag: "Added",
+        text: "Filter running and finished commands with `f` and inspect their project, machine and owner.",
+      },
+      {
+        tag: "Added",
+        text: "Choose separate terminal alerts for input, completion and failure, with optional Glass or Felt sounds.",
+      },
+      {
+        tag: "Added",
+        text: "On Mac, choose whether notifications include the Session title and which sound they play.",
+      },
+      {
+        tag: "Changed",
+        text: "Back up your data before upgrading and keep older versions away from the upgraded store.",
+      },
+      {
+        tag: "Changed",
+        text: "Command counts show a lower bound when the terminal cannot read the full list.",
+      },
+      {
+        tag: "Changed",
+        text: "Memory and tool suggestions keep their usual order until later use shows an improvement.",
+      },
+      {
+        tag: "Fixed",
+        text: "The terminal keeps the previous command list visible when a background refresh fails.",
+      },
+      {
+        tag: "Fixed",
+        text: "Voice & audio opens voice settings instead of meeting defaults.",
+      },
+      {
+        tag: "Fixed",
+        text: "Turning off Add Meet link prevents a hidden draft from joining a call.",
+      },
+      {
+        tag: "Fixed",
+        text: "Meetings started in chat appear in the meeting list, and Retry keeps the original transcript.",
+      },
+      {
+        tag: "Fixed",
+        text: "On Mac, pending answers survive reconnection, and failed form submissions explain which field needs attention.",
+      },
+      {
+        tag: "Fixed",
+        text: "On Mac, a new chat uses the selected folder and explains when that folder is missing.",
+      },
+      {
+        tag: "Fixed",
+        text: "The Mac app lists edits by finished subagents; edits by stopped or failed subagents are not listed there.",
+      },
+      {
+        tag: "Fixed",
+        text: "Usage distinguishes missing cache information from a reported zero.",
+      },
+      {
+        tag: "Fixed",
+        text: "Connector calls stop before sending arguments when you revoke their access.",
+      },
+      {
+        tag: "Fixed",
+        text: "YCoding checks file and test results before accepting a completion claim.",
+      },
+    ],
+  },
+  {
     version: "0.4.3-alpha.2",
     date: "2026-12-26",
     title: "Pre-release: YCoding for Ubuntu x64",

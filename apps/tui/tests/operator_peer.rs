@@ -1886,6 +1886,126 @@ fn update_brings_a_stale_desktop_to_the_installed_release() {
 }
 
 #[test]
+fn update_finishes_the_interrupted_desktop_swap_in_either_direction() {
+    if !pinned_signing() {
+        return;
+    }
+    for (previous, target) in [("0.4.6", "0.4.7"), ("0.4.7", "0.4.6"), ("0.4.7", "0.4.7")] {
+        let install = Install::new(previous);
+        install.publish(target, Payload::Signed, |_| {});
+        install.publish_desktop(target);
+        install.install_desktop(previous);
+        let stage = install
+            .desktop()
+            .parent()
+            .unwrap()
+            .join(".ycoding-desktop.X1y2Z3");
+        std::fs::rename(install.fixture().join(format!("desktop-{target}")), &stage).unwrap();
+        std::fs::rename(install.desktop(), stage.join("previous")).unwrap();
+        let before = Install::snapshot_of(&stage);
+        let receipt = install.receipt();
+        std::fs::rename(
+            install.dir().join(".ycoding-native-release"),
+            install.dir().join(".ycoding-native-receipt-backup.Old123"),
+        )
+        .unwrap();
+        let runtime = install.dir().join("ycoding-runtime");
+        std::fs::copy(
+            install
+                .fixture()
+                .join(format!("stage-{target}/ycoding-runtime")),
+            &runtime,
+        )
+        .unwrap();
+        std::fs::write(
+            install.dir().join(".ycoding-native-receipt.New123"),
+            format!(
+                "{target} {} {}\n",
+                receipt.split(' ').nth(1).unwrap(),
+                sha256(&std::fs::read(runtime).unwrap())
+            ),
+        )
+        .unwrap();
+
+        let output = install.update(&["--version", target]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(install.requests(), &desktop_requests(target)[1..]);
+        assert_eq!(install.desktop_version(), target);
+        assert!(install.receipt().starts_with(&format!("{target} ")));
+        assert_eq!(Install::snapshot_of(&stage), before);
+        assert!(!install.root.join("home/Applications").exists());
+    }
+}
+
+#[test]
+fn update_never_reports_a_completed_swap_if_desktop_is_missing() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.4.6");
+    install.install_desktop("0.4.6");
+    install.publish("0.4.7", Payload::Signed, |_| {});
+    install.publish_desktop("0.4.7");
+    write_executable(
+        &install.root.join("bin/mv"),
+        r#"#!/bin/sh
+set -eu
+for destination do :; done
+/bin/mv "$@"
+if [ "$destination" = "$HOME/.ycoding/bin/.ycoding-native-release" ]; then
+    /bin/mv "$YCODING_DESKTOP_APP" "$FIXTURE/displaced"
+fi
+"#,
+    );
+    let output = install.update(&["--version", "0.4.7"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        install
+            .fixture()
+            .join("displaced/Contents/Info.plist")
+            .is_file()
+    );
+    assert!(text(&output.stderr).contains("Desktop"));
+    assert!(!text(&output.stdout).contains("Updated ycoding"));
+    assert!(!text(&output.stdout).contains("Installed YCoding Desktop"));
+    assert!(!install.log().contains("service restart"));
+    install.assert_no_recorded_install();
+}
+
+#[test]
+fn update_does_not_treat_unrelated_or_linked_folders_as_a_desktop_install() {
+    let install = Install::new("0.4.7");
+    let applications = install.root.join("Applications");
+    let unrelated = applications.join(".ycoding-desktop.Abc123");
+    std::fs::create_dir_all(unrelated.join("previous/Contents")).unwrap();
+    std::fs::write(unrelated.join("previous/Contents/Info.plist"), "keep").unwrap();
+    let other = applications.join(".ycoding-desktop.personal");
+    let contents = other.join("YCoding Desktop.app/Contents");
+    std::fs::create_dir_all(contents.join("Resources")).unwrap();
+    std::fs::write(contents.join("Info.plist"), "keep").unwrap();
+    let receipt = install.receipt();
+    let runtime = receipt.split_whitespace().next_back().unwrap();
+    std::fs::write(
+        contents.join("Resources/backend-manifest.json"),
+        json!({"version":"0.4.7","files":{"backend/ycoding-runtime":runtime}}).to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&other, applications.join(".ycoding-desktop.Zyx987")).unwrap();
+    std::fs::rename(
+        install.dir().join(".ycoding-native-release"),
+        install.dir().join(".ycoding-native-receipt.New123"),
+    )
+    .unwrap();
+    let before = Install::snapshot_of(&applications);
+    let output = install.update(&["--version", "0.4.7"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(install.requests().is_empty());
+    assert!(!install.desktop().exists());
+    assert_eq!(Install::snapshot_of(&applications), before);
+    install.assert_no_recorded_install();
+}
+
+#[test]
 fn update_without_an_installed_desktop_updates_only_the_cli_and_runtime() {
     if !pinned_signing() {
         return;

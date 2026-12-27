@@ -191,6 +191,25 @@ function App() {
     )
   }
 
+  if (scenario === "tail") {
+    return <div style="display:grid;height:100dvh;grid-template-rows:151px minmax(0,1fr) 46px;overflow:hidden">
+      <header>Shells</header>
+      <div class="op-page op-page--with-detail">
+        <div class="op-page__body">
+          <div class="op-page__main" />
+          <aside class="op-page__detail">
+            <header class="op-page__detail-bar"><h2>Shell</h2><button type="button" aria-label="Close detail">×</button></header>
+            <ShellOutputView shell={{ ...shellItem(), cwd: "/Users/dev/data/tasks/long-shared-prefix/private-worker/machine/Screen review" }}
+              ownerLabel="Main session" projectName="Shell twelve" assignment="Shell twelve member" sessionName="Shell twelve member" machineName="Isolated Paired Mac"
+              output={shellOutput()} now={() => 10000} onBack={() => record("back")} onOpenOwner={() => record("owner")} onOpenProject={() => record("project")}
+              onOpenSession={() => record("session")} onLoadMore={() => record("more")} onRetry={() => record("retry")} onStop={() => record("stop")} onRemove={() => record("remove")} />
+          </aside>
+        </div>
+      </div>
+      <footer id="checkBar">Shell output</footer>
+    </div>
+  }
+
   if (scenario === "shell-output") {
     return (
       <div class="op-page op-page--with-detail" style="padding:16px">
@@ -221,6 +240,9 @@ function App() {
       leadName="Coordinator"
       data={data}
       currentSessionID={currentSessionID()}
+      activeMachineID={scenario === "scope" ? "mac_a" : undefined}
+      onReadDirectory={scenario === "scope" ? async id => { record("directory:" + id); return "/work/child" } : undefined}
+      onReadBranch={scenario === "scope" ? async id => { record("branch:" + id); return "child/topic" } : undefined}
       connected
       now={() => 10000}
       projects={projects}
@@ -443,6 +465,24 @@ test("AgentDetailView resets draft/status on execution restart and catches rejec
   }
 })
 
+test("work facts load only for the inspected local child and disappear on selecting a foreign execution", async () => {
+  const page = await openScenario("scenario=scope", 950, 816)
+  try {
+    await page.evaluate(`window.__teamOps.setData(data => ({ ...data, tasks: data.tasks.map(task => ({ ...task, directory: undefined, branch: undefined })) }))`)
+    await waitFor(page, `!!document.querySelector('[data-task-id="ses_arch"] .team-ops__hit')`)
+    expect(await page.evaluate(`window.__teamOps.getEvents().length`, decodeNumber)).toBe(0)
+    await page.evaluate(`document.querySelector('[data-task-id="ses_arch"] .team-ops__hit').click()`)
+    const value = (label: string) => `[...document.querySelectorAll('[data-detail="agent"] dt')].find(dt => dt.textContent === "${label}")?.nextElementSibling.textContent`
+    await waitFor(page, `${value("Location")} === "/work/child" && ${value("Branch")} === "child/topic"`)
+    expect(await page.evaluate(`document.querySelector('[data-detail="agent"] dd[title="/work/child"]').getAttribute("aria-label")`, decodeString)).toBe("/work/child")
+    await page.evaluate(`document.querySelector('[data-task-id="ses_done"] .team-ops__hit').click()`)
+    await waitFor(page, `${value("Location")} === "Not reported by this machine" && ${value("Branch")} === "Not reported by this machine"`)
+    expect(await page.evaluate(`window.__teamOps.getEvents().sort().join(",")`, decodeString)).toBe("branch:ses_arch,directory:ses_arch")
+  } finally {
+    await page.close()
+  }
+})
+
 test("TeamOpsWorkspace clears selection and filters on root scope switch and marks stale restarted detail", async () => {
   const page = await openScenario("scenario=tree&project=cgrp_release")
   try {
@@ -470,6 +510,68 @@ test("TeamOpsWorkspace clears selection and filters on root scope switch and mar
     await page.close()
   }
 })
+
+test("completed agent detail closes through its visible pane control and returns to the same completed row", async () => {
+  const page = await openScenario("scenario=subagents", 375, 812)
+  try {
+    const hit = `document.querySelector('[data-task-id="ses_done"] .team-ops__hit')`
+    await page.evaluate(`${hit}.focus(); ${hit}.click()`)
+    await waitFor(page, `document.querySelector('[data-detail="agent"]')?.textContent.includes("Completed audit")`)
+    const close = `document.querySelector('.op-page__detail button[aria-label="Close detail"]')`
+    expect(await page.evaluate(`${close}.getClientRects().length`, decodeNumber)).toBe(1)
+    await page.evaluate(`${close}.click()`)
+    await waitFor(page, `!document.querySelector('.op-page__detail') && document.activeElement === ${hit}`)
+  } finally {
+    await page.close()
+  }
+}, 60_000)
+
+test("Shell output follows a complete final line above review and preserves scrollback and owner controls", async () => {
+  const page = await openScenario("scenario=tail", 950, 816)
+  const text = (lines: number) => `window.__teamOps.setShellOutput(current => ({ ...current, text: Array.from({length:${lines}}, (_, i) => String(i + 1)).join("\\n") + "\\n" }))`
+  const visible = (last: number) => `(() => {
+    const log = document.querySelector('pre.team-ops__logs')
+    const node = log?.firstChild
+    if (!node?.textContent.trimEnd().endsWith("${last}")) return false
+    const range = document.createRange()
+    const end = node.textContent.trimEnd().length
+    range.setStart(node, end - String(${last}).length)
+    range.setEnd(node, end)
+    const line = range.getBoundingClientRect()
+    const clip = log.getBoundingClientRect()
+    const footer = document.querySelector('#checkBar').getBoundingClientRect()
+    return line.height > 0 && line.top >= clip.top && line.bottom <= Math.min(clip.bottom, footer.top) &&
+      log.contains(document.elementFromPoint(line.left + 1, line.bottom - 1))
+  })()`
+  try {
+    for (const [width, height] of [[950, 816], [1363, 936], [375, 812]] as const) {
+      await page.setViewport(width, height)
+      await page.evaluate(text(4000))
+      await page.evaluate(`document.querySelector('.team-ops__more').open = true; document.querySelector('.op-page__detail').scrollTop = 0`)
+      const log = `document.querySelector('pre.team-ops__logs')`
+      await page.evaluate(`${log}.scrollTop = 50; ${log}.dispatchEvent(new Event('scroll'))`)
+      await page.evaluate(text(4001))
+      expect(await page.evaluate(`${log}.scrollTop`, decodeNumber)).toBe(50)
+      await page.evaluate(`document.querySelector('.team-ops__output-heading button').click()`)
+      await waitFor(page, visible(4001))
+      await page.evaluate(text(4002))
+      await waitFor(page, visible(4002))
+      await page.evaluate(`document.querySelector('.team-ops__more').open = false; document.querySelector('.op-page__detail').scrollTop = 0`)
+      await waitFor(page, `(() => {
+        const top = document.querySelector('.op-page__detail-bar').getBoundingClientRect().bottom
+        const bottom = document.querySelector('#checkBar').getBoundingClientRect().top
+        const buttons = [...document.querySelectorAll('.team-ops__info .team-ops__inline-link, .team-ops__ctrl button')]
+        return buttons.length === 5 && buttons.every(button => {
+          const r = button.getBoundingClientRect()
+          return r.top >= top && r.bottom <= bottom && button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+        })
+      })()`)
+      expect(await page.evaluate(`document.querySelector('.op-page__detail').scrollWidth <= document.querySelector('.op-page__detail').clientWidth + 1`, decodeBoolean)).toBe(true)
+    }
+  } finally {
+    await page.close()
+  }
+}, 60_000)
 
 test("ShellOutputView syncs avatar state and heading to effective output status and command", async () => {
   const page = await openScenario("scenario=shell-output")

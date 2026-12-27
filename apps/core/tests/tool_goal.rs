@@ -341,6 +341,63 @@ async fn named_checks_gate_unrun_stale_failed_and_timeout_runs_across_descendant
 }
 
 #[compio::test]
+async fn a_skipped_or_printed_check_never_clears_the_goal_after_an_edit() {
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    tool.autonomy
+        .set_goal(
+            &id("ses_tool"),
+            autonomy::Goal::new("Run `cargo test`", None, None),
+        )
+        .await
+        .unwrap();
+    record(
+        &f,
+        "ses_tool",
+        1,
+        "edit",
+        serde_json::json!({}),
+        serde_json::json!({}),
+        None,
+    );
+    for (index, command) in [
+        "true || cargo test",
+        "echo ok # && cargo test",
+        "exit 0; cargo test",
+        "cargo test | cat",
+        "cargo test; echo done",
+    ]
+    .iter()
+    .enumerate()
+    {
+        record(
+            &f,
+            "ses_tool",
+            2 + index as i64,
+            "shell",
+            serde_json::json!({"command":command}),
+            serde_json::json!({"exit":0}),
+            None,
+        );
+        let rejection = error(call(&tool, "ses_tool", act("complete")).await);
+        assert!(
+            rejection.contains("cargo test is unrun"),
+            "{command}: {rejection}"
+        );
+    }
+    record(
+        &f,
+        "ses_tool",
+        10,
+        "shell",
+        serde_json::json!({"command":"cd parser && cargo test --locked"}),
+        serde_json::json!({"exit":0}),
+        None,
+    );
+    call(&tool, "ses_tool", act("complete")).await.unwrap();
+}
+
+#[compio::test]
 async fn identical_rejections_exhaust_only_without_new_owner_or_descendant_work() {
     let f = ToolFixture::new();
     let tool = tool(&f);

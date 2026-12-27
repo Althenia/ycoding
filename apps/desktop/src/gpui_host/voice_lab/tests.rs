@@ -284,6 +284,67 @@ fn settings_voice_opens_as_a_page_with_every_section_and_narrow_windows_keep_tab
     );
 }
 
+#[gpui::test]
+fn the_preview_playhead_follows_only_current_measured_positions_even_with_reduced_motion(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct Preview(Lab);
+    impl gpui::Render for Preview {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let bars = match &self.0.playback {
+                Playback::Playing { bars, .. } => bars.as_slice(),
+                _ => &[],
+            };
+            gpui::div().w(px(400.)).child(page::preview_wave(
+                &self.0,
+                bars,
+                crate::presentation::shell_palette("dark", true),
+            ))
+        }
+    }
+    let mut lab = Lab::new(Prefs::default());
+    let model::Effect::Play { generation, .. } = lab.choose_voice("Aoede") else {
+        panic!("missing preview")
+    };
+    let (preview, cx) = cx.add_window_view(move |_, _| Preview(lab));
+    let levels = model::resample(&[0., 0.25, 1., 0.5]);
+    for (position, offset, reduced, current) in [
+        (0., 0., false, true),
+        (1., 100., false, true),
+        (4., 100., false, false),
+        (3., 300., true, true),
+    ] {
+        cx.update(|_, cx| {
+            cx.set_reduce_motion(reduced);
+            preview.update(cx, |preview, cx| {
+                let request = if current { generation } else { generation + 1 };
+                assert_eq!(
+                    preview.0.measured(request, levels.clone(), 4., position),
+                    current
+                );
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let track = cx.debug_bounds("voice-lab-bars").unwrap();
+        let head = cx.debug_bounds("voice-lab-playhead").unwrap();
+        assert_eq!(track.size.width, px(400.));
+        assert!(
+            (head.left() - track.left() - px(offset)).abs() <= px(1.),
+            "{head:?}"
+        );
+    }
+    preview.update(cx, |preview, cx| {
+        assert!(preview.0.finished(generation, None));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("voice-lab-playhead").unwrap().left(),
+        cx.debug_bounds("voice-lab-bars").unwrap().left()
+    );
+}
+
 #[test]
 fn the_recovery_waveform_draws_only_measured_levels() {
     assert!(wave_heights(&[]).is_empty());

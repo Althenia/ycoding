@@ -30,14 +30,14 @@ function receipts(output: string, only = steps) {
   for (const step of only) expect(run(output, "receipt", "0.4.7", step).exitCode).toBe(0)
 }
 
-test("the Ubuntu alpha verifies its own package and uses a stable update fixture", async () => {
+test.each(["0.4.3-alpha.2", "0.4.3-alpha.3"])("the Linux alpha %s verifies its own package and uses a stable update fixture", async (version) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-proof-alpha-"))
-  await archive(root, "package", "0.4.3-alpha.2", "release bytes")
+  await archive(root, "package", version, "release bytes")
   await archive(root, "fixture", "0.4.8", "fixture bytes")
-  for (const step of ["package-0.4.3-alpha.2", "fixture-0.4.8"]) {
+  for (const step of [`package-${version}`, "fixture-0.4.8"]) {
     await Bun.write(path.join(root, `${step}.log`), "built")
-    expect(run(root, "receipt", "0.4.3-alpha.2", step).exitCode).toBe(0)
-    expect(run(root, "current", "0.4.3-alpha.2", step).exitCode).toBe(0)
+    expect(run(root, "receipt", version, step).exitCode).toBe(0)
+    expect(run(root, "current", version, step).exitCode).toBe(0)
   }
 })
 

@@ -16,6 +16,7 @@ It does not own admission or wakes (`../pending.rs`, `../run_coordinator.rs`), p
 | --- | --- |
 | `mod.rs` | `Services`, `Local`, the drain and Step loop, fallback and recovery. Large; extract a sibling before adding another concern. |
 | `messages.rs`, `compaction.rs` | Lowers history to model messages and replays provider state; runner side of compaction. |
+| `planning.rs`, `failure.rs`, `guidance.rs`, `answer.rs` | Read the current task, match failed tool receipts, keep guidance in place and assess a draft before Step settlement. |
 | `composition.md` | Stable, provider-independent guidance for optional native `ycoding-ui` v2 views in selectable agents' replies ([contract](../../../../../specs/ycoding-ui.md)); its examples must compile without issues. Views and recorded context are data, not tools or authority. |
 | `publisher.rs`, `publication.rs`, `notifier.rs` | Durable and live event publication, MCP notifier. |
 | `ingress.rs`, `stall.rs`, `title.rs`, `helper.rs` | Slash command and shell admission, stall clocks, title task, helper-model streams. |
@@ -31,6 +32,7 @@ It does not own admission or wakes (`../pending.rs`, `../run_coordinator.rs`), p
 - Parked downstream ACP runs are closed gracefully via `Local::shutdown`, `Local::prune_idle_acp`, and `Local::retire_session` (on Session deletion, archival, revert commit, idle sweep, and runtime shutdown).
 - For the Codex route the runner adds the latest user message ID to `prepared.current_input_ids`; `apps/ai` derives HTTP turn state from it. A synthetic update (TeamView, skill, shell result) must never replace that ID ([provider rules](../../../../../AGENTS.md#providers-and-usage)).
 - Interrupted work settles through `../execution/interrupted.rs`; never replay a provider attempt or tool call.
+- A rejected draft is not a completed answer. Keep it in history without replaying it, permit one correction, and forbid tool use for presentation-only repairs. A named check needs its own current local result.
 
 ## Changing it
 
@@ -44,6 +46,7 @@ It does not own admission or wakes (`../pending.rs`, `../run_coordinator.rs`), p
 cargo test --locked -p ycoding-core --test session_runner_integration --test session_runner_fallback --test session_runner_auth_refresh
 cargo test --locked -p ycoding-core --test session_step_lifecycle --test session_react --test session_compaction_runner
 cargo test --locked -p ycoding-core --test prompt_prefix_stability --test provider_selection
+cargo test --locked -p ycoding-core --lib session::runner::answer
 cargo test --locked -p ycoding-core --test acp_runner --test antigravity_runner_contract   # ACP routes
 cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-core --all-targets -- -D warnings

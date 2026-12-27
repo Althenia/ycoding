@@ -61,15 +61,15 @@ fn fact(id: &str, time: i64) -> UsageAnalyticsRequest {
 
 fn legacy_fact_bytes(row: &UsageAnalyticsRequest) -> Vec<u8> {
     let legacy = UsageAnalyticsRequest {
+        cache_write_reported: None,
         usage_reported: None,
         outcome: None,
         ..row.clone()
     };
-    let mut bytes = common::unwrap_framed(&UsageAnalyticsRequestTable::encode(&legacy).unwrap());
-    assert_eq!(bytes[0], 3);
-    assert_eq!(bytes.pop(), Some(0));
-    assert_eq!(bytes.pop(), Some(0));
-    bytes[0] = 1;
+    let bytes = common::legacy_request(
+        common::unwrap_framed(&UsageAnalyticsRequestTable::encode(&legacy).unwrap()),
+        1,
+    );
     assert_eq!(UsageAnalyticsRequestTable::decode(&bytes).unwrap(), legacy);
     bytes
 }

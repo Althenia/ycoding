@@ -379,6 +379,15 @@ pub(crate) fn save_recent_models(
     write_atomic(path, &bytes, "recent-models")
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttentionCue {
+    #[default]
+    Event,
+    Glass,
+    Felt,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attention {
@@ -392,6 +401,10 @@ pub struct Attention {
     pub task_complete: bool,
     #[serde(default = "attention_on")]
     pub task_failed: bool,
+    #[serde(default)]
+    pub cue: AttentionCue,
+    #[serde(default)]
+    pub show_session_title: bool,
 }
 
 fn attention_on() -> bool {
@@ -408,6 +421,8 @@ impl Default for Attention {
             needs_input: true,
             task_complete: true,
             task_failed: true,
+            cue: AttentionCue::Event,
+            show_session_title: false,
         }
     }
 }
@@ -588,11 +603,15 @@ mod tests {
                 volume: 0.5,
                 needs_input: true,
                 task_complete: true,
-                task_failed: true
+                task_failed: true,
+                cue: AttentionCue::Event,
+                show_session_title: false,
             }
         );
         let changed = Attention {
             enabled: true,
+            cue: AttentionCue::Felt,
+            show_session_title: true,
             volume: 0.25,
             ..defaults
         };

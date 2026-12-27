@@ -1,6 +1,6 @@
 use super::*;
 use std::ops::Range;
-use ycoding_client::transcript::{FOLLOWING, Limit, Place, READING, weight};
+use ycoding_client::transcript::{FOLLOWING, Limit, Place, READING, stored, weight};
 
 /// Each run of a Session that is not open.
 pub(super) const PARKED: Limit = Limit {
@@ -107,14 +107,6 @@ pub(super) struct Rows {
     marks: BTreeMap<String, String>,
     loaded: BTreeMap<String, u64>,
     by_id: bool,
-}
-
-/// The service reads on from any stored message by its ID.
-fn stored(message: &Value) -> bool {
-    matches!(
-        field(message, "type"),
-        Some("user" | "assistant" | "synthetic" | "shell" | "system")
-    ) && field(message, "id").is_some_and(|id| id.starts_with("msg_"))
 }
 
 pub(super) fn edge<'a>(
@@ -834,6 +826,42 @@ mod tests {
         }
         assert_eq!(transcript.messages.last().unwrap()["id"], "msg_10000");
         assert!(transcript.after.is_none() && transcript.before.is_some());
+    }
+
+    #[test]
+    fn a_reader_surrounded_by_stored_notices_can_page_in_both_directions() {
+        for kind in ["skill", "agent-switched", "model-switched"] {
+            let mut latest = page(0..100, 100);
+            for row in latest["messages"].as_array_mut().unwrap() {
+                row["type"] = json!(kind);
+            }
+            let mut transcript = Transcript {
+                bounded: true,
+                ..Transcript::default()
+            };
+            transcript.latest("ses_a", EPOCH, latest).unwrap();
+            transcript.anchor = Some(Anchor {
+                id: "msg_00050".into(),
+                line: 0,
+            });
+            transcript.fit(
+                Limit {
+                    rows: 12,
+                    bytes: READING.bytes,
+                },
+                FOLLOWING,
+            );
+            assert!(transcript.messages.len() <= 12);
+            assert_eq!(
+                transcript.before.as_deref(),
+                Some(first(&transcript).as_str())
+            );
+            assert_eq!(
+                transcript.after.as_deref(),
+                Some(last(&transcript).as_str())
+            );
+            assert_run(&transcript);
+        }
     }
 
     #[test]

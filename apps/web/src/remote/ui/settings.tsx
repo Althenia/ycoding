@@ -18,12 +18,13 @@ import { accessCapabilities } from "./access-capabilities"
 import { isAllowedSettingsUrl } from "./interaction-control"
 import { VoiceAudioPage, type VoicePageScreen } from "./voice-audio-page"
 import { VoiceAudioSettingsSection } from "./voice-audio-settings-section"
+import { readNotificationContent, writeNotificationContent, type NotificationContent } from "../alert"
 import { filterSummary, pushFilterWire, readFilter } from "../coordination"
 import { createRemoteQuery } from "../query"
 import { keepAwakeBatteryCaution, keepAwakeView } from "../keep-awake"
 import { keepAwakeState, usageRead } from "../queries"
 import { createPushHttp, createRemoteHttp } from "../http"
-import { browserPushPlatform, disablePush, enablePush, pushStatusView, savePushCategories, syncPushState, type PushPlatform, type PushStatus } from "../push"
+import { browserPushPlatform, disablePush, enablePush, notificationPermission, onNotificationReturn, pushStatusView, savePushCategories, syncPushState, type PushPlatform, type PushStatus } from "../push"
 import type { OfficeSettingsStore, WorkspacePresentation } from "../office/storage"
 import type { OfficePreferences } from "../office/types"
 import {
@@ -35,6 +36,12 @@ import {
   type EnrollmentInstructions,
 } from "../view-model"
 import {
+  announceContentChange,
+  ATTENTION_SOUND_KEY,
+  CONTENT_CHANGED_KEY,
+  readAttentionSound,
+  writeAttentionSound,
+  type AttentionSound,
   NOTIFICATION_CATEGORIES,
   NOTIFICATION_CHANNELS,
   describeNotificationPermission,
@@ -1528,7 +1535,13 @@ export function NotificationSettings(props: {
 } = {}): JSX.Element {
   const notificationPreferences = createNotificationPreferences()
   const preferences = useStore(notificationPreferences.store)
-  const [permission, setPermission] = createSignal(typeof Notification === "undefined" ? undefined : Notification.permission)
+  const [permission, setPermission] = createSignal(notificationPermission())
+  const [requesting, setRequesting] = createSignal(false)
+  const [sound, setSound] = createSignal(readAttentionSound())
+  const [soundError, setSoundError] = createSignal(false)
+  const [content, setContent] = createSignal<NotificationContent | undefined>("full")
+  const [contentBusy, setContentBusy] = createSignal(true)
+  const [contentError, setContentError] = createSignal(false)
   const [pushStatus, setPushStatus] = createSignal<PushStatus>("unsupported")
   const [pushBusy, setPushBusy] = createSignal(true)
   const [pushError, setPushError] = createSignal("")
@@ -1539,29 +1552,67 @@ export function NotificationSettings(props: {
 
   const storedCategories = () => pushCategoriesFor(readNotificationPreferences())
   const storedFilter = () => pushFilterWire(readFilter())
+  let readID = 0
+  let saving = false
+  const loadContent = async () => {
+    if (saving) return
+    const key = ++readID
+    const choice = await readNotificationContent()
+    if (!active || key !== readID) return
+    setContent(choice)
+    setContentBusy(false)
+  }
+  const changeContent = async (choice: NotificationContent) => {
+    if (saving) return
+    saving = true
+    readID++
+    setContentBusy(true)
+    const saved = await writeNotificationContent(choice)
+    saving = false
+    if (saved) announceContentChange()
+    if (!active) return
+    setContentError(!saved)
+    await loadContent()
+  }
+  const changeSound = (choice: AttentionSound) => {
+    const saved = writeAttentionSound(choice)
+    setSoundError(!saved)
+    setSound(readAttentionSound())
+  }
   const refresh = (event: StorageEvent) => {
     if (event.key === NOTIFICATION_STORAGE_KEY || event.key === null) notificationPreferences.reload()
+    if (event.key === ATTENTION_SOUND_KEY || event.key === null) setSound(readAttentionSound())
+    if (event.key === CONTENT_CHANGED_KEY || event.key === null) void loadContent()
   }
-
+  const syncPush = async (platform: PushPlatform, register: boolean) => {
+    setPushBusy(true)
+    const status = await syncPushState(platform, pushHttp, register ? storedCategories : undefined, storedFilter)
+    if (!active) return
+    setPushStatus(status)
+    setPushBusy(false)
+  }
+  const onReturn = (current: NotificationPermission | undefined) => {
+    void loadContent()
+    if (current === permission()) return
+    setPermission(current)
+    if (pushPlatform && !pushBusy() && !requesting()) void syncPush(pushPlatform, false)
+  }
   onMount(() => {
     pushPlatform = browserPushPlatform()
     window.addEventListener("storage", refresh)
+    onCleanup(onNotificationReturn(onReturn))
     onCleanup(() => window.removeEventListener("storage", refresh))
-    void syncPushState(pushPlatform, pushHttp, storedCategories, storedFilter).then((status) => {
-      if (!active) return
-      setPushStatus(status)
-      setPushBusy(false)
-    })
+    void loadContent()
+    void syncPush(pushPlatform, true)
   })
-  onCleanup(() => {
-    active = false
-  })
+  onCleanup(() => { active = false })
 
   const togglePush = async () => {
     if (!pushPlatform || pushBusy()) return
     setPushBusy(true)
     const result = pushStatus() === "on" ? await disablePush(pushPlatform, pushHttp) : await enablePush(pushPlatform, pushHttp, storedCategories, storedFilter)
     if (!active) return
+    setPermission(notificationPermission())
     setPushStatus(result.status)
     setPushError(result.message ?? "")
     setPushBusy(false)
@@ -1582,17 +1633,30 @@ export function NotificationSettings(props: {
   }
   const reset = () => {
     notificationPreferences.store.setState(() => DEFAULT_NOTIFICATION_PREFERENCES)
+    changeSound("off")
+    void changeContent("full")
     void saveCategories()
   }
   props.registerReset?.(reset)
   onCleanup(() => props.registerReset?.(undefined))
-  const systemAlerts = () => permission() === "granted" && NOTIFICATION_CATEGORIES.some((category) => preferences()[category.id].desktop)
+  const systemAlerts = () => permission() === "granted" && Object.values(preferences()).some(entry => entry.desktop)
   const toggleSystemAlerts = async () => {
+    if (requesting()) return
     const enable = !systemAlerts()
-    if (permission() === "default") setPermission(await Notification.requestPermission())
-    if (permission() !== "granted") return
-    NOTIFICATION_CATEGORIES.filter((category) => preferences()[category.id].desktop !== enable)
-      .forEach((category) => notificationPreferences.toggle(category.id, "desktop"))
+    if (notificationPermission() === "default") {
+      setRequesting(true)
+      const answer = await Notification.requestPermission().catch(notificationPermission)
+      if (!active) return
+      setRequesting(false)
+      setPermission(answer)
+    }
+    if (notificationPermission() !== "granted") return
+    const current = readNotificationPreferences()
+    const channels = (category: AlertPreference) => ({ ...current[category], desktop: enable })
+    notificationPreferences.store.setState(() => ({
+      "agent-completed": channels("agent-completed"), "approval-requested": channels("approval-requested"),
+      "task-failed": channels("task-failed"), "machine-offline": channels("machine-offline"), "quota-pace": channels("quota-pace"),
+    }))
     await saveCategories()
   }
   const alertRow = (category: NotificationCategory, label: string, hint: string) => (
@@ -1603,19 +1667,39 @@ export function NotificationSettings(props: {
 
   return <>
     <SettingsGroup id="notification-attention-heading" title="Attention">
-      {alertRow("approval-requested", "Needs your input", "Questions and decisions waiting for you.")}
-      {alertRow("agent-completed", "Task complete", "A Session and everything it started has finished.")}
-      <SettingsRow label="Task failed" hint="System alerts for a run that stopped with an error.">
+      {alertRow("approval-requested", "Needs your input", "In-app alerts for questions and decisions.")}
+      {alertRow("agent-completed", "Task complete", "In-app alerts when a Session and all its work finish.")}
+      <SettingsRow label="Task failed" hint="System alerts for failed work or a lost result.">
         <SwitchControl label="Task failed" checked={preferences()["task-failed"].desktop} onToggle={() => void update("task-failed", "desktop")} />
       </SettingsRow>
     </SettingsGroup>
     <SettingsGroup id="notification-delivery-heading" title="Delivery">
-      <SettingsRow label="Attention sound" hint="Alerts play no sound of their own in this browser."><SettingsValue>None</SettingsValue></SettingsRow>
-      <SettingsRow label="System alerts" hint={describeNotificationPermission(permission())} hintID="system-alerts-status">
-        <SwitchControl label="System alerts" describedBy="system-alerts-status" checked={systemAlerts()} disabled={permission() === undefined || permission() === "denied"} onToggle={() => void toggleSystemAlerts()} />
+      <SettingsRow label="Attention sound" hint="Plays for new in-app alerts when browser audio is allowed.">
+        <select aria-label="Attention sound" value={sound()} onChange={event => {
+          const choice = event.currentTarget.value
+          changeSound(choice === "glass" || choice === "felt" ? choice : "off")
+          event.currentTarget.value = sound()
+        }}>
+          <option value="off">None</option><option value="glass">Glass</option><option value="felt">Felt</option>
+        </select>
       </SettingsRow>
-      <SettingsRow label="Notification content" hint="Content visible on your lock screen."><SettingsValue>Session title and status</SettingsValue></SettingsRow>
-      <SettingsLink label="Voice & audio" hint="Preview or change alert sounds." onOpen={(source) => props.onOpenVoice?.(source)} />
+      <Show when={soundError()}><p class="preferences__alert" role="alert">Attention sound was not saved. Browser storage is unavailable.</p></Show>
+      <SettingsRow label="System alerts" hint={describeNotificationPermission(permission())} hintID="system-alerts-status">
+        <SwitchControl label="System alerts" describedBy="system-alerts-status" checked={systemAlerts()} disabled={requesting() || permission() === undefined || permission() === "denied"} onToggle={() => void toggleSystemAlerts()} />
+      </SettingsRow>
+      <SettingsRow label="Notification content" hint="Applies to new alerts on this browser’s lock screen, across accounts and after sign-out.">
+        <Show when={content() !== undefined} fallback={<SettingsValue>Details hidden · browser storage unavailable</SettingsValue>}>
+          <select aria-label="Notification content" aria-busy={contentBusy()} disabled={contentBusy()} value={content()} onChange={event => {
+            const choice = event.currentTarget.value === "full" ? "full" : "hidden"
+            event.currentTarget.value = content() ?? "hidden"
+            void changeContent(choice)
+          }}>
+            <option value="full">Session title and status</option><option value="hidden">Hide details</option>
+          </select>
+        </Show>
+      </SettingsRow>
+      <Show when={contentError()}><p class="preferences__alert" role="alert">Notification content was not saved. Check browser storage and try again.</p></Show>
+      <SettingsLink label="Voice & audio" hint="Preview voice samples and Live Control sounds." onOpen={(source) => props.onOpenVoice?.(source)} />
     </SettingsGroup>
     <SettingsMore summary="More">
     {alertRow("machine-offline", "Machine offline", "A paired machine stops reporting.")}

@@ -2910,19 +2910,13 @@ fn lifecycle(
 }
 
 fn part_lifecycle(part: &Value, summary: Option<&str>, now: u64) -> Lifecycle {
-    tool_lifecycle(part, None, summary, false, now)
+    tool_lifecycle(part, summary, false, now)
 }
 
-fn tool_lifecycle(
-    part: &Value,
-    status: Option<&str>,
-    summary: Option<&str>,
-    failed: bool,
-    now: u64,
-) -> Lifecycle {
+fn tool_lifecycle(part: &Value, summary: Option<&str>, failed: bool, now: u64) -> Lifecycle {
     let time = &part["time"];
     lifecycle(
-        status.unwrap_or(field(&part["state"], "status").unwrap_or("completed")),
+        field(&part["state"], "status").unwrap_or("completed"),
         (
             time["created"].as_u64(),
             time["ran"].as_u64(),
@@ -3406,7 +3400,6 @@ fn activity_tool(frame: &mut Frame, part: &Value) {
         .filter(|_| !matches!(status, "error" | "streaming"))
         .and_then(|_| output_of(part))
         .and_then(|output| outcome(&output));
-    let background = background_shell(part, kind, status, frame.shells);
     let (tool, detail) = if kind == "shell" {
         (
             match (&result, command) {
@@ -3450,9 +3443,7 @@ fn activity_tool(frame: &mut Frame, part: &Value) {
         format!("{tool} {detail}")
     };
     let text = worktree_summary(&text);
-    let summary = if background {
-        Some("background".to_owned())
-    } else if kind == "skill" && status == "completed" {
+    let summary = if kind == "skill" && status == "completed" {
         Some(
             if field(&input, "resource").is_some() {
                 "Resource read"
@@ -3466,13 +3457,34 @@ fn activity_tool(frame: &mut Frame, part: &Value) {
     } else {
         result.as_ref().map(Outcome::status)
     };
-    let lifecycle = tool_lifecycle(
-        part,
-        background.then_some("running"),
-        summary.as_deref(),
-        result.as_ref().is_some_and(Outcome::failed),
-        frame.now,
-    );
+    let lifecycle = if let Some(shell) = background_shell(part, kind, status, frame.shells) {
+        let running = shell.status() == "running";
+        let mut status = format!("{} · background", terminal::safe(&shell.state()));
+        let elapsed = crate::shell::elapsed(&shell.info, frame.now);
+        if !elapsed.is_empty() && (running || shell.info["time"]["completed"].is_number()) {
+            status.push_str(" · ");
+            status.push_str(&elapsed);
+        }
+        let (label, color) = if running {
+            ("running", INFO)
+        } else if shell.tone() == ERROR {
+            ("failed", ERROR)
+        } else {
+            ("done", SUCCESS)
+        };
+        Lifecycle {
+            label,
+            color,
+            status,
+        }
+    } else {
+        tool_lifecycle(
+            part,
+            summary.as_deref(),
+            result.as_ref().is_some_and(Outcome::failed),
+            frame.now,
+        )
+    };
     frame.activity(
         (lifecycle.marker(), lifecycle.color),
         &lines_glyphs(&text, TEXT),
@@ -3480,16 +3492,17 @@ fn activity_tool(frame: &mut Frame, part: &Value) {
     );
 }
 
-fn background_shell(
+fn background_shell<'a>(
     part: &Value,
     kind: &str,
     status: &str,
-    shells: &[crate::shell::Shell],
-) -> bool {
-    kind == "shell"
-        && status != "streaming"
-        && field(&part["state"]["structured"], "shellID")
-            .is_some_and(|id| shells.iter().any(|shell| shell.id == id))
+    shells: &'a [crate::shell::Shell],
+) -> Option<&'a crate::shell::Shell> {
+    if kind != "shell" || matches!(status, "streaming" | "error") {
+        return None;
+    }
+    let id = field(&part["state"]["structured"], "shellID")?;
+    shells.iter().find(|shell| shell.id == id)
 }
 
 fn decision(frame: &mut Frame, part: &Value) {
@@ -4523,7 +4536,7 @@ fn execute(frame: &mut Frame, part: &Value) {
         };
         lines.push(format!("↳ {tool}{args} · {state}"));
     }
-    let lifecycle = tool_lifecycle(part, None, None, failed, frame.now);
+    let lifecycle = tool_lifecycle(part, None, failed, frame.now);
     let running = matches!(status, "streaming" | "running") && !failed;
     let (marker, color) = if failed {
         ("!!", ERROR)
@@ -4946,9 +4959,10 @@ pub(crate) fn clock_sample(
                     Some("tool") => {
                         let status = field(&part["state"], "status").unwrap_or("completed");
                         let name = display(field(part, "name").unwrap_or_default());
-                        if !matches!(status, "completed" | "error")
-                            || background_shell(part, name, status, shells)
-                        {
+                        if background_shell(part, name, status, shells).map_or_else(
+                            || !matches!(status, "completed" | "error"),
+                            |shell| shell.status() == "running",
+                        ) {
                             sample = now;
                             return true;
                         }

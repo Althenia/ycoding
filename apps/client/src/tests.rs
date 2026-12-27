@@ -455,6 +455,75 @@ fn scoped_requests_preserve_named_query_and_selector_fields() {
 }
 
 #[compio::test]
+async fn meeting_offers_never_downgrade_to_an_ordinary_start_on_an_older_peer() {
+    let location = Scope::Location(Location {
+        directory: "/fixture".into(),
+        workspace_id: None,
+    });
+    for mismatch in [true, false] {
+        let (client, mut peer) = boot_with_digest(SOURCE, SOURCE, mismatch).await;
+        let client = client.unwrap();
+        let start = value(
+            r#"{"query":{},"request_id":"start","capture_source":"meet-tab","include_mic":false}"#,
+        );
+        let switch = value(
+            r#"{"query":{},"meeting_id":"room","request_id":"switch","action":"capture","capture_source":"system-audio","include_mic":true}"#,
+        );
+        let plain = value(r#"{"query":{},"request_id":"plain"}"#);
+        for (name, body) in [
+            ("meeting.start", start),
+            ("meeting.control", switch),
+            ("meeting.start", plain),
+        ] {
+            let offer = wire::field(&body, "capture_source").is_some();
+            let call = client.call(name, location.clone(), body.clone());
+            if mismatch && offer {
+                let refused = timeout(Duration::from_secs(2), call)
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert!(refused.to_string().contains("matching runtime"));
+                continue;
+            }
+            let (reply, ()) = futures_util::join!(call, async {
+                let sent = peer.request(name).await;
+                let decoded =
+                    domain_json::decode(&operation(name).request_type, &sent.payload).unwrap();
+                for key in [
+                    "capture_source",
+                    "include_mic",
+                    "meeting_id",
+                    "request_id",
+                    "action",
+                ] {
+                    assert_eq!(wire::field(&decoded, key), wire::field(&body, key));
+                }
+                let response = if offer {
+                    value(
+                        r#"{"meeting_id":"room","session_id":"private","phase":"ready","mode":"listen","muted":false,"speaking_enabled":false,"revision":1,"dropped_audio_ms":0,"speaking":false,"capture_state":"pending"}"#,
+                    )
+                } else {
+                    value(
+                        r#"{"meeting_id":"room","session_id":"private","phase":"ready","mode":"listen","muted":false,"speaking_enabled":false,"revision":1,"dropped_audio_ms":0,"speaking":false}"#,
+                    )
+                };
+                peer.reply(
+                    sent,
+                    name,
+                    v5::result::Outcome::Success(payload(&operation(name).result_type, &response)),
+                )
+                .await;
+            });
+            let room = reply.unwrap();
+            assert_eq!(
+                wire::field(&room, "capture_state"),
+                offer.then(|| wire::text("pending")).as_ref()
+            );
+        }
+    }
+}
+
+#[compio::test]
 async fn ready_pins_authenticated_health_getters_but_digest_is_diagnostic() {
     let (accepted, _peer) = boot(SOURCE, SOURCE).await;
     let accepted = accepted.unwrap();

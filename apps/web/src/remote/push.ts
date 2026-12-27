@@ -1,7 +1,8 @@
-import type { PushCategories, PushKeys } from "@ycoding-ai/remote"
+import type { PushKeys } from "@ycoding-ai/remote"
 import { isInstalledApp } from "../pwa/installed"
 import { createPushHttp } from "./http"
-import { pushProjectChoices, type PushCoordinationFilter } from "./coordination"
+import { externalKinds, pushFilterWire, pushProjectChoices, readFilter, type PushCoordinationFilter } from "./coordination"
+import type { PushChoices } from "./preferences"
 
 export type PushStatus = "unsupported" | "unavailable" | "blocked" | "off" | "needs-setup" | "on" | "error"
 
@@ -25,7 +26,7 @@ type Registration = { readonly pushManager: { getSubscription: () => Promise<Sub
 
 type PushHttp = Pick<ReturnType<typeof createPushHttp>, "key" | "subscribe" | "remove">
 type CoordinationFilter = () => PushCoordinationFilter | undefined
-const noFilter: CoordinationFilter = () => undefined
+const storedFilter: CoordinationFilter = () => pushFilterWire(readFilter())
 
 export type PushPlatform = {
   readonly secure: boolean
@@ -34,6 +35,23 @@ export type PushPlatform = {
   readonly permission: () => NotificationPermission
   readonly requestPermission: () => Promise<NotificationPermission>
   readonly registration: () => Promise<Registration>
+}
+
+export function notificationPermission() {
+  return typeof Notification === "undefined" ? undefined : Notification.permission
+}
+
+export function onNotificationReturn(update: (current: NotificationPermission | undefined) => void) {
+  const check = (event: Event) => {
+    if (event.type === "visibilitychange" && document.hidden) return
+    update(notificationPermission())
+  }
+  window.addEventListener("focus", check)
+  document.addEventListener("visibilitychange", check)
+  return () => {
+    window.removeEventListener("focus", check)
+    document.removeEventListener("visibilitychange", check)
+  }
 }
 
 export function browserPushPlatform(): PushPlatform {
@@ -52,7 +70,7 @@ export function pushSupport(platform: PushPlatform): PushStatus {
   return "off"
 }
 
-export async function syncPushState(platform: PushPlatform, http: PushHttp, categories: () => PushCategories, filter: CoordinationFilter = noFilter): Promise<PushStatus> {
+export async function syncPushState(platform: PushPlatform, http: PushHttp, categories?: () => PushChoices, filter: CoordinationFilter = storedFilter): Promise<PushStatus> {
   const support = pushSupport(platform)
   if (support !== "off") return support
   const key = await http.key()
@@ -65,6 +83,7 @@ export async function syncPushState(platform: PushPlatform, http: PushHttp, cate
     if (!existing) return platform.permission() === "granted" ? "needs-setup" : "off"
     const madeFor = existing.options?.applicationServerKey
     const stale = madeFor !== undefined && madeFor !== null && !sameBytes(new Uint8Array(madeFor), applicationServerKey)
+    if (!categories) return stale ? "needs-setup" : "on"
     if (stale) await existing.unsubscribe()
     const current = stale ? await manager.subscribe({ userVisibleOnly: true, applicationServerKey }) : existing
     const input = subscriptionInput(current)
@@ -93,14 +112,20 @@ function serialized<Value>(write: () => Promise<Value>): Promise<Value> {
   return next
 }
 
-function register(http: PushHttp, input: { readonly endpoint: string; readonly keys: PushKeys }, categories: () => PushCategories, filter: CoordinationFilter) {
+function register(http: PushHttp, input: { readonly endpoint: string; readonly keys: PushKeys }, categories: () => PushChoices, filter: CoordinationFilter) {
   return serialized(async () => {
     const choices = pushProjectChoices()
     const key = choices === undefined ? undefined : await http.key()
     if (key !== undefined && !key.ok) return key
     const kept = key?.value.projectFilters === true
-    const coordinationFilter = choices === undefined || kept ? filter() : choices.widest
-    return http.subscribe({ ...input, categories: categories(), ...(coordinationFilter === undefined ? {} : { coordinationFilter }), ...(choices !== undefined && kept ? { projectFilters: choices.projects } : {}) })
+    const selected = choices === undefined || kept ? filter() : choices.widest
+    const { only, ...channels } = categories()
+    const restrict = (current: Pick<PushCoordinationFilter, "categories">) =>
+      (current.categories ?? externalKinds).filter(kind => kind === "completion" || (kind === "failure") === (only === "failure"))
+    const coordinationFilter = only === undefined ? selected : { scope: "all" as const, ...selected, categories: restrict(selected ?? {}) }
+    const projects = kept ? choices?.projects : undefined
+    const projectFilters = only === undefined ? projects : projects?.map(project => ({ ...project, categories: restrict(project) }))
+    return http.subscribe({ ...input, categories: channels, ...(coordinationFilter === undefined ? {} : { coordinationFilter }), ...(projectFilters === undefined ? {} : { projectFilters }) })
   })
 }
 
@@ -108,7 +133,7 @@ function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index])
 }
 
-export async function enablePush(platform: PushPlatform, http: PushHttp, categories: () => PushCategories, filter: CoordinationFilter = noFilter): Promise<{ status: PushStatus; message?: string }> {
+export async function enablePush(platform: PushPlatform, http: PushHttp, categories: () => PushChoices, filter: CoordinationFilter = storedFilter): Promise<{ status: PushStatus; message?: string }> {
   const support = pushSupport(platform)
   if (support !== "off") return { status: support }
   const permission = await platform.requestPermission()
@@ -137,7 +162,7 @@ export async function enablePush(platform: PushPlatform, http: PushHttp, categor
   }
 }
 
-export async function savePushCategories(platform: PushPlatform, http: PushHttp, categories: () => PushCategories, filter: CoordinationFilter = noFilter): Promise<{ status: PushStatus; message?: string }> {
+export async function savePushCategories(platform: PushPlatform, http: PushHttp, categories: () => PushChoices, filter: CoordinationFilter = storedFilter): Promise<{ status: PushStatus; message?: string }> {
   try {
     const subscription = pushSupport(platform) === "off" ? await (await platform.registration()).pushManager.getSubscription() : null
     if (!subscription) return { status: "off" }

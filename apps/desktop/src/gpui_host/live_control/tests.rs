@@ -279,6 +279,142 @@ fn pill_right_button_shows_send_when_text_present_and_mic_when_empty() {
     assert!(pill_has_draft("Highlight the editor"));
 }
 
+#[gpui::test]
+fn done_returns_keyboard_focus_and_the_first_display_binding_keeps_the_pen_active(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct Drawing {
+        panel: Panel,
+        opener: FocusHandle,
+        done: FocusHandle,
+    }
+    impl gpui::Render for Drawing {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .child(div().track_focus(&self.opener).child("Editor"))
+                .when(self.panel.draw_mode, |body| {
+                    body.child(div().track_focus(&self.done).child("Done"))
+                })
+        }
+    }
+    let (scene, cx) = cx.add_window_view(|_, cx| Drawing {
+        panel: Panel::default(),
+        opener: cx.focus_handle(),
+        done: cx.focus_handle(),
+    });
+    cx.update(|window, cx| {
+        scene.update(cx, |drawing, cx| {
+            window.focus(&drawing.opener, cx);
+            drawing.panel.set_drawing(true, window, cx);
+            drawing
+                .panel
+                .sync_scope(None, (1440., 0.), 2., (1280., 800.));
+            assert!(drawing.panel.draw_mode);
+            drawing.panel.ink.begin(Point { x: 0.1, y: 0.3 });
+            drawing.panel.ink.extend(Point { x: 0.7, y: 0.6 });
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        scene.update(cx, |drawing, cx| {
+            window.focus(&drawing.done, cx);
+            assert!(drawing.done.is_focused(window));
+            drawing.panel.set_drawing(false, window, cx);
+            assert!(!drawing.panel.draw_mode && !drawing.panel.ink.drawing);
+            assert_eq!(drawing.panel.ink.strokes[0].len(), 2);
+            assert!(drawing.opener.is_focused(window));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| assert!(scene.read(cx).opener.is_focused(window)));
+}
+
+#[gpui::test]
+fn target_loss_and_the_pill_stop_dispatch_retire_ink_without_stopping_a_replacement(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut menu = PillMenu::new();
+    let mark = |panel: &mut Panel| {
+        panel.draw_mode = true;
+        panel.ink.begin(Point { x: 0.2, y: 0.3 });
+        panel.ink.extend(Point { x: 0.6, y: 0.7 });
+    };
+    menu.panel.sync_target(Some(&menu.flow.view));
+    mark(&mut menu.panel);
+    menu.panel.sync_target(Some(&menu.flow.view));
+    assert!(menu.panel.draw_mode && menu.panel.ink.drawing);
+    menu.flow.changed(None);
+    let read = menu.flow.next().unwrap();
+    assert!(matches!(read, Call::Status));
+    menu.flow.finish(
+        read,
+        Output::Status(Ok((
+            Status::Stopped {
+                platform: Platform::Macos,
+                generation: generation(),
+                reason: StopReason::TargetLost,
+                cleanup: Cleanup::Complete,
+            },
+            None,
+        ))),
+    );
+    menu.panel.sync_target(Some(&menu.flow.view));
+    assert!(!menu.panel.draw_mode && !menu.panel.ink.drawing && menu.panel.ink.strokes.is_empty());
+    assert!(menu.flow.view.stoppable().is_none());
+    let mut current = PillMenu::new();
+    current.panel.sync_target(Some(&current.flow.view));
+    mark(&mut current.panel);
+    let (sender, receiver) = async_channel::unbounded();
+    let shown = current.flow.view.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| StopSurface {
+        view: shown,
+        surface: Surface::Pill,
+        sender,
+    });
+    let stop = cx.debug_bounds("live-pill-stop").unwrap();
+    cx.simulate_click(stop.center(), Default::default());
+    let Ok(HostAction::Live(Action::Stop(owner, grant))) = receiver.try_recv() else {
+        panic!("missing Stop")
+    };
+    assert!(receiver.try_recv().is_err());
+    let mut stale = owner.clone();
+    stale.revision += 1;
+    assert!(
+        current
+            .panel
+            .stop(&current.flow.view, stale, grant.clone())
+            .is_none()
+    );
+    assert!(
+        current
+            .panel
+            .stop(
+                &current.flow.view,
+                owner.clone(),
+                Generation("stale".into())
+            )
+            .is_none()
+    );
+    assert!(current.panel.draw_mode && current.panel.ink.drawing);
+    let (recipient, command) = current
+        .panel
+        .stop(&current.flow.view, owner, grant)
+        .unwrap();
+    assert_eq!(recipient, current.flow.view.owner);
+    current.flow.command(command);
+    assert!(
+        !current.panel.draw_mode
+            && !current.panel.ink.drawing
+            && current.panel.ink.strokes.is_empty()
+    );
+    assert!(
+        matches!(current.flow.next(),Some(Call::Mutation(Command::Stop(sent))) if sent==generation())
+    );
+    assert!(current.flow.next().is_none());
+}
+
 #[test]
 fn panel_clears_ink_and_draw_mode_on_stop_pause_or_revocation() {
     let mut panel = Panel::default();
@@ -338,6 +474,37 @@ fn pill_visual_state_blocks_non_clean_stops_and_mid_run_revocation() {
             "non-clean stop reason {reason:?} must never render as Done"
         );
     }
+}
+
+#[test]
+fn rechecking_a_paused_mac_grant_blocks_resume_after_revocation_and_preserves_stop() {
+    let mut menu = PillMenu::new();
+    let flow = &mut menu.flow;
+    let paused = Status::Paused {
+        platform: Platform::Macos,
+        generation: generation(),
+        label: "Synthetic target".into(),
+        reason: PauseReason::UserTakeover,
+    };
+    flow.view.status = Read::Ready(paused.clone());
+    flow.view.report = Some(pill_report(true));
+    let command = menu
+        .panel
+        .refresh_on_return(&flow.view)
+        .expect("paused session must recheck");
+    flow.command(command);
+    let status = flow.next().unwrap();
+    assert!(matches!(status, Call::Status));
+    flow.finish(status, Output::Status(Ok((paused, None))));
+    let access = flow.next().unwrap();
+    assert!(matches!(access, Call::Capabilities));
+    flow.finish(access, Output::Capabilities(Some(Report::parse(&json!({
+        "pill":true, "capabilities":{"accessibility":"granted","screenRecording":"missing","helperAttended":"granted"}
+    })))));
+    assert_eq!(pill_visual_state(&flow.view), PillVisual::Blocked);
+    flow.command(Command::Resume(generation()));
+    assert!(flow.next().is_none());
+    assert_stop_is_sent(flow);
 }
 
 #[test]

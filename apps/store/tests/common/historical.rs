@@ -1,6 +1,16 @@
 #![allow(dead_code)]
 use super::{IndexDefinition, TableDeclaration};
 
+pub fn legacy_request(mut bytes: Vec<u8>, version: u8) -> Vec<u8> {
+    assert_eq!(bytes[0], 4);
+    assert!((1..=3).contains(&version));
+    for _ in version..4 {
+        assert_eq!(bytes.pop(), Some(0));
+    }
+    bytes[0] = version;
+    bytes
+}
+
 pub const REMOVED: &[TableDeclaration] = &[
     TableDeclaration {
         name: "project_artifact_scope",

@@ -523,6 +523,7 @@ pub(super) struct Panel {
     pub(super) open_surface: Option<ScreenTarget>,
     pub(super) expanded: bool,
     pub(super) draw_mode: bool,
+    draw_opener: Option<gpui::WeakFocusHandle>,
     pub(super) more_open: bool,
     pub(super) ink: Ink,
     pub(super) anchors: AnchorStore,
@@ -573,9 +574,75 @@ impl Panel {
         }
     }
 
+    fn set_drawing(&mut self, enabled: bool, window: &mut Window, cx: &mut App) {
+        if self.draw_mode == enabled {
+            return;
+        }
+        self.draw_mode = enabled;
+        if enabled {
+            self.draw_opener = window.focused(cx).map(|handle| handle.downgrade());
+        } else {
+            self.ink.end();
+            if let Some(opener) = self.draw_opener.take().and_then(|handle| handle.upgrade()) {
+                window.focus(&opener, cx);
+            }
+        }
+    }
+
     pub(super) fn clear_annotations(&mut self) {
         self.ink.clear();
         self.draw_mode = false;
+        self.draw_opener = None;
+    }
+
+    fn stop(
+        &mut self,
+        view: &View,
+        owner: Owner,
+        generation: Generation,
+    ) -> Option<(Owner, Command)> {
+        if owner != view.owner
+            || view.stoppable() != Some(&generation)
+            || view.busy == Some(Mutation::Stop)
+        {
+            return None;
+        }
+        self.more_open = false;
+        self.end_voice();
+        self.clear_annotations();
+        Some((owner, Command::Stop(generation)))
+    }
+
+    fn refresh_on_return(&self, view: &View) -> Option<Command> {
+        (matches!(
+            self.open_surface,
+            Some(
+                ScreenTarget::MacAccessOff | ScreenTarget::MacSetup | ScreenTarget::ManualTakeover
+            )
+        ) || view.stoppable().is_some()
+            || !view.missing_control_access().is_empty())
+        .then_some(Command::Refresh)
+    }
+
+    fn sync_target(&mut self, view: Option<&View>) -> bool {
+        let owner = view.map(|view| view.owner.clone());
+        let grant = view.and_then(View::engaged).cloned();
+        let paused =
+            view.is_some_and(|view| matches!(view.status, Read::Ready(Status::Paused { .. })));
+        let missing = view.is_some_and(|view| !view.missing_control_access().is_empty());
+        let interrupted = (paused && !self.last_paused) || (missing && !self.last_missing_caps);
+        let changed = self.last_grant != grant;
+        if self.last_owner != owner || changed && self.last_grant.is_some() || interrupted {
+            self.clear_annotations();
+        }
+        if interrupted && self.active.is_some() {
+            self.end_voice();
+        }
+        self.last_owner = owner;
+        self.last_grant = grant;
+        self.last_paused = paused;
+        self.last_missing_caps = missing;
+        changed && self.last_grant.is_some() && !self.anchors.highlights()
     }
 
     fn sync_scope(
@@ -586,8 +653,10 @@ impl Panel {
         viewport: (f32, f32),
     ) {
         let key = Ink::scope_key(generation, origin, scale, viewport);
-        if self.ink.set_scope(Some(key)) {
+        let was_bound = self.ink.is_scoped();
+        if self.ink.set_scope(Some(key)) && was_bound {
             self.draw_mode = false;
+            self.draw_opener = None;
         }
     }
 }
@@ -883,33 +952,19 @@ impl Desktop {
     pub(super) fn open_screen(
         &mut self,
         id: usize,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Root>,
     ) -> bool {
         let Some(target) = screen_target_for_id(id) else {
             return false;
         };
         self.live.open_surface = Some(target);
+        self.live
+            .set_drawing(target == ScreenTarget::DrawingTools, window, cx);
         match target {
-            ScreenTarget::Pill => {
-                self.live.expanded = false;
-                self.live.draw_mode = false;
-            }
-            ScreenTarget::ActivePill => {
-                self.live.expanded = true;
-                self.live.draw_mode = false;
-            }
-            ScreenTarget::DrawOnScreen => {
-                self.live.expanded = true;
-                self.live.draw_mode = false;
-            }
-            ScreenTarget::DrawingTools => {
-                self.live.expanded = false;
-                self.live.draw_mode = true;
-            }
-            ScreenTarget::MacAccessOff | ScreenTarget::MacSetup | ScreenTarget::ManualTakeover => {
-                self.live.draw_mode = false;
-            }
+            ScreenTarget::Pill | ScreenTarget::DrawingTools => self.live.expanded = false,
+            ScreenTarget::ActivePill | ScreenTarget::DrawOnScreen => self.live.expanded = true,
+            ScreenTarget::MacAccessOff | ScreenTarget::MacSetup | ScreenTarget::ManualTakeover => {}
         }
         cx.notify();
         true
@@ -922,57 +977,27 @@ impl Desktop {
     }
 
     pub(super) fn on_window_focus_recheck(&mut self) {
-        if self.access_card == Some(super::access::Card::MacSetup)
-            || self.state.page == Page::Settings && self.settings_page == 61
+        let wake = self.sender.clone();
+        self.mac_access.refresh_on_return(
+            self.access_card,
+            (self.state.page == Page::Settings).then_some(self.settings_page),
+            self.live.open_surface,
+            move || {
+                let _ = wake.try_send(HostAction::Live(Action::AccessRead));
+            },
+        );
+        if let Some(view) = self.live_view()
+            && let Some(command) = self.live.refresh_on_return(view)
         {
-            self.read_mac_access();
-        }
-        if let Some(view) = self.live_view().cloned()
-            && (matches!(
-                self.live.open_surface,
-                Some(
-                    ScreenTarget::MacAccessOff
-                        | ScreenTarget::MacSetup
-                        | ScreenTarget::ManualTakeover
-                )
-            ) || view.stoppable().is_some()
-                || !view.missing_control_access().is_empty())
-        {
-            self.dispatch(Intent::Interaction(view.owner, Command::Refresh));
+            self.dispatch(Intent::Interaction(view.owner.clone(), command));
         }
     }
 
     pub(super) fn sync_live(&mut self, _window: &mut Window, _cx: &mut App) {
         let view = self.live_view().cloned();
-        let current_owner = view.as_ref().map(|v| v.owner.clone());
-        let current_grant = view.as_ref().and_then(View::engaged).cloned();
-        let current_paused = view
-            .as_ref()
-            .is_some_and(|v| matches!(v.status, Read::Ready(Status::Paused { .. })));
-        let current_missing = view
-            .as_ref()
-            .is_some_and(|v| missing_capability_notice(v).is_some());
-
-        let owner_changed = self.live.last_owner != current_owner;
-        let grant_changed = self.live.last_grant != current_grant;
-        let became_paused = current_paused && !self.live.last_paused;
-        let became_missing = current_missing && !self.live.last_missing_caps;
-
-        if owner_changed || grant_changed || became_paused || became_missing {
-            if self.live.last_grant.is_some() || owner_changed || became_paused || became_missing {
-                self.live.clear_annotations();
-            }
-            if (became_missing || became_paused) && self.live.active.is_some() {
-                self.live.end_voice();
-            }
-        }
-        if grant_changed && current_grant.is_some() && !self.live.anchors.highlights() {
+        if self.live.sync_target(view.as_ref()) {
             self.notice = self.live.send_highlights();
         }
-        self.live.last_owner = current_owner;
-        self.live.last_grant = current_grant;
-        self.live.last_paused = current_paused;
-        self.live.last_missing_caps = current_missing;
 
         if self.live.active.as_ref().is_some_and(|active| {
             view.as_ref().map(|view| &view.owner) != Some(&active.owner)
@@ -1106,10 +1131,7 @@ impl Desktop {
                 cx.notify();
             }
             Action::ToggleDraw => {
-                self.live.draw_mode = !self.live.draw_mode;
-                if !self.live.draw_mode {
-                    self.live.ink.end();
-                }
+                self.live.set_drawing(!self.live.draw_mode, window, cx);
                 cx.notify();
             }
             Action::UndoDraw => {
@@ -1256,12 +1278,13 @@ impl Desktop {
                 self.dispatch(Intent::Interaction(owner, Command::Resume(generation)));
             }
             Action::Stop(owner, generation) => {
-                self.live.more_open = false;
-                self.live.end_voice();
-                self.live.clear_annotations();
-                self.interaction_image = None;
-                self.companion.preview = None;
-                self.dispatch(Intent::Interaction(owner, Command::Stop(generation)));
+                if let Some(view) = view
+                    && let Some((owner, command)) = self.live.stop(&view, owner, generation)
+                {
+                    self.interaction_image = None;
+                    self.companion.preview = None;
+                    self.dispatch(Intent::Interaction(owner, command));
+                }
             }
             Action::ReturnToTarget => {
                 self.live.clear_annotations();
@@ -1305,6 +1328,7 @@ impl Desktop {
                 let exited_draw = if closed_more {
                     true
                 } else if self.live.draw_mode {
+                    self.live.set_drawing(false, window, cx);
                     self.live.clear_annotations();
                     cx.notify();
                     true
@@ -1324,11 +1348,7 @@ impl Desktop {
                     && let Some(generation) =
                         self.live.double_escape(&view, std::time::Instant::now())
                 {
-                    self.live.end_voice();
-                    self.live.clear_annotations();
-                    self.interaction_image = None;
-                    self.companion.preview = None;
-                    self.dispatch(Intent::Interaction(view.owner, Command::Stop(generation)));
+                    self.live_action(Action::Stop(view.owner, generation), window, cx);
                 }
             }
             _ => {}
@@ -2016,6 +2036,7 @@ impl Desktop {
 
         let pill = div()
             .id("live-control-pill")
+            .occlude()
             .debug_selector(|| "live-control-pill".into())
             .role(Role::Group)
             .aria_label("Live Control pill")
@@ -2186,6 +2207,7 @@ impl Desktop {
             Some(
                 div()
                     .id("live-ink-canvas")
+                    .occlude()
                     .debug_selector(|| "live-ink-canvas".into())
                     .absolute()
                     .inset_0()
@@ -2193,7 +2215,9 @@ impl Desktop {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
-                            if let Some(desktop) = &mut root.0 {
+                            if let Some(desktop) = &mut root.0
+                                && desktop.live.draw_mode
+                            {
                                 let pos =
                                     (f32::from(event.position.x), f32::from(event.position.y));
                                 desktop.live.ink.begin(Point::from_canvas(
@@ -2229,6 +2253,7 @@ impl Desktop {
             let tx_done = sender.clone();
             div()
                 .id("live-draw-tools")
+                .occlude()
                 .debug_selector(|| "live-draw-tools".into())
                 .role(Role::Toolbar)
                 .aria_label("Drawing tools")

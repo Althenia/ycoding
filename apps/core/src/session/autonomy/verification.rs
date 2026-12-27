@@ -296,13 +296,7 @@ fn check_rejection(
     };
     let mut unmet = Vec::new();
     for check in checks {
-        let latest = calls.iter().rposition(|(_, call)| {
-            local_shell(call)
-                && matches!(string(call, "status"), Some("completed" | "error"))
-                && field(call, "input")
-                    .and_then(|input| string(input, "command"))
-                    .is_some_and(|command| runs(command, &check))
-        });
+        let latest = calls.iter().rposition(|(_, call)| ran_check(call, &check));
         let state = match latest {
             None => Some("is unrun"),
             Some(index) if index < last_change => Some("is stale since the latest edit"),
@@ -378,26 +372,186 @@ fn settled_calls(
     Ok(calls)
 }
 
-fn runs(command: &str, check: &str) -> bool {
-    let command = normalize(command);
-    if !check.starts_with("./") && !check.starts_with("../") {
-        return command.contains(check);
-    }
-    let path = check.strip_prefix("./").unwrap_or(check);
-    command.match_indices(path).any(|(start, _)| {
-        let before = command[..start]
-            .strip_suffix("./")
-            .unwrap_or(&command[..start]);
-        before
-            .chars()
-            .next_back()
-            .is_none_or(|character| character.is_whitespace() || ";&|(".contains(character))
-            && command[start + path.len()..]
-                .chars()
-                .next()
-                .is_none_or(|character| character.is_whitespace() || ";&|)".contains(character))
-    })
+pub(crate) fn ran_check(call: &JsonValue, check: &str) -> bool {
+    local_shell(call)
+        && matches!(string(call, "status"), Some("completed" | "error"))
+        && field(call, "input")
+            .and_then(|input| string(input, "command"))
+            .is_some_and(|command| runs(command, check))
 }
+
+fn runs(command: &str, check: &str) -> bool {
+    let command = command.trim();
+    normalize(command) == check
+        || segments(command)
+            .iter()
+            .any(|part| command_matches(part, check) && (!test_check(check) || test_check(part)))
+}
+
+fn segments(command: &str) -> Vec<&str> {
+    let command = command.trim_end_matches(';').trim_end();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut start = 0;
+    let mut commands = Vec::new();
+    for (i, ch) in command.char_indices() {
+        if i < start {
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(close) = quote {
+            if close == ch {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+        } else if ch == '#' && (i == start || command[..i].ends_with(char::is_whitespace)) {
+            if command[i..].contains('\n') {
+                return Vec::new();
+            }
+            commands.push(&command[start..i]);
+            return commands;
+        } else if command[i..].starts_with("||") || command[i..].starts_with("<<") {
+            return Vec::new();
+        } else if command[i..].starts_with("&&") || matches!(ch, ';' | '\n' | '&' | '|') {
+            let part = &command[start..i];
+            if matches!(
+                part.split_whitespace().next(),
+                Some("exit" | "return" | "exec")
+            ) {
+                return Vec::new();
+            }
+            if command[i..].starts_with("&&") {
+                commands.push(part);
+                start = i + 2;
+            } else {
+                commands.clear();
+                start = i + 1;
+            }
+        }
+    }
+    if quote.is_some() || escaped {
+        return Vec::new();
+    }
+    commands.push(&command[start..]);
+    commands
+}
+
+fn command_words(command: &str) -> impl Iterator<Item = &str> {
+    let mut parts = command.split_whitespace().peekable();
+    while parts.peek().is_some_and(|word| {
+        word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    }) {
+        parts.next();
+    }
+    parts
+}
+
+fn command_matches(command: &str, check: &str) -> bool {
+    let mut parts = command_words(command);
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if script(check) {
+        let path = if matches!(
+            first.rsplit('/').next(),
+            Some("sh" | "bash" | "zsh" | "pwsh" | "powershell" | "cmd")
+        ) {
+            parts
+                .find(|word| !matches!(*word, "-e" | "-u" | "-eu" | "-x" | "--" | "-File" | "/c"))
+                .unwrap_or_default()
+        } else {
+            first
+        };
+        let path = path.trim_matches(['\'', '"']);
+        return path == check || check.strip_prefix("./") == Some(path);
+    }
+    let mut actual = std::iter::once(first).chain(parts);
+    check
+        .split_whitespace()
+        .all(|word| actual.next() == Some(word))
+}
+
+pub(crate) fn test_commands(call: &JsonValue) -> Vec<&str> {
+    if !local_shell(call) || !matches!(string(call, "status"), Some("completed" | "error")) {
+        return Vec::new();
+    }
+    let Some(command) = field(call, "input").and_then(|input| string(input, "command")) else {
+        return Vec::new();
+    };
+    segments(command.trim())
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| test_check(part))
+        .collect()
+}
+
+fn test_check(part: &str) -> bool {
+    let mut words = command_words(part);
+    let Some(executable) = words.next() else {
+        return false;
+    };
+    let name = executable.rsplit('/').next().unwrap_or(executable);
+    let args = words.collect::<Vec<_>>();
+    if args.iter().any(|arg| {
+        matches!(
+            *arg,
+            "--no-run"
+                | "--list"
+                | "--list-tests"
+                | "--collect-only"
+                | "--co"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "--dry-run"
+                | "--skipTests"
+                | "-DskipTests"
+        )
+    }) {
+        return false;
+    }
+    match name {
+        "cargo" => matches!(args.as_slice(), ["test" | "t", ..] | ["nextest", "run", ..]),
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            matches!(args.as_slice(), ["test" | "t", ..] | ["run", "test", ..])
+        }
+        "go" | "deno" | "dotnet" | "mvn" | "gradle" | "gradlew" | "make" => {
+            args.first() == Some(&"test")
+        }
+        "node" => args.first() == Some(&"--test"),
+        "python" | "python3" | "py" => {
+            matches!(args.as_slice(), ["-m", "pytest" | "unittest", ..])
+        }
+        "pytest" | "py.test" | "jest" | "vitest" | "ctest" | "rspec" => true,
+        "npx" => matches!(
+            args.as_slice(),
+            ["jest" | "vitest", ..] | ["playwright", "test", ..]
+        ),
+        "sh" | "zsh" | "bash" | "pwsh" => args.first().is_some_and(|path| test_script(path)),
+        _ => test_script(executable),
+    }
+}
+
+fn test_script(command: &str) -> bool {
+    script(command)
+        && command.rsplit('/').next().is_some_and(|name| {
+            matches!(
+                name.split('.').next(),
+                Some("test" | "tests" | "verify" | "check" | "run-tests")
+            )
+        })
+}
+
 pub(crate) fn passed(call: &JsonValue) -> bool {
     let Some(structured) = field(call, "structured") else {
         return false;

@@ -317,10 +317,23 @@ async fn antigravity_interactions_uses_direct_identity_body_and_sse() {
         "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_fixture\",\"status\":\"completed\",\"usage\":{\"total_input_tokens\":7,\"total_output_tokens\":3,\"total_cached_tokens\":2,\"total_thought_tokens\":1,\"total_tokens\":11}}}\n\n",
         "data: [DONE]\n\n",
     );
-    let replay = Replay::start(vec![Reply::stream(
-        "/v1beta/interactions:createPerUserQuota",
-        frames,
-    )])
+    let usage_cases = [
+        (r#""total_cached_tokens":2,"#, Some(2.0), 5.0),
+        (r#""total_cached_tokens":0,"#, Some(0.0), 7.0),
+        (r#""total_cached_tokens":null,"#, None, 7.0),
+        ("", None, 7.0),
+    ];
+    let replay = Replay::start(
+        usage_cases
+            .iter()
+            .map(|(field, _, _)| {
+                Reply::stream(
+                    "/v1beta/interactions:createPerUserQuota",
+                    frames.replace(r#""total_cached_tokens":2,"#, field),
+                )
+            })
+            .collect(),
+    )
     .await;
     let mut route =
         ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
@@ -370,20 +383,26 @@ async fn antigravity_interactions_uses_direct_identity_body_and_sse() {
         .http
         .headers
         .insert("dpop".into(), "must-not-leak".into());
-    let response = Executor::new(replay.client())
-        .generate(&input)
-        .await
-        .unwrap();
-    assert_eq!(response.text().as_str(), Some("direct answer"));
-    assert!(response.events.iter().any(|event| matches!(
-        event,
-        ycoding_ai::llm::Event::ReasoningEnd(block)
-            if block.provider_metadata == Some(ycoding_schema::parse_json(
-                r#"{"google":{"thoughtSignature":"signed-thought"}}"#
-            ).unwrap())
-    )));
+    let executor = Executor::new(replay.client());
+    for (_, read, uncached) in usage_cases {
+        let response = executor.generate(&input).await.unwrap();
+        assert_eq!(response.text().as_str(), Some("direct answer"));
+        let usage = response.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(7.0));
+        assert_eq!(usage.non_cached_input_tokens, Some(uncached));
+        assert_eq!(usage.cache_read_input_tokens, read);
+        assert_eq!(usage.cache_write_input_tokens, None);
+        assert!(response.events.iter().any(|event| matches!(
+            event,
+            ycoding_ai::llm::Event::ReasoningEnd(block)
+                if block.provider_metadata == Some(ycoding_schema::parse_json(
+                    r#"{"google":{"thoughtSignature":"signed-thought"}}"#
+                ).unwrap())
+        )));
+    }
     let captured = replay.finish().await;
-    assert_eq!(captured.len(), 1);
+    assert_eq!(captured.len(), usage_cases.len());
+    assert!(captured.iter().all(|call| call.body == captured[0].body));
     let body: serde_json::Value = serde_json::from_str(&captured[0].body).unwrap();
     assert_eq!(body["model"], "gemini-4-neon");
     assert_eq!(body["store"], false);

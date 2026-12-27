@@ -9,6 +9,7 @@ import {
   encodeStrict,
   MeetingCapabilitiesRequestSchema,
   MeetingCapabilitiesSchema,
+  MeetingControlRequestSchema,
   MeetingIntelligenceRequestSchema,
   MeetingIntelligenceSchema,
   MeetingJoinRequestSchema,
@@ -90,9 +91,43 @@ test("private engineering model and live speech selections round-trip independen
     liveProfile: encodeLossless("profile"),
     voice: encodeLossless("voice"),
   })
-  expect(fieldNumbers(MeetingStartRequestSchema)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+  expect(fieldNumbers(MeetingStartRequestSchema)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
   expect(reservedNumbers(MeetingStartRequestSchema)).toEqual([])
   expect(decodeStrict(MeetingStartRequestSchema, encodeStrict(MeetingStartRequestSchema, start))).toEqual(start)
+  for (const tag of [9, 10]) expect(isFieldSet(start, fieldByNumber(MeetingStartRequestSchema, tag))).toBe(false)
+})
+
+test("meeting offers carry only the source and explicit mic choice and preserve the same room on switch", () => {
+  expect(fieldNumbers(MeetingControlRequestSchema)).toEqual([1, 2, 3, 4, 5, 6, 7])
+  for (const source of ["meet-tab", "system-audio"]) {
+    const choice = { captureSource: encodeLossless(source), includeMic: source === "system-audio" }
+    const start = create(MeetingStartRequestSchema, { query: {}, requestId: encodeLossless("start"), ...choice })
+    const sent = decodeStrict(MeetingStartRequestSchema, encodeStrict(MeetingStartRequestSchema, start))
+    expect(sent).toEqual(start)
+    expect(isFieldSet(sent, fieldByNumber(MeetingStartRequestSchema, 10))).toBe(true)
+    const control = create(MeetingControlRequestSchema, {
+      query: {},
+      meetingId: encodeLossless("room"),
+      requestId: encodeLossless("switch"),
+      action: encodeLossless("capture"),
+      ...choice,
+    })
+    const decoded = decodeStrict(MeetingControlRequestSchema, encodeStrict(MeetingControlRequestSchema, control))
+    expect(decoded).toEqual(control)
+    expect(isFieldSet(decoded, fieldByNumber(MeetingControlRequestSchema, 7))).toBe(true)
+  }
+  for (const invalid of ["", "x".repeat(33)]) {
+    const input = { query: {}, requestId: encodeLossless("request"), captureSource: encodeLossless(invalid) }
+    expect(() => encodeStrict(MeetingStartRequestSchema, create(MeetingStartRequestSchema, input))).toThrow(
+      "text constraint",
+    )
+    const control = create(MeetingControlRequestSchema, {
+      ...input,
+      meetingId: encodeLossless("room"),
+      action: encodeLossless("capture"),
+    })
+    expect(() => encodeStrict(MeetingControlRequestSchema, control)).toThrow("text constraint")
+  }
 })
 
 test("direct join sends only the target, speaking choice and optional capture fields while keeping 5 and 6 reserved", () => {
@@ -304,7 +339,7 @@ test("partial speech, optional transcript channels and finalized evidence keep c
   const decodedSnapshot = decodeStrict(MeetingSnapshotSchema, snapshotBytes)
   expect(decodedSnapshot).toEqual(snapshot)
   expect(fieldNumbers(MeetingSnapshotSchema)).toEqual([
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 22, 23, 24,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 22, 23, 24, 25,
   ])
   expect(reservedNumbers(MeetingSnapshotSchema)).toEqual([19, 20])
   for (const expected of [
@@ -312,6 +347,7 @@ test("partial speech, optional transcript channels and finalized evidence keep c
     { number: 22, name: "include_mic" },
     { number: 23, name: "partial_segment_id" },
     { number: 24, name: "partial_start_ms" },
+    { number: 25, name: "capture_state" },
   ]) {
     const field = fieldByNumber(MeetingSnapshotSchema, expected.number)
     expect(field.name).toBe(expected.name)
@@ -329,8 +365,8 @@ test("partial speech, optional transcript channels and finalized evidence keep c
     }
   }
   for (const future of [
-    withVarintField(snapshotBytes, 25),
-    withLengthField(snapshotBytes, 25, new Uint8Array([1, 2])),
+    withVarintField(snapshotBytes, 26),
+    withLengthField(snapshotBytes, 26, new Uint8Array([1, 2])),
   ]) {
     expect(() => decodeStrict(MeetingSnapshotSchema, future)).toThrow("unknown field")
     expect(decodeCompatible(MeetingSnapshotSchema, future)).toEqual(snapshot)
@@ -349,13 +385,14 @@ test("partial speech, optional transcript channels and finalized evidence keep c
     includeMic: true,
     partialSegmentId: encodeLossless("seg_partial_1"),
     partialStartMs: 78000n,
+    captureState: encodeLossless("flowing"),
   })
   const decodedPartialMeta = decodeStrict(
     MeetingSnapshotSchema,
     encodeStrict(MeetingSnapshotSchema, snapshotWithPartialMeta),
   )
   expect(decodedPartialMeta).toEqual(snapshotWithPartialMeta)
-  for (const number of [21, 22, 23, 24]) {
+  for (const number of [21, 22, 23, 24, 25]) {
     expect(isFieldSet(decodedPartialMeta, fieldByNumber(MeetingSnapshotSchema, number))).toBe(true)
   }
   for (const partialSegmentId of [encodeLossless(""), encodeLossless("x".repeat(129))]) {

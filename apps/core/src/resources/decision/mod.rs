@@ -33,8 +33,8 @@ use std::{
 };
 use ycoding_ai::{llm, route::Executor};
 use ycoding_schema::{
-    DomainDecode, JsonValue, LosslessString, ObjectEncoder, model, session, session_message,
-    session_review, token_usage,
+    DomainDecode, JsonValue, LosslessString, ObjectEncoder, model, provider, session,
+    session_message, session_review,
 };
 
 const MAX_ATTEMPTS: usize = 2;
@@ -45,10 +45,13 @@ const BACKOFF_BASE: Duration = Duration::from_millis(250);
 const BACKOFF_CAP: Duration = Duration::from_secs(4);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25);
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
-const REQUEST_VERSION: &str = "2";
+const REQUEST_VERSION: &str = "3";
 const FIRST_MAX_TOKENS: f64 = 4096.0;
 const TRUNCATED_MAX_TOKENS: f64 = 8192.0;
 const MAX_SETTLED: usize = 128;
+const MAX_EVALUATIONS: usize = 128;
+const MAX_ACTIVE: usize = 32;
+const MAX_PROVIDER: usize = 8;
 const STRICT_ROUTES: &[&str] = &[
     "openai-responses",
     "openai-responses-websocket",
@@ -134,6 +137,7 @@ type Outcome = Result<JsonValue, Error>;
 pub struct Budget {
     deadline: Instant,
     calls: Arc<AtomicUsize>,
+    usage: Arc<Mutex<Option<helper::ReportedUsage>>>,
 }
 
 impl Budget {
@@ -141,6 +145,7 @@ impl Budget {
         Self {
             deadline: Instant::now() + TOTAL_TIMEOUT,
             calls: Arc::new(AtomicUsize::new(calls)),
+            usage: Arc::default(),
         }
     }
 
@@ -160,6 +165,22 @@ impl Budget {
         self.calls.load(Ordering::Relaxed) == 0 || Instant::now() >= self.deadline
     }
 
+    fn record(&self, report: helper::ReportedUsage) {
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_default()
+            .add(report);
+    }
+
+    fn take_usage(&self) -> Option<(Option<JsonValue>, bool)> {
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map(helper::ReportedUsage::result)
+    }
+
     fn take(&self) -> Option<usize> {
         self.calls
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |calls| {
@@ -170,9 +191,64 @@ impl Budget {
     }
 }
 
+pub struct Limits {
+    evaluations: async_lock::Semaphore,
+    active: Mutex<BTreeMap<provider::Id, usize>>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            evaluations: async_lock::Semaphore::new(MAX_EVALUATIONS),
+            active: Mutex::default(),
+        }
+    }
+}
+
+struct Reservation<'a> {
+    limits: &'a Limits,
+    provider: &'a provider::Id,
+}
+
+impl Limits {
+    fn reserve<'a>(&'a self, provider: &'a provider::Id) -> Option<Reservation<'a>> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.values().sum::<usize>() >= MAX_ACTIVE
+            || active.get(provider).copied().unwrap_or_default() >= MAX_PROVIDER
+        {
+            return None;
+        }
+        *active.entry(provider.clone()).or_default() += 1;
+        Some(Reservation {
+            limits: self,
+            provider,
+        })
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .limits
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = active.get_mut(self.provider) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(self.provider);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Flights {
     state: Mutex<FlightState>,
+    limits: Arc<Limits>,
 }
 
 type Slot = Option<Option<Outcome>>;
@@ -224,6 +300,13 @@ impl Drop for Lease<'_> {
 }
 
 impl Flights {
+    pub fn new(limits: Arc<Limits>) -> Self {
+        Self {
+            state: Mutex::default(),
+            limits,
+        }
+    }
+
     fn locked(&self) -> std::sync::MutexGuard<'_, FlightState> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -307,6 +390,79 @@ pub(crate) struct EvalResult {
     pub validation_failures: u32,
 }
 
+fn model_key(
+    models: &Models,
+    agents: &agent::Service,
+    session: &session::Info,
+    options: &EvalOptions,
+) -> String {
+    let selected = selection(models, agents, session, options);
+    ycoding_schema::stringify_json(&match selected {
+        None => JsonValue::Null,
+        Some(selected) => ObjectEncoder::new()
+            .field("model", &selected)
+            .optional(
+                "identity",
+                &models
+                    .identity(Some(session), &selected)
+                    .ok()
+                    .flatten()
+                    .map(|identity| LosslessString::from(identity.as_str())),
+            )
+            .finish(),
+    })
+}
+
+fn default_selection(models: &Models, session: &session::Info) -> Option<model::Ref> {
+    session
+        .model
+        .clone()
+        .map(crate::session::persistent::automatic)
+        .or_else(|| {
+            let saved = models.credentials.all().ok()?;
+            models.models.catalog().default_selection(&saved)
+        })
+}
+
+fn candidate(
+    models: &Models,
+    agents: &agent::Service,
+    session: &session::Info,
+) -> Option<model::Ref> {
+    models
+        .settings
+        .select(
+            Role::Decision,
+            helper::CompactionScope::Main,
+            agents
+                .get(&"decision".into())
+                .and_then(|agent| agent.model.as_ref()),
+            session.model.as_ref(),
+        )
+        .cloned()
+}
+
+fn selection(
+    models: &Models,
+    agents: &agent::Service,
+    session: &session::Info,
+    options: &EvalOptions,
+) -> Option<model::Ref> {
+    if options.progression {
+        agents
+            .get(&PROGRESSION_AGENT.into())?
+            .model
+            .clone()
+            .or_else(|| session.model.clone())
+    } else {
+        options
+            .model_override
+            .clone()
+            .or_else(|| candidate(models, agents, session))
+            .or_else(|| default_selection(models, session))
+    }
+}
+
 impl Service {
     pub async fn evaluate(
         &self,
@@ -351,11 +507,11 @@ impl Service {
         let current = system1
             .cloned()
             .or_else(|| {
-                self.candidate(&agents, &session)
+                candidate(&self.models, &agents, &session)
                     .map(crate::session::persistent::automatic)
             })
-            .or_else(|| self.default_selection(&session))?;
-        let primary = self.default_selection(&session);
+            .or_else(|| default_selection(&self.models, &session))?;
+        let primary = default_selection(&self.models, &session);
         if let Some(primary) = primary
             && (primary.provider_id != current.provider_id
                 || primary.id != current.id
@@ -434,15 +590,18 @@ impl Service {
         if invocation.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let basis = self
-            .basis(invocation.session_id, &options)
+        let _evaluation = self
+            .flights
+            .limits
+            .evaluations
+            .try_acquire()
             .ok_or(Error::Unavailable)?;
-        let context = self.context(invocation.session_id);
+        let (basis, context) = self.basis(&invocation, &options, &budget).await?;
         let run = || {
             self.run(RunInput {
                 input,
                 request: &request,
-                context: context.as_ref(),
+                context: &context,
                 basis: &basis,
                 invocation: &invocation,
                 budget: &budget,
@@ -478,7 +637,11 @@ impl Service {
         .join("\0");
         loop {
             match self.flights.claim(&key) {
-                Claim::Done(output) => return Ok(reused(output)),
+                Claim::Done(output) => {
+                    self.unchanged(&invocation, &options, &budget, &basis)
+                        .await?;
+                    return Ok(reused(output));
+                }
                 Claim::Wait(mut receiver) => {
                     let wait = async {
                         loop {
@@ -497,7 +660,7 @@ impl Service {
                     };
                     if let Some(outcome) = joined {
                         let output = outcome?;
-                        self.unchanged(invocation.session_id, &options, &basis)
+                        self.unchanged(&invocation, &options, &budget, &basis)
                             .await?;
                         return Ok(reused(output));
                     }
@@ -520,117 +683,65 @@ impl Service {
         }
     }
 
-    fn basis(&self, session_id: &session::Id, options: &EvalOptions) -> Option<String> {
-        let session = self.store.get(session_id).ok()??;
+    async fn basis(
+        &self,
+        invocation: &Invocation<'_>,
+        options: &EvalOptions,
+        budget: &Budget,
+    ) -> Result<(String, Context), Error> {
+        let store = self.store.clone();
+        let id = invocation.session_id.clone();
         let agents = self.agents.snapshot();
-        let prompt = agents
-            .get(&options.agent().into())
-            .and_then(|agent| agent.system.as_ref())
-            .and_then(|system| system.to_utf8().ok())
-            .unwrap_or_default();
-        let authority = decision_context::Service::new(self.store.client.clone())
-            .authority_digest(session_id)
-            .ok()?;
-        Some(
-            [
+        let models = self.models.clone();
+        let options = options.clone();
+        let read = crate::exec::spawn_read_blocking(move || {
+            let session = store.get_cached(&id).ok()??;
+            let (context, revision) = {
+                let snapshot = store.client.snapshot().ok()?;
+                let context = decision_context::read(&snapshot, &id).ok()?;
+                let policy = crate::session::autonomy::inherited_in(&snapshot, &id).ok()?;
+                (context, policy.digest)
+            };
+            let prompt = agents
+                .get(&options.agent().into())
+                .and_then(|agent| agent.system.as_ref())
+                .and_then(|system| system.to_utf8().ok())
+                .unwrap_or_default();
+            let basis = [
                 options.agent().to_owned(),
                 sha256(&prompt),
-                self.model_key(&agents, &session, options),
-                authority,
+                model_key(&models, &agents, &session.info, &options),
+                context.authority_digest(),
+                revision,
             ]
-            .join("\0"),
-        )
+            .join("\0");
+            Some((basis, context))
+        });
+        futures_util::select_biased! {
+            _ = invocation.cancellation.cancelled().fuse() => Err(Error::Cancelled),
+            _ = crate::exec::sleep_until(budget.deadline).fuse() => Err(Error::Timeout),
+            result = read.fuse() => result.ok().flatten().ok_or(Error::Unavailable),
+        }
     }
 
     async fn unchanged(
         &self,
-        session_id: &session::Id,
+        invocation: &Invocation<'_>,
         options: &EvalOptions,
+        budget: &Budget,
         basis: &str,
     ) -> Result<(), Error> {
-        if self.basis(session_id, options).as_deref() != Some(basis) {
+        if let Some(workspace) = &options.workspace {
+            futures_util::select_biased! {
+                _ = invocation.cancellation.cancelled().fuse() => return Err(Error::Cancelled),
+                _ = crate::exec::sleep_until(budget.deadline).fuse() => return Err(Error::Timeout),
+                current = workspace.unchanged().fuse() => if !current { return Err(Error::Stale); },
+            }
+        }
+        if self.basis(invocation, options, budget).await?.0 != basis {
             return Err(Error::Unavailable);
         }
-        match &options.workspace {
-            Some(workspace) if !workspace.unchanged().await => Err(Error::Stale),
-            _ => Ok(()),
-        }
-    }
-
-    fn context(&self, session: &session::Id) -> Option<Context> {
-        decision_context::Service::new(self.store.client.clone())
-            .read(session)
-            .ok()
-    }
-
-    fn model_key(
-        &self,
-        agents: &agent::Service,
-        session: &session::Info,
-        options: &EvalOptions,
-    ) -> String {
-        let selected = self.selection(agents, session, options);
-        ycoding_schema::stringify_json(&match selected {
-            None => JsonValue::Null,
-            Some(selected) => ObjectEncoder::new()
-                .field("model", &selected)
-                .optional(
-                    "identity",
-                    &self
-                        .models
-                        .identity(Some(session), &selected)
-                        .ok()
-                        .flatten()
-                        .map(|identity| LosslessString::from(identity.as_str())),
-                )
-                .finish(),
-        })
-    }
-
-    fn default_selection(&self, session: &session::Info) -> Option<model::Ref> {
-        session
-            .model
-            .clone()
-            .map(crate::session::persistent::automatic)
-            .or_else(|| {
-                let saved = self.models.credentials.all().ok()?;
-                self.models.models.catalog().default_selection(&saved)
-            })
-    }
-
-    fn candidate(&self, agents: &agent::Service, session: &session::Info) -> Option<model::Ref> {
-        self.models
-            .settings
-            .select(
-                Role::Decision,
-                helper::CompactionScope::Main,
-                agents
-                    .get(&"decision".into())
-                    .and_then(|agent| agent.model.as_ref()),
-                session.model.as_ref(),
-            )
-            .cloned()
-    }
-
-    fn selection(
-        &self,
-        agents: &agent::Service,
-        session: &session::Info,
-        options: &EvalOptions,
-    ) -> Option<model::Ref> {
-        if options.progression {
-            agents
-                .get(&PROGRESSION_AGENT.into())?
-                .model
-                .clone()
-                .or_else(|| session.model.clone())
-        } else {
-            options
-                .model_override
-                .clone()
-                .or_else(|| self.candidate(agents, session))
-                .or_else(|| self.default_selection(session))
-        }
+        Ok(())
     }
 
     async fn resolve(
@@ -663,37 +774,28 @@ impl Service {
             attempts: 0,
             validation_failures: 0,
         };
-        let outcome = match context {
-            None => Err(Report {
-                reason: Error::Unavailable,
-                model: None,
-                route: None,
-            }),
-            Some(context) => {
-                match self
-                    .attempt_chain(ChainInput {
-                        request,
-                        context,
-                        invocation,
-                        budget,
-                        progress: &mut progress,
-                        agents: &agents,
-                        options,
-                    })
-                    .await
-                {
-                    Ok((answers, resolved)) => self
-                        .unchanged(invocation.session_id, options, basis)
-                        .await
-                        .map_err(|reason| Report {
-                            reason,
-                            model: Some(Box::new(resolved.selection.clone())),
-                            route: Some(resolved.model.route.id.clone()),
-                        })
-                        .map(|()| (answers, resolved)),
-                    failed => failed,
-                }
-            }
+        let outcome = match self
+            .attempt_chain(ChainInput {
+                request,
+                context,
+                invocation,
+                budget,
+                progress: &mut progress,
+                agents: &agents,
+                options,
+            })
+            .await
+        {
+            Ok((answers, resolved)) => self
+                .unchanged(invocation, options, budget, basis)
+                .await
+                .map_err(|reason| Report {
+                    reason,
+                    model: Some(Box::new(resolved.selection.clone())),
+                    route: Some(resolved.model.route.id.clone()),
+                })
+                .map(|()| (answers, resolved)),
+            failed => failed,
         };
         let (outcome, model, route) = match outcome {
             Ok((answers, resolved)) => {
@@ -780,9 +882,11 @@ impl Service {
                     "answers",
                     &answers.iter().map(Answer::encode).collect::<Vec<_>>(),
                 );
-            if let Some(usage) = &resolved.usage {
+            let (usage, usage_complete) = budget.take_usage().unwrap_or((None, false));
+            if let Some(usage) = &usage {
                 response = response.field("usage", usage);
             }
+            response = response.field("usageComplete", &usage_complete);
             let output = ObjectEncoder::new()
                 .field("provider", "agent")
                 .field("response", &response.finish())
@@ -790,8 +894,8 @@ impl Service {
             EvalResult {
                 output,
                 model: Some(resolved.selection),
-                usage: resolved.usage,
-                usage_complete: resolved.usage_complete,
+                usage,
+                usage_complete,
                 cached: false,
                 validation_failures: progress.validation_failures,
             }
@@ -858,8 +962,12 @@ impl Service {
             contextual,
             ycoding_schema::stringify_json(&schema)
         );
-        let selected = self
-            .selection(agents, &session, options)
+        let selected = selection(&self.models, agents, &session, options)
+            .ok_or_else(|| unavailable(Error::Unavailable))?;
+        let _reservation = self
+            .flights
+            .limits
+            .reserve(&selected.provider_id)
             .ok_or_else(|| unavailable(Error::Unavailable))?;
         let resolved = match self
             .resolve(
@@ -889,7 +997,7 @@ impl Service {
                 route: Some(route),
             });
         }
-        let (answers, usage, usage_complete) = self
+        let answers = self
             .attempts(Attempts {
                 session: &session,
                 resolved: &resolved,
@@ -914,16 +1022,11 @@ impl Service {
             Settled {
                 selection: resolved.selection.clone(),
                 model: resolved.model.clone(),
-                usage,
-                usage_complete,
             },
         ))
     }
 
-    async fn attempts(
-        &self,
-        input: Attempts<'_, '_>,
-    ) -> Result<(Vec<Answer>, Option<JsonValue>, bool), Failure> {
+    async fn attempts(&self, input: Attempts<'_, '_>) -> Result<Vec<Answer>, Failure> {
         let Attempts {
             session,
             resolved,
@@ -949,9 +1052,6 @@ impl Service {
         } else {
             prompt.to_owned()
         })];
-        let mut totals = [0.0; 5];
-        let mut reported = false;
-        let mut unreported = false;
         let mut rounds = 0;
         let mut failures = 0;
         let mut last = Failure::new(Error::Unavailable, false);
@@ -1036,25 +1136,15 @@ impl Service {
                 }
                 CollectOutcome::Done(result) => (result, false, false),
             };
+            budget.record(
+                streamed
+                    .as_ref()
+                    .map(|result| result.reported_usage)
+                    .unwrap_or_default(),
+            );
             let streamed = streamed.map_err(|_| Failure::new(Error::ProviderFailed, false))?;
             if interrupted || (streamed.cancelled && !timed_out) {
                 return Err(Failure::new(Error::Cancelled, false));
-            }
-            if let Some(tokens) = &streamed.tokens {
-                let tokens = token_usage::Info::decode(tokens)
-                    .map_err(|_| Failure::new(Error::ProviderFailed, false))?;
-                reported = true;
-                for (total, value) in totals.iter_mut().zip([
-                    tokens.input.get(),
-                    tokens.output.get(),
-                    tokens.reasoning.get(),
-                    tokens.cache.read.get(),
-                    tokens.cache.write.get(),
-                ]) {
-                    *total += value;
-                }
-            } else {
-                unreported = true;
             }
             if inspecting
                 && !timed_out
@@ -1074,23 +1164,7 @@ impl Service {
                 settled(streamed, request)
             };
             last = match outcome {
-                Ok(answers) => {
-                    let usage = reported.then(|| {
-                        ObjectEncoder::new()
-                            .field("input", &totals[0])
-                            .field("output", &totals[1])
-                            .field("reasoning", &totals[2])
-                            .field(
-                                "cache",
-                                &ObjectEncoder::new()
-                                    .field("read", &totals[3])
-                                    .field("write", &totals[4])
-                                    .finish(),
-                            )
-                            .finish()
-                    });
-                    return Ok((answers, usage, !unreported));
-                }
+                Ok(answers) => return Ok(answers),
                 Err(failure) => failure,
             };
             failures += 1;
@@ -1179,7 +1253,7 @@ fn backoff(failures: usize, hint: Option<Duration>) -> Duration {
 struct RunInput<'a, 'b> {
     input: &'a JsonValue,
     request: &'a judgment::Request,
-    context: Option<&'a Context>,
+    context: &'a Context,
     basis: &'a str,
     invocation: &'a Invocation<'b>,
     budget: &'a Budget,
@@ -1213,8 +1287,6 @@ struct Attempts<'a, 'b> {
 struct Settled {
     selection: model::Ref,
     model: llm::Model,
-    usage: Option<JsonValue>,
-    usage_complete: bool,
 }
 
 fn invalid(invocation: &Invocation<'_>) -> bool {

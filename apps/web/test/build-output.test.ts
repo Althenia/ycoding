@@ -97,6 +97,13 @@ describe("built web output", () => {
     expect(source).toContain('"/moq"')
     // Nothing in the worker opens a cache by a literal name or runs background work.
     expect(source.includes('caches.open("')).toBe(false)
+    expect(source).not.toMatch(/\bcaches\.open\(\s*["'`]/)
+    const opened = [...source.matchAll(/\bcaches\.open\(([^)]+)\)/g)].map(entry => entry[1])
+    expect(new Set(opened).size).toBe(1)
+    expect(source).toContain(`${opened[0]}="${CACHE_NAME}"`)
+    expect(source.match(/\bcaches\.match\(/g)).toHaveLength(1)
+    expect(source).toContain("ycoding-notification-preferences")
+    expect(source).toContain("/.ycoding/notification-content")
     expect(source.includes("indexedDB")).toBe(false)
     expect(/periodicsync|addEventListener\("sync"/.test(source)).toBe(false)
   })

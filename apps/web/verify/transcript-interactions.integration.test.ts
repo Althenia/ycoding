@@ -82,6 +82,82 @@ const scrollTop = `document.querySelector('.workspace__scroll').scrollTop`
 const shown = (selector: string) => `(() => { const node = document.querySelector(${JSON.stringify(selector)}); if (!node) return false; const box = node.getBoundingClientRect(); return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility === 'visible' })()`
 const returnButton = '.transcript-navigation__controls--visible [aria-label="Return to previous position"]'
 
+describe("windowed history navigation", () => {
+  const top = '.transcript-navigation__controls button[aria-label="Jump to top"]'
+  const field = ".conversation-find__field"
+  const notice = `document.querySelector('.conversation-find__status')?.textContent`
+  const visible = (n: number) => `(() => {
+    const row = document.querySelector('[data-message-id="msg_history_${n}"]')?.getBoundingClientRect()
+    const root = document.querySelector('.workspace__scroll').getBoundingClientRect()
+    const finder = document.querySelector('.conversation-find')?.getBoundingClientRect()
+    return !!row && row.bottom > (finder?.bottom ?? root.top) && row.top < root.bottom
+  })()`
+  const history = async (page: Page) => {
+    await page.setReducedMotion(true)
+    await page.navigate(`${origin}/verify/remote.html?view=chat&team=two&historyProbe=1`)
+    await wait(page, `!!document.querySelector('${top}') && ${visible(764)}`, 42_000)
+    await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove()`)
+    await frames(page, 8)
+  }
+  const search = async (page: Page, query: string) => {
+    await page.evaluate(`document.querySelector('.transcript-navigation__controls button[aria-label="Find in conversation"]').focus({ preventScroll: true })`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await wait(page, `document.activeElement?.matches('${field}')`)
+    await page.evaluate(`(() => { const item = document.querySelector('${field}'); item.value = '${query}'; item.dispatchEvent(new Event('input', { bubbles: true })) })()`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await wait(page, `window.requestLog.some(r => r.operation === 'session.snapshot' && r.input?.search === '${query}') && !document.querySelector('.conversation-find button[type=submit]').disabled`)
+    await frames(page, 20)
+  }
+
+  test("from Latest an evicted hit stays visible below Find, Older match ends and Escape dismisses", async () => {
+    const page = await browser!.openPage()
+    try {
+      await history(page)
+      await search(page, "heavy 40")
+      expect(await page.evaluate(`[${notice}, ${visible(82)}, document.activeElement.matches('${field}')]`)).toEqual(["Match shown.", true, true])
+      await click(page, ".conversation-find button[type=submit]")
+      await wait(page, `${notice} === 'No older match.'`)
+      expect(await page.evaluate(visible(82))).toBe(true)
+      await page.pressEscape()
+      await wait(page, `!document.querySelector('${field}')`)
+      await frames(page, 8)
+      expect(await page.evaluate(visible(82))).toBe(true)
+      await page.evaluate(`document.querySelector('.transcript-navigation__controls button[aria-label="Jump to latest"]').click()`)
+      await wait(page, visible(764))
+      expect(await page.evaluate(`window.requestLog.filter(r => r.operation === 'session.snapshot' && r.input?.after).length`)).toBe(0)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("a refused search names the error without moving off Latest", async () => {
+    const page = await browser!.openPage()
+    try {
+      await history(page)
+      await search(page, "unavailable")
+      expect(await page.evaluate(notice)).toContain("History temporarily unavailable")
+      expect(await page.evaluate(visible(764))).toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("Top overtakes a slow older page and its late answer cannot move the reader", async () => {
+    const page = await browser!.openPage()
+    try {
+      await history(page)
+      const root = await point(page, ".workspace__scroll")
+      await page.wheel(root.x, root.y, 0, -100_000)
+      await wait(page, `window.requestLog.some(r => r.operation === 'session.snapshot' && r.input?.before === 'msg_history_665')`)
+      await page.wheel(root.x, root.y, 0, 340)
+      await wait(page, `!!document.querySelector('${top}')`)
+      await page.evaluate(`document.querySelector('${top}').focus({ preventScroll: true })`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await frames(page, 8)
+      const reads = await page.evaluate(`window.requestLog.filter(r => r.operation === 'session.snapshot' && r.input?.oldest).length`)
+      await page.evaluate(`window.releaseHistoryPage()`)
+      await frames(page, 20)
+      expect([reads, await page.evaluate(visible(1))]).toEqual([1, true])
+    } finally { await page.close() }
+  }, 60_000)
+})
+
 describe("a turn opened from the Prompt map page", () => {
   for (const [width, height] of [[1440, 900], [950, 816], [375, 812]] as const) {
     test(`at ${width}px the reader can return to where they were${width < 1024 ? ", copy the prompt and fork at it" : ""}`, async () => {

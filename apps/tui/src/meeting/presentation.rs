@@ -25,8 +25,23 @@ pub(super) fn items(state: &State) -> Vec<Item> {
         rows.extend([Ask, Activity, Refresh]);
         return rows;
     }
+    if let Some(status) = state.capture_state() {
+        if status == "pending" {
+            rows.push(Share);
+        } else if state.retry_capture() || state.phase() == "listening" {
+            rows.push(Pause);
+        }
+        if state.phase() != "leaving" {
+            rows.extend([Leave, Source, Mic]);
+        }
+        if state.phase() == "ready" {
+            rows.push(Join);
+        }
+        rows.extend([Ask, Activity, Refresh]);
+        return rows;
+    }
     if state.phase() == "ready" {
-        rows.push(Leave);
+        rows.extend([Start, Source, Mic, Leave]);
     } else if state.active() {
         rows.extend([Mode, Enable, Mute, Pause, Interrupt, Speak, Leave]);
     } else {
@@ -470,14 +485,37 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
             SUBDUED,
             None,
         ),
-        Item::Leave if state.capture() => ("Stop", "Keep recap".into(), ERROR, None),
+        Item::Leave if state.capture() || state.capture_state().is_some() => {
+            ("Stop", "Keep recap".into(), ERROR, None)
+        }
         Item::Leave => ("Leave meeting", "Keep chat".into(), ERROR, None),
         Item::Refresh => ("Refresh", String::new(), SUBDUED, None),
         Item::Join => ("Join a Meet link", String::new(), INFO, None),
+        Item::Share => (
+            if width < 38 {
+                "Share here"
+            } else {
+                "Share on this computer"
+            },
+            String::new(),
+            INFO,
+            None,
+        ),
+        Item::Source if state.capture_state().is_some() => (
+            "Switch source",
+            match field(room, "source") {
+                Some("meet-tab") => "Meet tab",
+                Some("system-audio") => "System audio",
+                _ => "Not reported",
+            }
+            .into(),
+            TEXT,
+            None,
+        ),
         Item::Source => ("Source", crate::controls::capture_summary(app), TEXT, None),
         Item::Mic => (
             "Microphone",
-            if crate::controls::capture_defaults(app).1 {
+            if super::audio_choice(app).1 {
                 "On".into()
             } else {
                 "Off".into()
@@ -485,8 +523,8 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
             TEXT,
             None,
         ),
-        Item::Pause if state.capture() && state.is_disconnected() => {
-            ("Retry", "Capture interrupted".into(), WARNING, None)
+        Item::Pause if state.retry_capture() => {
+            ("Retry", "Share audio again".into(), WARNING, None)
         }
         Item::Pause if state.paused() => ("Resume", "Paused".into(), WARNING, None),
         Item::Pause if state.phase() == "ready" => (
@@ -495,7 +533,7 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
             WARNING,
             None,
         ),
-        Item::Pause => ("Pause", "Capturing".into(), TEXT, None),
+        Item::Pause => ("Pause", "Listening".into(), TEXT, None),
         Item::Ask => ("Ask about this meeting", "Read only".into(), INFO, None),
         Item::Recent => ("Recent meetings", "Recaps".into(), INFO, None),
         Item::Search => ("Search", state.search.text(), INFO, None),
@@ -526,7 +564,8 @@ fn notice(app: &App, item: Item) -> String {
     }
     if let Some(op) = state.pending.filter(|op| op.writes()) {
         return match op {
-            Op::Start => "Starting meeting capture…",
+            Op::Start => "Preparing meeting…",
+            Op::Control if state.capture_state().is_some() => "Updating audio…",
             Op::Join => "Joining the Meet…",
             Op::Speak => "Submitting reviewed speech…",
             Op::Leave => "Leaving meeting…",
@@ -552,6 +591,9 @@ fn notice(app: &App, item: Item) -> String {
     if let Some(reason) = field(&state.room, "reason") {
         return reason.to_owned();
     }
+    if state.capture_state().is_some() && !state.capture() {
+        return capture_label(&state.room);
+    }
     if state.room["meeting_id"].is_null() {
         if !app.capabilities.loaded {
             return "Checking meeting readiness…".into();
@@ -559,7 +601,7 @@ fn notice(app: &App, item: Item) -> String {
         if !app.capabilities.meeting_ready() {
             return String::new();
         }
-        return "Chat-first: paste a Meet URL in chat or press Enter to start".into();
+        return "Start requests local permission. A Meet link is optional.".into();
     }
     let room = &state.room;
     let mut info = ["live_provider", "live_model", "live_profile", "voice"]
@@ -601,14 +643,20 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
             close_row: 0,
         };
     }
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let title = if state.room["meeting_id"].is_null() {
         "New meeting".into()
+    } else if let Some(status) = state.capture_status() {
+        if width < 48 {
+            status.to_owned()
+        } else {
+            format!("Meeting · {status}")
+        }
     } else if state.capture() {
         format!("Meeting capture · {}", state.phase())
     } else {
         format!("Google Meet · {}", state.phase())
     };
-    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let controls = items(state);
     let selected = state.selected.min(controls.len() - 1);
     let options = controls
@@ -623,7 +671,7 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         .unwrap_or("google");
     let help = match controls[selected] {
         Item::Start if app.capabilities.meeting_ready() => {
-            "Or paste a Google Meet URL in chat to start lazily".to_owned()
+            "Choose a source, then approve sharing on the runtime computer".to_owned()
         }
         Item::Start => {
             format!("Set meeting.enable and meeting.{meeting_provider}.profile in ycoding.json")
@@ -637,9 +685,13 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         Item::Chat => "Private engineering Session · work continues after leaving".to_owned(),
         Item::Notes => "Summary, decisions and proposed actions · read only".to_owned(),
         Item::Speak => "Review public text · never include secrets".to_owned(),
-        Item::Join => "Uses your saved audio source and microphone".to_owned(),
+        Item::Join => "Join with the selected source and microphone".to_owned(),
+        Item::Share => "Approve sharing on the runtime computer".to_owned(),
+        Item::Source | Item::Mic if state.capture_state().is_some() => {
+            "Changing audio requires fresh permission on this computer".to_owned()
+        }
         Item::Source | Item::Mic => "Saved on this machine for the next join".to_owned(),
-        Item::Pause if state.is_disconnected() && state.capture() => {
+        Item::Pause if state.retry_capture() => {
             "Retry the same meeting, then share audio again".to_owned()
         }
         Item::Pause => "Pause or resume capture".to_owned(),
@@ -655,7 +707,7 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         match controls[selected] {
             Item::Mute => "Playback only · not capture".to_owned(),
             Item::Mode => "Listen & Private stay silent".to_owned(),
-            Item::Start => "Paste Meet URL in chat".to_owned(),
+            Item::Start => "No link needed".to_owned(),
             _ => help,
         }
     } else {
@@ -892,17 +944,27 @@ fn columns(screen: Screen, width: usize) -> Option<(usize, usize)> {
 
 fn body(app: &App, screen: Screen, width: usize, beside: bool) -> Vec<(String, Color, bool)> {
     let state = &app.meeting;
+    if screen == Screen::Review {
+        return terminal::wrap(&state.speech.text(), width.saturating_sub(6))
+            .into_iter()
+            .map(|line| (line, TEXT, false))
+            .collect();
+    }
     let mut lines = Vec::new();
     let mut add = |text: &str, ink: Color, bold: bool| {
         for piece in paragraphs(text, width.saturating_sub(6)) {
             lines.push((piece, ink, bold));
         }
     };
-    if screen == Screen::Review {
-        add(&state.speech.text(), TEXT, false);
-    } else if screen == Screen::Activity {
+    if screen == Screen::Activity {
         let room = &state.room;
-        if matches!(state.phase(), "listening" | "ready")
+        if let Some(status) = state.capture_status() {
+            add(
+                &format!("Audio · {status}"),
+                if state.has_audio() { SUCCESS } else { SUBDUED },
+                false,
+            );
+        } else if matches!(state.phase(), "listening" | "ready")
             && !state.paused()
             && !state.is_disconnected()
         {
@@ -944,7 +1006,7 @@ fn body(app: &App, screen: Screen, width: usize, beside: bool) -> Vec<(String, C
             add(&format!("At start · {model}"), SUBDUED, false);
         }
         add(
-            if state.capture() {
+            if state.capture() || state.capture_state().is_some() {
                 "MEETING CAPTURE"
             } else {
                 "GOOGLE MEET"

@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-26T10:13:07Z'
+  at: '2026-12-27T00:32:57Z'
 verified: []
 ---
 
@@ -49,6 +49,8 @@ Any invalid `guardrails` value becomes `{ "enabled": true }` with default limits
 
 With `ycoding-runtime serve --meeting`, each Location reads its own optional `participant.json` and private `attendee.token` beside tab-capture settings. `participant.json` live overrides inherit the selected `meeting.<provider>` block from `ycoding.json` when omitted, while Meeting live cloud transcription defaults to `google` / `gemini-4-live-translate` (seeded from `meeting.google`, also supporting `openai` / `gpt-live-1.1`) with local Hugging Face Whisper as an explicit opt-in. Live voice uses an API-key profile in the credential service. These files are outside project configuration.[^config-doc]
 
+A blank Meet link asks for local capture with the microphone off by default. The host needs enabled Meeting, its provider profile and transcription setup, not the bot credential used for Join. For a pending remote offer, choose **Share on this computer** in the runtime machine’s `/meetings` view, then confirm locally.[^config-doc]
+
 In terminal Focus and Timeline, `panel_sessions` (F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
 Terminal shortcuts are edited from Help or from **Keyboard shortcuts** in Settings, and changes are written to `keybinds.<command>` in `cli.json` and apply at once. A conflicting or prompt-shadowing stroke is refused with its reason, and the Stop bindings cannot be left without a working key.[^config-doc]
 
@@ -69,9 +71,11 @@ An upgrade from Core catalog 10, 11, 12 or 13 to catalog 14 temporarily preserve
 Interrupting a Project Master pauses dispatch and tracked-work reviews across restarts until the next user message in the Master chat. A restart alone does not pause a Project.[^config-doc]
 
 Desktop starts new local runtimes with login shell exports (trying interactive login first, falling back to non-interactive login and standard user/Homebrew/mise tool directories) so local shells and MCP servers can resolve commands on the user’s PATH. Shared mode reuses a healthy compatible local service on the channel even when its version differs, and a running shared service keeps its original environment.[^config-doc]
-The Linux x64 pre-release 0.4.3-alpha.2 installs the terminal, runtime and Chrome host without Desktop. An older binary must not use the alpha store. On Apple Silicon the installer installs Desktop and the terminal together unless given `--cli-only`: `ycoding update` and `/update` replace an installed Desktop in `YCODING_DESKTOP_APP` or else `~/Applications`, and an installed Desktop checks every four hours and applies a newer release by itself when no Session is running.[^config-doc]
+Both 0.4.3-alpha.3 and the Linux-only 0.4.3-alpha.2 install the terminal, runtime and Chrome host without Desktop on Linux x64. An older binary must not use the alpha store. On Apple Silicon the installer installs Desktop and the terminal together unless given `--cli-only`: `ycoding update` and `/update` replace an installed Desktop in `YCODING_DESKTOP_APP` or else `~/Applications`, and an installed Desktop checks every four hours and applies a newer release by itself when no Session is running. After a combined update is interrupted, the full 0.4.3-alpha.3 installer restores both even if one is missing.[^config-doc]
 
 At launch, Desktop can fall back once to managed discovery if a saved Shared HTTP loopback endpoint is unavailable, refuses the connection or rejects authentication and no environment password is set. This does not rewrite the saved address or change how manual connections work.[^config-doc]
+
+In `cli.json`, `attention.needs_input`, `attention.task_complete` and `attention.task_failed` default to `true` and gate each event independently of the master and channel switches. `attention.cue` defaults to `event`; `glass` and `felt` select other sounds. `attention.show_session_title` defaults to `false`. Include text may add the matching Session title, never a raw error. Reset notifications preserves the volume (default `0.4`) and coordination filters. OSC 9 delivery to an unfocused terminal does not prove an operating-system banner or audible sound.[^config-doc]
 
 ## Memory and Harness Settings
 
@@ -82,16 +86,20 @@ The YCoding `harness` runtime object configures recursive harness adaptation, an
 
 ## Remote Access and Autonomy
 
+In the Web app, **Notification content** is shared across tabs in one browser profile. The default is **Session title and status**. **Hide details** keeps System alerts generic, even when the app is closed, without changing the in-app notification center.[^config-doc]
+
 Remote access is a runtime connector that `ycoding remote` (`enroll`, `connect`, `disconnect`, `status`, `sessions`), the TUI command palette's Remote connection toggle, or the `remote.get` and `remote.set` operations control, and enabling it grants the signed-in owner access to every existing and future Session on that backend.[^config-doc] The TUI's Settings search also finds Account & devices, Sign in, Workspace invitation and Pair a device; account and device lists, enrollment codes and invitation acceptance stay with the signed-in browser.
 Permissions, guardrails and answers are independent autonomy categories, each set to `manual`, `approve_for_me` or `auto`, alongside root-family execution mode (`sandboxed` default or `full_access`).[^config-doc]
 Plain `/sandbox` toggles the current root family. In the Project’s Master Session, the local TUI accepts `/sandbox members full_access` or `/sandbox members sandboxed` for the current roster only. These commands set no default for future members.[^config-doc]
 The `session_control` permission uses `get`, `todos`, `history`, `rename`, `pin` or `unpin` as its resource. The `goal` permission uses the action name as its resource. Neither tool changes autonomy modes.[^config-doc]
 The connector and local `ycoding_app` catalog describe category changes separately from `defer` and `execution`. Local mutations require `requestID` and changes require user authorization.[^config-doc]
 Permissions Auto settles every `ask` request once, including explicit-decision requests and prior rejections, while a Project coordinator deny, an explicit deny in configured permission rules, a Session ceiling deny and native spending still apply.[^config-doc]
-Decision judgments use the `decision` tool with `provider: "agent"` and the hidden decision agent, whose model comes from `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session or default model, and the top-level `decisions` key is rejected.[^config-doc]
+Decision judgments use the `decision` tool with `provider: "agent"` and the hidden decision agent, whose model comes from `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session or default model, and the top-level `decisions` key is rejected. The tool reports only known usage subtotals, marks partial or missing usage with `usageComplete: false` and preserves reported cache zeros.[^config-doc]
 Live control preferences live in the top-level `live_control` key, read only from the global `ycoding.json` and `ycoding.jsonc`; `planner` inherits the owning Session's model by default, `local_only` refuses a non-loopback planner instead of switching models, `visual` defaults to `off`, and the planner channel (tool call, typed JSON proposal or guidance only) follows the model's verified capabilities, never its name.[^config-doc]
 
 A missing recommendation does not force Manual handling. Answers Auto can assess an eligible question on the selected route. An unsupported route leaves it unanswered without a transport switch.[^config-doc]
+
+ChatGPT account connectors are off unless enabled. The built-in permission default is `allow` for ChatGPT connector tools and Library actions, including external writes. The `claude_*` rule uses `ask`. Explicit permission rules use registered names, not Code Mode paths. Account grants, inherited ceilings and Session guardrails still apply.[^config-doc]
 
 ## Repository Resources and Identity
 
@@ -107,6 +115,8 @@ The top-level `voice` block serves Voice Chat and Live Control; `meeting` config
 Settings → Voice & audio can discover eligible Google and OpenAI profiles through `meeting.capabilities` without a Session. Global voice must be enabled and each configured route must match the effective Location settings and pass both provider policies. Discovery returns a safe label, model and opaque selection token. An empty list disables cloud selection. Without discovery, clients use the configured default. A saved choice changes neither the active account nor the coding model.[^config-doc]
 
 Desktop and Remote retain speaker, persona, rate and transition cues separately. A fixed-sample cloud audition needs an authorized account but no microphone access, Meeting or open Session. A sessionless preview uses global settings. The runtime rechecks the chosen profile and configuration on each preview, check, call and cloud summary; a stale token requires a new selection. Live Control recognizes and speaks locally through trusted global `live_control.speech` unless a Desktop user opts in to cloud-voice progress speech; opening the floating control grants no input authority.[^config-doc]
+
+The Web **Output device** choice is local to the browser. It applies to the next Web Audio call, sample or cue. A missing saved speaker blocks playback until the speaker returns or the user selects another output. Device speech follows the operating system’s route.[^config-doc]
 
 Voice and Meeting use only the API-key profile named by `voice.<provider>.profile` or `meeting.<provider>.profile`; the name is looked up exactly and never falls back to the active profile, an environment key, another provider or a coding model. OAuth does not substitute. Before the microphone opens, every start, including a fresh start after connection loss, sends a route check that resolves the profile without contacting the provider. Only Ready followed by a clean End approves it, anything else leaves the microphone closed, and a reconnect never starts capture by itself. Desktop can opt in, per selected cloud source and off by default, to speaking Live Control task summaries with that cloud voice; it is output-only, refuses `local_only` and silent output, and stops with Stop, Pause or a correction. Only a same-origin Remote document can request browser microphone access, after explicit Start and subject to browser and upstream restrictions.[^config-doc]
 

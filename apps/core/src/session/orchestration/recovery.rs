@@ -899,7 +899,8 @@ fn assistant_text(assistant: &Assistant) -> String {
 fn final_answer(assistant: &Assistant) -> bool {
     assistant.time.completed.is_some()
         && assistant.error.is_none()
-        && !assistant_text(assistant).trim().is_empty()
+        && assistant.finish.as_ref().and_then(|reason| reason.0.as_str()) == Some("stop")
+        && assistant.content.iter().any(|part| matches!(part, AssistantContent::Text(t) if t.phase.as_ref().and_then(LosslessString::as_str) != Some("commentary") && !text(&t.text).trim().is_empty()))
         && !assistant
             .content
             .iter()

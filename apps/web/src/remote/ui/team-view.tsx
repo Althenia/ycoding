@@ -804,14 +804,6 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
     const row = inspectedTask()
     return row && taskExecution(row)
   })
-  const [agentBranch, setAgentBranch] = createSignal<string>()
-  const openBranch = latestBranch((sessionID, signal) => props.onReadBranch?.(sessionID, signal) ?? Promise.resolve(undefined), setAgentBranch)
-  createEffect(on(createMemo(() => connected() ? inspectedTask()?.sessionID : undefined), openBranch))
-  const [agentDirectory, setAgentDirectory] = createSignal<string>()
-  const openDirectory = latestBranch((sessionID, signal) => props.onReadDirectory?.(sessionID, signal) ?? Promise.resolve(undefined), setAgentDirectory)
-  createEffect(on(createMemo(() => connected() && inspectedTask()?.directory === undefined ? inspectedTask()?.sessionID : undefined), openDirectory))
-  onCleanup(() => openDirectory(undefined))
-  onCleanup(() => openBranch(undefined))
   let returnFocus: HTMLElement | undefined
   let backButton: HTMLButtonElement | undefined
   let panel: HTMLElement | undefined
@@ -888,14 +880,24 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
           <Show when={!agentKey() && !execution()}><p class="team-ops__empty" role="status">{detail()?.target ? "The execution changed. Select it again." : detail()?.kind === "shell" ? "No shell selected" : "No subagent selected"}</p></Show>
           <Show when={agentKey()} keyed>{key => {
             const row = () => inspectedTask()!
+            const local = () => !!props.activeMachineID && row().machineID === props.activeMachineID
+            const selected = createMemo(() => connected() && local() ? row().sessionID : undefined)
+            const [agentBranch, setAgentBranch] = createSignal<string>()
+            const openBranch = latestBranch((sessionID, signal) => props.onReadBranch?.(sessionID, signal) ?? Promise.resolve(undefined), setAgentBranch)
+            createEffect(on(selected, openBranch))
+            const [agentDirectory, setAgentDirectory] = createSignal<string>()
+            const openDirectory = latestBranch((sessionID, signal) => props.onReadDirectory?.(sessionID, signal) ?? Promise.resolve(undefined), setAgentDirectory)
+            createEffect(on(createMemo(() => row().directory === undefined ? selected() : undefined), openDirectory))
+            onCleanup(() => openDirectory(undefined))
+            onCleanup(() => openBranch(undefined))
             const available = () => !disposed && canControl() && agentKey() === key && !!ownsTask(row())
-            return <AgentDetailView task={row()} branch={agentBranch()} directory={agentDirectory()} rootID={props.data().rootID} parentName={row().parentID === props.data().rootID ? props.leadName : task(row().parentID)?.agent} linkedShells={displayData().shells.filter(item => item.ownerID === row().sessionID)}
+            return <AgentDetailView task={row()} branch={agentBranch()} directory={agentDirectory()} rootID={props.data().rootID} parentName={row().parentID === props.data().rootID ? props.leadName : task(row().parentID)?.agent} linkedShells={displayData().shells.filter(item => item.ownerID === row().sessionID && item.machineID === row().machineID)}
               projects={projects()} machines={machines()} now={now} canMessage={!!props.onMessageSubagent} canResume={!!props.onResumeSubagent} restarting={starting()?.sessionID === row().sessionID}
               disabled={!available()} onBack={back} onOpenSession={props.onOpen} onOpenProject={props.onOpenProject} onSelectShell={selectShell} onOpenParent={openOwner}
               onSteer={props.onMessageSubagent ? text => run(row().sessionID, async () => agentKey() === key && ownsTask(row()) && canCancelSubagent(row().state) ? props.onMessageSubagent!(row().sessionID, text, "steer") : unavailable()) : undefined}
               onStop={() => available() ? toggleTask(row(), true) : Promise.resolve(unavailable())} onRestart={props.onResumeSubagent ? () => available() ? toggleTask(row(), false) : Promise.resolve(unavailable()) : undefined}
               onRemove={() => { if (available()) remove(row()) }}>
-              <Show when={!isServer && props.connectionKey}>
+              <Show when={!isServer && props.connectionKey && local()}>
                 <TeamConversation task={row} live onOpen={() => props.onOpen(row().sessionID)} />
                 <TeamChildren familyID={props.data().rootID} task={row} cursor={childCursor} onCursor={setChildCursor}
                   ancestors={() => [props.data().rootID, row().sessionID]} onInspect={child => openOwner(child.sessionID)} />
@@ -905,13 +907,18 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
           <Show when={execution()} keyed>{key => {
             const row = () => inspectedShell()!
             const owner = () => task(row().ownerID)
+            const branch = () => {
+              const session = owner()
+              const shell = row()
+              return shell.cwd && shell.machineID && session?.machineID === shell.machineID && session.directory === shell.cwd ? session.branch : undefined
+            }
             const loaded = () => {
               const current = output()
               return current && shellExecution(current.shell) === key ? current : undefined
             }
             const page = () => loaded()?.page
             const available = () => !disposed && canControl() && execution() === key && !!ownsShell(row())
-            return <ShellOutputView shell={row()} ownerLabel={shellOwnerLabel(row(), props.data())} sessionName={shellSessionName(row(), props.data())} assignment={owner()?.description ?? (row().ownerTitle ? readableSessionTitle(row().ownerTitle) : undefined)} branch={owner()?.directory === row().cwd ? owner()?.branch : undefined} projectName={group()?.name ?? projectNameOf(projects(), row().projectID)}
+            return <ShellOutputView shell={row()} ownerLabel={shellOwnerLabel(row(), props.data())} sessionName={shellSessionName(row(), props.data())} assignment={owner()?.description ?? (row().ownerTitle ? readableSessionTitle(row().ownerTitle) : undefined)} branch={branch()} projectName={group()?.name ?? projectNameOf(projects(), row().projectID)}
               machineName={machineNameOf(machines(), row().machineID, row().machineName)} machineLocation={machines().find(item => item.id === row().machineID)?.location}
               output={{ loading: !!loaded()?.loading, hasLoaded: !!page(), text: page()?.text ?? "", error: loaded()?.error, truncated: !!page()?.truncated,
                 command: page()?.command, status: page()?.status, evictedLines: loaded()?.evictedLines, hasMore: !!page() && page()!.cursor < page()!.size }}

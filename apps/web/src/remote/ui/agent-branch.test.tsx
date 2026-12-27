@@ -24,6 +24,16 @@ test("no Git, a failed read and a thrown read give no branch and no error", asyn
   expect(await readSessionBranch({ request: async () => { throw new Error("gone") } } as never, scope as never, "ses_child", signal)).toBeUndefined()
 })
 
+test("a default branch, blank branch or cancelled reply cannot stand in for the selected Session’s current branch", async () => {
+  const controller = new AbortController()
+  const read = (current?: string) => readSessionBranch(link({ status: "ok", value: { data: { current, default: "main" } } }), scope, "ses_child", controller.signal)
+  expect(await read()).toBeUndefined()
+  expect(await read("  ")).toBeUndefined()
+  const late = read("foreign")
+  controller.abort()
+  expect(await late).toBeUndefined()
+})
+
 test("a late answer for the previous agent is dropped", async () => {
   const replies = new Map<string, (value: string) => void>()
   const shown: (string | undefined)[] = []
@@ -53,7 +63,32 @@ test("an agent's directory is read from its own Session and stays unreported whe
     return { status: "ok", value }
   } }) as unknown as Parameters<typeof readSessionDirectory>[0]
   const signal = new AbortController().signal
-  expect(await readSessionDirectory(link({ data: { location: { directory: "/work/api" } } }), {} as never, "ses_child", signal)).toBe("/work/api")
+  expect(await readSessionDirectory(link({ data: { id: "ses_child", location: { directory: "/work/api" } } }), {} as never, "ses_child", signal)).toBe("/work/api")
   expect(await readSessionDirectory(link({ data: {} }), {} as never, "ses_child", signal)).toBeUndefined()
   expect(asked[0]).toEqual(["session.get", "ses_child"])
+})
+
+test("an invalid, foreign or cancelled Session lookup cannot supply the selected child’s work location", async () => {
+  const controller = new AbortController()
+  const own = { id: "ses_child", location: { directory: "/work/child" } }
+  for (const data of [{ ...own, id: "ses_other" }, { location: own.location }, { ...own, location: { directory: "  " } }, { ...own, location: { directory: "relative" } }]) {
+    expect(await readSessionDirectory(link({ status: "ok", value: { data } }), scope, "ses_child", controller.signal)).toBeUndefined()
+  }
+  const late = readSessionDirectory(link({ status: "ok", value: { data: own } }), scope, "ses_child", controller.signal)
+  controller.abort()
+  expect(await late).toBeUndefined()
+})
+
+test("a resolved child Location is its exact work directory, not the machine label, Master or linked shell", () => {
+  const task = { sessionID: "ses_child", parentID: "ses_root", description: "Inspect", machineID: "dev_a", state: "running", revision: 1, updatedAt: 1 } as const
+  const html = renderToString(() => <AgentDetailView task={task} rootID="ses_root" directory="/repo/worker" branch="worker/topic"
+    linkedShells={[{ id: "sh_other", ownerID: task.sessionID, command: "pwd", status: "running", startedAt: 1, cwd: "/shell" }]}
+    projects={[{ id: "project", name: "Repo", directory: "/repo", branch: "main" }]} machines={[{ id: "dev_a", name: "Desk", location: "Local · macOS" }]}
+    now={() => 2} canMessage={false} canResume={false} onBack={() => {}} onOpenSession={() => {}} onSelectShell={() => {}}
+    onStop={async () => ({ status: "ok" })} onRemove={() => {}} />)
+  expect(html).toContain("<dt>Location</dt>")
+  expect(html).toContain('title="/repo/worker"')
+  expect(html).toContain('aria-label="/repo/worker"')
+  expect(html.match(/>\/repo\/worker</g)).toHaveLength(1)
+  expect(html).toContain("<dt>Branch</dt><dd>worker/topic</dd>")
 })

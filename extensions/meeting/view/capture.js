@@ -52,6 +52,14 @@ export function createCapture(environment) {
       }
       session.acceptAudio = false
       await dispose(session)
+      if (session.options.source && !session.admitted && !session.backendStopped) {
+        const unavailable = !["picker_cancelled", "microphone_denied", "microphone_blocked"].includes(session.failure)
+        await session.delivery
+          .send({ type: "decline", captureID: session.options.captureID, unavailable })
+          .catch(() => {
+            session.failure = "decline_unconfirmed"
+          })
+      }
       if (session.admitted && !session.backendStopped) {
         const final = session.failure
           ? createDelivery({
@@ -72,13 +80,21 @@ export function createCapture(environment) {
       }
       session.delivery.close()
       session.liveness.close()
-      if (state.session === session) state.session = undefined
-      notify(session, session.failure ? "error" : "stopped", session.failure ?? reason)
+      if (state.session === session) {
+        state.session = undefined
+        notify(session, session.failure ? "error" : "stopped", session.failure ?? reason)
+      }
     })()
     await session.stopping
   }
   const start = async (options) => {
     if (state.session) throw new Error("capture_already_active")
+    const native = options.source ? options.source === "system-audio" : options.native
+    const startMessage = options.source
+      ? { type: "confirm", captureID: options.captureID, source: options.source, microphone: options.microphone }
+      : native
+        ? { type: "startNative", captureID: options.captureID }
+        : { type: "start", captureID: options.captureID, microphone: options.microphone }
     const session = {
       options,
       streams: [],
@@ -96,9 +112,10 @@ export function createCapture(environment) {
       heartbeatSending: false,
       backendStopped: false,
       ended: () => {
-        void stop("track_ended")
+        if (state.session === session) void stop("track_ended")
       },
       processorFailed: () => {
+        if (state.session !== session) return
         session.failure = "audio_processor_failed"
         void stop(session.failure)
       },
@@ -140,34 +157,30 @@ export function createCapture(environment) {
       return stream
     }
     try {
-      if (options.native) {
-        session.admitted = true
-        await session.delivery.send({ type: "startNative", captureID: options.captureID })
-        check()
-        session.started = true
-        session.heartbeat = setInterval(() => {
-          void heartbeat()
-        }, 5000)
-        notify(session, "capturing")
-        return
+      const tab = async () => {
+        notify(session, "picker")
+        const stream = keep(
+          await environment.mediaDevices
+            .getDisplayMedia({
+              video: true,
+              audio: true,
+              selfBrowserSurface: "exclude",
+              systemAudio: "exclude",
+              surfaceSwitching: "exclude",
+            })
+            .catch((error) => {
+              throw new Error(error.name === "NotAllowedError" ? "picker_cancelled" : "picker_failed")
+            }),
+        )
+        const surface = stream.getVideoTracks?.()[0]?.getSettings?.().displaySurface
+        if (options.source && surface && surface !== "browser") throw new Error("no_tab_audio")
+        return stream
       }
-      notify(session, "picker")
-      const remote = keep(
-        await environment.mediaDevices
-          .getDisplayMedia({
-            video: true,
-            audio: true,
-            selfBrowserSurface: "exclude",
-            systemAudio: "exclude",
-            surfaceSwitching: "exclude",
-          })
-          .catch((error) => {
-            throw new Error(error.name === "NotAllowedError" ? "picker_cancelled" : "picker_failed")
-          }),
-      )
+      const remote = native ? undefined : await tab()
       const microphone = options.microphone
         ? await (async () => {
             const permission = await environment.microphonePermission()
+            check()
             notify(session, permission === "denied" ? "microphone_blocked" : "microphone_prompt")
             if (permission === "denied") throw new Error("microphone_blocked")
             const stream = await environment.mediaDevices
@@ -178,22 +191,21 @@ export function createCapture(environment) {
               .catch(() => {
                 throw new Error("microphone_denied")
               })
+            const retained = keep(stream)
             notify(session, "microphone_allowed")
-            return keep(stream)
+            return retained
           })()
         : undefined
       check()
-      session.context = new environment.AudioContext()
-      if (session.context.sampleRate < 8000 || session.context.sampleRate > 192000)
-        throw new Error("unsupported_sample_rate")
-      await session.context.audioWorklet.addModule(environment.workletURL)
-      check()
+      if (remote || microphone) {
+        session.context = new environment.AudioContext()
+        if (session.context.sampleRate < 8000 || session.context.sampleRate > 192000)
+          throw new Error("unsupported_sample_rate")
+        await session.context.audioWorklet.addModule(environment.workletURL)
+        check()
+      }
       session.admitted = true
-      await session.delivery.send({
-        type: "start",
-        captureID: options.captureID,
-        microphone: options.microphone,
-      })
+      await session.delivery.send(startMessage)
       check()
       session.started = true
       session.acceptAudio = true
@@ -217,7 +229,7 @@ export function createCapture(environment) {
             session.flushes.get(node)?.()
             return
           }
-          if (!session.acceptAudio || event.data.type !== "audio") return
+          if (!session.acceptAudio || state.session !== session || event.data.type !== "audio") return
           const data = event.data
           const bytes = new Uint8Array(data.samples.byteLength)
           const view = new DataView(bytes.buffer)
@@ -240,7 +252,7 @@ export function createCapture(environment) {
         source.connect(node)
         node.connect(session.context.destination)
       }
-      await session.context.resume()
+      if (session.context) await session.context.resume()
       check()
       session.heartbeat = setInterval(() => {
         void heartbeat()
@@ -248,7 +260,7 @@ export function createCapture(environment) {
       notify(session, "capturing")
     } catch (error) {
       if (!session.cancelled) session.failure = error.message
-      await stop(session.failure ?? "capture_cancelled")
+      if (state.session === session) await stop(session.failure ?? "capture_cancelled")
       throw new Error(session.failure ?? "capture_cancelled", { cause: error })
     }
   }

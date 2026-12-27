@@ -2319,6 +2319,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         error: { code: "unknown_operation", message: "This operation is not available over the remote connection." },
       })
     }
+    if (
+      (operation === "meeting.start" || operation === "meeting.control") &&
+      !value.connection.hasMatchingContract &&
+      (input.input?.capture_source !== undefined || input.input?.include_mic !== undefined || input.input?.action === "capture")
+    ) {
+      reportTiming({ operation: requestedOperation, outcome: "failed", queueMs: 0, totalMs: 0 })
+      return Promise.resolve({
+        status: "failed",
+        error: { code: "invalid_message", message: "Meeting audio sharing requires a matching runtime. Update both before sharing." },
+      })
+    }
     const subscriptionID = input.input?.subscription_id
     if (operation === "event.subscribe" || operation === "session.log") {
       let subscriptions =

@@ -85,9 +85,11 @@ struct Compared {
     id: String,
     session: String,
     cohort: Cohort,
-    ranked: bool,
-    left_out: Vec<String>,
-    needed: bool,
+    ranked_out: Vec<String>,
+    usual_out: Vec<String>,
+    ranked_needed: bool,
+    usual_needed: bool,
+    since: Option<i64>,
     at_ms: i64,
 }
 
@@ -96,29 +98,45 @@ struct Verdict {
     cohort: Cohort,
     policy: Policy,
     at_ms: i64,
+    #[serde(default)]
+    evidence: Option<ReviewEvidence>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ReviewEvidence {
+    labelled: usize,
+    ranked: usize,
+    usual: usize,
+    unknown: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Book {
     salt: String,
     settled: Vec<Settled>,
-    compared: Vec<Compared>,
-    verdicts: Vec<Verdict>,
+    #[serde(default)]
+    pairs: Vec<Compared>,
+    #[serde(default)]
+    policies: Vec<Verdict>,
+    #[serde(default)]
+    prepared: Vec<Row>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Arm {
     pub sessions: usize,
     pub needed: usize,
 }
 
-impl Arm {
-    fn rate(self) -> f64 {
-        self.needed as f64 / self.sessions.max(1) as f64
-    }
+#[derive(Default)]
+struct Comparison {
+    ranked: Arm,
+    usual: Arm,
+    unknown: usize,
+    different: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
     pub cohort: Cohort,
     pub policy: Policy,
@@ -128,6 +146,10 @@ pub struct Row {
     pub abstained: usize,
     pub cancelled: usize,
     pub failures: u32,
+    #[serde(default)]
+    pub recovered: usize,
+    #[serde(default)]
+    review: Option<ReviewEvidence>,
     pub reused: u32,
     pub first_try: usize,
     pub repaired: usize,
@@ -138,6 +160,7 @@ pub struct Row {
     pub latency_ms: Option<[u64; 3]>,
     pub ranked: Arm,
     pub usual: Arm,
+    pub unknown: usize,
     pub from_ms: i64,
     pub to_ms: i64,
 }
@@ -145,12 +168,20 @@ pub struct Row {
 type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
 type Draw = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveState {
+    Idle,
+    Scheduled,
+    Changed,
+}
+
 pub struct Feedback {
     path: Option<PathBuf>,
     clock: Clock,
     draw: Option<Draw>,
     book: Mutex<Book>,
     saving: Mutex<()>,
+    pending: Mutex<SaveState>,
 }
 
 impl Default for Feedback {
@@ -170,11 +201,27 @@ fn digest(salt: &str, value: &str) -> String {
 impl Feedback {
     pub fn open(data: &Path) -> io::Result<Self> {
         let path = data.join("decision").join(FILE);
-        let book = match fs::read(&path) {
+        let mut book: Book = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Book::default(),
             Err(error) => return Err(error),
         };
+        let needs_projection = book.prepared.is_empty() && !book.settled.is_empty();
+        book.expire(chrono::Utc::now().timestamp_millis());
+        if needs_projection {
+            for entry in &mut book.settled {
+                entry.reused = entry.reused.min(1);
+                entry.failures = entry.failures.min(1);
+            }
+            let cohorts = book
+                .settled
+                .iter()
+                .map(|entry| entry.cohort.clone())
+                .collect::<BTreeSet<_>>();
+            for cohort in cohorts {
+                book.prepare(&cohort);
+            }
+        }
         Ok(Self::with(Some(path), book))
     }
 
@@ -188,6 +235,7 @@ impl Feedback {
             draw: None,
             book: Mutex::new(book),
             saving: Mutex::new(()),
+            pending: Mutex::new(SaveState::Idle),
         }
     }
 
@@ -221,52 +269,86 @@ impl Feedback {
         if self.path.is_none() {
             return;
         }
+        let mut pending = locked(&self.pending);
+        if *pending != SaveState::Idle {
+            *pending = SaveState::Changed;
+            return;
+        }
         let feedback = self.clone();
-        crate::exec::spawn_blocking(move || {
-            if let Err(error) = feedback.save() {
-                tracing::warn!(error = %error, "decision feedback was not saved");
+        match crate::exec::try_spawn_blocking(move || {
+            loop {
+                if let Err(error) = feedback.save() {
+                    tracing::warn!(error = %error, "decision feedback was not saved");
+                }
+                let mut pending = locked(&feedback.pending);
+                if *pending != SaveState::Changed {
+                    *pending = SaveState::Idle;
+                    break;
+                }
+                *pending = SaveState::Scheduled;
             }
-        })
-        .detach();
+        }) {
+            Ok(task) => {
+                *pending = SaveState::Scheduled;
+                task.detach();
+            }
+            Err(_) => tracing::warn!("decision feedback writer unavailable"),
+        }
     }
 
-    pub fn off(&self, workflow: &str, version: &str) -> bool {
+    pub(super) fn has_disabled_ranking(&self, workflow: &str, version: &str) -> bool {
+        let now = (self.clock)();
+        locked(&self.book).policies.iter().any(|verdict| {
+            verdict.policy == Policy::Off
+                && verdict.cohort.workflow == workflow
+                && verdict.cohort.version == version
+                && !expired(verdict.at_ms, now)
+        })
+    }
+
+    pub fn off(&self, cohort: &Cohort) -> bool {
         let now = (self.clock)();
         locked(&self.book)
-            .verdicts
-            .iter()
-            .rev()
-            .find(|verdict| {
-                verdict.cohort.workflow == workflow && verdict.cohort.version == version
-            })
+            .verdict(cohort)
             .is_some_and(|verdict| verdict.policy == Policy::Off && !expired(verdict.at_ms, now))
     }
 
     pub fn record(&self, decision: Decision) {
         let now = (self.clock)();
         let mut book = locked(&self.book);
+        book.expire(now);
         let id = digest(
             &book.salt,
             &format!("{}\n{}", decision.session, decision.identity),
         );
         let unsettled =
             |settlement| matches!(settlement, Settlement::Failed | Settlement::Cancelled);
-        let failed = u32::from(decision.settlement == Settlement::Failed);
-        let mut failures = failed;
-        if let Some(index) = book.settled.iter().position(|entry| entry.id == id) {
+        let cohort = decision.cohort;
+        let mut failures = u32::from(decision.settlement == Settlement::Failed);
+        let mut reused = u32::from(decision.cached);
+        if let Some(index) = book
+            .settled
+            .iter()
+            .position(|entry| entry.id == id && entry.cohort == cohort)
+        {
             let entry = &mut book.settled[index];
-            entry.failures += failed;
+            failures = failures.max(entry.failures);
+            reused = reused.max(entry.reused);
             if unsettled(decision.settlement) || !unsettled(entry.settlement) {
-                entry.reused += u32::from(decision.cached);
+                if (entry.failures, entry.reused) != (failures, reused) {
+                    entry.failures = failures;
+                    entry.reused = reused;
+                    book.prepare(&cohort);
+                }
                 return;
             }
-            failures = book.settled.remove(index).failures;
+            book.settled.remove(index);
         }
         book.settled.push(Settled {
             id,
-            cohort: decision.cohort,
+            cohort: cohort.clone(),
             settlement: decision.settlement,
-            reused: u32::from(decision.cached),
+            reused,
             failures,
             latency_ms: decision.latency_ms,
             validation_failures: decision.validation_failures,
@@ -275,213 +357,308 @@ impl Feedback {
             tokens_complete: decision.tokens_complete,
             at_ms: now,
         });
-        book.expire(now);
+        book.bound();
+        book.prepare(&cohort);
     }
 
     pub fn ranks(&self, contest: Contest) -> bool {
-        let now = (self.clock)();
-        let mut book = locked(&self.book);
-        book.expire(now);
-        let session = digest(&book.salt, &contest.session);
-        let ranked = self.draw.as_ref().map_or_else(
-            || book.arm(&contest.cohort, &session),
-            |draw| draw(&contest.session),
-        );
-        let id = digest(&book.salt, &format!("{session}\n{}", contest.identity));
-        if let Some(entry) = book.compared.iter().find(|entry| entry.id == id) {
-            return entry.ranked;
-        }
-        let same = contest.ranked_out.iter().collect::<BTreeSet<_>>()
-            == contest.usual_out.iter().collect::<BTreeSet<_>>();
-        if same {
-            return ranked;
-        }
-        let left_out = if ranked {
-            contest.ranked_out
-        } else {
-            contest.usual_out
-        }
-        .iter()
-        .map(|item| digest(&book.salt, item))
-        .collect();
-        let cohort = contest.cohort.clone();
-        book.compared.push(Compared {
-            id,
-            session,
-            cohort: contest.cohort,
-            ranked,
-            left_out,
-            needed: false,
-            at_ms: now,
-        });
-        book.review(&cohort, now);
-        ranked
+        self.compare(contest, true)
     }
 
-    /// Records both orders of a decision whose ranking is never used.
     pub fn watches(&self, contest: Contest) {
+        self.compare(contest, false);
+    }
+
+    fn compare(&self, contest: Contest, apply: bool) -> bool {
         let now = (self.clock)();
         let mut book = locked(&self.book);
         book.expire(now);
         let session = digest(&book.salt, &contest.session);
-        for (ranked, left_out) in [(true, contest.ranked_out), (false, contest.usual_out)] {
-            let id = digest(
-                &book.salt,
-                &format!("{session}\n{}\n{ranked}", contest.identity),
-            );
-            if book.compared.iter().any(|entry| entry.id == id) {
-                continue;
-            }
-            let left_out = left_out
+        let cohort = contest.cohort;
+        let disabled = book.policy(&cohort) == Policy::Off;
+        if disabled
+            && !book
+                .pairs
                 .iter()
-                .map(|item| digest(&book.salt, item))
-                .collect();
-            book.compared.push(Compared {
-                id,
-                session: session.clone(),
-                cohort: contest.cohort.clone(),
-                ranked,
-                left_out,
-                needed: false,
-                at_ms: now,
-            });
+                .any(|pair| pair.session == session && pair.cohort == cohort)
+        {
+            return false;
         }
+        let active = apply
+            && !watched(&cohort.workflow)
+            && book.policy(&cohort) == Policy::On
+            && self.draw.as_ref().map_or_else(
+                || book.arm(&cohort, &session),
+                |draw| draw(&contest.session),
+            );
+        let id = digest(&book.salt, &format!("{session}\n{}", contest.identity));
+        if book
+            .pairs
+            .iter()
+            .any(|entry| entry.id == id && entry.cohort == cohort)
+        {
+            return active;
+        }
+        let omissions = |keys: Vec<String>| {
+            let mut ids = keys
+                .into_iter()
+                .map(|key| digest(&book.salt, &key))
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        let ranked_out = omissions(contest.ranked_out);
+        let usual_out = omissions(contest.usual_out);
+        if ranked_out == usual_out {
+            return active;
+        }
+        let since = book.verdict(&cohort).map(|v| v.at_ms);
+        book.pairs.push(Compared {
+            id,
+            session,
+            cohort: cohort.clone(),
+            ranked_out,
+            usual_out,
+            ranked_needed: false,
+            usual_needed: false,
+            since,
+            at_ms: now,
+        });
+        book.bound();
+        book.prepare_comparison(&cohort);
+        active
     }
 
     pub fn needed(&self, session: &str, workflow: &str, item: &str) -> bool {
         let now = (self.clock)();
         let mut book = locked(&self.book);
-        if book.compared.is_empty() {
+        book.expire(now);
+        if book.pairs.is_empty() {
             return false;
         }
-        let (session, item) = (digest(&book.salt, session), digest(&book.salt, item));
-        let matches = |entry: &Compared| {
-            entry.session == session
-                && entry.cohort.workflow == workflow
-                && entry.left_out.contains(&item)
-        };
-        if watched(workflow) {
-            let mut found = false;
-            for entry in book.compared.iter_mut().filter(|entry| matches(entry)) {
-                found |= !std::mem::replace(&mut entry.needed, true);
-            }
-            return found;
-        }
-        let Some(entry) = book.compared.iter_mut().rev().find(|entry| matches(entry)) else {
+        let session = digest(&book.salt, session);
+        let item = digest(&book.salt, item);
+        let Some(index) = book.pairs.iter().rposition(|pair| {
+            pair.session == session
+                && pair.cohort.workflow == workflow
+                && (pair.ranked_out.contains(&item) || pair.usual_out.contains(&item))
+        }) else {
             return false;
         };
-        if std::mem::replace(&mut entry.needed, true) {
+        let pair = &mut book.pairs[index];
+        let before = (pair.ranked_needed, pair.usual_needed);
+        pair.ranked_needed |= pair.ranked_out.contains(&item);
+        pair.usual_needed |= pair.usual_out.contains(&item);
+        if before == (pair.ranked_needed, pair.usual_needed) {
             return false;
         }
-        let cohort = entry.cohort.clone();
-        book.review(&cohort, now);
+        let cohort = pair.cohort.clone();
+        let since = pair.since;
+        if since != book.verdict(&cohort).map(|v| v.at_ms) || book.policy(&cohort) == Policy::Off {
+            return true;
+        }
+        if !watched(workflow) {
+            book.review(&cohort, now);
+        }
+        book.prepare_comparison(&cohort);
         true
     }
 
     pub fn rows(&self) -> Vec<Row> {
-        let mut book = locked(&self.book).clone();
-        book.expire((self.clock)());
-        let mut cohorts = BTreeMap::<&Cohort, Vec<&Settled>>::new();
-        for entry in &book.settled {
-            cohorts.entry(&entry.cohort).or_default().push(entry);
-        }
-        cohorts
-            .into_iter()
-            .map(|(cohort, entries)| book.row(cohort, &entries))
+        let now = (self.clock)();
+        locked(&self.book)
+            .prepared
+            .iter()
+            .filter(|row| !expired(row.to_ms, now))
+            .cloned()
             .collect()
     }
 
     pub fn report(&self) -> String {
-        let now = (self.clock)();
-        let rows = self.rows();
-        if rows.is_empty() {
-            return "no helper decisions in the last 30 days".to_owned();
-        }
-        rows.iter()
-            .map(|row| row.report(now))
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        render(&self.rows(), (self.clock)())
     }
+
+    pub fn saved_report(data: &Path) -> io::Result<String> {
+        #[derive(Deserialize)]
+        struct Report {
+            prepared: Option<Vec<Row>>,
+        }
+        let bytes = match fs::read(data.join("decision").join(FILE)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(render(&[], 0)),
+            Err(error) => return Err(error),
+        };
+        let report: Report = serde_json::from_slice(&bytes)?;
+        Ok(match report.prepared {
+            Some(rows) => render(&rows, chrono::Utc::now().timestamp_millis()),
+            None => "helper decision report not prepared yet".to_owned(),
+        })
+    }
+}
+
+fn render(rows: &[Row], now: i64) -> String {
+    let reports = rows
+        .iter()
+        .filter(|row| !expired(row.to_ms, now))
+        .map(|row| row.report(now))
+        .collect::<Vec<_>>();
+    if reports.is_empty() {
+        return "no helper decisions in the last 30 days".to_owned();
+    }
+    reports.join("\n\n")
 }
 
 fn watched(workflow: &str) -> bool {
     workflow == super::workflows::CHILD_MODEL
 }
-
 fn expired(at: i64, now: i64) -> bool {
     now.saturating_sub(at) > WINDOW_MS
 }
 
 impl Book {
     fn verdict(&self, cohort: &Cohort) -> Option<&Verdict> {
-        self.verdicts
+        self.policies
             .iter()
             .find(|verdict| verdict.cohort == *cohort)
     }
-
     fn policy(&self, cohort: &Cohort) -> Policy {
-        self.verdict(cohort)
-            .map_or(Policy::Trial, |verdict| verdict.policy)
+        self.verdict(cohort).map_or(Policy::Trial, |v| v.policy)
     }
-
     fn arm(&self, cohort: &Cohort, session: &str) -> bool {
         let draw = digest(&self.salt, &format!("{}\n{session}", cohort.workflow));
-        let draw = u32::from_str_radix(&draw[..8], 16).unwrap_or(0);
-        match self.policy(cohort) {
-            Policy::Trial => draw.is_multiple_of(2),
-            Policy::On => !draw.is_multiple_of(CONTROL_IN),
-            Policy::Off => false,
-        }
+        !u32::from_str_radix(&draw[..8], 16)
+            .unwrap_or(0)
+            .is_multiple_of(CONTROL_IN)
     }
 
     fn expire(&mut self, now: i64) {
-        self.settled.retain(|entry| !expired(entry.at_ms, now));
-        self.compared.retain(|entry| !expired(entry.at_ms, now));
-        self.verdicts.retain(|verdict| !expired(verdict.at_ms, now));
-        let excess = self.settled.len().saturating_sub(RECORDS);
-        self.settled.drain(..excess);
-        let excess = self.compared.len().saturating_sub(RECORDS);
-        self.compared.drain(..excess);
+        let mut affected = BTreeSet::new();
+        self.settled.retain(|row| {
+            if expired(row.at_ms, now) {
+                affected.insert(row.cohort.clone());
+                return false;
+            }
+            true
+        });
+        self.pairs.retain(|row| {
+            if expired(row.at_ms, now) {
+                affected.insert(row.cohort.clone());
+                return false;
+            }
+            true
+        });
+        self.policies.retain(|row| {
+            if expired(row.at_ms, now) {
+                affected.insert(row.cohort.clone());
+                return false;
+            }
+            true
+        });
+        for cohort in affected {
+            self.prepare(&cohort);
+        }
     }
 
-    fn arms(&self, cohort: &Cohort) -> (Arm, Arm) {
-        let since = self
-            .verdict(cohort)
-            .map_or(i64::MIN, |verdict| verdict.at_ms);
-        let arm = |ranked| {
-            let mut sessions = BTreeMap::<&str, bool>::new();
-            for entry in self.compared.iter().filter(|entry| {
-                entry.ranked == ranked && entry.cohort == *cohort && entry.at_ms > since
-            }) {
-                *sessions.entry(&entry.session).or_default() |= entry.needed;
+    fn bound(&mut self) {
+        if self.settled.len() > RECORDS {
+            let first = self.settled.remove(0);
+            self.prepare(&first.cohort);
+        }
+        if self.pairs.len() > RECORDS {
+            let first = self.pairs.remove(0);
+            self.prepare_comparison(&first.cohort);
+        }
+        if self.policies.len() > RECORDS {
+            let first = self.policies.remove(0);
+            self.prepare_comparison(&first.cohort);
+        }
+    }
+
+    fn prepare(&mut self, cohort: &Cohort) {
+        let entries = self
+            .settled
+            .iter()
+            .filter(|entry| entry.cohort == *cohort)
+            .collect::<Vec<_>>();
+        let index = self.prepared.binary_search_by(|row| row.cohort.cmp(cohort));
+        if entries.is_empty() {
+            if let Ok(index) = index {
+                self.prepared.remove(index);
             }
-            Arm {
-                sessions: sessions.len(),
-                needed: sessions.values().filter(|needed| **needed).count(),
-            }
+            return;
+        }
+        let row = self.row(cohort, &entries);
+        match index {
+            Ok(index) => self.prepared[index] = row,
+            Err(index) => self.prepared.insert(index, row),
+        }
+    }
+
+    fn prepare_comparison(&mut self, cohort: &Cohort) {
+        let Ok(index) = self.prepared.binary_search_by(|row| row.cohort.cmp(cohort)) else {
+            return;
         };
-        (arm(true), arm(false))
+        let comparison = self.comparison(cohort);
+        let policy = self.policy(cohort);
+        let review = self.verdict(cohort).and_then(|v| v.evidence);
+        let row = &mut self.prepared[index];
+        row.review = review;
+        row.policy = policy;
+        row.ranked = comparison.ranked;
+        row.usual = comparison.usual;
+        row.unknown = comparison.unknown;
+    }
+
+    fn comparison(&self, cohort: &Cohort) -> Comparison {
+        if self.policy(cohort) == Policy::Off {
+            return Comparison::default();
+        }
+        let since = self.verdict(cohort).map(|v| v.at_ms);
+        let mut sessions = BTreeMap::<&str, (bool, bool)>::new();
+        for pair in self
+            .pairs
+            .iter()
+            .filter(|p| p.cohort == *cohort && p.since == since)
+        {
+            let counts = sessions.entry(&pair.session).or_default();
+            counts.0 |= pair.ranked_needed;
+            counts.1 |= pair.usual_needed;
+        }
+        let mut comparison = Comparison::default();
+        for (ranked, usual) in sessions.into_values() {
+            if !ranked && !usual {
+                comparison.unknown += 1;
+                continue;
+            }
+            comparison.ranked.sessions += 1;
+            comparison.usual.sessions += 1;
+            comparison.ranked.needed += usize::from(ranked);
+            comparison.usual.needed += usize::from(usual);
+            comparison.different += usize::from(ranked != usual);
+        }
+        comparison
     }
 
     fn review(&mut self, cohort: &Cohort, now: i64) {
         let current = self.policy(cohort);
-        let (ranked, usual) = self.arms(cohort);
-        let smaller = ranked.sessions.min(usual.sessions);
-        if smaller < SESSIONS {
+        if current == Policy::Off {
             return;
         }
-        let pooled =
-            (ranked.needed + usual.needed) as f64 / (ranked.sessions + usual.sessions) as f64;
-        let error = (pooled
-            * (1.0 - pooled)
-            * (1.0 / ranked.sessions as f64 + 1.0 / usual.sessions as f64))
-            .sqrt();
-        let gain = usual.rate() - ranked.rate();
-        let next = if gain > CERTAINTY * error {
+        let Comparison {
+            ranked,
+            usual,
+            different,
+            unknown,
+        } = self.comparison(cohort);
+        if ranked.sessions < SESSIONS {
+            return;
+        }
+        let margin = ranked.needed.abs_diff(usual.needed).saturating_sub(1) as f64;
+        let clear = margin > CERTAINTY * (different as f64).sqrt();
+        let next = if clear && usual.needed > ranked.needed {
             Policy::On
-        } else if gain < -CERTAINTY * error
-            || (current == Policy::Trial && smaller >= SESSIONS_LIMIT)
-        {
+        } else if clear || (current == Policy::Trial && ranked.sessions >= SESSIONS_LIMIT) {
             Policy::Off
         } else {
             return;
@@ -493,16 +670,22 @@ impl Book {
             workflow = cohort.workflow.as_str(),
             from = ?current,
             to = ?next,
-            ranked_sessions = ranked.sessions,
-            usual_sessions = usual.sessions,
+            labelled_sessions = ranked.sessions,
             "decision policy changed"
         );
-        self.verdicts.retain(|verdict| verdict.cohort != *cohort);
-        self.verdicts.push(Verdict {
+        self.policies.retain(|verdict| verdict.cohort != *cohort);
+        self.policies.push(Verdict {
             cohort: cohort.clone(),
             policy: next,
             at_ms: now,
+            evidence: Some(ReviewEvidence {
+                labelled: ranked.sessions,
+                ranked: ranked.needed,
+                usual: usual.needed,
+                unknown,
+            }),
         });
+        self.bound();
     }
 
     fn row(&self, cohort: &Cohort, entries: &[&Settled]) -> Row {
@@ -531,7 +714,7 @@ impl Book {
             .collect::<Vec<_>>();
         latencies.sort_unstable();
         let percentile = |percent: usize| latencies[(latencies.len() * percent).div_ceil(100) - 1];
-        let (ranked, usual) = self.arms(cohort);
+        let comparison = self.comparison(cohort);
         Row {
             cohort: cohort.clone(),
             policy: self.policy(cohort),
@@ -541,11 +724,19 @@ impl Book {
             abstained: count(Settlement::Abstained),
             cancelled: count(Settlement::Cancelled),
             failures: entries.iter().map(|entry| entry.failures).sum(),
+            recovered: entries
+                .iter()
+                .filter(|entry| entry.failures > 0 && entry.settlement == Settlement::Answered)
+                .count(),
+            review: self.verdict(cohort).and_then(|v| v.evidence),
             reused: entries.iter().map(|entry| entry.reused).sum(),
             first_try: valid.len() - repaired,
             repaired,
             escalated: entries.iter().filter(|entry| entry.escalated).count(),
-            tokens: entries.iter().filter_map(|entry| entry.tokens).sum(),
+            tokens: entries
+                .iter()
+                .filter_map(|entry| entry.tokens)
+                .fold(0, u64::saturating_add),
             tokens_reported: entries
                 .iter()
                 .filter(|entry| entry.tokens.is_some())
@@ -556,8 +747,9 @@ impl Book {
                 .count(),
             latency_ms: (!latencies.is_empty())
                 .then(|| [percentile(50), percentile(95), percentile(99)]),
-            ranked,
-            usual,
+            ranked: comparison.ranked,
+            usual: comparison.usual,
+            unknown: comparison.unknown,
             from_ms: entries.iter().map(|entry| entry.at_ms).min().unwrap_or(0),
             to_ms: entries.iter().map(|entry| entry.at_ms).max().unwrap_or(0),
         }
@@ -578,7 +770,7 @@ impl Row {
                 self.cohort.workflow, self.cohort.version
             ),
             format!(
-                "  {} decisions, {} to {} minutes ago: {} answered, {} unclear, {} declined, {} cancelled; {} failed requests, {} reused",
+                "  {} decisions, {} to {} minutes ago: {} answered, {} unclear, {} declined, {} cancelled; {} decisions with a failure, {} reused",
                 self.decisions,
                 minutes(self.from_ms),
                 minutes(self.to_ms),
@@ -590,38 +782,60 @@ impl Row {
                 self.reused
             ),
             format!(
-                "  valid at first try: {} of {}; repaired: {}; second model asked: {}",
+                "  valid at first try: {} of {} valid replies; repaired: {}; second model asked: {}",
                 self.first_try,
                 self.first_try + self.repaired,
                 self.repaired,
                 self.escalated
             ),
-            format!(
-                "  tokens: {} in {} of {} decisions, {} of them only partly reported, unknown in the rest; priced usage is listed under decision",
-                self.tokens, self.tokens_reported, self.decisions, self.tokens_incomplete
-            ),
+            if self.tokens_reported == 0 {
+                format!("  tokens: unknown in all {} decisions", self.decisions)
+            } else {
+                format!(
+                    "  tokens: {} in {} of {} decisions, {} of them only partly reported, unknown in the rest; priced usage is listed under decision",
+                    self.tokens, self.tokens_reported, self.decisions, self.tokens_incomplete
+                )
+            },
         ];
+        let failed = self
+            .decisions
+            .saturating_sub(self.answered + self.unresolved + self.abstained + self.cancelled);
+        if self.failures > 0 {
+            lines.push(format!(
+                "  after failure: {} recovered, {failed} still failed",
+                self.recovered
+            ));
+        }
+        if let Some(review) = self.review {
+            lines.push(format!(
+                "  last policy change: {} labelled Sessions, {} ranking misses, {} usual misses, {} unknown",
+                review.labelled, review.ranked, review.usual, review.unknown
+            ));
+        }
         if let Some([middle, high, highest]) = self.latency_ms {
             lines.push(format!(
                 "  time: p50 {middle} ms, p95 {high} ms, p99 {highest} ms"
             ));
         }
-        if self.ranked.sessions + self.usual.sessions > 0 || self.policy != Policy::Trial {
-            let arm = |arm: Arm| format!("{} of {} Sessions", arm.needed, arm.sessions);
-            lines.push(format!(
-                "  a left-out item was needed later: {} with the ranking, {} with the usual order; no later need seen is not counted as a success",
+        if self.ranked.sessions + self.unknown > 0 || self.policy != Policy::Trial {
+            if self.ranked.sessions + self.unknown > 0 {
+                let arm = |arm: Arm| format!("{} of {} Sessions", arm.needed, arm.sessions);
+                lines.push(format!(
+                "  a left-out item was needed later: {} with the ranking, {} with the usual order; {} unknown; no later need seen is not counted as a success",
                 arm(self.ranked),
-                arm(self.usual)
+                arm(self.usual),
+                self.unknown
             ));
+            }
             lines.push(match self.policy {
                 _ if watched(&self.cohort.workflow) => {
                     "  shadow only: recorded, the ranking never changes which model runs".to_owned()
                 }
                 Policy::Trial => format!(
-                    "  trial: half of the Sessions use the ranking; no claim before {SESSIONS} Sessions in each group and a clear difference"
+                    "  shadow: the usual order stays until at least {SESSIONS} labelled Sessions show a clear difference"
                 ),
                 Policy::On => format!(
-                    "  on: proven better; 1 in {CONTROL_IN} Sessions keeps the usual order as a check"
+                    "  on: fewer observed omissions; 1 in {CONTROL_IN} Sessions keeps the usual order as a check"
                 ),
                 Policy::Off => {
                     "  off: no proven benefit; the usual order is used for 30 days without asking a model".to_owned()

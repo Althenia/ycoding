@@ -3,7 +3,9 @@ use crate::{ui::progress::ProgressBar, wire};
 use serde_json::json;
 use std::{
     ffi::OsString,
-    io::{self, BufRead as _, BufReader, Write as _},
+    fs,
+    io::{self, BufRead as _, BufReader, Read as _, Write as _},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
 };
@@ -122,13 +124,23 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn installed() -> Option<Self> {
+    fn installed(directory: &Path) -> Option<Self> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
         let app = Self::location(
             std::env::var_os("YCODING_DESKTOP_APP").map(PathBuf::from),
             std::env::var_os("HOME").map(PathBuf::from),
         )?;
-        if !app.is_absolute() || !app.join("Contents/Info.plist").is_file() {
+        Self::at(app, directory)
+    }
+
+    fn at(app: PathBuf, directory: &Path) -> Option<Self> {
+        if !app.is_absolute() {
             return None;
+        }
+        if !app.join("Contents/Info.plist").is_file() {
+            return Self::pending(&app, directory).then_some(Self { app, version: None });
         }
         let version = Command::new("/usr/bin/plutil")
             .args(["-extract", "YCodingReleaseVersion", "raw", "-o", "-"])
@@ -143,6 +155,75 @@ impl Desktop {
         Some(Self { app, version })
     }
 
+    fn pending(app: &Path, directory: &Path) -> bool {
+        let Some(parent) = app.parent() else {
+            return false;
+        };
+        let installed = fs::symlink_metadata(directory.join(".ycoding-native-release"));
+        if !app.ends_with(DESKTOP_APP)
+            || !installed.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            || !fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir())
+        {
+            return false;
+        }
+        let Ok(bin) = fs::symlink_metadata(directory) else {
+            return false;
+        };
+        if !bin.is_dir() {
+            return false;
+        }
+        let owner = bin.uid();
+        let receipts: Vec<_> = staged_paths(directory, ".ycoding-native-receipt.")
+            .filter_map(|path| staged_text(&path, owner))
+            .collect();
+        !receipts.is_empty()
+            && staged_paths(parent, ".ycoding-desktop.").any(|stage| {
+                let bundle = stage.join(DESKTOP_APP);
+                let contents = bundle.join("Contents");
+                let resources = contents.join("Resources");
+                if ![&stage, &bundle, &contents, &resources]
+                    .into_iter()
+                    .all(|path| {
+                        fs::symlink_metadata(path)
+                            .is_ok_and(|meta| meta.is_dir() && meta.uid() == owner)
+                    })
+                    || !fs::symlink_metadata(contents.join("Info.plist"))
+                        .is_ok_and(|meta| meta.is_file() && meta.uid() == owner)
+                {
+                    return false;
+                }
+                let Some(manifest) = staged_text(&resources.join("backend-manifest.json"), owner)
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                else {
+                    return false;
+                };
+                receipts.iter().any(|receipt| {
+                    let mut fields = receipt.split_whitespace();
+                    let (Some(version), Some(cli), Some(runtime), None) =
+                        (fields.next(), fields.next(), fields.next(), fields.next())
+                    else {
+                        return false;
+                    };
+                    [cli, runtime].into_iter().all(|digest| {
+                        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }) && manifest["version"] == version
+                        && manifest["files"]["backend/ycoding-runtime"] == runtime
+                })
+            })
+    }
+
+    fn require_present(desktop: Option<&Self>) -> io::Result<()> {
+        if desktop.is_some_and(|desktop| {
+            !desktop.app.join("Contents/Info.plist").is_file()
+                || !desktop.app.join("Contents/MacOS/ycoding-desktop").is_file()
+        }) {
+            return Err(io::Error::other(
+                "YCoding Desktop is missing. Run the full shell installer without --cli-only to finish the update.",
+            ));
+        }
+        Ok(())
+    }
+
     fn location(explicit: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
         explicit.or_else(|| Some(home?.join("Applications").join(DESKTOP_APP)))
     }
@@ -150,6 +231,34 @@ impl Desktop {
     fn behind(&self, target: &str) -> bool {
         self.version.as_deref() != Some(target)
     }
+}
+
+fn staged_paths(directory: &Path, prefix: &'static str) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(move |entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let suffix = name.to_str()?.strip_prefix(prefix)?;
+            (suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+                .then(|| entry.path())
+        })
+}
+
+fn staged_text(path: &Path, owner: u32) -> Option<String> {
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.uid() != owner || metadata.len() > 4096 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(4097).read_to_string(&mut text).ok()?;
+    (text.len() <= 4096).then_some(text)
 }
 
 pub(crate) fn managed() -> bool {
@@ -164,7 +273,7 @@ pub(crate) fn interactive(confirmed: Option<&str>) -> io::Result<crate::updates:
     recorded_interactive(
         &target.directory,
         confirmed,
-        Desktop::installed().as_ref(),
+        Desktop::installed(&target.directory).as_ref(),
         |mut command| command.output(),
     )
 }
@@ -229,6 +338,9 @@ fn run_interactive(
     let selection = String::from_utf8(check.stdout).map_err(io::Error::other)?;
     let newer = newer_release(&selection, desktop)?;
     let Some(version) = confirmed else {
+        if newer.is_none() {
+            Desktop::require_present(desktop)?;
+        }
         return Ok(newer.map_or(Outcome::Current, |version| {
             Outcome::Available(version.to_owned())
         }));
@@ -243,12 +355,13 @@ fn run_interactive(
             "Installation failed. Run `ycoding update` for details.",
         ));
     }
+    Desktop::require_present(desktop)?;
     Ok(Outcome::Installed(version.to_owned()))
 }
 
 fn update(options: &Options) -> io::Result<ExitCode> {
     let target_install = install_directory()?;
-    let desktop = Desktop::installed();
+    let desktop = Desktop::installed(&target_install.directory);
     let mut progress = ProgressBar::stderr("Checking ycoding release");
     progress.update(10, "Checking release");
     let check = installer(options.version.as_deref(), None, &["--check"])
@@ -285,6 +398,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         {
             eprintln!("ycoding update: warning: Chrome host registration was not repaired");
         }
+        Desktop::require_present(desktop.as_ref())?;
         if options.version.is_some() {
             println!("ycoding {installed} is already installed");
         } else {
@@ -295,6 +409,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
     }
     if !options.force && options.version.is_none() && selected.rank() < current.rank() {
         progress.clear();
+        Desktop::require_present(desktop.as_ref())?;
         println!(
             "ycoding {installed} is newer than the latest release {target}; nothing to update"
         );
@@ -390,6 +505,7 @@ fn run_installer_with_progress(
 
     let mut out = io::stdout();
     let mut rolled_back = false;
+    let mut summary = Vec::new();
     for line in BufReader::new(stdout).lines() {
         let line = line?;
         if line == "YCODING_ROLLED_BACK" {
@@ -399,6 +515,10 @@ fn run_installer_with_progress(
         if let Some((percent, label)) = parse_progress(&line) {
             progress.update(percent, label);
             Record::advanced(directory, label, Some(percent));
+            continue;
+        }
+        if desktop.is_some() && (!summary.is_empty() || line.starts_with("Installed ")) {
+            writeln!(summary, "{line}")?;
             continue;
         }
         progress.clear();
@@ -414,18 +534,25 @@ fn run_installer_with_progress(
         let _ = io::stderr().write_all(&stderr_bytes);
         let _ = io::stderr().flush();
     }
-    let outcome = match (status.success(), rolled_back) {
+    let result = if status.success() {
+        Desktop::require_present(desktop)
+    } else {
+        Err(io::Error::other(format!(
+            "installing {target} failed; the installer reported the cause above"
+        )))
+    };
+    let outcome = match (result.is_ok(), rolled_back) {
         (true, _) => Outcome::Installed,
         (false, true) => Outcome::RolledBack,
         (false, false) => Outcome::Failed,
     };
     Record::finished(directory, outcome, target);
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "installing {target} failed; the installer reported the cause above"
-        )));
+    if result.is_ok() && !summary.is_empty() {
+        progress.clear();
+        out.write_all(&summary)?;
+        out.flush()?;
     }
-    Ok(())
+    result
 }
 
 fn parse_progress(line: &str) -> Option<(u8, &'static str)> {
@@ -735,13 +862,75 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_combined_install_is_not_current_until_desktop_is_back() {
+        use std::os::unix::process::ExitStatusExt;
+        let root = record_directory("interrupted-desktop");
+        let directory = root.join("bin");
+        let app = root.join("Applications").join(DESKTOP_APP);
+        let stage = app.parent().unwrap().join(".ycoding-desktop.Abc123");
+        let contents = stage.join(DESKTOP_APP).join("Contents");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::create_dir_all(contents.join("Resources")).unwrap();
+        std::fs::write(contents.join("Info.plist"), "fixture").unwrap();
+        let runtime = "ab".repeat(32);
+        std::fs::write(
+            contents.join("Resources/backend-manifest.json"),
+            json!({"version":"0.4.7","files":{"backend/ycoding-runtime":runtime}}).to_string(),
+        )
+        .unwrap();
+        let candidate = directory.join(".ycoding-native-receipt.Xyz987");
+        let receipt = format!("0.4.7 {} {runtime}\n", "cd".repeat(32));
+        let discover = || Desktop::at(app.clone(), &directory);
+        assert!(discover().is_none());
+        std::fs::write(&candidate, receipt.replace(&runtime, &"ef".repeat(32))).unwrap();
+        assert!(discover().is_none());
+        std::fs::write(&candidate, &receipt).unwrap();
+        let desktop = discover().unwrap();
+        let mut calls = 0;
+        let result = recorded_interactive(&directory, Some("0.4.7"), Some(&desktop), |command| {
+            calls += 1;
+            if calls == 2 {
+                assert!(!command.get_args().any(|arg| arg == "--cli-only"));
+                assert!(
+                    command
+                        .get_envs()
+                        .any(|(key, value)| key == "YCODING_DESKTOP_APP"
+                            && value == Some(app.as_os_str()))
+                );
+            }
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: b"0.4.7 0.4.7\n".to_vec(),
+                stderr: vec![],
+            })
+        });
+        assert_eq!(calls, 2);
+        assert!(matches!(result, Err(error) if error.to_string().contains("Desktop")));
+        assert_eq!(
+            Record::read(&directory).unwrap().result,
+            Some(Outcome::Failed)
+        );
+        std::fs::write(directory.join(".ycoding-native-release"), receipt).unwrap();
+        assert!(discover().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn in_app_update_checks_again_and_only_installs_the_confirmed_version() {
         use crate::updates::Outcome;
         use std::os::unix::process::ExitStatusExt;
+        let root = record_directory("in-app-confirmed");
         let desktop = Desktop {
-            app: PathBuf::from("/fixture/YCoding Desktop.app"),
+            app: root.join(DESKTOP_APP),
             version: Some("1.0.0".into()),
         };
+        std::fs::create_dir_all(desktop.app.join("Contents/MacOS")).unwrap();
+        std::fs::write(desktop.app.join("Contents/Info.plist"), "fixture").unwrap();
+        std::fs::write(
+            desktop.app.join("Contents/MacOS/ycoding-desktop"),
+            "fixture",
+        )
+        .unwrap();
         for (confirmed, successful, expected_calls, desktop) in [
             (None, true, 1, None),
             (Some("2.0.0"), true, 1, None),
@@ -806,6 +995,7 @@ mod tests {
                 _ => assert!(result.is_err()),
             }
         }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -126,6 +126,12 @@
 .team-ops__output-heading h3 { margin:0; font:610 17px/1.2 var(--ops-font); }
 .team-ops__output-heading .team-view__button { border:0; background:transparent; color:var(--yc-ink-secondary); }
 .op-page__detail .team-ops__logs { white-space:pre; overflow-wrap:normal; overflow-anchor:none; font-variant-ligatures:none; max-inline-size:100%; min-inline-size:0; }
+.op-page__detail:has(> [data-detail="shell"]) { display:flex; flex-direction:column; min-block-size:0; }
+.op-page__detail:has(> [data-detail="shell"]) > * { flex:none; }
+.op-page__detail > .team-ops__detail[data-detail="shell"] { display:flex; flex-direction:column; flex:1 0 auto; gap:var(--yc-space-2); }
+.op-page__detail > [data-detail="shell"] .team-ops__info { gap:6px; padding-block:var(--yc-space-2); }
+.op-page__detail > [data-detail="shell"] .team-ops__logs { flex:1 0 auto; box-sizing:border-box; block-size:calc(3lh + var(--yc-space-8)); }
+.op-page__detail .team-view__error { overflow-wrap:anywhere; }
 .op-page__detail .team-ops__info-row { min-inline-size:0; }
 .op-page__detail .team-ops__info-row dd { min-inline-size:0; }
 .op-page__detail .team-ops__detail { grid-template-columns:minmax(0,1fr); }

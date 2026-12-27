@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, 
 import { Icon, type IconName } from "../../ui/icon"
 import { useRemote } from "../context"
 import { createPushHttp } from "../http"
-import { browserPushPlatform, enablePush, syncPushState, type PushStatus } from "../push"
+import { browserPushPlatform, enablePush, notificationPermission, onNotificationReturn, syncPushState, type PushStatus } from "../push"
 import { NOTICE_WINDOW, NOTIFICATION_TEXT, type RemoteNotificationView } from "../notifications"
 import type { MutationToast, NoticeSyncState } from "../store"
 import { pushCategoriesFor, readNotificationPreferences, type NotificationCategory } from "../preferences"
@@ -423,6 +423,7 @@ function NotificationFeed(props: {
                       <li
                         class={`yc-notification yc-notification--${current().category}`}
                         data-alert-source={current().source ?? "notice"}
+                        data-alert-session={current().sessionID}
                         data-read={isNotificationUnread(current()) ? "false" : "true"}
                         data-resolved={isNotificationResolved(current()) ? "true" : undefined}
                         data-request-id={current().requestID ?? current().reviewItemID}
@@ -527,6 +528,46 @@ function useReadAlerts() {
   return { readKeys, markRead, dismissAlert, markAllRead }
 }
 
+function useSystemAlerts() {
+  const [push, setPush] = createSignal<PushStatus>()
+  const [busy, setBusy] = createSignal(false)
+  const [enabled, setEnabled] = createSignal(false)
+  const [detail, setDetail] = createSignal("")
+  const categories = () => pushCategoriesFor(readNotificationPreferences())
+  let generation = 0
+  let permission = notificationPermission()
+  const refresh = async (register: boolean) => {
+    const current = ++generation
+    const status = await syncPushState(browserPushPlatform(), createPushHttp(), register ? categories : undefined)
+    if (current !== generation) return
+    setPush(status)
+    setEnabled(false)
+    setDetail("")
+  }
+  onMount(() => {
+    void refresh(true)
+    onCleanup(onNotificationReturn(current => {
+      if (current === permission) return
+      permission = current
+      if (!busy()) void refresh(false)
+    }))
+  })
+  onCleanup(() => { generation++ })
+  const enable = async () => {
+    if (busy()) return
+    const current = ++generation
+    setBusy(true)
+    const result = await enablePush(browserPushPlatform(), createPushHttp(), categories)
+    if (current !== generation) return
+    permission = notificationPermission()
+    setDetail(result.message ?? "")
+    setEnabled(result.status === "on")
+    setPush(result.status)
+    setBusy(false)
+  }
+  return { busy, enable, view: () => systemAlertsView(push(), enabled(), detail()) }
+}
+
 export function NotificationsInboxPage(props: {
   readonly onOpenSession: (sessionID: string) => void
   readonly onOpenTurn?: (sessionID: string, turnID: string) => void
@@ -535,26 +576,12 @@ export function NotificationsInboxPage(props: {
 }): JSX.Element {
   const remote = useRemote()
   const [clock, setClock] = createSignal(Date.now())
-  const [push, setPush] = createSignal<PushStatus>()
-  const [pushBusy, setPushBusy] = createSignal(false)
-  const [pushEnabled, setPushEnabled] = createSignal(false)
-  const [pushDetail, setPushDetail] = createSignal("")
+  const system = useSystemAlerts()
   let root: HTMLElement | undefined
   onMount(() => {
-    void syncPushState(browserPushPlatform(), createPushHttp(), () => pushCategoriesFor(readNotificationPreferences())).then(setPush)
     const timer = setInterval(() => setClock(Date.now()), 60_000)
     onCleanup(() => clearInterval(timer))
   })
-  const alerts = () => systemAlertsView(push(), pushEnabled(), pushDetail())
-  const enableAlerts = async () => {
-    if (pushBusy()) return
-    setPushBusy(true)
-    const result = await enablePush(browserPushPlatform(), createPushHttp(), () => pushCategoriesFor(readNotificationPreferences()))
-    setPushDetail(result.message ?? "")
-    setPushEnabled(result.status === "on")
-    setPush(result.status)
-    setPushBusy(false)
-  }
   const { readKeys, markRead, dismissAlert, markAllRead } = useReadAlerts()
   const notifications = createMemo(() => joinActionableNotifications({
     notices: remote.state().notifications,
@@ -591,9 +618,9 @@ export function NotificationsInboxPage(props: {
         view={view}
         groups={groups}
         clock={clock}
-        alerts={alerts}
-        pushBusy={pushBusy}
-        onEnableAlerts={() => void enableAlerts()}
+        alerts={system.view}
+        pushBusy={system.busy}
+        onEnableAlerts={() => void system.enable()}
         onReadItem={markRead}
         onOpenSession={props.onOpenSession}
         onOpenTurn={props.onOpenTurn}
@@ -610,24 +637,11 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
   const [leaving, setLeaving] = createSignal(false)
   const [newCount, setNewCount] = createSignal(0)
   const [clock, setClock] = createSignal(Date.now())
-  const [push, setPush] = createSignal<PushStatus>()
-  const [pushBusy, setPushBusy] = createSignal(false)
-  const [pushEnabled, setPushEnabled] = createSignal(false)
-  const [pushDetail, setPushDetail] = createSignal("")
-  onMount(() => {
-    void syncPushState(browserPushPlatform(), createPushHttp(), () => pushCategoriesFor(readNotificationPreferences())).then(setPush)
-  })
-  const alerts = () => systemAlertsView(push(), pushEnabled(), pushDetail())
+  const system = useSystemAlerts()
   const enableAlerts = async (event: MouseEvent) => {
-    if (pushBusy()) return
     const focused = document.activeElement === event.currentTarget
-    setPushBusy(true)
-    const result = await enablePush(browserPushPlatform(), createPushHttp(), () => pushCategoriesFor(readNotificationPreferences()))
-    setPushDetail(result.message ?? "")
-    setPushEnabled(result.status === "on")
-    setPush(result.status)
-    setPushBusy(false)
-    if (focused && !alerts()?.action) trigger?.focus()
+    await system.enable()
+    if (focused && !system.view()?.action) trigger?.focus()
   }
   const { readKeys, markRead, dismissAlert, markAllRead } = useReadAlerts()
   const notifications = createMemo(() => joinActionableNotifications({
@@ -724,8 +738,8 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
             view={view}
             groups={groups}
             clock={clock}
-            alerts={alerts}
-            pushBusy={pushBusy}
+            alerts={system.view}
+            pushBusy={system.busy}
             onEnableAlerts={(event) => void enableAlerts(event)}
             onReadItem={markRead}
             onOpenSession={props.onOpenSession}

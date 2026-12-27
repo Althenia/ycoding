@@ -45,6 +45,42 @@ describe("the loaded part of a long conversation", () => {
     }
   })
 
+  test("byte-limited replies keep the first visible row and advance the gap with each loaded page", () => {
+    const body = "x".repeat(2_031_616)
+    const big = (index: number): RemoteMessageView => ({ kind: "assistant", id: id(index), created: index, completed: index + 1, parts: [{ kind: "reasoning", ordinal: 0, text: body }] })
+    const anchor = big(689)
+    const tail = rows(758, 764)
+    let reader = [row(686), big(687), row(688), anchor, row(690), big(691), row(692)]
+    for (const next of [693, 697, 701, 705]) {
+      const incoming = [big(next), row(next + 1), big(next + 2), row(next + 3)]
+      const held = boundHistory({ messages: [...reader, ...incoming, ...tail], gap: id(next + 3), before: reader[0]!.id }, anchor.id)
+      const end = held.messages.findIndex((message) => message.id === held.gap)
+      expect(held.messages.find((message) => message.id === anchor.id)).toBe(anchor)
+      expect(held.messages.slice(end + 1)).toEqual(tail)
+      expect(held.gap).toBe(id(next + 3))
+      reader = held.messages.slice(0, end + 1)
+      expect(reader.slice(reader.indexOf(anchor)).map((message) => message.id)).toEqual(rows(689, next + 4).map((message) => message.id))
+      expect(bytes(reader)).toBeLessThanOrEqual(READING.bytes)
+      expect(held.before).toBe(reader[0]!.id)
+    }
+  })
+
+  test("when both page edges are near the reader, earlier and later large rows remain accessible without replacing the anchor or a loaded part", () => {
+    const body = "y".repeat(2_031_616)
+    const anchor = row(7, body)
+    const opened: RemoteMessageView = { kind: "oversized", id: id(8), projected: true, state: "parts", part: { text: "middle", offset: 49_152, total: 100_000 } }
+    const span = [...rows(0, 7, body), anchor, opened, ...rows(9, 18, body)]
+    const held = boundHistory({ messages: [...span, ...rows(200, 205)], gap: id(17) }, anchor.id)
+    expect(indexes(held)).toEqual([...Array.from({ length: 18 }, (_, n) => n), 200, 201, 202, 203, 204])
+    expect(held.messages[7]).toBe(anchor)
+    expect(held.messages[8]).toBe(opened)
+    expect(bytes(held.messages.slice(0, 18))).toBeLessThanOrEqual(READING.bytes)
+    for (const [index, item] of held.messages.slice(0, span.length).entries()) {
+      if (span[index] !== item) expect(item).toEqual({ kind: "oversized", id: id(index), projected: true, state: "parts" })
+    }
+    expect(boundHistory(held, anchor.id)).toBe(held)
+  })
+
   test("a device that only reads upwards keeps whole pages, so every edge can be read on from", () => {
     const pages: HistoryEdges = { before: (message) => Number(message.id.slice(4)) % 100 === 0 ? `cursor_${message.id}` : undefined, after: (message) => Number(message.id.slice(4)) % 100 === 99 }
     for (const reader of [0, 99, 100, 150, 199, 474, 700]) {
@@ -80,6 +116,16 @@ describe("the loaded part of a long conversation", () => {
     const held = boundHistory({ messages: [...rows(0, 2_000), pending] }, id(600))
     expect(held.gap).not.toBe(pending.id)
     expect(held.messages.at(-1)).toBe(pending)
+  })
+
+  test("live skill events and local notices do not become history cursors", () => {
+    const local: RemoteMessageView[] = [
+      { kind: "notice", notice: "skill", id: "evt_skill", created: 1, text: "Activated" },
+      { kind: "notice", notice: "revert", id: "msg_revert", created: 2, text: "Reverted" },
+      { kind: "notice", notice: "guardrail-closed", id: "msg_closed", created: 3, text: "Closed" },
+    ]
+    const next = [row(0), ...local, row(500)]
+    expect(reanchorHistory({ messages: [...next.slice(0, -1), row(4), row(500)], gap: id(4) }, next).gap).toBe(id(0))
   })
 
   test("a deleted edge moves to the nearest message that is left", () => {

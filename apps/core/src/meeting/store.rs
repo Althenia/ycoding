@@ -1,3 +1,4 @@
+use super::participant::CaptureState;
 use futures_channel::oneshot;
 use serde_json::Value;
 use std::fmt;
@@ -38,6 +39,7 @@ pub struct CaptureMeeting {
     pub title: String,
     pub phase: Phase,
     pub paused: bool,
+    pub capture_state: Option<CaptureState>,
     pub revision: u64,
 }
 
@@ -63,6 +65,7 @@ fn capture_view(row: &Value, armed: bool, recording: Option<&str>) -> CaptureMee
         title: field("title"),
         phase,
         paused: false,
+        capture_state: (phase == Phase::Reconnecting).then_some(CaptureState::Lost),
         revision: chrono::DateTime::parse_from_rfc3339(&field("updatedAt"))
             .map_or(0, |time| time.timestamp_millis().max(0) as u64),
         meeting_id,

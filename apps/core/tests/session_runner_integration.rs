@@ -4195,7 +4195,41 @@ async fn an_answer_in_the_wrong_format_is_corrected_once_without_tools() {
             "{correction}"
         );
         assert_eq!(texts(&service), session_texts);
-        assert!(last_assistant(&service).error.is_none());
+        let history = assistants(&Service::new(store.client()));
+        assert_eq!(history.len(), 2);
+        assert_ne!(
+            history[0]
+                .finish
+                .as_ref()
+                .and_then(|reason| reason.0.as_str()),
+            Some("stop")
+        );
+        let valid = second == "[80]";
+        assert_eq!(history[1].error.is_none(), valid);
+        assert_eq!(
+            history[1]
+                .finish
+                .as_ref()
+                .and_then(|reason| reason.0.as_str()),
+            Some(if valid { "stop" } else { "error" })
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|row| row.finish.as_ref().and_then(|r| r.0.as_str()) == Some("stop"))
+                .count(),
+            usize::from(valid)
+        );
+        assert_eq!(
+            event_types(&store)
+                .iter()
+                .filter(|kind| matches!(
+                    kind.as_str(),
+                    "session.step.ended.1" | "session.step.failed.1"
+                ))
+                .count(),
+            2
+        );
         coordinator.shutdown().await.unwrap();
     }
 }
@@ -4274,6 +4308,47 @@ fn scripted_shell(
 const FAILED: &str = r#"{"exit":1}"#;
 const PREREQUISITE_STEER: &str = "something it needs is missing";
 const ASSERTION_STEER: &str = "Do not weaken, skip or delete the test";
+
+#[compio::test]
+async fn a_named_failure_is_not_repaired_by_an_unrelated_success_or_a_repeated_claim() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit_input(
+        &service,
+        "input",
+        "Run `cargo test` and report the result.",
+        "steer",
+    )
+    .await;
+    let (tools, runs, _registration) = scripted_shell(vec![
+        (FAILED, "assertion failed"),
+        (r#"{"exit":0}"#, "clean"),
+    ]);
+    let (endpoint, requests, server) = server(vec![
+        shell_call(1, "cargo test"),
+        shell_call(2, "git status"),
+        reply("All tests passed."),
+        reply("All checks passed."),
+    ])
+    .await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let sent: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+    assert_eq!(sent.len(), 4);
+    let correction = ycoding_schema::stringify_json(&sent[3]);
+    assert!(correction.contains(r#""tool_choice":"none""#));
+    assert!(correction.contains("unsuccessful"));
+    assert_eq!(
+        last_assistant(&service).error.unwrap().r#type.as_str(),
+        Some("provider.invalid-output")
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
 const UNKNOWN_EFFECT_STEER: &str = "Read the current state first";
 const REPEATED_STEER: &str = "Do not run it again unchanged";
 const ENVIRONMENT_STEER: &str = "because of its environment";
@@ -4623,6 +4698,71 @@ async fn a_request_about_a_picture_names_the_detail_its_analysis_lacks_instead_o
             "{name}"
         );
     }
+}
+
+#[compio::test]
+async fn claiming_a_missing_file_after_correction_never_settles_as_done() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit_input(&service, "input", "Write out/report.md", "steer").await;
+    let (tools, _registration) = admitting_echo(&store, Vec::new());
+    let (endpoint, requests, server) =
+        server(vec![reply("Done."), reply("Created out/report.md.")]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(std::iter::from_fn(|| requests.try_recv().ok()).count(), 2);
+    let reconnected = Service::new(store.client());
+    let rows = assistants(&reconnected);
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|message| message.finish.as_ref().and_then(|why| why.0.as_str()) != Some("stop"))
+    );
+    assert_eq!(
+        last_assistant(&reconnected).error.unwrap().r#type.as_str(),
+        Some("provider.invalid-output")
+    );
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn new_steering_supersedes_the_missing_file_and_only_the_corrected_json_settles() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit_input(&service, "input", "Write out/report.md", "steer").await;
+    let (tools, _registration) = admitting_echo(
+        &store,
+        vec![("steer", "Instead return only JSON.", "steer")],
+    );
+    let (endpoint, requests, server) = server(vec![TOOL, reply("Done."), reply("[80]")]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    server.await.unwrap();
+    let sent = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(sent.len(), 3);
+    let correction = ycoding_schema::stringify_json(&sent[2]);
+    assert!(correction.contains("not valid JSON"));
+    assert!(correction.contains(r#""tool_choice":"none""#));
+    assert!(!correction.contains("does not exist in the Session folder"));
+    let reconnected = Service::new(store.client());
+    assert_eq!(
+        assistants(&reconnected)
+            .iter()
+            .filter(
+                |message| message.finish.as_ref().and_then(|why| why.0.as_str()) == Some("stop")
+            )
+            .count(),
+        1
+    );
+    assert_eq!(texts(&reconnected).last().unwrap(), "[80]");
+    coordinator.shutdown().await.unwrap();
 }
 
 #[compio::test]

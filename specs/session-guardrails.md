@@ -143,7 +143,7 @@ Single-use review grants bind the action, ordered resources, working directory, 
 
 ## Notification contract
 
-After a 500 ms pending-review checkpoint, an unresolved guardrail review emits **Guardrail approval needed** for root-family ownership and title. The root system notification is blurred-only and uses the `permission` sound. Resolution before the checkpoint suppresses the episode.
+At the 500 ms checkpoint, an unresolved guardrail review is eligible for one root-owned **Guardrail approval needed** alert. Resolution before the checkpoint suppresses the episode. The [terminal attention settings](../docs/configuration.md#clitui-configuration) gate the event and its delivery channels independently. **Status only** is the default; **Include text** may add only the matching Session title. The system notification requires an unfocused terminal. The event cue uses `permission`.
 
 ## Security invariants
 

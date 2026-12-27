@@ -23,13 +23,13 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-25T07:54:00Z'
+  at: '2026-12-26T23:40:53+00:00'
 verified: []
 ---
 
 ## Durable Admission
 
-An explicit Meeting owner prompt uses ordinary Session admission, a stable input ID and a Location check. Mixed meeting speech does not authorize work. Leaving does not interrupt the private engineering Session.[^runtime-doc]
+Starting without a Meet link requests local consent for the selected source. Remote can only leave an offer pending. Retry and source changes require new consent and keep the same meeting and private Session. Only a fresh `flowing` report while listening confirms host audio.[^runtime-doc] An explicit Meeting owner prompt uses ordinary Session admission, a stable input ID and a Location check. Mixed meeting speech does not authorize work. Leaving does not interrupt the private engineering Session.[^runtime-doc]
 
 A pending selection or submission is not an acknowledgment. Dependent sends wait for the model choice, and a lost reply calls for reconciliation against the originating Session rather than a new input. On Desktop, a queued draft whose referenced answer becomes stale before admission is held unsent in `stale_sends`, restored with its attachments and answer bindings when the composer is empty (or deferred behind a newer draft), and requires an explicit retarget before resending.[^runtime-doc]
 
@@ -65,7 +65,7 @@ Every YCoding run ends with visible text after its last tool result, in root and
 
 A silent response, a truncated response, a Responses answer left open with `end_turn: false`, a tool call rejected at the Step limit, a tool finish without a call, repeated malformed tool-call JSON (`tool.input-json`), or a safely recoverable malformed response can start up to three recovery Steps (four attempts total) for the same promoted input, waiting 1 s, 2 s, and 4 s. The first two keep tools with a volatile problem-specific instruction; the third is text-only and asks for an answer based on the available evidence without repeating tool calls. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool. If recovery ends with `provider.invalid-output` while an active Goal waits on a child or shell, the failure remains visible and the Goal waits without another steer or a change to its counters.[^runtime-doc][^spec-v2]
 
-YCoding checks a finished answer once by rule: a request for JSON only needs one valid JSON value, and a line that starts by saying all tests pass needs a successful local `shell` run after the last file change. A named file that the request says to create must exist or have been written since the request. A fault gets one more Step, with tools only for a missing file; the first answer stays in the transcript. After a failed tool call, the next request names the likely cause and what to check: unknown effects, repeated calls, missing prerequisites, the environment or a failed assertion.[^runtime-doc]
+YCoding checks each proposed final answer by rule: a request for JSON only needs one valid JSON value, and a claim that all checks passed needs fresh local shell results for each named check after the latest edit; a printed, skipped or unrelated command cannot clear a failing named check. A requested local file needs current read authority and a regular file at the exact path, not an old write or a symlink. A generic test claim needs a real test receipt, not a build. Specific pass counts need complete test summaries from the latest runs. A file the runner cannot inspect is unverified, not missing. A new user steer supersedes the old draft. A fault gets one more Step, with tools only for permitted missing work; the original draft stays in history without settling as a final answer. A second invalid JSON answer, unsupported passing claim or false file claim fails instead of retrying again. After a failed tool call, the next request names the likely cause and what to check: unknown effects, repeated calls, missing prerequisites, the environment or a failed assertion.[^runtime-doc]
 
 ## Autonomy
 
@@ -115,6 +115,10 @@ A YCoding compaction checkpoint carries bounded excerpts of the first covered us
 
 A compaction that is not forced by overflow is not started when compacting through the latest candidate boundary would still leave the pressure-scaled input estimate at or above the hard input cap.[^runtime-doc]
 
+The Web transcript polls running commands once a second. For completed commands, **Show more** expands resident text and **Load more output** fetches another page. A failed or stalled read waits for an explicit retry.[^runtime-doc]
+
+The terminal filters loaded Sessions immediately and runs a search after 120 ms without typing. A background command’s transcript row shows its confirmed outcome. A refused model change displays the runtime’s message; a lost reply leaves the selection unconfirmed.[^runtime-doc]
+
 The YCoding `shell` tool waits in the foreground by default. Explicit background calls return a shell ID and deliver completion to the owning Session. On macOS, Core reads process identities and group memory with `libproc`. Failure to observe a group does not confirm its exit.[^runtime-doc]
 
 YCoding presents a bounded current view of running shell work to the owning agent, including after compaction, and updates that view as work changes.[^runtime-doc]
@@ -143,6 +147,8 @@ An authenticated conversation binds an ordinary bound root Session or active Pro
 - [Cue and Recall](./cue-recall.md)
 
 ## Optional Judgments
+
+The decision report reads prepared counts by workflow, question version and model. A repeated failure or cache event counts once. The report distinguishes recoveries from outstanding failures and preserves the number of labelled Sessions and misses that led to the last policy change. Memory and tool rankings first run in shadow: only observed later use labels a Session for both orders. At least 30 labelled Sessions and a clear paired difference are required for promotion; silence stays unknown. Turning off a ranking for 30 days affects only that combination. A different decision model starts its own trial. A label arriving after the 30-day feedback window cannot change a current comparison. A shared or cached judgment is invalid after an inherited policy revision, even if the old settings return. The runtime admits 128 evaluations including waiters, with 32 active provider evaluations and at most eight per provider. Extra requests fail without queueing a provider call. Discarded or rejected replies retain reported token usage; a joined waiter does not add an attempt.[^runtime-doc]
 
 The runner asks the hidden decision helper only where fixed rules leave a question open, once and for at most 3 seconds: ranking memories, lessons, equal tool search results and optional summary input, naming the cause of three failed commands in a row, reading a mixed request, checking whether image analyses hold the requested detail, and giving a stalled goal one new direction. A missing or unsure answer keeps the usual behavior, and no answer grants permission or runs a tool.[^runtime-doc]
 

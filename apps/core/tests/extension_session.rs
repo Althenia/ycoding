@@ -11,6 +11,8 @@ use ycoding_core::session::{
 };
 use ycoding_schema::{parse_json, session, stringify_json};
 
+#[path = "session_support/guardrails.rs"]
+mod guardrails;
 #[path = "session_support/mod.rs"]
 mod support;
 
@@ -65,7 +67,7 @@ fn value(settlement: ycoding_core::tools::materialization::Settlement) -> Value 
 async fn services(
     fixture: &ToolFixture,
     sessions: &Service,
-    client: ycoding_store::Client,
+    store: &ycoding_store::Store,
     seen: Arc<std::sync::Mutex<Vec<Value>>>,
 ) -> (
     ycoding_core::extension::SessionServices,
@@ -96,7 +98,7 @@ async fn services(
     let mut catalog = Catalog::default();
     catalog.configure(&[parse_json(&serde_json::json!({"providers":{"fixture":{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{"apiKey":"fixture-key","baseURL":url},"models":{"code":{"name":"Code","capabilities":{"input":["text"],"output":["text"]}}}}}}).to_string()).unwrap()]).unwrap();
     let models = Arc::new(model::Resolver::new(catalog));
-    let credentials = credential::Service::new(client.clone());
+    let credentials = credential::Service::new(store.client());
     let agents =
         ycoding_core::resources::domain_state::DomainState::new(agent::Service::new(vec![
             agent::empty("test".into()),
@@ -147,7 +149,7 @@ async fn services(
         generation: ycoding_core::generation_activity::Service::new(clock.now(), clock.nanos()),
         snapshots: None,
         store: sessions.clone(),
-        events: ycoding_core::event_feed::Feed::attach(&client),
+        events: ycoding_core::event_feed::Feed::attach(&store.client()),
         location,
         models,
         agents,
@@ -163,7 +165,7 @@ async fn services(
         clock,
         executor,
         compaction: Default::default(),
-        guardrails: fixture.policy.guardrails.clone(),
+        guardrails: guardrails::guardrails(store),
         helpers: Default::default(),
         claude: None,
         auth: None,
@@ -277,7 +279,7 @@ async fn session_calls_stay_inside_the_hosts_location_and_follow_durable_admissi
     let id = |value: &str| session::Id::new(value).unwrap();
     let fixture = ToolFixture::new();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (services, mut server) = services(&fixture, &sessions, store.client(), seen.clone()).await;
+    let (services, mut server) = services(&fixture, &sessions, &store, seen.clone()).await;
     let services = Arc::new(services);
     let host = || Host {
         sessions: Some(SessionHost {
@@ -458,15 +460,19 @@ async fn session_calls_stay_inside_the_hosts_location_and_follow_durable_admissi
         let next = requests[2]["messages"].as_array().unwrap();
         assert!(next.len() > sent.len());
         assert!(next.starts_with(sent));
-        assert!(
-            sent.iter()
-                .any(|item| item["content"] == "First child question")
-        );
-        assert!(
-            next[sent.len()..]
-                .iter()
-                .any(|item| item["content"] == "Second child question")
-        );
+        for (messages, question) in [
+            (sent.as_slice(), "First child question"),
+            (&next[sent.len()..], "Second child question"),
+        ] {
+            let matches = messages.iter().filter(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .and_then(|text| text.split("\n<system-update>\n").next())
+                        == Some(question)
+            });
+            assert_eq!(matches.count(), 1, "{question}");
+        }
         assert!(
             !requests[2]["messages"]
                 .to_string()

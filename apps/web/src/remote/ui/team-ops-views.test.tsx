@@ -763,7 +763,7 @@ test("an agent detail keeps its Location, Branch and Model rows when the machine
     data={() => ({ ...data, tasks: [bare], shells: [] })} currentSessionID="ses_root" now={() => 10_000}
     projects={[]} machines={[]} onOpen={() => {}} onCancel={noopOutcome} onKillShell={noopOutcome} onBackToWorkspace={() => {}}
     onViewShell={async () => { throw new Error("Rendering must not read") }} />)
-  for (const label of ["Location", "Directory", "Branch", "Model"]) expect(html).toMatch(new RegExp(`<dt[^>]*>${label}</dt><dd[^>]*>Not reported by this machine</dd>`))
+  for (const label of ["Location", "Branch", "Model"]) expect(html).toMatch(new RegExp(`<dt[^>]*>${label}</dt><dd[^>]*>Not reported by this machine</dd>`))
 })
 
 const renderShellDetail = (shell: TeamShell) => {
@@ -786,4 +786,27 @@ test("a shell detail names its Session and never shows its ID or an unnamed Sess
   const owned = renderShellDetail(shells[0]!)
   expect(owned).toMatch(/Session<\/dt><dd[^>]*><button[^>]*>Audit runtime boundaries</)
   expect(owned).not.toContain(">ses_arch<")
+})
+
+test("the selected shell uses its own working location and never borrows a branch from a different machine or directory", () => {
+  const other = renderShellDetail({ ...shells[0]!, cwd: "/work/shell" })
+  expect(other).toMatch(/<dt>Directory<\/dt><dd[^>]*>\/work\/shell<\/dd>/)
+  expect(other.match(/>\/work\/shell</g)).toHaveLength(1)
+  expect(other).toContain("<dt>Branch</dt><dd>Not reported by this machine</dd>")
+  const remote = renderShellDetail({ ...shells[0]!, machineID: "win_b" })
+  expect(remote).toContain("<dt>Branch</dt><dd>Not reported by this machine</dd>")
+  expect(renderShellDetail(shells[0]!)).toContain("<dt>Branch</dt><dd>main</dd>")
+  expect(renderShellDetail({ ...shells[0]!, cwd: undefined })).toContain("<dt>Directory</dt><dd>Not reported by this machine</dd>")
+})
+
+test("the inspected worktree is readable once without repeating a long private folder above output", () => {
+  const directory = "/Users/dev/data/tasks/long-shared-prefix/private-worker/machine/Screen review"
+  const shell = renderShellDetail({ ...shells[0]!, cwd: directory })
+  const agent = renderSelection("ses_root", { ...data, tasks: [{ ...tasks[0]!, directory }] })
+  for (const html of [agent, shell]) {
+    expect(html.match(/>\/Users\/…\/machine\/Screen review</g)).toHaveLength(1)
+    expect(html).toContain(`title="${directory}"`)
+    expect(html).toContain(`aria-label="${directory}"`)
+    expect(html).not.toContain(`>${directory}<`)
+  }
 })

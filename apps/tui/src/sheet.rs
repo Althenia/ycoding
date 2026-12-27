@@ -33,6 +33,7 @@ pub(crate) enum Key {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Saved {
     Scenario(crate::answer::SavedScenario),
+    Document(crate::files::FileRef),
     File {
         path: String,
         additions: u64,
@@ -336,6 +337,16 @@ pub(crate) struct Unit {
     pub shells: Vec<ShellRun>,
     pub outcomes: Vec<Step>,
     pub events: Vec<Event>,
+}
+
+impl Unit {
+    pub(crate) fn preview(&self) -> &str {
+        self.reason
+            .as_deref()
+            .or(self.activity.as_deref())
+            .or(self.answer.as_deref())
+            .unwrap_or(self.outcome.word())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

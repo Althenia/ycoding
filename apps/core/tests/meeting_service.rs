@@ -102,6 +102,12 @@ impl Drop for Directory {
 }
 
 async fn post(base: &str, key: &str, path: &str, body: Value) -> Value {
+    let (code, result) = post_result(base, key, path, body).await;
+    assert_eq!(code, 200, "{path}");
+    result
+}
+
+async fn post_result(base: &str, key: &str, path: &str, body: Value) -> (u16, Value) {
     let response = ycoding_core::exec::http_client()
         .unwrap()
         .post(format!("{base}{path}"))
@@ -116,8 +122,10 @@ async fn post(base: &str, key: &str, path: &str, body: Value) -> Value {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 200, "{path}");
-    serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+    (
+        response.status().as_u16(),
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap(),
+    )
 }
 
 async fn view_key(directory: &Path) -> String {
@@ -336,6 +344,7 @@ async fn the_expiry_timer_interrupts_a_capture_whose_source_stopped_sending_hear
             }),
         )
         .await;
+        let mut sequence = 0;
         loop {
             let meeting = service
                 .runtime()
@@ -352,6 +361,30 @@ async fn the_expiry_timer_interrupts_a_capture_whose_source_stopped_sending_hear
                 );
                 break;
             }
+            if meeting["status"] == "stopping" {
+                ycoding_core::exec::yield_now().await;
+                continue;
+            }
+            assert!(
+                sequence < 100,
+                "PCM delivery must not replace the page heartbeat"
+            );
+            let (code, reply) = post_result(
+                &base,
+                &key,
+                "/view/capture",
+                json!({
+                    "type":"audio", "captureID":"capture", "source":"remote", "sequence":sequence,
+                    "startMs":sequence * 20, "sampleRate":16000, "pcm":samples_base64(&[0.2;320]),
+                }),
+            )
+            .await;
+            match code {
+                200 => assert!(reply["accepted"] == true || reply["stop"] == true),
+                429 => assert_eq!(reply["error"], "busy"),
+                _ => panic!("unexpected audio acknowledgement: {code}"),
+            }
+            sequence += 1;
             ycoding_core::exec::sleep(Duration::from_millis(20)).await;
         }
         service.shutdown().await.unwrap();
@@ -667,4 +700,61 @@ async fn a_meeting_started_with_a_meet_link_shows_and_keeps_it_until_that_call_e
         service.shutdown().await.unwrap();
     })
     .await;
+}
+
+#[compio::test]
+async fn private_offer_only_reaches_the_local_page_and_confirmation_cannot_be_reused() {
+    use ycoding_core::meeting::participant::{
+        CaptureChoice, CaptureSource, Coordinator, Overrides, Start,
+    };
+    use ycoding_core::resources::credential;
+    use ycoding_core::ycoding_schema::session;
+    use ycoding_core::ycoding_store::{Catalog, Metadata, Options, Store, resources};
+    bounded(async {
+        let directory = Directory::new();
+        let service = MeetingService::start(directory.options()).await.unwrap();
+        let keys = Store::disposable(Options::core(), Catalog::new(1, resources::TABLES), Metadata::new([7; 16], 1)).unwrap();
+        let owner = Coordinator::new(service.runtime().clone(), directory.0.clone(), credential::Service::new(keys.client())).await;
+        let private = session::Id::new("ses_offer_private").unwrap();
+        let started = owner.start(Start {
+            request_id: "private-page".into(), session_id: private.clone(), title: "Local consent".into(), engineering_model: None, live: Overrides::default(),
+            capture: Some(CaptureChoice { source: CaptureSource::MeetTab, include_mic: false }),
+        }, async { Ok(private) }).await.unwrap();
+        let base = service.url();
+        let ordinary = view_key(&directory.0).await;
+        assert!(view_state(base, &ordinary).await["audio"]["offer"].is_null());
+        let mut key = String::new();
+        service.runtime().present_capture(&started.meeting_id, "private-page", async |token| { key = token; true }).await;
+        assert_ne!(key, ordinary);
+        let view = view_state(base, &key).await;
+        let offer = &view["audio"]["offer"];
+        assert_eq!(offer["meetingID"], started.meeting_id);
+        assert_eq!(offer["source"], "meet-tab");
+        assert_eq!(offer["microphone"], false);
+        let capture = offer["captureID"].as_str().unwrap();
+        let status = Control::connect(&directory.0).unwrap().send(&json!({"action":"status"})).await.unwrap();
+        assert!(!status.to_string().contains(capture));
+        assert_eq!(status["meeting"]["status"], "ready");
+        let approve = json!({"type":"confirm", "captureID":capture, "source":"meet-tab", "microphone":false});
+        assert_eq!(post_result(base, &ordinary, "/view/capture", approve.clone()).await.0, 403);
+        assert_eq!(post(base, &key, "/view/capture", approve.clone()).await["accepted"], true);
+        let listening = view_state(base, &key).await;
+        assert_eq!(listening["audio"]["captureState"], "silent");
+        assert!(listening["audio"]["offer"].is_null());
+        let pcm = samples_base64(&vec![0.2; 16000]);
+        let sent = post(base, &key, "/view/capture", json!({"type":"audio", "captureID":capture, "source":"remote", "sequence":0, "startMs":0, "sampleRate":16000, "pcm":pcm})).await;
+        assert_eq!(sent["accepted"], true);
+        assert_eq!(view_state(base, &key).await["audio"]["captureState"], "flowing");
+        let stopped = post(base, &key, "/view/capture", json!({"type":"stop", "captureID":capture, "reason":"user"})).await;
+        assert_eq!(stopped["stop"], true);
+        assert_eq!(post(base, &key, "/view/capture", approve).await["stop"], true);
+        let end = owner.snapshot(Some(&started.meeting_id)).unwrap().unwrap();
+        assert!(end.capture_state.is_none());
+        assert_eq!(end.phase.as_str(), "left");
+        assert_eq!(owner.evidence(&end.meeting_id).await.unwrap().segments[0].text, "Service speech");
+        owner.shutdown().await.unwrap();
+        service.shutdown().await.unwrap();
+        drop(owner);
+        keys.shutdown().unwrap();
+    }).await;
 }

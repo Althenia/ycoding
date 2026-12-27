@@ -1,3 +1,4 @@
+import { normalizeNotificationPreferences, pushCategoriesFor } from "./preferences"
 import { expect, test } from "bun:test"
 import type { PushCategories, PushSubscriptionInput } from "@ycoding-ai/remote"
 import { enablePush, disablePush, savePushCategories, syncPushState, pushSupport, pushStatusView, type PushPlatform } from "./push"
@@ -50,6 +51,23 @@ function fixture() {
   return { platform, http, calls, registered, removed, inputs, setPermission: (value: NotificationPermission) => { permission = value },
     setSubscription: (value: FixtureSubscription | null) => { subscription = value } }
 }
+
+test("independent failure alerts narrow the push filter without changing the four wire channels or broadening a project choice", async () => {
+  const h = fixture()
+  const choices = (input: boolean, failed: boolean) => () => pushCategoriesFor(normalizeNotificationPreferences({
+    "approval-requested": { desktop: input }, "task-failed": { desktop: failed },
+  }))
+  await enablePush(h.platform, h.http, choices(true, false))
+  await savePushCategories(h.platform, h.http, choices(false, true))
+  await savePushCategories(h.platform, h.http, choices(true, false), () => ({ scope: "selected", sessionIDs: ["ses_expected"], categories: ["failure", "question"] }))
+  await savePushCategories(h.platform, h.http, choices(false, false))
+  expect(h.inputs.map(input => "categories" in input ? [input.categories, input.coordinationFilter] : undefined)).toEqual([
+    [allOn, { scope: "all", categories: ["question", "permission", "review", "completion"] }],
+    [allOn, { scope: "all", categories: ["failure", "completion"] }],
+    [allOn, { scope: "selected", sessionIDs: ["ses_expected"], categories: ["question"] }],
+    [{ ...allOn, "approval-requested": false }, undefined],
+  ])
+})
 
 test("push support distinguishes secure installed capability and permission denial", async () => {
   const test = fixture()
@@ -203,6 +221,19 @@ test("registrations from this page reach the relay one at a time, in call order,
 
 const selected = { scope: "selected" as const, sessionIDs: ["ses_lead"], categories: ["failure" as const] }
 
+test("reading a restored OS grant does not re-register the device, renew its subscription or ask for permission", async () => {
+  const h = fixture()
+  h.setPermission("granted")
+  expect(await syncPushState(h.platform, h.http)).toBe("needs-setup")
+  const key = serverKey()
+  h.setSubscription(existingSubscription(h, key))
+  expect(await syncPushState(h.platform, h.http)).toBe("on")
+  key[1] = 1
+  h.setSubscription(existingSubscription(h, key))
+  expect(await syncPushState(h.platform, h.http)).toBe("needs-setup")
+  expect(h.calls).toEqual([])
+})
+
 test("a registration carries the coordination filter only when it narrows delivery", async () => {
   const test = fixture()
   test.setPermission("granted")
@@ -250,6 +281,21 @@ test("a relay that keeps project choices renews the subscription with them, with
     expect(await savePushCategories(h.platform, http, () => allOn, () => ({ scope: "coordinators" }))).toEqual({ status: "on" })
     expect(h.inputs[0]).toMatchObject({ coordinationFilter: { scope: "coordinators" }, projectFilters: [{ sessionIDs: ["ses_master", "ses_member"], allowedSessionIDs: ["ses_master", "ses_member"] }] })
     expect(h.calls).toEqual(["register"])
+  })
+})
+
+test("failure-only System alerts also restrict every project and preserve its member selection", async () => {
+  await withProjectChoice(async () => {
+    const h = fixture()
+    h.setPermission("granted")
+    h.setSubscription(existingSubscription(h, serverKey()))
+    const http = { ...h.http, key: async () => ({ ok: true as const, value: { publicKey: "BA" + "A".repeat(85), projectFilters: true as const } }) }
+    const channels = () => pushCategoriesFor(normalizeNotificationPreferences({ "approval-requested": { desktop: false }, "task-failed": { desktop: true } }))
+    expect(await savePushCategories(h.platform, http, channels)).toEqual({ status: "on" })
+    expect(h.inputs[0]).toMatchObject({
+      coordinationFilter: { scope: "coordinators", categories: ["failure", "completion"] },
+      projectFilters: [{ sessionIDs: ["ses_master", "ses_member"], allowedSessionIDs: ["ses_master", "ses_member"], categories: ["failure", "completion"] }],
+    })
   })
 })
 

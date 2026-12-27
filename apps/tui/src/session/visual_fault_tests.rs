@@ -224,7 +224,7 @@ fn the_runtime_monitor_is_a_popup_over_the_session() {
 
 fn waiting_question(app: &mut App) {
     app.fresh = true;
-    app.transcript.info = json!({"id":"ses_root","title":"Release plan"});
+    app.transcript.info = json!({"id":"ses_root","title":"Release plan","location":{"directory":app.location.directory}});
     let request = decision::Pending::parse(
         decision::Kind::Question,
         "ses_root",

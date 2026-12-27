@@ -1,6 +1,32 @@
 import { isAlertTitle, isSessionID, noticeSequence, type RemoteAlertDetail, type RemoteNoticeCategory, type RemoteQuota } from "@ycoding-ai/remote"
 import { REMOTE_ROOT } from "../routes"
 
+export type NotificationContent = "full" | "hidden"
+
+const contentKey = "/.ycoding/notification-content"
+const contentCache = "ycoding-notification-preferences"
+
+export function readNotificationContent(): Promise<NotificationContent | undefined> {
+  return Promise.resolve().then(async () => {
+    const stored = await caches.match(contentKey, { cacheName: contentCache })
+    if (stored === undefined) return "full" as const
+    return await stored.text() === "full" ? "full" as const : "hidden" as const
+  }).catch(() => undefined)
+}
+
+export function writeNotificationContent(value: NotificationContent): Promise<boolean> {
+  return Promise.resolve().then(async () => {
+    const cache = await caches.open(contentCache)
+    await cache.put(contentKey, new Response(value === "full" ? "full" : "hidden"))
+    return true
+  }).catch(() => false)
+}
+
+export async function systemAlertCopy(title: string, body: string, authorized?: () => Promise<boolean>) {
+  if (await readNotificationContent() === "full" && (!authorized || (await authorized() && await readNotificationContent() === "full"))) return { title, body }
+  return { title: "YCoding", body: "Open YCoding to view this update." }
+}
+
 export type AlertNotice = { readonly deviceID: string; readonly noticeID: string }
 
 export function alertCopy(category: RemoteNoticeCategory, detail: RemoteAlertDetail = {}): { readonly title: string; readonly body: string } {

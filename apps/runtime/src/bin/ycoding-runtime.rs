@@ -288,7 +288,7 @@ fn harness_lessons(
         }
         sections.push(format!(
             "helper decisions\n{}",
-            ycoding_core::resources::decision::feedback::Feedback::open(&roots.data)?.report()
+            ycoding_core::resources::decision::feedback::Feedback::saved_report(&roots.data)?
         ));
     }
     Ok(if sections.is_empty() {

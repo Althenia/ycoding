@@ -104,3 +104,10 @@ describe("timeline.css selection, state and split-view contracts", () => {
     expect(sheet.rules.every(rule => rule.declarations.cursor === undefined)).toBe(true)
   })
 })
+
+test("Timeline fits its live result beside history on the tablet desk and stacks inside a narrow pane", async () => {
+  const sheet = await readCss()
+  const stack = sheet.rules.find(rule => rule.header === ".timeline-view__body--split" && rule.declarations["grid-template-columns"] === "minmax(0, 1fr)")
+  expect(stack?.conditions).toContain("@container timeline (max-width: 46rem)")
+  expect(sheet.rules.find(rule => rule.header === ".timeline-view")?.declarations.container).toBe("timeline / inline-size")
+})

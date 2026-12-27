@@ -1,10 +1,11 @@
+import { outputIssue, outputUnavailable, readVoiceOutput, routeVoiceOutput, watchVoiceOutput } from "./voice-output"
 import type { VoiceOptions, VoiceStream } from "@ycoding-ai/remote"
 import type { PlaybackEvents, SpeechRequest } from "./voice-audition"
 import { voiceErrorMessage, remoteVoiceError } from "./voice-remote"
 import type { VoiceChoice } from "./voice-session"
 
-export type PcmOutputHandlers = { readonly progress: (played: number, queued: number) => void; readonly idle: () => void; readonly blocked?: () => void; readonly levels?: (pcm: Float32Array) => void }
-export type PcmOutput = { readonly play: (pcm: Uint8Array) => void; readonly close: () => void }
+export type PcmOutputHandlers = { readonly progress: (played: number, queued: number) => void; readonly idle: () => void; readonly blocked?: (message?: string) => void; readonly levels?: (pcm: Float32Array) => void }
+export type PcmOutput = { readonly ready?: Promise<void>; readonly play: (pcm: Uint8Array) => void; readonly close: () => void }
 export type PreviewRoute = { readonly sessionID: string; readonly start: (input: VoiceOptions) => Promise<VoiceStream> }
 
 const speedRoutes: ReadonlySet<VoiceChoice> = new Set(["openaiRealtime"])
@@ -26,7 +27,7 @@ export function cloudPreviewEngine(route: PreviewRoute, openOutput: (handlers: P
       output.close()
     }
     const output = openOutput({
-      blocked: () => fail("Audio output is blocked. Allow audio in this browser, then retry the preview."),
+      blocked: message => fail(message ?? "Audio output is blocked. Allow audio in this browser, then retry the preview."),
       levels: (pcm) => { if (!finished) events.levels?.(pcm) },
       progress: (played, queued) => { if (!finished && queued > 0) events.position(played / queued, queued) },
       idle: () => { drained = true; if (!finished && streamEnded) { done(); events.ended() } },
@@ -34,6 +35,8 @@ export function cloudPreviewEngine(route: PreviewRoute, openOutput: (handlers: P
     const fail = (message: string) => { if (!finished) { done(); events.failed(message) } }
     const deadline = setTimeout(() => fail("The sample timed out. Check the connection and try again."), 45_000)
     void (async () => {
+      if (output.ready) await output.ready
+      if (finished) return
       stream = await route.start({
         sessionID: route.sessionID, provider: request.route, clientEpoch: epoch(), voice: request.voice, persona: request.persona, locale: request.locale,
         ...(request.routeToken ? { routeToken: request.routeToken } : request.profile ? { profile: request.profile } : {}),
@@ -87,30 +90,55 @@ export function openPcmOutput(handlers: PcmOutputHandlers): PcmOutput {
     }
     if (!closed) frame = requestAnimationFrame(tick)
   }
-  void context.resume().catch(() => { if (!closed) handlers.blocked?.() })
+  const device = readVoiceOutput()
+  const waiting: Uint8Array[] = []
+  let unwatchOutput: (() => void) | undefined
+  let routed = false
+  const close = () => {
+    if (closed) return
+    closed = true
+    waiting.length = 0
+    pending.length = 0
+    unwatchOutput?.()
+    cancelAnimationFrame(frame)
+    void context.close().catch(() => undefined)
+  }
+  const blocked = (message?: string) => {
+    if (closed) return
+    close()
+    handlers.blocked?.(message)
+  }
+  const schedule = (pcm: Uint8Array) => {
+    const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength)
+    const samples = Math.floor(pcm.byteLength / 2)
+    const buffer = context.createBuffer(1, samples, sampleRate)
+    const channel = buffer.getChannelData(0)
+    for (let index = 0; index < samples; index++) channel[index] = view.getInt16(index * 2, true) / 32768
+    const source = context.createBufferSource()
+    source.buffer = buffer
+    source.connect(context.destination)
+    const at = Math.max(context.currentTime + 0.05, end)
+    source.start(at)
+    end = at + buffer.duration
+    duration += buffer.duration
+    pending.push({ start: at, end, duration: buffer.duration })
+    handlers.levels?.(channel)
+    if (!frame) frame = requestAnimationFrame(tick)
+  }
+  const ready = Promise.all([context.resume(), routeVoiceOutput(context, device)]).then(() => {
+    if (closed) return
+    unwatchOutput = watchVoiceOutput(context, device, () => blocked(outputUnavailable))
+    routed = true
+    for (const pcm of waiting) schedule(pcm)
+    waiting.length = 0
+  }).catch((cause: unknown) => blocked(outputIssue(cause)))
   return {
+    ready,
     play(pcm) {
-      const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength)
-      const samples = Math.floor(pcm.byteLength / 2)
-      const buffer = context.createBuffer(1, samples, sampleRate)
-      const channel = buffer.getChannelData(0)
-      for (let index = 0; index < samples; index++) channel[index] = view.getInt16(index * 2, true) / 32768
-      const source = context.createBufferSource()
-      source.buffer = buffer
-      source.connect(context.destination)
-      const at = Math.max(context.currentTime + 0.05, end)
-      source.start(at)
-      end = at + buffer.duration
-      duration += buffer.duration
-      pending.push({ start: at, end, duration: buffer.duration })
-      handlers.levels?.(channel)
-      if (!frame) frame = requestAnimationFrame(tick)
+      if (closed) return
+      if (routed) return schedule(pcm)
+      waiting.push(pcm)
     },
-    close() {
-      closed = true
-      pending.length = 0
-      cancelAnimationFrame(frame)
-      void context.close().catch(() => undefined)
-    },
+    close,
   }
 }

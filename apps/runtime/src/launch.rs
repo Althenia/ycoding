@@ -841,7 +841,15 @@ pub async fn build_production_services(
     config: &LaunchConfig,
     client: ycoding_core::ycoding_store::Client,
 ) -> Result<Services, LaunchError> {
-    build_services(owner, config, client, process_identity(config)?, None).await
+    build_services(
+        owner,
+        config,
+        client,
+        process_identity(config)?,
+        None,
+        prepare_launch(config),
+    )
+    .await
 }
 
 fn process_identity(config: &LaunchConfig) -> Result<Identity, LaunchError> {
@@ -852,78 +860,102 @@ fn process_identity(config: &LaunchConfig) -> Result<Identity, LaunchError> {
     })
 }
 
+struct LaunchInputs {
+    production: crate::Production,
+    options: crate::production::BootstrapOptions,
+}
+
+fn prepare_launch(config: &LaunchConfig) -> io::Result<LaunchInputs> {
+    let started = Instant::now();
+    let builtin_settings = config
+        .repair
+        .as_ref()
+        .is_some_and(|repair| repair.builtin_settings);
+    let production = crate::Production {
+        configuration: config::LoadOptions {
+            directory: if config.mode == Mode::Service {
+                config.roots.home.clone()
+            } else {
+                std::env::current_dir()?
+            },
+            roots: config.roots.clone(),
+            project: !builtin_settings
+                && !truthy(
+                    config
+                        .environment
+                        .get("YCODING_CONFIG_PROJECT_DISABLE")
+                        .or_else(|| config.environment.get("YCODING_DISABLE_PROJECT_CONFIG")),
+                ),
+            file: config
+                .environment
+                .get("YCODING_CONFIG")
+                .filter(|_| !builtin_settings)
+                .map(PathBuf::from),
+            content: config
+                .environment
+                .get("YCODING_CONFIG_CONTENT")
+                .filter(|_| !builtin_settings)
+                .cloned(),
+            env: production_environment(config, std::env::vars()),
+        },
+        catalog: models_dev::Options {
+            source: config
+                .environment
+                .get("YCODING_MODELS_URL")
+                .cloned()
+                .unwrap_or_else(|| "https://models.dev/api.json".into()),
+            cache: config.roots.cache.join("models.json"),
+            file: config
+                .environment
+                .get("YCODING_MODELS_PATH")
+                .map(PathBuf::from),
+            bundled: None,
+            fetch: !truthy(config.environment.get("YCODING_DISABLE_MODELS_FETCH")),
+            user_agent: format!("ycoding/{}", config.version),
+        },
+        steer: None,
+        ripgrep: "rg".into(),
+        meeting: config.meeting,
+        analytics: config.storage.analytics().to_path_buf(),
+    };
+    let options = crate::production::BootstrapOptions {
+        recover: config.mode == Mode::Service,
+        ready: None,
+        roots_initialized: true,
+        operational_version: Some(config.version.clone()),
+        sign_ins: config.repair.as_ref().map(|repair| repair.sign_ins.clone()),
+        pending: Some(crate::production::LocalInputs::start(
+            &production,
+            BUNDLED_MODELS,
+        )),
+    };
+    startup_stage("launch_inputs", started);
+    Ok(LaunchInputs {
+        production,
+        options,
+    })
+}
+
 async fn build_services(
     owner: &crate::Handle,
     config: &LaunchConfig,
     client: ycoding_core::ycoding_store::Client,
     identity: Identity,
     ready: Option<see::sync::Receiver<bool>>,
+    inputs: io::Result<LaunchInputs>,
 ) -> Result<Services, LaunchError> {
-    let builtin_settings = config
-        .repair
-        .as_ref()
-        .is_some_and(|repair| repair.builtin_settings);
-    let mut core = crate::Core::production_with_recovery(
-        owner,
-        client,
-        crate::Production {
-            configuration: config::LoadOptions {
-                directory: if config.mode == Mode::Service {
-                    config.roots.home.clone()
-                } else {
-                    std::env::current_dir()?
-                },
-                roots: config.roots.clone(),
-                project: !builtin_settings
-                    && !truthy(
-                        config
-                            .environment
-                            .get("YCODING_CONFIG_PROJECT_DISABLE")
-                            .or_else(|| config.environment.get("YCODING_DISABLE_PROJECT_CONFIG")),
-                    ),
-                file: config
-                    .environment
-                    .get("YCODING_CONFIG")
-                    .filter(|_| !builtin_settings)
-                    .map(PathBuf::from),
-                content: config
-                    .environment
-                    .get("YCODING_CONFIG_CONTENT")
-                    .filter(|_| !builtin_settings)
-                    .cloned(),
-                env: production_environment(config, std::env::vars()),
-            },
-            catalog: models_dev::Options {
-                source: config
-                    .environment
-                    .get("YCODING_MODELS_URL")
-                    .cloned()
-                    .unwrap_or_else(|| "https://models.dev/api.json".into()),
-                cache: config.roots.cache.join("models.json"),
-                file: config
-                    .environment
-                    .get("YCODING_MODELS_PATH")
-                    .map(PathBuf::from),
-                bundled: None,
-                fetch: !truthy(config.environment.get("YCODING_DISABLE_MODELS_FETCH")),
-                user_agent: format!("ycoding/{}", config.version),
-            },
-            steer: None,
-            ripgrep: "rg".into(),
-            meeting: config.meeting,
-            analytics: config.storage.analytics().to_path_buf(),
-        },
-        crate::production::BootstrapOptions {
-            recover: config.mode == Mode::Service,
-            ready,
-            bundled_models_raw: Some(BUNDLED_MODELS),
-            roots_initialized: true,
-            operational_version: Some(config.version.clone()),
-            sign_ins: config.repair.as_ref().map(|repair| repair.sign_ins.clone()),
-        },
-    )
-    .await
-    .map_err(LaunchError::Production)?;
+    let LaunchInputs {
+        mut production,
+        mut options,
+    } = inputs?;
+    if matches!(config.storage, Storage::Memory { .. }) {
+        ycoding_core::exec::fs::create_dir_all(&production.analytics).await?;
+        production.analytics.push("reports");
+    }
+    options.ready = ready;
+    let mut core = crate::Core::production_with_recovery(owner, client, production, options)
+        .await
+        .map_err(LaunchError::Production)?;
     core.launch_mode = config.mode;
     core.repair = config.repair.is_some();
     Ok(Services {
@@ -1280,6 +1312,7 @@ fn run_bootstrap(
             diagnostics.close().map_err(message),
         ]);
     }
+    let inputs = prepare_launch(config);
     let open_started = Instant::now();
     let store = if managed.is_some() {
         match runtime.block_on(HostedStore::open_off_reactor(
@@ -1321,7 +1354,14 @@ fn run_bootstrap(
                     .as_ref()
                     .and_then(|managed| managed.reactor.as_ref())
                     .map(|(heartbeat, _)| heartbeat.clone());
-                let hosted = run_hosted(&owner, config, store.client(), managed.as_mut(), started);
+                let hosted = run_hosted(
+                    &owner,
+                    config,
+                    store.client(),
+                    managed.as_mut(),
+                    started,
+                    inputs,
+                );
                 let body = if let Some(heartbeat) = heartbeat {
                     let active = heartbeat.clone();
                     let idle = heartbeat;
@@ -1394,6 +1434,7 @@ async fn run_hosted(
     client: ycoding_core::ycoding_store::Client,
     managed: Option<&mut ManagedLaunch>,
     started: Instant,
+    inputs: io::Result<LaunchInputs>,
 ) -> Result<(), LaunchError> {
     if managed
         .as_ref()
@@ -1409,7 +1450,7 @@ async fn run_hosted(
     let (announce, ready) = see::sync::channel(false);
     let store_metadata = client.metadata().clone();
     let guard_disk = disk_guard(&config.storage, client.clone());
-    let building = build_services(owner, config, client, identity, Some(ready));
+    let building = build_services(owner, config, client, identity, Some(ready), inputs);
     let built = match managed.as_ref().map(|managed| managed.stopped.clone()) {
         Some(mut stopped) => {
             let mut building = std::pin::pin!(building.fuse());

@@ -4,8 +4,8 @@ mod visuals;
 use super::*;
 use crate::{
     meeting::{
-        Command, Control, Join, Language, Mode as Participation, Preferences, Request, Room, Setup,
-        SourceKind, View, label, meet_url, reviewable,
+        CaptureChoice, CaptureState, Command, Control, Join, Language, Mode as Participation,
+        Preferences, Request, Room, Setup, SourceKind, View, label, meet_url, reviewable,
     },
     presentation::ShellPalette,
 };
@@ -77,7 +77,11 @@ fn next_read(room: Option<&Room>) -> Command {
 }
 
 fn read_interval(room: Option<&Room>) -> Duration {
-    Duration::from_secs(if room.is_some_and(Room::active) { 1 } else { 3 })
+    Duration::from_secs(if room.is_some_and(|r| r.active() || r.offered()) {
+        1
+    } else {
+        3
+    })
 }
 
 impl Screen {
@@ -242,6 +246,11 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    fn start_recording(&self, link: &str, prefs: &Preferences) -> Result<Command, &'static str> {
+        let link = if self.link_editor_open { link } else { "" };
+        Command::from_home(link, prefs, self.mode, self.speaking)
+    }
+
     fn follow_meeting(&mut self, page: Screen) {
         if matches!(
             self.screen,
@@ -342,6 +351,46 @@ fn spoken_caption(text: &'static str, palette: ShellPalette) -> Div {
         .child(crate::gpui_view::spoken(Role::Label, text, text))
 }
 
+fn capture_status(room: &Room, audio: bool) -> &'static str {
+    if room.disconnected() {
+        return "Audio disconnected";
+    }
+    if room.paused() {
+        return "Paused";
+    }
+    match (room.phase.as_str(), room.capture_state) {
+        ("ready", Some(CaptureState::Pending)) => "Awaiting host consent",
+        ("ready", Some(CaptureState::Denied)) => "Sharing declined",
+        ("ready", Some(CaptureState::Unavailable)) => "Audio unavailable",
+        ("ready", None) => "Press Start on the capture page",
+        ("listening", Some(CaptureState::Flowing)) if audio => "Live · listening",
+        ("listening", _) => "Waiting for audio",
+        ("leaving", _) => "Stopping…",
+        _ => "Audio not verified",
+    }
+}
+
+fn primary_action(room: &Room) -> Option<(&'static str, &'static str, Control)> {
+    if room.offered() {
+        if room.capture_state == Some(CaptureState::Pending) {
+            return Some((
+                "consent",
+                "Open consent",
+                Control::Capture(room.capture_choice()?),
+            ));
+        }
+        return Some(("retry", "Retry", Control::Retry));
+    }
+    if room.disconnected() {
+        return room.capture().then_some(("retry", "Retry", Control::Retry));
+    }
+    if room.paused() {
+        Some(("resume", "Resume", Control::Resume))
+    } else {
+        Some(("pause", "Pause", Control::Pause))
+    }
+}
+
 fn status(
     room: Option<&Room>,
     audio: bool,
@@ -351,15 +400,26 @@ fn status(
 ) -> Stateful<Div> {
     let (text, ink, active) = match room {
         Some(_) if !current => ("Last known · verifying", palette.warning_ink, false),
+        Some(r) if r.capture() && !r.terminal() => {
+            let alert = r.disconnected()
+                || r.paused()
+                || matches!(
+                    r.capture_state,
+                    Some(CaptureState::Denied | CaptureState::Unavailable)
+                );
+            let ink = if audio {
+                palette.success_ink
+            } else if alert {
+                palette.warning_ink
+            } else {
+                palette.secondary_ink
+            };
+            (capture_status(r, audio), ink, audio)
+        }
         Some(r) if r.disconnected() => ("Reconnecting", palette.warning_ink, false),
         Some(r) if r.paused() => ("Paused", palette.warning_ink, false),
         Some(r) if r.phase == "listening" && r.speaking => ("Speaking", palette.current_ink, true),
         Some(r) => match r.phase.as_str() {
-            "ready" if r.capture() => (
-                "Press Start on the capture page",
-                palette.warning_ink,
-                false,
-            ),
             "ready" => ("Ready to join", palette.secondary_ink, false),
             "joining" => ("Joining", palette.current_ink, false),
             "waiting" => ("Waiting for admission", palette.warning_ink, false),
@@ -459,6 +519,69 @@ impl Controls<'_> {
         self.button(id, text, Action::Submit(Box::new(request)), enabled, None)
     }
 
+    fn primary(&self, state: &State, room: &Room, prefix: &str) -> Option<Stateful<Div>> {
+        let (id, label, action) = primary_action(room)?;
+        let view = &state.meeting;
+        Some(self.submit(
+            &format!("{prefix}{id}"),
+            label,
+            request(state, &view.directory, Command::Control(action)),
+            view.current(state.connection.revision())
+                && !view.directory.is_empty()
+                && room.permits(action),
+        ))
+    }
+
+    fn capture_options(&self, state: &State, room: &Room) -> Div {
+        let mut body = column()
+            .gap_1()
+            .child(spoken_caption("THIS MEETING", self.palette))
+            .child(idle::meeting_words(format!(
+                "Selected: {}",
+                room.capture_label()
+            )));
+        let Some(choice) = room.capture_choice() else {
+            return body;
+        };
+        let switch = |id: &str, text: &str, choice: CaptureChoice| {
+            let action = Control::Capture(choice);
+            self.submit(
+                id,
+                text,
+                request(state, &state.meeting.directory, Command::Control(action)),
+                state.meeting.current(state.connection.revision()) && room.permits(action),
+            )
+        };
+        let source = match choice.source {
+            SourceKind::MeetTab => SourceKind::SystemAudio,
+            SourceKind::SystemAudio => SourceKind::MeetTab,
+        };
+        body = body.child(
+            row()
+                .child(switch(
+                    "switch-source",
+                    &format!("Switch to {}", source.label()),
+                    CaptureChoice { source, ..choice },
+                ))
+                .child(switch(
+                    "switch-mic",
+                    if choice.include_mic {
+                        "Turn mic off"
+                    } else {
+                        "Include mic"
+                    },
+                    CaptureChoice {
+                        include_mic: !choice.include_mic,
+                        ..choice
+                    },
+                )),
+        );
+        body.child(spoken_caption(
+            "Changing audio asks for consent again on the runtime computer.",
+            self.palette,
+        ))
+    }
+
     fn modes(&self, current: &str, enabled: bool, live: Option<&State>) -> Div {
         row().children(Participation::ALL.map(|mode| {
             let action = live.map_or(Action::Mode(mode), |state| {
@@ -556,6 +679,7 @@ impl Desktop {
             panel.before_gap = None;
             panel.bookmarks.clear();
             panel.recap_tab = RecapTab::default();
+            self.inputs.remove("meeting-home-url-input");
             self.inputs.remove("meeting-ask-input");
             self.inputs.remove("meeting-notes-ask-input");
             panel.ask_query.clear();
@@ -571,7 +695,7 @@ impl Desktop {
         if view
             .room
             .as_ref()
-            .is_some_and(|room| room.paused() || room.disconnected())
+            .is_some_and(|room| room.paused() || room.disconnected() || room.offered())
             && let Some(last) = view.notes.as_ref().and_then(|notes| notes.segments.last())
         {
             panel.before_gap = Some(last.id.clone());
@@ -1002,12 +1126,7 @@ impl Desktop {
                 panel.selected_segment = None;
             }
             Action::StartRecording => {
-                if view
-                    .room
-                    .as_ref()
-                    .is_some_and(|room| room.active() || (room.capture() && room.phase == "ready"))
-                    || view.busy
-                {
+                if view.room.as_ref().is_some_and(|room| !room.terminal()) || view.busy {
                     self.meeting = Some(panel);
                     return;
                 }
@@ -1032,42 +1151,25 @@ impl Desktop {
                     self.meeting = Some(panel);
                     return;
                 }
-                let raw_link = self.field_text("meeting-home-url-input");
-                let trimmed_link = raw_link.trim();
-                let join = if trimmed_link.is_empty() {
-                    panel.link_editor_open = true;
-                    panel.start_notice = Some(
-                        "Enter a Google Meet link or code to join. Recording has not started."
-                            .into(),
-                    );
-                    self.meeting = Some(panel);
-                    return;
-                } else if let Some(valid) = meet_url(trimmed_link) {
-                    let (prefs, _) = load_cached_preferences(&prefs_path);
-                    Some(Join {
-                        url: valid,
-                        speaking: panel.speaking,
-                        mode: panel.mode,
-                        source: Some(prefs.source),
-                        include_mic: Some(prefs.include_mic),
-                    })
-                } else {
-                    panel.start_notice = Some(
-                        "Enter a valid Google Meet link (meet.google.com/xxx-xxxx-xxx) or code."
-                            .to_owned(),
-                    );
-                    self.meeting = Some(panel);
-                    return;
+                let (prefs, _) = load_cached_preferences(&prefs_path);
+                let command = match panel
+                    .start_recording(&self.field_text("meeting-home-url-input"), &prefs)
+                {
+                    Ok(command) => command,
+                    Err(issue) => {
+                        panel.start_notice = Some(issue.into());
+                        panel.link_editor_open = true;
+                        self.meeting = Some(panel);
+                        return;
+                    }
                 };
                 panel.start_notice = None;
                 panel.link_editor_open = false;
                 if !self.write(Intent::Meeting(Box::new(request(
-                    &state,
-                    &directory,
-                    Command::Start(Box::default(), join),
+                    &state, &directory, command,
                 )))) {
                     panel.start_notice =
-                        Some("Could not send the join request. Check the connection.".into());
+                        Some("Could not start the meeting. Check the connection.".into());
                     panel.link_editor_open = true;
                 }
             }
@@ -1229,7 +1331,7 @@ impl Desktop {
                 }
                 let stopping = matches!(
                     req.command,
-                    Command::Control(Control::Pause) | Command::Leave
+                    Command::Control(Control::Pause | Control::Capture(_)) | Command::Leave
                 );
                 if self.write(Intent::Meeting(req)) {
                     if stopping {
@@ -1413,26 +1515,7 @@ impl Desktop {
                 }
             };
         if let Some(room) = room.filter(|r| r.active() || (r.capture() && r.phase == "ready")) {
-            if room.capture() && room.disconnected() {
-                header = header.child(controls.submit(
-                    "retry",
-                    "Retry",
-                    req(Command::Control(Control::Retry)),
-                    current,
-                ));
-            } else if !room.disconnected() {
-                let paused = room.paused();
-                header = header.child(controls.submit(
-                    if paused { "resume" } else { "pause" },
-                    if paused { "Resume" } else { "Pause" },
-                    req(Command::Control(if paused {
-                        Control::Resume
-                    } else {
-                        Control::Pause
-                    })),
-                    current && room.phase != "leaving",
-                ));
-            }
+            header = header.children(controls.primary(state, room, ""));
             let mute_label = if room.muted { "Unmute" } else { "Mute" };
             let mute = Command::Control(Control::Mute(!room.muted));
             let can_mute = current && !room.paused() && room.phase != "leaving";
@@ -1624,7 +1707,11 @@ impl Desktop {
             .when(short, |side| side.gap_1())
             .id("meeting-activity")
             .role(Role::Group)
-            .aria_label("Google Meet activity and participant controls")
+            .aria_label(if room.capture() {
+                "Audio sharing and meeting controls"
+            } else {
+                "Google Meet activity and participant controls"
+            })
             .scene_probe("meeting-room")
             .w(px(self.meeting_width(window)))
             .flex_none()
@@ -1633,7 +1720,14 @@ impl Desktop {
             .border_l_1()
             .border_color(rgb(p.divider))
             .p_3()
-            .child(caption("YCODING AI  /  GOOGLE MEET", p))
+            .child(caption(
+                if room.capture() {
+                    "YCODING  /  AUDIO SHARING"
+                } else {
+                    "YCODING AI  /  GOOGLE MEET"
+                },
+                p,
+            ))
             .child(reading_region(
                 scroll_panel("meeting-details", notices(view, p))
                     .flex_none()
@@ -1642,7 +1736,13 @@ impl Desktop {
                 "Participant status and audio health",
                 p,
             ));
-        if room.phase == "ready" && !room.capture() {
+        let has_evidence = view.has_evidence();
+        let show_offer = !has_evidence
+            || self
+                .meeting
+                .as_ref()
+                .is_some_and(|p| p.tab == Tab::Settings);
+        if room.joinable() && (!room.offered() || show_offer) {
             side = side.child(self.join_panel(window, cx, p));
         } else {
             let latest = view
@@ -1734,14 +1834,16 @@ impl Desktop {
                 } else {
                     p.tertiary_ink
                 };
-                let bar_status = if lost {
-                    "Reconnecting…"
-                } else if paused {
-                    "Paused"
-                } else if view.busy {
+                let bar_status = if view.busy {
                     "Updating…"
                 } else if !current {
                     "Verifying…"
+                } else if room.capture() {
+                    capture_status(room, audio)
+                } else if lost {
+                    "Reconnecting…"
+                } else if paused {
+                    "Paused"
                 } else if room.speaking {
                     "Speaking"
                 } else if audio {
@@ -1751,31 +1853,8 @@ impl Desktop {
                         "joining" => "Joining…",
                         "waiting" => "Waiting for admission",
                         "leaving" => "Stopping…",
-                        "ready" => "Press Start on the capture page",
                         _ => "Waiting for audio…",
                     }
-                };
-                let primary_control = if lost {
-                    controls.submit(
-                        "bar-retry",
-                        "Retry",
-                        req(Command::Control(Control::Retry)),
-                        current && room.phase != "leaving",
-                    )
-                } else if paused {
-                    controls.submit(
-                        "bar-resume",
-                        "Resume",
-                        req(Command::Control(Control::Resume)),
-                        current && room.phase != "leaving",
-                    )
-                } else {
-                    controls.submit(
-                        "bar-pause",
-                        "Pause",
-                        req(Command::Control(Control::Pause)),
-                        current && room.phase != "leaving",
-                    )
                 };
                 let seconds = panel.clock.elapsed(Instant::now()).as_secs();
                 let time = format!("{:02}:{:02}", seconds / 60, seconds % 60);
@@ -1822,7 +1901,7 @@ impl Desktop {
                             row()
                                 .flex_nowrap()
                                 .gap(px(6.))
-                                .child(primary_control)
+                                .children(controls.primary(&state, room, "bar-"))
                                 .child(
                                     controls
                                         .submit(
@@ -1993,7 +2072,7 @@ impl Desktop {
                 Tab::Settings => side.child(settings_panel(
                     &prefs,
                     pref_notice.as_deref(),
-                    view.room.as_ref(),
+                    &state,
                     &self.sender,
                     p,
                 )),
@@ -2083,7 +2162,7 @@ impl Desktop {
         let (prefs, pref_notice) =
             load_cached_preferences(&meeting_preferences_path(&self.layout_path));
         let readiness = if ready {
-            "Send a Google Meet link in chat to start a meeting.".to_owned()
+            String::new()
         } else {
             self.meeting_setup_issue().to_owned()
         };
@@ -2265,29 +2344,51 @@ impl Desktop {
         let current = view.current(self.state.connection.revision());
         let url = self.field_text("meeting-url");
         let valid = meet_url(&url).is_some();
-        let (prefs, pref_notice) =
+        let (mut prefs, pref_notice) =
             load_cached_preferences(&meeting_preferences_path(&self.layout_path));
+        let offer = view.room.as_ref().filter(|room| room.offered());
+        if let Some(choice) = offer.and_then(Room::capture_choice) {
+            prefs.source = choice.source;
+            prefs.include_mic = choice.include_mic;
+        }
         let body = column()
             .gap_2()
+            .when_some(offer, |body, room| {
+                body.when(view.has_evidence(), |body| {
+                    body.child(controls.button(
+                        "offer-transcript",
+                        "Back to transcript",
+                        Action::Transcript,
+                        true,
+                        None,
+                    ))
+                })
+                .child(controls.capture_options(&self.state, room))
+                .child(idle::meeting_words(
+                    "Joining Google Meet replaces this sharing request.".into(),
+                ))
+            })
             .child(input)
             .when(!valid && !url.is_empty(), |b| {
                 b.child("Enter a Google Meet link or a code like abc-defg-hij.")
             })
             .child(caption("PARTICIPATION", p))
             .child(controls.participation(panel, current))
-            .child(caption(
-                format!(
-                    "Next meeting defaults: {} · {} · {}",
-                    prefs.source.label(),
-                    if prefs.include_mic {
-                        "Mic on"
-                    } else {
-                        "Mic off"
-                    },
-                    prefs.language.label()
-                ),
-                p,
-            ))
+            .when(offer.is_none(), |body| {
+                body.child(caption(
+                    format!(
+                        "Next meeting defaults: {} · {} · {}",
+                        prefs.source.label(),
+                        if prefs.include_mic {
+                            "Mic on"
+                        } else {
+                            "Mic off"
+                        },
+                        prefs.language.label()
+                    ),
+                    p,
+                ))
+            })
             .when_some(pref_notice, |b, notice| b.child(caption(notice, p)))
             .child("YCoding AI joins as a visible participant.")
             .child(controls.join(&self.state, panel, url, None, current, Some(&prefs)));
@@ -2468,15 +2569,38 @@ fn notices(view: &View, p: ShellPalette) -> Div {
         }
     }
     if let Some(room) = &view.room {
-        if let Some(reason) = &room.reason {
-            body = body.child(reason.clone());
+        if room.capture() && !room.terminal() {
+            let detail = match room.capture_state {
+                Some(CaptureState::Pending) => {
+                    "Confirm sharing on the runtime computer. No audio yet."
+                }
+                Some(CaptureState::Denied) => {
+                    "Sharing was cancelled or denied. Retry to request consent again."
+                }
+                Some(CaptureState::Unavailable) => {
+                    "No audio source available. Check access or switch sources."
+                }
+                Some(CaptureState::Silent) => "No sound detected. Check the selected audio source.",
+                Some(CaptureState::Lost) => {
+                    "Audio gap · earlier entries preserved. Retry to share again."
+                }
+                _ => "",
+            };
+            if !detail.is_empty() {
+                body = body.child(idle::meeting_words(detail.into()));
+            }
+        }
+        if let Some(reason) = &room.reason
+            && room.capture_state.is_none()
+        {
+            body = body.child(idle::meeting_words(reason.clone()));
         }
         let mode = Participation::ALL
             .into_iter()
             .find(|m| m.wire() == room.mode)
             .map_or("Unknown mode", Participation::label);
         let mut health = vec![mode.to_owned(), room.capture_label()];
-        if room.disconnected() {
+        if room.disconnected() && room.capture_state != Some(CaptureState::Lost) {
             health.push("Audio gap · earlier entries preserved".to_owned());
         }
         if let Some(ms) = room.latency_ms {
@@ -2485,7 +2609,7 @@ fn notices(view: &View, p: ShellPalette) -> Div {
         if room.dropped_audio_ms > 0 {
             health.push(format!("Gap {} ms", room.dropped_audio_ms));
         }
-        body = body.child(caption(health.join(" · "), p));
+        body = body.child(idle::meeting_words(health.join(" · ")));
         let route = [
             room.live_provider.as_deref(),
             room.live_model.as_deref(),
@@ -3317,7 +3441,7 @@ fn meeting_defaults_body(
         );
     } else {
         body = body.child(spoken_caption(
-            "Saved locally in meeting.json and sent with the next meeting join. System audio requires macOS 14.2+; follow latest speech applies live; language applies to Translation view.",
+            "Source and microphone apply to the next meeting. System audio requires macOS 14.2+. Follow latest speech applies live; language applies to Translation.",
             p,
         ));
     }
@@ -3327,19 +3451,23 @@ fn meeting_defaults_body(
 fn settings_panel(
     prefs: &Preferences,
     notice: Option<&str>,
-    room: Option<&Room>,
+    state: &State,
     tx: &Sender<super::Action>,
     p: ShellPalette,
 ) -> Stateful<Div> {
     let mut body = column().gap_3();
-    if let Some(room) = room.filter(|r| r.active()) {
-        body = body.child(caption(
-            format!(
-                "Current source: {}. Defaults apply to the next meeting.",
-                room.capture_label()
-            ),
-            p,
-        ));
+    if let Some(room) = state.meeting.room.as_ref().filter(|r| r.active()) {
+        if room.capture() && room.capture_choice().is_some() {
+            body = body.child(Controls { tx, palette: p }.capture_options(state, room));
+        } else {
+            body = body.child(caption(
+                format!(
+                    "Current source: {}. Defaults apply to the next meeting.",
+                    room.capture_label()
+                ),
+                p,
+            ));
+        }
     }
     body = body.child(meeting_defaults_body(prefs, notice, tx, p, true));
     scroll_panel("meeting-settings-scroll", body)
@@ -3889,6 +4017,33 @@ mod tests {
     }
 
     #[test]
+    fn start_recording_ignores_a_closed_meet_link_and_keeps_the_selected_host_source() {
+        let mut panel = Panel::new(Some("/synthetic".into()));
+        let prefs = Preferences {
+            source: SourceKind::MeetTab,
+            include_mic: true,
+            ..Default::default()
+        };
+        let link = "abc-defg-hij";
+        panel.link_editor_open = true;
+        assert!(panel.start_recording("invalid", &prefs).is_err());
+        assert!(matches!(
+            panel.start_recording(link, &prefs),
+            Ok(Command::Start(_, Some(join))) if join.url == "https://meet.google.com/abc-defg-hij"
+        ));
+        panel.link_editor_open = false;
+        for hidden in [link, "invalid"] {
+            assert!(matches!(
+                panel.start_recording(hidden, &prefs),
+                Ok(Command::StartCapture(CaptureChoice {
+                    source: SourceKind::MeetTab,
+                    include_mic: true,
+                }))
+            ));
+        }
+    }
+
+    #[test]
     fn a_chosen_meeting_page_stays_when_an_ended_meeting_loads() {
         for (open, shown) in [
             (Screen::Translation, Screen::Translation),
@@ -4016,6 +4171,135 @@ mod tests {
                 Language::Thai
             )))
         ));
+    }
+
+    #[test]
+    fn meeting_host_consent_states_offer_only_meaningful_actions() {
+        for (state, phase, label, action) in [
+            (
+                CaptureState::Pending,
+                "ready",
+                "Awaiting host consent",
+                Some("Open consent"),
+            ),
+            (
+                CaptureState::Denied,
+                "ready",
+                "Sharing declined",
+                Some("Retry"),
+            ),
+            (
+                CaptureState::Unavailable,
+                "ready",
+                "Audio unavailable",
+                Some("Retry"),
+            ),
+            (
+                CaptureState::Silent,
+                "listening",
+                "Waiting for audio",
+                Some("Pause"),
+            ),
+            (
+                CaptureState::Flowing,
+                "listening",
+                "Live · listening",
+                Some("Pause"),
+            ),
+            (CaptureState::Paused, "listening", "Paused", Some("Resume")),
+            (
+                CaptureState::Lost,
+                "reconnecting",
+                "Audio disconnected",
+                Some("Retry"),
+            ),
+        ] {
+            let room = Room {
+                meeting_id: Some("consent".into()),
+                phase: phase.into(),
+                mode: "listen".into(),
+                capture_state: Some(state),
+                source: Some("meet-tab".into()),
+                include_mic: Some(false),
+                ..Default::default()
+            };
+            assert_eq!(capture_status(&room, room.has_audio(None, None)), label);
+            assert_eq!(primary_action(&room).map(|(_, label, _)| label), action);
+        }
+    }
+
+    #[gpui::test]
+    fn meeting_capture_source_and_microphone_actions_are_bound_to_the_current_room(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Sources(Sender<super::super::Action>, State);
+        impl Render for Sources {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = presentation::shell_palette("dark", true);
+                gpui_view::begin_frame(palette, false);
+                let controls = Controls {
+                    tx: &self.0,
+                    palette,
+                };
+                let room = self.1.meeting.room.as_ref().unwrap();
+                column()
+                    .children(controls.primary(&self.1, room, ""))
+                    .child(controls.capture_options(&self.1, room))
+            }
+        }
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 5,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.meeting.connection = Some(5);
+        state.meeting.directory = "/synthetic".into();
+        state.meeting.room = Some(Room {
+            meeting_id: Some("room-42".into()),
+            session_id: Some("ses_active".into()),
+            mode: "listen".into(),
+            phase: "ready".into(),
+            source: Some("meet-tab".into()),
+            include_mic: Some(false),
+            capture_state: Some(CaptureState::Pending),
+            ..Default::default()
+        });
+        let (tx, rx) = async_channel::unbounded();
+        let (scene, cx) = cx.add_window_view(move |_, _| Sources(tx, state));
+        cx.run_until_parked();
+        assert!(rx.is_empty());
+        for (id, source, mic) in [
+            ("meeting-consent", SourceKind::MeetTab, false),
+            ("meeting-switch-source", SourceKind::SystemAudio, false),
+            ("meeting-switch-mic", SourceKind::MeetTab, true),
+        ] {
+            let button = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            let Ok(super::super::Action::Meeting(Action::Submit(req))) = rx.try_recv() else {
+                panic!("one host offer expected")
+            };
+            assert_eq!(req.revision, 5);
+            assert_eq!(req.id.as_deref(), Some("room-42"));
+            assert!(
+                matches!(req.command, Command::Control(Control::Capture(choice)) if choice.source==source && choice.include_mic==mic)
+            );
+            assert!(rx.is_empty());
+        }
+        scene.update(cx, |scene, cx| {
+            scene.1.meeting.connection = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for id in [
+            "meeting-consent",
+            "meeting-switch-source",
+            "meeting-switch-mic",
+        ] {
+            let button = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            assert!(rx.is_empty());
+        }
     }
 
     #[gpui::test]
@@ -4568,7 +4852,7 @@ mod tests {
                     screen: self.screen,
                     prefs: &prefs,
                     pref_notice: None,
-                    readiness: "Send a Google Meet link in chat to start a meeting.",
+                    readiness: "",
                     recents: &recents,
                     selected_recent: Some(&recents[0]),
                     recent_notes: Some(&recent_notes),
@@ -4649,6 +4933,27 @@ mod tests {
                 "home must not expose {forbidden}"
             );
         }
+        let tab = cx.debug_bounds("meeting-pick-tab").unwrap();
+        cx.simulate_click(tab.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::super::Action::Meeting(Action::Source(
+                SourceKind::MeetTab
+            )))
+        ));
+        view.update(cx, |scene, cx| {
+            scene.source_picker_open = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(rx.is_empty());
+        let start = cx.debug_bounds("meeting-home-start").unwrap();
+        cx.simulate_click(start.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::super::Action::Meeting(Action::StartRecording))
+        ));
+        assert!(rx.is_empty());
         let mic = cx.debug_bounds("meeting-home-mic").unwrap();
         cx.simulate_click(mic.center(), gpui::Modifiers::none());
         assert!(matches!(

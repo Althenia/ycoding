@@ -36,7 +36,7 @@ import type { AuthRejection, AuthService } from "./auth/service"
 import { browserSessionTtlMs, oauthTransactionTtlMs } from "./auth/service"
 import type { GoogleEndpoints } from "./auth/google"
 import { isIdentityAllowed } from "./auth/allowlist"
-import { base64UrlDecode } from "./auth/crypto"
+import { base64UrlDecode, sha256Hex } from "./auth/crypto"
 import { authorizationUrl, exchangeCode, verifyIdToken } from "./auth/google"
 import { createJwksCache, type JwksCache } from "./auth/jwks"
 import { maxInviteTtlSeconds, type createInviteService } from "./invite/service"
@@ -232,6 +232,17 @@ export function createRouter(deps: RouterDeps) {
     if (url.pathname === "/api/devices/refresh") {
       if (request.method !== "POST") return methodNotAllowed()
       return refreshDeviceCredentials(deps, request, rateLimit)
+    }
+    const ownership = /^\/api\/devices\/([A-Za-z0-9_-]{1,64})\/ownership$/.exec(url.pathname)
+    if (ownership) {
+      if (request.method !== "GET") return methodNotAllowed("GET")
+      const token = readCookie(request.headers.get("cookie"), sessionCookieName)
+      if (!token) return apiError(401, "unauthorized", "Browser session is not authenticated")
+      const access = await deps.service.authorizeClientCommand(await sha256Hex(token), ownership[1] ?? "")
+      if (access.ok) return withSecurityHeaders(new Response(null, { status: 204, headers: { "cache-control": "no-store" } }))
+      if (access.reason === "not_owner" || access.reason === "unknown_device" || access.reason === "revoked_device")
+        return apiError(404, "not_found", "Device is not available")
+      return apiError(401, "unauthorized", "Browser session is not authenticated")
     }
     const alias = /^\/api\/devices\/([A-Za-z0-9_-]{1,64})\/alias$/.exec(url.pathname)
     if (alias) {
@@ -1025,6 +1036,6 @@ function isRelayPath(pathname: string): boolean {
   )
 }
 
-function methodNotAllowed(): Response {
-  return new Response("Method not allowed", { status: 405, headers: { allow: "GET, POST", "cache-control": "no-store" } })
+function methodNotAllowed(allow = "GET, POST"): Response {
+  return new Response("Method not allowed", { status: 405, headers: { allow, "cache-control": "no-store" } })
 }

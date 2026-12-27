@@ -873,7 +873,16 @@ pub(crate) async fn refresh_provider_catalog(
     client: &ycoding_client::Client,
     location: &ycoding_client::Location,
 ) -> std::io::Result<ProviderCatalog> {
+    catalog_reads(client, location, &crate::wire::Recovery::default()).await
+}
+
+pub(crate) async fn catalog_reads(
+    client: &ycoding_client::Client,
+    location: &ycoding_client::Location,
+    recovery: &crate::wire::Recovery,
+) -> std::io::Result<ProviderCatalog> {
     let read = |operation| async move {
+        recovery.wait().await;
         let result = compio::time::timeout(
             CATALOG_TIMEOUT,
             client.call(
@@ -900,6 +909,7 @@ pub(crate) async fn refresh_provider_catalog(
         if !client.has_matching_contract() {
             return Ok(Vec::new());
         }
+        recovery.wait().await;
         call_profile_limits(client.call(
             "model.profileLimits",
             ycoding_client::Scope::Location(location.clone()),

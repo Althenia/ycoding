@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
-import { fillWindow, transportFixture } from "../../web/test/wire-peer"
-import { WireLimit } from "../src/remote/index"
+import { fillWindow, fixtureSourceEpoch, transportFixture } from "../../web/test/wire-peer"
+import { createRelayConnection, PeerRole, ReservationBudget, WireLimit } from "../src/remote/index"
 
 const model = { model: { providerID: "fixture", id: "small", variant: "high" } }
 const intent = [
@@ -330,6 +330,46 @@ test("a queued edit occupies an intent slot once and a lost acknowledgement neve
     expect(f.sockets.flatMap((s) => s.requests().filter((r) => r.operation !== "session.list").map((r) => r.operation)))
       .toEqual(["session.pending.edit"])
   } finally { f.transport.close() }
+})
+
+test("unsupported Remote capture never becomes a plain start and ordinary join stays usable", async () => {
+  const older = () => createRelayConnection(
+    PeerRole.REMOTE_CLIENT, crypto.randomUUID(), fixtureSourceEpoch, 0, new ReservationBudget(32 * 1024 * 1024),
+    () => "b".repeat(64),
+  )
+  const workspaceID = "wsp_meeting"
+  const choice = { capture_source: "meet-tab", include_mic: false }
+  const room = {
+    meeting_id: "room", session_id: "private", phase: "ready", mode: "listen", muted: false,
+    speaking_enabled: false, speaking: false, revision: 1, dropped_audio_ms: 0,
+  }
+  for (const mismatch of [true, false]) {
+    const f = transportFixture(mismatch ? { peerConnection: older } : {})
+    const socket = f.sockets[0]!
+    try {
+      expect(f.transport.hasMatchingContract()).toBe(!mismatch)
+      for (const [operation, input] of [
+        ["meeting.start", { request_id: "offer", ...choice }],
+        ["meeting.control", { request_id: "switch", meeting_id: "room", action: "capture", ...choice, capture_source: "system-audio" }],
+        ["meeting.start", { request_id: "plain" }],
+        ["meeting.join", { request_id: "join", meeting_id: "room", meet: "abc-defg-hij", speaking_enabled: false, include_mic: false }],
+      ] as const) {
+        const before = socket.dispatches.length
+        const request = f.transport.request(operation, { workspaceID, input })
+        const offer = "capture_source" in input
+        if (mismatch && offer) {
+          expect(socket.dispatches).toHaveLength(before)
+          expect(await request).toMatchObject({ status: "failed", error: { code: "invalid_message" } })
+          continue
+        }
+        expect(socket.dispatches).toHaveLength(before + 1)
+        expect(socket.requests().at(-1)).toMatchObject({ operation, workspaceID, input })
+        const value = offer ? { ...room, capture_state: "pending", source: input.capture_source, include_mic: false } : room
+        socket.result(socket.dispatches.at(-1)!, value)
+        expect(await request).toEqual({ status: "ok", value })
+      }
+    } finally { f.transport.close() }
+  }
 })
 
 test("workspace capability opt-in preserves route choices with and without a revision", async () => {

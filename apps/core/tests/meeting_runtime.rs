@@ -1867,7 +1867,7 @@ async fn native_start_message_reports_typed_failures_and_opens_no_tap_until_arme
             ("Unable to create CoreAudio tap aggregate device (OSStatus 7)", "native_failed"),
         ] {
             let result = runtime
-                .capture_with(start_native("native-1"), || {
+                .capture_with(start_native("native-1"), move || {
                     Err::<ScriptedTap, _>(failure.into())
                 })
                 .await
@@ -2037,9 +2037,21 @@ async fn stop_sharing_keeps_the_meeting_and_retry_continues_it_with_its_transcri
         let fixture = fixture(talking()).await;
         let runtime = &fixture.runtime;
         let id = armed(runtime).await;
+        let evidence = || {
+            runtime
+                .capture_meeting(Some(&id))
+                .unwrap()
+                .unwrap()
+                .capture_state
+                .map(|state| state.as_str())
+        };
+        assert_eq!(evidence(), None);
         runtime.capture(start()).await.unwrap();
+        assert_eq!(evidence(), Some("silent"));
         spoken(&fixture, 0).await;
+        assert_eq!(evidence(), Some("flowing"));
         ended(runtime, "track_ended").await;
+        assert_eq!(evidence(), Some("lost"));
         assert_eq!(phase(runtime), Some((id.clone(), Phase::Reconnecting)));
         assert!(!segments(&fixture, &id).is_empty());
         ended(runtime, "delivery_unknown").await;
@@ -2064,6 +2076,11 @@ async fn stop_sharing_keeps_the_meeting_and_retry_continues_it_with_its_transcri
             json!({ "accepted": true })
         );
         assert_eq!(phase(runtime), Some((id.clone(), Phase::Listening)));
+        assert_eq!(
+            evidence(),
+            Some("silent"),
+            "previous transcript is not live audio"
+        );
         assert_eq!(
             runtime.capture(audio(0, 2000.0)).await.unwrap(),
             json!({ "accepted": true, "duplicate": false })
@@ -2091,6 +2108,7 @@ async fn paused_capture_meeting_transcribes_nothing_until_resumed() {
         let paused = runtime.pause_capture(&id, true).await.unwrap();
         assert!(paused.paused);
         assert_eq!(paused.phase, Phase::Listening);
+        assert_eq!(paused.capture_state.unwrap().as_str(), "paused");
         assert!(paused.revision >= before);
         spoken(&fixture, 0).await;
         spoken(&fixture, 1).await;
@@ -2166,6 +2184,380 @@ async fn only_the_newest_capture_meeting_runs_and_deleting_it_revives_none() {
             .unwrap();
         assert_eq!(phase(runtime), None);
         runtime.close().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn linkless_capture_binds_host_consent_and_live_evidence_to_one_room_and_source() {
+    use ycoding_core::meeting::participant::{
+        CaptureChoice, CaptureSource, Control, Coordinator, Join, Overrides, Start,
+    };
+    use ycoding_core::resources::credential;
+    use ycoding_core::ycoding_schema::{meeting::Mode, session};
+    use ycoding_core::ycoding_store::{Catalog, Metadata, Options, Store, resources};
+    bounded(async {
+        let fixture = fixture(script(|call| async move {
+            Ok(said(
+                call.chunk.start_ms,
+                call.chunk.start_ms + 800.0,
+                "Host speech",
+            ))
+        }))
+        .await;
+        let runtime = &fixture.runtime;
+        let keys = Store::disposable(
+            Options::core(),
+            Catalog::new(1, resources::TABLES),
+            Metadata::new([3; 16], 1),
+        )
+        .unwrap();
+        let owner = Coordinator::new(
+            runtime.clone(),
+            fixture.directory.clone(),
+            credential::Service::new(keys.client()),
+        )
+        .await;
+        let choice = CaptureChoice {
+            source: CaptureSource::MeetTab,
+            include_mic: false,
+        };
+        let private = session::Id::new("ses_host_private").unwrap();
+        let request = || Start {
+            request_id: "blank-link".into(),
+            title: "Planning".into(),
+            session_id: private.clone(),
+            engineering_model: None,
+            live: Overrides::default(),
+            capture: Some(choice),
+        };
+        let room = owner
+            .start(request(), async { Ok(private.clone()) })
+            .await
+            .unwrap();
+        let id = &room.meeting_id;
+        let read = || owner.snapshot(Some(id)).unwrap().unwrap();
+        let status = || read().capture_state.unwrap().as_str();
+        let offer = || {
+            runtime.host_offer().unwrap()["captureID"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let confirm = |capture_id: &str, microphone| CaptureMessage::Confirm {
+            capture_id: capture_id.into(),
+            source: CaptureSource::MeetTab,
+            microphone,
+        };
+        let frame = |nonce: &str, sequence: u64, level: f32| CaptureMessage::Audio {
+            capture_id: nonce.into(),
+            source: AudioSource::Remote,
+            sequence,
+            start_ms: sequence as f64 * 1000.0,
+            sample_rate: 16000,
+            samples: vec![level; 16000],
+        };
+        assert_eq!(room.phase, Phase::Ready);
+        assert_eq!(room.source, Some(choice.source));
+        assert_eq!(room.include_mic, Some(false));
+        assert_eq!(status(), "pending");
+        let first = offer();
+        let mut shown = 0;
+        for _ in 0..2 {
+            runtime
+                .present_capture(id, "blank-link", async |key| {
+                    assert_eq!(key.len(), 64);
+                    shown += 1;
+                    true
+                })
+                .await;
+        }
+        assert_eq!(shown, 1);
+        let repeated = owner
+            .start(request(), async { panic!("duplicate Session") })
+            .await
+            .unwrap();
+        assert_eq!(repeated.meeting_id, *id);
+        assert_eq!(offer(), first);
+        assert_eq!(fixture.initializations.load(Ordering::SeqCst), 0);
+        assert_eq!(meeting(&fixture, id)["sessionID"], "analysis-session");
+        assert_eq!(
+            meeting(&fixture, id)["engineeringSessionID"],
+            "ses_host_private"
+        );
+        assert!(!runtime.status(None).unwrap().to_string().contains(&first));
+        assert!(runtime.capture(start()).await.is_err());
+        assert_eq!(
+            runtime.capture(confirm(&first, true)).await.unwrap()["stop"],
+            true
+        );
+        assert_eq!(
+            runtime.capture(frame(&first, 0, 0.5)).await.unwrap()["stop"],
+            true
+        );
+        assert_eq!(status(), "pending");
+        runtime
+            .capture(CaptureMessage::Decline {
+                capture_id: first.clone(),
+                unavailable: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(status(), "denied");
+        assert_eq!(read().phase, Phase::Ready);
+        assert!(runtime.host_offer().is_none());
+        assert_eq!(
+            runtime.capture(confirm(&first, false)).await.unwrap()["stop"],
+            true
+        );
+        owner.control(id, "retry", Control::Retry).await.unwrap();
+        let second = offer();
+        assert_ne!(second, first);
+        owner.control(id, "retry", Control::Retry).await.unwrap();
+        assert_eq!(offer(), second);
+        runtime
+            .capture(CaptureMessage::Decline {
+                capture_id: second.clone(),
+                unavailable: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(status(), "unavailable");
+        owner
+            .control(id, "no-browser", Control::Retry)
+            .await
+            .unwrap();
+        let no_browser = offer();
+        runtime
+            .present_capture(id, "no-browser", async |_| false)
+            .await;
+        assert_eq!(status(), "unavailable");
+        assert_eq!(
+            runtime.capture(confirm(&no_browser, false)).await.unwrap()["stop"],
+            true
+        );
+        owner.control(id, "another", Control::Retry).await.unwrap();
+        let live = offer();
+        assert_eq!(
+            runtime.capture(confirm(&live, false)).await.unwrap()["accepted"],
+            true
+        );
+        assert_eq!(read().phase, Phase::Listening);
+        assert_eq!(status(), "silent");
+        assert!(runtime.control(json!({"action":"start"})).await.is_err());
+        assert!(runtime.host_offer().is_none());
+        assert_eq!(
+            runtime.capture(frame(&live, 0, 0.0)).await.unwrap()["accepted"],
+            true
+        );
+        assert_eq!(status(), "silent");
+        assert_eq!(
+            runtime.capture(frame(&live, 1, 0.2)).await.unwrap()["accepted"],
+            true
+        );
+        assert_eq!(status(), "flowing");
+        ycoding_core::exec::sleep(Duration::from_millis(2050)).await;
+        assert_eq!(
+            runtime.capture(frame(&live, 1, 0.2)).await.unwrap()["duplicate"],
+            true
+        );
+        assert_eq!(
+            runtime
+                .capture(CaptureMessage::Heartbeat {
+                    capture_id: live.clone()
+                })
+                .await
+                .unwrap()["accepted"],
+            true
+        );
+        assert_eq!(
+            status(),
+            "silent",
+            "neither a replay nor a heartbeat establishes fresh audio"
+        );
+        let joined = owner
+            .join(
+                id,
+                "active-join",
+                Join {
+                    meet: "abc-defg-hij".into(),
+                    mode: Mode::Listen,
+                    speaking_enabled: false,
+                    source: None,
+                    include_mic: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            joined,
+            Err(ycoding_core::meeting::participant::Error::Conflict(_))
+        ));
+        owner.control(id, "pause", Control::Pause).await.unwrap();
+        assert_eq!(status(), "paused");
+        runtime.capture(frame(&live, 2, 0.2)).await.unwrap();
+        assert_eq!(status(), "paused");
+        owner.control(id, "resume", Control::Resume).await.unwrap();
+        assert_eq!(status(), "silent");
+        runtime.capture(frame(&live, 3, 0.2)).await.unwrap();
+        assert_eq!(status(), "flowing");
+        let changed = CaptureChoice {
+            include_mic: true,
+            ..choice
+        };
+        let switched = owner
+            .control(id, "switch", Control::Capture(changed))
+            .await
+            .unwrap();
+        assert_eq!(switched.session_id, private);
+        assert_eq!(switched.include_mic, Some(true));
+        assert_eq!(status(), "pending");
+        let next = offer();
+        assert_ne!(next, live);
+        for stale in [
+            frame(&live, 4, 0.5),
+            confirm(&live, false),
+            CaptureMessage::Stop {
+                capture_id: live.clone(),
+                reason: "user".into(),
+            },
+        ] {
+            assert_eq!(runtime.capture(stale).await.unwrap()["stop"], true);
+        }
+        assert_eq!(offer(), next);
+        assert_eq!(
+            runtime.capture(confirm(&next, true)).await.unwrap()["accepted"],
+            true
+        );
+        assert_eq!(status(), "silent");
+        runtime
+            .capture(CaptureMessage::Audio {
+                capture_id: next.clone(),
+                source: AudioSource::Microphone,
+                sequence: 0,
+                start_ms: 0.0,
+                sample_rate: 16000,
+                samples: vec![0.5; 800],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            status(),
+            "silent",
+            "microphone alone cannot prove audio from the chosen source"
+        );
+        runtime.capture(frame(&next, 0, 0.2)).await.unwrap();
+        assert_eq!(status(), "flowing");
+        let page_deadline = Instant::now() + HEARTBEAT_TIMEOUT;
+        owner
+            .control(id, "remote-pause", Control::Pause)
+            .await
+            .unwrap();
+        owner
+            .control(id, "remote-resume", Control::Resume)
+            .await
+            .unwrap();
+        runtime.expire_capture(page_deadline).await.unwrap();
+        assert_eq!(
+            status(),
+            "lost",
+            "a client control cannot extend host consent"
+        );
+        assert_eq!(read().phase, Phase::Reconnecting);
+        for action in ["stop", "retry", "delete"] {
+            assert!(
+                runtime
+                    .control(json!({"action":action, "meetingID":id}))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(status(), "lost");
+        assert_eq!(
+            runtime.capture(confirm(&next, true)).await.unwrap()["stop"],
+            true
+        );
+        let fresh = owner.control(id, "recover", Control::Retry).await.unwrap();
+        assert_eq!(fresh.meeting_id, *id);
+        assert_eq!(fresh.source, Some(choice.source));
+        assert_eq!(fresh.include_mic, Some(true));
+        let recovered = offer();
+        assert_ne!(recovered, next);
+        let native = CaptureChoice {
+            source: CaptureSource::SystemAudio,
+            include_mic: true,
+        };
+        owner
+            .control(id, "native", Control::Capture(native))
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.capture(confirm(&recovered, true)).await.unwrap()["stop"],
+            true
+        );
+        if cfg!(target_os = "macos") {
+            let declined = offer();
+            let answer = |capture_id: String| CaptureMessage::Confirm {
+                capture_id,
+                source: CaptureSource::SystemAudio,
+                microphone: true,
+            };
+            let denied = runtime
+                .capture_with(answer(declined.clone()), || {
+                    Err::<ScriptedTap, _>("System audio capture could not start: denied".into())
+                })
+                .await
+                .unwrap();
+            assert_eq!(denied["reason"], "native_permission_denied");
+            assert_eq!(status(), "denied");
+            owner
+                .control(id, "native-retry", Control::Retry)
+                .await
+                .unwrap();
+            let accepted = offer();
+            assert_ne!(accepted, declined);
+            let released = Arc::new(AtomicBool::new(false));
+            let tap = ScriptedTap::finite(800, released.clone());
+            assert_eq!(
+                runtime
+                    .capture_with(answer(accepted.clone()), move || Ok(tap))
+                    .await
+                    .unwrap()["accepted"],
+                true
+            );
+            assert_eq!(status(), "silent");
+            assert!(runtime.capture(frame(&accepted, 0, 0.8)).await.is_err());
+            assert_eq!(status(), "silent");
+            owner
+                .control(id, "back-to-tab", Control::Capture(choice))
+                .await
+                .unwrap();
+            assert!(released.load(Ordering::SeqCst));
+        } else {
+            assert_eq!(status(), "unavailable");
+            owner
+                .control(id, "back-to-tab", Control::Capture(choice))
+                .await
+                .unwrap();
+        }
+        let last = offer();
+        assert_ne!(last, next);
+        assert_eq!(status(), "pending");
+        let stopped = owner.control(id, "leave", Control::Leave).await.unwrap();
+        assert_eq!(stopped.phase, Phase::Left);
+        assert_eq!(stopped.capture_state, None);
+        assert!(runtime.host_offer().is_none());
+        assert_eq!(
+            runtime.capture(confirm(&last, true)).await.unwrap()["stop"],
+            true
+        );
+        assert_eq!(meeting(&fixture, id)["status"], "stopped");
+        assert_eq!(meeting(&fixture, id)["sessionID"], "analysis-session");
+        assert!(!owner.evidence(id).await.unwrap().segments.is_empty());
+        assert_eq!(fixture.database.list_meetings("", 10).unwrap().len(), 1);
+        owner.shutdown().await.unwrap();
+        runtime.close().await.unwrap();
+        drop(owner);
+        keys.shutdown().unwrap();
     })
     .await;
 }

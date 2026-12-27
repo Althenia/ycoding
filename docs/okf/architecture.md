@@ -32,7 +32,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-26T09:58:08Z'
+  at: '2026-12-26T11:46:01Z'
 verified: []
 ---
 
@@ -106,7 +106,7 @@ Compaction and the provider prompt cache are neither memory nor Recall.[^arch-do
 
 ## Execution Ownership and Routes
 
-The optional Meeting coordinator separates a public, tool-free voice channel, a deny-all analysis Session and the owner’s Location-bound engineering Session. The relay forwards requests for advertised workspaces, not arbitrary directories.[^arch-doc]
+The optional Meeting coordinator separates a public, tool-free voice channel, a deny-all analysis Session and the owner’s Location-bound engineering Session. The relay forwards requests for advertised workspaces, not arbitrary directories. Remote can request a capture offer for the same meeting, but consent, audio and private page credentials stay off the Meeting control connection.[^arch-doc]
 
 A YCoding Session is `bound` to a Location with its agent's full tool set, and a managed child is a bound Session with a `parentID`, or it is `standalone` on a reduced runner with only `question`, `todowrite`, `goal` and `task_complete`, which `session.create` refuses to create.[^arch-doc]
 [Provider Integration and Cache](./provider-integration.md) states which side performs inference and runs tools on each provider route, and [Durable Background Subagents](./subagents.md) states ownership of child Sessions and Projects.[^arch-doc]

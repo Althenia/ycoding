@@ -661,9 +661,78 @@ pub struct StreamInput<'a> {
     pub require_stop: bool,
     pub attribution: crate::session::usage_attribution::Attribution,
 }
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReportedUsage {
+    amounts: [Option<f64>; 5],
+    incomplete: bool,
+}
+
+impl ReportedUsage {
+    fn observe(&mut self, usage: Option<&ycoding_ai::llm::Usage>) {
+        let Some(usage) = usage else {
+            self.incomplete = true;
+            return;
+        };
+        let reasoning = usage.reasoning_tokens.or_else(|| {
+            (usage.output_tokens.is_some()
+                && usage.output_may_include_unreported_reasoning != Some(true))
+            .then_some(0.0)
+        });
+        self.add(Self {
+            amounts: [
+                usage.non_cached_input_tokens,
+                usage.output_tokens.map(|_| usage.visible_output_tokens()),
+                reasoning,
+                usage.cache_read_input_tokens,
+                usage.cache_write_input_tokens,
+            ],
+            incomplete: false,
+        });
+    }
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.incomplete |= other.incomplete;
+        for (amount, value) in self.amounts.iter_mut().zip(other.amounts) {
+            if let Some(value) = value.filter(|n| {
+                n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= 9_007_199_254_740_991.0
+            }) {
+                let sum = amount.unwrap_or_default() + value;
+                if sum <= 9_007_199_254_740_991.0 {
+                    *amount = Some(sum);
+                    continue;
+                }
+            }
+            self.incomplete = true;
+        }
+    }
+
+    pub(crate) fn result(self) -> (Option<JsonValue>, bool) {
+        let [input, output, reasoning, read, write] = self.amounts;
+        let known = self.amounts.iter().any(Option::is_some).then(|| {
+            ObjectEncoder::new()
+                .optional("input", &input)
+                .optional("output", &output)
+                .optional("reasoning", &reasoning)
+                .field(
+                    "cache",
+                    &ObjectEncoder::new()
+                        .optional("read", &read)
+                        .optional("write", &write)
+                        .finish(),
+                )
+                .finish()
+        });
+        (
+            known,
+            !self.incomplete && self.amounts.iter().all(Option::is_some),
+        )
+    }
+}
+
 pub struct Streamed {
     pub text: LosslessString,
     pub tokens: Option<JsonValue>,
+    pub(crate) reported_usage: ReportedUsage,
     pub failed: bool,
     pub finished: bool,
     pub cancelled: bool,
@@ -800,6 +869,7 @@ async fn consume_inner<S: Events>(
     let mut result = Streamed {
         text: "".into(),
         tokens: None,
+        reported_usage: ReportedUsage::default(),
         failed: false,
         finished: false,
         cancelled: false,
@@ -864,6 +934,7 @@ async fn consume_inner<S: Events>(
                     {
                         result.failed = true;
                     }
+                    result.reported_usage.observe(finish.usage.as_ref());
                     let reported = usage::reported(finish.usage.as_ref());
                     settlement.usage_reported =
                         Some(settlement.usage_reported.unwrap_or(true) && reported);

@@ -154,7 +154,10 @@ impl Capabilities {
     }
 
     pub(crate) fn meeting_ready(&self) -> bool {
-        self.meeting_enabled && self.meeting_configured
+        self.meeting_enabled
+            && self.meeting_configured
+            && self.meeting_setup_issue.is_none()
+            && self.error.is_none()
     }
 
     pub(crate) fn voice_ready(&self) -> bool {
@@ -359,6 +362,7 @@ enum Item {
     Leave,
     Refresh,
     Join,
+    Share,
     Source,
     Recent,
     Search,
@@ -609,6 +613,32 @@ impl State {
             && field(&self.room, "live_provider").is_none()
     }
 
+    fn capture_state(&self) -> Option<&str> {
+        field(&self.room, "capture_state")
+    }
+
+    fn capture_status(&self) -> Option<&'static str> {
+        let state = self.capture_state()?;
+        Some(match (self.phase(), state) {
+            _ if !self.fresh => "Checking audio",
+            ("ready", "pending") => "Waiting for local consent",
+            ("ready", "denied") => "Permission denied",
+            ("ready", "unavailable") => "Source unavailable",
+            ("listening", "silent") => "No audio detected",
+            ("listening", "flowing") if self.has_audio() => "Audio flowing",
+            ("listening", "paused") => "Paused",
+            ("reconnecting", "lost") => "Source lost",
+            _ => "Audio not confirmed",
+        })
+    }
+
+    fn retry_capture(&self) -> bool {
+        matches!(
+            self.capture_state(),
+            Some("denied" | "unavailable" | "lost")
+        ) || self.capture() && self.is_disconnected()
+    }
+
     pub(crate) fn home(&self) -> bool {
         self.screen == Screen::Room && self.room["meeting_id"].is_null()
     }
@@ -628,7 +658,8 @@ impl State {
     }
 
     fn polling(&self) -> bool {
-        self.active() || (self.capture() && self.phase() == "ready")
+        self.active()
+            || (self.capture() || self.capture_state().is_some()) && self.phase() == "ready"
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -639,8 +670,9 @@ impl State {
     }
 
     pub(crate) fn paused(&self) -> bool {
-        field(&self.room, "reason")
-            .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("paused"))
+        self.capture_state() == Some("paused")
+            || field(&self.room, "reason")
+                .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("paused"))
     }
 
     pub(crate) fn is_disconnected(&self) -> bool {
@@ -664,7 +696,11 @@ impl State {
         {
             return None;
         }
-        if !self.live() || self.paused() || self.is_disconnected() {
+        if !self.live()
+            || self.paused()
+            || self.is_disconnected()
+            || self.capture_state().is_some_and(|state| state != "flowing")
+        {
             return None;
         }
         field(&self.room, "partial_transcript").filter(|text| !text.trim().is_empty())
@@ -673,6 +709,9 @@ impl State {
     pub(crate) fn has_audio(&self) -> bool {
         if !self.live() || self.paused() || self.is_disconnected() {
             return false;
+        }
+        if let Some(state) = self.capture_state() {
+            return state == "flowing";
         }
         if self.live_partial().is_some() {
             return true;
@@ -712,6 +751,7 @@ impl State {
 
     fn can_speak(&self) -> bool {
         self.live()
+            && self.capture_state().is_none()
             && !self.paused()
             && !self.is_disconnected()
             && self.room["muted"] == false
@@ -762,6 +802,9 @@ impl State {
                 return;
             };
             self.feedback = None;
+            if self.capture_state().is_some() && matches!(op, Op::Control | Op::Join | Op::Leave) {
+                self.fresh = false;
+            }
             body["request_id"] = json!(id);
         }
         body["query"] = json!({});
@@ -773,6 +816,16 @@ impl State {
                 scope: Scope::Location(location.clone()),
                 request: body,
             },
+        );
+    }
+
+    fn offer_audio(&mut self, location: &Location, source: &str, include_mic: bool) {
+        self.request(
+            location,
+            Op::Control,
+            json!({
+                "action":"capture", "capture_source":source, "include_mic":include_mic
+            }),
         );
     }
 
@@ -845,7 +898,7 @@ pub(crate) fn open(app: &mut App) {
     app.meeting.speech.clear();
     app.meeting.fresh = false;
     app.meeting.screen = Screen::Room;
-    if !app.capabilities.loaded {
+    if !app.capabilities.loaded || app.capabilities.error.is_some() {
         app.meeting
             .request(&app.location, Op::Capabilities, json!({}));
     } else {
@@ -857,6 +910,13 @@ fn attached(app: &App) -> bool {
     app.id.is_some() && app.id.as_deref() == field(&app.meeting.room, "session_id")
 }
 
+pub(crate) fn live_audio(app: &App) -> bool {
+    app.online
+        && attached(app)
+        && app.meeting.has_audio()
+        && (app.meeting.capture_state().is_some() || app.meeting.live_partial().is_some())
+}
+
 pub(crate) fn chat_label(app: &App) -> Option<String> {
     if !attached(app) {
         return None;
@@ -866,6 +926,8 @@ pub(crate) fn chat_label(app: &App) -> Option<String> {
         terminal::safe(message)
     } else if !state.fresh {
         "sync pending".into()
+    } else if let Some(status) = state.capture_status() {
+        status.into()
     } else if matches!(state.phase(), "denied" | "failed")
         && let Some(reason) = field(&state.room, "reason")
     {
@@ -1107,6 +1169,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
             value = state.room.clone();
             value["phase"] = json!("left");
             value["reason"] = Value::Null;
+            value["capture_state"] = Value::Null;
             value["muted"] = json!(false);
         }
         if op == Op::Current
@@ -1137,7 +1200,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         let selected = presentation::items(state).get(state.selected).copied();
         let previous_mode = field(&state.room, "mode").map(str::to_owned);
         state.room = value;
-        if matches!(state.phase(), "denied" | "failed" | "left") {
+        if matches!(state.phase(), "denied" | "failed" | "left") || state.retry_capture() {
             state.feedback = None;
         }
         if state.screen == Screen::Room {
@@ -1159,6 +1222,9 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
     }
     if op == Op::Start {
         state.reset_reader();
+        if state.joining.is_none() && state.capture_state().is_none() {
+            state.feedback = Some("Audio sharing was not confirmed by the runtime".into());
+        }
         state.past = None;
         state.last_audio = None;
         state.notes = Value::Null;
@@ -1225,7 +1291,7 @@ fn start_body(model: Option<Value>) -> Value {
 
 fn join_link(app: &mut App) {
     let model = crate::target::model(app);
-    let (source, include_mic) = crate::controls::capture_defaults(app);
+    let (source, include_mic) = audio_choice(app);
     let state = &mut app.meeting;
     let Some(meet) = meet_link(&state.link.text()) else {
         state.feedback = Some("Expected a Google Meet code or canonical HTTPS URL".into());
@@ -1233,6 +1299,10 @@ fn join_link(app: &mut App) {
     };
     if !app.online || !state.fresh {
         state.feedback = Some("Refresh Meetings before using this control".into());
+        return;
+    }
+    if state.active() {
+        state.feedback = Some("Stop the current capture before joining".into());
         return;
     }
     let body = json!({
@@ -1471,8 +1541,12 @@ fn toggle_pause(app: &mut App) {
     let state = &mut app.meeting;
     if !app.online || !state.fresh {
         state.feedback = Some("Refresh Meetings before using this control".into());
+    } else if !state.capture() && state.capture_state() == Some("pending") {
+        state.feedback = Some("Waiting for local consent".into());
+    } else if state.retry_capture() && !state.capture() && !app.capabilities.meeting_ready() {
+        state.feedback = Some(app.capabilities.meeting_issue());
     } else if state.polling() && state.phase() != "leaving" {
-        let action = if state.capture() && state.is_disconnected() {
+        let action = if state.retry_capture() {
             "retry"
         } else if state.paused() {
             "resume"
@@ -1483,19 +1557,53 @@ fn toggle_pause(app: &mut App) {
     }
 }
 
+fn audio_choice(app: &App) -> (&'static str, bool) {
+    let state = &app.meeting;
+    if state.capture_state().is_none() {
+        return crate::controls::capture_defaults(app);
+    }
+    let source = if state.room["source"] == "system-audio" {
+        "system-audio"
+    } else {
+        "meet-tab"
+    };
+    (source, state.room["include_mic"] == true)
+}
+
 fn activate(app: &mut App, item: Item) -> Next {
+    let (source, include_mic) = audio_choice(app);
     match item {
-        Item::Source | Item::Mic => {
-            let (source, include_mic) = crate::controls::capture_defaults(app);
-            let (name, value) = if item == Item::Mic {
-                ("include_mic", json!(!include_mic))
-            } else if source == "meet-tab" {
-                ("source", json!("system-audio"))
-            } else {
-                ("source", json!("meet-tab"))
+        Item::Share | Item::Source | Item::Mic => {
+            let source = match (item, source) {
+                (Item::Source, "meet-tab") => "system-audio",
+                (Item::Source, _) => "meet-tab",
+                _ => source,
             };
-            if let Err(error) = app.settings.update(&["meeting", name], value) {
-                app.meeting.feedback = Some(format!("Could not save: {error}"));
+            let include_mic = if item == Item::Mic {
+                !include_mic
+            } else {
+                include_mic
+            };
+            if app.meeting.capture_state().is_none() {
+                let (name, value) = if item == Item::Mic {
+                    ("include_mic", json!(include_mic))
+                } else {
+                    ("source", json!(source))
+                };
+                if let Err(error) = app.settings.update(&["meeting", name], value) {
+                    app.meeting.feedback = Some(format!("Could not save: {error}"));
+                }
+            } else if !app.online || !app.meeting.fresh {
+                app.meeting.feedback = Some("Refresh Meetings before using this control".into());
+            } else if !app.capabilities.meeting_ready() {
+                app.meeting.feedback = Some(app.capabilities.meeting_issue());
+            } else if !matches!(
+                field(&app.meeting.room, "source"),
+                Some("meet-tab" | "system-audio")
+            ) {
+                app.meeting.feedback = Some("Refresh Meetings to confirm the audio source".into());
+            } else if !app.meeting.capture() {
+                app.meeting.offer_audio(&app.location, source, include_mic);
             }
             return Next::None;
         }
@@ -1517,7 +1625,7 @@ fn activate(app: &mut App, item: Item) -> Next {
     let model = crate::target::model(app);
     let ready_to_start = app.capabilities.meeting_ready();
     let issue = app.capabilities.meeting_issue();
-    let capabilities_loaded = app.capabilities.loaded;
+    let capabilities_loaded = app.capabilities.loaded && app.capabilities.error.is_none();
     let follow = crate::controls::follow_transcript(app);
     let language = crate::controls::transcript_language(app);
     let state = &mut app.meeting;
@@ -1600,7 +1708,18 @@ fn activate(app: &mut App, item: Item) -> Next {
                 state.feedback = Some("Offline · controls unavailable".into());
                 return Next::None;
             }
-            state.request(place, Op::Start, start_body(model));
+            if !state.fresh || state.active() {
+                state.feedback = Some("Refresh Meetings before using this control".into());
+                return Next::None;
+            }
+            if ready {
+                state.offer_audio(place, source, include_mic);
+                return Next::None;
+            }
+            let mut body = start_body(model);
+            body["capture_source"] = json!(source);
+            body["include_mic"] = json!(include_mic);
+            state.request(place, Op::Start, body);
         }
         _ if !app.online || !state.fresh => {
             state.feedback = Some("Refresh Meetings before using this control".into())

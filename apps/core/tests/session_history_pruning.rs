@@ -390,21 +390,22 @@ async fn prepared_usage_invalidates_when_admission_receipts_are_backfilled() {
     let _reports = report_support::start(client.clone());
     let views = usage_view::Service::new(sessions.clone(), None);
     prepared_support::publish(&client, &views);
-    assert!(views.read_prepared(&[]).unwrap().is_some());
+    let revision = views.read_prepared(&[]).unwrap().unwrap().revision;
+    let handle = client.analytics().unwrap();
     let attribution = || {
-        client
-            .analytics()
-            .unwrap()
+        handle
             .usage_data()
             .unwrap()
-            .map(|data| {
-                data.hints
-                    .values()
-                    .find(|hint| hint.input.input_id.as_lossless().as_str() == Some(input.as_str()))
-                    .and_then(|hint| hint.resolved.clone())
-            })
+            .unwrap()
+            .hints
+            .values()
+            .find(|hint| hint.input.input_id.as_lossless().as_str() == Some(input.as_str()))
+            .unwrap()
+            .resolved
+            .clone()
     };
-    assert_eq!(attribution(), Some(None));
+    assert!(!handle.usage_outdated().unwrap());
+    assert_eq!(attribution(), None);
     let source_versions = client
         .snapshot()
         .unwrap()
@@ -422,18 +423,21 @@ async fn prepared_usage_invalidates_when_admission_receipts_are_backfilled() {
             .is_some()
     );
     drop(snapshot);
+    assert!(handle.usage_outdated().unwrap());
+    assert_eq!(attribution(), None);
     assert_eq!(
-        attribution(),
-        None,
-        "prepared Usage must not survive an admission-receipt source change"
-    );
-    assert!(
-        views.read_prepared(&[]).unwrap().is_some(),
+        views.read_prepared(&[]).unwrap().unwrap().revision,
+        revision,
         "reads serve the last good revision until republication"
     );
 
     prepared_support::publish(&client, &views);
-    let anchor = attribution().unwrap().unwrap();
+    assert!(!handle.usage_outdated().unwrap());
+    assert_ne!(
+        views.read_prepared(&[]).unwrap().unwrap().revision,
+        revision
+    );
+    let anchor = attribution().unwrap();
     assert_eq!(
         anchor.session_id.as_lossless().as_str(),
         Some("ses_usage_receipt")

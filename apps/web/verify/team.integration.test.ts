@@ -641,6 +641,14 @@ test("phone subagent context keeps task details out of the reading area", async 
       expect(await page.evaluate(`document.activeElement?.getAttribute('aria-label') === 'Subagent details'`)).toBe(true)
       await page.pressKey(" ", "Space", 32)
       expect(await page.evaluate(`document.querySelector('dialog[aria-label="Subagent details"][open]') !== null`)).toBe(true)
+      expect(await page.evaluate(`(async () => {
+        const dialog = document.querySelector('dialog[aria-label="Subagent details"][open]')
+        const snapshots = () => window.remoteOperationReport().operations['session.snapshot']
+        const before = snapshots()
+        await window.remoteReloadMessages()
+        return dialog !== null && snapshots() > before && window.providerAuthState().activeSessionID === 'ses_child' &&
+          dialog === document.querySelector('dialog[aria-label="Subagent details"][open]') && dialog.contains(document.activeElement)
+      })()`, decodeBoolean), "refreshing the selected child keeps the same open details and focus").toBe(true)
       await page.evaluate(`Promise.allSettled(document.querySelector('dialog[aria-label="Subagent details"]').getAnimations({ subtree: true }).filter(animation=>animation.effect?.getComputedTiming().iterations!==Infinity).map(animation=>animation.finished)).then(()=>undefined)`)
       if (width === 390 && captureDirectory) await Bun.write(join(captureDirectory, `subagent-details-${crypto.randomUUID()}.png`), Buffer.from(await page.screenshot(), "base64"))
       await page.pressEscape()

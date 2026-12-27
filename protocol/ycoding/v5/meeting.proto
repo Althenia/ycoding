@@ -22,6 +22,8 @@ message MeetingStartRequest {
   optional LosslessString live_model = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
   optional LosslessString live_profile = 7 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
   optional LosslessString voice = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString capture_source = 9 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional bool include_mic = 10;
 }
 
 message MeetingJoinRequest {
@@ -48,6 +50,8 @@ message MeetingControlRequest {
   required LosslessString request_id = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
   required LosslessString action = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
   optional LosslessString mode = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional LosslessString capture_source = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional bool include_mic = 7;
 }
 
 message MeetingPromptRequest {
@@ -146,6 +150,7 @@ message MeetingSnapshot {
   optional bool include_mic = 22;
   optional LosslessString partial_segment_id = 23 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
   optional uint64 partial_start_ms = 24 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  optional LosslessString capture_state = 25 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
 }
 
 message MeetingSegment {

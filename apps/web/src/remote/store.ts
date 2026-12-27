@@ -984,6 +984,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * account, a device list, or a connection the user has already dropped.
    */
   let accountToken = 0
+  let signingOut = false
   let aliasWrite: Promise<RemoteHttpResult<DeviceAliasResponse>> | undefined
   let aliasAccountToken: number | undefined
   /**
@@ -5940,6 +5941,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     },
     signInURL: (provider, redirectAfter = "/remote/") => signInURL(provider, redirectAfter),
     load: async () => {
+      if (signingOut) return
       stopAwaitingMachine()
       const token = ++accountToken
       if (aliasWrite !== undefined) await aliasWrite
@@ -5996,6 +5998,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         awaitMachine()
         return
       }
+      if (container.state.owner && container.state.owner.id !== me.value.user.id) api.disconnect()
+      const adoptionToken = accountToken
       const devices = me.value.devices
       const chosen = container.state.activeDeviceID ?? readRememberedMachine(storage)
       const selected = devices.find((device) => device.id === chosen)
@@ -6030,7 +6034,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             ? { kind: "connecting" }
             : deviceConnection(devices.filter((device) => device.status === "active").length),
       })
-      if (generation !== container.state.generation || token !== accountToken) return
+      if (generation !== container.state.generation || adoptionToken !== accountToken) return
       if (adopted !== undefined) api.connect(adopted.id)
       else if (stillPresent && offlineEpisode?.deviceID === selected?.id) wakeOfflineMachine()
       else if (!stillPresent && container.state.activeDeviceID !== undefined) api.disconnect()
@@ -6041,6 +6045,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       awaitMachine()
     },
     logout: async () => {
+      if (signingOut) return
+      signingOut = true
       // The account answer this browser held is replaced by an explicit sign-out, so a
       // read that is still in flight must not restore it afterwards.
       accountToken += 1
@@ -6052,8 +6058,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         mutationToasts: container.state.mutationToasts?.filter((toast) => !discarded.has(toast.id)) })
       clearCatalogs()
       endQueries(currentScope())
-      await options.http.logout()
       api.disconnect()
+      await options.http.logout().finally(() => { signingOut = false })
       latency.clearTrace()
       setState({ owner: undefined, devices: [], sessions: [], advertised: [], activeSessionID: undefined, view: undefined,
         confirmedModelSwitches: {}, team: undefined, teamCues: [], connection: { kind: "signed-out" }, notice: "Signed out." })

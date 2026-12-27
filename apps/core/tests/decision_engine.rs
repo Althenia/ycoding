@@ -64,6 +64,8 @@ const BOUND: Duration = Duration::from_secs(10);
 
 enum Reply {
     Stream(String),
+    Metered(String, Value),
+    Held(Cancellation, String),
     Delayed(Duration, String),
     Http(u16, &'static str),
 }
@@ -88,8 +90,15 @@ fn grade_reply(approve: f64, escalate: f64) -> Reply {
 }
 
 fn frames(text: &str) -> String {
+    metered_frames(
+        text,
+        json!({"input_tokens":20,"output_tokens":0,"cache_read_input_tokens":5,"cache_creation_input_tokens":0}),
+    )
+}
+
+fn metered_frames(text: &str, usage: Value) -> String {
     let frames = vec![
-        json!({"type":"message_start","message":{"usage":{"input_tokens":20,"output_tokens":0,"cache_read_input_tokens":5,"cache_creation_input_tokens":0}}}),
+        json!({"type":"message_start","message":{"usage":usage}}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
         json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}),
         json!({"type":"message_stop"}),
@@ -150,6 +159,14 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancell
     provider.arrived.wake();
     let (status, kind, body) = match reply {
         Reply::Stream(text) => (200, "text/event-stream", frames(&text)),
+        Reply::Metered(text, usage) => (200, "text/event-stream", metered_frames(&text, usage)),
+        Reply::Held(release, text) => {
+            futures_util::select_biased! {
+                _ = shutdown.cancelled().fuse() => return,
+                _ = release.cancelled().fuse() => {}
+            }
+            (200, "text/event-stream", frames(&text))
+        }
         Reply::Delayed(delay, text) => {
             futures_util::select_biased! {
                 _ = shutdown.cancelled().fuse() => return,
@@ -169,6 +186,7 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancell
 struct World {
     store: Store,
     provider: Arc<Provider>,
+    service: Arc<decision::Service>,
     engine: DecisionEngine,
     permissions: Permissions,
     shutdown: Cancellation,
@@ -355,6 +373,7 @@ impl World {
         Self {
             store,
             provider,
+            service,
             engine,
             permissions,
             shutdown,
@@ -452,6 +471,36 @@ impl World {
             .unwrap()
             .wait()
             .unwrap();
+    }
+
+    fn restore_policy(&self, session: &SessionId) {
+        let key = tuple_key(&[KeyPart::String(session.as_lossless())]);
+        for manual in [true, false] {
+            let key = key.clone();
+            self.store
+                .submit(move |tx| {
+                    let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                    row.autonomy = Some(
+                        AutonomyState {
+                            permissions: if manual {
+                                DecisionMode::Manual
+                            } else {
+                                DecisionMode::ApproveForMe
+                            },
+                            guardrails: DecisionMode::ApproveForMe,
+                            answers: DecisionMode::ApproveForMe,
+                            ..AutonomyState::default()
+                        }
+                        .encode(),
+                    );
+                    row.autonomy_revision += 1;
+                    tx.put::<SessionTable>(&row)?;
+                    Ok(())
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+        }
     }
 
     fn change_model(&self, session: &SessionId, model_id: &str) {
@@ -1292,9 +1341,10 @@ async fn a_changed_file_is_judged_again_by_the_caller_and_everyone_who_waits() {
     );
     let file = repo.join("deploy.sh");
     std::fs::write(&file, "one").unwrap();
+    let release = Cancellation::default();
     let world = World::new(
         vec![
-            Reply::Delayed(Duration::from_millis(400), safe(0.9)),
+            Reply::Held(release.clone(), safe(0.2)),
             Reply::Stream(safe(0.9)),
             Reply::Stream(safe(0.9)),
         ],
@@ -1320,10 +1370,19 @@ async fn a_changed_file_is_judged_again_by_the_caller_and_everyone_who_waits() {
     let (first, second, ()) = futures_util::join!(ask(), ask(), async {
         world.sent(1).await;
         std::fs::write(&file, "two").unwrap();
+        release.cancel();
     });
     assert_eq!(world.calls(), 2);
-    assert!(!first.tokens_complete || first.cached);
-    assert!(!second.tokens_complete || second.cached);
+    let mut input = 0.0;
+    for result in [first, second] {
+        assert_eq!(result.answers["safe"].confidence.self_reported, 0.9);
+        if let Some(usage) = result.tokens {
+            let reported: Value =
+                serde_json::from_str(&ycoding_schema::stringify_json(&usage)).unwrap();
+            input += reported["input"].as_f64().unwrap();
+        }
+    }
+    assert_eq!(input, 40.0);
     assert!(ask().await.cached);
     assert_eq!(world.calls(), 2);
     std::fs::write(&file, "six").unwrap();
@@ -1335,12 +1394,11 @@ async fn a_changed_file_is_judged_again_by_the_caller_and_everyone_who_waits() {
 type Change<'a> = &'a dyn Fn(&World, &SessionId);
 
 #[compio::test]
-async fn a_new_model_or_goal_during_a_call_discards_the_answer_for_the_caller_and_everyone_who_waits()
- {
+async fn a_model_goal_or_policy_revision_disqualifies_a_pending_result_for_all_callers() {
     let change_model =
         |world: &World, session: &SessionId| world.change_model(session, "fast-judge");
     let change_goal = |world: &World, session: &SessionId| world.change_context(session, "Stop");
-    let changes: [Change<'_>; 2] = [&change_model, &change_goal];
+    let changes: [Change<'_>; 3] = [&change_model, &change_goal, &World::restore_policy];
     for change in changes {
         let world = World::new(
             vec![
@@ -1439,6 +1497,197 @@ async fn a_single_call_decision_never_asks_twice() {
     }
 }
 
+#[compio::test]
+async fn provider_cache_coverage_distinguishes_reported_zero_from_missing_and_partial_usage() {
+    let read_only = || json!({"input_tokens":20,"output_tokens":0,"cache_read_input_tokens":5});
+    for (replies, expected, complete) in [
+        (
+            vec![Reply::Stream(safe(0.9))],
+            json!({"input":20,"output":12,"reasoning":0,"cache":{"read":5,"write":0}}),
+            true,
+        ),
+        (
+            vec![Reply::Metered(safe(0.9), read_only())],
+            json!({"input":20,"output":12,"reasoning":0,"cache":{"read":5}}),
+            false,
+        ),
+        (
+            vec![Reply::Metered(
+                safe(0.9),
+                json!({"input_tokens":20,"output_tokens":0,"cache_creation_input_tokens":0}),
+            )],
+            json!({"input":20,"output":12,"reasoning":0,"cache":{"write":0}}),
+            false,
+        ),
+        (
+            vec![Reply::Metered(
+                safe(0.9),
+                json!({"input_tokens":20,"output_tokens":0}),
+            )],
+            json!({"input":20,"output":12,"reasoning":0,"cache":{}}),
+            false,
+        ),
+        (
+            vec![Reply::Metered(
+                safe(0.9),
+                json!({"cache_read_input_tokens":0}),
+            )],
+            json!({"output":12,"reasoning":0,"cache":{"read":0}}),
+            false,
+        ),
+        (
+            vec![
+                Reply::Metered("{".into(), read_only()),
+                Reply::Stream(safe(0.9)),
+            ],
+            json!({"input":40,"output":24,"reasoning":0,"cache":{"read":10,"write":0}}),
+            false,
+        ),
+        (
+            vec![
+                Reply::Stream(safe(0.3)),
+                Reply::Metered(safe(0.9), read_only()),
+            ],
+            json!({"input":40,"output":24,"reasoning":0,"cache":{"read":10,"write":0}}),
+            false,
+        ),
+    ] {
+        let count = replies.len();
+        let world = World::new(replies, Some("fast-judge"), false).await;
+        let session = world.session("ses_coverage", "/workspace/project", "reasoner");
+        let cancellation = Cancellation::default();
+        let ask = || {
+            world.engine.evaluate(
+                safe_request(EscalationPolicy::OnUncertainty),
+                &session,
+                &cancellation,
+            )
+        };
+        let outcome = ask().await.unwrap();
+        assert_eq!(outcome.tokens, Some(json_to_schema(expected)));
+        assert_eq!(outcome.tokens_complete, complete);
+        assert_eq!(world.calls(), count);
+        let hit = ask().await.unwrap();
+        assert!(hit.cached);
+        assert!(hit.tokens.is_none());
+        assert_eq!(world.calls(), count);
+    }
+}
+
+#[compio::test]
+async fn rejected_second_stage_is_metered_once_and_never_promotes_the_first_answer() {
+    let world = World::new(
+        vec![Reply::Stream(safe(0.3)), Reply::Stream("{".to_owned())],
+        Some("fast-judge"),
+        false,
+    )
+    .await;
+    let session = world.session("ses_abandoned", "/workspace/project", "reasoner");
+    let result = world
+        .engine
+        .evaluate(
+            safe_request(EscalationPolicy::OnUncertainty),
+            &session,
+            &Cancellation::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.escalation_failure,
+        Some(decision::Error::InvalidOutput)
+    );
+    assert!(result.abstained);
+    assert_eq!(
+        result.tokens,
+        Some(json_to_schema(
+            json!({"input":40,"output":24,"reasoning":0,"cache":{"read":10,"write":0}})
+        ))
+    );
+    assert!(result.tokens_complete);
+    assert_eq!(world.calls(), 2);
+}
+
+#[compio::test]
+async fn decision_tool_partial_cache_totals_keep_known_amounts_and_mark_the_response_incomplete() {
+    let world = World::new(
+        vec![Reply::Metered(
+            safe(0.9),
+            json!({"input_tokens":20,"output_tokens":0,"cache_read_input_tokens":0}),
+        )],
+        None,
+        false,
+    )
+    .await;
+    let session = world.session("ses_partial_tool", "/workspace/project", "reasoner");
+    let input = json_to_schema(
+        json!({"provider":"agent","request":{"state":{},"questions":[{"type":"predicate","name":"safe","instructions":"Safe?"}]}}),
+    );
+    let result = world
+        .service
+        .evaluate(
+            &input,
+            decision::Invocation {
+                session_id: &session,
+                input_id: None,
+                cancellation: &Cancellation::default(),
+                attribution: ycoding_core::session::usage_attribution::Attribution::Unset,
+                invocation_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_str(&ycoding_schema::stringify_json(&result)).unwrap();
+    let contract: Value = serde_json::from_str(CONTRACT).unwrap();
+    assert_eq!(value["response"]["usage"]["cache"], json!({"read":0}));
+    assert_eq!(value["response"]["usageComplete"], false);
+    assert!(accepts(&contract["outputSchema"], &value));
+    assert_eq!(
+        decision::toon::decode(&decision::toon::encode(&result)).unwrap(),
+        result
+    );
+    assert_eq!(world.calls(), 1);
+}
+
+#[compio::test]
+async fn provider_admission_bounds_distinct_calls_and_returns_capacity_after_cancellation() {
+    let release = Cancellation::default();
+    let mut replies = (0..8)
+        .map(|_| Reply::Held(release.clone(), safe(0.9)))
+        .collect::<Vec<_>>();
+    replies.extend([Reply::Stream(safe(0.9)), Reply::Stream(safe(0.9))]);
+    let world = World::new(replies, None, false).await;
+    let session = world.session("ses_pressure", "/workspace/project", "reasoner");
+    let cancellations = (0..8).map(|_| Cancellation::default()).collect::<Vec<_>>();
+    let ask = |i: usize, cancellation| {
+        let mut request = safe_request(EscalationPolicy::SingleCall);
+        request.invocation_key = (i % 2 == 0).then(|| format!("distinct-{i}"));
+        request.state = json_to_schema(json!({"case":i}));
+        world.engine.evaluate(request, &session, cancellation)
+    };
+    let fresh = Cancellation::default();
+    let (active, overflow) = futures_util::join!(
+        futures_util::future::join_all(
+            cancellations
+                .iter()
+                .enumerate()
+                .map(|(i, token)| ask(i, token))
+        ),
+        async {
+            world.sent(8).await;
+            let overflow = ycoding_core::exec::timeout(BOUND, ask(8, &fresh)).await;
+            cancellations[0].cancel();
+            release.cancel();
+            overflow
+        }
+    );
+    assert_eq!(overflow.unwrap().unwrap_err(), decision::Error::Unavailable);
+    assert_eq!(world.calls(), 8);
+    assert_eq!(active[0].as_ref().unwrap_err(), &decision::Error::Cancelled);
+    assert!(active[1..].iter().all(Result::is_ok));
+    assert!(!ask(8, &fresh).await.unwrap().cached);
+    assert_eq!(world.calls(), 9);
+}
+
 struct Stages(Mutex<VecDeque<(f64, Option<Value>)>>);
 
 impl EngineBackend for Stages {
@@ -1477,6 +1726,13 @@ impl EngineBackend for Stages {
 async fn tokens_of_both_stages_are_added_and_missing_numbers_stay_unknown() {
     let full = || json!({"input":20,"output":12,"reasoning":1,"cache":{"read":5,"write":2}});
     for (stages, tokens, complete) in [
+        (
+            vec![(0.9, Some(json!({"input":8})))],
+            Some(json!({"input":8})),
+            false,
+        ),
+        (vec![(0.9, Some(json!({})))], None, false),
+        (vec![(0.9, Some(full()))], Some(full()), true),
         (
             vec![(0.3, Some(full())), (0.9, Some(full()))],
             Some(

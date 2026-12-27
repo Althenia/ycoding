@@ -426,6 +426,202 @@ fn workspace_page_labels_defaults_apart_from_this_session_and_writes_through_the
 }
 
 #[test]
+fn notification_header_and_delivery_follow_the_saved_choices() {
+    let mut app = app();
+    app.transcript.info = json!({"title": "Private Session title"});
+    let saved = json!({
+        "enabled": false, "needs_input": true, "task_complete": false, "task_failed": true,
+        "sound": false, "cue": "felt", "notifications": true, "show_session_title": false
+    });
+    app.settings.update(&["attention"], saved.clone()).unwrap();
+    open_page(&mut app, crate::pages::PageId::Notifications);
+    for size in [(99, 42), (100, 42), SIZES[1]] {
+        let shown = screen(&app, size);
+        let mut lines = shown.lines();
+        let header = lines.find(|line| line.contains("Notifications")).unwrap();
+        assert!(
+            header.contains("Reset") && header.ends_with("esc"),
+            "{shown}"
+        );
+        assert_eq!(shown.matches("Reset").count(), 1, "{shown}");
+        for (label, value) in [
+            ("› Attention alerts", "[ ]"),
+            ("Needs your input", "[✓]"),
+            ("Task complete", "[ ]"),
+            ("Task failed", "[✓]"),
+            ("Attention sound", "[ ]"),
+            ("Audio cue", "Felt"),
+            ("System alerts", "[✓]"),
+            ("Notification content", "Status only"),
+            ("Voice & audio", "›"),
+            ("Notifications inbox", "›"),
+        ] {
+            let line = lines
+                .find(|line| line.contains(label) && line.ends_with(value))
+                .unwrap_or_else(|| panic!("{size:?} {label}: {shown}"));
+            assert_eq!(
+                crate::terminal::cell_width(line),
+                crate::terminal::cell_width(header),
+                "{line}"
+            );
+        }
+        assert!(shown.contains("lock screen"), "{shown}");
+    }
+    press(&mut app, Key::Up);
+    shows(&app, SIZES[0], &["› Reset", "esc"]);
+    press(&mut app, Key::Down);
+    shows(&app, SIZES[0], &["› Attention alerts"]);
+    move_to(&mut app, "Notification content");
+    shows(&app, SIZES[0], &["Status only", "lock screen"]);
+    assert_eq!(app.settings.attention(), &saved);
+    press(&mut app, Key::Enter);
+    let shown = screen(&app, SIZES[0]);
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.contains("› Notification content") && line.ends_with("Include text"))
+            && shown.contains("lock screen"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Private Session title"), "{shown}");
+    move_to(&mut app, "Notifications inbox");
+    assert!(matches!(
+        press(&mut app, Key::Enter),
+        Next::Command(Command::Reviews)
+    ));
+    assert_eq!(app.draft.text(), "half-written prompt");
+}
+
+#[test]
+fn only_the_visible_notification_reset_accepts_a_header_click() {
+    for size in SIZES {
+        let mut app = app();
+        let saved = json!({"attention": {"sound": false, "cue": "glass", "volume": 0.2}, "animations": false});
+        app.settings = crate::settings::Settings::with(saved.clone());
+        open_page(&mut app, PageId::Notifications);
+        let Modal::Service(dialog) = &app.modal else {
+            panic!("notification page");
+        };
+        let panel = crate::services::panel(&app, dialog, size);
+        let (left, _) = panel.lines[1].text.split_once("Reset").unwrap();
+        let col = panel.x + crate::terminal::cell_width(left);
+        let row = panel.y + 1;
+        let click =
+            |app: &mut App, col, row| crate::services::key(app, Key::Click { col, row }, size);
+        click(&mut app, col + "Reset".len(), row);
+        click(&mut app, col, row + 1);
+        if !pages::split(size) {
+            crate::services::key(&mut app, Key::Tab, size);
+            assert!(!screen(&app, size).contains("Reset"));
+            click(&mut app, col, row);
+        }
+        open_page(&mut app, PageId::Appearance);
+        assert!(!screen(&app, size).lines().nth(1).unwrap().contains("Reset"));
+        click(&mut app, col, row);
+        assert_eq!(app.settings.snapshot(), saved);
+        open_page(&mut app, PageId::Notifications);
+        click(&mut app, col, row);
+        assert_eq!(app.settings.attention()["sound"], true);
+        assert_eq!(app.settings.attention()["cue"], "event");
+        assert_eq!(app.settings.attention()["volume"], 0.2);
+        assert!(!app.settings.animations());
+        shows(&app, size, &["Notifications", "Attention alerts"]);
+    }
+}
+
+#[test]
+fn notification_switches_cue_and_content_are_independent_and_reset_only_alerts() {
+    let mut app = app();
+    app.settings
+        .update(&["attention", "volume"], json!(0.2))
+        .unwrap();
+    app.settings
+        .update(&["attention", "coordination"], json!({"scope":"selected"}))
+        .unwrap();
+    crate::services::open(&mut app, crate::palette::Command::Settings);
+    for character in "workspace settings".chars() {
+        press(&mut app, Key::Char(character));
+    }
+    for key in [Key::Enter, Key::Tab, Key::Down, Key::Enter] {
+        press(&mut app, key);
+    }
+    shows(&app, SIZES[0], &["Attention alerts"]);
+    let switches = [
+        ("Needs your input", "needs_input"),
+        ("Task complete", "task_complete"),
+        ("Task failed", "task_failed"),
+        ("Attention sound", "sound"),
+        ("System alerts", "notifications"),
+        ("Attention alerts", "enabled"),
+    ];
+    for (label, key) in switches {
+        move_to(&mut app, label);
+        for size in SIZES {
+            assert!(
+                screen(&app, size)
+                    .lines()
+                    .any(|line| line.contains(label) && line.contains("[✓]")),
+                "{label}: {}",
+                screen(&app, size)
+            );
+        }
+        press(&mut app, Key::Enter);
+        assert_eq!(app.settings.attention()[key], false, "{label}");
+    }
+    move_to(&mut app, "Audio cue");
+    shows(&app, SIZES[0], &["Event"]);
+    for name in ["Glass", "Felt", "Event", "Glass"] {
+        press(&mut app, Key::Enter);
+        shows(&app, SIZES[0], &[name]);
+        assert_eq!(app.settings.attention()["cue"], name.to_lowercase());
+    }
+    move_to(&mut app, "Notification content");
+    shows(&app, SIZES[0], &["Status only"]);
+    press(&mut app, Key::Enter);
+    assert_eq!(app.settings.attention()["show_session_title"], true);
+    press(&mut app, Key::Escape);
+    open_page(&mut app, crate::pages::PageId::Notifications);
+    for (label, _) in switches {
+        move_to(&mut app, label);
+        assert!(
+            screen(&app, SIZES[0])
+                .lines()
+                .any(|line| line.contains(label) && line.contains("[ ]"))
+        );
+    }
+    move_to(&mut app, "Notification content");
+    for size in SIZES {
+        shows(&app, size, &["Include text"]);
+    }
+    move_to(&mut app, "Reset");
+    press(&mut app, Key::Enter);
+    let values = app.settings.attention();
+    for (_, key) in switches {
+        assert_eq!(values[key], true, "{key}");
+    }
+    assert_eq!(values["show_session_title"], false);
+    assert_eq!(values["cue"], "event");
+    assert_eq!(values["volume"], 0.2);
+    assert_eq!(values["coordination"]["scope"], "selected");
+    assert_eq!(app.draft.text(), "half-written prompt");
+}
+
+#[test]
+fn a_rejected_notification_save_keeps_the_old_choice_and_says_why() {
+    let mut app = app();
+    app.settings = crate::settings::Settings::read(Some(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("Cargo.toml")
+            .join("unwritable"),
+    ));
+    open_page(&mut app, crate::pages::PageId::Notifications);
+    move_to(&mut app, "Notification content");
+    press(&mut app, Key::Enter);
+    shows(&app, SIZES[1], &["Could not save", "Status only"]);
+    assert_ne!(app.settings.attention()["show_session_title"], true);
+}
+
+#[test]
 fn appearance_switches_persist_and_reset() {
     let mut app = app();
     open_page(&mut app, crate::pages::PageId::Appearance);

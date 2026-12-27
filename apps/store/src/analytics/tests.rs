@@ -734,6 +734,7 @@ fn a_usage_build_stops_once_the_engine_is_told_to_stop() {
 fn storage_pressure_keeps_current_usage_publication_but_fences_stale_data() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let (root, store, _worker) = setup();
+    put(&store, 1, 10);
     let engine = Engine::start(store.client(), root.0.join("derived"), SOURCES).unwrap();
     engine.rebuild().unwrap();
     let snapshot = store.snapshot().unwrap();
@@ -743,11 +744,12 @@ fn storage_pressure_keeps_current_usage_publication_but_fences_stale_data() {
         delivery: crate::analytics::UsageStageFence::capture_delivery(&snapshot, &store.client())
             .unwrap()
             .unwrap(),
-        source_versions: versions.clone(),
+        source_versions: versions,
         epoch: epoch.clone(),
         expected_epoch: 0,
         price_epochs: std::sync::Arc::new(Mutex::new(std::collections::BTreeMap::new())),
     };
+    drop(snapshot);
     let build = engine.begin_usage(fence).unwrap();
     engine.publish_usage(build).unwrap();
     let revision = engine.prepared_revision().unwrap().unwrap();
@@ -775,7 +777,7 @@ fn storage_pressure_keeps_current_usage_publication_but_fences_stale_data() {
             .unwrap()
             .is_some()
     );
-    let fresh = make(revision);
+    let fresh = make(revision.clone());
     assert!(
         engine
             .request_presentation("fresh".into(), false, move || Ok(fresh.clone()))
@@ -789,22 +791,66 @@ fn storage_pressure_keeps_current_usage_publication_but_fences_stale_data() {
             .unwrap()
             .is_some()
     );
+    assert!(!engine.usage_outdated().unwrap());
+    put(&store, 2, 20);
+    assert!(engine.usage_outdated().unwrap());
+    assert_eq!(engine.usage_data().unwrap().unwrap().revision, revision);
     *epoch.lock().unwrap() = 1;
     engine.fail_usage().unwrap();
-    assert!(engine.prepared_revision().unwrap().is_some());
+    assert!(matches!(
+        engine.usage_data(),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    assert_eq!(engine.prepared_revision().unwrap(), Some(revision.clone()));
     assert!(
         engine
             .request_presentation("cached".into(), false, || unreachable!())
             .unwrap()
             .is_some()
     );
-    put(&store, 1, 10);
+    remove(&store, 1);
     assert!(matches!(
         engine.usage_data(),
         Err(Error::StorageBudgetExceeded)
     ));
     assert!(matches!(
         engine.prepared_revision(),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    assert!(matches!(
+        engine.request_presentation("cached".into(), false, || unreachable!()),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    assert_eq!(
+        engine.prepared_revision_latest().unwrap(),
+        Some(revision.clone())
+    );
+    assert_eq!(
+        engine
+            .read_presentation("cached")
+            .unwrap()
+            .unwrap()
+            .revision,
+        revision
+    );
+    store
+        .submit(|tx| {
+            tx.put::<Consent>(&false)?;
+            privacy_changed(tx, Vec::new(), true)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(matches!(
+        engine.usage_data_latest(),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    assert!(matches!(
+        engine.prepared_revision_latest(),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    assert!(matches!(
+        engine.read_presentation("cached"),
         Err(Error::StorageBudgetExceeded)
     ));
     engine.shutdown().unwrap();
@@ -972,8 +1018,25 @@ fn wal_bytes(derived: &Path) -> u64 {
     })
 }
 
-extern "C" fn break_the_scan_after_a_wal_write(_: u64, _: u64, _: u8) {
+fn scan_directory(path: &Path) -> std::io::Result<()> {
+    std::fs::read_dir(path)?.try_for_each(|entry| entry.map(drop))
+}
+
+fn prepare_scan(root: &Path) -> std::fs::File {
     use std::os::unix::fs::DirBuilderExt;
+
+    let directory = root.join("unscannable");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    scan_directory(&directory).unwrap();
+    std::fs::File::open(directory).unwrap()
+}
+
+fn break_the_scan_after(written: impl FnOnce(&Path, u64) -> bool) {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
 
     let Ok(mut armed) = UNSCANNABLE_AFTER.try_lock() else {
         return;
@@ -981,40 +1044,49 @@ extern "C" fn break_the_scan_after_a_wal_write(_: u64, _: u64, _: u8) {
     let Some((derived, before)) = armed.as_ref() else {
         return;
     };
-    if wal_bytes(derived) > *before {
-        let locked = derived.join("unscannable");
-        if std::fs::DirBuilder::new()
-            .mode(0o000)
-            .create(&locked)
-            .is_ok()
-        {
-            *armed = None;
-        }
+    if !written(derived, *before) {
+        return;
+    }
+    let locked = derived.join("unscannable");
+    let prepared = derived.with_file_name("unscannable");
+    *armed = None;
+    let block = std::fs::rename(prepared, &locked)
+        .and_then(|()| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)));
+    if let Err(error) = block {
+        let _ = writeln!(std::io::stderr(), "WAL scan fault setup: {error}");
     }
 }
 
-extern "C" fn break_the_scan_after_an_operations_write(_: u64, _: u64, _: u8) {
-    use std::os::unix::fs::DirBuilderExt;
+extern "C" fn break_the_scan_after_a_wal_write(_: u64, _: u64, _: u8) {
+    break_the_scan_after(|derived, before| wal_bytes(derived) > before);
+}
 
+extern "C" fn break_the_scan_after_an_operations_write(_: u64, _: u64, _: u8) {
     if std::thread::current().name() != Some("ycoding-analytics-operations") {
         return;
     }
-    let Ok(mut armed) = UNSCANNABLE_AFTER.try_lock() else {
-        return;
-    };
-    let Some((derived, _)) = armed.as_ref() else {
-        return;
-    };
-    if std::fs::metadata(derived.join("operations.duckdb.wal")).is_ok_and(|file| file.len() > 0) {
-        let locked = derived.join("unscannable");
-        if std::fs::DirBuilder::new()
-            .mode(0o000)
-            .create(&locked)
-            .is_ok()
-        {
-            *armed = None;
-        }
-    }
+    break_the_scan_after(|derived, _| {
+        std::fs::metadata(derived.join("operations.duckdb.wal")).is_ok_and(|file| file.len() > 0)
+    });
+}
+
+fn restore_scan(derived: &Path, directory: std::fs::File) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let locked = derived.join("unscannable");
+    let blocked = scan_directory(&locked);
+    directory
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .unwrap();
+    scan_directory(&locked).unwrap();
+    assert_eq!(
+        locked.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        blocked.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
 }
 
 fn closed_cleanly(store: Store, root: &Path) {
@@ -1061,6 +1133,7 @@ fn abort_child(case: &str, root: &Path) {
     let store = abort_store(root, true);
     put(&store, 1, 10);
     if case == "operations" {
+        let directory = prepare_scan(root);
         super::numeric::STORAGE_OBSERVER.set(Some(break_the_scan_after_an_operations_write));
         *UNSCANNABLE_AFTER.lock().unwrap() = Some((derived.clone(), 0));
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
@@ -1080,6 +1153,8 @@ fn abort_child(case: &str, root: &Path) {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        assert!(UNSCANNABLE_AFTER.lock().unwrap().is_none());
+        restore_scan(&derived, directory);
         std::fs::remove_dir(derived.join("unscannable")).unwrap();
         let closing = Instant::now();
         engine.shutdown().unwrap();
@@ -1118,14 +1193,24 @@ fn abort_child(case: &str, root: &Path) {
     engine.rebuild().unwrap();
     engine.report(queries()).unwrap();
     assert!(crate::analytics::stopped_reason().is_none());
+    let directory = prepare_scan(root);
     *UNSCANNABLE_AFTER.lock().unwrap() = Some((derived.clone(), wal_bytes(&derived)));
     put(&store, 2, 20);
     let during = engine.report(queries());
     assert!(
         UNSCANNABLE_AFTER.lock().unwrap().is_none(),
-        "no commit wrote the WAL, so the fault never happened: {during:?}"
+        "the storage observer never saw the WAL grow: {during:?}"
     );
-    assert!(during.is_err(), "{during:?}");
+    assert!(
+        matches!(during, Err(Error::Deadline | Error::Unavailable)),
+        "{during:?}"
+    );
+    assert!(
+        crate::analytics::stopped_reason()
+            .is_some_and(|reason| reason.starts_with("Usage figures stopped at ")),
+        "the failed scan did not abort DuckDB: {during:?}"
+    );
+    restore_scan(&derived, directory);
     std::fs::remove_dir(derived.join("unscannable")).unwrap();
     put(&store, 3, 30);
     assert_eq!(
@@ -1148,10 +1233,6 @@ fn abort_child(case: &str, root: &Path) {
         handle.read_presentation("any"),
         Err(Error::Unavailable)
     ));
-    assert!(
-        crate::analytics::stopped_reason()
-            .is_some_and(|reason| reason.starts_with("Usage figures stopped at "))
-    );
     let (done, finished) = std::sync::mpsc::channel();
     let other = derived.clone();
     std::thread::spawn(move || {
@@ -1222,13 +1303,13 @@ fn a_duckdb_abort_stops_analytics_only_until_the_service_restarts() {
         "an abort while closing was not contained: {status:?}"
     );
     let elsewhere = fresh("elsewhere");
+    let directory = prepare_scan(&elsewhere.0);
     let status = run("elsewhere", &elsewhere);
     assert_eq!(
         std::os::unix::process::ExitStatusExt::signal(&status),
         Some(6)
     );
-    let locked = elsewhere.0.join("derived/unscannable");
-    std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    restore_scan(&elsewhere.0.join("derived"), directory);
 }
 
 const SUSTAINED_LIMIT: u64 = 8 * 1024 * 1024;

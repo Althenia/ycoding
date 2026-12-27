@@ -260,7 +260,7 @@ pub(crate) enum Outcome {
     ),
     Copy(Box<CopyResponse>),
     TaskCosts(String, Result<Vec<Value>, String>),
-    Killed(Result<(), String>),
+    Killed(String, String, Result<(), String>),
 }
 
 pub(crate) enum Next {
@@ -1041,7 +1041,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 Err(_) => *unavailable = true,
             }
         }
-        Outcome::Killed(result) => {
+        Outcome::Killed(owner, id, result) => {
             if let Err(error) = result {
                 actions::toast(
                     app,
@@ -1050,6 +1050,8 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                     error,
                     5000,
                 );
+            } else {
+                app.confirm_shell_stop(&owner, &id);
             }
         }
     }
@@ -1930,7 +1932,7 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
                 read(client, operation, scope, request).await.map(drop)
             }
             .await;
-            Outcome::Killed(result)
+            Outcome::Killed(shell.owner, shell.id, result)
         }
     }
 }

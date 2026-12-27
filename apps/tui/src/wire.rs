@@ -1,9 +1,77 @@
 use serde_json::{Map, Number, Value};
-use std::{io, time::Duration};
+use std::{
+    io,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use ycoding_client::{Client, Domain, JsonValue, Scope, from_json, to_json};
 use ycoding_schema::LosslessString;
 
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Default)]
+pub(crate) struct Recovery(Option<Rc<ReadGate>>);
+
+struct ReadGate {
+    started: Instant,
+    ordinary: futures_util::lock::Mutex<()>,
+    next: futures_util::lock::Mutex<Instant>,
+}
+
+impl Recovery {
+    const GAP: Duration = Duration::from_millis(125);
+
+    pub fn new(reconnecting: bool) -> Self {
+        Self(reconnecting.then(|| {
+            let started = Instant::now();
+            Rc::new(ReadGate {
+                started,
+                ordinary: futures_util::lock::Mutex::new(()),
+                next: futures_util::lock::Mutex::new(started),
+            })
+        }))
+    }
+
+    pub fn active(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub async fn wait(&self) {
+        let Some(gate) = &self.0 else { return };
+        let _ordinary = gate.ordinary.lock().await;
+        loop {
+            let mut next = gate.next.lock().await;
+            let now = Instant::now();
+            if *next <= now {
+                *next = now + Self::GAP;
+                return;
+            }
+            let delay = *next - now;
+            drop(next);
+            compio::time::sleep(delay).await;
+        }
+    }
+
+    pub async fn wait_for_shells(&self) {
+        let Some(gate) = &self.0 else { return };
+        let mut next = gate.next.lock().await;
+        while let Some(delay) = next.checked_duration_since(Instant::now()) {
+            compio::time::sleep(delay).await;
+        }
+        *next = Instant::now() + Self::GAP;
+    }
+
+    pub fn settled(&self) -> bool {
+        self.0.as_ref().is_some_and(|gate| {
+            gate.started.elapsed() >= READ_TIMEOUT
+                && gate.ordinary.try_lock().is_some()
+                && gate
+                    .next
+                    .try_lock()
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
+        })
+    }
+}
 
 #[cfg(test)]
 thread_local! {

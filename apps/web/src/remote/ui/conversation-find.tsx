@@ -1,4 +1,4 @@
-import { Show, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import type { HistoryFind } from "../store"
 import "./conversation-find.css"
@@ -60,6 +60,6 @@ export function ConversationFind(props: {
       onInput={(event) => { stop(); setQuery(event.currentTarget.value) }} />
     <button type="submit" class="button button--secondary" disabled={text() === "" || result() === "searching"}>{older() === undefined ? "Find" : "Older match"}</button>
     <button type="button" class="button button--ghost button--icon" aria-label="Close find" onClick={() => props.close()}><Icon name="close" size={16} /></button>
-    <p class="conversation-find__status" role="status"><Show when={result()}>{(value) => findNotice(value(), older() !== undefined)}</Show></p>
+    <p class="conversation-find__status" role="status">{findNotice(result(), older() !== undefined)}</p>
   </form>
 }

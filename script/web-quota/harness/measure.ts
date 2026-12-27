@@ -3,6 +3,27 @@ import { join, resolve } from "node:path"
 import { randomBytes } from "node:crypto"
 import { connect, createServer, type Socket } from "node:net"
 
+export function fixtureConfig(source: string, root: string) {
+  if (!source.includes("defineConfig({ ") || !source.includes("cloudflare({ ")) throw new Error("Unexpected local Cloudflare fixture configuration")
+  return source.replace("defineConfig({ ", `defineConfig({ cacheDir: ${JSON.stringify(join(root, ".vite"))}, `)
+    .replace("cloudflare({ ", "cloudflare({ inspectorPort: 0, ")
+}
+
+export function reconnect(rows: readonly [number, string, ...unknown[]][], start: number, end: number) {
+  const events = rows.filter(row => row[0] >= start && row[0] <= end && row[2] === "agent")
+  const close = events.findIndex(row => row[1] === "close")
+  const accepted = events.findIndex((row, index) => index > close && row[1] === "upgrade" && row[3] === 101)
+  const reopened = close >= 0 && accepted > close && events.some((row, index) => index > accepted && row[1] === "message")
+  return { closed: close >= 0, reopened, socketError: events[close]?.[4] === "error" }
+}
+
+export function latency(values: readonly (number | null)[]) {
+  const sorted = values.filter((value): value is number => value !== null).sort((left, right) => left - right)
+  const middle = Math.floor(sorted.length / 2)
+  const median = sorted.length ? (sorted[middle]! + sorted[Math.floor((sorted.length - 1) / 2)]!) / 2 : null
+  return { median, slowest: sorted.at(-1) ?? null, missed: values.length - sorted.length }
+}
+
 export async function measure(args: string[]) {
   type CDPReply = { result?: { result?: { value?: unknown } } }
   const numbers = (value: unknown): number[] => {
@@ -191,7 +212,15 @@ export async function measure(args: string[]) {
       super(state, counting(env))
       this.flushRows = () => { if (open.length) note("rows", open.reduce((sum, c) => sum + c.rowsRead, 0), open.reduce((sum, c) => sum + c.rowsWritten, 0)); open.length = 0 }
     }
-    async fetch(request) { note("fetch", new URL(request.url).pathname); try { return await super.fetch(request) } finally { this.flushRows() } }
+    async fetch(request) {
+      const path = new URL(request.url).pathname
+      note("fetch", path)
+      try {
+        const response = await super.fetch(request)
+        if (path === "/moq/v5/agent") note("upgrade", "agent", response.status)
+        return response
+      } finally { this.flushRows() }
+    }
     async alarm() { note("alarm"); try { return await super.alarm() } finally { this.flushRows() } }
     async webSocketMessage(socket, message) {
       const bytes = typeof message === "string" ? new TextEncoder().encode(message) : new Uint8Array(message)
@@ -200,11 +229,12 @@ export async function measure(args: string[]) {
       try { return await super.webSocketMessage(socket, message) } finally { this.flushRows() }
     }
     async webSocketClose(socket, code, reason, clean) { note("close", this.ctx.getTags(socket)[1], code); return super.webSocketClose(socket, code, reason, clean) }
+    async webSocketError(socket, error) { note("close", this.ctx.getTags(socket)[1], 1006, "error"); return super.webSocketError(socket, error) }
   }
   `
     const local = await localWorker.createLocalWorker({ name: "ycoding-quota", scratchRoot: root, publicDir: dist, vars: { ADMIN_API_KEY: admin }, entrypointSource: source })
     const viteConfig = join(local.root, "vite.config.ts")
-    await writeFile(viteConfig, (await readFile(viteConfig, "utf8")).replace("defineConfig({ ", `defineConfig({ cacheDir: ${JSON.stringify(join(local.root, ".vite"))}, `))
+    await writeFile(viteConfig, fixtureConfig(await readFile(viteConfig, "utf8"), local.root))
     await run([cf, "d1", "migrations", "apply", local.databaseID, "--local", "--dir", join(tree, "infra/cloudflare/migrations"), "--persist-to", local.persist], { cwd: local.root, env: local.environment })
     const port = await localWorker.reservePort()
     const worker = Bun.spawn([cf, "dev", "--host", "127.0.0.1", "--port", String(port)], { cwd: local.root, env: local.environment, stdout: "pipe", stderr: Bun.file(join(out, "worker.err")) })
@@ -253,6 +283,7 @@ export async function measure(args: string[]) {
     }
     for (let tries = 0; ; tries++) {
       if (await fetch(`${origin}/health`, { signal: AbortSignal.timeout(1000) }).then((response) => response.ok, () => false)) break
+      if (worker.exitCode !== null || worker.signalCode !== null) throw new Error("The local Worker exited before it was ready; see worker.err")
       if (tries > 1800) throw new Error("the local worker did not become ready")
       await Bun.sleep(100)
     }
@@ -522,7 +553,7 @@ export async function measure(args: string[]) {
           const expected = step.seconds * rate
           const count = 19
           const gap = (step.seconds - 60) / count
-          const drops: { drop: number; atSecond: number; secondsFromDrop: number | null; secondsFromReturn: number | null; missingThen: number; closed: boolean; reopened: boolean; completeSeconds: number | null }[] = []
+          const drops: { drop: number; atSecond: number; secondsFromDrop: number | null; secondsFromReturn: number | null; missingThen: number; closed: boolean; reopened: boolean; socketError: boolean; completeSeconds: number | null }[] = []
           await api("session.prompt", id, { text: `STREAM=${step.seconds} active 999` })
           for (let index = 0; index < count; index++) {
             await at(10 + index * gap)
@@ -551,9 +582,8 @@ export async function measure(args: string[]) {
               }
             }
             const completeSeconds = contiguous() ? since(dropped) : null
-            const closed = counted.some((row) => row[0] >= dropped && row[1] === "close" && row[2] === "agent")
-            const reopened = counted.some((row) => row[0] >= dropped && row[1] === "fetch" && row[2] === "/moq/v5/agent")
-            drops.push({ drop: index + 1, atSecond, secondsFromDrop, secondsFromReturn, missingThen, closed, reopened, completeSeconds })
+            const transport = reconnect(counted, dropped, Math.min(Date.now(), started + step.seconds * 1000 - 1))
+            drops.push({ drop: index + 1, atSecond, secondsFromDrop, secondsFromReturn, missingThen, ...transport, completeSeconds })
             log(JSON.stringify(drops.at(-1)))
           }
           await at(step.seconds + 5)
@@ -569,7 +599,7 @@ export async function measure(args: string[]) {
           facts.final = final
           facts.over5s = drops.filter((entry) => entry.secondsFromDrop === null || entry.secondsFromDrop > 5).map((entry) => entry.drop)
           facts.completeOver5s = drops.filter((entry) => entry.completeSeconds === null || entry.completeSeconds > 5).map((entry) => entry.drop)
-          facts.gate = drops.length === count && drops.every((entry) => entry.closed && entry.reopened && entry.secondsFromDrop !== null && entry.secondsFromDrop <= 45 && entry.completeSeconds !== null && entry.completeSeconds <= 45) && exact(final) ? "pass" : "fail"
+          facts.gate = drops.length === count && drops.every((entry) => entry.atSecond < step.seconds && entry.closed && entry.reopened && entry.secondsFromDrop !== null && entry.secondsFromDrop <= 45 && entry.completeSeconds !== null && entry.completeSeconds <= 45) && exact(final) ? "pass" : "fail"
         }
       } else if (step.name === "delay") {
         const appears = async (needle: string, from: number) => {
@@ -617,13 +647,9 @@ export async function measure(args: string[]) {
           await Bun.sleep(1500)
           busyClickMs.push(await click(target))
         }
-        const summary = (values: (number | null)[]) => {
-          const sorted = values.filter((value): value is number => value !== null).sort((left, right) => left - right)
-          return { median: sorted[Math.floor(sorted.length / 2)], slowest: sorted.at(-1), missed: values.length - sorted.length }
-        }
-        facts.firstWord = summary(firstWordMs)
-        facts.clickWhileQuiet = summary(quietClickMs)
-        facts.clickWhileStreaming = summary(busyClickMs)
+        facts.firstWord = latency(firstWordMs)
+        facts.clickWhileQuiet = latency(quietClickMs)
+        facts.clickWhileStreaming = latency(busyClickMs)
         facts.raw = { firstWordMs, quietClickMs, busyClickMs }
       } else if (step.name === "break") {
         const id = text((await api("session.create", undefined, { title: "quota break" })).id)

@@ -12,6 +12,7 @@ import {
 } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
 import { writeWireMessage } from "../wire"
 import { MeetingScreenHost } from "./meeting-jump"
+import { MeetingBar } from "./meeting"
 import { MeetingSurface } from "./meeting-surfaces"
 import { meetingEvidence } from "./meeting-transcript"
 import { MeetingEmptyState, MeetingTranslationView } from "./meeting-translation"
@@ -93,6 +94,207 @@ const rawLiveA = {
 }
 
 const liveA = writeWireMessage(MeetingSnapshotSchema, rawLiveA)
+
+for (const [state, phase, label] of [
+  ["pending", "ready", "Not recording"],
+  ["denied", "ready", "declined"],
+  ["unavailable", "ready", "unavailable"],
+  ["silent", "listening", "No audio"],
+  ["flowing", "listening", "Listening"],
+  ["paused", "listening", "Paused"],
+  ["lost", "reconnecting", "Audio gap"],
+] as const) {
+  test(`host capture ${state}: the meeting, bar and clock follow accepted samples rather than old transcript text`, async () => {
+    const desk = createMeetingWorkspace({ request: async () => { throw new Error("unexpected operation") } }, () => scopeA)
+    const snapshot = writeWireMessage(MeetingSnapshotSchema, {
+      ...rawLiveA, phase, capture_state: state, source: "system-audio", include_mic: true,
+      partial_transcript: state === "flowing" ? undefined : "stale words",
+    })
+    await desk.resume(scopeA, workspaceA, snapshot, () => {})
+    const html = renderToString(() => <MeetingSurface meeting={desk} connected generation={1} initialScreen="live" notes={state === "flowing" ? undefined : mixedNotes} />)
+    const bar = renderToString(() => <MeetingBar meeting={desk} connected generation={1} />)
+    expect(html).toContain(label)
+    expect(html).toContain("System audio")
+    expect(html).toContain("Mic on")
+    expect(html).toContain("Stop")
+    expect(html).not.toContain("stale words")
+    expect(html).not.toContain("Next meeting:")
+    if (state === "pending") expect(html).toContain("Share on this computer")
+    if (phase === "ready") expect(html).toMatch(/class="meeting-clock"[^>]*>(?:<!--[^>]*-->)*00:00</)
+    expect(html.includes("meeting-live-meter")).toBe(state === "flowing")
+    expect(bar.includes(">Live<")).toBe(state === "flowing")
+    expect(desk.room()?.clock?.since !== undefined).toBe(state === "flowing")
+    expect(bar).not.toContain("Interrupt speech")
+    if (state === "denied" || state === "unavailable" || state === "lost") {
+      expect(html).toContain("Retry")
+      expect(bar).toContain("Retry")
+    }
+    if (state === "paused") expect(html).toContain("Resume")
+  })
+}
+
+test("an unchanged pending offer rechecks the host without downloading the same retained transcript", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    calls.push(operation)
+    expect(request?.workspaceID).toBe(workspaceA)
+    if (operation === "meeting.snapshot") {
+      expect(request?.input).toEqual({ include_transcript_channels: true })
+      return { status: "ok", value: { ...rawLiveA, phase: "ready", capture_state: "pending" } }
+    }
+    if (operation !== "meeting.intelligence") throw new Error(`Unexpected operation ${operation}`)
+    expect(request?.input).toEqual({ meeting_id: rawLiveA.meeting_id, include_transcript_channels: true })
+    return { status: "ok", value: { meeting_id: rawLiveA.meeting_id, segments: [], findings: [], proposals: [] } }
+  } }, () => scopeA)
+  await desk.follow(scopeA, workspaceA)
+  await desk.follow(scopeA, workspaceA)
+  expect(calls).toEqual(["meeting.snapshot", "meeting.intelligence", "meeting.snapshot"])
+  expect(desk.room()?.clock?.since).toBeUndefined()
+})
+
+test("a same-room Join replaces a pending host offer but cannot join while audio is active", async () => {
+  const seen: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    seen.push(operation)
+    expect(request?.workspaceID).toBe(workspaceA)
+    expect(request?.input).toEqual({ meeting_id: rawLiveA.meeting_id, request_id: expect.any(String), meet: "abc-defg-hij", mode: "when-addressed", speaking_enabled: false, source: "meet-tab", include_mic: false })
+    return { status: "ok", value: { ...rawLiveA, revision: 5, phase: "waiting", partial_transcript: undefined } }
+  } }, () => scopeA)
+  const join = () => desk.act({ operation: "meeting.join", input: { meet: "abc-defg-hij", mode: "when-addressed", speaking_enabled: false, source: "meet-tab", include_mic: false } })
+  await desk.resume(scopeA, workspaceA, writeWireMessage(MeetingSnapshotSchema, { ...rawLiveA, capture_state: "flowing" }), () => {})
+  expect(await join()).toBe(false)
+  await desk.resume(scopeA, workspaceA, writeWireMessage(MeetingSnapshotSchema, { ...rawLiveA, phase: "ready", capture_state: "pending" }), () => {})
+  expect(await join()).toBe(true)
+  expect(await join()).toBe(false)
+  expect(seen).toEqual(["meeting.join"])
+  expect(desk.room()?.sessionID).toBe(rawLiveA.session_id)
+  expect(desk.room()?.snapshot.captureState).toBeUndefined()
+})
+
+test("a stale view of the previous source cannot animate the meter in the same room", async () => {
+  const current = { ...rawLiveA, revision: 7, phase: "ready", capture_state: "pending", source: "system-audio" }
+  const previous = writeWireMessage(MeetingSnapshotSchema, { ...rawLiveA, revision: 6, capture_state: "flowing" })
+  const desk = createMeetingWorkspace({ request: async () => { throw new Error("Unexpected operation") } }, () => scopeA)
+  await desk.resume(scopeA, workspaceA, writeWireMessage(MeetingSnapshotSchema, current), () => {})
+  const html = renderToString(() => <MeetingSurface meeting={desk} connected generation={1} initialScreen="live" snapshot={previous} />)
+  expect(html).toContain("System audio")
+  expect(html).toContain("Not recording")
+  expect(html).not.toContain("meeting-live-meter")
+  expect(desk.room()?.clock?.since).toBeUndefined()
+})
+
+test("a failed follow or a snapshot missing host status stops the clock and hides old audio without losing Stop", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    calls.push(operation)
+    expect(operation).toBe("meeting.snapshot")
+    expect(request?.workspaceID).toBe(workspaceA)
+    if (calls.length === 1) {
+      expect(request?.input).toEqual({ include_transcript_channels: true })
+      return { status: "failed", error: { code: "service_unavailable", message: "Unavailable" } }
+    }
+    expect(request?.input).toEqual({ meeting_id: rawLiveA.meeting_id, include_transcript_channels: true })
+    return { status: "ok", value: { ...rawLiveA, revision: 5 } }
+  } }, () => scopeA)
+  await desk.resume(scopeA, workspaceA, writeWireMessage(MeetingSnapshotSchema, { ...rawLiveA, capture_state: "flowing" }), () => {})
+  expect(desk.room()?.clock?.since).toBeDefined()
+  for (const read of [() => desk.follow(scopeA, workspaceA), () => desk.refresh()]) {
+    await read()
+    const html = renderToString(() => <MeetingSurface meeting={desk} connected generation={1} initialScreen="live" />)
+    const bar = renderToString(() => <MeetingBar meeting={desk} connected generation={1} />)
+    expect(html).not.toContain("meeting-live-meter")
+    expect(html).not.toContain("partial word in flight")
+    expect(bar).not.toContain(">Live<")
+    expect(bar).toContain("Stop")
+    expect(desk.room()?.clock?.since).toBeUndefined()
+  }
+  expect(calls).toEqual(["meeting.snapshot", "meeting.snapshot"])
+})
+
+test("a host loss supersedes an unfinished refresh and its late flowing snapshot cannot restart the meter", async () => {
+  const pending = Promise.withResolvers<void>()
+  const flowing = { ...rawLiveA, capture_state: "flowing" }
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    calls.push(operation)
+    expect(request?.workspaceID).toBe(workspaceA)
+    if (operation === "meeting.snapshot" && request?.input?.meeting_id === rawLiveA.meeting_id) {
+      await pending.promise
+      return { status: "ok", value: flowing }
+    }
+    if (operation === "meeting.snapshot") {
+      expect(request?.input).toEqual({ include_transcript_channels: true })
+      return { status: "ok", value: { ...flowing, phase: "reconnecting", capture_state: "lost", revision: 5 } }
+    }
+    if (operation !== "meeting.intelligence") throw new Error(`Unexpected operation ${operation}`)
+    expect(request?.input).toEqual({ meeting_id: rawLiveA.meeting_id, include_transcript_channels: true })
+    return { status: "ok", value: { meeting_id: rawLiveA.meeting_id, segments: [], findings: [], proposals: [] } }
+  } }, () => scopeA)
+  await desk.resume(scopeA, workspaceA, writeWireMessage(MeetingSnapshotSchema, flowing), () => {})
+  const previous = desk.refresh()
+  await desk.follow(scopeA, workspaceA)
+  expect(textOf(desk.room()?.snapshot.captureState)).toBe("lost")
+  pending.resolve()
+  await previous
+  expect(textOf(desk.room()?.snapshot.captureState)).toBe("lost")
+  expect(desk.room()?.clock?.since).toBeUndefined()
+  expect(calls).toEqual(["meeting.snapshot", "meeting.snapshot", "meeting.intelligence"])
+})
+
+test("a current agent capture with no participant route keeps local controls and does not offer to replace its source", async () => {
+  const desk = createMeetingWorkspace({ request: async () => { throw new Error("unexpected mutation") } }, () => scopeA)
+  const local = writeWireMessage(MeetingSnapshotSchema, { ...rawLiveA, mode: "listen", source: undefined, include_mic: undefined, capture_state: "flowing" })
+  await desk.resume(scopeA, workspaceA, local, () => {})
+  const html = renderToString(() => <MeetingSurface meeting={desk} connected generation={1} initialScreen="live" />)
+  expect(html).toContain("meeting-live-meter")
+  expect(html).toContain("Source not reported")
+  expect(html).toContain("Mic not reported")
+  expect(html).toContain("Pause")
+  expect(html).toContain("Stop")
+  expect(html).not.toMatch(/<button[^>]*\sdisabled[^>]*>(?:<[^>]*>|\s|<!--[^>]*-->)*Pause\s*</)
+  const sources = renderToString(() => <MeetingSurface meeting={desk} connected generation={1} initialScreen="sources" />)
+  for (const page of [html, sources]) {
+    expect(page).not.toContain("Share on this computer")
+    expect(page).not.toContain("Add Meet link")
+    expect(page).not.toContain("meeting-source-option")
+    expect(page).not.toContain("meeting-chip--active")
+    expect(page).not.toContain("Next meeting:")
+  }
+  expect(sources).toContain("Return to meeting")
+  expect(await desk.act({ operation: "meeting.join", input: { meet: "abc-defg-hij", mode: "listen", speaking_enabled: false } })).toBe(false)
+  expect(await desk.act({ operation: "meeting.control", input: { action: "capture", capture_source: "meet-tab", include_mic: false } })).toBe(false)
+  expect(desk.error()).toContain("cannot switch")
+})
+
+test("switching away from a flowing source freezes the clock before the reply and stale reads cannot restore the old recording", async () => {
+  const calls: string[] = []
+  const reply = Promise.withResolvers<void>()
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    calls.push(operation)
+    expect(request?.workspaceID).toBe(workspaceA)
+    if (operation === "meeting.control") {
+      expect(request?.input).toEqual({ request_id: expect.any(String), meeting_id: rawLiveA.meeting_id, action: "capture", capture_source: "system-audio", include_mic: false })
+      await reply.promise
+      return { status: "ok", value: { ...rawLiveA, source: "system-audio", phase: "ready", capture_state: "pending", revision: 5 } }
+    }
+    if (operation !== "meeting.snapshot") throw new Error(`Unexpected operation ${operation}`)
+    expect(request?.input).toEqual({ meeting_id: rawLiveA.meeting_id, include_transcript_channels: true })
+    return { status: "ok", value: { ...rawLiveA, capture_state: "flowing" } }
+  } }, () => scopeA)
+  await desk.resume(scopeA, workspaceA, writeWireMessage(MeetingSnapshotSchema, { ...rawLiveA, capture_state: "flowing" }), () => {})
+  const view = () => renderToString(() => <MeetingSurface meeting={desk} connected generation={1} initialScreen="live" />)
+  expect(view()).toContain("meeting-live-meter")
+  const switched = desk.act({ operation: "meeting.control", input: { action: "capture", capture_source: "system-audio", include_mic: false } })
+  expect(view()).not.toContain("meeting-live-meter")
+  expect(desk.room()?.clock?.since).toBeUndefined()
+  reply.resolve()
+  expect(await switched).toBe(true)
+  await desk.refresh()
+  expect(view()).toContain("System audio")
+  expect(view()).toContain("Not recording")
+  expect(view()).not.toContain("meeting-live-meter")
+  expect(calls).toEqual(["meeting.control", "meeting.snapshot"])
+})
 
 test("meeting shortcuts return to a bound participant without starting another capture and source choices describe the next call", () => {
   const desk = createMeetingWorkspace({ request: async () => { throw new Error("unexpected request") } }, () => scopeA)

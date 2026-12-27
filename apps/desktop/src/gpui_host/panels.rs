@@ -524,15 +524,6 @@ impl Desktop {
                 .flex()
                 .flex_col()
                 .w_full();
-            if let Some(notice) = self.attention_output.authorization.notice() {
-                attention_page = attention_page.child(
-                    div()
-                        .pb(px(12.))
-                        .text_size(px(14.))
-                        .text_color(rgb(palette.secondary_ink))
-                        .child(notice),
-                );
-            }
             let delivery = if attention.enabled {
                 attention
             } else {
@@ -605,24 +596,51 @@ impl Desktop {
                     },
                     true,
                 ))
-                .child(settings_pages::pref_row(
-                    "Notification content",
-                    "Content visible on your lock screen.",
+                .child(attention_choices(
+                    attention,
+                    self.sender.clone(),
                     compact,
                     palette,
-                    settings_pages::pref_value_badge(
-                        "settings-attention-content",
-                        "Status only",
-                        palette.secondary_ink,
-                        palette,
-                    ),
                 ))
+                .child({
+                    let access = &self.attention_output.authorization;
+                    let request = access.can_request();
+                    let hint = if delivery.notifications {
+                        access
+                            .notice()
+                            .unwrap_or(if access.allowed() == Some(true) {
+                                "macOS allows notifications."
+                            } else {
+                                "Check whether macOS allows notifications."
+                            })
+                    } else {
+                        "Turn on System alerts to check notification access."
+                    };
+                    let action = if delivery.notifications {
+                        self.button(
+                            "attention-check-access",
+                            if request {
+                                "Request access"
+                            } else {
+                                "Check access"
+                            },
+                            None,
+                            Action::NotificationAccess { request },
+                        )
+                        .min_w(px(136.))
+                        .into_any_element()
+                    } else {
+                        div().min_w(px(136.)).into_any_element()
+                    };
+                    settings_pages::pref_row("Notification access", hint, compact, palette, action)
+                        .min_h(px(if compact { 80. } else { 96. }))
+                })
                 .child({
                     let sender = self.sender.clone();
                     settings_pages::pref_link_row(
                         "settings-attention-voice".to_owned(),
                         "Voice & audio",
-                        "Preview or change alert sounds.",
+                        "Set voice chat and Live Control sounds.",
                         "Voice & audio",
                         compact,
                         palette,
@@ -3922,7 +3940,10 @@ fn desktop_update_panel(
                     .role(Role::Status)
                     .text_size(px(13.))
                     .text_color(rgb(palette.secondary_ink))
-                    .child(format!("Installed v{}. {detail}", release.version)),
+                    .child(gpui_view::said(format!(
+                        "Installed v{}. {detail}",
+                        release.version
+                    ))),
             );
             if !relaunch_blocked && !relaunch_attempted {
                 let restart = sender.clone();
@@ -3946,7 +3967,9 @@ fn desktop_update_panel(
                     .role(Role::Status)
                     .text_size(px(13.))
                     .text_color(rgb(palette.secondary_ink))
-                    .child("Verifying and installing Desktop, terminal and runtime…"),
+                    .child(gpui_view::said(
+                        "Verifying and installing Desktop, terminal and runtime…",
+                    )),
             );
         } else if let Some(reason) = updates.install_blocker(phase) {
             panel = panel.child(hint(reason, palette));
@@ -4027,7 +4050,7 @@ fn desktop_update_panel(
                 .role(Role::Alert)
                 .text_size(px(13.))
                 .text_color(rgb(palette.danger_ink))
-                .child(view::safe_text(error)),
+                .child(gpui_view::said(view::safe_text(error))),
         );
     }
     panel
@@ -4048,6 +4071,100 @@ fn voice_card(missing: bool, playing: bool) -> VoiceCard {
     } else {
         VoiceCard::Play
     }
+}
+
+fn attention_choices(
+    attention: preferences::Attention,
+    sender: Sender<Action>,
+    compact: bool,
+    palette: ShellPalette,
+) -> Div {
+    use preferences::AttentionCue;
+    let choice = |id: &'static str,
+                  text: &'static str,
+                  label: &'static str,
+                  next: preferences::Attention| {
+        let selected = attention == next;
+        let tx = sender.clone();
+        settings_pages::pref_segment_button(
+            gpui_view::action_button(
+                id.into(),
+                text.into(),
+                label.into(),
+                Some(selected),
+                Rc::new(move || {
+                    let _ = tx.try_send(Action::Attention(next));
+                }),
+            )
+            .role(Role::RadioButton),
+            selected,
+            palette,
+        )
+    };
+    let sounds = settings_pages::pref_segmented_group(
+        "settings-attention-cue",
+        Role::RadioGroup,
+        "Audio cue",
+        244.,
+        palette,
+    )
+    .children(
+        [
+            ("attention-event", "Event", AttentionCue::Event),
+            ("attention-glass", "Glass", AttentionCue::Glass),
+            ("attention-felt", "Felt", AttentionCue::Felt),
+        ]
+        .map(|(id, label, cue)| {
+            choice(
+                id,
+                label,
+                label,
+                preferences::Attention { cue, ..attention },
+            )
+        }),
+    );
+    let details = settings_pages::pref_segmented_group(
+        "settings-attention-content",
+        Role::RadioGroup,
+        "Notification content",
+        272.,
+        palette,
+    )
+    .child(choice(
+        "attention-private",
+        "Status only",
+        "Status only",
+        preferences::Attention {
+            show_session_title: false,
+            ..attention
+        },
+    ))
+    .child(choice(
+        "attention-title",
+        "Title + status",
+        "Session title and status",
+        preferences::Attention {
+            show_session_title: true,
+            ..attention
+        },
+    ));
+    column()
+        .gap(px(0.))
+        .w_full()
+        .child(settings_pages::pref_row(
+            "Audio cue",
+            "Event uses a distinct sound for each alert.",
+            compact,
+            palette,
+            sounds,
+        ))
+        .child(settings_pages::pref_row(
+            "Notification content",
+            "Content visible on your lock screen.",
+            compact,
+            palette,
+            details,
+        ))
 }
 
 fn attention_volume_controls(
@@ -7416,30 +7533,115 @@ mod plugins_tests {
 mod appearance_tests {
     use super::*;
 
+    struct UpdateFixture {
+        updates: ui::DesktopUpdates,
+        focus: FocusHandle,
+        actions: Sender<Action>,
+    }
+    impl Render for UpdateFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            desktop_update_panel(
+                &self.updates,
+                &ui::ConnectionPhase::Idle,
+                (false, false),
+                &self.focus,
+                self.actions.clone(),
+                presentation::shell_palette("dark", true),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_failed_install_shows_the_exchange_outcome_without_offering_a_restart(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::updates::InstallError;
+        let (actions, sent) = async_channel::unbounded();
+        let (fixture, cx) = cx.add_window_view(move |_, cx| UpdateFixture {
+            updates: ui::DesktopUpdates {
+                latest: Some(ui::DesktopUpdate {
+                    version: "8.0.0".into(),
+                    available: true,
+                    release_url: "https://example.test/release".into(),
+                    notes: String::new(),
+                    desktop_artifacts_listed: true,
+                }),
+                ..Default::default()
+            },
+            focus: cx.focus_handle().tab_stop(true),
+            actions,
+        });
+        for (failure, expected) in [
+            (InstallError::Exchange, "The installed copy is unchanged."),
+            (
+                InstallError::Cli,
+                "The previous Desktop application was restored.",
+            ),
+            (InstallError::Rollback, "Desktop could not be restored."),
+        ] {
+            gpui_view::spoken_log::take();
+            fixture.update(cx, |panel, cx| {
+                panel.updates.installing = true;
+                panel.updates.error = None;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let labels = gpui_view::spoken_log::names();
+            assert!(
+                labels
+                    .iter()
+                    .any(|text| text == "Verifying and installing Desktop, terminal and runtime…")
+            );
+            assert!(cx.debug_bounds("desktop-update-error").is_none());
+            assert!(cx.debug_bounds("finish-desktop-update").is_none());
+            fixture.update(cx, |panel, cx| {
+                panel.updates.finish_install(Err(failure.to_string()));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let labels = gpui_view::spoken_log::names();
+            assert!(
+                labels.iter().any(|text| text.contains(expected)),
+                "{labels:?}"
+            );
+            assert!(
+                !labels
+                    .iter()
+                    .any(|text| text.contains("Verifying and installing")
+                        || text.starts_with("Installed v"))
+            );
+            assert!(cx.debug_bounds("desktop-update-result").is_some());
+            assert!(cx.debug_bounds("desktop-update-error").is_some());
+            assert!(cx.debug_bounds("finish-desktop-update").is_none());
+            assert!(sent.try_recv().is_err());
+        }
+        fixture.update(cx, |panel, cx| {
+            panel.updates.installing = true;
+            panel.updates.error = None;
+            panel
+                .updates
+                .finish_install(Ok("/synthetic/next.app".into()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            gpui_view::spoken_log::names()
+                .iter()
+                .any(|text| text == "Installed v8.0.0. Restart Desktop to finish.")
+        );
+        assert!(cx.debug_bounds("desktop-update-error").is_none());
+        let restart = cx.debug_bounds("finish-desktop-update").unwrap();
+        cx.simulate_click(restart.center(), Default::default());
+        assert!(matches!(sent.try_recv(), Ok(Action::FinishDesktopUpdate)));
+        assert!(sent.try_recv().is_err());
+    }
+
     #[gpui::test]
     fn desktop_update_control_keeps_focus_and_prior_result_through_failure_and_retry(
         cx: &mut gpui::TestAppContext,
     ) {
-        struct Fixture {
-            updates: ui::DesktopUpdates,
-            focus: FocusHandle,
-            actions: Sender<Action>,
-        }
-        impl Render for Fixture {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                desktop_update_panel(
-                    &self.updates,
-                    &ui::ConnectionPhase::Idle,
-                    (false, false),
-                    &self.focus,
-                    self.actions.clone(),
-                    presentation::shell_palette("dark", true),
-                )
-            }
-        }
-
         let (actions, sent) = async_channel::unbounded();
-        let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
+        let (fixture, cx) = cx.add_window_view(move |_, cx| UpdateFixture {
             updates: ui::DesktopUpdates {
                 latest: Some(ui::DesktopUpdate {
                     version: "8.0.0".into(),
@@ -7684,6 +7886,48 @@ mod appearance_tests {
             actions.try_recv(),
             Ok(Action::Presentation(PresentationChange::Theme("light")))
         ));
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn notification_cue_and_private_lock_screen_choices_dispatch_independent_preferences(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture(Sender<Action>);
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                attention_choices(
+                    preferences::Attention::default(),
+                    self.0.clone(),
+                    false,
+                    presentation::shell_palette("dark", true),
+                )
+            }
+        }
+        let (sender, actions) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture(sender));
+        cx.simulate_resize(gpui::size(px(384.), px(600.)));
+        for (id, cue, title) in [
+            ("attention-felt", preferences::AttentionCue::Felt, false),
+            ("attention-glass", preferences::AttentionCue::Glass, false),
+            ("attention-event", preferences::AttentionCue::Event, false),
+            ("attention-title", preferences::AttentionCue::Event, true),
+            ("attention-private", preferences::AttentionCue::Event, false),
+        ] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            assert!(bounds.left() >= px(0.) && bounds.right() <= px(384.));
+            cx.simulate_click(bounds.center(), Default::default());
+            let expected = preferences::Attention {
+                cue,
+                show_session_title: title,
+                ..Default::default()
+            };
+            assert!(matches!(actions.try_recv(), Ok(Action::Attention(next)) if next == expected));
+            assert!(actions.try_recv().is_err());
+        }
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(actions.try_recv(), Ok(Action::Attention(_))));
         assert!(actions.try_recv().is_err());
     }
 

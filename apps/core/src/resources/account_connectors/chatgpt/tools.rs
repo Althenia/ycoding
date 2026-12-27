@@ -54,16 +54,21 @@ pub struct Listing {
 impl Listing {
     pub async fn wait(&self, first: &FirstWait) {
         let deadline = *first.0.get_or_init(|| Instant::now() + FIRST_LIST_WAIT);
-        let mut known = self.known.clone();
-        let listed_before =
-            crate::exec::timeout(FIRST_LIST_WAIT, known.wait_for(|known| known.is_some()))
-                .await
-                .is_ok_and(|known| known.is_ok_and(|known| *known == Some(true)));
-        if listed_before {
+        if Instant::now() >= deadline {
             return;
         }
-        let mut complete = self.complete.clone();
-        let _ = crate::exec::timeout_at(deadline, complete.wait_for(|complete| *complete)).await;
+        let _ = crate::exec::timeout_at(deadline, async {
+            let mut known = self.known.clone();
+            if known
+                .wait_for(Option::is_some)
+                .await
+                .is_ok_and(|known| *known == Some(false))
+            {
+                let mut complete = self.complete.clone();
+                let _ = complete.wait_for(|complete| *complete).await;
+            }
+        })
+        .await;
     }
 }
 

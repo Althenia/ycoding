@@ -21,7 +21,7 @@ afterEach(async () => {
 })
 
 describe("combined installer", () => {
-  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
+  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
     const f = await desktopFixture(version)
     const base = `https://github.com/Althenia/ycoding/releases/download/v${version}`
     const result = await f.run()
@@ -506,13 +506,15 @@ exit 0
     }
   }, 600_000)
 
-  test.each(["0.4.2", "0.4.3-alpha.1", "0.4.3", "0.4.4", "0.4.5", "0.4.6"])("an Ubuntu alpha store cannot be rolled back to %s", async (version) => {
-    const fixture = await setup({ system: "Linux", machine: "x86_64", version })
+  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3"].flatMap((installed) =>
+    ["0.4.2", "0.4.3-alpha.1", "0.4.3", "0.4.4", "0.4.5", "0.4.6"].map((version) => ({ installed, version })),
+  ).concat([{ installed: "0.4.3-alpha.3", version: "0.4.3-alpha.2" }]))("an alpha store cannot be rolled back: %p", async (item) => {
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version: item.version })
     const install = path.join(fixture.home, ".ycoding/bin")
-    await installedAs(install, "0.4.3-alpha.2")
+    await installedAs(install, item.installed)
     const result = await runInstaller(fixture)
     expect(result.exitCode).not.toBe(0)
-    expect(result.stderr).toContain(`ycoding 0.4.3-alpha.2 cannot go back to ${version}`)
+    expect(result.stderr).toContain(`ycoding ${item.installed} cannot go back to ${item.version}`)
     expect(await releaseRequests(fixture)).toEqual([])
     expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(prior)
     expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
@@ -2322,7 +2324,7 @@ describe.skipIf(process.platform !== "darwin")("a pinned macOS reinstall", () =>
 })
 
 describe("Linux x64 releases", () => {
-  test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.3", "0.4.3", "0.4.6"])("refuses Linux for v%s and names the first Linux version before any request", async (version) => {
+  test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.30", "0.4.3", "0.4.6"])("refuses Linux for v%s and names the first Linux version before any request", async (version) => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version })
     const result = await runInstaller(fixture, { YCODING_VERSION: version })
     expect(result.exitCode).not.toBe(0)
@@ -2330,7 +2332,7 @@ describe("Linux x64 releases", () => {
     expect(await releaseRequests(fixture)).toEqual([])
   })
 
-  test.each(["0.4.3-alpha.2", "0.4.7", "0.4.10", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
+  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.4.10", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version })
     const files = { "ycoding-native": nativeExecutable, "ycoding-runtime": "#!/bin/sh\nexit 0\n", "ycoding-chrome-host": "#!/bin/sh\nexit 1\n" }
     for (const [name, content] of Object.entries(files)) await writeExecutable(path.join(fixture.fixture, name), content)

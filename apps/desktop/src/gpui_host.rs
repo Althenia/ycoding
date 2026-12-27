@@ -284,6 +284,9 @@ enum Action {
     OpenAppearance,
     CloseAppearance,
     Attention(preferences::Attention),
+    NotificationAccess {
+        request: bool,
+    },
     AppPreferences(preferences::App),
     Model(ui::ModelChoice),
     ModelSpeed(ui::ModelChoice),
@@ -462,6 +465,7 @@ struct Desktop {
     scroll: ScrollHandle,
     transcript_ui: gpui_view::TranscriptUi,
     retained_transcript: Option<Arc<State>>,
+    restoring_footer: Option<footer::Items>,
     palette: palette::PaletteState,
     return_focus: Option<FocusHandle>,
     shortcuts: ShortcutEditor,
@@ -1263,15 +1267,13 @@ impl Desktop {
         window.focus(&initial_focus, cx);
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
-        cx.observe_window_activation(window, |root, window, cx| {
-            if window.is_window_active()
-                && let Some(desktop) = &mut root.0
-            {
+        access::observe_window_return(window, cx, |root| {
+            if let Some(desktop) = &mut root.0 {
+                desktop.attention_output.clear_notifications();
+                desktop.attention_output.check_access(false);
                 desktop.on_window_focus_recheck();
             }
-            cx.notify();
-        })
-        .detach();
+        });
         cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
             .detach();
         let closing = cx.weak_entity();
@@ -1557,6 +1559,7 @@ impl Desktop {
             scroll: transcript_scroll.clone(),
             transcript_ui: gpui_view::TranscriptUi::new(transcript_scroll),
             retained_transcript: None,
+            restoring_footer: None,
             palette: Default::default(),
             return_focus: None,
             shortcuts: ShortcutEditor::load(settings_path.clone()),
@@ -1821,7 +1824,7 @@ impl Desktop {
         let scope = (snapshot.connection.generation, revision);
         if self.attention_scope != scope {
             self.attention
-                .reset(|effect| self.attention_output.effect(effect));
+                .reset(|effect| self.attention_output.effect(effect, None));
             self.attention_output.reset();
             self.attention_scope = scope;
         }
@@ -1846,12 +1849,14 @@ impl Desktop {
                     self.attention_output.settings,
                     window.is_window_active(),
                     |effect| {
-                        self.attention_output.effect(effect);
+                        self.attention_output
+                            .effect(effect, Some((&snapshot, event)));
                     },
                 );
             }
         }
-        let attention_changed = self.attention_output.drain() | !events.is_empty();
+        let attention_changed =
+            self.attention_output.drain(window.is_window_active()) | !events.is_empty();
         let composing = self.composer.is_composing();
         let composition_ended = self.composing && !composing;
         self.composing = composing;
@@ -1863,6 +1868,7 @@ impl Desktop {
         }
         let update_installed =
             snapshot.desktop_update.installed.is_some() && !self.update_relaunch.attempted();
+        self.follow_tool_footer(&snapshot);
         let prior_page = self.state.page;
         if self.state.model_catalog_epoch != snapshot.model_catalog_epoch {
             self.requested_models = None;
@@ -3887,13 +3893,24 @@ impl Desktop {
                     Err(error) => self.app_preferences_notice = Some(error.to_string()),
                 }
             }
+            Action::NotificationAccess { request } => self.attention_output.check_access(request),
             Action::Attention(settings) => {
+                let previous = self.attention_output.settings;
                 self.attention_output.settings = settings;
-                if !settings.enabled || !settings.notifications {
+                if !settings.enabled
+                    || !settings.notifications
+                    || settings.show_session_title != previous.show_session_title
+                {
                     self.attention_output.clear_notifications();
                 }
+                if settings.enabled
+                    && settings.notifications
+                    && (!previous.enabled || !previous.notifications)
+                {
+                    self.attention_output.check_access(false);
+                }
                 attention::Attention::settings_changed(settings, |effect| {
-                    self.attention_output.effect(effect)
+                    self.attention_output.effect(effect, None)
                 });
                 if settings
                     .save(&self.layout_path.with_file_name("attention.json"))
@@ -5530,6 +5547,17 @@ fn column() -> Div {
     div().flex().flex_col().min_w_0().gap_2()
 }
 
+fn reading_track(margin: f32, full_width: bool, tool_page: bool) -> Div {
+    column()
+        .scene_probe("reading-track")
+        .relative()
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .flex_1()
+        .when(!full_width && !tool_page, |page| page.px(px(margin)).pt_3())
+}
+
 fn title(text: &str) -> Div {
     div()
         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -5874,41 +5902,35 @@ impl Desktop {
         } else {
             top_bar
         };
-        let page = column()
-            .scene_probe("reading-track")
-            .relative()
-            .w_full()
-            .min_w_0()
-            .min_h_0()
-            .flex_1()
-            .when(
-                !atelier && state.page != Page::Settings && !railed && !office,
-                |page| page.px(px(margin)).pt_3(),
+        let page = reading_track(
+            margin,
+            atelier || state.page == Page::Settings || railed || office,
+            self.tool_page_open(),
+        )
+        .children(strip)
+        .when_some(self.notice(), |view, notice| {
+            view.child(
+                div()
+                    .id("desktop-notice")
+                    .role(Role::Alert)
+                    .mx(px(if atelier { margin } else { 0. }))
+                    .mt_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(rgb(palette.sheet))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .shadow(shell::paper_shadow(palette))
+                    .text_size(px(13.))
+                    .child(crate::view::safe_text(notice))
+                    .children(crate::team_control::is_shell_gone_notice(notice).then(|| {
+                        self.button("dismiss-notice", "Dismiss", None, Action::DismissNotice)
+                    })),
             )
-            .children(strip)
-            .when_some(self.notice(), |view, notice| {
-                view.child(
-                    div()
-                        .id("desktop-notice")
-                        .role(Role::Alert)
-                        .mx(px(if atelier { margin } else { 0. }))
-                        .mt_2()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .bg(rgb(palette.sheet))
-                        .border_1()
-                        .border_color(rgb(palette.divider))
-                        .shadow(shell::paper_shadow(palette))
-                        .text_size(px(13.))
-                        .child(crate::view::safe_text(notice))
-                        .children(crate::team_control::is_shell_gone_notice(notice).then(|| {
-                            self.button("dismiss-notice", "Dismiss", None, Action::DismissNotice)
-                        })),
-                )
-            })
-            .child(body)
-            .children(self.completion_overlay(anchor, palette));
+        })
+        .child(body)
+        .children(self.completion_overlay(anchor, palette));
         let page = if self.chrome_proposal.is_some() {
             motion::enter(page, "interaction-in")
         } else if let Some(screen) = self.management_console.open {
@@ -8072,6 +8094,48 @@ mod tests {
             Some(Intent::Send(draft))
                 if draft.text == format!("Why this sprocket?\n\n{expected_context}")
         ));
+    }
+
+    #[gpui::test]
+    fn session_tool_track_stays_put_while_the_session_row_reloads(cx: &mut gpui::TestAppContext) {
+        struct Track {
+            loaded: bool,
+            tool: bool,
+        }
+        impl Render for Track {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let width = f32::from(window.viewport_size().width);
+                column().size_full().child(
+                    reading_track(shell::margin(width), self.loaded, self.tool)
+                        .child(div().debug_selector(|| "tool-origin".into()).size(px(8.))),
+                )
+            }
+        }
+        let (track, cx) = cx.add_window_view(|_, _| Track {
+            loaded: true,
+            tool: true,
+        });
+        for width in [950., 1440.] {
+            cx.simulate_resize(size(px(width), px(816.)));
+            for (loaded, tool) in [(true, true), (false, true), (true, true), (false, false)] {
+                cx.update(|_, cx| {
+                    track.update(cx, |view, cx| {
+                        *view = Track { loaded, tool };
+                        cx.notify();
+                    })
+                });
+                let bounds = cx.debug_bounds("tool-origin").unwrap();
+                assert_eq!(
+                    bounds.left(),
+                    px(if tool { 0. } else { shell::margin(width) })
+                );
+                if tool {
+                    assert_eq!(bounds.top(), px(0.));
+                } else {
+                    assert!(bounds.top() > px(0.));
+                }
+            }
+        }
     }
 
     #[test]

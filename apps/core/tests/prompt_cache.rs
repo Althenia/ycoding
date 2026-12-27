@@ -497,11 +497,11 @@ fn one_shot_helpers_omit_markers_and_request_explicit_or_off_where_supported() {
         ycoding_ai::route::Route::anthropic().model("claude-sonnet-4-5"),
     ));
     assert!(!anthropic.contains("cache_control"), "{anthropic}");
-    let gemini = |model: &str| {
-        wire(llm::Request::new(
-            ycoding_ai::google::route(ycoding_ai::google::Config::default()).model(model),
-        ))
-    };
+    let google = ycoding_ai::google::route(ycoding_ai::google::Config {
+        auth: Some(ycoding_ai::auth::Auth::None),
+        ..Default::default()
+    });
+    let gemini = |model: &str| wire(llm::Request::new(google.model(model)));
     let charged = gemini("gemini-4-neon");
     assert!(
         charged.contains(r#""cacheControl":{"mode":"OFF"}"#),

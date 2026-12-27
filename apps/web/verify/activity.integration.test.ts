@@ -136,6 +136,29 @@ describe("Activity navigation", () => {
     await until(page, `remoteOperationReport().operations['session.snapshot'] > window.headCount && !!document.querySelector('.quick-dock [data-shell-id="sh_team"] button')`)
   }
 
+  test("the compact desk exposes each quick panel action above the review strip", async () => {
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(950, 816)
+      await page.setReducedMotion(true)
+      await page.navigate(`${url}?view=chat&sessionView=focus&acceptedPreview=1#screen/5`)
+      for (const [screen, actions] of [[5, ["View team", "View projects"]], [6, ["All settings", "Voice & audio", "Live Control", "Privacy & permissions"]]] as const) {
+        await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-navigate', { detail: ${screen} }))`)
+        const dock = `document.querySelector('.quick-dock[data-screen="${screen}"]')`
+        await until(page, `!!${dock}?.querySelector('.quick-dock__row')`)
+        for (const label of actions) {
+          expect(await page.evaluate(`(() => {
+            const button = [...${dock}.querySelectorAll('.quick-dock__row')].find(item => item.innerText.trim() === ${JSON.stringify(label)})
+            if (!button) return false
+            button.scrollIntoView({block: 'nearest', behavior: 'instant'})
+            const rect = button.getBoundingClientRect(), bottom = document.querySelector('#checkBar')?.getBoundingClientRect().top ?? innerHeight
+            return rect.top >= 0 && rect.bottom <= bottom && [rect.top + 3,rect.bottom - 3].every(y => button.contains(document.elementFromPoint(rect.left + rect.width / 2,y)))
+          })()`), label).toBe(true)
+        }
+      }
+    } finally { await page.close() }
+  }, 60_000)
+
   test("Sessions, Activity and Artifacts share the v3 header, navigation and row rhythm", async () => {
     const page = await browser.openPage()
     try {

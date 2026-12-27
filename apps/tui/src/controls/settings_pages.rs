@@ -294,47 +294,62 @@ pub(super) fn build(app: &App, controls: &Controls, id: PageId, page: &mut Page<
 
 fn notifications(app: &App, at: usize, page: &mut Page<'_>) {
     page.title = "Notifications";
-    let alerts = flag(app, &["attention", "enabled"], true);
+    let settings = app.settings.attention();
     page.section("Attention");
-    page.setting(
-        Row::Flag("attention", "enabled", true),
-        at,
-        "Attention alerts",
-        switch(alerts),
-        "Master switch for the events below.",
-    );
-    for (label, about) in [
+    for (label, key, about) in [
+        ("Attention alerts", "enabled", ""),
         (
             "Needs your input",
+            "needs_input",
             "Questions and decisions waiting for you.",
         ),
-        ("Task complete", ""),
-        ("Task failed", ""),
+        ("Task complete", "task_complete", ""),
+        ("Task failed", "task_failed", ""),
     ] {
-        page.fact(label, switch(alerts), about);
-    }
-    page.section("Delivery");
-    for (label, key, about) in [
-        ("Attention sound", "sound", "Play the attention sound."),
-        (
-            "System alerts",
-            "notifications",
-            "Show alerts outside YCoding.",
-        ),
-    ] {
-        let on = flag(app, &["attention", key], true);
         page.setting(
             Row::Flag("attention", key, true),
             at,
             label,
-            switch(on),
+            switch(settings[key] != false),
             about,
         );
     }
-    page.fact(
+    page.section("Delivery");
+    page.setting(
+        Row::Flag("attention", "sound", true),
+        at,
+        "Attention sound",
+        switch(settings["sound"] != false),
+        "",
+    );
+    page.setting(
+        Row::Cycle(&["attention", "cue"], &["event", "glass", "felt"]),
+        at,
+        "Audio cue",
+        match settings["cue"].as_str() {
+            Some("glass") => "Glass",
+            Some("felt") => "Felt",
+            _ => "Event",
+        },
+        "",
+    );
+    page.setting(
+        Row::Flag("attention", "notifications", true),
+        at,
+        "System alerts",
+        switch(settings["notifications"] != false),
+        "Show alerts outside YCoding. Allow them in system settings.",
+    );
+    page.setting(
+        Row::Flag("attention", "show_session_title", false),
+        at,
         "Notification content",
-        NO_SWITCH,
-        "The terminal has no lock-screen content filter.",
+        if settings["show_session_title"] == true {
+            "Include text"
+        } else {
+            "Status only"
+        },
+        "Include text may show the Session title on the lock screen.",
     );
     page.setting(
         Row::Page(PageId::Voice),
@@ -343,8 +358,22 @@ fn notifications(app: &App, at: usize, page: &mut Page<'_>) {
         "›",
         "Preview or change alert sounds.",
     );
-    page.related(at, &[("Notifications inbox", Row::Run(Command::Reviews))]);
-    reset_row(page, at, "Reset notifications", "All three alerts on.");
+    page.section("Related pages");
+    page.setting(
+        Row::Run(Command::Reviews),
+        at,
+        "Notifications inbox",
+        "›",
+        "",
+    );
+    let reset = at == page.rows.len();
+    page.body.insert(0, Body::HeaderReset(reset));
+    page.rows.push(Row::Reset);
+    if reset {
+        page.hint = "enter: all alerts on · event sounds · status only · esc back".into();
+    } else if at == 0 {
+        page.hint = "↑ reset · ↓ next · enter toggle master · tab · / search · esc".into();
+    }
 }
 
 fn live_control(app: &App, at: usize, page: &mut Page<'_>) {
@@ -1135,9 +1164,23 @@ fn reset(app: &mut App, controls: &mut Controls) -> Next {
             )
         }
         PageId::Notifications => {
-            for key in ["enabled", "notifications", "sound"] {
+            for key in [
+                "enabled",
+                "needs_input",
+                "task_complete",
+                "task_failed",
+                "notifications",
+                "sound",
+            ] {
                 save(app, controls, &["attention", key], json!(true));
             }
+            save(app, controls, &["attention", "cue"], json!("event"));
+            save(
+                app,
+                controls,
+                &["attention", "show_session_title"],
+                json!(false),
+            );
             Next::None
         }
         PageId::Office => {

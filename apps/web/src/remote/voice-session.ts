@@ -1,3 +1,4 @@
+import { outputIssue, outputUnavailable } from "./voice-output"
 import type { VoiceOptions } from "@ycoding-ai/remote"
 import type { projectOf } from "./coordination"
 import type { SessionInfoView } from "./store"
@@ -48,7 +49,7 @@ type VoiceAttempt = {
 type Options = {
   readonly openAudio: (events: {
     readonly frame: (pcm: Uint8Array) => void
-    readonly lost: () => void
+    readonly lost: (reason?: "output") => void
     readonly playback: (outputID: string | undefined) => void
   }, signal: AbortSignal) => Promise<VoiceAudio>
   readonly openStream: (input: VoiceSelection & { readonly sessionID: string; readonly provider: VoiceChoice; readonly clientEpoch: string },
@@ -67,8 +68,10 @@ function audibleInput(pcm: Uint8Array): boolean {
   return energy >= 480 * 0.04 ** 2
 }
 
-function microphoneMessage(cause: unknown) {
-  const name = cause instanceof Error ? cause.name : undefined
+function audioSetupMessage(cause: unknown) {
+  const issue = outputIssue(cause)
+  if (issue) return issue
+  const name = cause instanceof Error || cause instanceof DOMException ? cause.name : undefined
   if (name === "NotAllowedError" || name === "SecurityError") return "Microphone permission was denied. Allow it in your browser, then try again."
   if (name === "NotFoundError") return "No microphone was found. Connect one, then try again."
   return "Cannot open the microphone. Check your device, then try again."
@@ -132,12 +135,12 @@ export function createVoiceSession(options: Options) {
           if (attempt.speechFrames >= 3) { attempt.speechFrames = 0; interrupt() }
           if (active === attempt && attempt.stream?.sendAudio(pcm) === false) failed(attempt, connectionLost)
         },
-        lost: () => failed(attempt, "Microphone access was lost. Check your device or permission, then start again."),
+        lost: reason => failed(attempt, reason === "output" ? outputUnavailable : "Microphone access was lost. Check your device or permission, then start again."),
         playback: (id) => {
           if (id !== undefined && attempt.interrupted.has(id)) return
           if (active === attempt && state.kind === "live" && state.playing !== (id !== undefined)) update({ ...state, playing: id !== undefined })
         },
-      }, signal).catch((cause: unknown) => { failed(attempt, microphoneMessage(cause)); return undefined })
+      }, signal).catch((cause: unknown) => { failed(attempt, audioSetupMessage(cause)); return undefined })
       if (!audio) return
       if (active !== attempt) { audio.close(); return }
       attempt.audio = audio

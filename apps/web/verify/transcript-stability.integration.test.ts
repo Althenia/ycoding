@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { launchBrowser, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeRecord, decodeString, type Page } from "./cdp"
+import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString, type Page } from "./cdp"
 import { summarizeCapturedChanges } from "../src/remote/presentation/file-change-summary"
 
 const port = 4424
@@ -292,12 +292,25 @@ test("a 150-Session window mounts bounded rows and keeps the reader anchored whi
     await page.setViewport(1440, 900)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=14501&pageRows=200`)
     await wait(page, `window.remoteInventoryReport?.().rows === 200 && document.querySelectorAll('.sessions-table__row').length > 0`)
-    const window150 = await page.evaluate(`({ mounted: document.querySelectorAll('.sessions-table__row').length, count: document.querySelector('.sessions-table').getAttribute('aria-rowcount'), indexes: [...document.querySelectorAll('.sessions-table__row')].slice(0, 2).map(row => row.getAttribute('aria-rowindex')) })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, mounted: (decodeNumber)(record["mounted"]), count: (decodeNullable(decodeString))(record["count"]), indexes: (decodeArray(decodeString))(record["indexes"]) } })
-    expect(window150.mounted).toBeGreaterThan(0)
+    const table = '.sessions-table[role="table"][aria-label="Sessions"]'
+    const readWindow = () => page.evaluate(`(() => {
+      const table = document.querySelector('${table}')
+      const rows = [...table.querySelectorAll('[role="row"]')]
+      return {
+        mounted: rows.length,
+        count: Number(table.getAttribute('aria-rowcount')),
+        headers: table.querySelectorAll('[role="columnheader"]').length,
+        indexes: rows.slice(0, 2).map(row => Number(row.getAttribute('aria-rowindex'))),
+      }
+    })()`, (value: unknown) => {
+      const record = decodeRecord(value)
+      return { mounted: decodeNumber(record["mounted"]), count: decodeNumber(record["count"]), headers: decodeNumber(record["headers"]), indexes: decodeArray(decodeNumber)(record["indexes"]) }
+    })
+    const initial = await readWindow()
+    expect(initial.mounted).toBeGreaterThan(0)
     expect(await page.evaluate(`document.querySelectorAll('.sessions-table__row[data-enter]').length`, decodeNumber)).toBeGreaterThan(0)
-    expect(window150.mounted).toBeLessThanOrEqual(50)
-    expect(Number(window150.count)).toBe(await page.evaluate(`window.remoteInventoryReport().rows`, decodeNumber) + 1)
-    expect(window150.indexes.every((value) => value !== null && Number(value) >= 2)).toBe(true)
+    expect(initial.mounted).toBeLessThanOrEqual(50)
+    expect(initial).toMatchObject({ count: 200, headers: 0, indexes: [1, 2] })
 
     const anchored = async (setup: string, trigger: string) => {
       const before = await page.evaluate(`(() => { const report = window.remoteInventoryReport(); return report.rows + ':' + report.firstListed })()`)
@@ -306,7 +319,9 @@ test("a 150-Session window mounts bounded rows and keeps the reader anchored whi
       await page.evaluate(`(() => { const root=document.querySelector('.workspace__scroll'); const bounds=root.getBoundingClientRect(); const row=[...document.querySelectorAll('.sessions-table__row')].find(item=>item.getBoundingClientRect().top>=bounds.top); window.anchorRow=row; window.anchorBase=row.getBoundingClientRect().top; window.samples=[]; window.sampling=true; const tick=()=>{ if(!window.sampling) return; window.samples.push(window.anchorRow.getBoundingClientRect().top); requestAnimationFrame(tick) }; requestAnimationFrame(tick); ${trigger} })()`)
       await wait(page, `(() => { const report = window.remoteInventoryReport(); return report.rows + ':' + report.firstListed !== ${JSON.stringify(before)} })()`)
       await Bun.sleep(250)
-      return page.evaluate(`(() => { window.sampling=false; return { samples: window.samples, base: window.anchorBase, same: window.anchorRow.isConnected, mounted: document.querySelectorAll('.sessions-table__row').length, rows: window.remoteInventoryReport().rows } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, samples: (decodeArray(decodeNumber))(record["samples"]), base: (decodeNumber)(record["base"]), same: (decodeBoolean)(record["same"]), mounted: (decodeNumber)(record["mounted"]), rows: (decodeNumber)(record["rows"]) } })
+      const result = await page.evaluate(`(() => { window.sampling=false; return { samples: window.samples, base: window.anchorBase, same: window.anchorRow.isConnected, mounted: document.querySelectorAll('.sessions-table__row').length, rows: window.remoteInventoryReport().rows } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, samples: (decodeArray(decodeNumber))(record["samples"]), base: (decodeNumber)(record["base"]), same: (decodeBoolean)(record["same"]), mounted: (decodeNumber)(record["mounted"]), rows: (decodeNumber)(record["rows"]) } })
+      expect((await readWindow()).count).toBe(result.rows)
+      return result
     }
     for (let step = 0; step < 4; step++) {
       const forward = await anchored(`root.scrollTop=root.scrollHeight-root.clientHeight-100`, `root.dispatchEvent(new WheelEvent('wheel',{deltaY:250,bubbles:true}))`)
@@ -318,6 +333,15 @@ test("a 150-Session window mounts bounded rows and keeps the reader anchored whi
     expect(backward.same).toBe(true)
     expect(backward.mounted).toBeLessThanOrEqual(50)
     expect(Math.max(...backward.samples.map((top) => Math.abs(top - backward.base)))).toBeLessThanOrEqual(1)
+
+    await page.evaluate(`(() => {
+      const search = document.querySelector('.sessions-page input[type="search"]')
+      search.focus()
+      search.value = 'Inventory Session 0'
+      search.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    })()`)
+    await wait(page, `window.remoteInventoryReport().rows === 1 && document.querySelector('${table} [data-session-id="ses_inventory_0"]')`)
+    expect(await readWindow()).toEqual({ mounted: 1, count: 1, headers: 0, indexes: [1] })
   } finally { await page.close() }
 }, 60_000)
 

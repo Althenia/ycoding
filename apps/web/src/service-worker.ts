@@ -1,7 +1,7 @@
 import { identifyPreviewClient, streamRequest, type PreviewClient } from "./pwa/artifact-stream"
 import { isAlertTitle, quotaKey } from "@ycoding-ai/remote"
 import { CACHE_NAME, CACHE_PREFIX, OFFLINE_FALLBACK_URL, PRECACHE_URLS, isRemotePath, offlineDocument, shouldCacheStaticAsset, shouldHandleNavigation } from "./pwa/offline"
-import { alertCopy, alertTag, isAlertDeviceID, overflowCopy, quotaCopy, readQuota, sessionURL, usageURL } from "./remote/alert"
+import { alertCopy, alertTag, isAlertDeviceID, overflowCopy, quotaCopy, readQuota, sessionURL, systemAlertCopy, usageURL } from "./remote/alert"
 import { REMOTE_ROOT } from "./routes"
 import { ACTIVATE_UPDATE } from "./pwa/update-protocol"
 
@@ -72,14 +72,24 @@ scope.addEventListener("fetch", (event: FetchEvent) => {
   }
 })
 
+async function ownsAlertDevice(deviceID: string): Promise<boolean> {
+  const response = await fetch(`/api/devices/${encodeURIComponent(deviceID)}/ownership`, {
+    method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(2000),
+  })
+  return response.status === 204
+}
+
 scope.addEventListener("push", (event: { data?: { json: () => unknown }; waitUntil: (promise: Promise<unknown>) => void }) => {
   event.waitUntil((async () => {
     const payload = await Promise.resolve().then(() => event.data?.json()).catch(() => undefined)
     const { fields, relayProtocol } = readNotificationData(payload)
     const alert = pushAlert(fields)
     const { tag, data } = alert.options
-    await scope.registration.showNotification(alert.title, {
-      ...alert.options,
+    const device = fields.deviceID
+    const authorized = tag !== "ycoding-update" && isAlertDeviceID(device) ? () => ownsAlertDevice(device).catch(() => false) : undefined
+    const copy = await systemAlertCopy(alert.title, String(alert.options.body), authorized)
+    await scope.registration.showNotification(copy.title, {
+      ...alert.options, body: copy.body,
       ...(typeof tag === "string" ? { tag: alertTag(tag, relayProtocol) } : {}),
       ...(relayProtocol === 5 ? { data: { ...(isRecord(data) ? data : {}), relayProtocol } } : {}),
       icon: "/icons/icon-256.png", badge: "/icons/icon-256.png",
@@ -143,7 +153,8 @@ scope.addEventListener("pushsubscriptionchange", (event: { newSubscription?: { e
       return response.ok
     })().catch(() => false)
     if (renewed) return
-    await scope.registration.showNotification("YCoding — alerts paused", { body: "Push alerts to this device stopped. Open YCoding to turn them back on.",
+    const copy = await systemAlertCopy("YCoding — alerts paused", "Push alerts to this device stopped. Open YCoding to turn them back on.")
+    await scope.registration.showNotification(copy.title, { body: copy.body,
       tag: "ycoding-push-renewal", icon: "/icons/icon-256.png", badge: "/icons/icon-256.png" }).catch(() => undefined)
   })())
 })

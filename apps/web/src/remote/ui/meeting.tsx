@@ -3,7 +3,7 @@ import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { appUpdate } from "../../pwa/update"
-import { canSpeak, hasMeetingAudio, inCall, isCaptureMeeting, isDisconnectedSnapshot, isPausedSnapshot, meetingGate, meetingPreferences, meetingReadiness, participation, phaseOf, readMeetingReadiness, readMeetingScreen, readVoiceReadiness, setMeetingReadiness, textOf, validJoin, validLabel, validMeet, type Join, type MeetingControlAction, type MeetingReadiness, type MeetingScreen, type MeetingWorkspace } from "../meeting"
+import { canJoinMeeting, canRetryCapture, canSpeak, captureNotice, captureStateOf, captureWatchDelay, hasMeetingAudio, inCall, isAgentCapture, isCaptureMeeting, isDisconnectedSnapshot, isPausedSnapshot, meetingGate, meetingPreferences, meetingReadiness, participation, phaseOf, readMeetingReadiness, readMeetingScreen, readVoiceReadiness, setMeetingReadiness, snapshotCaptureSource, snapshotIncludeMic, textOf, validJoin, validLabel, validMeet, type Join, type MeetingControlAction, type MeetingReadiness, type MeetingScreen, type MeetingWorkspace } from "../meeting"
 import { setVoiceReadiness } from "../voice-preference"
 import type { MeetingIntelligence, MeetingSnapshot } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
 import { onScreenEvent } from "./intelligent/screen-events"
@@ -152,8 +152,10 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
   const snapshot = () => room().snapshot
   const phase = createMemo(() => phaseOf(snapshot()))
   const live = createMemo(() => inCall(phase()))
-  const capture = createMemo(() => isCaptureMeeting(snapshot()))
-  const armed = () => capture() && phase() === "ready"
+  const capture = createMemo(() => isCaptureMeeting(snapshot()) || !!room().hostOffer)
+  const captureState = () => captureStateOf(snapshot())
+  const armed = () => isAgentCapture(snapshot()) && phase() === "ready"
+  const ready = () => canJoinMeeting(snapshot())
   const [trigger, setTrigger] = createSignal<HTMLButtonElement>()
   const [surfaceScreen, setSurfaceScreen] = createSignal<MeetingScreen | undefined>()
   const [join, setJoin] = createSignal(emptyJoin)
@@ -162,13 +164,28 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
   const [issue, setIssue] = createSignal("")
   const [retry, setRetry] = createSignal(0)
   const currentReadiness = () => props.readiness ?? meetingReadiness()
-  const setupIssue = () => capture() ? undefined : meetingGate(currentReadiness())
+  const setupIssue = () => isAgentCapture(snapshot()) ? undefined : meetingGate(currentReadiness())
   const disabled = () => !props.connected || props.meeting.pending() || !props.meeting.verified() || setupIssue() !== undefined
   const paused = createMemo(() => isPausedSnapshot(snapshot()))
   const disconnected = createMemo(() => isDisconnectedSnapshot(snapshot()))
-  const status = () => !props.connected ? "Disconnected" : !props.meeting.verified() ? "Check status" : disconnected() ? "Reconnecting" : props.meeting.pausing() ? "Pausing…" : paused() ? "Paused" : armed() ? "Press Start on the capture page to record" : phase() === "listening" ? snapshot().speaking ? "Speaking" : hasMeetingAudio(snapshot(), room().notes, room().beforeGap) ? "Live" : "Waiting for audio" : phase()
+  const status = () => {
+    if (!props.connected) return "Disconnected"
+    if (!props.meeting.verified()) return "Check status"
+    if (props.meeting.pausing()) return "Pausing…"
+    if (paused()) return "Paused"
+    if (disconnected()) return captureState() ? "Audio source lost" : "Reconnecting"
+    if (armed()) return "Press Start on the capture page to record"
+    if (captureState() === "pending") return "Waiting for permission"
+    if (captureState() === "denied") return "Sharing declined"
+    if (captureState() === "unavailable") return "Sharing unavailable"
+    if (captureState() === "silent") return "No audio detected"
+    if (phase() !== "listening") return phase()
+    if (capture() && (props.meeting.pending() || !captureState())) return "Checking audio status…"
+    if (!capture() && snapshot().speaking) return "Speaking"
+    return hasMeetingAudio(snapshot(), room().notes, room().beforeGap) ? "Live" : "Waiting for audio"
+  }
   const control = (action: MeetingControlAction) => !disabled() && void props.meeting.act({ operation: "meeting.control", input: { action } })
-  const problem = () => props.meeting.readError() || textOf(snapshot().reason) || props.meeting.error() || setupIssue()
+  const problem = () => props.meeting.readError() || props.meeting.error() || (captureState() ? undefined : textOf(snapshot().reason)) || setupIssue()
   const mode = () => participation.find(item => item.value === textOf(snapshot().mode))?.label ?? "Unknown mode"
   const audio = () => snapshot().muted ? "Muted" : !snapshot().speakingEnabled ? "Speech off" : snapshot().speaking ? "Speaking" : "Speech enabled"
   const latency = () => snapshot().latencyMs === undefined ? "No latency measured" : `${snapshot().latencyMs} ms`
@@ -197,10 +214,10 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
     let timer: ReturnType<typeof setTimeout> | undefined
     const refresh = async () => {
       await props.meeting.refresh(!!trigger() || capture() || phase() === "listening")
-      if (!props.managedByHost && !cancelled && visible() && (live() || armed() || phase() === "leaving") && !props.meeting.readError()) timer = setTimeout(refresh, 2000)
+      if (!props.managedByHost && !cancelled && visible() && (live() || capture() && phase() === "ready" || phase() === "leaving") && !props.meeting.readError()) timer = setTimeout(refresh, Math.min(2000, captureWatchDelay(snapshot())))
     }
     void refresh()
-    if (trigger() && phase() === "ready" && !capture()) {
+    if (trigger() && ready()) {
       setConfigured(false)
       void props.meeting.capabilities({ ...room().scope, generation: props.generation }, room().workspaceID).then(result => {
         if (cancelled) return
@@ -216,8 +233,8 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
     <button type="button" class="button button--ghost button--small" aria-haspopup="dialog" aria-label="Meeting details" onClick={event => setTrigger(event.currentTarget)}><Icon name="team" size={16} />Meeting<Show when={problem()}><span class="meeting-problem" aria-label="Check details">!</span></Show></button>
     <span role="status" class="meeting-phase">{status()}</span><strong>Private chat</strong>
     <div class="meeting-controls">
-      <Show when={live() || armed()}>
-        <Show when={disconnected()} fallback={
+      <Show when={live() || armed() || canRetryCapture(captureState())}>
+        <Show when={disconnected() || canRetryCapture(captureState())} fallback={
           <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control(paused() ? "resume" : "pause")}>{paused() ? "Resume" : "Pause"}</button>
         }>
           <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control("retry")}>Retry</button>
@@ -236,16 +253,22 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
           <button type="button" class="button button--secondary button--small" autofocus disabled={!props.connected || props.meeting.pending()} onClick={() => setRetry(value => value + 1)}><Icon name="refresh" size={16} />Refresh</button>
         </div>
         <Show when={textOf(snapshot().title)}><strong>{textOf(snapshot().title)}</strong></Show>
-        <Show when={!capture()} fallback={<p class="field__hint">Listening only. Pause holds capture and Stop ends it. Meeting notes don’t start work.</p>}>
+        <Show when={!capture()} fallback={<p class="field__hint">{captureNotice(captureState()) ?? "Pause holds capture and Stop ends it. Meeting notes don’t start work."}</p>}>
           <p class="meeting-meta">{mode()} · {audio()}<br />Latency: {latency()} · Dropped audio: {String(snapshot().droppedAudioMs)} ms</p>
           <p class="field__hint">Mute stops playback, not cloud capture. Leave to stop capture. Meeting notes don’t start work.</p>
         </Show>
         <Show when={problem()}><p class="field__error" role="alert">{problem()}</p></Show>
         <Show when={phase() === "denied"}><p role="status">Admission denied. Your private Session is still available. Send a Google Meet link in chat to request admission again.</p></Show>
-        <Show when={phase() === "ready" && !capture()}>
+        <Show when={ready()}>
           <MeetingJoinFields value={join()} change={setJoin} disabled={!configured() || disabled()} />
           <Show when={issue()}><p role="status">{issue()}</p></Show>
-          <button type="button" class="button button--primary" aria-label="Join meeting" aria-disabled={!configured() || disabled() || !validJoin(join())} data-tooltip={setupIssue() || (issue() || undefined)} onClick={() => { if (configured() && !disabled() && validJoin(join())) { const prefs = meetingPreferences(); void props.meeting.act({ operation: "meeting.join", input: { ...join(), source: prefs.source, include_mic: prefs.includeMic } }) } }}>Join meeting</button>
+          <button type="button" class="button button--primary" aria-label="Join meeting" aria-disabled={!configured() || disabled() || !validJoin(join())} data-tooltip={setupIssue() || (issue() || undefined)} onClick={() => {
+            if (!configured() || disabled() || !validJoin(join())) return
+            const prefs = room().selection ?? meetingPreferences()
+            void props.meeting.act({ operation: "meeting.join", input: {
+              ...join(), source: snapshotCaptureSource(snapshot()) ?? prefs.source, include_mic: snapshotIncludeMic(snapshot()) ?? prefs.includeMic,
+            } })
+          }}>Join meeting</button>
         </Show>
         <Show when={live() && !capture()}>
           <Picker label="Participation" options={participation} value={textOf(snapshot().mode) ?? ""} disabled={!props.connected || !props.meeting.verified()} change={mode => !disabled() && void props.meeting.act({ operation: "meeting.control", input: { action: "mode", mode } })} />
@@ -263,7 +286,7 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
           <PrivateWork drafts={drafts} meeting={props.meeting} snapshot={snapshot()} activity={props.activity} disabled={disabled()} />
         </Show>
         <Show when={room().notes || snapshot().partialTranscript} fallback={<p role="status">{props.meeting.readError() ? "Notes unavailable" : "Loading meeting notes…"}</p>}>
-          <MeetingNotes notes={room().notes} snapshot={phase() === "listening" && props.meeting.verified() && !props.meeting.pausing() && !paused() && !disconnected() ? snapshot() : undefined} />
+          <MeetingNotes notes={room().notes} snapshot={phase() === "listening" && props.meeting.verified() && !props.meeting.pausing() && !paused() && !disconnected() && (!capture() || status() === "Live") ? snapshot() : undefined} />
         </Show>
       </div>
       }>{screen => <MeetingSurface meeting={props.meeting} connected={props.connected} generation={props.generation} readiness={currentReadiness()} snapshot={snapshot()} notes={room().notes} initialScreen={screen()} onBack={() => setSurfaceScreen(undefined)} />}</Show>

@@ -34,6 +34,57 @@ fn device() -> v5::RemoteDevice {
 }
 
 #[test]
+fn meeting_capture_offers_and_host_evidence_round_trip_without_a_join_target() {
+    let mut start = v5::MeetingStartRequest {
+        request_id: text("start"),
+        ..Default::default()
+    };
+    let ordinary = round_trip(start.clone());
+    let mut switch = v5::MeetingControlRequest {
+        meeting_id: text("room"),
+        request_id: text("switch"),
+        action: text("capture"),
+        ..Default::default()
+    };
+    for (source, mic) in [("meet-tab", false), ("system-audio", true)] {
+        start.capture_source = Some(text(source));
+        start.include_mic = Some(mic);
+        assert_ne!(round_trip(start.clone()), ordinary);
+        switch.capture_source = Some(text(source));
+        switch.include_mic = Some(mic);
+        round_trip(switch.clone());
+    }
+    let mut room = v5::MeetingSnapshot {
+        meeting_id: Some(text("room")),
+        session_id: Some(text("private")),
+        mode: text("listen"),
+        ..Default::default()
+    };
+    for (phase, state) in [
+        ("ready", Some("pending")),
+        ("ready", Some("denied")),
+        ("ready", Some("unavailable")),
+        ("listening", Some("silent")),
+        ("listening", Some("flowing")),
+        ("listening", Some("paused")),
+        ("reconnecting", Some("lost")),
+        ("left", None),
+    ] {
+        room.phase = text(phase);
+        room.capture_state = state.map(text);
+        round_trip(room.clone());
+    }
+    for invalid in ["", &"x".repeat(33)] {
+        start.capture_source = Some(text(invalid));
+        switch.capture_source = Some(text(invalid));
+        room.capture_state = Some(text(invalid));
+        assert!(decode_strict::<v5::MeetingStartRequest>(&start.encode_to_vec()).is_err());
+        assert!(decode_strict::<v5::MeetingControlRequest>(&switch.encode_to_vec()).is_err());
+        assert!(decode_strict::<v5::MeetingSnapshot>(&room.encode_to_vec()).is_err());
+    }
+}
+
+#[test]
 fn meeting_direct_join_only_requires_the_speaking_choice_and_preserves_review() {
     let direct = b"\x0a\x00\x12\x03\x0a\x01m\x1a\x03\x0a\x01j\x22\x0e\x0a\x0cabc-defg-hij\x38\x00";
     let decoded = decode_strict::<v5::MeetingJoinRequest>(direct).unwrap();

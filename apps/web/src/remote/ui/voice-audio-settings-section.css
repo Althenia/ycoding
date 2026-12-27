@@ -269,13 +269,8 @@
   box-shadow: 0 1px 4px rgba(18, 12, 34, 0.12);
 }
 
-.voice-sec__value {
-  font-family: var(--yc-font-mono, ui-monospace, monospace);
-  font-size: 14px;
-  color: var(--yc-ink-secondary);
-  text-align: right;
-  max-width: 51%;
-  overflow-wrap: anywhere;
+.voice-sec__row[data-pid="out"] .voice-sec__label {
+  flex-basis: 14rem;
 }
 
 .voice-sec__notice {

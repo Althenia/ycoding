@@ -3,7 +3,7 @@ use crate::{
     project_form::truncate_left,
     style::Color,
     terminal::{cell_width, trim_cells},
-    wire::{Backoff, field, read},
+    wire::{Backoff, Recovery, field, read},
 };
 use futures_util::future::AbortHandle;
 use serde_json::{Value, json};
@@ -176,6 +176,7 @@ pub(crate) struct ShellSync {
     generation: u64,
     loading: Option<u64>,
     dirty: bool,
+    confirm_at: Option<Instant>,
     next: Option<Instant>,
     settled: Option<Instant>,
     read: Option<AbortHandle>,
@@ -191,6 +192,17 @@ pub(crate) struct ShellSync {
 impl ShellSync {
     pub fn mark(&mut self) {
         self.dirty = true;
+        self.confirm_at = None;
+    }
+
+    pub fn confirm_later(&mut self, now: Instant) {
+        if self.dirty && self.confirm_at.is_none() {
+            return;
+        }
+        self.dirty = true;
+        self.confirm_at = self
+            .settled
+            .map(|last| (now + Duration::from_millis(750)).min(last + Duration::from_secs(10)));
     }
 
     pub fn ask(&mut self) {
@@ -222,6 +234,7 @@ impl ShellSync {
             return None;
         }
         self.dirty = false;
+        self.confirm_at = None;
         self.reading_asked = std::mem::take(&mut self.asked);
         self.next = None;
         self.started.clear();
@@ -236,7 +249,9 @@ impl ShellSync {
     }
 
     fn earliest(&self) -> Option<Instant> {
-        self.next.max(self.settled.map(|at| at + REFRESH_INTERVAL))
+        self.next
+            .max(self.confirm_at)
+            .max(self.settled.map(|at| at + REFRESH_INTERVAL))
     }
 
     pub fn reading(&mut self, read: AbortHandle) {
@@ -251,6 +266,19 @@ impl ShellSync {
         self.read = None;
         self.settled = Some(now);
         true
+    }
+
+    pub fn observe_root(&mut self, view: &str, session: &Value) {
+        if field(session, "id") == Some(view)
+            && session["parentID"].is_null()
+            && field(session, "scope") == Some("bound")
+        {
+            *self.known.lock().unwrap_or_else(PoisonError::into_inner) = Some(Family {
+                view: view.into(),
+                root: view.into(),
+                standalone: false,
+            });
+        }
     }
 
     pub fn forget(&mut self) {
@@ -333,7 +361,7 @@ impl ShellSync {
     pub fn failed(&mut self, now: Instant) {
         self.retry.failed(now);
         self.next = self.retry.at().filter(|_| !self.asked);
-        self.dirty = true;
+        self.mark();
     }
 
     pub fn succeeded(&mut self) {
@@ -376,12 +404,13 @@ async fn session(client: &Client, id: &str) -> io::Result<Value> {
     Ok(reply["data"].take())
 }
 
-async fn root(client: &Client, mut info: Value) -> io::Result<Value> {
+async fn root(client: &Client, mut info: Value, recovery: &Recovery) -> io::Result<Value> {
     let mut seen = BTreeSet::new();
     while let Some(parent) = field(&info, "parentID") {
         if !seen.insert(parent.to_owned()) {
             return Err(invalid());
         }
+        recovery.wait_for_shells().await;
         info = session(client, parent).await?;
     }
     Ok(info)
@@ -412,7 +441,12 @@ fn session_name(title: Option<&str>) -> String {
         .to_owned()
 }
 
-pub(crate) async fn list(client: &Client, id: &str, known: &Known) -> io::Result<Listing> {
+pub(crate) async fn list(
+    client: &Client,
+    id: &str,
+    known: &Known,
+    recovery: &Recovery,
+) -> io::Result<Listing> {
     let cached = known
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -421,18 +455,23 @@ pub(crate) async fn list(client: &Client, id: &str, known: &Known) -> io::Result
     let family = match cached {
         Some(family) => family,
         None => {
-            let info = root(client, session(client, id).await?).await?;
+            recovery.wait_for_shells().await;
+            let info = root(client, session(client, id).await?, recovery).await?;
             let family = Family {
                 view: id.to_owned(),
                 root: field(&info, "id").ok_or_else(invalid)?.to_owned(),
                 standalone: field(&info, "scope") == Some("standalone"),
             };
             *known.lock().unwrap_or_else(PoisonError::into_inner) = Some(family.clone());
+            if family.standalone {
+                return walk(client, info, recovery).await;
+            }
             family
         }
     };
+    recovery.wait_for_shells().await;
     if family.standalone {
-        return walk(client, session(client, &family.root).await?).await;
+        return walk(client, session(client, &family.root).await?, recovery).await;
     }
     let reply = read(
         client,
@@ -477,13 +516,13 @@ pub(crate) async fn list(client: &Client, id: &str, known: &Known) -> io::Result
     })
 }
 
-fn running_partial(reply: &Value) -> bool {
+pub(crate) fn running_partial(reply: &Value) -> bool {
     reply["running_truncated"]
         .as_bool()
         .unwrap_or(reply["truncated"] == true)
 }
 
-async fn walk(client: &Client, root: Value) -> io::Result<Listing> {
+async fn walk(client: &Client, root: Value, recovery: &Recovery) -> io::Result<Listing> {
     let family = field(&root, "id").ok_or_else(invalid)?.to_owned();
     let mut places = BTreeMap::new();
     let mut names = BTreeMap::new();
@@ -510,6 +549,7 @@ async fn walk(client: &Client, root: Value) -> io::Result<Listing> {
         let mut query = json!({"parentID":parent_id,"limit":200});
         let mut cursors = BTreeSet::new();
         loop {
+            recovery.wait().await;
             let result = read(
                 client,
                 "session.list",
@@ -525,6 +565,7 @@ async fn walk(client: &Client, root: Value) -> io::Result<Listing> {
                 if field(item, "parentID") != Some(parent_id) || seen.contains(child) {
                     continue;
                 }
+                recovery.wait().await;
                 let verified = session(client, child).await?;
                 if field(&verified, "parentID") == Some(parent_id) {
                     members.push_back(verified);
@@ -545,6 +586,7 @@ async fn walk(client: &Client, root: Value) -> io::Result<Listing> {
             directory,
             workspace_id,
         };
+        recovery.wait().await;
         let result = read(
             client,
             "shell.list",
@@ -573,6 +615,7 @@ async fn walk(client: &Client, root: Value) -> io::Result<Listing> {
             }
         }
     }
+    recovery.wait().await;
     let retained = read(
         client,
         "session.team.shell.list",
@@ -635,8 +678,9 @@ pub(crate) async fn verify(
     if shell.location.as_ref().is_some_and(|known| *known != place) {
         return Err(invalid());
     }
-    let view = root(client, session(client, view).await?).await?;
-    if root(client, owner).await?["id"] != view["id"] {
+    let direct = Recovery::default();
+    let view = root(client, session(client, view).await?, &direct).await?;
+    if root(client, owner, &direct).await?["id"] != view["id"] {
         return Err(invalid());
     }
     let mut result = read(
@@ -750,6 +794,50 @@ pub(crate) fn append_tail(text: &mut String, page: &str) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_stream_of_applied_changes_needs_one_trailing_confirmation_but_unknown_work_cannot_wait() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut sync = ShellSync::default();
+        sync.mark();
+        let first = sync.due(start).unwrap();
+        assert!(sync.settle(first, start));
+        for n in 1..=20 {
+            let now = at(n * 400);
+            sync.confirm_later(now);
+            assert!(sync.due(now).is_none());
+        }
+        assert!(sync.due(at(8_749)).is_none());
+        let final_read = sync.due(at(8_750)).unwrap();
+        assert!(sync.settle(final_read, at(8_755)));
+        assert!(sync.due(at(12_000)).is_none());
+        sync.confirm_later(at(12_000));
+        sync.mark();
+        sync.confirm_later(at(12_001));
+        assert!(sync.due(at(12_001)).is_some());
+    }
+
+    #[test]
+    fn confirmation_does_not_starve_or_erase_backoff_or_an_explicit_refresh() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut sync = ShellSync::default();
+        sync.mark();
+        let first = sync.due(start).unwrap();
+        assert!(sync.settle(first, start));
+        for n in 0..=25 {
+            sync.confirm_later(at(n * 400));
+        }
+        let capped = sync.due(at(10_000)).unwrap();
+        assert!(sync.settle(capped, at(10_000)));
+        sync.failed(at(10_000));
+        sync.confirm_later(at(10_100));
+        assert!(sync.due(at(11_011)).is_none());
+        sync.ask();
+        sync.confirm_later(at(11_020));
+        assert!(sync.due(at(11_020)).is_some());
+    }
+
+    #[test]
     fn a_delayed_reply_moves_the_next_read_a_full_gap_past_it() {
         let start = Instant::now();
         let at = |millis| start + Duration::from_millis(millis);
@@ -839,15 +927,17 @@ mod tests {
             item("sh_blank", "ses_blank", "")
         ], "truncated": false});
         let known = super::Known::default();
-        let (shells, ()) = futures_util::join!(super::list(&client, "ses_root", &known), async {
-            peer.answer(serde_json::json!({"data":{
+        let recovery = crate::wire::Recovery::default();
+        let (shells, ()) =
+            futures_util::join!(super::list(&client, "ses_root", &known, &recovery), async {
+                peer.answer(serde_json::json!({"data":{
                 "id":"ses_root","projectID":"prj","scope":"bound","title":"Release plan",
                 "location":{"directory":"/repo"},"time":{"created":1,"updated":1},
                 "cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}
             }}))
             .await;
-            peer.answer(listed).await;
-        });
+                peer.answer(listed).await;
+            });
         assert_eq!(
             shells
                 .unwrap()

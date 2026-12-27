@@ -649,7 +649,7 @@ fn tolerance(source: &Source) -> f64 {
     0.5 * 1000.0 / f64::from(source.input_rate)
 }
 
-fn speech(samples: &[f32]) -> bool {
+pub(super) fn speech(samples: &[f32]) -> bool {
     let energy: f64 = samples
         .iter()
         .map(|sample| f64::from(*sample) * f64::from(*sample))

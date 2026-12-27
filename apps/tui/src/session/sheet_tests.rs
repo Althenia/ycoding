@@ -2645,59 +2645,63 @@ fn wide_list_pages_show_the_focused_item_in_a_detail_pane_beside_the_list() {
 }
 
 #[test]
-fn the_team_page_shows_the_selected_session_in_a_pane_beside_the_list_from_110_columns() {
-    let tree = |size| {
-        let mut app = scene("team", false);
-        app.edit(Key::Char('t'), size);
-        crate::testing::grid(&view::frame(&app, size)).rows()
-    };
-    for size in [(200, 52), (160, 48), (110, 50)] {
-        let rows = tree(size);
-        let joined = rows.join("\n");
-        let edge = (size.0 - 6) / 2;
-        let heading = rows[crate::atelier::bar_rows(size.1) + 4]
-            .chars()
-            .skip(edge)
-            .collect::<String>();
-        assert!(
-            heading.contains("Release checklist")
-                && heading.contains("running")
-                && heading.contains("current Session"),
-            "{size:?}: the pane heading names the selected Session:\n{joined}"
-        );
-        assert!(
-            rows.iter().any(|row| {
-                let pane = row.chars().skip(edge).collect::<String>();
-                pane.contains(&crate::chrome::small_caps("role")) && pane.contains("master")
-            }),
-            "{size:?}: labelled fields under the heading:\n{joined}"
-        );
-        let children = rows
+fn the_team_page_centers_one_lead_card_and_keeps_selection_on_resize() {
+    let mut app = scene("team", false);
+    app.edit(Key::Char('t'), (160, 48));
+    for (size, column) in [
+        ((200, 52), 48),
+        ((160, 48), 28),
+        ((110, 50), 6),
+        ((100, 40), 6),
+        ((48, 24), 6),
+    ] {
+        let lines = crate::testing::grid(&view::frame(&app, size)).rows();
+        let shown = lines.join("\n");
+        let (row, col) = lines
             .iter()
-            .filter(|row| {
-                let pane = row.chars().skip(edge).collect::<String>();
-                pane.contains("Review notes") || pane.contains("Verify")
+            .enumerate()
+            .find_map(|(row, line)| {
+                let at = line.find("Release checklist")?;
+                Some((row, terminal::cell_width(&line[..at])))
             })
-            .count();
-        assert_eq!(
-            children, 2,
-            "{size:?}: the pane lists the Sessions beneath it:\n{joined}"
-        );
+            .unwrap_or_else(|| panic!("{size:?}\n{shown}"));
+        assert_eq!(col, column, "{shown}");
+        if size.0 == 48 {
+            assert_eq!(row, 4, "{shown}");
+        }
         assert!(
-            !joined.contains("▸ Release checklist"),
-            "{size:?}: no detail rows under the list:\n{joined}"
+            lines[row].contains("running") && lines[row].contains('▌'),
+            "{shown}"
         );
+        for expected in [
+            "master",
+            "current Session",
+            "Review notes",
+            "Verify",
+            "All projects",
+            "All machines",
+            "3 sessions",
+        ] {
+            assert!(shown.contains(expected), "{expected}: {shown}");
+        }
+        for title in ["Release checklist", "Review notes", "Verify"] {
+            assert_eq!(shown.matches(title).count(), 1, "{shown}");
+        }
+        assert!(shown.contains("├─") && shown.contains("└─"), "{shown}");
         assert!(
-            !joined.contains('┴') && !joined.contains('┬'),
-            "{size:?}: a list, not an org chart:\n{joined}"
+            !shown.contains(&crate::chrome::small_caps("beneath")),
+            "{shown}"
         );
     }
-    let rows = tree((100, 40));
+    app.edit(Key::Down, (48, 24));
+    let shown = screen(&app, (140, 42));
     assert!(
-        rows.iter().any(|row| row.contains("▸ Release checklist")),
-        "a narrower page keeps the detail under the list:\n{}",
-        rows.join("\n")
+        shown
+            .lines()
+            .any(|line| line.contains('▌') && line.contains("Review notes")),
+        "{shown}"
     );
+    assert!(matches!(app.edit(Key::Enter,(140,42)),Action::Switch(id) if id=="ses_notes"));
 }
 
 #[test]
@@ -6333,6 +6337,318 @@ fn pending_decisions_head_the_open_sessions_requests_with_its_title() {
 }
 
 #[test]
+fn the_board_opens_sessions_without_losing_the_draft_or_more() {
+    for size in [(140, 42), (80, 28)] {
+        let mut app = fixture();
+        app.sheets.view = View::Board;
+        app.sheets.classic = false;
+        app.draft.insert("private draft");
+        let frame = view::frame(&app, size);
+        let (row, line) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("More ›"))
+            .unwrap();
+        let col = terminal::cell_width(&line.text[..line.text.find("Sessions").unwrap()]);
+        let spots = view::hotspots(&app, size);
+        assert_eq!(
+            crate::atelier::at(&spots, row, col),
+            Some(&crate::atelier::Intent::Run(Command::Sessions))
+        );
+        let more = terminal::cell_width(&line.text[..line.text.find("More ›").unwrap()]);
+        assert_eq!(
+            crate::atelier::at(&spots, row, more),
+            Some(&crate::atelier::Intent::Classic)
+        );
+        app.edit(Key::MouseDown { row, col }, size);
+        app.edit(Key::Click { row, col }, size);
+        assert!(matches!(app.modal, Modal::Sessions(_)));
+        assert_eq!(app.draft.text(), "private draft");
+        assert!(!app.has_local_submissions());
+    }
+}
+
+#[test]
+fn saved_documents_open_the_exact_attachment_or_written_path_and_keep_changes_separate() {
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    app.sheets.column = 2;
+    app.sheets.classic = false;
+    app.draft.insert("unsent");
+    app.transcript.messages[0]["files"] = json!([
+        {"name":"weekly.md","content":{"digest":"one"}},
+        {"name":"weekly.md","content":{"digest":"two"}}
+    ]);
+    let mut failed = tool("bad", "write", json!({"path":"ghost.md"}));
+    failed["state"]["status"] = json!("failed");
+    app.transcript.messages[4]["content"] = json!([
+        tool("w1", "write", json!({"path":"reports/weekly.md"})),
+        tool("w2", "edit", json!({"filePath":"reports/weekly.md"})),
+        failed
+    ]);
+    app.changes =
+        vec![json!({"placementMessageID":"a3","path":"src/bike.rs","additions":1,"deletions":0})];
+    let size = (140, 42);
+    let rows = view::frame(&app, size).lines;
+    let slots = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(row, line)| {
+            let column = line.text.rfind("weekly.md")?;
+            Some((row, terminal::cell_width(&line.text[..column])))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(slots.len(), 3, "{}", screen(&app, size));
+    assert!(!screen(&app, size).contains("ghost.md"));
+    let (diff_row, diff_col) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| {
+            let at = line.text.rfind("src/bike.rs")?;
+            let col = terminal::cell_width(&line.text[..at]);
+            (col > 100).then_some((row, col))
+        })
+        .unwrap();
+    assert_eq!(
+        crate::atelier::at(&view::hotspots(&app, size), diff_row, diff_col),
+        Some(&crate::atelier::Intent::Run(Command::Diff))
+    );
+    let (row, col) = slots[1];
+    app.edit(Key::MouseDown { row, col }, size);
+    app.transcript.messages[0]["files"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    assert!(matches!(
+        app.edit(Key::Click { row, col }, size),
+        Action::None
+    ));
+    assert!(matches!(app.modal, Modal::None));
+    app.edit(Key::MouseDown { row, col }, size);
+    assert!(
+        matches!(app.edit(Key::Click{row,col},size),Action::Files(crate::files::Op::Attachment{session,digest,..}) if session=="ses_sheet" && digest=="one")
+    );
+    assert!(matches!(app.modal, Modal::Files(_)));
+    app.edit(Key::Escape, size);
+    if matches!(app.modal, Modal::Files(_)) {
+        app.edit(Key::Escape, size);
+    }
+    app.edit(Key::Down, size);
+    assert!(
+        matches!(app.edit(Key::Enter,size),Action::Files(crate::files::Op::Call{operation:"session.artifact.resolve",session:Some(session),request,..}) if session=="ses_sheet" && request["params"]["path"]=="reports/weekly.md")
+    );
+    assert_eq!(app.draft.text(), "unsent");
+    assert!(!app.has_local_submissions());
+}
+
+#[test]
+fn the_timeline_keeps_the_live_title_and_starters_above_the_draft() {
+    let mut app = fixture();
+    app.sheets.view = View::Timeline;
+    app.sheets.classic = false;
+    let title = "Run the watcher and delegate review to 東京";
+    app.transcript.messages[3]["text"] = json!(title);
+    app.subagents = 1;
+    let size = (140, 42);
+    let shown = screen(&app, size);
+    for word in [
+        title,
+        "Open in Focus",
+        "Fixed the overflow.",
+        "Explore a bicycle",
+        "↳ Office",
+    ] {
+        assert!(shown.contains(word), "{word}\n{shown}");
+    }
+    let (row, col) = shown
+        .lines()
+        .enumerate()
+        .find_map(|(row, line)| {
+            line.find("Explore a bicycle")
+                .map(|at| (row, terminal::cell_width(&line[..at])))
+        })
+        .unwrap();
+    app.edit(Key::MouseDown { row, col }, size);
+    app.edit(Key::Click { row, col }, size);
+    assert!(app.draft.text().contains("bicycle") && app.sheets.composing);
+    assert!(!app.has_local_submissions());
+    assert!(!screen(&app, size).contains("› Explore a bicycle"));
+}
+
+#[test]
+fn the_side_panes_preserve_whole_commands_and_target_the_open_panel() {
+    let mut app = fixture();
+    app.rail.changes = Some(true);
+    app.rail.tab = crate::rail::Tab::Activity;
+    app.transcript.messages[3]["text"] = json!(format!(
+        "Run the watcher and delegate review to the Paris office. {}",
+        "Verify the report. ".repeat(40)
+    ));
+    app.shells = vec![crate::shell::Shell {
+        id: "sh_build".into(),
+        owner: "ses_sheet".into(),
+        session: "Atelier".into(),
+        label: "Builder".into(),
+        location: None,
+        info: json!({"command":"echo reviewing-api-handler; sleep 900","cwd":"/repo/terminal","status":"running","time":{"started":1000}}),
+    }];
+    app.presentation_time = Some(12_000);
+    let size = (140, 42);
+    let panel = |app: &App| {
+        screen(app, size)
+            .lines()
+            .map(|row| row.chars().skip(99).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    crate::sheet::probe::reset();
+    let shown = panel(&app);
+    assert_eq!(
+        crate::sheet::probe::count("board") + crate::sheet::probe::count("timeline"),
+        0
+    );
+    for label in [
+        "Paris office",
+        "Fixed the overflow.",
+        "sleep 900",
+        "This machine",
+        "terminal",
+        "Builder",
+    ] {
+        assert!(shown.contains(label), "{label}\n{shown}");
+    }
+    app.rail.tab = crate::rail::Tab::Sessions;
+    app.settle_sessions(Ok(vec![
+        app.transcript.info.clone(),
+        json!({"id":"ses_other","title":"Atelier"}),
+    ]));
+    let shown = panel(&app);
+    assert_eq!(shown.matches("Remove").count(), 2, "{shown}");
+    assert_eq!(
+        shown
+            .lines()
+            .filter(|line| line.contains("▌") && line.contains("Atelier"))
+            .count(),
+        1,
+        "{shown}"
+    );
+    for (label, target) in [
+        ("▦", crate::rail::Panel::Menu),
+        ("×", crate::rail::Panel::Evidence),
+    ] {
+        let rows = view::frame(&app, size).lines;
+        let (row, line) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("SESSIONS"))
+            .unwrap();
+        let col = terminal::cell_width(&line.text[..line.text.rfind(label).unwrap()]);
+        assert_eq!(
+            crate::atelier::at(&view::hotspots(&app, size), row, col),
+            Some(&crate::atelier::Intent::Panel(target))
+        );
+        app.edit(Key::MouseDown { row, col }, size);
+        app.edit(Key::Click { row, col }, size);
+        if target == crate::rail::Panel::Menu {
+            assert!(app.rail.menu.is_some());
+            app.edit(Key::Escape, size);
+        }
+    }
+    assert!(!crate::rail::visible(&app));
+    assert!(matches!(app.modal, Modal::None));
+}
+
+#[test]
+fn the_board_wraps_each_prompt_and_keeps_the_target_on_each_line() {
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    app.sheets.classic = false;
+    app.transcript.messages[0]["text"] = json!(
+        "Check every pending operation across both projects and report the final state for 東京"
+    );
+    for size in [(140, 42), (100, 30)] {
+        let frame = view::frame(&app, size);
+        let column = frame
+            .lines
+            .iter()
+            .map(|line| line.text.split('│').next().unwrap().trim())
+            .collect::<Vec<_>>();
+        let from = column
+            .iter()
+            .position(|s| s.starts_with("Check every"))
+            .unwrap();
+        let end = column.iter().position(|s| s.ends_with("東京")).unwrap();
+        assert!(end > from);
+        assert_eq!(
+            column[from..=end].join(" "),
+            app.transcript.messages[0]["text"].as_str().unwrap()
+        );
+        for row in from..=end {
+            assert_eq!(
+                crate::atelier::at(&view::hotspots(&app, size), row, 1),
+                Some(&crate::atelier::Intent::Unit("u1".into()))
+            );
+        }
+        assert!(column[end + 1..].contains(&"Fix the overflow bug"));
+    }
+}
+
+#[test]
+fn running_work_opens_office_and_five_safe_starters_on_board_and_focus() {
+    for view_kind in [View::Board, View::Focus] {
+        let size = (140, 42);
+        for label in [
+            "↳ Office",
+            "Start a meeting",
+            "Explore a bicycle",
+            "Test VS Code",
+            "Rollout scenarios",
+            "Open artifacts",
+        ] {
+            let mut app = fixture();
+            app.sheets.view = view_kind;
+            app.sheets.classic = false;
+            app.rail.changes = Some(true);
+            app.subagents = 1;
+            let frame = view::frame(&app, size);
+            let (row, col) = frame
+                .lines
+                .iter()
+                .enumerate()
+                .find_map(|(row, line)| {
+                    let i = line.text.find(label)?;
+                    Some((row, terminal::cell_width(&line.text[..i])))
+                })
+                .unwrap_or_else(|| panic!("missing {label}: {}", screen(&app, size)));
+            app.edit(Key::MouseDown { row, col }, size);
+            app.edit(Key::Click { row, col }, size);
+            match label {
+                "↳ Office" => assert!(app.office_visible()),
+                "Start a meeting" => assert!(matches!(app.modal, Modal::Meeting)),
+                "Open artifacts" => assert!(matches!(app.modal, Modal::Files(_))),
+                _ => {
+                    assert!(
+                        app.draft.text().to_lowercase().contains(
+                            label
+                                .split_whitespace()
+                                .last()
+                                .unwrap()
+                                .to_lowercase()
+                                .as_str()
+                        )
+                    );
+                    assert!(matches!(app.modal, Modal::None));
+                    assert!(!screen(&app, size).contains("› Explore a bicycle"));
+                    assert!(view_kind == View::Focus || app.sheets.composing);
+                }
+            }
+            assert!(!app.has_local_submissions());
+        }
+    }
+}
+
+#[test]
 fn the_board_shows_three_columns_and_keeps_the_unit_cards_behind_more() {
     let mut app = fixture();
     app.sheets.classic = false;
@@ -6370,6 +6686,7 @@ fn the_board_shows_three_columns_and_keeps_the_unit_cards_behind_more() {
 #[test]
 fn the_board_saved_column_keeps_its_text_above_the_files_link() {
     let mut app = fixture();
+    app.transcript.messages[4]["content"] = json!([{"type":"text","text":"No documents"}]);
     app.sheets.classic = false;
     app.sheets.view = View::Board;
     app.sheets.column = 2;
@@ -6413,6 +6730,7 @@ fn the_board_saved_column_keeps_its_text_above_the_files_link() {
 #[test]
 fn the_board_saved_column_counts_what_does_not_fit_and_keeps_the_files_link() {
     let mut app = fixture();
+    app.transcript.messages[4]["content"] = json!([{"type":"text","text":"Changed files"}]);
     app.sheets.classic = false;
     app.sheets.view = View::Board;
     app.sheets.column = 2;

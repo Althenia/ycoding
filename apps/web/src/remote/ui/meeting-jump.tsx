@@ -1,7 +1,6 @@
 import { Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js"
 import {
   isMeetingJumpScreen,
-  meetingPreferences,
   meetingReadiness,
   readMeetingReadiness,
   readMeetingScreen,
@@ -195,24 +194,19 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
     elapsedMs: item.elapsedMs,
   }))
 
-  const handleExplicitStart = (_source: MeetingSource, _mic: boolean, join?: Join) => {
-    if (!join || !props.connected || !props.deviceID || !props.workspaceID) return
-    const prefs = meetingPreferences()
-    const payload: Join = {
-      ...join,
-      source: join.source ?? prefs.source,
-      include_mic: join.include_mic ?? prefs.includeMic,
-    }
+  const handleExplicitStart = (source: MeetingSource, mic: boolean, join?: Join) => {
+    if (!props.connected || !props.deviceID || !props.workspaceID) return
     const startedScreen = screen()
     void props.meeting.start(
       { deviceID: props.deviceID, generation: props.generation },
       props.workspaceID,
       {},
       "",
-      payload,
-      sessionID => props.onOpenSession?.(sessionID),
+      join,
+      sessionID => { if (join) props.onOpenSession?.(sessionID) },
+      { source, includeMic: mic },
     ).then(ok => {
-      if (ok && activeRoom() && screen() === startedScreen) updateScreen("live")
+      if (ok && join && activeRoom() && screen() === startedScreen) updateScreen("live")
     })
   }
 

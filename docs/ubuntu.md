@@ -1,6 +1,6 @@
 # Continue YCoding on Ubuntu
 
-Use **Ubuntu 24.04 on x86-64** with AVX and glibc 2.38 or newer. Use an interactive terminal and an ordinary user account. This opt-in Linux pre-release includes the terminal, local runtime, Chrome host and unpacked extension. It has no macOS app or embedded Antigravity identity. The stable default remains v0.4.2, which has no Linux package.
+Use **Ubuntu 24.04 on x86-64** with AVX and glibc 2.38 or newer. Use an interactive terminal and an ordinary user account. The Linux package of this opt-in pre-release includes the terminal, local runtime, Chrome host and unpacked extension. This archive has no macOS app or embedded Antigravity identity. The same release includes separate Apple Silicon downloads. The stable default remains v0.4.2, which has no Linux package.
 
 ## Run the Linux package
 
@@ -20,17 +20,17 @@ printf 'Archive and executables: %s\n' "$bundle"
   grep -qw avx /proc/cpuinfo
   dpkg --compare-versions "$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)" ge 2.38
   cd "$bundle"
-  base=https://github.com/Althenia/ycoding/releases/download/v0.4.3-alpha.2
-  archive=ycoding-0.4.3-alpha.2-linux-x64.tar.gz
-  sums=ycoding-0.4.3-alpha.2-checksums.txt
+  base=https://github.com/Althenia/ycoding/releases/download/v0.4.3-alpha.3
+  archive=ycoding-0.4.3-alpha.3-linux-x64.tar.gz
+  sums=ycoding-0.4.3-alpha.3-checksums.txt
   for file in "$archive" "$sums"; do
     curl -fL --proto '=https' --proto-redir '=https' -o "$file" "$base/$file"
   done
   awk -v file="$archive" '$2 == file {print; matches++} END {exit (matches != 1)}' "$sums" | sha256sum --check --strict -
   tar -xzf "$archive"
   unset YCODING_VERSION
-  ./ycoding-native --version | grep -Fx 'ycoding-tui 0.4.3-alpha.2'
-  ./ycoding-runtime --version | grep -Fx 'ycoding-runtime 0.4.3-alpha.2'
+  ./ycoding-native --version | grep -Fx 'ycoding-tui 0.4.3-alpha.3'
+  ./ycoding-runtime --version | grep -Fx 'ycoding-runtime 0.4.3-alpha.3'
   test -x ./ycoding-chrome-host
   test -s ./ycoding-chrome-extension/manifest.json
 )
@@ -52,17 +52,17 @@ Quit with Ctrl+X then Q. After creating a **local** Session, reopen it in the sa
 
 In a new shell, set `bundle` to the printed directory and `project` to the original project path, then export those two environment variables again. If the original Session was on another computer, open the checkout as a new Session instead. If the executable refuses to start, check CPU flags, glibc, executable permissions and both version lines. For a corrupt or interrupted download, use a fresh destination and verify the bytes again. For a locked store, stop its actual owner cleanly; never remove a live lock or replace one file from a backup. Restore a complete stopped backup only into an isolated location with the version that wrote it.
 
-The [tagged installer](../script/install.sh) is an alternative for a managed installation on a connected host: `YCODING_VERSION=0.4.3-alpha.2 sh script/install.sh` from the checkout below. The public stable installer and older embedded updaters are not the Linux entry point. The alpha refuses an incompatible downgrade. Ubuntu can restrict unprivileged user namespaces even when bubblewrap is installed. A sandbox refusal is not a successful tool run. Keep the system security policy in force; record that limit separately from startup.
+The [tagged installer](../script/install.sh) is an alternative for a managed installation on a connected host: `YCODING_VERSION=0.4.3-alpha.3 sh script/install.sh` from the checkout below. The public stable installer and older embedded updaters are not the Linux entry point. The alpha refuses an incompatible downgrade. Ubuntu can restrict unprivileged user namespaces even when bubblewrap is installed. A sandbox refusal is not a successful tool run. Keep the system security policy in force; record that limit separately from startup.
 
 ## Check out the exact source
 
-The continuation branch is `main` in `Althenia/ycoding`. The immutable reference is `v0.4.3-alpha.2`, not a moving branch tip. Keep full history for the benchmark baseline. Resolve and record the complete commit ID without assuming 40 characters. Git negotiates the object format with the remote; the repository and baseline support SHA-256 IDs.
+The continuation branch is `main` in `Althenia/ycoding`. The immutable reference is `v0.4.3-alpha.3`, not a moving branch tip. Keep full history for the benchmark baseline. Resolve and record the complete commit ID without assuming 40 characters. Git negotiates the object format with the remote; the repository and baseline support SHA-256 IDs.
 
 ```bash
 set -euo pipefail
 git clone --branch main https://github.com/Althenia/ycoding.git ycoding
 cd ycoding
-release=$(git rev-parse --verify 'refs/tags/v0.4.3-alpha.2^{commit}')
+release=$(git rev-parse --verify 'refs/tags/v0.4.3-alpha.3^{commit}')
 git merge-base --is-ancestor "$release" origin/main
 git rev-parse --show-object-format
 printf 'Release commit: %s\n' "$release"
@@ -115,7 +115,7 @@ Keep `ORT_LIB_PATH` exported for the release build **and** the checks below, inc
 ```bash
 unset YCODING_VERSION YCODING_ANTIGRAVITY_CLIENT_ID YCODING_ANTIGRAVITY_CLIENT_SECRET YCODING_ANTIGRAVITY_USER_AGENT YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT
 test ! -e .env
-YCODING_VERSION=0.4.3-alpha.2 YCODING_CHANNEL=latest cargo build --locked --release \
+YCODING_VERSION=0.4.3-alpha.3 YCODING_CHANNEL=latest cargo build --locked --release \
   -p ycoding-tui -p ycoding-runtime --bin ycoding-tui --bin ycoding-runtime --bin ycoding-chrome-host
 target/release/ycoding-tui --version
 target/release/ycoding-runtime --version

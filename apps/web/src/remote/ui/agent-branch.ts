@@ -1,3 +1,5 @@
+import { isSessionDirectoryPath } from "@ycoding-ai/remote"
+import { readSessionInfo } from "../store"
 import type { RemoteLink } from "../queries"
 import { readBranchHeads } from "./revision-diff"
 
@@ -8,7 +10,8 @@ export async function readSessionBranch(
   signal: AbortSignal,
 ) {
   const outcome = await link.request(scope, "vcs.branch", { sessionID, signal }).catch(() => undefined)
-  return outcome?.status === "ok" ? readBranchHeads(outcome.value)?.current : undefined
+  if (signal.aborted || outcome?.status !== "ok") return undefined
+  return readBranchHeads(outcome.value)?.current?.trim() || undefined
 }
 
 export async function readSessionDirectory(
@@ -18,9 +21,9 @@ export async function readSessionDirectory(
   signal: AbortSignal,
 ) {
   const outcome = await link.request(scope, "session.get", { sessionID, signal }).catch(() => undefined)
-  if (outcome?.status !== "ok") return undefined
-  const directory = (outcome.value as { readonly data?: { readonly location?: { readonly directory?: unknown } } } | undefined)?.data?.location?.directory
-  return typeof directory === "string" && directory !== "" ? directory : undefined
+  if (signal.aborted || outcome?.status !== "ok" || typeof outcome.value !== "object" || outcome.value === null) return undefined
+  const session = readSessionInfo(Reflect.get(outcome.value, "data"))
+  return session?.id === sessionID && isSessionDirectoryPath(session.directory) ? session.directory : undefined
 }
 
 export function latestBranch(read: (sessionID: string, signal: AbortSignal) => Promise<string | undefined>, show: (branch: string | undefined) => void) {

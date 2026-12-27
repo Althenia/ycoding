@@ -22,9 +22,12 @@ next=$(python3 -B "$(dirname "$0")/proof.py" fixture "$version") || fail "$usage
 frozen=$(cd "$frozen" && pwd -P)
 list="$frozen.sha256"
 [ -f "$list" ] || fail "$list is missing"
+is_linux_alpha() {
+  [ "$version" = 0.4.3-alpha.2 ] || [ "$version" = 0.4.3-alpha.3 ]
+}
 for name in CLIENT_ID CLIENT_SECRET USER_AGENT X_GOOG_API_CLIENT; do
   variable="YCODING_ANTIGRAVITY_$name"
-  [ "$version" = 0.4.3-alpha.2 ] || [ -n "${!variable:-}" ] || fail "$variable is not set"
+  is_linux_alpha || [ -n "${!variable:-}" ] || fail "$variable is not set"
   export -n "${variable?}"
 done
 command -v bun >/dev/null || fail "bun is required"
@@ -199,7 +202,7 @@ builder() {
     -e CARGO_BUILD_JOBS=10 -e CARGO_INCREMENTAL=0 "$@"
 }
 compiler() (
-  if [ "$version" = 0.4.3-alpha.2 ]; then
+  if is_linux_alpha; then
     builder -e YCODING_CHANNEL=latest "$@"
     return
   fi

@@ -3050,6 +3050,49 @@ mod tests {
     }
 
     #[gpui::test]
+    fn leaving_office_unmounts_the_floor_and_stops_hidden_animation_until_reopened(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let scene = floor();
+        let store = scene.store.clone();
+        let prior = (
+            crate::gpui_view::frame_palette(),
+            crate::gpui_view::frame_motion(),
+        );
+        let palette = crate::presentation::shell_palette("dark", true);
+        crate::gpui_view::begin_frame(palette, true);
+        motion::begin_frame();
+        let (view, cx) = cx.add_window_view(move |_, _| scene);
+        cx.simulate_resize(gpui::size(px(1363.), px(1180.)));
+        cx.run_until_parked();
+        assert!(motion::running() > 0);
+        let desk = cx.debug_bounds("office-desk-ses_one").unwrap();
+        cx.simulate_click(desk.center(), Default::default());
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("office-open-ses_one").is_some());
+        let tree = cx.debug_bounds("office-open-team-tree").unwrap();
+        cx.simulate_click(tree.center(), Default::default());
+        assert!(!store.borrow().is_rendering());
+        for _ in 0..2 {
+            motion::begin_frame();
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("office-floor-grid").is_none());
+            assert!(cx.debug_bounds("office-desk-ses_one").is_none());
+            assert!(cx.debug_bounds("office-actor-inspector").is_none());
+            assert_eq!((motion::running(), motion::pulsing()), (0, 0));
+        }
+        crate::gpui_view::begin_frame(palette, false);
+        store.borrow_mut().set_visible(true);
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("office-floor-grid").is_some());
+        assert!(cx.debug_bounds("office-open-ses_one").is_some());
+        crate::gpui_view::begin_frame(prior.0, prior.1);
+    }
+
+    #[gpui::test]
     fn office_v3_three_desks_keep_the_measured_stack_and_map_at_wide_width(
         cx: &mut gpui::TestAppContext,
     ) {

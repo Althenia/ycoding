@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, on, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, type JSX } from "solid-js"
 import { Icon, type IconName } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import type { TeamActionOutcome, TeamSubagent } from "./team-model"
@@ -93,7 +93,7 @@ export function SubagentBar(props: {
 }): JSX.Element {
   const [detailsOpen, setDetailsOpen] = createSignal(false)
   let detailsTrigger: HTMLButtonElement | undefined
-  createEffect(on(() => props.sessionID, () => setDetailsOpen(false)))
+  createEffect(on(createMemo(() => props.sessionID), () => setDetailsOpen(false)))
   const metrics = () => subagentMetrics(props.modelLabel, props.economics)
   return <aside class="subagent-bar" aria-label="Subagent context">
     <div class="subagent-bar__header">

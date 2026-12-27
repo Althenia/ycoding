@@ -1331,6 +1331,12 @@ pub(crate) fn lines(
             count(value)
         }
     };
+    let counts = format!(
+        "read {} · write {}",
+        recorded(window.cache_read),
+        recorded(window.cache_write)
+    );
+    let beside = RING_COLS + 2 + 11 + terminal::cell_width(&counts) <= width;
     let facts = [
         format!("Used       {mark}{}", count(window.used)),
         format!("Limit      {}", count(window.limit)),
@@ -1345,11 +1351,11 @@ pub(crate) fn lines(
                 format!("{back} steps back")
             }
         ),
-        format!(
-            "Cache      read {} · write {}",
-            recorded(window.cache_read),
-            recorded(window.cache_write)
-        ),
+        if beside {
+            format!("Cache      {counts}")
+        } else {
+            String::new()
+        },
         format!("Cache hit  {cache}"),
         format!(
             "Step cost  {}",
@@ -1367,6 +1373,19 @@ pub(crate) fn lines(
             styled(spans, width)
         })
         .collect::<Vec<_>>();
+    if !beside {
+        let label = "Cache  ";
+        if terminal::cell_width(label) + terminal::cell_width(&counts) <= width {
+            body.push(styled(vec![(LABEL, label.into()), (TEXT, counts)], width));
+        } else {
+            body.push(styled(vec![(LABEL, "Cache".into())], width));
+            body.extend(
+                terminal::wrap_words(&counts, width)
+                    .into_iter()
+                    .map(|line| styled(vec![(TEXT, line)], width)),
+            );
+        }
+    }
     body.extend(history(app, &shown, &points, back, width));
     body.push(styled(
         vec![(LABEL, "Compaction  ".into()), (TEXT, compaction(&shown))],

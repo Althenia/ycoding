@@ -10,6 +10,7 @@
      "asOf": 1790000000000,
      "revision": "rev-1",
      "summary": {
+      "cacheWriteReported": true,
       "logical": 0,
       "physical": 0,
       "helpers": 9,

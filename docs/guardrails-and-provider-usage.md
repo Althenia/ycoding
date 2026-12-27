@@ -200,7 +200,7 @@ The patterns inspect shell command text, not the contents of scripts, SDK calls,
 
 ### Guardrail approval notification
 
-The TUI waits 500 ms after a pending guardrail checkpoint. If the review is still pending, it emits **Guardrail approval needed** for the root-family Session ownership/title. The system notification is root-owned and blurred-only, and the `permission` sound plays with normal attention policy. A review resolved before the checkpoint produces no notification episode.
+If a review is still pending at the 500 ms checkpoint, the terminal can send **Guardrail approval needed**. **Status only** is the default. **Include text** may add the matching Session title. The [terminal alert settings](./configuration.md#clitui-configuration) control whether the alert sounds and whether the unfocused terminal receives a notification. Resolving the review first suppresses the alert.
 
 ## Provider usage
 

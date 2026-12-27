@@ -423,3 +423,25 @@ test("signing out before the removal is confirmed drops the queued Undo", async 
     expect(world.count("session.unarchive")).toBe(0)
   } finally { await world.close() }
 })
+
+test("Running shows the selected machine for its direct worker but never invents the location of a descendant", () => {
+  const worker = { sessionID: "local", parentID: "ses_root", agent: "writer", description: "Local work", state: "running", revision: 1, startedAt: 100, updatedAt: 200 } as const
+  const html = renderRunningDock({ team: {
+    rootID: "ses_root", status: "ready", pageLoading: false,
+    tasks: [worker, { ...worker, parentID: "local", sessionID: "nested", description: "Nested work" },
+      { ...worker, sessionID: "other", description: "Remote work", machineID: "dev_other", machineName: "Other host" }],
+    shells: [], shellStatus: "ready", sideChats: [], sideChatStatus: "ready", sideChatLoading: false,
+  } })
+  const row = (id: string) => html.split(`data-task-id="${id}"`)[1]?.split("</button>")[0]
+  expect(row("local")).toContain("Release / Studio Mac")
+  expect(row("nested")).not.toContain("Studio Mac")
+  expect(row("other")).toContain("Other host")
+  expect(row("other")).not.toContain("Studio Mac")
+})
+
+test("the compact Running and Activity panels keep work labels and leave their last action reachable", async () => {
+  const css = await Bun.file(`${import.meta.dir}/quick-dock.css`).text()
+  expect(css).not.toMatch(/\.quick-dock__jobs[^{}]*\.team-ops__desc[^{}]*\{[^}]*display:\s*none/)
+  expect(css).toMatch(/\.quick-dock__body\s*\{[^}]*scroll-padding-block:/)
+  expect(css).toMatch(/\.quick-dock\[data-screen="6"\] \.session-defaults__row > span\s*\{[^}]*grid-template-columns:/)
+})

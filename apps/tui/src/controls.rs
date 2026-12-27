@@ -925,7 +925,7 @@ fn page<'a>(app: &App, controls: &'a Controls) -> Page<'a> {
         let selected = page.body.iter().position(|item| {
             matches!(
                 item,
-                Body::Choice(_, _, true) | Body::Setting(_, _, _, true)
+                Body::HeaderReset(true) | Body::Choice(_, _, true) | Body::Setting(_, _, _, true)
             )
         });
         let input = page
@@ -1026,6 +1026,16 @@ pub(crate) fn key(
     controls.selected = controls.selected.min(rows.len().saturating_sub(1));
     let row = rows.get(controls.selected).cloned();
     match key {
+        Key::Click { col, row }
+            if controls.view == View::Setting(PageId::Notifications)
+                && (!controls.frame.on_list || pages::split(size))
+                && row == geometry.1 + 1
+                && col >= geometry.0
+                && account::reset_columns(geometry.2).contains(&(col - geometry.0)) =>
+        {
+            controls.frame.on_list = false;
+            return activate(app, controls, Row::Reset);
+        }
         Key::Up if rows.is_empty() => controls.scroll = controls.scroll.saturating_sub(1),
         Key::Down if rows.is_empty() => {
             let overflow = paint(app, controls, size).1;

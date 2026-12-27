@@ -652,6 +652,72 @@ impl Local {
             .map_err(|_| Error::from(ycoding_store::Error::Closed))?
     }
 
+    fn may_verify_file(&self, session: &session::Info, agent: &LosslessString, path: &str) -> bool {
+        use crate::tools::policy::Effect;
+        let resource: LosslessString = std::path::Path::new(path)
+            .components()
+            .filter_map(|part| match part {
+                std::path::Component::Normal(value) => value.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+            .into();
+        let Ok(Some(current)) = self.0.services.store.get_cached(&session.id) else {
+            return false;
+        };
+        if current.info.location != session.location
+            || current.info.agent != session.agent
+            || current.info.time.archived.is_some()
+        {
+            return false;
+        }
+        let agents = self.0.services.agents.snapshot();
+        let Some(selected) = agents
+            .resolve(current.info.agent.as_ref())
+            .filter(|selected| selected.id == *agent)
+        else {
+            return false;
+        };
+        let Ok(ceiling) = self.tool_ceiling(&current.info) else {
+            return false;
+        };
+        let rules = super::instruction_assembly::tool_permissions(selected, &ceiling);
+        let action = LosslessString::from("read");
+        let configured =
+            crate::tools::policy::decision(&action, std::slice::from_ref(&resource), &rules, &[]);
+        if configured == Effect::Deny {
+            return false;
+        }
+        let allowed = match &self.0.recall {
+            Some(context) => matches!(
+                context.permissions.evaluate_effective(
+                    &session.id,
+                    Some(agent),
+                    &action,
+                    &resource
+                ),
+                Ok(Effect::Allow)
+            ),
+            None => configured == Effect::Allow,
+        };
+        allowed
+            && self
+                .0
+                .services
+                .guardrails
+                .evaluate(&crate::process::guardrails::Input {
+                    session_id: session.id.clone(),
+                    action: "read".into(),
+                    resources: vec![resource],
+                    metadata: None,
+                    skip_review: false,
+                    holder: None,
+                    source: None,
+                })
+                .is_ok_and(|evaluation| evaluation.effect == Effect::Allow)
+    }
+
     fn tool_ceiling(
         &self,
         session: &session::Info,
@@ -4590,6 +4656,9 @@ impl Local {
                 );
             }
             let mut observed_finish = publisher.settlement.as_ref().map(|finish| finish.reason);
+            let mut correction = None;
+            let mut invalid_answer = false;
+            let mut superseded = false;
             let step_problem: Option<unfinished_ending::Problem>;
             let tool_input_exhausted: bool;
             let mut quiet = false;
@@ -4863,7 +4932,7 @@ impl Local {
                         && ((recovery
                             && recovery_attempts >= unfinished_ending::MAX_RECOVERY_ATTEMPTS)
                             || tool_input_exhausted);
-                    let failure = if recovery_exhausted && malformed.is_some() {
+                    let mut failure = if recovery_exhausted && malformed.is_some() {
                         Some(error(
                             "provider.invalid-output",
                             unfinished_ending::exhausted_message(
@@ -4892,6 +4961,89 @@ impl Local {
                             .map(|message| error("provider.invalid-output", message))
                         })
                     };
+                    if failure.is_none()
+                        && observed_finish == Some(llm::FinishReason::Stop)
+                        && publisher.assistant_text
+                        && !publisher.continuation
+                        && !publisher.rejected_local_tool
+                        && !settlement.is_some_and(|finish| turn_open(finish, &metadata_key))
+                        && local.0.standalone.is_none()
+                        && let Some(plan) = answer::AnswerPlan::new(&loaded)
+                    {
+                        let directory = std::path::PathBuf::from(
+                            session
+                                .location
+                                .directory
+                                .as_lossless()
+                                .to_utf8()
+                                .unwrap_or_default(),
+                        );
+                        let target = assistant.clone();
+                        let expected = session.clone();
+                        let agent_id = agent.id.clone();
+                        let assessment = local
+                            .off_reactor(move |runner| {
+                                let store = &runner.0.services.store;
+                                let id = &expected.id;
+                                if store.has_eligible_pending(id)? && store.pending_list(id)?.iter().any(|pending| {
+                                    pending.type_.as_str() == Some("user")
+                                        && pending.delivery.as_ref().and_then(|value| value.as_str()) == Some("steer")
+                                }) {
+                                    return Ok(None);
+                                }
+                                if !matches!(store.latest(id, "user")?, Some(session_message::Info::User(user)) if user.id == plan.request) {
+                                    return Err(error("session.state", "The current request changed before answer verification"));
+                                }
+                                let Some((owner, session_message::Info::Assistant(draft))) =
+                                    store.message(&target)?
+                                else {
+                                    return Err(error(
+                                        "session.state",
+                                        "The answer draft is unavailable",
+                                    ));
+                                };
+                                if owner != *id {
+                                    return Err(error(
+                                        "session.state",
+                                        "The answer draft belongs to another Session",
+                                    ));
+                                }
+                                Ok(Some(answer::assessment(&plan, &draft, &directory, |file| {
+                                    runner.may_verify_file(&expected, &agent_id, file)
+                                })))
+                            })
+                            .await;
+                        match assessment {
+                            Err(cause) => failure = Some(cause),
+                            Ok(None) => superseded = true,
+                            Ok(Some(answer::AnswerAssessment::Accepted)) => {}
+                            Ok(Some(issue)) if !answer_corrected && !text_only => {
+                                correction = issue.correction()
+                            }
+                            Ok(Some(
+                                answer::AnswerAssessment::MissingFile(_)
+                                | answer::AnswerAssessment::UnverifiedFile(_),
+                            )) => {
+                                failure = Some(error(
+                                    "provider.invalid-output",
+                                    "The requested file is still missing or could not be verified after correction.",
+                                ));
+                            }
+                            Ok(Some(answer::AnswerAssessment::InvalidJson)) => {
+                                failure = Some(error(
+                                    "provider.invalid-output",
+                                    "The reply was not one valid JSON value after correction.",
+                                ))
+                            }
+                            Ok(Some(answer::AnswerAssessment::UnsupportedTestClaim(_))) => {
+                                failure = Some(error(
+                                    "provider.invalid-output",
+                                    "The reply still claims that unverified or failed checks passed.",
+                                ))
+                            }
+                        }
+                        invalid_answer = failure.is_some();
+                    }
                     if let Some(failure) = failure {
                         if publisher.rejected_local_tool
                             && observed_finish == Some(llm::FinishReason::Stop)
@@ -4938,8 +5090,14 @@ impl Local {
                                 local
                                     .snapshot_end(
                                         &work,
-                                        ObjectEncoder::new()
-                                            .field("finish", finish(settlement.reason)),
+                                        ObjectEncoder::new().field(
+                                            "finish",
+                                            if superseded || correction.is_some() {
+                                                "unknown"
+                                            } else {
+                                                finish(settlement.reason)
+                                            },
+                                        ),
                                     )
                                     .await,
                                 settlement,
@@ -4955,21 +5113,20 @@ impl Local {
                             .continuation_generation
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
-                        let continuation = tracked
-                            .continuation
-                            .eligible
-                            .then(|| response_id(settlement, &metadata_key))
-                            .flatten()
-                            .map(|response_id| {
-                                let mut fingerprint = tracked.continuation.fingerprint.clone();
-                                if let Some(generation) = refreshed_generation {
-                                    fingerprint.continuation_generation = generation;
-                                }
-                                continuation::State {
-                                    fingerprint,
-                                    response_id,
-                                }
-                            });
+                        let continuation =
+                            (tracked.continuation.eligible && !superseded && correction.is_none())
+                                .then(|| response_id(settlement, &metadata_key))
+                                .flatten()
+                                .map(|response_id| {
+                                    let mut fingerprint = tracked.continuation.fingerprint.clone();
+                                    if let Some(generation) = refreshed_generation {
+                                        fingerprint.continuation_generation = generation;
+                                    }
+                                    continuation::State {
+                                        fingerprint,
+                                        response_id,
+                                    }
+                                });
                         if let Err(failure) = services
                             .store
                             .publish_step_end(
@@ -5040,29 +5197,13 @@ impl Local {
                 continuation: publisher.continuation,
                 recovery_attempts,
             });
-            answer_correction = None;
-            if verdict.basis == react::Basis::Answered
-                && !text_only
-                && !answer_corrected
-                && local.0.standalone.is_none()
-            {
-                let directory = std::path::PathBuf::from(
-                    session
-                        .location
-                        .directory
-                        .as_lossless()
-                        .to_utf8()
-                        .unwrap_or_default(),
-                );
-                answer_correction = local
-                    .read_session(&session.id, move |store, id| {
-                        Ok(answer::correction(&store.recent(id, 100)?, &directory))
-                    })
-                    .await?;
-                if answer_correction.is_some() {
-                    answer_corrected = true;
-                    verdict.decision = react::Decision::Recover;
-                }
+            answer_correction = correction;
+            if answer_correction.is_some() {
+                answer_corrected = true;
+                verdict.decision = react::Decision::Recover;
+                verdict.basis = react::Basis::Unsettled;
+            } else if invalid_answer || superseded {
+                verdict.basis = react::Basis::Unsettled;
             }
             let decision = verdict.decision;
             if local.0.standalone.is_none() {

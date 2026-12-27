@@ -15,3 +15,11 @@ test("a folder name longer than the limit keeps its end", () => {
   expect(shown.length).toBe(34)
   expect(shown.endsWith("-end")).toBe(true)
 })
+
+test("Windows paths keep their drive, final directory and separator without splitting a character", () => {
+  expect(middlePath(String.raw`D:\long\prefix\with\many\folders\machine\spend-large`)).toBe("D:\\…\\machine\\spend-large")
+  expect(middlePath(String.raw`D:\work\api`)).toBe(String.raw`D:\work\api`)
+  const shown = middlePath("/root/" + "📂".repeat(35) + "-end")
+  expect(shown.endsWith("-end")).toBe(true)
+  expect(shown).toMatch(/^…📂/u)
+})

@@ -626,6 +626,8 @@ impl DomainEncode for Summary {
             .field("continued", &self.continued)
             .field("fallback", &self.fallback)
             .optional("cacheReadReported", &self.cache_read_reported)
+            .optional("cacheWriteReported", &self.cache_write_reported)
+            .optional("cacheReportedInput", &self.cache_reported_input)
             .optional("cost", &self.cost)
             .optional("costCoverage", &self.cost_coverage)
             .optional("models", &self.models)

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { createRemoteHttp, type RemoteHttp } from "../src/remote/http"
+import { createNotificationDelivery, type NotificationDelivery } from "../src/remote/notifications"
 import { createRemoteStore, type RemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
 import { noResend } from "./transport-fence"
@@ -47,6 +48,7 @@ async function accountHarness(options: {
   readonly gate?: (call: number) => Promise<void> | undefined
   /** Holds the sign-out request open, so an account read can settle during it. */
   readonly gateLogout?: Promise<void>
+  readonly notificationDelivery?: NotificationDelivery
   readonly handler?: RelayRequestHandler
 } = {}): Promise<AccountHarness> {
   const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], handler: options.handler })
@@ -73,6 +75,7 @@ async function accountHarness(options: {
   const http: RemoteHttp = createRemoteHttp({ baseURL: relay.httpURL, fetch: gatedFetch })
   const store = createRemoteStore({
     http,
+    ...(options.notificationDelivery ? { notificationDelivery: options.notificationDelivery } : {}),
     createTransport: (deviceID, handlers) =>
       createRemoteTransport({ ...noResend, url: relay.wsURL(deviceID), handlers, resetDelayMs: 10, maxDelayMs: 20 }),
     batchMs: 20,
@@ -117,6 +120,33 @@ describe("remote account lifecycle", () => {
     } finally {
       await test.stop()
     }
+  })
+
+  test("account replacement and explicit sign-out retire the old notifications before the next owner can receive one", async () => {
+    const signingOut = deferred()
+    const delivery = createNotificationDelivery()
+    const h = await accountHarness({
+      me: call => ({ body: { ...account([]), user: { id: call <= 2 ? "user_1" : `user_${call - 1}` } } }),
+      gateLogout: signingOut.promise,
+      notificationDelivery: delivery,
+    })
+    try {
+      await h.store.load()
+      delivery.deliver("approval-requested", { sessionID: "ses_a" })
+      await h.store.load()
+      expect(delivery.entries()).toHaveLength(1)
+      await h.store.load()
+      expect(h.store.state().owner?.id).toBe("user_2")
+      expect(delivery.entries()).toHaveLength(0)
+      delivery.deliver("agent-completed", { sessionID: "ses_b" })
+      const logout = h.store.logout()
+      expect(delivery.entries()).toHaveLength(0)
+      await h.store.load()
+      expect(h.store.state().owner?.id).not.toBe("user_3")
+      signingOut.resolve()
+      await logout
+      expect(h.store.state().owner).toBeUndefined()
+    } finally { signingOut.resolve(); await h.stop() }
   })
 
   test("a load that settles after sign-out cannot restore the account", async () => {

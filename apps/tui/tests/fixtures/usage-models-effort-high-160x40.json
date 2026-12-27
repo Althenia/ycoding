@@ -542,6 +542,7 @@
       "group": "model",
       "rows": [
        {
+        "cacheWriteReported": true,
         "key": "anthropic/claude-opus-4-1/high/work",
         "label": "Claude Opus",
         "model": {
@@ -578,6 +579,7 @@
         }
        },
        {
+        "cacheWriteReported": true,
         "key": "openai/gpt-5.6",
         "label": "GPT 5.6",
         "model": {
@@ -612,6 +614,7 @@
         }
        },
        {
+        "cacheWriteReported": true,
         "key": "ollama/qwen3-coder",
         "label": "Qwen",
         "model": {
@@ -944,6 +947,7 @@
       "group": "model",
       "rows": [
        {
+        "cacheWriteReported": true,
         "key": "anthropic/claude-opus-4-1/high/work",
         "label": "Claude Opus",
         "model": {
@@ -980,6 +984,7 @@
         }
        },
        {
+        "cacheWriteReported": true,
         "key": "openai/gpt-5.6",
         "label": "GPT 5.6",
         "model": {
@@ -1014,6 +1019,7 @@
         }
        },
        {
+        "cacheWriteReported": true,
         "key": "ollama/qwen3-coder",
         "label": "Qwen",
         "model": {

@@ -275,6 +275,14 @@ fn value_bytes(value: &Value) -> usize {
     }
 }
 
+#[derive(PartialEq)]
+struct ShellLayout {
+    id: String,
+    state: String,
+    started: Option<u64>,
+    completed: Option<u64>,
+}
+
 /// Every App input a cached row depends on. Each frame borrows it from the App and clones
 /// only when it differs from the cached context.
 #[derive(PartialEq)]
@@ -286,7 +294,7 @@ struct LayoutContext<'a> {
     models: Cow<'a, [Value]>,
     providers: Cow<'a, [Value]>,
     agents: Cow<'a, [Value]>,
-    shells: Vec<String>,
+    shells: Vec<ShellLayout>,
     expanded: Cow<'a, BTreeSet<Hit>>,
     theme: Cow<'a, str>,
     thinking: bool,
@@ -310,8 +318,12 @@ impl LayoutContext<'_> {
                         + items.iter().map(value_bytes).sum::<usize>()
                 })
                 .sum::<usize>()
-            + self.shells.capacity() * size_of::<String>()
-            + self.shells.iter().map(String::capacity).sum::<usize>()
+            + self.shells.capacity() * size_of::<ShellLayout>()
+            + self
+                .shells
+                .iter()
+                .map(|shell| shell.id.capacity() + shell.state.capacity())
+                .sum::<usize>()
             + self.expanded.len() * size_of::<Hit>()
             + self.expanded.iter().map(Hit::heap_bytes).sum::<usize>()
     }
@@ -450,7 +462,16 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         models: Cow::Borrowed(&app.models),
         providers: Cow::Borrowed(&app.providers),
         agents: Cow::Borrowed(&app.agents),
-        shells: app.shells.iter().map(|shell| shell.id.clone()).collect(),
+        shells: app
+            .shells
+            .iter()
+            .map(|shell| ShellLayout {
+                id: shell.id.clone(),
+                state: shell.state(),
+                started: shell.info["time"]["started"].as_u64(),
+                completed: shell.info["time"]["completed"].as_u64(),
+            })
+            .collect(),
         expanded: Cow::Borrowed(&app.expanded_changes),
         theme: Cow::Borrowed(crate::history::theme(app)),
         thinking: app.settings.thinking_hidden(),
@@ -2002,6 +2023,195 @@ pub(crate) fn text_dialog_scroll_limit(app: &App, size: (usize, usize)) -> usize
     text_dialog(app, size, 0).1
 }
 
+fn inbox_nav(size: (usize, usize)) -> usize {
+    if size.0 >= 100 && size.1 >= 20 { 26 } else { 0 }
+}
+
+fn inbox_panel(app: &App, selected: usize, size: (usize, usize)) -> crate::dialog::CompactPanel {
+    use crate::alerts::Status;
+    use crate::chrome::{ACTIVE, BORDER, INFO, RAISED, SUBDUED, SUCCESS, TEXT, WARNING};
+    let (x, y, width, height) = crate::dialog::page_geometry(size);
+    let nav = inbox_nav(size);
+    let mut canvas = crate::projects::Canvas::filled((width, height), crate::dialog::PANEL);
+    let header = usize::from(height >= 10);
+    let left = nav + if width >= 36 { 3 } else { 1 };
+    let end = width.saturating_sub(3);
+    if nav > 0 {
+        for line in 0..height {
+            canvas.band(0, line, nav, chrome::CHROME);
+            canvas.text(nav - 1, line, nav, "│", BORDER, false);
+        }
+        canvas.text(2, header, nav - 1, "ACCESS & NAVIGATION", INFO, true);
+        canvas.band(1, header + 2, nav - 3, RAISED);
+        canvas.text(1, header + 2, nav - 1, "▌ Notifications inbox", INFO, true);
+        canvas.text(
+            2,
+            header + 4,
+            nav - 1,
+            "h  Decision history",
+            SUBDUED,
+            false,
+        );
+        canvas.text(2, header + 5, nav - 1, "s  Settings", SUBDUED, false);
+    }
+    canvas.text(
+        left,
+        header,
+        end.saturating_sub(5),
+        "Notifications inbox",
+        TEXT,
+        true,
+    );
+    canvas.text(width.saturating_sub(7), header, end, "esc", SUBDUED, false);
+    let mut top = header + 1;
+    if height >= 6 {
+        let mut col = left;
+        for action in [" a Mark all read ", " s Notification settings "] {
+            let len = terminal::cell_width(action);
+            if col > left && col + len > end {
+                top += 1;
+                col = left;
+            }
+            canvas.band(col, top, len.min(end.saturating_sub(col)), RAISED);
+            canvas.text(col, top, end, action, INFO, true);
+            col += len + 1;
+        }
+        top += 1;
+    }
+    if app.online
+        && let Some(reason) = &app.forms_error
+    {
+        canvas.text(
+            left,
+            top,
+            end,
+            &format!("Location Forms: {}", terminal::safe(reason)),
+            WARNING,
+            false,
+        );
+        top += 1;
+    }
+    if height >= 12 {
+        top += 1;
+    }
+    let mut bottom = height;
+    if height >= 9 {
+        bottom -= 1;
+        canvas.text(
+            left,
+            bottom,
+            end,
+            "↑↓ select · Enter open · d dismiss · h history · Ctrl+R refresh · Esc close",
+            SUBDUED,
+            false,
+        );
+    }
+    let rows = app.alert_rows();
+    if rows.is_empty() {
+        let empty = if !app.fresh {
+            "Waiting for current request state"
+        } else if !app.forms_fresh {
+            "Location Forms are not current"
+        } else {
+            "No pending requests"
+        };
+        canvas.text(left, top, end, empty, SUBDUED, false);
+    }
+    let room = bottom.saturating_sub(top);
+    let heading = usize::from(room >= 2);
+    let depth = if room >= 3 { 2 } else { 1 };
+    let selected = selected.min(rows.len().saturating_sub(1));
+    let mut first = selected;
+    let mut used = depth + heading;
+    while first > 0 {
+        let cost =
+            depth + usize::from(rows[first - 1].alert.asker != rows[first].alert.asker) * heading;
+        if used + cost > room {
+            break;
+        }
+        used += cost;
+        first -= 1;
+    }
+    let now = crate::session::epoch_millis();
+    let mut options = Vec::new();
+    for (index, row) in rows.iter().enumerate().skip(first) {
+        let start =
+            heading > 0 && (index == first || rows[index - 1].alert.asker != row.alert.asker);
+        if top + depth + usize::from(start) > bottom {
+            break;
+        }
+        if start {
+            canvas.text(left, top, end, &terminal::safe(&row.alert.who), INFO, true);
+            top += 1;
+        }
+        let active = selected == index;
+        for line in top..top + depth {
+            options.push((line, index));
+            if active {
+                canvas.band(left - 1, line, end.saturating_sub(left - 1), RAISED);
+                canvas.text(left - 1, line, end, "▌", ACTIVE, true);
+            }
+        }
+        if depth == 2 {
+            canvas.text(
+                left + 3,
+                top,
+                end.saturating_sub(2),
+                &terminal::safe(&row.alert.title),
+                TEXT,
+                active,
+            );
+            canvas.text(end.saturating_sub(2), top, end, "›", SUBDUED, false);
+        }
+        let line = top + depth - 1;
+        if !row.read {
+            canvas.text(left + 1, line, end, "●", SUCCESS, true);
+        }
+        let state = match row.status {
+            Status::Pending => row.alert.created.map_or_else(
+                || "wait not reported".to_owned(),
+                |created| {
+                    format!(
+                        "asked {}",
+                        crate::projects::age_label(now.saturating_sub(created))
+                    )
+                },
+            ),
+            Status::Resolved => "resolved".to_owned(),
+            Status::Elsewhere => "open its Session".to_owned(),
+        };
+        let preview = row
+            .alert
+            .preview
+            .as_deref()
+            .or_else(|| (depth == 1).then_some(row.alert.title.as_str()));
+        let detail = match preview {
+            Some(text) => format!("{state} · {}", terminal::safe(text)),
+            None => state,
+        };
+        canvas.text(
+            left + 3,
+            line,
+            end,
+            &terminal::trim_cells(&detail, end.saturating_sub(left + 3)),
+            SUBDUED,
+            false,
+        );
+        top += depth;
+    }
+    crate::dialog::CompactPanel {
+        panel: crate::dialog::Panel {
+            x,
+            y,
+            width,
+            lines: canvas.frame(None).lines,
+            cursor: None,
+        },
+        options,
+        close_row: header,
+    }
+}
+
 fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::CompactPanel> {
     let (title, rows, selected, empty, footer): (&str, Vec<String>, usize, &str, &str) = match app
         .modal
@@ -2108,74 +2318,7 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
                 size,
             ));
         }
-        Modal::Decisions(selected) => {
-            let now = crate::session::epoch_millis();
-            let rows = app.alert_rows();
-            let title = crate::atelier::title_of(app);
-            let groups: Vec<_> = rows
-                .iter()
-                .map(|row| {
-                    let who = &row.alert.who;
-                    match &title {
-                        Some(title) if app.id.as_ref() == Some(who) => format!("{title} · {who}"),
-                        _ => who.clone(),
-                    }
-                })
-                .collect();
-            let options: Vec<_> = rows
-                .into_iter()
-                .map(|row| {
-                    let state = match row.status {
-                        crate::alerts::Status::Pending => row.alert.created.map_or_else(
-                            || "wait not reported".to_owned(),
-                            |created| {
-                                format!(
-                                    "asked {}",
-                                    crate::projects::age_label(now.saturating_sub(created))
-                                )
-                            },
-                        ),
-                        crate::alerts::Status::Resolved => "resolved".to_owned(),
-                        crate::alerts::Status::Elsewhere => "open its Session".to_owned(),
-                    };
-                    crate::dialog::CompactOption {
-                        title: format!("{} {}", if row.read { " " } else { "●" }, row.alert.title),
-                        description: Some(match row.alert.preview {
-                            Some(preview) => format!("{state} · {preview}"),
-                            None => state,
-                        }),
-                        value: None,
-                        detail: None,
-                    }
-                })
-                .collect();
-            let empty = if !app.fresh {
-                "Waiting for current request state"
-            } else if !app.forms_fresh {
-                "Location Forms are not current"
-            } else {
-                "No pending requests"
-            };
-            let mut footer = Vec::new();
-            if app.online
-                && let Some(error) = &app.forms_error
-            {
-                footer.push(format!("Location Forms: {}", terminal::safe(error)));
-            }
-            footer.push("↑↓ select · Enter open · a Mark all read · d dismiss".into());
-            footer.push("s Notification settings · h history · Ctrl+R refresh · Esc close".into());
-            let mut compact = crate::dialog::grouped_panel(
-                "Notifications inbox",
-                &options,
-                &groups,
-                selected,
-                empty,
-                &footer,
-                size,
-            );
-            compact.panel = compact.panel.paged(size);
-            return Some(compact);
-        }
+        Modal::Decisions(selected) => return Some(inbox_panel(app, selected, size)),
         Modal::Pending(_) => {
             let selected = app
                 .pending_target
@@ -2284,7 +2427,10 @@ pub(crate) fn legacy_dialog_index(
     col: usize,
 ) -> Option<usize> {
     let dialog = legacy_dialog(app, size)?;
-    if col.checked_sub(dialog.panel.x)? >= dialog.panel.width {
+    let column = col.checked_sub(dialog.panel.x)?;
+    if column >= dialog.panel.width
+        || (matches!(app.modal, Modal::Decisions(_)) && column < inbox_nav(size))
+    {
         return None;
     }
     let row = row.checked_sub(dialog.panel.y)?;
@@ -3682,6 +3828,7 @@ struct SessionGeometry {
     caret: (usize, usize),
     picker: Vec<Line>,
     live_rows: usize,
+    live_spots: Vec<crate::atelier::Hotspot>,
     picker_caret: Option<(u16, u16)>,
     economics: Vec<Line>,
     find: Option<(Vec<Line>, usize)>,
@@ -3795,14 +3942,25 @@ impl SessionGeometry {
             crate::composer::panel(app, main, height, app.presentation_time())
         };
         let panel_rows = picker.len();
+        let mut live_spots = Vec::new();
         let live_rows = if dock.is_none() && app.sheets.view == crate::sheet::View::Focus {
             let mut rows = if height >= 24 {
-                crate::live::summary_rows(app, main)
+                crate::live::summary_rows(app, main, &mut live_spots)
             } else {
                 Vec::new()
             };
             rows.extend(crate::live::rows(app, main));
             let count = if panel_rows == 0 { rows.len() } else { 0 };
+            if panel_rows > 0 {
+                live_spots.clear();
+            } else if !answering
+                && !crate::find::engaged(app)
+                && app.collapsed_request().is_none()
+                && let Some(line) =
+                    crate::live::starters(app, main, height, rows.len(), &mut live_spots)
+            {
+                rows.push(line);
+            }
             picker.extend(rows);
             count
         } else {
@@ -3885,6 +4043,7 @@ impl SessionGeometry {
             caret,
             picker,
             live_rows,
+            live_spots,
             picker_caret,
             economics,
             find,
@@ -4538,8 +4697,23 @@ fn board_screen(
         caret,
     } = BoardLayout::new(app, size);
     let inset = crate::rail::inset(app, width);
-    let (mut desk, mut region_spots) =
-        crate::sheet_view::region(app, width - inset, region.len(), tick);
+    let deciding = matches!(app.modal, Modal::Decision);
+    let starters = if !app.sheets.classic
+        && panel.is_empty()
+        && tray.is_empty()
+        && !deciding
+        && !region.is_empty()
+    {
+        crate::live::starters(app, width, height, region.end - 1, &mut spots)
+    } else {
+        None
+    };
+    let (mut desk, mut region_spots) = crate::sheet_view::region(
+        app,
+        width - inset,
+        region.len() - usize::from(starters.is_some()),
+        tick,
+    );
     for line in &mut desk {
         shift(line, inset);
     }
@@ -4552,12 +4726,12 @@ fn board_screen(
             .into_iter()
             .map(|spot| spot.shifted(region.start)),
     );
-    let deciding = matches!(app.modal, Modal::Decision);
     let composing = app.sheets.composing && !deciding && crate::composer::visible(app).is_none();
     if composing {
         session_completions(&mut desk, app, width, width, region.len());
     }
     lines.extend(desk);
+    lines.extend(starters);
     lines.extend(panel);
     if !tray.is_empty() {
         lines.extend(crate::image_view::tray(app, width));
@@ -4641,19 +4815,44 @@ pub(crate) fn session_screen(
         && let Some(placement) = crate::rail::placement(app, width)
     {
         let left = width - crate::rail::columns(placement, width);
-        let edge = width.saturating_sub(4);
-        spots.retain(|spot| !(top..end).contains(&spot.row) || spot.cols.end <= left);
-        spots.push(Hotspot {
-            row: top,
-            cols: width.saturating_sub(11).max(left)..edge,
-            intent: Intent::Run(Command::Diff),
+        let on_left = crate::rail::docked_left(app, width);
+        spots.retain(|spot| {
+            !(top..end).contains(&spot.row)
+                || matches!(spot.intent, Intent::RemoveSession(_))
+                || if on_left {
+                    spot.cols.start >= width - left
+                } else {
+                    spot.cols.end <= left
+                }
         });
-        spots.push(Hotspot {
-            row: top,
-            cols: edge..width,
-            intent: Intent::Panel(Panel::Evidence),
-        });
-        if frame.cursor.is_some_and(|(x, _)| usize::from(x) >= left) {
+        let start = if on_left { 0 } else { left };
+        let cols = width - left;
+        if app.rail.tab != crate::rail::Tab::Changes {
+            for (col, text, panel) in crate::rail::side::header_controls(cols) {
+                spots.push(Hotspot {
+                    row: top,
+                    cols: start + col..start + col + terminal::cell_width(text),
+                    intent: Intent::Panel(panel),
+                });
+            }
+        } else {
+            let end = start + cols;
+            let edge = end.saturating_sub(4);
+            spots.push(Hotspot {
+                row: top,
+                cols: end.saturating_sub(11).max(start)..edge,
+                intent: Intent::Run(Command::Diff),
+            });
+            spots.push(Hotspot {
+                row: top,
+                cols: edge..end,
+                intent: Intent::Panel(Panel::Evidence),
+            });
+        }
+        if frame
+            .cursor
+            .is_some_and(|(x, _)| (start..start + cols).contains(&usize::from(x)))
+        {
             frame.cursor = None;
         }
     }
@@ -4764,6 +4963,7 @@ fn session_body(
         caret,
         picker,
         live_rows,
+        live_spots,
         picker_caret,
         economics,
         find,
@@ -4856,6 +5056,12 @@ fn session_body(
     let room = content_end.saturating_sub(lines.len());
     let has_question = !question_lines.is_empty();
     let picker_start = lines.len() + question_lines.len();
+    spots.extend(
+        live_spots
+            .into_iter()
+            .map(|spot| spot.shifted(picker_start))
+            .filter(|spot| spot.row < content_end),
+    );
     let project_caret = picker_caret.and_then(|(column, row)| {
         let row = picker_start + usize::from(row);
         (row < rule).then_some((column, row as u16))
@@ -4984,6 +5190,24 @@ fn session_body(
     if let Some(placement) = placement {
         let rows = footer_start.saturating_sub(header_rows);
         let rail = crate::rail::render(app, rail_cols, crate::rail::width(width), rows);
+        if app.rail.tab == crate::rail::Tab::Sessions
+            && let Some(column) = crate::rail::side::remove_column(rail_cols)
+        {
+            let start = if crate::rail::docked_left(app, width) {
+                0
+            } else {
+                width - rail_cols
+            };
+            for (row, target) in rail.targets {
+                if let crate::rail::Target::Child(id) = target {
+                    spots.push(crate::atelier::Hotspot {
+                        row: header_rows + row,
+                        cols: start + column.start..start + column.end,
+                        intent: crate::atelier::Intent::RemoveSession(id),
+                    });
+                }
+            }
+        }
         for (index, rail_line) in rail.lines.into_iter().enumerate() {
             if deciding
                 && placement == crate::rail::Placement::Overlay
@@ -6797,6 +7021,65 @@ mod tests {
         assert_eq!(app.transcript_layout.borrow().constructed, 2);
         *app.transcript_layout.borrow_mut() = TranscriptCache::default();
         assert_eq!(next, frame(&app, size));
+    }
+
+    #[test]
+    fn background_rows_follow_each_exit_and_stop_counting_elapsed_time() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.running = true;
+        app.transcript.still = true;
+        app.transcript.clock = Some(5_000);
+        for id in ["late-a", "late-b"] {
+            app.shells.push(crate::shell::Shell {
+                id: id.into(),
+                owner: "ses_test".into(),
+                session: "Command pair".into(),
+                label: "Main chat".into(),
+                location: None,
+                info: json!({"status":"running", "time":{"started":1000}}),
+            });
+            app.transcript.messages.push(json!({"id":format!("msg_{id}"),"type":"assistant","content":[{
+                "type":"tool","name":"shell","id":format!("part_{id}"),"time":{"created":1000,"completed":1010},
+                "state":{"status":"completed","input":{"command":id,"background":true},"structured":{"shellID":id}}
+            }]}));
+        }
+        let row = |app: &App, command: &str| {
+            frame(app, (120, 36))
+                .lines
+                .into_iter()
+                .find(|line| line.text.contains(command))
+                .expect("command visible")
+                .text
+        };
+        assert!(row(&app, "late-a").contains("running · background"));
+        app.shells[0].info =
+            json!({"status":"exited", "exit":0, "time":{"started":1000,"completed":4000}});
+        let a = row(&app, "late-a");
+        assert!(
+            a.contains("exited 0 · background · 3s") && !a.contains("running"),
+            "{a}"
+        );
+        assert!(row(&app, "late-b").contains("running · background"));
+        app.shells[1].info = json!({"status":"exited", "time":{"started":1000,"completed":5000}});
+        assert!(row(&app, "late-b").contains("exited · background · 4s"));
+        app.shells[1].info["exit"] = json!(7);
+        let b = row(&app, "late-b");
+        assert!(
+            b.contains("exited 7 · background · 4s") && b.contains("!!"),
+            "{b}"
+        );
+        app.transcript.clock = Some(15_100);
+        assert_eq!(row(&app, "late-a"), a);
+        assert_eq!(row(&app, "late-b"), b);
+        app.shells[0].info["status"] = json!("killed");
+        app.shells[0].info["exit"] = Value::Null;
+        assert!(row(&app, "late-a").contains("killed · background"));
     }
 
     #[test]

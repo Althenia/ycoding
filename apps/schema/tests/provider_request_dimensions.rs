@@ -383,6 +383,27 @@ fn prompt_and_task_dimensions_distinguish_attribution_levels() {
 }
 
 #[test]
+fn summary_and_model_spend_round_trip_optional_cache_coverage() {
+    for coverage in [
+        "",
+        r#","cacheWriteReported":false"#,
+        r#","cacheReportedInput":-0.25"#,
+        r#","cacheReadReported":true,"cacheWriteReported":true,"cacheReportedInput":0"#,
+    ] {
+        let source = format!(
+            r#"{{"logical":1,"physical":1,"helpers":0,"continued":0,"fallback":0{coverage},"models":[{{"model":{{"id":"gpt","providerID":"openai"}},"requests":1,"tokens":{TOKENS}{coverage}}}],"tokens":{TOKENS}}}"#
+        );
+        let summary = provider_request::Summary::decode(&json(&source)).unwrap();
+        let encoded = ycoding_schema::stringify_json(&summary.encode());
+        assert_eq!(encoded, source);
+        assert_eq!(
+            provider_request::Summary::decode(&json(&encoded)).unwrap(),
+            summary
+        );
+    }
+}
+
+#[test]
 fn summary_preserves_optional_cost_coverage() {
     let summary = |extra: &str| {
         json(&format!(

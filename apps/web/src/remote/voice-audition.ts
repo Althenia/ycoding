@@ -1,3 +1,4 @@
+import { outputIssue, outputUnavailable, readVoiceOutput, routeVoiceOutput, watchVoiceOutput } from "./voice-output"
 import type { VoicePersona } from "@ycoding-ai/remote"
 import type { VoiceChoice } from "./voice-session"
 
@@ -136,11 +137,21 @@ function playBuffer(load: Promise<AudioBuffer>, events: PlaybackEvents, volume: 
   let stopped = false
   let frame = 0
   let source: AudioBufferSourceNode | undefined
+  let unwatchOutput: (() => void) | undefined
+  const device = readVoiceOutput()
+  const stop = () => {
+    if (stopped) return
+    stopped = true
+    unwatchOutput?.()
+    cancelAnimationFrame(frame)
+    if (source) { source.onended = null; source.stop() }
+  }
   void load.then(async (buffer) => {
     if (stopped) return
     output ??= new AudioContext()
-    if (output.state === "suspended") await output.resume()
+    await Promise.all([output.state === "suspended" ? output.resume() : undefined, routeVoiceOutput(output, device)])
     if (stopped) return
+    unwatchOutput = watchVoiceOutput(output, device, () => { stop(); events.failed(outputUnavailable) })
     const gain = output.createGain()
     gain.gain.value = volume
     source = output.createBufferSource()
@@ -148,15 +159,18 @@ function playBuffer(load: Promise<AudioBuffer>, events: PlaybackEvents, volume: 
     source.connect(gain).connect(output.destination)
     const context = output
     const began = context.currentTime
-    source.onended = () => { cancelAnimationFrame(frame); if (!stopped) events.ended() }
+    source.onended = () => { unwatchOutput?.(); cancelAnimationFrame(frame); if (!stopped) events.ended() }
     source.start()
     const tick = () => {
       if (context.state === "running") events.position((context.currentTime - began) / buffer.duration, buffer.duration)
       frame = requestAnimationFrame(tick)
     }
     tick()
-  }).catch(() => { if (!stopped) events.failed("This sound could not play. Check that audio is allowed in this browser.") })
-  return { stop: () => { stopped = true; cancelAnimationFrame(frame); if (source) { source.onended = null; source.stop() } } }
+  }).catch((cause: unknown) => {
+    unwatchOutput?.()
+    if (!stopped) events.failed(outputIssue(cause) ?? "This sound could not play. Check that audio is allowed in this browser.")
+  })
+  return { stop }
 }
 
 export function localVoices(locale: string) {
@@ -199,11 +213,14 @@ export function browserAuditionEngine(cloud?: (request: SpeechRequest & { readon
   }
 }
 
+export function playAttentionCue(cue: "glass" | "felt" | "off", moment: CueMoment) {
+  if (cue === "off" || typeof OfflineAudioContext === "undefined" || typeof AudioContext === "undefined") return undefined
+  return playBuffer(Promise.resolve().then(() => renderCue(cue, moment)), { position: () => undefined, ended: () => undefined, interrupted: () => undefined, failed: () => undefined }, 0.5)
+}
+
 let activeCue: { stop: () => void } | undefined
 
 export function playCue(cue: "glass" | "felt" | "off", moment: CueMoment) {
   activeCue?.stop()
-  activeCue = undefined
-  if (cue === "off" || typeof OfflineAudioContext === "undefined") return
-  activeCue = playBuffer(renderCue(cue, moment), { position: () => undefined, ended: () => undefined, interrupted: () => undefined, failed: () => undefined }, 0.5)
+  activeCue = playAttentionCue(cue, moment)
 }

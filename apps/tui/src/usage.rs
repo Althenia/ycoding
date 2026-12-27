@@ -7708,6 +7708,7 @@ mod tests {
         let mut script: Value = serde_json::from_str(&fixture(&format!("{name}.json"))).unwrap();
         let summary = &mut script["exchanges"][0]["response"]["data"]["summary"];
         summary["cacheReadReported"] = json!(false);
+        summary["cacheWriteReported"] = json!(false);
         summary["tokens"]["cache"]["write"] = json!(0);
         let now = number(&script["now"]);
         let exchanges = script["exchanges"].as_array().unwrap();

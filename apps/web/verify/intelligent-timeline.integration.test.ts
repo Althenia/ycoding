@@ -110,15 +110,29 @@ for (const [width, height, theme] of journeys) test(`timeline trail fills the re
 const live = `[data-timeline-live]`
 const rect = (page: Page, selector: string) => page.evaluate(`JSON.stringify((r => [r.left, r.top, r.right, r.bottom])(${el(selector)}.getBoundingClientRect()))`, decodeString).then(text => JSON.parse(text) as number[])
 
-for (const [width, height, theme] of [[1440, 900, "dark"], [1100, 760, "light"], [1000, 600, "dark"]] as const) test(`timeline live view at ${width}×${height} in ${theme}: the full viewer with its controls and Save sits beside the events, once`, async () => {
+for (const [width, height, theme] of [[1440, 900, "dark"], [1100, 760, "light"], [1000, 600, "dark"], [950, 816, "dark"]] as const) test(`timeline live view at ${width}×${height} in ${theme}: the full viewer with its controls and Save sits beside the events, once`, async () => {
   const page = await open(width, height, "timeline", theme)
   try {
     await completed(page, "lens", "msg_live")
     await until(page, `Number(${el(`${live} ${block("lens")} canvas`)}?.dataset.triangles) > 0`, "live scene")
-    expect(await page.evaluate(`document.querySelectorAll('${block("lens")}').length`, decodeNumber), "one viewer in the document").toBe(1)
-    expect(await page.evaluate(`document.querySelectorAll('canvas').length`, decodeNumber), "one scene canvas").toBe(1)
-    for (const control of [`[data-action="explode"]`, `[data-action="assemble"]`, `[data-action="save"]`, `[aria-label="Reset camera"]`, `[data-action="expand"]`]) {
-      expect(await page.evaluate(`!!${el(`${live} ${block("lens")} ${control}`)}`), control).toBe(true)
+    const checkViewer = async () => {
+      expect(await page.evaluate(`document.querySelectorAll('${block("lens")}').length`, decodeNumber), "one viewer in the document").toBe(1)
+      expect(await page.evaluate(`document.querySelectorAll('canvas').length`, decodeNumber), "one scene canvas").toBe(1)
+      for (const control of [`[data-action="explode"]`, `[data-action="assemble"]`, `[data-action="save"]`, `[aria-label="Reset camera"]`, `[data-action="expand"]`]) {
+        expect(await page.evaluate(`!!${el(`${live} ${block("lens")} ${control}`)}`), control).toBe(true)
+      }
+    }
+    await checkViewer()
+    if (width < 1440) {
+      const dock = '#session-companion-panel:not([inert])[data-mode="docked"][data-edge="right"]'
+      const stacked = await rect(page, live)
+      const below = await rect(page, ".swimlanes")
+      const panel = await rect(page, dock)
+      expect(stacked[3]!, "the live view stacks above the events in the narrow reader").toBeLessThanOrEqual(below[1]! + 1)
+      expect(Math.max(stacked[2]!, below[2]!), "both clear the companion").toBeLessThanOrEqual(panel[0]! + 1)
+      await press(page, `${dock} [aria-label="Close Session companion"]`)
+      await until(page, `!${el("#session-companion-panel")}`, "closed companion")
+      await checkViewer()
     }
     const events = await rect(page, `.swimlanes`)
     const pane = await rect(page, live)
@@ -143,6 +157,9 @@ test("timeline live view at 390×844: the viewer stacks above the events and Sav
   try {
     await completed(page, "lens", "msg_live_narrow")
     await until(page, `Number(${el(`${live} ${block("lens")} canvas`)}?.dataset.triangles) > 0`, "live scene")
+    const pane = await rect(page, live)
+    const events = await rect(page, ".swimlanes")
+    expect(pane[3]!, "the phone viewer stacks above the events").toBeLessThanOrEqual(events[1]! + 1)
     const save = await rect(page, `${live} [data-action="save"]`)
     expect(save[0]!).toBeGreaterThanOrEqual(0)
     expect(save[2]!).toBeLessThanOrEqual(391)

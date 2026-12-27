@@ -169,14 +169,34 @@ fn message_sequence(
     id: &session::Id,
     message: &session_message::Id,
 ) -> Result<i64, Error> {
-    snapshot
-        .get::<MessageTable>(&key(message.as_lossless()))?
-        .filter(|row| &row.session_id == id.as_lossless())
-        .map(|row| row.seq)
-        .ok_or(Error::Domain {
-            kind: "invalid_cursor",
-            message: "Message not found in this Session's history",
-        })
+    if let Some(row) = snapshot.get::<MessageTable>(&key(message.as_lossless()))?
+        && &row.session_id == id.as_lossless()
+    {
+        return Ok(row.seq);
+    }
+    if let Some(event) = message_event(snapshot, message)?
+        && event.type_.as_str() == Some("session.instructions.updated.2")
+    {
+        let at = Bound::Included(event.seq);
+        let rows = transcript::History::read(snapshot, id)?.rows(
+            snapshot,
+            at,
+            at,
+            IndexOrder::Ascending,
+            1,
+            0,
+        )?;
+        if rows
+            .first()
+            .is_some_and(|row| &row.id == message.as_lossless())
+        {
+            return Ok(event.seq);
+        }
+    }
+    Err(Error::Domain {
+        kind: "invalid_cursor",
+        message: "Message not found in this Session's history",
+    })
 }
 
 /// A page can go on from a cursor or from any message of the Session.
@@ -1348,6 +1368,20 @@ fn candidate(
     Some((source, id, text))
 }
 
+fn message_event(
+    snapshot: &Snapshot,
+    message: &session_message::Id,
+) -> Result<Option<tables::Event>, Error> {
+    let Some(suffix) = message
+        .as_lossless()
+        .as_str()
+        .and_then(|id| id.strip_prefix("msg_"))
+    else {
+        return Ok(None);
+    };
+    snapshot.get::<EventTable>(&key(&format!("evt_{suffix}").into()))
+}
+
 fn trusted(
     snapshot: &Snapshot,
     session: &session::Id,
@@ -1355,15 +1389,7 @@ fn trusted(
     source: Source,
     text: &LosslessString,
 ) -> Result<bool, Error> {
-    let Some(suffix) = message
-        .as_lossless()
-        .to_utf8()
-        .ok()
-        .and_then(|id| id.strip_prefix("msg_").map(str::to_owned))
-    else {
-        return Ok(false);
-    };
-    let Some(event) = snapshot.get::<EventTable>(&key(&format!("evt_{suffix}").into()))? else {
+    let Some(event) = message_event(snapshot, message)? else {
         return Ok(false);
     };
     let JsonValue::Object(data) = &event.data else {

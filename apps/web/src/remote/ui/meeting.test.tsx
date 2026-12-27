@@ -5,6 +5,7 @@ import { transportFixture } from "../../../test/wire-peer"
 import { createMeetingWorkspace, canSpeak, phaseOf, readMeetingReadiness, readVoiceReadiness, validJoin } from "../meeting"
 import type { RemoteRequestOutcome } from "../transport"
 import { MeetingBar, MeetingJoinFields, MeetingNotes } from "./meeting"
+import { MeetingScreenHost } from "./meeting-jump"
 import { MeetingCapabilitiesSchema, MeetingSnapshotSchema } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
 import { writeWireMessage } from "../wire"
 
@@ -56,6 +57,107 @@ test("New Meeting keeps a private start separate and one explicit Join requests 
   expect(await desk.act({ operation: "meeting.join", input: join })).toBe(true)
   expect(calls).toEqual(["meeting.start", "meeting.join"])
   expect(phaseOf(desk.room()!.snapshot)).toBe("waiting")
+})
+
+test("a blank Start offers the chosen audio on the host once, refresh and a double click never start another room", async () => {
+  const calls: string[] = []
+  const opened: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    calls.push(operation)
+    if (operation === "meeting.start") expect(request?.input).toEqual({ request_id: expect.any(String), capture_source: "system-audio", include_mic: true })
+    if (operation === "meeting.snapshot") expect(request?.input).toEqual({ meeting_id: snapshot.meeting_id, include_transcript_channels: true })
+    expect(request?.workspaceID).toBe(workspaceID)
+    return { status: "ok", value: { ...snapshot, capture_state: "pending", source: "system-audio", include_mic: true } }
+  } }, () => scope)
+  const start = () => desk.start(scope, workspaceID, {}, "", undefined, id => opened.push(id), { source: "system-audio", includeMic: true })
+  const first = start()
+  expect(await start()).toBe(false)
+  expect(await first).toBe(true)
+  await desk.refresh()
+  const ready = renderToString(() => <MeetingScreenHost meeting={desk} connected generation={1} deviceID={scope.deviceID} workspaceID={workspaceID} initialScreen="home" readiness={{ ready: true, configured: true, enabled: true }} />)
+  expect(ready).toContain("Meeting ready")
+  expect(ready).toContain("System audio")
+  expect(ready).toContain("Mic on")
+  expect(ready).toContain("Not recording")
+  expect(ready).toContain("connected computer")
+  expect(ready).not.toContain("private chat")
+  expect(ready).not.toContain("Start recording")
+  expect(await start()).toBe(false)
+  expect(opened).toEqual([sessionID])
+  expect(calls).toEqual(["meeting.start", "meeting.snapshot"])
+})
+
+test("a host offer, source switch, retry and stop use one workspace and Session with no media or host URL", async () => {
+  const inputs: unknown[] = []
+  const capture = { ...snapshot, mode: "listen", include_mic: false, source: "meet-tab" }
+  const f = transportFixture({ handler(request, dispatch, peer) {
+    expect(request.workspaceID).toBe(workspaceID)
+    expect(request.sessionID).toBeUndefined()
+    inputs.push(request.input)
+    if (inputs.length === 1 && request.operation === "meeting.start") return peer.result(dispatch, { ...capture, capture_state: "pending" })
+    if (inputs.length === 2 && request.operation === "meeting.control") return peer.result(dispatch, { ...capture, source: "system-audio", include_mic: true, capture_state: "pending", revision: 2 })
+    if (inputs.length === 3 && request.operation === "meeting.snapshot") return peer.result(dispatch, { ...capture, source: "system-audio", include_mic: true, phase: "reconnecting", capture_state: "lost", revision: 3 })
+    if (inputs.length === 4 && request.operation === "meeting.control") return peer.result(dispatch, { ...capture, source: "system-audio", include_mic: true, capture_state: "pending", revision: 4 })
+    if (inputs.length === 5 && request.operation === "meeting.leave") return peer.result(dispatch, { ...snapshot, phase: "left", revision: 5 })
+    throw new Error(`Unexpected operation ${request.operation}`)
+  } })
+  const desk = createMeetingWorkspace({ request: (_, operation, request) => f.transport.request(operation, request) }, () => scope)
+  const change = () => desk.act({ operation: "meeting.control", input: { action: "capture", capture_source: "system-audio", include_mic: true } })
+  try {
+    expect(await desk.start(scope, workspaceID, {}, "", undefined, () => {}, { source: "meet-tab", includeMic: false })).toBe(true)
+    expect(await desk.act({ operation: "meeting.control", input: { action: "capture", capture_source: "meet-tab", include_mic: false } })).toBe(false)
+    const switching = change()
+    expect(await change()).toBe(false)
+    expect(await switching).toBe(true)
+    await desk.refresh()
+    expect(await desk.act({ operation: "meeting.control", input: { action: "retry" } })).toBe(true)
+    expect(await desk.act({ operation: "meeting.leave" })).toBe(true)
+    expect(await change()).toBe(false)
+    expect(desk.room()?.sessionID).toBe(sessionID)
+    const request = { request_id: expect.any(String), meeting_id: snapshot.meeting_id }
+    expect(inputs).toEqual([
+      { request_id: expect.any(String), capture_source: "meet-tab", include_mic: false },
+      { ...request, action: "capture", capture_source: "system-audio", include_mic: true },
+      { meeting_id: snapshot.meeting_id, include_transcript_channels: true },
+      { ...request, action: "retry" },
+      request,
+    ])
+  } finally { f.transport.close() }
+})
+
+test("a peer without host offers receives neither a blank Start nor a capture control; a normal join still works", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ hasMatchingContract: () => false, request: async (_, operation, request) => {
+    calls.push(operation)
+    if (operation === "meeting.start") {
+      expect(request?.input).toEqual({ request_id: expect.any(String) })
+      return { status: "ok", value: snapshot }
+    }
+    if (operation !== "meeting.join") throw new Error(`Unexpected operation ${operation}`)
+    return { status: "ok", value: { ...snapshot, phase: "waiting", revision: 2 } }
+  } }, () => scope)
+  const selection = { source: "meet-tab", includeMic: false } as const
+  expect(await desk.start(scope, workspaceID, {}, "", undefined, () => {}, selection)).toBe(false)
+  expect(desk.error()).toContain("does not support")
+  expect(calls).toEqual([])
+  expect(await desk.start(scope, workspaceID, {}, "", join, () => {}, selection)).toBe(true)
+  expect(await desk.act({ operation: "meeting.control", input: { action: "capture", capture_source: "system-audio", include_mic: false } })).toBe(false)
+  expect(calls).toEqual(["meeting.start", "meeting.join"])
+})
+
+test("a host offer with no capture status retains the ready Session without presenting an unverified recording", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation) => {
+    calls.push(operation)
+    return { status: "ok", value: snapshot }
+  } }, () => scope)
+  const selection = { source: "meet-tab", includeMic: false } as const
+  expect(await desk.start(scope, workspaceID, {}, "", undefined, () => {}, selection)).toBe(false)
+  expect(desk.room()?.meetingID).toBe(snapshot.meeting_id)
+  expect(desk.error()).toContain("not confirm")
+  expect(desk.room()?.clock?.since).toBeUndefined()
+  expect(await desk.start(scope, workspaceID, {}, "", undefined, () => {}, selection)).toBe(false)
+  expect(calls).toEqual(["meeting.start"])
 })
 
 test("the binary Remote peer receives a workspace-bound meeting and switches the private Session agent before joining", async () => {

@@ -35,7 +35,7 @@ describe("Meeting Passage live view-model", () => {
 
   test("uses runtime statuses for armed, recording, finalizing and summary-ready views", () => {
     expect(describeView({ meeting: { status: "ready" } }).status).toBe("Ready · nothing is recording")
-    expect(describeView({ meeting: { status: "recording" } }).status).toBe("REC · Recording")
+    expect(describeView({ meeting: { status: "recording" } }).status).toBe("Waiting for audio")
     expect(describeView({ meeting: { status: "stopping" } }).status).toBe("Finalizing audio")
     expect(describeView({ meeting: { status: "stopped" }, analysis: { status: "analyzing" } }).status).toBe(
       "Finalizing analysis",
@@ -93,7 +93,11 @@ describe("Meeting Passage live view-model", () => {
     expect(view.status).toBe("Analysis failed")
     expect(view.canRetry).toBe(false)
     expect(view.notice).toContain("/meeting summary")
-    const recording = describeView({ meeting: { status: "recording" }, analysis: { status: "error" } })
+    const recording = describeView({
+      meeting: { status: "recording" },
+      audio: { captureState: "flowing" },
+      analysis: { status: "error" },
+    })
     expect(recording.status).toBe("REC · Recording")
     expect(recording.tone).toBe("error")
     expect(recording.notice).toContain("Analysis failed")
@@ -167,6 +171,7 @@ function captureFixture(
     cancel?: boolean
     micDenied?: boolean
     micBlocked?: boolean
+    picker?: Promise<void>
     response?: (message: Record<string, unknown>) => Response
   } = {},
 ) {
@@ -265,6 +270,7 @@ function captureFixture(
     mediaDevices: {
       getDisplayMedia: async (value) => {
         constraints.push(value)
+        if (options.picker) await options.picker
         if (options.cancel) throw new DOMException("Cancelled", "NotAllowedError")
         return stream()
       },
@@ -348,7 +354,10 @@ test("start plan names system audio only when the runtime reports native support
   const native = { audio: { native: true } }
   expect(startPlan(native, false)).toMatchObject({ native: true, label: "Start · capture system audio" })
   expect(startPlan(native, true)).toMatchObject({ native: false, label: "Start · choose Meet tab" })
-  expect(startPlan({ audio: { native: false } }, false)).toMatchObject({ native: false, label: "Start · choose Meet tab" })
+  expect(startPlan({ audio: { native: false } }, false)).toMatchObject({
+    native: false,
+    label: "Start · choose Meet tab",
+  })
   expect(startPlan({}, false)).toMatchObject({ native: false })
   expect(startPlan(native, false).hint).toContain("system audio")
   expect(startPlan(native, true).hint).toContain("tab")
@@ -561,4 +570,67 @@ describe("Added Google Meet chat text", () => {
     expect(chatNoteDraft(first, "Alice", "Ship on Monday", next).noteID).toBe("note-2")
     expect(chatNoteDraft(first, "Bo", "Ship on Friday", next).noteID).toBe("note-3")
   })
+})
+
+test("a host offer overrides machine defaults, sends no audio before confirmation and never substitutes a source", async () => {
+  const tab = { captureID: "one", source: "meet-tab", microphone: false } as const
+  const system = { captureID: "two", source: "system-audio", microphone: true } as const
+  expect(startPlan({ audio: { native: true, offer: tab } }, false).native).toBe(false)
+  expect(startPlan({ audio: { native: true, offer: system } }, true).native).toBe(true)
+  expect(startPlan({ audio: { native: false, offer: system } }, true).native).toBe(true)
+  for (const offer of [tab, system]) {
+    const f = captureFixture()
+    expect(f.messages).toEqual([])
+    await f.capture.start({ key: "view", ...offer, native: offer.source === "system-audio" })
+    expect(f.messages).toEqual([{ type: "confirm", ...offer }])
+    expect(f.constraints).toHaveLength(offer === tab ? 1 : 0)
+    expect(f.nodes).toHaveLength(1)
+    f.nodes[0].emit(offer === tab ? "remote" : "microphone", 0)
+    await f.capture.stop()
+    expect(f.messages[1]).toMatchObject({
+      type: "audio",
+      captureID: offer.captureID,
+      source: offer === tab ? "remote" : "microphone",
+    })
+    expect(f.tracks.every((track) => track.stopped)).toBe(true)
+  }
+})
+
+test("a refused or unavailable host source never confirms, and a superseded grant releases every pending stream", async () => {
+  for (const scenario of [{ cancel: true }, { noAudio: true }, { micDenied: true }]) {
+    const f = captureFixture(scenario)
+    await expect(f.capture.start({ ...f.start, source: "meet-tab", microphone: true })).rejects.toThrow()
+    expect(f.messages).toEqual([{ type: "decline", captureID: "c", unavailable: !!scenario.noAudio }])
+    expect(f.tracks.every((track) => track.stopped)).toBe(true)
+  }
+  const f = captureFixture({ response: () => Response.json({ stop: true }) })
+  await expect(f.capture.start({ ...f.start, source: "meet-tab" })).rejects.toThrow()
+  expect(f.messages.map((entry) => entry.type)).toEqual(["confirm"])
+  expect(f.tracks.every((track) => track.stopped)).toBe(true)
+  expect(f.phases).not.toContain("capturing")
+})
+
+test("the private view distinguishes an armed source, actual audio, pause and loss", () => {
+  const status = (captureState: "silent" | "flowing" | "paused") =>
+    describeView({ meeting: { status: "recording" }, audio: { captureState } }).status
+  expect(status("silent")).toContain("Waiting for audio")
+  expect(status("flowing")).toContain("Recording")
+  expect(status("paused")).toContain("Paused")
+  expect(describeView({ meeting: { status: "interrupted" }, audio: { captureState: "lost" } }).status).toContain(
+    "interrupted",
+  )
+})
+
+test("a replaced picker cannot confirm or stop the next sharing attempt when its old result arrives", async () => {
+  const picker = Promise.withResolvers<void>()
+  const f = captureFixture({ picker: picker.promise })
+  const old = f.capture.start({ ...f.start, source: "meet-tab" })
+  f.capture.leave()
+  await f.capture.start({ ...f.start, captureID: "next", source: "system-audio", native: true })
+  picker.resolve()
+  await expect(old).rejects.toThrow("capture_cancelled")
+  expect(f.tracks.every((track) => track.stopped)).toBe(true)
+  expect(f.messages).toEqual([{ type: "confirm", captureID: "next", source: "system-audio", microphone: false }])
+  expect(f.capture.active()).toBe(true)
+  await f.capture.stop()
 })

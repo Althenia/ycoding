@@ -414,7 +414,7 @@ describe("public routes and design-system behavior", () => {
     await page.navigate(url("/"))
     await settleMotion(page)
     const layout = await page.evaluate(`(() => {
-      const nav = document.querySelector('.marketing .nav')
+      const nav = document.querySelector('.marketing .app-header__menu[aria-label="Navigation"]')
       const header = document.querySelector('.marketing .app-header')
       const headerAction = document.querySelector('.marketing .app-header__cta a')
       const headline = document.querySelector('.marketing .hero__headline')
@@ -431,7 +431,7 @@ describe("public routes and design-system behavior", () => {
       const contentBox = box(content)
       const actionBounds = [...document.querySelectorAll('.marketing .hero__actions .button')].map(box)
       return {
-        navVisible: getComputedStyle(nav).display !== 'none',
+        navVisible: nav.checkVisibility() && nav.getBoundingClientRect().width >= 44 && nav.getBoundingClientRect().height >= 44,
         headerActionWithinHeader: headerAction instanceof HTMLElement && getComputedStyle(headerAction).display !== 'none' && !!actionRect && actionRect.top >= header.getBoundingClientRect().top && actionRect.bottom <= header.getBoundingClientRect().bottom && actionRect.left >= 0 && actionRect.right <= innerWidth && actionRect.height >= 44,
         hero: heroBox,
         content: contentBox,
@@ -457,6 +457,15 @@ describe("public routes and design-system behavior", () => {
     expect(layout.headline.right).toBeLessThanOrEqual(layout.content.right)
     expect(layout.actionsWithinContent).toBe(true)
     expect(layout.overflowing).toBe(false)
+    await page.evaluate(`document.querySelector('.app-header__menu').click()`)
+    await waitFor(page, 'dialog[open][aria-label="Navigation"] .primary-nav__routes')
+    expect(await page.evaluate(`[...document.querySelectorAll('.primary-nav__routes a')].filter(link => link.checkVisibility()).map(link => link.getAttribute('href'))`)).toEqual(["/", "/docs", "/docs/installation", "/changelog"])
+    await page.pressEscape()
+    expect(await page.evaluate(`!document.querySelector('dialog[open]') && document.activeElement.matches('.app-header__menu')`)).toBe(true)
+    for (const width of [767, 768]) {
+      await page.setViewport(width, 844)
+      expect(await page.evaluate(`['.app-header__menu', '.app-header .nav'].map(selector => document.querySelector(selector).checkVisibility())`), `${width}px`).toEqual([width < 768, width >= 768])
+    }
     await page.close()
   })
 

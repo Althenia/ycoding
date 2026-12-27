@@ -1,3 +1,5 @@
+import { readVoiceOutput, routeVoiceOutput, watchVoiceOutput } from "./voice-output"
+
 const sampleRate = 24_000
 const frameBytes = 960
 const leadSeconds = 0.02
@@ -158,7 +160,7 @@ function stopTracks(stream: MediaStream) {
 
 export async function openVoiceAudio(
   onFrame: (pcm: Uint8Array) => void,
-  onLost: () => void,
+  onLost: (reason?: "output") => void,
   onPlaybackChange?: PlaybackChange,
   signal?: AbortSignal,
 ): Promise<VoiceAudio> {
@@ -167,6 +169,8 @@ export async function openVoiceAudio(
   if (!devices?.getUserMedia) throw new Error("Microphone capture is unavailable")
   const context = new AudioContext()
   const playback = new Playback(context, onPlaybackChange)
+  const output = readVoiceOutput()
+  let unwatchOutput: (() => void) | undefined
   let stream: MediaStream | undefined
   let track: MediaStreamTrack | undefined
   let source: MediaStreamAudioSourceNode | undefined
@@ -180,6 +184,7 @@ export async function openVoiceAudio(
     if (closed) return
     closed = true
     signal?.removeEventListener("abort", abort)
+    unwatchOutput?.()
     track?.removeEventListener("ended", lost)
     stream?.removeEventListener("inactive", lost)
     if (worklet) {
@@ -197,11 +202,15 @@ export async function openVoiceAudio(
   }
 
   function lost() {
+    loseDevice()
+  }
+
+  function loseDevice(reason?: "output") {
     if (closed) return
     try {
       close()
     } finally {
-      onLost()
+      onLost(reason)
     }
   }
 
@@ -211,6 +220,8 @@ export async function openVoiceAudio(
   }
 
   async function acquireMicrophone() {
+    if (output) await routeVoiceOutput(context, output)
+    if (closed) return
     const acquired = await devices.getUserMedia({ audio: { echoCancellation: true, channelCount: 1 }, video: false })
     if (closed) {
       stopTracks(acquired)
@@ -223,6 +234,7 @@ export async function openVoiceAudio(
   async function start() {
     await Promise.all([context.resume(), acquireMicrophone()])
     if (closed) return
+    unwatchOutput = watchVoiceOutput(context, output, () => loseDevice("output"))
     if (!context.audioWorklet) throw new Error("Microphone worklets are unavailable")
     await context.audioWorklet.addModule(new URL("./voice-audio-worklet.js?no-inline", import.meta.url).href)
     if (closed) return

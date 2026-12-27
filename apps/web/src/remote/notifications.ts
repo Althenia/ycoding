@@ -1,7 +1,8 @@
 import { noticeSequence, quotaKey, type RemoteNoticePresentation, type RemoteQuota } from "@ycoding-ai/remote"
-import { alertCopy, alertTag, quotaCopy, type AlertNotice } from "./alert"
+import { alertCopy, alertTag, quotaCopy, systemAlertCopy, type AlertNotice } from "./alert"
 import { externalKind, type ExternalKind } from "./coordination"
-import { readNotificationPreferences, type NotificationCategory, type NotificationPreferences } from "./preferences"
+import { playAttentionCue } from "./voice-audition"
+import { readAttentionSound, readNotificationPreferences, type NotificationCategory, type NotificationPreferences } from "./preferences"
 
 export type RemoteNotificationView = {
   readonly id: string
@@ -77,6 +78,7 @@ export type DesktopRegistration = {
  */
 export function createDesktopNotifier(registration: () => Promise<DesktopRegistration | undefined> = workerRegistration): DesktopNotifier {
   const raised = new Map<string, number>()
+  const pending = new Map<string, number>()
   let showSequence = 0
   return {
     show: (alert) => {
@@ -89,39 +91,51 @@ export function createDesktopNotifier(registration: () => Promise<DesktopRegistr
         ...(relayProtocol === undefined ? {} : { relayProtocol }),
       }
       const sequence = ++showSequence
+      pending.set(tag, sequence)
       raised.delete(tag)
       raised.set(tag, sequence)
       for (const oldest of raised.keys()) {
         if (raised.size <= NOTICE_WINDOW) break
         raised.delete(oldest)
       }
-      void registration().then((worker) => {
+      void registration().then(async (worker) => {
         if (worker === undefined) {
           if (raised.get(tag) === sequence) raised.delete(tag)
           return
         }
-        return worker.showNotification(alert.title, {
-          body: alert.body, tag, ...(alert.renotify ? { renotify: true } : {}), icon: "/icons/icon-256.png", badge: "/icons/icon-256.png",
+        const copy = await systemAlertCopy(alert.title, alert.body)
+        if (pending.get(tag) !== sequence || Notification.permission !== "granted") return
+        await worker.showNotification(copy.title, {
+          body: copy.body, tag, ...(alert.renotify ? { renotify: true } : {}), icon: "/icons/icon-256.png", badge: "/icons/icon-256.png",
           ...(Object.keys(data).length === 0 ? {} : { data }),
         })
+        if (!pending.has(tag) && !raised.has(tag)) {
+          const open = await worker.getNotifications()
+          if (!raised.has(tag)) for (const item of open) if (item.tag === tag) item.close()
+        }
       }).catch(() => {
         if (raised.get(tag) === sequence) raised.delete(tag)
+      }).finally(() => {
+        if (pending.get(tag) === sequence) pending.delete(tag)
       })
     },
     close: (rawTags) => {
       const targets = new Set(rawTags.map((raw) => raw.startsWith("v5-") ? raw : alertTag(raw, 5)))
+      for (const tag of targets) pending.delete(tag)
       const matched = new Set([...targets].filter((tag) => raised.delete(tag)))
       if (matched.size === 0) return
       void registration().then((worker) => worker?.getNotifications()).then((open) => {
-        for (const notification of open ?? []) if (matched.has(notification.tag)) notification.close()
+        for (const notification of open ?? []) if (matched.has(notification.tag) && !raised.has(notification.tag)) notification.close()
       }).catch(() => undefined)
     },
     dispose: (retainMachineOffline = false) => {
-      const tags = new Set([...raised.keys()].filter((tag) => !retainMachineOffline || !/-offline-\d+$/.test(tag)))
+      const discard = (tag: string) => !retainMachineOffline || !/-offline-\d+$/.test(tag)
+      for (const tag of pending.keys()) if (discard(tag)) pending.delete(tag)
+      const tags = new Set([...raised.keys()].filter(discard))
       for (const tag of tags) raised.delete(tag)
       if (tags.size === 0 && (!retainMachineOffline || raised.size === 0)) return
       void registration().then((worker) => worker?.getNotifications()).then((open) => {
-        for (const notification of open ?? []) if (tags.has(notification.tag)) notification.close()
+        for (const notification of open ?? []) if (tags.has(notification.tag) && !raised.has(notification.tag)) notification.close()
         if (retainMachineOffline && open !== undefined) {
           const remaining = new Set(open.map((notification) => notification.tag))
           for (const tag of raised.keys()) if (!remaining.has(tag)) raised.delete(tag)
@@ -141,6 +155,7 @@ async function workerRegistration(): Promise<DesktopRegistration | undefined> {
 
 export type NotificationDeliveryOptions = {
   readonly preferences?: () => NotificationPreferences
+  readonly cue?: (category: NotificationCategory) => void
   readonly desktop?: DesktopNotifier
   readonly now?: () => number
   readonly externalAllowed?: (sessionID: string | undefined, kind: ExternalKind | undefined) => boolean
@@ -169,6 +184,7 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
   const preferences = options.preferences ?? (() => readNotificationPreferences())
   const desktop = options.desktop ?? createDesktopNotifier()
   const now = options.now ?? (() => Date.now())
+  const cue = options.cue ?? ((category: NotificationCategory) => playAttentionCue(readAttentionSound(), category === "agent-completed" ? "done" : "listen"))
   const externalAllowed = options.externalAllowed ?? (() => true)
   let entries: readonly RemoteNotificationView[] = []
   let hidden = new Set<string>()
@@ -207,6 +223,11 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
     hidden = new Set([...hidden].filter((id) => kept.has(id)))
     entries = [...local, ...ordered.filter((entry) => entry.synced && kept.has(entry.id))].sort(newestFirst)
   }
+  const addLocal = (entry: RemoteNotificationView) => {
+    if (!listed(entry.category)) return
+    bounded([...entries, entry])
+    cue(entry.category)
+  }
   const admit = (notice: SyncedNotice, live: boolean, deviceID?: string) => {
     if (known(notice.id)) return undefined
     if (!listed(notice.category)) {
@@ -219,19 +240,19 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
   return {
     deliver: (category, context) => {
       if (context?.sessionID !== undefined && entries.some((entry) => entry.synced && entry.sessionID === context.sessionID && entry.category === category)) return
-      if (listed(category)) bounded([...entries, view({ id: `notice_local_${crypto.randomUUID()}`, category, at: now(), ...context }, false, true)])
+      addLocal(view({ id: `notice_local_${crypto.randomUUID()}`, category, at: now(), ...context }, false, true))
     },
     offline: (deviceID, at) => {
       const id = `offline_${deviceID}_${at}`
       if (known(id)) return
-      if (listed("machine-offline")) bounded([...entries, view({ id, category: "machine-offline", at }, false, true)])
+      addLocal(view({ id, category: "machine-offline", at }, false, true))
     },
     quota: (quota, deviceID, at) => {
       const id = `quota_${deviceID}_${quotaKey(quota)}`
       if (quotaSeen.has(id)) return
       quotaSeen.add(id)
       for (const oldest of [...quotaSeen].slice(0, Math.max(0, quotaSeen.size - QUOTA_SEEN_LIMIT))) quotaSeen.delete(oldest)
-      if (listed("quota-pace")) bounded([...entries, { ...view({ id, category: "quota-pace", at }, false, true), ...quotaCopy(quota.milestone), deviceID }])
+      addLocal({ ...view({ id, category: "quota-pace", at }, false, true), ...quotaCopy(quota.milestone), deviceID })
     },
     present: (items, deviceID) => {
       for (const item of items) {
@@ -244,8 +265,10 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
           alert("machine-offline", undefined, `ycoding-${deviceID}-offline-${item.at}`)
           continue
         }
-        if (preferences()[item.detail?.need === "failed" ? "task-failed" : item.notice.category].desktop && externalAllowed(item.notice.sessionID, externalKind(item.notice.category, item.detail?.need))) {
+        const kind = externalKind(item.notice.category, item.detail?.need)
+        if (preferences()[kind === "failure" ? "task-failed" : item.notice.category].desktop && externalAllowed(item.notice.sessionID, kind)) {
           const tag = `ycoding-${deviceID}-${item.notice.id}`
+          if (!item.detail?.repeat && presentedTags.get(item.notice.id) === tag) continue
           rememberPresentedTag(item.notice.id, tag)
           desktop.show({ ...alertCopy(item.notice.category, item.detail), tag,
             sessionID: item.notice.sessionID, notice: { deviceID, noticeID: item.notice.id }, ...(item.detail?.repeat ? { renotify: true } : {}) })
@@ -256,7 +279,9 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
       if (known(notice.id)) return
       const entry = admit(notice, true, deviceID)
       const local = entries.filter((item) => item.synced || item.sessionID !== notice.sessionID || item.category !== notice.category)
+      const replacedLocal = local.length < entries.length
       bounded(entry === undefined ? local : [...local, entry])
+      if (entry && !replacedLocal) cue(entry.category)
     },
     replaceSynced: (notices, deviceID) => {
       hidden = new Set()

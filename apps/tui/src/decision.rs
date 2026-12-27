@@ -1442,6 +1442,9 @@ async fn children(client: &Client, id: &str) -> io::Result<Value> {
                 .map(std::mem::take)
                 .ok_or_else(|| io::Error::other("pending decisions are not representable"))?,
         );
+        if page["summary"]["waiting"].as_u64() == Some(0) {
+            break;
+        }
         cursor = field(&page["cursor"], "next").map(str::to_owned);
         if cursor.is_none() {
             break;
@@ -1488,6 +1491,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[compio::test]
+    async fn a_child_question_scan_stops_at_zero_waiting_but_follows_a_pinned_page() {
+        for waiting in [0, 1] {
+            let (client, mut peer) = crate::testing::peer().await;
+            let first = json!({"data":{"data":[], "cursor":{"next":"later"},"summary":{"total":40,"active":1,"running":1-waiting,"waiting":waiting}}});
+            let next = json!({"data":{"data":[{"sessionID":"ses_hidden", "parentID":"ses_root", "agent":"build", "description":"Confirm", "model":{"providerID":"test","id":"one"}, "background":true, "state":"waiting", "revision":2,"time":{"created":1,"updated":2}, "question":{"id":"qst_choice","text":"Which file?","time":2}}], "cursor":{},"summary":{"total":40,"active":1,"running":0,"waiting":1}}});
+            let (result, ()) =
+                futures_util::join!(read(&client, "ses_root", Kind::ChildQuestion), async {
+                    let (name, query) = peer.answer(first).await;
+                    assert_eq!(name, "session.subagent.list");
+                    assert_eq!(query["query"], json!({"limit":10}));
+                    if waiting == 1 {
+                        let (name, query) = peer.answer(next).await;
+                        assert_eq!(name, "session.subagent.list");
+                        assert_eq!(query["query"], json!({"limit":10,"cursor":"later"}));
+                    }
+                });
+            let rows = result.unwrap();
+            assert_eq!(rows.len(), waiting);
+            if waiting == 1 {
+                assert_eq!(rows[0].identity.id(), "qst_choice");
+            }
+            client.shutdown().await.unwrap();
+        }
+    }
 
     #[test]
     fn deleting_reviews_uses_exact_non_authorizing_decisions() {

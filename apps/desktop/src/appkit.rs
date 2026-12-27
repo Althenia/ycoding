@@ -252,9 +252,11 @@ fn menu(app: Id, handler: Id) -> [(Id, MenuAction); 4] {
     ]
 }
 
+const NOTIFICATION_FAILED: &str = "Attention notification could not be delivered.";
+
 enum NotificationResult {
-    Authorization(bool),
-    Failed,
+    Authorization(attention::Access),
+    Delivery { epoch: u64, accepted: bool },
 }
 
 pub(crate) struct AttentionOutput {
@@ -262,8 +264,8 @@ pub(crate) struct AttentionOutput {
     pub notice: Option<String>,
     attention_sound: Id,
     pub authorization: attention::NotificationAuthorization,
-    notification_pending: Vec<attention::Kind>,
     wake: async_channel::Sender<()>,
+    notification_epoch: u64,
     notification_sender: mpsc::Sender<NotificationResult>,
     notification_receiver: mpsc::Receiver<NotificationResult>,
 }
@@ -276,19 +278,21 @@ impl AttentionOutput {
             notice: None,
             attention_sound: NIL,
             authorization: Default::default(),
-            notification_pending: Vec::new(),
             wake,
+            notification_epoch: 0,
             notification_sender,
             notification_receiver,
         }
     }
 
     pub fn clear_notifications(&mut self) {
-        self.notification_pending.clear();
+        self.authorization.clear_pending();
     }
 
     pub fn reset(&mut self) {
-        self.notification_pending.clear();
+        self.notification_epoch = self.notification_epoch.wrapping_add(1);
+        self.notice = None;
+        self.authorization.clear_pending();
         self.stop_attention_sound();
     }
     fn stop_attention_sound(&mut self) {
@@ -299,7 +303,7 @@ impl AttentionOutput {
         }
     }
 
-    fn post_notification(&mut self, kind: attention::Kind) -> bool {
+    fn post_notification(&mut self, alert: &attention::Notification) -> bool {
         let center = msg!(class(c"UNUserNotificationCenter"), c"currentNotificationCenter"; Id);
         let content = msg!(class(c"UNMutableNotificationContent"), c"new"; Id);
         if center == NIL || content == NIL {
@@ -308,13 +312,8 @@ impl AttentionOutput {
             }
             return false;
         }
-        let body = match kind {
-            attention::Kind::Request => "A Session is waiting for your decision.",
-            attention::Kind::Complete => "A Session finished running.",
-            attention::Kind::Failure => "A Session failed. Open YCoding to review it.",
-        };
-        msg!(content, c"setTitle:", ns("YCoding") => Id);
-        msg!(content, c"setBody:", ns(body) => Id);
+        msg!(content, c"setTitle:", ns(&alert.title) => Id);
+        msg!(content, c"setBody:", ns(alert.body()) => Id);
         let request = msg!(class(c"UNNotificationRequest"), c"requestWithIdentifier:content:trigger:", ns(&uuid("attention")) => Id, content => Id, NIL => Id; Id);
         msg!(content, c"release");
         if request == NIL {
@@ -322,46 +321,103 @@ impl AttentionOutput {
         }
         let wake = self.wake.clone();
         let sender = self.notification_sender.clone();
+        let epoch = self.notification_epoch;
         let completion = block2::RcBlock::new(move |error: Id| {
-            if error != NIL {
-                let _ = sender.send(NotificationResult::Failed);
-                let _ = wake.try_send(());
-            }
+            let _ = sender.send(NotificationResult::Delivery {
+                epoch,
+                accepted: error == NIL,
+            });
+            let _ = wake.try_send(());
         });
         msg!(center, c"addNotificationRequest:withCompletionHandler:", request => Id, block2::RcBlock::as_ptr(&completion).cast::<c_void>() => Id);
         true
     }
 
-    pub fn drain(&mut self) -> bool {
+    pub fn check_access(&mut self, request: bool) {
+        if !self.settings.enabled || !self.settings.notifications {
+            return;
+        }
+        let started = if request {
+            self.authorization.request()
+        } else {
+            self.authorization.recheck()
+        };
+        if !started {
+            return;
+        }
+        let center = msg!(class(c"UNUserNotificationCenter"), c"currentNotificationCenter"; Id);
+        if center == NIL {
+            self.authorization.fail();
+            return;
+        }
+        let wake = self.wake.clone();
+        let sender = self.notification_sender.clone();
+        let finish = move |result| {
+            let _ = sender.send(NotificationResult::Authorization(result));
+            let _ = wake.try_send(());
+        };
+        if request {
+            let completion =
+                block2::RcBlock::new(move |allowed: objc2::runtime::Bool, error: Id| {
+                    finish(if error != NIL {
+                        attention::Access::Failed
+                    } else if allowed.as_bool() {
+                        attention::Access::Allowed
+                    } else {
+                        attention::Access::Denied
+                    });
+                });
+            msg!(center, c"requestAuthorizationWithOptions:completionHandler:", 4usize => usize, block2::RcBlock::as_ptr(&completion).cast::<c_void>() => Id);
+        } else {
+            let completion = block2::RcBlock::new(move |settings: Id| {
+                if settings == NIL {
+                    finish(attention::Access::Failed);
+                    return;
+                }
+                finish(match msg!(settings, c"authorizationStatus"; isize) {
+                    0 => attention::Access::Undetermined,
+                    1 => attention::Access::Denied,
+                    2..=4 => attention::Access::Allowed,
+                    _ => attention::Access::Failed,
+                });
+            });
+            msg!(center, c"getNotificationSettingsWithCompletionHandler:", block2::RcBlock::as_ptr(&completion).cast::<c_void>() => Id);
+        }
+    }
+
+    pub fn drain(&mut self, focused: bool) -> bool {
         let mut changed = false;
         while let Ok(result) = self.notification_receiver.try_recv() {
             changed = true;
             match result {
-                NotificationResult::Authorization(allowed) => {
-                    self.authorization.resolve(allowed);
-                    let pending = std::mem::take(&mut self.notification_pending);
-                    if allowed && self.settings.enabled && self.settings.notifications {
-                        for kind in pending {
-                            if !self.post_notification(kind) {
-                                self.notice =
-                                    Some("Attention notification could not be delivered.".into());
-                            }
+                NotificationResult::Authorization(access) => {
+                    for alert in self.authorization.finish(access, self.settings, focused) {
+                        if !self.post_notification(&alert) {
+                            self.notice = Some(NOTIFICATION_FAILED.into());
                         }
                     }
                 }
-                NotificationResult::Failed => {
-                    self.notification_pending.clear();
-                    if self.authorization.allowed().is_none() {
-                        self.authorization.fail();
+                NotificationResult::Delivery { epoch, accepted } => {
+                    if epoch != self.notification_epoch {
+                        continue;
                     }
-                    self.notice = Some("Attention notification could not be delivered.".into());
+                    if !accepted {
+                        self.notice = Some(NOTIFICATION_FAILED.into());
+                        self.check_access(false);
+                    } else if self.notice.as_deref() == Some(NOTIFICATION_FAILED) {
+                        self.notice = None;
+                    }
                 }
             }
         }
         changed
     }
 
-    pub fn effect(&mut self, effect: attention::Effect) {
+    pub fn effect(
+        &mut self,
+        effect: attention::Effect,
+        source: Option<(&crate::ui::State, &serde_json::Value)>,
+    ) {
         let failed = match effect {
             attention::Effect::Stop => {
                 self.stop_attention_sound();
@@ -372,20 +428,7 @@ impl AttentionOutput {
                 if volume == 0.0 {
                     return;
                 }
-                let bytes: &[u8] = match sound {
-                    attention::Sound::Permission => {
-                        include_bytes!("../../tui/assets/audio/staplebops-06.mp3")
-                    }
-                    attention::Sound::Question => {
-                        include_bytes!("../../tui/assets/audio/bip-bop-03.mp3")
-                    }
-                    attention::Sound::Complete => {
-                        include_bytes!("../../tui/assets/audio/bip-bop-01.mp3")
-                    }
-                    attention::Sound::Failure => {
-                        include_bytes!("../../tui/assets/audio/nope-03.mp3")
-                    }
-                };
+                let bytes = sound.audio(self.settings.cue);
                 let data = msg!(class(c"NSData"), c"dataWithBytes:length:", bytes.as_ptr() => *const u8, bytes.len() => usize; Id);
                 let sound = msg!(class(c"NSSound"), c"alloc"; Id);
                 let sound = msg!(sound, c"initWithData:", data => Id; Id);
@@ -397,43 +440,75 @@ impl AttentionOutput {
                     msg!(sound, c"play"; Bool) == (false as Bool)
                 }
             }
-            attention::Effect::Notify(kind) => match self.authorization.allowed() {
-                Some(true) => !self.post_notification(kind),
-                Some(false) => false,
-                None => {
-                    self.notification_pending.push(kind);
-                    if self.authorization.begin() {
-                        let center = msg!(class(c"UNUserNotificationCenter"), c"currentNotificationCenter"; Id);
-                        if center == NIL {
-                            self.notification_pending.clear();
-                            self.authorization.fail();
-                            self.notice =
-                                Some("Attention notification could not be delivered.".into());
-                            return;
-                        }
-                        let wake = self.wake.clone();
-                        let sender = self.notification_sender.clone();
-                        let completion = block2::RcBlock::new(
-                            move |allowed: objc2::runtime::Bool, error: Id| {
-                                let result = if error == NIL {
-                                    NotificationResult::Authorization(allowed.as_bool())
-                                } else {
-                                    NotificationResult::Failed
-                                };
-                                let _ = sender.send(result);
-                                let _ = wake.try_send(());
-                            },
-                        );
-                        msg!(center, c"requestAuthorizationWithOptions:completionHandler:", 4usize => usize, block2::RcBlock::as_ptr(&completion).cast::<c_void>() => Id);
+            attention::Effect::Notify(kind) => {
+                let Some((state, event)) = source else { return };
+                let alert = attention::Notification::for_event(kind, self.settings, state, event);
+                if let Some(alert) = self.authorization.schedule(alert) {
+                    !self.post_notification(&alert)
+                } else {
+                    if self.authorization.allowed().is_none() {
+                        self.check_access(false);
                     }
                     false
                 }
-            },
+            }
         };
         if failed {
-            self.notice = Some("Attention could not be delivered. Review notification access or click this window to enable sound.".into());
+            let notice = if matches!(effect, attention::Effect::Notify(_)) {
+                NOTIFICATION_FAILED
+            } else {
+                "Attention sound could not be played. Check your audio output."
+            };
+            self.notice = Some(notice.into());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_notification_failure_recovers_on_the_next_delivery_and_resets_with_the_connection() {
+    let (wake, _wakeups) = async_channel::bounded(1);
+    let mut output = AttentionOutput::new(
+        preferences::Attention {
+            enabled: true,
+            ..Default::default()
+        },
+        wake,
+    );
+    let sender = output.notification_sender.clone();
+    let epoch = output.notification_epoch;
+    assert!(output.authorization.begin());
+    sender
+        .send(NotificationResult::Delivery {
+            epoch,
+            accepted: false,
+        })
+        .unwrap();
+    assert!(output.drain(false));
+    assert_eq!(output.notice.as_deref(), Some(NOTIFICATION_FAILED));
+    sender
+        .send(NotificationResult::Authorization(
+            attention::Access::Allowed,
+        ))
+        .unwrap();
+    sender
+        .send(NotificationResult::Delivery {
+            epoch,
+            accepted: true,
+        })
+        .unwrap();
+    assert!(output.drain(false));
+    assert_eq!(output.notice, None);
+    output.reset();
+    sender
+        .send(NotificationResult::Delivery {
+            epoch,
+            accepted: false,
+        })
+        .unwrap();
+    output.drain(false);
+    assert_eq!(output.notice, None);
+    assert!(!output.drain(false));
 }
 
 impl Drop for AttentionOutput {

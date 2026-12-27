@@ -27,7 +27,9 @@ async function setup(enabled: boolean, publicKeyOverride?: string) {
   const sqlite = await migratedDatabase()
   const db = sqliteD1(sqlite)
   let clock = 100
-  const authStore = createD1AuthStore(db)
+  const lookups: string[] = []
+  const relayCalls: string[] = []
+  const authStore = createD1AuthStore(db, cost => lookups.push(cost.operation))
   const service = createAuthService(authStore, { now: () => clock })
   const owner = await service.signIn({ provider: "google", subject: "push-owner" })
   const other = await service.signIn({ provider: "google", subject: "push-other" })
@@ -39,7 +41,7 @@ async function setup(enabled: boolean, publicKeyOverride?: string) {
   if (!(keys instanceof Object) || !("privateKey" in keys)) throw new Error("P-256 key pair unavailable")
   const publicKey = base64UrlEncode(new Uint8Array(await crypto.subtle.exportKey("raw", keys.publicKey)))
   const privateKey = (await crypto.subtle.exportKey("jwk", keys.privateKey)).d ?? ""
-  const router = createRouter({ service, adminKey, relay: { getByName: () => ({ fetch: async () => new Response() }) },
+  const router = createRouter({ service, adminKey, relay: { getByName: name => { relayCalls.push(name); return { fetch: async () => new Response() } } },
     endpoints: testEndpoints(), allowedEmails: new Set(), now: () => clock,
     fetch: Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
       sent.push(new Request(input, init))
@@ -50,9 +52,37 @@ async function setup(enabled: boolean, publicKeyOverride?: string) {
     router(new Request(`${origin}${path}`, { method, headers: { ...(token === undefined ? {} : { cookie: `yc_session=${token}` }),
       ...(value === undefined ? {} : { "content-type": "application/json" }), ...headers },
     ...(value === undefined ? {} : { body: JSON.stringify(value) }) }))
-  return { rows, owner, other, service, authStore, sqlite, router, call, publicKey, sent, advance: (milliseconds: number) => { clock += milliseconds },
+  return { rows, owner, other, service, authStore, sqlite, router, call, publicKey, sent, relayCalls, lookups, advance: (milliseconds: number) => { clock += milliseconds },
     answer: (status: number) => { pushAnswer = status } }
 }
+
+test("delayed push checks only the signed-in owner's active device without presence, enumeration or caching", async () => {
+  const h = await setup(false)
+  const publicKey = { kty: "EC", crv: "P-256", x: "A".repeat(43), y: "A".repeat(43) } as const
+  for (const id of ["dev_a", "dev_b"]) await h.authStore.insertDevice({ id, userID: h.owner.userID, name: "Synthetic", publicKey, createdAt: 100 })
+  const probe = async (token: string | undefined, id: string, status: number, method = "GET") => {
+    const response = await h.call(method, `/api/devices/${id}/ownership`, token)
+    expect(response.status).toBe(status)
+    if (status === 405) expect(response.headers.get("allow")).toBe("GET")
+    expect(response.headers.get("cache-control")).toBe("no-store")
+    expect(response.headers.get("set-cookie")).toBeNull()
+    return response.text()
+  }
+  expect(await probe(h.owner.token, "dev_a", 204)).toBe("")
+  expect(h.lookups).toEqual(["browser.lookup", "device.lookup"])
+  await probe(undefined, "dev_a", 401)
+  await probe(h.owner.token, "dev_a", 405, "POST")
+  const absent = await probe(h.owner.token, "dev_missing", 404)
+  expect(await probe(h.other.token, "dev_a", 404)).toBe(absent)
+  await h.service.revokeDevice({ deviceID: "dev_a", userID: h.owner.userID })
+  expect(await probe(h.owner.token, "dev_a", 404)).toBe(absent)
+  expect(await probe(h.owner.token, "dev_b", 204)).toBe("")
+  await h.service.signOut(h.owner.token)
+  await probe(h.owner.token, "dev_b", 401)
+  expect(h.relayCalls).toEqual([])
+  expect(h.sent).toEqual([])
+  h.sqlite.close()
+})
 
 test("push routes require a browser session and same-origin writes; unavailable keys fail clearly", async () => {
   const test = await setup(false)

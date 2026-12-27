@@ -57,6 +57,7 @@ const segments = new Map()
 const chats = new Map()
 const captureState = { phase: "idle", reason: undefined }
 let nativeActive = false
+let hostAttempt
 const capture = createCapture({
   mediaDevices: navigator.mediaDevices,
   AudioContext,
@@ -96,6 +97,7 @@ async function request(path, body) {
       denied = true
       connected = false
       clearTimeout(polling)
+      if (hostAttempt) capture.leave()
       text("connection", "This view key is invalid. Reopen the meeting from YCoding.")
       node("connection").dataset.tone = "error"
       updateControls()
@@ -109,8 +111,24 @@ async function request(path, body) {
   }
 }
 
+function hostOffer(view) {
+  const offer = view?.audio?.offer
+  if (
+    view?.audio?.captureState !== "pending" ||
+    view?.meeting?.status !== "ready" ||
+    !offer ||
+    offer.meetingID !== view.meeting.id ||
+    !["meet-tab", "system-audio"].includes(offer.source) ||
+    typeof offer.microphone !== "boolean" ||
+    !offer.captureID
+  )
+    return undefined
+  return offer
+}
+
 function startAllowed() {
-  return connected && !denied && !controlPending && !capture.active() && current?.meeting?.status === "ready"
+  if (!connected || denied || controlPending || capture.active() || current?.meeting?.status !== "ready") return false
+  return !current.meeting.engineeringSessionID || !!hostOffer(current)
 }
 
 function updateControls() {
@@ -119,7 +137,8 @@ function updateControls() {
   text("runtime-readiness", available ? "Connected" : denied ? "Invalid view key" : "Unavailable")
   node("start").disabled = !startAllowed()
   node("tab-instead").disabled = !startAllowed()
-  node("microphone").disabled = capture.active()
+  node("microphone").disabled = capture.active() || !!current?.meeting?.engineeringSessionID
+  node("decline-capture").disabled = !startAllowed()
   node("stop").disabled = stopPending || (!capture.active() && (!available || controlPending || !view?.canStop))
   node("stop").setAttribute(
     "aria-describedby",
@@ -160,6 +179,9 @@ function updateControls() {
 
 function renderCapture() {
   const view = describeView(current ?? {})
+  const offer = hostOffer(current)
+  const managed = !!current?.meeting?.engineeringSessionID
+  const state = current?.audio?.captureState
   const recording =
     ["capturing", "reconnecting"].includes(captureState.phase) ||
     (current?.meeting?.status === "recording" && !["stopping", "stopped", "error"].includes(captureState.phase))
@@ -184,24 +206,39 @@ function renderCapture() {
       node(`stage-${stage}`).removeAttribute("aria-current")
   }
   text("stage-finalizing", phase === "recovery" ? "03 Needs attention" : "03 Finalizing")
+  const indicator = state === "paused" ? "Paused" : state === "flowing" ? "REC" : "Waiting for audio"
+  text("capture-indicator", `${indicator} · Keep this tab open`)
   node("ownership").hidden = !recording
+  node("decline-capture").hidden = !offer || capture.active()
+  if (offer) node("microphone").checked = offer.microphone
   node("capture-gate").hidden = phase !== "setup"
   node("readiness").hidden = phase !== "setup"
   text("runtime-title", phase === "setup" ? "Readiness" : "Runtime")
   text(
     "capture-readiness",
-    current?.audio?.native === true
-      ? "System audio available"
-      : typeof navigator.mediaDevices?.getDisplayMedia === "function"
-        ? "Available"
-        : "Unavailable",
+    offer?.source === "meet-tab"
+      ? "Tab audio requested"
+      : current?.audio?.native === true
+        ? "System audio available"
+        : typeof navigator.mediaDevices?.getDisplayMedia === "function"
+          ? "Available"
+          : "Unavailable",
   )
   node("settings-help").hidden = recording
-  node("capture-form").hidden = recording
+  node("capture-form").hidden = recording || (managed && !offer)
   node("stop").hidden = !recording
   node("finalization").hidden = phase !== "finalizing"
   const analyzing = current?.meeting?.status === "stopped" && current?.analysis?.status === "analyzing"
-  text("meeting-status", phase === "finalizing" && !analyzing ? "Finalizing audio" : view.status)
+  text(
+    "meeting-status",
+    recording
+      ? current?.meeting?.status === "recording"
+        ? view.status
+        : indicator
+      : phase === "finalizing" && !analyzing
+        ? "Finalizing audio"
+        : view.status,
+  )
   text("finalization-title", analyzing ? "Finalizing analysis" : "Finalizing audio")
   text(
     "finalization-description",
@@ -221,14 +258,17 @@ function renderCapture() {
   node("handoff").hidden = !["review", "recovery"].includes(phase)
   text("summary-title", phase === "review" ? "Summary" : "Working summary")
   const failures = {
-    no_tab_audio:
-      "Tab audio was not shared. Nothing is recording. Re-share the Meet tab and tick Share tab audio.",
+    decline_unconfirmed:
+      "Nothing is recording. The runtime could not confirm the refusal. Check the meeting in YCoding.",
+    transcription_unavailable:
+      "Transcription is unavailable. Check the configured provider and profile, then Retry in YCoding.",
+    capture_unavailable: "This source is unavailable. Check the source, then Retry in YCoding.",
+    no_tab_audio: "Tab audio was not shared. Nothing is recording. Re-share the Meet tab and tick Share tab audio.",
     native_permission_denied:
       "System audio capture was not allowed. Nothing is recording. Allow System Audio Recording for YCoding in System Settings → Privacy & Security, then Start again, or share a tab instead.",
     native_unsupported:
       "System audio capture is not available on this computer. Nothing is recording. Share a tab instead.",
-    native_failed:
-      "System audio capture could not start. Nothing is recording. Start again, or share a tab instead.",
+    native_failed: "System audio capture could not start. Nothing is recording. Start again, or share a tab instead.",
     picker_cancelled: "The share picker was cancelled. Nothing is recording. You can Start again.",
     picker_failed:
       "Chrome could not share this tab. Nothing is recording. Check browser capture permissions, then Start again.",
@@ -245,35 +285,49 @@ function renderCapture() {
     unauthorized: "This view key is invalid. Reopen the meeting from YCoding.",
   }
   const progress = {
-    capturing_native: "Recording live · this Mac’s system audio is being captured until you stop.",
+    capturing_native: "System audio selected · keep this page open until you stop.",
     picker: "Chrome’s share picker is open. Choose the Meet tab and tick Share tab audio.",
-    microphone_prompt: "Tab audio is ready. Chrome is asking for microphone access; recording waits for permission.",
+    microphone_prompt: "Chrome is asking for microphone access. Recording waits for permission.",
     microphone_allowed: "Microphone allowed for this origin. Preparing local audio capture…",
-    capturing: "Recording live · tab playback is unchanged; microphone is never played to speakers.",
+    capturing: "Tab playback is unchanged. Microphone audio never plays through speakers.",
     reconnecting:
       "Audio backpressure · waiting for an unaccepted frame to be admitted; recording will stop if pressure persists.",
   }
   text(
     "capture-title",
     recording
-      ? "Recording live"
-      : captureState.phase === "stopping"
-        ? "Finalizing capture"
-        : captureState.phase === "picker"
-          ? "Choose your Meet tab"
-          : "Choose what to capture",
+      ? indicator
+      : managed && !offer
+        ? "Capture not started"
+        : offer && !capture.active()
+          ? "Share audio for this meeting?"
+          : captureState.phase === "stopping"
+            ? "Finalizing capture"
+            : captureState.phase === "picker"
+              ? "Choose your Meet tab"
+              : "Choose what to capture",
   )
   text(
     "capture-description",
     recording
-      ? "Meet tab audio is being captured. Source status is reported by the runtime; your microphone is never played to speakers."
-      : startPlan(current, node("microphone").checked).native
-        ? "Start captures this Mac’s system audio, including the Meet call. Nothing else is recorded and recording stops when you press Stop."
-        : "Choose the Google Meet tab in Chrome’s share picker and tick “Share tab audio”. Sharing a screen or a window may not include tab audio.",
+      ? "Source status is reported by the runtime. Your microphone is never played to speakers."
+      : managed && !offer
+        ? state === "denied"
+          ? "Sharing was declined. Use Retry in YCoding to request permission again."
+          : state === "unavailable"
+            ? "Capture is unavailable. Check the source and transcription settings, then Retry in YCoding."
+            : "No current sharing request. Start or retry sharing in YCoding."
+        : offer
+          ? "Only start after everyone has agreed. Audio goes to the configured transcription provider. Decline to keep sharing off."
+          : startPlan(current, node("microphone").checked).native
+            ? "Start captures system audio from this Mac, including other apps, until you press Stop."
+            : "Choose the Google Meet tab in Chrome’s share picker and tick “Share tab audio”. Sharing a screen or a window may not include tab audio.",
   )
   text(
     "capture-feedback",
-    failures[captureState.reason] ||
+    (managed && !offer && !recording && ["denied", "unavailable"].includes(state)
+      ? "Nothing is recording."
+      : failures[captureState.reason]) ||
       (captureState.phase === "capturing" && nativeActive ? progress.capturing_native : progress[captureState.phase]) ||
       (captureState.phase === "error"
         ? "Capture failed or delivery is unconfirmed. Sources were released. Inspect runtime state before a fresh Start; capture never auto-resumes."
@@ -281,8 +335,8 @@ function renderCapture() {
           ? "Nothing is recording."
           : "Capture has ended. The retained transcript remains available."),
   )
-  node("tab-only").hidden = !["microphone_denied", "microphone_blocked"].includes(captureState.reason)
-  node("tab-instead").hidden = !captureState.reason?.startsWith("native_") || !startAllowed()
+  node("tab-only").hidden = managed || !["microphone_denied", "microphone_blocked"].includes(captureState.reason)
+  node("tab-instead").hidden = managed || !captureState.reason?.startsWith("native_") || !startAllowed()
   const plan = startPlan(current, node("microphone").checked)
   text("start", plan.label)
   text(
@@ -531,6 +585,20 @@ function render(value) {
     node("retry-question").hidden = true
     reviewRetained = false
   }
+  const next = hostOffer(value)
+  const prior = hostOffer(current)
+  if (
+    hostAttempt &&
+    hostAttempt !== next?.captureID &&
+    (value.meeting?.status !== "recording" || value.meeting?.captureID !== hostAttempt)
+  ) {
+    hostAttempt = undefined
+    capture.leave()
+  }
+  if (next && next.captureID !== prior?.captureID && !capture.active()) {
+    Object.assign(captureState, { phase: "idle", reason: undefined })
+    node("microphone").checked = next.microphone
+  }
   current = value
   connected = true
   if (["capturing", "reconnecting"].includes(captureState.phase) && current.meeting?.status !== "recording")
@@ -606,6 +674,7 @@ function poll() {
 
 async function control(action) {
   const localStop = action === "stop" && capture.active()
+  const hostStop = localStop && !!hostAttempt
   if (stopPending || (controlPending && !localStop) || (!localStop && (denied || !connected))) return
   controlPending = true
   stopPending = action === "stop"
@@ -626,7 +695,7 @@ async function control(action) {
         return
       }
     } else await activeRead
-    const value = await request("/view/control", { action })
+    const value = hostStop ? undefined : await request("/view/control", { action })
     if (closed) return
     if (value?.error) throw new Error("operation_failed")
     if (action === "retry" && captureState.reason === "inference_failed") {
@@ -1136,9 +1205,18 @@ node("capture-form").addEventListener("change", () => {
   preserveReader(renderCapture)
 })
 function beginCapture(native) {
+  const offer = hostOffer(current)
+  if (!startAllowed()) return
   nativeActive = native
+  hostAttempt = offer?.captureID
   void capture
-    .start({ key, captureID: crypto.randomUUID(), microphone: node("microphone").checked, native })
+    .start({
+      key,
+      captureID: hostAttempt ?? crypto.randomUUID(),
+      source: offer?.source,
+      microphone: offer?.microphone ?? node("microphone").checked,
+      native,
+    })
     .catch(() => {
       renderCapture()
       updateControls()
@@ -1146,8 +1224,29 @@ function beginCapture(native) {
 }
 node("capture-form").addEventListener("submit", (event) => {
   event.preventDefault()
-  if (node("start").disabled) return
+  if (node("start").disabled || (hostOffer(current) && (!event.isTrusted || !navigator.userActivation?.isActive)))
+    return
   beginCapture(startPlan(current, node("microphone").checked).native)
+})
+node("decline-capture").addEventListener("click", async () => {
+  const offer = hostOffer(current)
+  if (!offer || !startAllowed()) return
+  controlPending = true
+  updateControls()
+  try {
+    await request("/view/capture", { type: "decline", captureID: offer.captureID, unavailable: false })
+    if (hostOffer(current)?.captureID === offer.captureID) {
+      current.audio.captureState = "denied"
+      current.audio.offer = undefined
+      preserveReader(renderCapture)
+    }
+  } catch {
+    text("control-feedback", "Decline could not be confirmed. Nothing started on this page.")
+  } finally {
+    controlPending = false
+    updateControls()
+    void refresh()
+  }
 })
 node("tab-instead").addEventListener("click", () => {
   if (!startAllowed()) return

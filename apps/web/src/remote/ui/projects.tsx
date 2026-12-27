@@ -1,6 +1,6 @@
 import { isServer } from "solid-js/web"
 import { ProjectRecipientsPanel } from "./project-recipients"
-import { isSessionDirectoryPath } from "@ycoding-ai/remote"
+import { isSessionDirectoryPath, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, onMount, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
@@ -24,6 +24,7 @@ import { browserStorage } from "../../lib/storage"
 import type { CoordinationChange, CoordinationOperation, QueryScope } from "../queries"
 import { moveRadio } from "./settings"
 import { DotTrail } from "./dot-trail"
+import { middlePath } from "./middle-path"
 import { RemotePathPicker, type PathSelection } from "./path-picker"
 import {
   createEmptyArchiveState,
@@ -462,35 +463,13 @@ export async function submitProjectCreate(
   }
 }
 
-export function projectCardBranch(
-  tasks: readonly TeamPanelData["tasks"][number][],
-  masterDirectory: string,
-): string | undefined {
-  const candidates = tasks
-    .map((task) => ({ task, branch: task.branch?.trim() ?? "" }))
-    .filter((entry) => entry.branch.length > 0)
-  if (candidates.length === 0) return undefined
-  const normalizedDir = masterDirectory.trim()
-  const rank = (entry: (typeof candidates)[number]) => {
-    const dirMatch = normalizedDir.length > 0 && entry.task.directory?.trim() === normalizedDir ? 2 : 0
-    const running = isTaskRunning(entry.task) ? 1 : 0
-    return dirMatch + running
-  }
-  let best = candidates[0]!
-  let bestScore = rank(best)
-  for (let i = 1; i < candidates.length; i++) {
-    const candidate = candidates[i]!
-    const score = rank(candidate)
-    if (score > bestScore) {
-      best = candidate
-      bestScore = score
-    }
-  }
-  return best.branch
+function workspaceKey(location: Pick<ParticipantView, "directory" | "workspaceID">) {
+  return JSON.stringify([location.directory, location.workspaceID])
 }
 
 export function ProjectsPage(props: {
   readonly data: ProjectsData
+  readonly workspaces?: readonly RemoteWorkspaceInfo[]
   readonly phoneLayout?: boolean
   readonly active?: boolean
   readonly projectID?: string
@@ -511,6 +490,16 @@ export function ProjectsPage(props: {
   const data = props.data
   const isPhone = () => props.phoneLayout === true
   const groups = createMemo(() => new Map(data.groups().map((group) => [group.detail.id, group.detail])))
+  const branches = createMemo(() => {
+    const byWorkspace = new Map<string, string | undefined>()
+    if (!data.connected() || data.query().isError) return byWorkspace
+    for (const workspace of props.workspaces ?? []) {
+      const key = workspaceKey(workspace)
+      const branch = workspace.branch?.trim() || undefined
+      byWorkspace.set(key, byWorkspace.has(key) && byWorkspace.get(key) !== branch ? undefined : branch)
+    }
+    return byWorkspace
+  })
   const [filterOpen, setFilterOpen] = createSignal(false)
   const [filter, setFilter] = createSignal("")
   const [activeSelection, setActiveSelection] = createSignal(
@@ -769,10 +758,11 @@ export function ProjectsPage(props: {
                   const tasks = families.flatMap(family => family.tasks)
                   const shells = families.flatMap(family => family.shells)
                   const runningCount = tasks.filter(isTaskRunning).length + shells.filter(isShellRunning).length
-                  const machineName = result?.machineName ?? tasks.find(task => task.machineName)?.machineName ?? shells.find(shell => shell.machineName)?.machineName
-                  const branch = projectCardBranch(tasks, group().master.directory)
+                  const machineName = result?.machineName
+                  const branch = branches().get(workspaceKey(group().master))
                   return { families, tasks, shells, runningCount, machineName, branch, ready: !!result?.families, error: result?.error, restartable: result?.restartable }
                 })
+                const pathLabel = () => scopedTeam().branch ? `${group().master.directory} · ${scopedTeam().branch}` : group().master.directory
                 const projectRefs = () => [{ id: group().id, name: group().name, directory: group().master.directory, branch: scopedTeam().branch }]
                 return <section class="project-box" data-project-id={group().id} aria-label={`Project ${group().name}`}>
                   <header class="project-box__head">
@@ -794,7 +784,9 @@ export function ProjectsPage(props: {
                       </button>
                     </div>
                   </header>
-                  <p class="project-box__path" title={scopedTeam().branch ? `${group().master.directory} · ${scopedTeam().branch}` : group().master.directory}><span>{group().master.directory}</span><Show when={scopedTeam().branch}>{branch => <span> · {branch()}</span>}</Show></p>
+                  <div class="project-box__path" role="group" title={pathLabel()} aria-label={pathLabel()}>
+                    <span>{middlePath(group().master.directory)}</span><Show when={scopedTeam().branch}>{branch => <span> · {branch()}</span>}</Show>
+                  </div>
                   <div class="project-box__status">
                     <span>{scopedTeam().machineName ? `${scopedTeam().machineName} · ${projectSessions().length} session${projectSessions().length === 1 ? "" : "s"}` : `${projectSessions().length} session${projectSessions().length === 1 ? "" : "s"}`}</span>
                     <span class="project-box__running" role="status">{commands().get(id) ?? (scopedTeam().error ? "Count unknown" : scopedTeam().ready ? `${scopedTeam().runningCount} running` : "Checking…")}</span>

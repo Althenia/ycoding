@@ -86,6 +86,8 @@ fn full_fact() -> resources::UsageAnalyticsRequest {
 
 #[test]
 fn optional_outcomes_roundtrip_and_legacy_rows_stay_unreported() {
+    use resources::UsageAnalyticsRequestTable;
+
     let store = store();
     for (index, outcome) in [None, Some("completed"), Some("failed"), Some("cancelled")]
         .into_iter()
@@ -97,27 +99,22 @@ fn optional_outcomes_roundtrip_and_legacy_rows_stay_unreported() {
             index as i64,
         );
         row.outcome = outcome.map(Into::into);
-        let bytes = resources::UsageAnalyticsRequestTable::encode(&row).unwrap();
-        assert_eq!(bytes[0] & !0x80, 3);
-        assert_eq!(
-            resources::UsageAnalyticsRequestTable::decode(&bytes).unwrap(),
-            row
-        );
+        row.cache_write_reported = Some(1);
+        let bytes = UsageAnalyticsRequestTable::encode(&row).unwrap();
+        assert_eq!(bytes[0] & !0x80, 4);
+        assert_eq!(UsageAnalyticsRequestTable::decode(&bytes).unwrap(), row);
         let mut unreported = row.clone();
+        unreported.cache_write_reported = None;
+        let reported = UsageAnalyticsRequestTable::encode(&unreported).unwrap();
+        let v3 = common::legacy_request(common::unwrap_framed(&reported), 3);
+        assert_eq!(UsageAnalyticsRequestTable::decode(&v3).unwrap(), unreported);
         unreported.usage_reported = None;
-        let mut legacy = common::unwrap_framed(
-            &resources::UsageAnalyticsRequestTable::encode(&unreported).unwrap(),
-        );
-        assert_eq!(legacy.pop(), Some(0));
-        legacy[0] = 2;
-        assert_eq!(
-            resources::UsageAnalyticsRequestTable::decode(&legacy).unwrap(),
-            unreported
-        );
+        let encoded = UsageAnalyticsRequestTable::encode(&unreported).unwrap();
+        let v2 = common::legacy_request(common::unwrap_framed(&encoded), 2);
+        assert_eq!(UsageAnalyticsRequestTable::decode(&v2).unwrap(), unreported);
         if outcome.is_none() {
-            legacy[0] = 1;
-            assert_eq!(legacy.pop(), Some(0));
-            let decoded = resources::UsageAnalyticsRequestTable::decode(&legacy).unwrap();
+            let v1 = common::legacy_request(common::unwrap_framed(&encoded), 1);
+            let decoded = UsageAnalyticsRequestTable::decode(&v1).unwrap();
             assert_eq!(decoded, unreported);
             assert!(decoded.outcome.is_none());
         }

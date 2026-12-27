@@ -29,10 +29,10 @@ def write(path, value):
 
 
 def fixture_version(version):
-    if version == "0.4.3-alpha.2":
+    if version in {"0.4.3-alpha.2", "0.4.3-alpha.3"}:
         return "0.4.8"
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        sys.exit("Expected a numeric release or 0.4.3-alpha.2")
+        sys.exit("Expected a numeric release, 0.4.3-alpha.2 or 0.4.3-alpha.3")
     base, patch = version.rsplit(".", 1)
     return f"{base}.{int(patch) + 1}"
 

@@ -1107,19 +1107,40 @@ fn to_predecessor_layout(path: &Path) {
         assert!(!rows.is_empty(), "{name}");
         for (key, value) in rows {
             let mut value = common::unwrap_framed(&value);
-            assert_eq!(value.last(), Some(&0), "{name}");
-            if name == "session_provider_request" {
-                assert_eq!(value[0], 3);
-                value[0] = 1;
-                assert_eq!(value.pop(), Some(0));
-                assert_eq!(value.pop(), Some(0));
+            if name == resources::RequestTable::NAME {
+                value = common::legacy_request(value, 1);
             }
-            table
-                .insert(key.as_slice(), &value[..value.len() - 1])
-                .unwrap();
+            assert_eq!(value.pop(), Some(0), "{name}");
+            table.insert(key.as_slice(), value.as_slice()).unwrap();
         }
     }
     write.commit().unwrap();
+}
+
+#[test]
+fn provider_request_versions_preserve_reported_usage_without_inventing_cache_writes() {
+    use resources::RequestTable;
+
+    let mut row = request();
+    row.outcome = Some(s("completed"));
+    row.usage_reported = Some(1);
+    row.cache_write_reported = Some(0);
+    let bytes = RequestTable::encode(&row).unwrap();
+    assert_eq!(bytes[0] & !0x80, 4);
+    assert_eq!(RequestTable::decode(&bytes).unwrap(), row);
+
+    row.cache_write_reported = None;
+    let v3 = common::legacy_request(
+        common::unwrap_framed(&RequestTable::encode(&row).unwrap()),
+        3,
+    );
+    assert_eq!(RequestTable::decode(&v3).unwrap(), row);
+    row.usage_reported = None;
+    let v2 = common::legacy_request(
+        common::unwrap_framed(&RequestTable::encode(&row).unwrap()),
+        2,
+    );
+    assert_eq!(RequestTable::decode(&v2).unwrap(), row);
 }
 
 #[test]
@@ -1138,11 +1159,10 @@ fn usage_catalog_evolution_preserves_legacy_rows_indexes_history_and_absent_outc
                 ))
                 .unwrap();
             let row = request();
-            let mut bytes = common::unwrap_framed(&resources::RequestTable::encode(&row).unwrap());
-            assert_eq!(bytes[0], 3);
-            assert_eq!(bytes.pop(), Some(0));
-            assert_eq!(bytes.pop(), Some(0));
-            bytes[0] = 1;
+            let bytes = common::legacy_request(
+                common::unwrap_framed(&resources::RequestTable::encode(&row).unwrap()),
+                1,
+            );
             table
                 .insert(
                     resources::RequestTable::primary_key(&row).as_slice(),
@@ -1224,6 +1244,7 @@ fn usage_catalog_evolution_preserves_legacy_rows_indexes_history_and_absent_outc
         .unwrap();
     assert!(retained.outcome.is_none());
     assert!(retained.usage_reported.is_none());
+    assert!(retained.cache_write_reported.is_none());
     assert_eq!(retained.cost, Some(0.25));
     assert_eq!(
         store
@@ -1311,7 +1332,7 @@ fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
         }
         if rewritten.contains(&name.as_str()) || name == "session" {
             let appended: &[u8] = if name == "session_provider_request" {
-                &[0, 0, 0]
+                &[0, 0, 0, 0]
             } else if rewritten.contains(&name.as_str()) && name == "session" {
                 &[0, 0]
             } else {
@@ -1322,7 +1343,8 @@ fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
                 .map(|(key, value)| {
                     let mut current = value.clone();
                     if name == "session_provider_request" {
-                        current[0] = 3;
+                        assert_eq!(current[0], 1);
+                        current[0] = 4;
                     }
                     current.extend_from_slice(appended);
                     if name == "session" {

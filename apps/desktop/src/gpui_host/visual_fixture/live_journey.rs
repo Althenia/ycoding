@@ -2,6 +2,7 @@ use super::*;
 use crate::interaction::{Command, Owner, Status, View};
 use crate::live_control::{Listening, Report};
 
+const STOP_GRANT: &str = "998fc4b5-ac14-4893-90f7-7a409bf3143d";
 const DRAFT: &str = "Keep this draft while live control runs.";
 
 struct LiveFixture {
@@ -202,7 +203,116 @@ impl Journey {
             self.update(cx, |desktop, _, _| desktop.draft.text() == DRAFT)?,
             || "Live control changed the composer draft".into(),
         )?;
+        self.annotation_lifecycle(cx).await?;
         self.double_escape_stops(cx).await
+    }
+
+    async fn annotation_lifecycle(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+        use crate::interaction::{Cleanup, Generation, Platform, StopReason};
+        use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+        let lost = Generation("f967af83-3317-4534-812c-6ed637c018ed".into());
+        let stopped = Generation(STOP_GRANT.into());
+        for grant in [&lost, &stopped] {
+            let mut active = (*self.fixture.snapshot()).clone();
+            let view = active.interaction.as_mut().ok_or("Missing live view")?;
+            view.status = Read::Ready(Status::Active {
+                platform: Platform::Macos,
+                generation: grant.clone(),
+                label: "Synthetic canvas".into(),
+            });
+            *self.fixture.state.borrow_mut() = Arc::new(active);
+            self.until(cx, "selected grant", |desktop| {
+                desktop.live_view().and_then(View::engaged) == Some(grant)
+            })
+            .await?;
+            self.click(cx, "live-pill-draw")?;
+            self.until(cx, "draw mode", |desktop| desktop.live.draw_mode)
+                .await?;
+            let opener = self
+                .update(cx, |_, window, cx| window.focused(cx))?
+                .ok_or("The pen has no keyboard focus")?;
+            let size = self.update(cx, |_, window, _| window.viewport_size())?;
+            let point = |x: f32, y: f32| gpui::point(size.width * x, size.height * y);
+            for event in [
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(0.35, 0.47),
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(0.55, 0.55),
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }),
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: point(0.55, 0.55),
+                    click_count: 1,
+                    ..Default::default()
+                }),
+            ] {
+                draw_scene(self.window.into(), cx)?;
+                cx.update_window(self.window.into(), |_, window, cx| {
+                    window.dispatch_event(event, cx)
+                })
+                .map_err(|error| error.to_string())?;
+            }
+            self.until(cx, "a completed stroke", |desktop| {
+                !desktop.live.ink.drawing
+                    && matches!(desktop.live.ink.strokes.as_slice(), [stroke] if stroke.len() >= 2)
+            })
+            .await?;
+            if grant == &lost {
+                self.click(cx, "live-draw-done")?;
+                self.until(cx, "Done", |desktop| !desktop.live.draw_mode)
+                    .await?;
+                draw_scene(self.window.into(), cx)?;
+                check(
+                    self.update(cx, |desktop, window, _| {
+                        opener.is_focused(window) && desktop.live.ink.strokes.len() == 1
+                    })?,
+                    || "Done did not restore the pen or preserve its mark".into(),
+                )?;
+                self.click(cx, "composer-meeting")?;
+                self.until(cx, "click-through after Done", |desktop| {
+                    desktop.composer_menu == Some(37)
+                })
+                .await?;
+                self.click(cx, "composer-meeting")?;
+                self.until(cx, "shortcuts closed", |desktop| {
+                    desktop.composer_menu.is_none()
+                })
+                .await?;
+                let mut next = (*self.fixture.snapshot()).clone();
+                let view = next.interaction.as_mut().ok_or("Missing live view")?;
+                view.status = Read::Ready(Status::Stopped {
+                    platform: Platform::Macos,
+                    generation: grant.clone(),
+                    reason: StopReason::TargetLost,
+                    cleanup: Cleanup::Complete,
+                });
+                *self.fixture.state.borrow_mut() = Arc::new(next);
+            } else {
+                self.click(cx, "live-pill-stop")?;
+            }
+            self.until(cx, "annotation retirement", |desktop| {
+                !desktop.live.draw_mode
+                    && desktop.live.ink.strokes.is_empty()
+                    && !desktop.live.ink.drawing
+            })
+            .await?;
+            let expected = if grant == &lost {
+                Vec::new()
+            } else {
+                vec![Command::Stop(grant.clone())]
+            };
+            check(self.fixture.executed() == expected, || {
+                "Target loss or Stop affected the wrong grant".into()
+            })?;
+            self.in_background(cx, "annotation retirement")?;
+        }
+        Ok(())
     }
 
     async fn double_escape_stops(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
@@ -222,7 +332,7 @@ impl Journey {
         });
         *self.fixture.state.borrow_mut() = Arc::new(active);
         self.until(cx, "active control", |desktop| {
-            desktop.live_view().and_then(View::stoppable).is_some()
+            desktop.live_view().and_then(View::stoppable) == Some(&generation)
         })
         .await?;
         MIRROR_COMPOSER.set(false);
@@ -248,11 +358,15 @@ impl Journey {
         }
         let fixture = self.fixture.clone();
         self.until(cx, "Stop from double Escape", move |_| {
-            !fixture.executed().is_empty()
+            fixture.executed().len() == 2
         })
         .await?;
         check(
-            self.fixture.executed() == [Command::Stop(generation)],
+            self.fixture.executed()
+                == [
+                    Command::Stop(crate::interaction::Generation(STOP_GRANT.into())),
+                    Command::Stop(generation),
+                ],
             || "Double Escape must send exactly one Stop".into(),
         )
     }

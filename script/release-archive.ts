@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { firstLinuxVersion, includesLinuxArchive, predatesLinuxRelease, interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, includesDesktopArchive, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout, usesSplitLayout } from "./release-layout"
+import { firstLinuxVersion, includesLinuxArchive, isLinuxAlpha, predatesLinuxRelease, interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, includesDesktopArchive, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout, usesSplitLayout } from "./release-layout"
 
 const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "windows-x64"] as const
 type Target = typeof targets[number]
@@ -283,16 +283,20 @@ async function create(target: Target, version: string, directory: string, output
   const entries = [...(usesSplitLayout(version) ? [runtimeExecutable] : []),
     ...(usesChromeHostLayout(version) ? [interactionChromeHostExecutable] : []),
     interactionExtensionDirectory, ...(includesApplication(target, version) ? [app.name] : [])]
+  const ownership = target !== "linux-x64" ? []
+    : process.platform === "linux" ? ["--owner=root:0", "--group=root:0"]
+    : ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root"]
+  const tar = ["tar", "-czf", file, ...ownership]
   if (binary !== executable(target)) {
     const staging = await fs.mkdtemp(path.join(output, ".native-release-"))
     try {
       await fs.copyFile(path.join(directory, executable(target)), path.join(staging, binary))
-      run(["tar", "-czf", file, "-C", staging, binary, "-C", directory, ...entries])
+      run([...tar, "-C", staging, binary, "-C", directory, ...entries])
     } finally {
       await fs.rm(staging, { recursive: true, force: true })
     }
   } else {
-    run(target !== "windows-x64" ? ["tar", "-czf", file, binary, ...entries]
+    run(target !== "windows-x64" ? [...tar, binary, ...entries]
       : process.platform === "win32" ? ["7z", "a", "-tzip", "-mm=Deflate", file, binary, ...entries]
       : ["zip", "-qr", file, binary, ...entries], directory)
   }
@@ -368,7 +372,7 @@ async function validateProof(proofFile: string, sourceList: string, version: str
     throw new Error("Invalid Linux proof: it is for another Linux archive")
   onlyKeys(proof, ["version", "source", "versions", "archive", "checksums", "fixture", "fixtureChecksums", "checks"], "the proof")
   const folder = path.dirname(proofFile)
-  const next = version === firstLinuxVersion ? "0.4.8" : version.replace(/[0-9]+$/, (patch) => String(Number(patch) + 1))
+  const next = isLinuxAlpha(version) ? "0.4.8" : version.replace(/[0-9]+$/, (patch) => String(Number(patch) + 1))
   const sets = [
     { packaged: proof.archive, checksums: proof.checksums, directory: `package-${version}`, release: version },
     { packaged: proof.fixture, checksums: proof.fixtureChecksums, directory: `fixture-${next}`, release: next },

@@ -138,7 +138,9 @@ pub async fn instruction(
     let session_message::Info::User(user) = &messages[start] else {
         return None;
     };
-    let request = user.text.to_utf8().ok()?;
+    let request = crate::session::shared_context::task_text(&user.text, user.metadata.as_ref())
+        .to_utf8()
+        .ok()?;
     let purpose = async {
         match read(&request) {
             Reading::Clear(purpose) => Some(purpose),

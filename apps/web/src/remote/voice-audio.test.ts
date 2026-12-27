@@ -1,3 +1,4 @@
+import { openPcmOutput } from "./voice-preview"
 import { afterEach, expect, test } from "bun:test"
 import { runInNewContext } from "node:vm"
 import { openVoiceAudio } from "./voice-audio"
@@ -253,6 +254,113 @@ test("starts audio and requests an echo-cancelled mono microphone in the initiat
   expect(device.source.destination).toBe(device.worklet)
   expect(device.worklet.destination).toBe(device.context.destination)
   audio.close()
+})
+
+async function expectOutputRefusal(opening: ReturnType<typeof openVoiceAudio>) {
+  const result = await opening.then(() => undefined, (cause: unknown) => cause)
+  expect(result).toBeInstanceOf(DOMException)
+  expect(result).toMatchObject({ name: "AudioOutputError", message: expect.stringMatching(/output/i) })
+}
+
+test("voice chat uses the saved speaker before playback and a lost output never leaks speech to the default", async () => {
+  const device = fakeDevice()
+  const routes: string[] = []
+  replaceGlobal("localStorage", { getItem: (key: string) => key === "ycoding.voice.output" ? "speaker-a" : null })
+  Object.assign(device.context, { setSinkId: async (id: string) => { routes.push(id) } })
+  const audio = await openVoiceAudio(() => {}, () => {})
+  expect(routes).toEqual(["speaker-a"])
+  audio.play("choice", pcm(15))
+  expect(device.outputs).toHaveLength(1)
+  audio.close()
+  const unsupported = fakeDevice()
+  await expectOutputRefusal(openVoiceAudio(() => {}, () => {}))
+  expect(unsupported.outputs).toHaveLength(0)
+  expect(unsupported.constraints).toHaveLength(0)
+  expect(unsupported.context.state).toBe("closed")
+  const missing = fakeDevice()
+  Object.assign(missing.context, { setSinkId: async () => { throw new Error("Unavailable") } })
+  await expectOutputRefusal(openVoiceAudio(() => {}, () => {}))
+  expect(missing.outputs).toHaveLength(0)
+  expect(missing.constraints).toHaveLength(0)
+  expect(missing.context.state).toBe("closed")
+})
+
+test("a speaker lost while microphone permission is pending cannot silently become the default output", async () => {
+  const device = fakeDevice()
+  replaceGlobal("localStorage", { getItem: () => "speaker-a" })
+  const asked = Promise.withResolvers<void>()
+  const permission = Promise.withResolvers<typeof device.stream>()
+  const output = Object.assign(device.context, { sinkId: "speaker-a", setSinkId: async () => {} })
+  device.options.microphone = () => { asked.resolve(); return permission.promise }
+  const started = openVoiceAudio(() => {}, () => {})
+  await asked.promise
+  output.sinkId = ""
+  permission.resolve(device.stream)
+  await expectOutputRefusal(started)
+  expect(device.track.stopCalls).toBe(1)
+  expect(output.state).toBe("closed")
+  expect(device.outputs).toHaveLength(0)
+})
+
+test("losing the selected speaker closes active voice before any subsequent playback", async () => {
+  const device = fakeDevice()
+  const events = new EventTarget()
+  const losses: unknown[] = []
+  replaceGlobal("localStorage", { getItem: () => "speaker-a" })
+  const output = Object.assign(device.context, {
+    sinkId: "speaker-a",
+    setSinkId: async () => {},
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+  })
+  const audio = await openVoiceAudio(() => {}, reason => losses.push(reason))
+  output.sinkId = ""
+  events.dispatchEvent(new Event("sinkchange"))
+  events.dispatchEvent(new Event("sinkchange"))
+  audio.play("late", pcm(30))
+  expect(losses).toEqual(["output"])
+  expect(output.state).toBe("closed")
+  expect(device.outputs).toHaveLength(0)
+  expect(device.track.stopCalls).toBe(1)
+})
+
+test("sample PCM waits for the selected speaker, drops cancelled samples and reports a blocked speaker without a microphone", async () => {
+  const device = fakeDevice()
+  replaceGlobal("localStorage", { getItem: (key: string) => key === "ycoding.voice.output" ? "speaker-b" : null })
+  replaceGlobal("requestAnimationFrame", () => 1)
+  replaceGlobal("cancelAnimationFrame", () => {})
+  const routed = Promise.withResolvers<void>()
+  const routes: string[] = []
+  let failures = 0
+  Object.assign(device.context, { setSinkId: (id: string) => { routes.push(id); return routed.promise } })
+  const handlers = { blocked: () => { failures++ }, progress: () => {}, idle: () => {} }
+  const output = openPcmOutput(handlers)
+  output.play(pcm(20))
+  expect(device.outputs).toHaveLength(0)
+  routed.resolve()
+  await Bun.sleep(0)
+  expect(routes).toEqual(["speaker-b"])
+  expect(device.outputs).toHaveLength(1)
+  expect(device.constraints).toHaveLength(0)
+  output.close()
+  const cancelled = fakeDevice()
+  const pending = Promise.withResolvers<void>()
+  Object.assign(cancelled.context, { setSinkId: () => pending.promise })
+  const closed = openPcmOutput(handlers)
+  closed.play(pcm(20))
+  closed.close()
+  pending.resolve()
+  await Bun.sleep(0)
+  expect(cancelled.outputs).toHaveLength(0)
+  expect(failures).toBe(0)
+  const missing = fakeDevice()
+  Object.assign(missing.context, { setSinkId: async () => { throw new Error("Disconnected") } })
+  const blocked = openPcmOutput(handlers)
+  blocked.play(pcm(20))
+  await Bun.sleep(0)
+  expect(failures).toBe(1)
+  expect(missing.outputs).toHaveLength(0)
+  blocked.close()
 })
 
 test("streams split 44.1 kHz input into 20 ms of clipped PCM16 little endian at 24 kHz", async () => {

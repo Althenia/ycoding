@@ -291,6 +291,175 @@ fn clicking_a_block_row_opens_that_block_and_the_hint_names_the_key() {
 }
 
 #[test]
+fn the_simple_board_opens_the_chosen_saved_values_and_keeps_file_links_and_the_draft() {
+    for size in [(80, 40), (140, 48)] {
+        let mut app = answer(BICYCLE);
+        app.sheets.view = View::Board;
+        app.sheets.classic = false;
+        app.sheets.column = 2;
+        app.draft.insert("keep this draft");
+        app.changes = vec![
+            json!({"placementMessageID":"a1","path":"src/bike.rs","additions":1,"deletions":0}),
+        ];
+        crate::answer::listed(
+            &mut app,
+            "ses_answer",
+            Ok(json!({"blocks":[{
+                "messageID":"a1","part":0,"blockID":"bike","entries":[
+                    {"id":"sc_a","label":"Canary","revision":1,"content":"{\"values\":{\"gear\":5,\"cadence\":80}}"},
+                    {"id":"sc_b","label":"Canary","revision":1,"content":"{\"values\":{\"gear\":5,\"cadence\":90}}"}
+                ]
+            }]})),
+        );
+        let positions = |app: &App, text: &str| {
+            view::frame(app, size)
+                .lines
+                .iter()
+                .enumerate()
+                .filter_map(|(row, line)| {
+                    let at = line.text.rfind(text)?;
+                    Some((row, crate::terminal::cell_width(&line.text[..at])))
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = positions(&app, "Canary");
+        assert_eq!(rows.len(), 2);
+        app.edit(
+            Key::MouseDown {
+                row: rows[0].0,
+                col: rows[0].1,
+            },
+            size,
+        );
+        app.edit(
+            Key::Click {
+                row: rows[1].0,
+                col: rows[1].1,
+            },
+            size,
+        );
+        assert!(matches!(app.modal, Modal::None));
+        for (label, command) in [
+            ("src/bike.rs", Command::Diff),
+            ("Files and artifacts", Command::Files),
+        ] {
+            let (row, col) = *positions(&app, label).last().unwrap();
+            assert_eq!(
+                crate::atelier::at(&view::hotspots(&app, size), row, col),
+                Some(&crate::atelier::Intent::Run(command))
+            );
+        }
+        for ((row, col), speed) in [(rows[1], "26.46 km/h"), (rows[0], "23.52 km/h")] {
+            app.edit(Key::MouseDown { row, col }, size);
+            app.edit(Key::Click { row, col }, size);
+            let shown = screen(&app);
+            assert!(shown.contains("Opened Canary · revision 1"), "{shown}");
+            assert!(line(&shown, "Ideal speed").contains(speed), "{shown}");
+            app.edit(Key::Escape, size);
+            assert_eq!(app.sheets.view, View::Board);
+            assert_eq!(app.draft.text(), "keep this draft");
+            app.edit(Key::Enter, size);
+            assert!(line(&screen(&app), "Ideal speed").contains(speed));
+            app.edit(Key::Escape, size);
+        }
+        app.edit(Key::Down, size);
+        app.edit(Key::Enter, size);
+        assert!(line(&screen(&app), "Ideal speed").contains("26.46 km/h"));
+        assert_eq!(app.draft.text(), "keep this draft");
+    }
+}
+
+#[test]
+fn the_saved_pane_names_only_the_matching_block_revision() {
+    let mut app = answer(BICYCLE);
+    let size = (140, 42);
+    app.sheets.view = View::Board;
+    app.sheets.classic = false;
+    app.sheets.column = 2;
+    app.draft.insert("keep this draft");
+    crate::answer::listed(
+        &mut app,
+        "ses_answer",
+        Ok(
+            json!({"blocks":[{"messageID":"a1","part":0,"blockID":"bike","entries":[
+                {"id":"current","label":"Ride","revision":1,"content":"{}"},
+                {"id":"other","label":"Other ride","revision":2,"content":"{}"}
+            ]}]}),
+        ),
+    );
+    let frame = view::frame(&app, size);
+    let hits = view::hotspots(&app, size);
+    let occurrences = frame
+        .lines
+        .iter()
+        .enumerate()
+        .filter_map(|(row, line)| {
+            let start = line.text.rfind("Seven-speed drivetrain")?;
+            let col = crate::terminal::cell_width(&line.text[..start]);
+            (col > 100).then_some((row, col))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(occurrences.len(), 1);
+    let (row, col) = occurrences[0];
+    assert!(
+        matches!(crate::atelier::at(&hits,row,col),Some(crate::atelier::Intent::Scenario(0, scenario)) if scenario.id=="current")
+    );
+    assert!(
+        frame
+            .lines
+            .iter()
+            .any(|line| line.text.contains("Other ride · revision 2"))
+    );
+    app.edit(Key::MouseDown { row, col }, size);
+    app.edit(Key::Click { row, col }, size);
+    assert!(screen(&app).contains("Opened Ride · revision 1"));
+    assert_eq!(app.draft.text(), "keep this draft");
+}
+
+#[test]
+fn the_simple_board_opens_the_first_hidden_scenario_when_only_scenarios_overflow() {
+    let mut app = answer(BICYCLE);
+    app.sheets.view = View::Board;
+    app.sheets.classic = false;
+    app.sheets.column = 2;
+    let size = (80, 24);
+    let entries = (1..=18)
+        .map(|n| {
+            json!({
+                "id":format!("sc_{n}"),"label":format!("Saved ride {n}"),"revision":1,
+                "content":json!({"values":{"cadence":70+n}}).to_string()
+            })
+        })
+        .collect::<Vec<_>>();
+    crate::answer::listed(
+        &mut app,
+        "ses_answer",
+        Ok(json!({"blocks":[{
+            "messageID":"a1","part":0,"blockID":"bike","entries":entries
+        }]})),
+    );
+    let rows = view::frame(&app, size).lines;
+    let listed = rows
+        .iter()
+        .filter(|line| line.text.contains("Saved ride"))
+        .count();
+    let label = format!("{} more", 18 - listed);
+    let row = rows
+        .iter()
+        .position(|line| line.text.contains(&label))
+        .unwrap();
+    let col = rows[row].text.find(&label).unwrap();
+    app.edit(Key::MouseDown { row, col }, size);
+    app.edit(Key::Click { row, col }, size);
+    let shown = screen(&app);
+    assert!(
+        shown.contains(&format!("Opened Saved ride {} · revision 1", listed + 1)),
+        "{shown}"
+    );
+    assert!(line(&shown, "Cadence").contains(&format!("{} rpm", 71 + listed)));
+}
+
+#[test]
 fn board_and_timeline_name_an_answer_that_opens_with_a_block_by_its_title() {
     let opening = COOLER.split_once('\n').unwrap().1;
     let mut app = answer(opening);

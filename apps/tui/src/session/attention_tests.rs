@@ -147,6 +147,99 @@ fn an_opened_alert_is_read_and_remains_after_it_resolves_until_dismissed() {
 }
 
 #[test]
+fn the_inbox_actions_precede_two_line_alerts_and_only_alerts_open() {
+    let mut app = app();
+    establish(
+        &mut app,
+        vec![
+            permission("per_1", "ses_build", "Build agent", "cargo build", 300_000),
+            permission("per_2", "ses_build", "Build agent", "cargo test", 60_000),
+        ],
+    );
+    app.run(Command::Reviews);
+    for size in [SIZE, (80, 24)] {
+        let shown = crate::testing::grid(&view::frame(&app, size))
+            .rows()
+            .join("\n");
+        let first = line_of(&shown, "cargo build");
+        let second = line_of(&shown, "cargo test");
+        assert_eq!(
+            shown.contains("ACCESS & NAVIGATION"),
+            size.0 >= 100,
+            "{shown}"
+        );
+        let actions = line_of(&shown, "Mark all read");
+        assert!(
+            actions < first && line_of(&shown, "Notification settings") < first,
+            "{shown}"
+        );
+        assert!(second >= first + 2, "{shown}");
+        let at = |row| view::legacy_dialog_index(&app, size, row, size.0 / 2);
+        assert_eq!(at(actions), None);
+        assert_eq!(at(first), Some(0));
+        assert_eq!(at(first - 1), Some(0));
+        assert_eq!(at(second), Some(1));
+        assert_eq!(at(second - 1), Some(1));
+        if size.0 >= 100 {
+            assert_eq!(view::legacy_dialog_index(&app, size, first, 8), None);
+        }
+    }
+    app.edit(Key::Char('a'), SIZE);
+    assert!(!row(&screen(&app), "cargo build").contains('●'));
+    assert_eq!(app.inbox_decisions().count(), 2);
+    let selected = line_of(&screen(&app), "cargo test");
+    app.edit(
+        Key::Click {
+            row: selected - 1,
+            col: 64,
+        },
+        SIZE,
+    );
+    assert_eq!(
+        app.decision_draft.as_ref().unwrap().request.identity.id(),
+        "per_2"
+    );
+}
+
+#[test]
+fn the_inbox_scrolls_to_the_selected_request_without_mixing_asking_sessions() {
+    let mut app = app();
+    establish(
+        &mut app,
+        (0..24)
+            .map(|index| {
+                permission(
+                    &format!("per_{index}"),
+                    &format!("ses_{index}"),
+                    "Build",
+                    &format!("cargo test case-{index}"),
+                    60_000,
+                )
+            })
+            .collect(),
+    );
+    app.run(Command::Reviews);
+    let size = (80, 20);
+    for _ in 0..23 {
+        app.edit(Key::Down, size);
+    }
+    let shown = crate::testing::grid(&view::frame(&app, size))
+        .rows()
+        .join("\n");
+    assert!(
+        shown.contains("Build · ses_23") && shown.contains("case-23"),
+        "{shown}"
+    );
+    let last = line_of(&shown, "case-23");
+    assert_eq!(view::legacy_dialog_index(&app, size, last, 32), Some(23));
+    app.edit(Key::Enter, size);
+    assert_eq!(
+        app.decision_draft.as_ref().unwrap().request.identity.id(),
+        "per_23"
+    );
+}
+
+#[test]
 fn read_all_marks_every_alert_read_and_removes_none() {
     let mut app = app();
     establish(

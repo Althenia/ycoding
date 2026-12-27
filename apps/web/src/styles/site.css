@@ -777,6 +777,16 @@
   margin-block-start: 0;
 }
 
+@media (min-width: 1280px) {
+  .hero--compact {
+    padding-block: var(--yc-space-8) var(--yc-space-6);
+  }
+
+  .hero--compact + .features {
+    padding-block: var(--yc-space-5);
+  }
+}
+
 @media (forced-colors: active) {
   .hero--compact + .features { background-image: none; }
 }

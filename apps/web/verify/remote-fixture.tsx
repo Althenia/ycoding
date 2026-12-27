@@ -892,6 +892,9 @@ function createFixtureStore(): Fixture {
   const subscribedSessions = new Set<string>()
   let boardPulse = 0
   let snapshotWatermark = 42
+  const historyProbe = accountParams.has("historyProbe")
+  const olderPage = Promise.withResolvers<void>()
+  if (historyProbe) Object.assign(window, { releaseHistoryPage: olderPage.resolve })
   const deliverReply = async (promptID: string, prompt: string, reply: string) => {
     const created = Date.now()
     messages = [...messages,
@@ -1193,7 +1196,19 @@ function createFixtureStore(): Fixture {
   let speakingEnabled = false
   let muted = false
   let meetingRevision = 0
-  Object.assign(window, { admitParticipant: () => { meetingPhase = "listening"; meetingRevision++ } })
+  let hostOffer: { source: string; include_mic: boolean; capture_state: string } | undefined
+  let heldSnapshot: ReturnType<typeof Promise.withResolvers<void>> | undefined
+  Object.assign(window, {
+    admitParticipant: () => { meetingPhase = "listening"; meetingRevision++ },
+    holdHostSnapshot: () => { heldSnapshot = Promise.withResolvers<void>() },
+    releaseHostSnapshot: () => { heldSnapshot?.resolve(); heldSnapshot = undefined },
+    reportHostCapture: (state: "denied" | "unavailable" | "silent" | "flowing" | "paused" | "lost") => {
+      if (!hostOffer) throw new Error("No host offer on this fixture meeting")
+      hostOffer.capture_state = state
+      meetingPhase = state === "lost" ? "reconnecting" : state === "denied" || state === "unavailable" ? "ready" : "listening"
+      meetingRevision++
+    },
+  })
   Object.assign(window, { remoteExposeWorkspaces: () => { workspacesExposed = true } })
   const createdSessions = new Map<string, {
     id: string
@@ -1305,6 +1320,7 @@ function createFixtureStore(): Fixture {
     if (operation.startsWith("meeting.")) {
       if (operation !== "meeting.capabilities" && targetWorkspaceID !== "workspace_fixture") throw new Error("Unexpected meeting workspace")
       prepareRemoteRequest(operation, { workspaceID: targetWorkspaceID, input })
+      if (operation === "meeting.snapshot" && heldSnapshot) return heldSnapshot.promise.then(() => outcome(operation, input, targetSessionID, targetWorkspaceID))
       if (operation === "meeting.capabilities") {
         capabilityReads.push(operation)
         const readiness = voiceReadinessMode
@@ -1323,6 +1339,22 @@ function createFixtureStore(): Fixture {
       if (operation !== "meeting.snapshot" && operation !== "meeting.list") {
         mutationRequests.push({ operation, input })
         meetingRevision++
+        if (operation === "meeting.join" || operation === "meeting.leave") hostOffer = undefined
+        if (input && (operation === "meeting.start" && input.capture_source !== undefined || operation === "meeting.control" && input.action === "capture")) {
+          if (operation === "meeting.control" && input.meeting_id !== "meeting_fixture") throw new Error("Wrong capture target")
+          if (input.capture_source !== "meet-tab" && input.capture_source !== "system-audio" || typeof input.include_mic !== "boolean") throw new Error("Invalid host source")
+          hostOffer = { source: input.capture_source, include_mic: input.include_mic, capture_state: "pending" }
+          meetingPhase = "ready"
+        }
+        if (operation === "meeting.control" && input?.action === "retry" && hostOffer) {
+          if (input.meeting_id !== "meeting_fixture") throw new Error("Wrong capture target")
+          hostOffer.capture_state = "pending"
+          meetingPhase = "ready"
+        }
+        if (operation === "meeting.control" && (input?.action === "pause" || input?.action === "resume") && hostOffer) {
+          if (input.meeting_id !== "meeting_fixture" || meetingPhase !== "listening") throw new Error("Wrong pause target")
+          hostOffer.capture_state = input.action === "pause" ? "paused" : "silent"
+        }
         if (operation === "meeting.start") meetingPhase = "ready"
         if (operation === "meeting.join") { meetingPhase = "waiting"; speakingEnabled = input?.speaking_enabled === true }
         if (operation === "meeting.leave") meetingPhase = "left"
@@ -1331,6 +1363,7 @@ function createFixtureStore(): Fixture {
       }
       return { status: "ok", value: {
         ...(meetingPhase === "idle" ? {} : { meeting_id: "meeting_fixture", session_id: sessionID }),
+        ...hostOffer,
         phase: meetingPhase, mode: "when-addressed", muted, speaking_enabled: speakingEnabled, revision: meetingRevision,
         dropped_audio_ms: 0, speaking: false,
       } }
@@ -2143,6 +2176,26 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: { data: { resourceUri: "ui://fixture/report", html: "<h1>Scoped report preview</h1>", tool: "fixture_report", input: {}, output: { content: [{ type: "text", text: "Canonical report result" }] } } } }
     }
     if (operation === "session.snapshot") {
+      if (historyProbe && targetSessionID === sessionID) {
+        const page = (first: number, count: number, found?: string): RemoteRequestOutcome => ({ status: "ok", value: { data: {
+          sourceEpoch, session: sessions.find(item => item.id === sessionID), watermark: { type: "log.synced", aggregateID: sessionID, seq: snapshotWatermark },
+          messages: Array.from({ length: count }, (_, index) => {
+            const n = first + index
+            return { id: `msg_history_${n}`, type: "user", text: n === 82 ? "heavy 40" : `Prompt ${n}`, files: [], agents: [], time: { created: n, consumed: n + 1 } }
+          }),
+          ...(first > 1 ? { before: `msg_history_${first}` } : {}), ...(first + count < 765 && count > 0 ? { after: `msg_history_${first + count - 1}` } : {}),
+          ...(found === undefined ? {} : { found }),
+        } } })
+        if (input?.limit !== 100 || input.around !== undefined) throw new Error("Unexpected history request")
+        if (input.search === "heavy 40" && input.before === undefined) return page(32, 100, "msg_history_82")
+        if (input.search === "heavy 40" && input.before === "msg_history_82") return page(1, 0)
+        if (input.search === "unavailable") return { status: "failed", error: { code: "internal_error", message: "History temporarily unavailable" } }
+        if (input.search !== undefined) throw new Error("Unexpected history search")
+        if (input.oldest === true) return page(1, 100)
+        if (input.before === "msg_history_665") return olderPage.promise.then(() => page(565, 100))
+        if (input.before !== undefined || input.after !== undefined) throw new Error("Unexpected history cursor")
+        return page(665, 100)
+      }
       const childTranscript = accountParams.get("childTranscript")
       if (targetSessionID !== sessionID && ["ready", "unavailable", "failed", "mismatched"].includes(childTranscript ?? "")) {
         childSnapshotReads.push({ sessionID: targetSessionID, input })

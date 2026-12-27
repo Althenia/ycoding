@@ -790,12 +790,12 @@ test("the Ubuntu alpha advertises only its Linux package and keeps neighboring r
   }
 })
 
-test.each(["0.4.3-alpha.2", "0.4.7", "0.5.0"])("Linux x64 is a release target from v%s while the Mac release keeps its archive list", (release) => {
+test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.5.0"])("Linux x64 is a release target from v%s while the Mac release keeps its archive list", (release) => {
   expect(execute(import.meta.dir, ["executable", "linux-x64", release]).stdout.toString()).toBe("ycoding-native\n")
   expect(execute(import.meta.dir, ["executable", "darwin-x64", release]).stderr.toString()).toContain(release === "0.4.3-alpha.2" ? "Linux x64 only" : "Apple Silicon")
 })
 
-test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.3", "0.4.3", "0.4.6"])("Linux x64 is refused for v%s and the first Linux version is named", (release) => {
+test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.30", "0.4.3", "0.4.6"])("Linux x64 is refused for v%s and the first Linux version is named", (release) => {
   const result = execute(import.meta.dir, ["executable", "linux-x64", release])
   expect(result.exitCode).not.toBe(0)
   expect(result.stderr.toString()).toContain(`YCoding ${release} has no Linux build. Linux x64 releases start at 0.4.3-alpha.2`)
@@ -824,6 +824,21 @@ async function linuxArchive(root: string, release: string, programs: Partial<Rec
   const created = execute(root, ["create", "linux-x64", release, source, "prepared"])
   expect(created.exitCode, created.stderr.toString()).toBe(0)
 }
+
+test("the Linux archive records root ownership instead of the build account on every member", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-linux-ownership-"))
+  try {
+    await linuxArchive(root, jointVersion)
+    const archive = path.join(root, "prepared", jointLinux(jointVersion))
+    const owners = Bun.spawnSync(["python3", "-I", "-B", "-c", `import sys, tarfile
+with tarfile.open(sys.argv[1]) as archive:
+    print(sum((m.uid, m.gid, m.uname, m.gname) != (0, 0, "root", "root") for m in archive))`, archive])
+    expect(owners.exitCode, owners.stderr.toString()).toBe(0)
+    expect(owners.stdout.toString().trim()).toBe("0")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
 
 async function jointSet(root: string, release = jointVersion, desktopRuntime = runtimeBytes) {
   await prepareNativeCli(root, release)

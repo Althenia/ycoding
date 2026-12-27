@@ -2523,11 +2523,19 @@ mod store_path {
                 "{channel}: the stable SQLite stays untouched"
             );
 
+            let temporary = directory.0.join(tmp);
+            std::fs::write(
+                temporary.join("analytics-other.retained.json"),
+                b"other run",
+            )
+            .unwrap();
+            let neighbors = tree(&temporary);
             let (runtime, url, password, _) = serve(&directory, channel, &environment);
             session_is_unknown(&url, &password, &id).await;
             stop(runtime);
             assert_eq!(store_files(&directory.0.join(data)), Vec::<String>::new());
             assert_eq!(digest(&stable), hash);
+            assert_eq!(tree(&temporary), neighbors, "{channel}: scratch isolation");
         }
     }
 

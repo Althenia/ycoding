@@ -1,5 +1,6 @@
 use super::BoxFuture;
 use super::owner::{Outcome, Update, parse_update};
+use super::participant::CaptureSource;
 use super::pcm::{AudioSource, decode_base64, encode_base64};
 use crate::exec::TaskHandle;
 use axum::Router;
@@ -48,6 +49,15 @@ const VIEW_FIELDS: [&str; 12] = [
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CaptureMessage {
+    Confirm {
+        capture_id: String,
+        source: CaptureSource,
+        microphone: bool,
+    },
+    Decline {
+        capture_id: String,
+        unavailable: bool,
+    },
     Start {
         capture_id: String,
         microphone: bool,
@@ -75,7 +85,9 @@ pub enum CaptureMessage {
 impl CaptureMessage {
     pub fn capture_id(&self) -> &str {
         match self {
-            Self::Start { capture_id, .. }
+            Self::Confirm { capture_id, .. }
+            | Self::Decline { capture_id, .. }
+            | Self::Start { capture_id, .. }
             | Self::StartNative { capture_id }
             | Self::Audio { capture_id, .. }
             | Self::Stop { capture_id, .. }
@@ -95,6 +107,9 @@ pub struct ChatNote {
 pub struct CallbackFailed;
 
 pub trait Handlers: Send + Sync + 'static {
+    fn host_key(&self) -> Option<String> {
+        None
+    }
     fn control(&self, input: Value) -> BoxFuture<'_, Result<Value, CallbackFailed>>;
     fn capture(&self, input: CaptureMessage) -> BoxFuture<'_, Result<Value, CallbackFailed>>;
     fn disconnect(&self) {}
@@ -212,10 +227,8 @@ impl Bridge {
             .local_addr()
             .map_err(|error| BridgeError(error.to_string()))?
             .port();
-        let view_key =
-            hex(&crate::platform::random::<32>().map_err(|error| BridgeError(error.to_string()))?);
-        let owner_key =
-            hex(&crate::platform::random::<32>().map_err(|error| BridgeError(error.to_string()))?);
+        let view_key = new_key()?;
+        let owner_key = new_key()?;
         let shared = Arc::new(Shared {
             port,
             control_digest: digest(&options.control_token),
@@ -417,17 +430,27 @@ async fn route(shared: &Arc<Shared>, request: Request) -> Reply {
     } else {
         &shared.control_digest
     };
-    if token.len() > 256
-        || digest(&token)
+    if token.len() > 256 {
+        return reply(401, json!({ "error": "unauthorized" }));
+    }
+    let received = digest(&token);
+    let matches = |expected: &[u8; 32]| {
+        received
             .iter()
             .zip(expected)
             .fold(0, |difference, (left, right)| difference | (left ^ right))
-            != 0
-    {
+            == 0
+    };
+    let host = view
+        && shared
+            .handlers
+            .host_key()
+            .is_some_and(|key| matches(&digest(&key)));
+    if !host && !matches(expected) {
         return reply(401, json!({ "error": "unauthorized" }));
     }
     if path == "/view/state" {
-        return view_state(shared).await;
+        return view_state(shared, host.then_some(received)).await;
     }
     if owner && request.method() == Method::GET {
         return owner_read(shared).await;
@@ -460,6 +483,24 @@ async fn route(shared: &Arc<Shared>, request: Request) -> Reply {
     let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
         return reply(400, json!({ "error": "invalid_json" }));
     };
+    if host
+        && !shared
+            .handlers
+            .host_key()
+            .is_some_and(|key| matches(&digest(&key)))
+    {
+        return reply(401, json!({ "error": "unauthorized" }));
+    }
+    if path == "/view/capture"
+        && !host
+        && (shared.handlers.host_key().is_some()
+            || matches!(
+                body.get("type").and_then(Value::as_str),
+                Some("confirm" | "decline")
+            ))
+    {
+        return reply(403, json!({ "error": "host_confirmation_required" }));
+    }
     match path.as_str() {
         "/view/control" => view_control(shared, body).await,
         "/view/ask" => view_ask(shared, body).await,
@@ -476,10 +517,21 @@ async fn route(shared: &Arc<Shared>, request: Request) -> Reply {
     }
 }
 
-async fn view_state(shared: &Arc<Shared>) -> Reply {
+async fn view_state(shared: &Arc<Shared>, host: Option<[u8; 32]>) -> Reply {
     match run_optional(shared.handlers.clone(), |handlers| handlers.view()).await {
         Some(None) => reply(503, json!({ "error": "view_unavailable" })),
-        Some(Some(Ok(Value::Object(view)))) => {
+        Some(Some(Ok(Value::Object(mut view)))) => {
+            if let Some(key) = host {
+                if shared
+                    .handlers
+                    .host_key()
+                    .is_none_or(|current| digest(&current) != key)
+                {
+                    return reply(401, json!({ "error": "unauthorized" }));
+                }
+            } else if let Some(Value::Object(audio)) = view.get_mut("audio") {
+                audio.remove("offer");
+            }
             let visible: Map<String, Value> = view
                 .into_iter()
                 .filter(|(key, _)| VIEW_FIELDS.contains(&key.as_str()))
@@ -720,7 +772,9 @@ async fn capture(shared: &Arc<Shared>, body: Value) -> Reply {
     let stopping = matches!(message, CaptureMessage::Stop { .. });
     let starting = matches!(
         message,
-        CaptureMessage::Start { .. } | CaptureMessage::StartNative { .. }
+        CaptureMessage::Start { .. }
+            | CaptureMessage::StartNative { .. }
+            | CaptureMessage::Confirm { .. }
     );
     let capture_id = message.capture_id().to_owned();
     let delivery = {
@@ -754,7 +808,10 @@ async fn capture(shared: &Arc<Shared>, body: Value) -> Reply {
         let mut state = lock(&shared.state);
         let was_active = state.active.is_some();
         if !state.closed {
-            if starting && result.get("accepted") != Some(&Value::Bool(false)) {
+            if starting
+                && result.get("accepted") != Some(&Value::Bool(false))
+                && result.get("stop") != Some(&Value::Bool(true))
+            {
                 state.active = Some((capture_id.clone(), Instant::now()));
             }
             if let Some((active, seen)) = &mut state.active
@@ -838,6 +895,19 @@ pub fn parse_capture(value: &Value) -> Option<CaptureMessage> {
     }
     let capture_id = capture_id.to_owned();
     match map.get("type")?.as_str()? {
+        "confirm" if exact_keys(value, &["type", "captureID", "source", "microphone"]) => {
+            Some(CaptureMessage::Confirm {
+                capture_id,
+                source: CaptureSource::parse(map.get("source")?.as_str()?)?,
+                microphone: map.get("microphone")?.as_bool()?,
+            })
+        }
+        "decline" if exact_keys(value, &["type", "captureID", "unavailable"]) => {
+            Some(CaptureMessage::Decline {
+                capture_id,
+                unavailable: map.get("unavailable")?.as_bool()?,
+            })
+        }
         "heartbeat" if exact_keys(value, &["type", "captureID"]) => {
             Some(CaptureMessage::Heartbeat { capture_id })
         }
@@ -978,6 +1048,12 @@ fn reply(status: u16, value: Value) -> Reply {
 
 fn credential(token: &str) -> bool {
     (32..=256).contains(&token.len()) && token.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+pub(super) fn new_key() -> Result<String, BridgeError> {
+    Ok(hex(
+        &crate::platform::random::<32>().map_err(|error| BridgeError(error.to_string()))?
+    ))
 }
 
 fn digest(value: &str) -> [u8; 32] {

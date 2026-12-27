@@ -1061,6 +1061,11 @@ impl Ink {
         )
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.scope.is_some()
+    }
+
     pub fn set_scope(&mut self, scope: Option<String>) -> bool {
         if self.scope == scope {
             return false;

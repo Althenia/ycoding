@@ -30,6 +30,7 @@ pub(super) fn listening() -> State {
             partial_start_ms: None,
             source: None,
             include_mic: None,
+            capture_state: None,
         },
         seen: HashSet::new(),
         generation: 0,
@@ -323,6 +324,7 @@ async fn duplex(provider: &'static str) {
         title: "Private project name".into(),
         engineering_model: None,
         live: Overrides::default(),
+        capture: None,
     };
     let (sent, started) = async_channel::bounded(1);
     let interrupted = owner.start(request_start("interrupt", "ses_first"), async {
@@ -869,6 +871,10 @@ async fn coordinator_reloads_participant_setup_without_restart() {
                 request_id: "start-before-config".into(),
                 session_id: session::Id::new("ses_reload_private").unwrap(),
                 title: "Private before config".into(),
+                capture: Some(CaptureChoice {
+                    source: CaptureSource::MeetTab,
+                    include_mic: false,
+                }),
                 engineering_model: None,
                 live: Overrides {
                     provider: Some("google".into()),
@@ -898,6 +904,10 @@ async fn coordinator_reloads_participant_setup_without_restart() {
         Err(Error::Unavailable(_))
     ));
 
+    let consent = runtime.host_offer().unwrap()["captureID"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let (peer, _) = attendee::tests::peer().await;
     let defaults = Overrides {
         provider: Some("google".into()),
@@ -947,6 +957,17 @@ async fn coordinator_reloads_participant_setup_without_restart() {
             "Coordinator::join must pick up newly provisioned participant files without restart",
         );
     assert_eq!(joining.phase, Phase::Joining);
+    assert_eq!(joining.session_id, started.session_id);
+    assert!(joining.capture_state.is_none() && runtime.host_offer().is_none());
+    let late = runtime
+        .capture(crate::meeting::bridge::CaptureMessage::Confirm {
+            capture_id: consent,
+            source: CaptureSource::MeetTab,
+            microphone: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(late["stop"], true);
     peer.deny(&started.meeting_id).await;
     while !owner
         .snapshot(Some(&started.meeting_id))

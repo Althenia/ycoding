@@ -123,6 +123,9 @@ struct RuntimeHandlers {
 }
 
 impl Handlers for RuntimeHandlers {
+    fn host_key(&self) -> Option<String> {
+        self.runtime.host_key()
+    }
     fn control(&self, input: Value) -> BoxFuture<'_, Result<Value, CallbackFailed>> {
         Box::pin(async move {
             let stopping = input.get("action").and_then(Value::as_str) == Some("stop");
@@ -136,9 +139,12 @@ impl Handlers for RuntimeHandlers {
 
     fn capture(&self, input: CaptureMessage) -> BoxFuture<'_, Result<Value, CallbackFailed>> {
         Box::pin(async move {
-            let starting = matches!(
+            let liveness = matches!(
                 input,
-                CaptureMessage::Start { .. } | CaptureMessage::StartNative { .. }
+                CaptureMessage::Start { .. }
+                    | CaptureMessage::StartNative { .. }
+                    | CaptureMessage::Confirm { .. }
+                    | CaptureMessage::Heartbeat { .. }
             );
             let stopping = matches!(input, CaptureMessage::Stop { .. });
             let result = self
@@ -147,12 +153,10 @@ impl Handlers for RuntimeHandlers {
                 .await
                 .map_err(|_| CallbackFailed)?;
             if stopping || result.get("stop") == Some(&Value::Bool(true)) {
-                self.activity.note_inactive();
-            } else if starting {
-                if result.get("accepted") == Some(&Value::Bool(true)) {
-                    self.activity.note_active();
+                if !self.runtime.capturing() {
+                    self.activity.note_inactive();
                 }
-            } else {
+            } else if liveness && result.get("accepted") == Some(&Value::Bool(true)) {
                 self.activity.note_active();
             }
             Ok(result)
@@ -165,7 +169,13 @@ impl Handlers for RuntimeHandlers {
                 Some(questions) => questions.state(),
                 None => self.runtime.status(None).map_err(|error| error.0),
             };
-            view.map_err(|_| CallbackFailed)
+            let mut view = view.map_err(|_| CallbackFailed)?;
+            if let Some(offer) = self.runtime.host_offer()
+                && offer["meetingID"] == view["meeting"]["id"]
+            {
+                view["audio"]["offer"] = offer;
+            }
+            Ok(view)
         }))
     }
 
@@ -411,16 +421,6 @@ async fn start_bridge(
     Ok(bridge)
 }
 
-fn is_capturing(runtime: &MeetingRuntime) -> bool {
-    runtime.status(None).ok().is_some_and(|view| {
-        view.get("audio")
-            .and_then(|audio| audio.get("sources"))
-            .and_then(|sources| sources.get("remote"))
-            .and_then(Value::as_str)
-            == Some("capturing")
-    })
-}
-
 async fn expire(
     runtime: Arc<MeetingRuntime>,
     activity: Arc<CaptureActivity>,
@@ -466,7 +466,7 @@ async fn expire(
             continue;
         }
         let _ = runtime.expire_capture(Instant::now()).await;
-        if !is_capturing(&runtime) {
+        if !runtime.capturing() {
             let mut state = activity
                 .last_seen
                 .lock()

@@ -2,8 +2,26 @@ import { expect, test } from "bun:test"
 
 test("service worker shows one notification per push including malformed and focused, opens Session, and resubscribes", async () => {
   const listeners = new Map<string, (event: unknown) => void>()
-  const previous = { addEventListener: Reflect.get(globalThis, "addEventListener"), clients: Reflect.get(globalThis, "clients"),
+  const previous = { caches: Reflect.get(globalThis, "caches"), addEventListener: Reflect.get(globalThis, "addEventListener"), clients: Reflect.get(globalThis, "clients"),
     registration: Reflect.get(globalThis, "registration"), location: Reflect.get(globalThis, "location"), fetch: globalThis.fetch }
+  let choice: string | undefined
+  let storageFailed = false
+  let ownershipStatus = 204
+  let hideOnConfirmation = false
+  const checks: { url: string; init: RequestInit | undefined }[] = []
+  const lookups: unknown[] = []
+  const removed: string[] = []
+  const openedCaches: string[] = []
+  Reflect.set(globalThis, "caches", {
+    keys: async () => ["ycoding-web-shell-v1", "ycoding-web-shell-v5", "ycoding-notification-preferences", "unrelated"],
+    delete: async (key: string) => { removed.push(key); return true },
+    open: async (key: string) => { openedCaches.push(key); return { put: async () => {} } },
+    match: async (key: string, options: MultiCacheQueryOptions) => {
+      lookups.push([key, options])
+      if (storageFailed) throw new Error("Storage unavailable")
+      return choice === undefined ? undefined : new Response(choice)
+    },
+  })
   const shown: { title: string; options: Record<string, unknown> }[] = []
   const posted: unknown[] = []
   const calls: Request[] = []
@@ -26,6 +44,12 @@ test("service worker shows one notification per push including malformed and foc
   Reflect.set(globalThis, "location", { origin: "https://relay.test" })
   Reflect.set(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(new URL(input instanceof Request ? input.url : input instanceof URL ? input.href : input, "https://relay.test"), init)
+    if (request.url.startsWith("https://relay.test/api/devices")) {
+      checks.push({ url: request.url, init })
+      if (ownershipStatus === 0) throw new DOMException("Timed out", "TimeoutError")
+      if (hideOnConfirmation) choice = "hidden"
+      return new Response(null, { status: ownershipStatus })
+    }
     calls.push(request)
     return new URL(request.url).pathname === "/api/push/key" ? Response.json({ publicKey: "BA" + "A".repeat(85) })
       : Response.json({ subscribed: renewalStatus === 200 }, { status: renewalStatus })
@@ -240,6 +264,67 @@ test("service worker shows one notification per push including malformed and foc
       newSubscription: { endpoint: "https://fcm.googleapis.com/send/replacement3",
         getKey: (name: string) => new Uint8Array(name === "p256dh" ? 65 : 16).buffer } })
     expect(shown.slice(beforeChange)).toEqual([paused, paused])
+    choice = "full"
+    const ownerChecks = checks.length
+    for (const deviceID of [undefined, "", "bad/id"]) {
+      await emit("push", { data: { json: () => ({ ...rustNotice, deviceID, title: "Earlier account" }) } })
+      expect(shown.at(-1)).toMatchObject({ title: "YCoding — update", options: { body: "Open YCoding to check your work." } })
+    }
+    expect(checks).toHaveLength(ownerChecks)
+    const denied = [200, 202, 301, 401, 403, 404, 500, 0]
+    for (const status of denied) {
+      ownershipStatus = status
+      await emit("push", { data: { json: () => ({ ...rustNotice, title: "Earlier account" }) } })
+      expect(shown.at(-1)).toMatchObject({ title: "YCoding", options: { body: "Open YCoding to view this update.", tag: rustTag } })
+    }
+    ownershipStatus = 204
+    await emit("push", { data: { json: () => ({ ...rustNotice, deviceID: "dev_2", title: "Our plan" }) } })
+    expect(String(shown.at(-1)?.options.body)).toContain("Our plan")
+    expect(checks.slice(ownerChecks).map(check => check.url)).toEqual([
+      ...denied.map(() => "https://relay.test/api/devices/dev_1/ownership"), "https://relay.test/api/devices/dev_2/ownership",
+    ])
+    for (const check of checks) {
+      expect(check.url).toMatch(/^https:\/\/relay\.test\/api\/devices\/dev_[12]\/ownership$/)
+      expect(check.init).toEqual({ method: "GET", cache: "no-store", credentials: "same-origin", redirect: "error", signal: expect.any(AbortSignal) })
+    }
+    hideOnConfirmation = true
+    await emit("push", { data: { json: () => ({ ...rustNotice, title: "Hidden while confirming" }) } })
+    expect(shown.at(-1)).toMatchObject({ title: "YCoding", options: { body: "Open YCoding to view this update." } })
+    hideOnConfirmation = false
+    const confirmedChecks = checks.length
+    expect(confirmedChecks).toBe(ownerChecks + denied.length + 2)
+    choice = "hidden"
+    await emit("activate", {})
+    expect(removed).toEqual(["ycoding-web-shell-v1"])
+    windowClients.length = 0
+    const hiddenAt = shown.length
+    for (const value of [
+      { ...rustNotice, title: "Private plan", need: "question", repeat: true },
+      { ...rustNotice, title: "Private plan", category: "agent-completed" },
+      { ...payload, title: "Private plan", need: "failed" },
+      { category: "machine-offline", deviceID: "dev_1", offlineAt: 12 },
+      { category: "approval-requested", deviceID: "dev_1", overflow: 7 },
+      quota,
+    ]) await emit("push", { data: { json: () => value } })
+    await emit("pushsubscriptionchange", {})
+    expect(shown.slice(hiddenAt)).toHaveLength(7)
+    for (const entry of shown.slice(hiddenAt)) {
+      expect(entry).toMatchObject({ title: "YCoding", options: { body: "Open YCoding to view this update." } })
+      expect(JSON.stringify(entry)).not.toContain("Private plan")
+    }
+    expect(shown[hiddenAt]?.options).toMatchObject({ renotify: true, tag: rustTag })
+    await emit("notificationclick", { notification: { data: shown[hiddenAt]?.options.data, close: () => undefined } })
+    expect(opened).toBe("/remote/session?session_id=ses_1&device_id=dev_1&notice_id=ntc_12")
+    for (const failed of [false, true]) {
+      choice = "invalid"
+      storageFailed = failed
+      await emit("push", { data: { json: () => ({ ...rustNotice, title: "Private plan" }) } })
+      expect(shown.at(-1)).toMatchObject({ title: "YCoding", options: { body: "Open YCoding to view this update." } })
+    }
+    expect(checks).toHaveLength(confirmedChecks)
+    expect(lookups.length).toBeGreaterThan(7)
+    for (const lookup of lookups) expect(lookup).toEqual(["/.ycoding/notification-content", { cacheName: "ycoding-notification-preferences" }])
+    expect(openedCaches.filter(key => key !== "ycoding-web-shell-v5")).toEqual([])
   } finally {
     for (const [key, value] of Object.entries(previous)) Reflect.set(globalThis, key, value)
   }

@@ -770,7 +770,7 @@ test("Passage captures real tab audio, preserves evidence, recovers failure and 
     await waitDOM(
       browser.cdp,
       session,
-      "document.querySelector('#capture-feedback').textContent.includes('Recording live')",
+      "document.querySelector('#passage').dataset.phase === 'live' && !document.querySelector('#stop').disabled && document.querySelector('#capture-feedback').textContent.includes('Tab playback is unchanged') && document.querySelector('#capture-indicator').textContent.includes('Waiting for audio')",
     )
     await browser.cdp.send("Target.closeTarget", { targetId: media.target })
     await waitDOM(
@@ -1002,7 +1002,7 @@ test.each(["failed", "denied", "pending"] as const)(
       await waitDOM(
         browser.cdp,
         session,
-        "document.querySelector('#capture-feedback').textContent.includes('Recording live')",
+        "document.querySelector('#passage').dataset.phase === 'live' && !document.querySelector('#stop').disabled && document.querySelector('#capture-feedback').textContent.includes('Tab playback is unchanged') && document.querySelector('#capture-indicator').textContent.includes('Waiting for audio')",
       )
       const stateRead = Promise.withResolvers<void>()
       const cdp = browser.cdp

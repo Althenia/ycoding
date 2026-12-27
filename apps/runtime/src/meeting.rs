@@ -8,9 +8,9 @@ use crate::{
 use std::sync::Arc;
 use ycoding_core::{
     meeting::participant::{
-        CaptureSource, Control, Coordinator, Error, Join, Overrides, Snapshot, Start, Summary,
-        capture_evidence_from_database, evidence_from_database, list_from_database,
-        rename_in_database,
+        CaptureChoice, CaptureSource, CaptureState, Control, Coordinator, Error, Join, Overrides,
+        Snapshot, Start, Summary, capture_evidence_from_database, evidence_from_database,
+        list_from_database, rename_in_database,
     },
     meeting::runtime::MeetingRuntime,
     meeting::store::{CaptureMeeting, MeetingDatabase},
@@ -287,20 +287,91 @@ fn wire(snapshot: Snapshot, include_channels: bool) -> Result<v5::MeetingSnapsho
         speaking: snapshot.speaking,
         source: snapshot.source.map(|s| text(s.as_str())),
         include_mic: snapshot.include_mic,
+        capture_state: snapshot.capture_state.map(|state| text(state.as_str())),
     })
+}
+
+fn capture_choice(
+    source: &Option<v5::LosslessString>,
+    microphone: Option<bool>,
+) -> Result<Option<CaptureChoice>, Failure> {
+    let Some(source) = optional(source)? else {
+        return if microphone.is_some() {
+            Err(Failure::Invalid(
+                "Select a capture source before including a microphone".into(),
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    Ok(Some(CaptureChoice {
+        source: CaptureSource::parse(&source)
+            .ok_or_else(|| Failure::Invalid("Unknown Meeting capture source".into()))?,
+        include_mic: microphone.unwrap_or(false),
+    }))
+}
+
+async fn capture_host(
+    invocation: &Invocation,
+    query: &v5::LocationQuery,
+) -> Result<Option<Arc<LocationMeeting>>, Failure> {
+    let services = invocation.location_async(query.location.as_ref()).await?;
+    let host = services
+        .production
+        .as_ref()
+        .and_then(|production| production.meeting.clone())
+        .ok_or_else(|| {
+            Failure::Unavailable("Meeting capture is unavailable for this Location".into())
+        })?;
+    if let Some(issue) = host.settings().await.setup_issue() {
+        return Err(Failure::Unavailable(issue));
+    }
+    Ok((!invocation.remote).then_some(host))
+}
+
+async fn capture_result(
+    coordinator: &Coordinator,
+    snapshot: Snapshot,
+    request: &str,
+    host: Option<Arc<LocationMeeting>>,
+) -> Result<v5::MeetingSnapshot, Failure> {
+    if let Some(host) = host
+        && snapshot.capture_state == Some(CaptureState::Pending)
+    {
+        coordinator
+            .runtime()
+            .present_capture(&snapshot.meeting_id, request, async |key| {
+                host.present_capture_page(key).await
+            })
+            .await;
+        let current = coordinator
+            .snapshot(Some(&snapshot.meeting_id))
+            .map_err(failed)?
+            .ok_or_else(|| Failure::Conflict("Meeting changed".into()))?;
+        return wire(current, false);
+    }
+    wire(snapshot, false)
 }
 
 async fn start(
     invocation: Invocation,
     request: v5::MeetingStartRequest,
 ) -> Result<v5::MeetingSnapshot, Failure> {
+    let capture = capture_choice(&request.capture_source, request.include_mic)?;
     let target = target_or_start(&invocation, &request.query).await?;
+    let host = if capture.is_some() {
+        capture_host(&invocation, &request.query).await?
+    } else {
+        None
+    };
+    let request_id = read(&request.request_id)?;
     let title = optional(&request.title)?.unwrap_or_else(|| "Meeting".into());
     let checked = session_create::session_title(title.as_str().into())?;
     let session_id = ids::session_id()
         .map_err(|_| Failure::Unavailable("Session ID generation failed".into()))?;
     let start = Start {
-        request_id: read(&request.request_id)?,
+        capture,
+        request_id: request_id.clone(),
         session_id: session_id.clone(),
         title,
         engineering_model: request
@@ -347,14 +418,12 @@ async fn start(
         convert::identifier(&result.data.id)
             .map_err(|_| Error::Unavailable("Invalid engineering Session identity"))
     };
-    wire(
-        target
-            .coordinator
-            .start(start, create)
-            .await
-            .map_err(failed)?,
-        false,
-    )
+    let snapshot = target
+        .coordinator
+        .start(start, create)
+        .await
+        .map_err(failed)?;
+    capture_result(&target.coordinator, snapshot, &request_id, host).await
 }
 
 fn capture_wire(meeting: CaptureMeeting) -> v5::MeetingSnapshot {
@@ -371,6 +440,7 @@ fn capture_wire(meeting: CaptureMeeting) -> v5::MeetingSnapshot {
         phase: text(meeting.phase.as_str()),
         mode: text(Mode::Listen.as_str()),
         muted: meeting.paused,
+        capture_state: meeting.capture_state.map(|state| text(state.as_str())),
         revision: meeting.revision,
         reason: reason.map(text),
         ..Default::default()
@@ -585,21 +655,40 @@ async fn apply(
     action: Control,
 ) -> Result<v5::MeetingSnapshot, Failure> {
     let target = target(&invocation, &query).await?;
-    wire(
-        target
-            .coordinator
-            .control(&read(&meeting)?, &read(&request)?, action)
-            .await
-            .map_err(failed)?,
-        false,
-    )
+    let id = read(&meeting)?;
+    let request = read(&request)?;
+    let sharing = matches!(action, Control::Capture(_))
+        || matches!(action, Control::Retry)
+            && target
+                .coordinator
+                .snapshot(Some(&id))
+                .map_err(failed)?
+                .is_some_and(|room| room.capture_state.is_some());
+    let host = if sharing {
+        capture_host(&invocation, &query).await?
+    } else {
+        None
+    };
+    let snapshot = target
+        .coordinator
+        .control(&id, &request, action)
+        .await
+        .map_err(failed)?;
+    capture_result(&target.coordinator, snapshot, &request, host).await
 }
 
 async fn control(
     invocation: Invocation,
     request: v5::MeetingControlRequest,
 ) -> Result<v5::MeetingSnapshot, Failure> {
-    let capture = match (read(&request.action)?.as_str(), request.mode.as_ref()) {
+    let name = read(&request.action)?;
+    let choice = capture_choice(&request.capture_source, request.include_mic)?;
+    if name != "capture" && choice.is_some() {
+        return Err(Failure::Invalid(
+            "A source and microphone apply only to capture".into(),
+        ));
+    }
+    let capture = match (name.as_str(), request.mode.as_ref()) {
         ("pause", None) => Some(CaptureAction::Pause(true)),
         ("resume", None) => Some(CaptureAction::Pause(false)),
         ("retry", None) => Some(CaptureAction::Retry),
@@ -616,7 +705,10 @@ async fn control(
     {
         return Ok(snapshot);
     }
-    let action = match (read(&request.action)?.as_str(), request.mode.as_ref()) {
+    let action = match (name.as_str(), request.mode.as_ref()) {
+        ("capture", None) => Control::Capture(
+            choice.ok_or_else(|| Failure::Invalid("Select a capture source".into()))?,
+        ),
         ("mute", None) => Control::Mute(true),
         ("unmute", None) => Control::Mute(false),
         ("pause", None) => Control::Pause,

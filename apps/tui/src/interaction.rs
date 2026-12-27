@@ -134,6 +134,10 @@ pub(crate) struct Outcome {
 }
 
 impl Job {
+    pub(crate) fn is_read(&self) -> bool {
+        self.call.operation == Op::Read.name()
+    }
+
     pub(crate) async fn perform(self, client: &Client) -> Outcome {
         let Call {
             operation,

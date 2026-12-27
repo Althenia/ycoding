@@ -190,8 +190,29 @@ pub(crate) fn sanitize_capabilities(mut caps: Capabilities) -> Capabilities {
     caps
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureState {
+    Pending,
+    Denied,
+    Unavailable,
+    Silent,
+    Flowing,
+    Paused,
+    Lost,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaptureChoice {
+    pub source: SourceKind,
+    pub include_mic: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Room {
+    pub capture_state: Option<CaptureState>,
     pub meeting_id: Option<String>,
     pub session_id: Option<String>,
     #[serde(default)]
@@ -222,7 +243,71 @@ impl Room {
     }
 
     pub fn capture(&self) -> bool {
-        self.meeting_id.is_some() && self.mode == "listen" && self.live_provider.is_none()
+        self.meeting_id.is_some()
+            && (self.capture_state.is_some()
+                || self.mode == "listen" && self.live_provider.is_none())
+    }
+
+    pub fn capture_choice(&self) -> Option<CaptureChoice> {
+        Some(CaptureChoice {
+            source: self.reported_source()?,
+            include_mic: self.include_mic?,
+        })
+    }
+
+    fn reported_source(&self) -> Option<SourceKind> {
+        SourceKind::ALL
+            .into_iter()
+            .find(|kind| Some(kind.wire()) == self.source.as_deref())
+    }
+
+    pub fn joinable(&self) -> bool {
+        self.phase == "ready" && (!self.capture() || self.offered())
+    }
+
+    pub fn offered(&self) -> bool {
+        self.phase == "ready"
+            && self.capture_choice().is_some()
+            && matches!(
+                self.capture_state,
+                Some(CaptureState::Pending | CaptureState::Denied | CaptureState::Unavailable)
+            )
+    }
+
+    pub fn permits(&self, action: Control) -> bool {
+        if self.phase == "leaving" || !(self.active() || self.capture() && self.phase == "ready") {
+            return false;
+        }
+        if let Control::Capture(choice) = action {
+            return self.offered()
+                || self.capture()
+                    && matches!(self.phase.as_str(), "listening" | "reconnecting")
+                    && self.capture_choice().is_some_and(|prior| prior != choice);
+        }
+        if self.capture() {
+            return match action {
+                Control::Retry => {
+                    self.disconnected()
+                        || self.offered()
+                            && matches!(
+                                self.capture_state,
+                                Some(CaptureState::Denied | CaptureState::Unavailable)
+                            )
+                }
+                Control::Pause | Control::Resume => {
+                    !self.disconnected()
+                        && (self.phase == "listening"
+                            || self.phase == "ready" && self.capture_state.is_none())
+                        && self.paused() == (action == Control::Resume)
+                }
+                _ => false,
+            };
+        }
+        match action {
+            Control::Pause | Control::Mute(false) => !self.paused(),
+            Control::Resume => self.paused(),
+            _ => true,
+        }
     }
 
     pub fn active(&self) -> bool {
@@ -233,6 +318,9 @@ impl Room {
     }
 
     pub fn paused(&self) -> bool {
+        if let Some(state) = self.capture_state {
+            return state == CaptureState::Paused;
+        }
         self.reason
             .as_deref()
             .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("paused"))
@@ -241,6 +329,9 @@ impl Room {
     pub fn disconnected(&self) -> bool {
         if self.phase == "reconnecting" {
             return true;
+        }
+        if let Some(state) = self.capture_state {
+            return state == CaptureState::Lost;
         }
         let reason = self
             .reason
@@ -264,6 +355,9 @@ impl Room {
         if self.phase != "listening" || self.paused() || self.disconnected() {
             return None;
         }
+        if self.capture() && self.capture_state != Some(CaptureState::Flowing) {
+            return None;
+        }
         self.partial_transcript
             .as_deref()
             .filter(|text| !text.trim().is_empty())
@@ -272,6 +366,9 @@ impl Room {
     pub fn has_audio(&self, notes: Option<&Notes>, before_gap: Option<&str>) -> bool {
         if self.phase != "listening" || self.paused() || self.disconnected() {
             return false;
+        }
+        if self.capture() {
+            return self.capture_state == Some(CaptureState::Flowing) && !self.muted;
         }
         self.live_partial(notes).is_some()
             || notes
@@ -290,9 +387,8 @@ impl Room {
     }
 
     pub fn capture_label(&self) -> String {
-        let source = SourceKind::ALL
-            .into_iter()
-            .find(|source| Some(source.wire()) == self.source.as_deref())
+        let source = self
+            .reported_source()
             .map_or("Source not reported", SourceKind::label);
         let mic = match self.include_mic {
             Some(true) => "Mic on",
@@ -303,7 +399,8 @@ impl Room {
     }
 
     pub fn can_speak(&self) -> bool {
-        self.phase == "listening"
+        !self.capture()
+            && self.phase == "listening"
             && self.speaking_enabled
             && !self.muted
             && !self.paused()
@@ -656,6 +753,7 @@ pub struct Setup {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Control {
+    Capture(CaptureChoice),
     Mute(bool),
     Pause,
     Resume,
@@ -668,6 +766,7 @@ pub enum Control {
 impl Control {
     fn wire(self) -> &'static str {
         match self {
+            Self::Capture(_) => "capture",
             Self::Mute(true) => "mute",
             Self::Mute(false) => "unmute",
             Self::Pause => "pause",
@@ -729,6 +828,7 @@ pub enum Command {
         title: String,
     },
     Start(Box<Setup>, Option<Join>),
+    StartCapture(CaptureChoice),
     SwitchAgent(String),
     Join(Join),
     Control(Control),
@@ -741,6 +841,33 @@ pub enum Command {
 }
 
 impl Command {
+    pub fn from_home(
+        link: &str,
+        prefs: &Preferences,
+        mode: Mode,
+        speaking: bool,
+    ) -> Result<Self, &'static str> {
+        let link = link.trim();
+        if link.is_empty() {
+            return Ok(Self::StartCapture(CaptureChoice {
+                source: prefs.source,
+                include_mic: prefs.include_mic,
+            }));
+        }
+        let url = meet_url(link)
+            .ok_or("Enter a valid Google Meet link (meet.google.com/xxx-xxxx-xxx) or code.")?;
+        Ok(Self::Start(
+            Box::default(),
+            Some(Join {
+                url,
+                speaking,
+                mode,
+                source: Some(prefs.source),
+                include_mic: Some(prefs.include_mic),
+            }),
+        ))
+    }
+
     pub fn history(&self) -> bool {
         matches!(
             self,
@@ -821,14 +948,17 @@ impl View {
             && self.room.as_ref().is_some_and(Room::can_speak)
     }
 
+    pub fn has_evidence(&self) -> bool {
+        self.notes
+            .as_ref()
+            .is_some_and(|notes| !notes.segments.is_empty() || notes.has_recap_content())
+    }
+
     pub fn can_join(&self) -> bool {
         self.capabilities
             .as_ref()
             .is_some_and(|c| c.enabled && c.configured)
-            && self
-                .room
-                .as_ref()
-                .is_some_and(|r| r.phase == "ready" && !r.capture())
+            && self.room.as_ref().is_some_and(Room::joinable)
             && self.session().is_some()
     }
 
@@ -865,7 +995,10 @@ impl View {
                     r.command,
                     Command::Load | Command::Reload | Command::ListRecent(_)
                 )
-                || self.room.as_ref().is_some_and(Room::active)
+                || self
+                    .room
+                    .as_ref()
+                    .is_some_and(|room| room.active() || room.offered())
             {
                 return false;
             }
@@ -888,6 +1021,13 @@ impl View {
                     && !title.trim().is_empty()
                     && title.trim().encode_utf16().count() <= 256
             }
+            Command::StartCapture(_) => {
+                self.room.as_ref().is_none_or(Room::terminal)
+                    && self
+                        .capabilities
+                        .as_ref()
+                        .is_some_and(Capabilities::meeting_ready)
+            }
             Command::Start(s, join) => {
                 self.room.as_ref().is_none_or(Room::terminal)
                     && self.capabilities.as_ref().is_some_and(|caps| {
@@ -906,23 +1046,9 @@ impl View {
             }
             Command::SwitchAgent(agent) => self.pending_agent.as_ref() == Some(agent),
             Command::Join(join) => meet_url(&join.url).is_some() && self.can_join(),
-            Command::Control(action) => self.room.as_ref().is_some_and(|room| {
-                (room.active() || (room.capture() && room.phase == "ready"))
-                    && room.phase != "leaving"
-                    && (!room.capture()
-                        || match room.phase.as_str() {
-                            "reconnecting" => matches!(action, Control::Retry),
-                            "ready" | "listening" => {
-                                matches!(action, Control::Pause | Control::Resume)
-                            }
-                            _ => false,
-                        })
-                    && match action {
-                        Control::Pause | Control::Mute(false) => !room.paused(),
-                        Control::Resume => room.paused(),
-                        _ => true,
-                    }
-            }),
+            Command::Control(action) => {
+                self.room.as_ref().is_some_and(|room| room.permits(*action))
+            }
             Command::Prompt { text, .. } => {
                 let trimmed = text.trim();
                 !trimmed.is_empty()
@@ -947,8 +1073,10 @@ impl View {
         if self.busy {
             self.epoch = self.epoch.wrapping_add(1);
             self.notice = None;
-            if let Command::Start(setup, _) = &r.command {
-                self.pending_agent.clone_from(&setup.agent);
+            match &r.command {
+                Command::Start(setup, _) => self.pending_agent.clone_from(&setup.agent),
+                Command::StartCapture(_) => self.pending_agent = None,
+                _ => {}
             }
         }
         self.reading = !self.busy;
@@ -1049,6 +1177,8 @@ impl View {
         if !reply.write
             && self.room.as_ref().is_some_and(|prior| {
                 prior.can_speak() && (!room.can_speak() || prior.mode != room.mode)
+                    || prior.capture_state != room.capture_state
+                    || prior.capture() && prior.capture_choice() != room.capture_choice()
             })
         {
             self.epoch = self.epoch.wrapping_add(1);
@@ -1319,7 +1449,10 @@ pub(crate) async fn execute(
             .epoch
             .wrapping_add(u64::from(request.command.writes())),
         write: request.command.writes(),
-        started: matches!(request.command, Command::Start(..)),
+        started: matches!(
+            request.command,
+            Command::Start(..) | Command::StartCapture(_)
+        ),
         reloaded: matches!(request.command, Command::Reload),
         history_only: request.command.history(),
         join: None,
@@ -1499,11 +1632,31 @@ async fn perform(
         body["request_id"] = json!(id);
     }
     let matching = lease.client.has_matching_contract();
+    let offer = match &request.command {
+        Command::StartCapture(choice) | Command::Control(Control::Capture(choice)) => Some(*choice),
+        _ => None,
+    };
+    if !matching
+        && (offer.is_some()
+            || matches!(request.command, Command::Control(Control::Retry))
+                && prior
+                    .as_ref()
+                    .is_some_and(|room| room.capture() && room.capture_choice().is_some()))
+    {
+        return Err(WorkspaceError::NotSent(
+            "Update the runtime before requesting local audio sharing.",
+        ));
+    }
+    if let Some(choice) = offer {
+        body["capture_source"] = json!(choice.source.wire());
+        body["include_mic"] = json!(choice.include_mic);
+    }
     let name = match &request.command {
         Command::Load | Command::Reload | Command::Refresh => {
             body = transcript_body(body, matching);
             "meeting.snapshot"
         }
+        Command::StartCapture(_) => "meeting.start",
         Command::Start(setup, join) => {
             reply.join.clone_from(join);
             switch = setup.agent.as_ref();
@@ -1572,6 +1725,18 @@ async fn perform(
     } else {
         decode(workspace.read(&lease, name, scope.clone(), body).await?)?
     };
+    let requested = match request.command {
+        Command::Control(Control::Retry) => prior
+            .as_ref()
+            .filter(|previous| previous.capture())
+            .and_then(Room::capture_choice),
+        _ => offer,
+    };
+    if requested.is_some_and(|choice| room.capture_choice() != Some(choice) || !room.offered()) {
+        return Err(WorkspaceError::NotConfirmed(
+            "The runtime did not confirm the requested audio source.",
+        ));
+    }
     if reply.reloaded
         && let Some(previous) = prior.filter(|previous| {
             previous.capture()
@@ -1581,6 +1746,7 @@ async fn perform(
     {
         room = previous;
         room.phase = "left".into();
+        room.capture_state = None;
         room.muted = false;
         room.reason = None;
     }
@@ -2135,6 +2301,513 @@ mod tests {
         assert_eq!(attempts.identify(&req(&view, speak.command)).unwrap(), id);
         assert_eq!(client.calls().len(), 3);
         assert!(view.notice.unwrap().contains("Not confirmed"));
+    }
+
+    fn capture_response(phase: &str, state: &str, source: &str, mic: bool, revision: u64) -> Value {
+        let mut room = response(phase, revision);
+        room["live_provider"] = json!("google");
+        room["speaking_enabled"] = json!(false);
+        room["source"] = json!(source);
+        room["include_mic"] = json!(mic);
+        room["capture_state"] = json!(state);
+        room
+    }
+
+    #[compio::test]
+    async fn meeting_home_blank_link_requests_only_the_selected_host_source_once() {
+        for (link, source, wire, mic) in [
+            ("", SourceKind::MeetTab, "meet-tab", false),
+            ("   ", SourceKind::SystemAudio, "system-audio", true),
+        ] {
+            let mut client = Script::new(move |request| {
+                Box::pin(async move {
+                    assert_eq!(
+                        operation(&request).diagnostic_name.as_str(),
+                        "meeting.start"
+                    );
+                    assert_eq!(request.scope.target, Some(location_scope(DIR)));
+                    assert_request_data(
+                        &request,
+                        json!({"query":{"location":{"directory":DIR}},"request_id":"offer","capture_source":wire,"include_mic":mic}),
+                    );
+                    Ok(success(
+                        request,
+                        capture_response("ready", "pending", wire, mic, 1),
+                    ))
+                })
+            });
+            Arc::get_mut(&mut client).unwrap().matching_contract = true;
+            let workspace = Workspace::default();
+            workspace.connect(5, client.clone()).unwrap();
+            let mut view = state();
+            view.capabilities.as_mut().unwrap().configured = true;
+            let mut prefs = Preferences {
+                source,
+                ..Default::default()
+            };
+            assert!(!prefs.include_mic);
+            prefs.include_mic = mic;
+            let start = req(
+                &view,
+                Command::from_home(link, &prefs, Mode::Active, true).unwrap(),
+            );
+            assert!(view.begin(&start));
+            assert!(!view.begin(&start));
+            let reply = execute(&workspace, start.clone(), None, Some("offer".into())).await;
+            assert!(view.settle(reply).unwrap().join.is_none());
+            let room = view.room.as_ref().unwrap();
+            assert!(room.capture());
+            assert_eq!(room.phase, "ready");
+            assert_eq!(room.source.as_deref(), Some(wire));
+            assert_eq!(room.include_mic, Some(mic));
+            assert!(!room.has_audio(None, None));
+            assert!(view.can_join());
+            assert!(!view.begin(&req(&view, start.command)));
+            assert!(!view.begin(&req(&view, Command::Control(Control::Retry))));
+            assert!(view.clone().begin(&req(&view, Command::Join(join()))));
+            assert!(view.begin(&req(&view, Command::Leave)));
+            assert_eq!(client.calls().len(), 1);
+        }
+    }
+
+    #[compio::test]
+    async fn meeting_capture_reoffer_switch_and_retry_reuse_the_id_and_require_fresh_consent() {
+        let mut client = Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    operation(&request).diagnostic_name.as_str(),
+                    "meeting.control"
+                );
+                assert_eq!(request.scope.target, Some(location_scope(DIR)));
+                let input = request_data(&request);
+                let Domain::Text(id) = get(&input, "request_id") else {
+                    panic!("request identity missing")
+                };
+                let id = String::from_utf16(id).unwrap();
+                let mut expected = json!({"query":{"location":{"directory":DIR}},"meeting_id":"test-meeting","request_id":id});
+                let (source, mic) = match id.as_str() {
+                    "switch" => ("system-audio", true),
+                    "reoffer" | "retry" => ("meet-tab", false),
+                    _ => panic!("unexpected capture request"),
+                };
+                if id == "retry" {
+                    expected["action"] = json!("retry");
+                } else {
+                    expected["action"] = json!("capture");
+                    expected["capture_source"] = json!(source);
+                    expected["include_mic"] = json!(mic);
+                }
+                assert_request_data(&request, expected);
+                Ok(success(
+                    request,
+                    capture_response("ready", "pending", source, mic, 10),
+                ))
+            })
+        });
+        Arc::get_mut(&mut client).unwrap().matching_contract = true;
+        let workspace = Workspace::default();
+        workspace.connect(5, client.clone()).unwrap();
+        let change = Control::Capture(CaptureChoice {
+            source: SourceKind::SystemAudio,
+            include_mic: true,
+        });
+        let same = Control::Capture(CaptureChoice {
+            source: SourceKind::MeetTab,
+            include_mic: false,
+        });
+        for (phase, old, op, id) in [
+            ("listening", "flowing", change, "switch"),
+            ("ready", "denied", Control::Retry, "retry"),
+            ("ready", "unavailable", Control::Retry, "retry"),
+            ("ready", "pending", same, "reoffer"),
+            ("reconnecting", "lost", Control::Retry, "retry"),
+        ] {
+            let mut view = state();
+            view.capabilities.as_mut().unwrap().configured = true;
+            view.room = Some(decode(capture_response(phase, old, "meet-tab", false, 8)).unwrap());
+            let before = req(&view, Command::Control(op));
+            assert!(view.begin(&before));
+            assert!(!view.begin(&before));
+            let reply = execute(
+                &workspace,
+                before.clone(),
+                view.room.clone(),
+                Some(id.into()),
+            )
+            .await;
+            assert!(view.settle(reply).unwrap().join.is_none());
+            assert_eq!(view.id(), Some("test-meeting"));
+            assert_eq!(view.session(), Some(SESSION));
+            assert_eq!(view.room.as_ref().unwrap().phase, "ready");
+            assert!(!view.begin(&before));
+            assert!(!view.begin(&req(&view, Command::Control(Control::Retry))));
+        }
+        assert_eq!(client.calls().len(), 5);
+    }
+
+    #[compio::test]
+    async fn meeting_join_supersedes_only_a_ready_capture_offer_with_one_request() {
+        let mut client = Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name.as_str(), "meeting.join");
+                assert_request_data(
+                    &request,
+                    json!({"query":{"location":{"directory":DIR}}, "request_id":"join", "meeting_id":"test-meeting", "meet":MEET, "mode":"when-addressed", "speaking_enabled":false,"source":"meet-tab","include_mic":false}),
+                );
+                Ok(success(request, response("waiting", 11)))
+            })
+        });
+        Arc::get_mut(&mut client).unwrap().matching_contract = true;
+        let workspace = Workspace::default();
+        workspace.connect(5, client.clone()).unwrap();
+        for state_name in ["pending", "denied", "unavailable"] {
+            let mut view = state();
+            view.capabilities.as_mut().unwrap().configured = true;
+            view.room =
+                Some(decode(capture_response("ready", state_name, "meet-tab", false, 9)).unwrap());
+            let command = Command::Join(Join {
+                source: Some(SourceKind::MeetTab),
+                include_mic: Some(false),
+                ..join()
+            });
+            let request = req(&view, command);
+            assert!(view.begin(&request));
+            assert!(!view.begin(&request));
+            let reply = execute(
+                &workspace,
+                request.clone(),
+                view.room.clone(),
+                Some("join".into()),
+            )
+            .await;
+            assert!(view.settle(reply).unwrap().join.is_none());
+            assert_eq!(view.id(), Some("test-meeting"));
+            assert_eq!(view.session(), Some(SESSION));
+            assert!(!view.room.as_ref().unwrap().capture());
+            assert!(!view.begin(&request));
+        }
+        assert_eq!(client.calls().len(), 3);
+        for (phase, state_name) in [
+            ("listening", "silent"),
+            ("listening", "paused"),
+            ("listening", "flowing"),
+            ("reconnecting", "lost"),
+        ] {
+            let mut view = state();
+            view.capabilities.as_mut().unwrap().configured = true;
+            view.room =
+                Some(decode(capture_response(phase, state_name, "meet-tab", false, 9)).unwrap());
+            assert!(!view.can_join());
+            assert!(!view.begin(&req(&view, Command::Join(join()))));
+        }
+    }
+
+    #[compio::test]
+    async fn meeting_local_selection_finds_a_remote_offer_and_only_reoffers_on_request() {
+        let mut client = Script::new(|request| {
+            Box::pin(async move {
+                let offer = || capture_response("ready", "pending", "meet-tab", false, 12);
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "project.inventory" => {
+                        json!({"data":{"data":[{"projectID":"prj_example","projectWorktree":DIR,"directory":DIR,"sessions":0,"timeActive":0,"available":true}],"cursor":{}}})
+                    }
+                    "meeting.capabilities" => {
+                        json!({"enabled":true,"configured":true,"providers":["google"]})
+                    }
+                    "meeting.snapshot" => {
+                        assert_request_data(
+                            &request,
+                            json!({"query":{"location":{"directory":DIR}},"include_transcript_channels":true}),
+                        );
+                        offer()
+                    }
+                    "meeting.intelligence" => {
+                        assert_request_data(
+                            &request,
+                            json!({"query":{"location":{"directory":DIR}},"meeting_id":"test-meeting","include_transcript_channels":true}),
+                        );
+                        json!({"meeting_id":"test-meeting","segments":[{"id":"old","text":"Prior speech","source":"remote"}],"proposals":[],"findings":[]})
+                    }
+                    "meeting.control" => {
+                        assert_request_data(
+                            &request,
+                            json!({"query":{"location":{"directory":DIR}},"meeting_id":"test-meeting","request_id":"open","action":"capture","capture_source":"meet-tab","include_mic":false}),
+                        );
+                        offer()
+                    }
+                    name => panic!("unexpected {name}"),
+                };
+                Ok(success(request, data))
+            })
+        });
+        Arc::get_mut(&mut client).unwrap().matching_contract = true;
+        let workspace = Workspace::default();
+        workspace.connect(5, client.clone()).unwrap();
+        let mut view = state();
+        let local = req(&view, Command::Load);
+        assert!(view.begin(&local));
+        let reply = execute(&workspace, local, None, None).await;
+        assert_eq!(
+            view.settle(reply).unwrap().session.as_deref(),
+            Some(SESSION)
+        );
+        assert!(view.has_evidence());
+        let room = view.room.as_ref().unwrap();
+        assert!(room.offered());
+        assert!(!room.has_audio(view.notes.as_deref(), None));
+        assert!(
+            !client
+                .calls()
+                .iter()
+                .any(|call| operation(call).diagnostic_name == "meeting.control")
+        );
+        let open = req(
+            &view,
+            Command::Control(Control::Capture(room.capture_choice().unwrap())),
+        );
+        assert!(view.begin(&open));
+        assert!(!view.begin(&open));
+        let reply = execute(&workspace, open, view.room.clone(), Some("open".into())).await;
+        assert!(view.settle(reply).unwrap().join.is_none());
+        assert_eq!(view.id(), Some("test-meeting"));
+        assert_eq!(view.session(), Some(SESSION));
+        assert!(view.has_evidence());
+        assert_eq!(
+            client
+                .calls()
+                .iter()
+                .filter(|call| operation(call).diagnostic_name == "meeting.control")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn meeting_tool_capture_keeps_private_start_and_never_offers_a_participant_or_source() {
+        for (phase, status, control, flowing) in [
+            ("ready", None, Control::Pause, false),
+            (
+                "listening",
+                Some(CaptureState::Silent),
+                Control::Pause,
+                false,
+            ),
+            (
+                "listening",
+                Some(CaptureState::Flowing),
+                Control::Pause,
+                true,
+            ),
+            (
+                "listening",
+                Some(CaptureState::Paused),
+                Control::Resume,
+                false,
+            ),
+            (
+                "reconnecting",
+                Some(CaptureState::Lost),
+                Control::Retry,
+                false,
+            ),
+        ] {
+            let mut view = state();
+            view.capabilities.as_mut().unwrap().configured = true;
+            let room = Room {
+                meeting_id: Some("tool-meeting".into()),
+                session_id: Some(SESSION.into()),
+                mode: "listen".into(),
+                phase: phase.into(),
+                capture_state: status,
+                ..Default::default()
+            };
+            assert_eq!(room.has_audio(None, None), flowing);
+            assert!(!room.offered());
+            assert!(!room.can_speak());
+            assert!(room.capture_choice().is_none());
+            view.room = Some(room);
+            for command in [
+                Command::Join(join()),
+                Command::Control(Control::Speaking(true)),
+                Command::Control(Control::Capture(CaptureChoice {
+                    source: SourceKind::MeetTab,
+                    include_mic: false,
+                })),
+            ] {
+                assert!(!view.begin(&req(&view, command)));
+            }
+            assert!(view.clone().begin(&req(&view, Command::Control(control))));
+            assert!(view.begin(&req(&view, Command::Leave)));
+        }
+    }
+
+    #[compio::test]
+    async fn meeting_capture_switch_rejects_the_wrong_source_and_old_audio_in_flight() {
+        let mut client = Script::new(|request| {
+            Box::pin(async move {
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "meeting.snapshot" => {
+                        capture_response("listening", "flowing", "meet-tab", false, 7)
+                    }
+                    "meeting.intelligence" => {
+                        json!({"meeting_id":"test-meeting","segments":[],"proposals":[],"findings":[]})
+                    }
+                    "meeting.control" => capture_response("ready", "pending", "meet-tab", false, 8),
+                    name => panic!("unexpected {name}"),
+                };
+                Ok(success(request, data))
+            })
+        });
+        Arc::get_mut(&mut client).unwrap().matching_contract = true;
+        let workspace = Workspace::default();
+        workspace.connect(5, client.clone()).unwrap();
+        let mut view = state();
+        view.capabilities.as_mut().unwrap().configured = true;
+        view.room = Some(
+            decode(capture_response(
+                "listening",
+                "silent",
+                "meet-tab",
+                false,
+                6,
+            ))
+            .unwrap(),
+        );
+        let read = req(&view, Command::Refresh);
+        assert!(view.begin(&read));
+        let stale = execute(&workspace, read, view.room.clone(), None).await;
+        let change = req(
+            &view,
+            Command::Control(Control::Capture(CaptureChoice {
+                source: SourceKind::SystemAudio,
+                include_mic: false,
+            })),
+        );
+        assert!(view.begin(&change));
+        let switch = execute(&workspace, change, view.room.clone(), Some("switch".into())).await;
+        assert!(view.settle(switch).is_none());
+        assert!(view.settle(stale).is_none());
+        assert!(view.notice.as_deref().unwrap().contains("did not confirm"));
+        assert!(!view.room.as_ref().unwrap().has_audio(None, None));
+        assert_eq!(client.calls().len(), 3);
+    }
+
+    #[compio::test]
+    async fn meeting_capture_never_falls_back_to_a_participant_on_an_older_connection() {
+        let client =
+            Script::new(|_| panic!("a peer without capture support must not receive an offer"));
+        let workspace = Workspace::default();
+        workspace.connect(5, client.clone()).unwrap();
+        let mut view = state();
+        view.capabilities.as_mut().unwrap().configured = true;
+        let start = req(
+            &view,
+            Command::from_home("", &Preferences::default(), Mode::default(), false).unwrap(),
+        );
+        assert!(view.begin(&start));
+        let reply = execute(&workspace, start, None, Some("old".into())).await;
+        assert!(view.settle(reply).is_none());
+        assert!(view.id().is_none());
+        assert!(
+            view.notice
+                .as_deref()
+                .unwrap()
+                .contains("Update the runtime")
+        );
+        assert!(client.calls().is_empty());
+    }
+
+    #[test]
+    fn meeting_capture_requires_fresh_flow_not_old_words_a_link_or_an_open_track() {
+        let notes = Notes {
+            meeting_id: "test-meeting".into(),
+            segments: vec![Segment {
+                id: "old".into(),
+                source: Some("system".into()),
+                text: "Prior speech".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (phase, reported) in [
+            ("ready", "pending"),
+            ("ready", "denied"),
+            ("ready", "unavailable"),
+            ("listening", "silent"),
+            ("listening", "paused"),
+            ("reconnecting", "lost"),
+            ("ready", "flowing"),
+            ("listening", "future"),
+        ] {
+            let mut room: Room =
+                decode(capture_response(phase, reported, "meet-tab", false, 9)).unwrap();
+            room.partial_transcript = Some("from an earlier track".into());
+            assert!(!room.has_audio(Some(&notes), None), "{phase}/{reported}");
+        }
+        let mut room: Room = decode(capture_response(
+            "listening",
+            "flowing",
+            "meet-tab",
+            false,
+            10,
+        ))
+        .unwrap();
+        assert!(room.has_audio(None, None));
+        room.capture_state = None;
+        room.live_provider = None;
+        room.mode = "listen".into();
+        assert!(!room.has_audio(Some(&notes), None));
+        room.phase = "left".into();
+        assert!(!room.has_audio(Some(&notes), None));
+    }
+
+    #[test]
+    fn meeting_capture_switch_cannot_target_a_participant_an_ended_room_or_a_stale_session() {
+        let mut view = state();
+        let change = Command::Control(Control::Capture(CaptureChoice {
+            source: SourceKind::MeetTab,
+            include_mic: false,
+        }));
+        view.room = Some(decode(response("listening", 1)).unwrap());
+        assert!(!view.begin(&req(&view, change.clone())));
+        view.room = Some(
+            decode(capture_response(
+                "listening",
+                "flowing",
+                "system-audio",
+                false,
+                2,
+            ))
+            .unwrap(),
+        );
+        let mut old = req(&view, change.clone());
+        old.id = Some("another-room".into());
+        assert!(!view.begin(&old));
+        let mut old = req(&view, change.clone());
+        old.revision = 4;
+        assert!(!view.begin(&old));
+        view.room.as_mut().unwrap().phase = "left".into();
+        assert!(!view.begin(&req(&view, change)));
+    }
+
+    #[test]
+    fn meeting_home_refuses_an_invalid_link_and_preserves_explicit_join_options() {
+        let prefs = Preferences {
+            source: SourceKind::MeetTab,
+            include_mic: true,
+            ..Default::default()
+        };
+        assert!(Command::from_home("not-a-meeting", &prefs, Mode::Active, true).is_err());
+        let Command::Start(_, Some(join)) =
+            Command::from_home(" abc-defg-hij ", &prefs, Mode::Active, true).unwrap()
+        else {
+            panic!("a valid link must request admission");
+        };
+        assert_eq!(join.url, MEET);
+        assert_eq!(join.source, Some(SourceKind::MeetTab));
+        assert_eq!(join.include_mic, Some(true));
+        assert!(join.speaking);
+        assert_eq!(join.mode, Mode::Active);
     }
 
     #[compio::test]

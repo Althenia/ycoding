@@ -239,10 +239,7 @@ function ShellOutputSection(props: {
 }): JSX.Element {
   const remote = useRemote()
   createEffect(() => {
-    const state = props.output?.status ?? props.status
-    const live = state === "running"
-    const more = props.output !== undefined && props.output.cursor < props.output.size
-    if ((!live && !more) || props.fetch?.state === "loading" || props.fetch?.state === "error") return
+    if ((props.output?.status ?? props.status) !== "running" || (props.fetch && props.fetch.state !== "idle")) return
     if (props.output === undefined) void remote.store.loadShellOutputPage(props.shellID)
     const interval = setInterval(() => void remote.store.loadShellOutputPage(props.shellID), 1_000)
     onCleanup(() => clearInterval(interval))

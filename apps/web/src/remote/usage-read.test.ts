@@ -26,7 +26,17 @@ test("forecast decoder preserves native-unit evidence and rejects invented numer
   const value = { asOf: 600_000, localScope: "backend", localRates: [], quotas: [quota] }
   expect(readUsageForecast(value)?.quotas?.[0]?.ratePerHour).toBeUndefined()
   expect(readUsageForecast({ ...value, quotas: [{ ...quota, ratePerHour: NaN }] })).toBeUndefined()
+  expect(readUsageForecast({ ...value, quotas: [{ ...quota, ratePerHour: -1 }] })).toBeUndefined()
   expect(readUsageForecast({ ...value, quotas: [{ ...quota, unit: "invented" }] })).toBeUndefined()
+})
+
+test("a signed task credit preserves its measured input and rejects inconsistent totals", () => {
+  const task = accountedTask("ses_child", -0.5, -0.25)
+  const answer = { tasks: [task], total: task.total, history: "retained" as const }
+  expect(readTaskCosts(answer)).toEqual(answer)
+  expect(readUsageCost({ ...task.total.cost, known: -1 })).toBeUndefined()
+  expect(readUsageCost({ ...task.total.cost, total: -Infinity, known: -Infinity })).toBeUndefined()
+  expect(readUsageCost({ ...task.total.cost, pricedRequests: -1 })).toBeUndefined()
 })
 
 test("an absent forecast section stays absent while an empty one stays empty", () => {
@@ -48,7 +58,9 @@ test("a Session usage report total keeps its cost coverage and rejects descendan
   expect(readSessionUsage({ data: report({ total: { ...total, cost: undefined, costProvenance: undefined, costCoverage: { pricedRequests: 0, unpricedRequests: 2 } } }) })).toEqual({ costCoverage: { pricedRequests: 0, unpricedRequests: 2 }, tokens: 3, logical: 2 })
   expect(readSessionUsage({ data: report({ total: { ...total, costCoverage: undefined } }) })).toEqual({ cost: 0.14, tokens: 3, logical: 2 })
   expect(readSessionUsage({ data: report({ scope: "subtree" }) })).toBeUndefined()
-  expect(readSessionUsage({ data: report({ total: { ...total, cost: -1 } }) })).toBeUndefined()
+  expect(readSessionUsage({ data: report({ total: { ...total, cost: -1, tokens: { ...tokens, input: -0.25 } } }) })).toEqual({ cost: -1, costCoverage: total.costCoverage, tokens: 1.75, logical: 2 })
+  expect(readSessionUsage({ data: report({ total: { ...total, cost: "-1" } }) })).toBeUndefined()
+  expect(readSessionUsage({ data: report({ total: { ...total, cost: -1, costProvenance: undefined } }) })).toBeUndefined()
   expect(readSessionUsage({ data: report({ total: { ...total, costCoverage: { pricedRequests: 1.5, unpricedRequests: 0 } } }) })).toBeUndefined()
   expect(readSessionUsage({ data: {} })).toBeUndefined()
 })
@@ -74,7 +86,7 @@ test("readSessionUsageResult classifies decode failures with safe typed codes an
     expect(missing.failure.code).toBe("missing_data")
     expect(missing.failure.message).not.toContain("sk-must-not-leak")
   }
-  const badCost = readSessionUsageResult({ data: report({ total: { ...total, cost: -1 } }) })
+  const badCost = readSessionUsageResult({ data: report({ total: { ...total, cost: -Infinity } }) })
   expect(badCost.status).toBe("invalid")
   if (badCost.status === "invalid") {
     expect(badCost.failure.code).toBe("invalid_metrics")

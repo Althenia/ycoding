@@ -1357,6 +1357,9 @@ describe("remote shell layout", () => {
       [...(row?.querySelectorAll('.transcript-shell-output button') ?? [])].find(button => button.textContent?.trim() === ${JSON.stringify(label)})?.click();
     })()`)
     try {
+      const reads = () => page.evaluate(`window.requestLog.filter(entry => entry.operation === 'shell.output' && (entry.input.id === 'sh_paged' || entry.input.id === 'sh_error')).map(entry => entry.input.id)`, decodeArray(decodeString))
+      await Bun.sleep(1_250)
+      expect(await reads(), "completed commands do not fetch hidden pages on the next live poll").toEqual([])
       expect((await paged())?.buttons).toContain("Show more")
       await click("Show more")
       expect((await paged())?.output).toContain("line 30: compiled module 29.ts")
@@ -1372,6 +1375,7 @@ describe("remote shell layout", () => {
       for (let attempt = 0; attempt < 30 && !(await paged())?.output?.includes("final line"); attempt++) await Bun.sleep(50)
       expect((await paged())?.output).toContain("final line")
       expect((await paged())?.buttons).not.toContain("Load more output")
+      expect(await reads()).toEqual(["sh_paged", "sh_paged"])
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     } finally {
       await page.close()

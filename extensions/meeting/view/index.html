@@ -31,7 +31,7 @@
       <div id="connection" class="connection" role="status" aria-live="polite">Connecting to the local runtime…</div>
       <section id="ownership" class="ownership" hidden aria-label="Recording lifetime">
         <div>
-          <strong>REC · Keep this tab open</strong>
+          <strong id="capture-indicator">REC · Keep this tab open</strong>
           <p class="hint">Closing or reloading stops recording.</p>
         </div>
         <div class="recording-actions">
@@ -62,6 +62,7 @@
               </button>
             </form>
             <div class="actions">
+              <button id="decline-capture" type="button" hidden>Decline sharing</button>
               <button id="tab-only" type="button" hidden>Use tab audio only · fresh Start</button
               ><button id="tab-instead" type="button" hidden>Share a tab instead</button
               ><button id="settings-help" type="button">Microphone site settings help</button>

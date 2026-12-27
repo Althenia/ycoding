@@ -49,7 +49,9 @@ async fn startup_reports_readiness_and_recovery_durations_at_info() {
     for stage in [
         "launch_admission",
         "store_prepare",
+        "launch_inputs",
         "store_open",
+        "global_configuration",
         "model_catalog",
         "interrupted_steps",
         "shell_ledger",
@@ -113,6 +115,81 @@ async fn ready_runtime_serves_session_inventory_before_optional_maintenance() {
             .take(ready)
             .any(|line| line.contains("location services booted"))
     );
+}
+
+#[compio::test]
+async fn pending_purge_prepares_local_inputs_during_open_and_keeps_the_same_store() {
+    use ycoding_core::ycoding_store::analytics;
+
+    let directory = std::mem::ManuallyDrop::new(Directory::new());
+    let target = directory.0.join("data/ycoding/core.redb");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let store = Store::initialize(
+        &target,
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([37; 16], 1),
+    )
+    .unwrap();
+    store
+        .submit(|tx| analytics::privacy_changed(tx, Vec::new(), true))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let delivery = store
+        .snapshot()
+        .unwrap()
+        .get::<analytics::DeliveryTable>(&[])
+        .unwrap()
+        .unwrap();
+    assert!(delivery.purges.contains(&Vec::new()) && !delivery.valid);
+    store.shutdown().unwrap();
+    let log = directory.0.join("data/ycoding/log/ycoding.log");
+    let cache = directory.0.join("cache/ycoding/models.json");
+    for cached in [false, true] {
+        if cached {
+            fs::write(&cache, "{}").unwrap();
+        }
+        let offset = fs::metadata(&log).map_or(0, |metadata| metadata.len() as usize);
+        let (runtime, mut client) = open(&directory).await;
+        assert_no_sessions(&mut client).await;
+        stop(runtime, client);
+        assert_eq!(native_identity(&target), [37; 16]);
+        let text = fs::read_to_string(&log).unwrap();
+        let stages = text[offset..]
+            .lines()
+            .filter(|line| line.contains("message=\"server startup\""))
+            .filter_map(|line| {
+                line.split_ascii_whitespace()
+                    .find_map(|field| field.strip_prefix("stage="))
+            })
+            .collect::<Vec<_>>();
+        let stage = |name: &str| {
+            let mut matches = stages
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| **value == name);
+            let (index, _) = matches
+                .next()
+                .unwrap_or_else(|| panic!("missing {name}: {stages:?}"));
+            assert!(matches.next().is_none(), "{name} repeated: {stages:?}");
+            index
+        };
+        assert!(stage("store_prepare") < stage("launch_inputs"));
+        assert!(stage("launch_inputs") < stage("store_open"));
+        assert!(stage("store_open") < stage("global_services"));
+        assert!(stage("global_configuration") < stage("global_services"));
+        assert!(stage("model_catalog") < stage("ready"));
+        assert!(stage("interrupted_steps") < stage("ready"));
+        assert!(stage("ready") < stage("maintenance"));
+        if cached {
+            assert_eq!(fs::read_to_string(&cache).unwrap(), "{}");
+            assert!(stage("global_services") < stage("model_catalog"));
+        } else {
+            assert!(stage("model_catalog") < stage("global_services"));
+            assert!(!cache.exists());
+        }
+    }
 }
 
 #[compio::test]

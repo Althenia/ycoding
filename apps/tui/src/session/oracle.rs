@@ -237,7 +237,7 @@ async fn meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross
     let room = |phase: &str, revision: u64| {
         json!({"meeting_id":"meet_fixture","session_id":PRIVATE,"phase":phase,"revision":revision,
             "mode":"when-addressed","muted":false,"speaking":false,"dropped_audio_ms":0,
-            "speaking_enabled":phase == "listening"})
+            "speaking_enabled":false, "capture_state":"flowing", "source":"meet-tab", "include_mic":false})
     };
     let sync = |app: &mut App, session: &str, seq: u64, messages: Value| {
         let epoch = app.epoch.clone();
@@ -282,7 +282,7 @@ async fn meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross
         let (outcome, (name, body)) =
             futures_util::join!(job.perform(&client), peer.answer(room("listening", 2)));
         assert_eq!(name, "meeting.start");
-        assert_eq!(body, json!({"query":{},"request_id":body["request_id"]}));
+        assert_eq!(body, json!({"query":{},"request_id":body["request_id"],"capture_source":"meet-tab","include_mic":false}));
         let selected = meeting::apply(&mut app, outcome);
         assert_eq!(selected.as_deref(), Some(PRIVATE));
         app.open_session(selected.unwrap(), true);
@@ -290,7 +290,7 @@ async fn meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross
         sync(&mut app, PRIVATE, 3, json!([]));
         assert_eq!(
             meeting::chat_label(&app).as_deref(),
-            Some("Private · /meetings · listening")
+            Some("Private · /meetings · Audio flowing")
         );
         assert!(app.draft.text().is_empty());
         typed(&mut app, TEXT, SIZE);
@@ -568,11 +568,14 @@ fn switch_session_dialog_groups_match_the_bun_oracle() {
 fn switch_session_search_uses_server_results() {
     let size = (110, 50);
     let mut app = opened(listed, size);
-    let mut last = Action::None;
+    let search = |app: &mut App| {
+        let at = crate::switcher::search_at(app).expect("scheduled lookup");
+        crate::switcher::take_search(app, at).expect("one lookup")
+    };
     for c in "flaky".chars() {
-        last = app.edit(Key::Char(c), size);
+        assert!(matches!(app.edit(Key::Char(c), size), Action::None));
     }
-    let Action::Manage(crate::switcher::Op::Search { query, serial }) = last else {
+    let crate::switcher::Op::Search { query, serial } = search(&mut app) else {
         panic!("expected a Session search");
     };
     assert_eq!(query, "flaky");
@@ -593,10 +596,11 @@ fn switch_session_search_uses_server_results() {
             .any(|line| line.text.contains("Older flaky run"))
     );
     assert!(matches!(app.edit(Key::Enter, size), Action::Switch(id) if id == "ses_far"));
-    let Action::Manage(crate::switcher::Op::Search {
+    assert!(matches!(app.edit(Key::Char('x'), size), Action::None));
+    let crate::switcher::Op::Search {
         query,
         serial: latest,
-    }) = app.edit(Key::Char('x'), size)
+    } = search(&mut app)
     else {
         panic!("expected the changed Session search");
     };

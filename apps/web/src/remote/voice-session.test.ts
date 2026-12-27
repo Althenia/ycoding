@@ -65,6 +65,20 @@ test("explicit provider and start gate synthetic capture, mute, and audio-only b
   expect(f.calls.slice(-2)).toEqual(["close audio", "stop stream"])
 })
 
+test("a disconnected private output is not a microphone refusal and cannot start a voice stream", async () => {
+  const f = await fixture()
+  f.audioOpen(() => Promise.reject(new DOMException("Private headphones", "AudioOutputError")))
+  await f.voice.start("ses_1", "openaiRealtime")
+  expect(f.voice.state()).toEqual({ kind: "error", message: "Audio output is unavailable. Choose another output in Voice & audio and try again." })
+  expect(f.wireOpens).toHaveLength(0)
+  f.audioOpen(async () => f.audio)
+  await f.voice.start("ses_1", "openaiRealtime")
+  expect(f.wireOpens).toHaveLength(1)
+  f.audioOpens.at(-1)![0].lost("output")
+  expect(f.voice.state()).toEqual({ kind: "error", message: "Audio output is unavailable. Choose another output in Voice & audio and try again." })
+  expect(f.calls.slice(-2)).toEqual(["close audio", "stop stream"])
+})
+
 test("permission denial never starts a provider; permission loss stops both sides and retry gets a fresh epoch", async () => {
   const f = await fixture()
   f.audioOpen(() => Promise.reject(new DOMException("private device detail", "NotAllowedError")))
