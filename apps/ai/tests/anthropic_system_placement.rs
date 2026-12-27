@@ -100,9 +100,9 @@ fn subscription(messages: Vec<Message>) -> Vec<Value> {
     let body = claude_code::transform_body(
         anthropic::lower(&request(messages)).unwrap(),
         &Settings {
-            version: "2.1.335".into(),
+            version: "2.1.358".into(),
             entrypoint: "sdk-cli".into(),
-            user_agent: "claude-cli/2.1.335 (external, sdk-cli)".into(),
+            user_agent: "claude-cli/2.1.358 (external, sdk-cli)".into(),
             beta_flags: String::new(),
             debug_file: None,
         },

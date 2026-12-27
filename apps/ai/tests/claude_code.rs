@@ -22,9 +22,9 @@ use ycoding_schema::{
 
 fn settings() -> Settings {
     Settings {
-        version: "2.1.335".into(),
+        version: "2.1.358".into(),
         entrypoint: "sdk-cli".into(),
-        user_agent: "claude-cli/2.1.335 (external, sdk-cli)".into(),
+        user_agent: "claude-cli/2.1.358 (external, sdk-cli)".into(),
         beta_flags: String::new(),
         debug_file: None,
     }
@@ -93,7 +93,7 @@ fn managed_headers_required_model_betas_overrides_and_claude_code_fingerprint() 
     assert_eq!(headers["anthropic-dangerous-direct-browser-access"], "true");
     assert_eq!(
         headers["user-agent"],
-        "claude-cli/2.1.335 (external, sdk-cli)"
+        "claude-cli/2.1.358 (external, sdk-cli)"
     );
     assert_eq!(headers["x-claude-code-session-id"], "ses_fixed");
     assert_eq!(headers["x-client-request-id"].to_str().unwrap().len(), 36);
@@ -101,7 +101,7 @@ fn managed_headers_required_model_betas_overrides_and_claude_code_fingerprint() 
     assert_eq!(headers["x-stainless-lang"], "js");
     assert_eq!(
         headers["anthropic-beta"],
-        "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,custom-feature"
+        "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,custom-feature"
     );
     let excluded = BTreeSet::from(["interleaved-thinking-2025-05-14".into()]);
     let betas = claude_code::model_betas(
@@ -112,12 +112,180 @@ fn managed_headers_required_model_betas_overrides_and_claude_code_fingerprint() 
     assert_eq!(&betas[betas.len() - 2..], ["custom-one", "custom-two"]);
     assert!(!betas.iter().any(|beta| beta.starts_with("effort-")
         || beta.starts_with("context-1m")
-        || beta.starts_with("interleaved-")));
+        || beta.starts_with("interleaved-")
+        || beta == "prompt-caching-scope-2026-01-05"
+        || beta == "per-turn-control-2026-07-01"
+        || beta == "mid-conversation-tool-changes-2026-07-01"));
+    let base = [
+        "claude-code-20250219",
+        "oauth-2025-04-20",
+        "interleaved-thinking-2025-05-14",
+        "context-management-2025-06-27",
+        "thinking-token-count-2026-05-13",
+    ];
+    assert_eq!(
+        claude_code::model_betas(&"claude-sonnet-4-5-20250929".into(), "", &BTreeSet::new()),
+        base
+    );
+    assert_eq!(
+        claude_code::model_betas(&"claude-opus-4-8".into(), "", &BTreeSet::new()),
+        [
+            "claude-code-20250219",
+            "oauth-2025-04-20",
+            "interleaved-thinking-2025-05-14",
+            "context-management-2025-06-27",
+            "mid-conversation-tool-changes-2026-07-01",
+            "thinking-token-count-2026-05-13",
+            "effort-2025-11-24",
+        ]
+    );
+    assert_eq!(
+        claude_code::model_betas(&"claude-sonnet-5".into(), "", &BTreeSet::new()),
+        [
+            "claude-code-20250219",
+            "oauth-2025-04-20",
+            "interleaved-thinking-2025-05-14",
+            "context-management-2025-06-27",
+            "thinking-token-count-2026-05-13",
+            "effort-2025-11-24",
+        ]
+    );
+    for model in [
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-6[1m]",
+        "claude-opus-5-5",
+        "claude-opus-5-5-20261201",
+        "claude-opus-5-6",
+        "claude-fable-5-1",
+        "claude-fable-5-1-20260901",
+        "claude-fable-5-2",
+        "claude-mythos-5-2",
+    ] {
+        assert_eq!(
+            claude_code::model_betas(&model.into(), "", &BTreeSet::new()),
+            [
+                "claude-code-20250219",
+                "oauth-2025-04-20",
+                "interleaved-thinking-2025-05-14",
+                "context-management-2025-06-27",
+                "per-turn-control-2026-07-01",
+                "mid-conversation-tool-changes-2026-07-01",
+                "thinking-token-count-2026-05-13",
+                "effort-2025-11-24",
+            ],
+            "{model}"
+        );
+    }
+    assert_eq!(
+        claude_code::model_betas(&"claude-haiku-5-5".into(), "", &BTreeSet::new()),
+        [
+            "oauth-2025-04-20",
+            "interleaved-thinking-2025-05-14",
+            "context-management-2025-06-27",
+            "claude-code-20250219",
+            "per-turn-control-2026-07-01",
+            "mid-conversation-tool-changes-2026-07-01",
+            "thinking-token-count-2026-05-13",
+            "effort-2025-11-24",
+        ]
+    );
+    assert_eq!(
+        claude_code::model_betas(&"claude-haiku-4-5-20251001".into(), "", &BTreeSet::new()),
+        [
+            "oauth-2025-04-20",
+            "interleaved-thinking-2025-05-14",
+            "context-management-2025-06-27",
+            "claude-code-20250219",
+            "thinking-token-count-2026-05-13",
+        ]
+    );
+    assert_eq!(
+        claude_code::model_betas(&"claude-haiku-5".into(), "", &BTreeSet::new()),
+        [
+            "oauth-2025-04-20",
+            "interleaved-thinking-2025-05-14",
+            "context-management-2025-06-27",
+            "claude-code-20250219",
+            "mid-conversation-tool-changes-2026-07-01",
+            "thinking-token-count-2026-05-13",
+            "effort-2025-11-24",
+        ]
+    );
+    assert_eq!(
+        claude_code::model_betas(&"claude-haiku-5-6".into(), "", &BTreeSet::new()),
+        [
+            "oauth-2025-04-20",
+            "interleaved-thinking-2025-05-14",
+            "context-management-2025-06-27",
+            "claude-code-20250219",
+            "mid-conversation-tool-changes-2026-07-01",
+            "thinking-token-count-2026-05-13",
+            "effort-2025-11-24",
+        ]
+    );
+    assert_eq!(
+        claude_code::model_betas(&"claude-haiku-4-6".into(), "", &BTreeSet::new()),
+        [
+            "oauth-2025-04-20",
+            "interleaved-thinking-2025-05-14",
+            "context-management-2025-06-27",
+            "claude-code-20250219",
+            "mid-conversation-tool-changes-2026-07-01",
+            "thinking-token-count-2026-05-13",
+            "effort-2025-11-24",
+        ]
+    );
+    for model in [
+        "claude-sonnet-4-7",
+        "claude-sonnet-5-1",
+        "claude-opus-4-9",
+        "claude-opus-5-7",
+        "claude-fable-5-5",
+        "claude-mythos-5-5",
+        "claude-opus-6",
+    ] {
+        assert_eq!(
+            claude_code::model_betas(&model.into(), "", &BTreeSet::new()),
+            [
+                "claude-code-20250219",
+                "oauth-2025-04-20",
+                "interleaved-thinking-2025-05-14",
+                "context-management-2025-06-27",
+                "mid-conversation-tool-changes-2026-07-01",
+                "thinking-token-count-2026-05-13",
+                "effort-2025-11-24",
+            ],
+            "{model}"
+        );
+    }
+    for model in ["claude-sonnet-5-0", "claude-sonnet-5-20260101"] {
+        assert_eq!(
+            claude_code::model_betas(&model.into(), "", &BTreeSet::new()),
+            [
+                "claude-code-20250219",
+                "oauth-2025-04-20",
+                "interleaved-thinking-2025-05-14",
+                "context-management-2025-06-27",
+                "thinking-token-count-2026-05-13",
+                "effort-2025-11-24",
+            ],
+            "{model}"
+        );
+    }
+    assert_eq!(
+        claude_code::model_betas(&"claude-3-7-sonnet-20250219".into(), "", &BTreeSet::new()),
+        ["claude-code-20250219", "oauth-2025-04-20"]
+    );
+    assert_eq!(
+        claude_code::model_betas(&"claude-3-5-haiku-20241022".into(), "", &BTreeSet::new()),
+        ["oauth-2025-04-20", "claude-code-20250219"]
+    );
     let expected = [
         ("x-stainless-lang", "js"),
         ("x-stainless-runtime", "node"),
         ("x-stainless-package-version", "0.128.0"),
-        ("x-stainless-runtime-version", "v26.3.0"),
+        ("x-stainless-runtime-version", "v26.12.1"),
         ("x-stainless-retry-count", "0"),
         ("x-stainless-timeout", "600"),
         (
@@ -198,7 +366,7 @@ fn billing_uses_javascript_code_units_and_durable_sample_across_compaction() {
     assert_eq!(before["system"], after["system"]);
     assert_eq!(
         before["system"][0]["text"],
-        "x-anthropic-billing-header: cc_version=2.1.335.422; cc_entrypoint=sdk-cli;"
+        "x-anthropic-billing-header: cc_version=2.1.358.e7c; cc_entrypoint=sdk-cli;"
     );
     assert!(
         !before["system"][0]["text"]
@@ -256,6 +424,20 @@ fn haiku_removes_effort_only_and_system_without_user_is_retained() {
     assert_eq!(
         transformed["output_config"],
         serde_json::json!({"format":{"type":"json_schema"}})
+    );
+    let haiku55 = body(
+        r#"{"model":"claude-haiku-5-5","thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"medium"},"messages":[]}"#,
+    );
+    assert_eq!(
+        haiku55["output_config"],
+        serde_json::json!({"effort":"medium"})
+    );
+    let haiku46 = body(
+        r#"{"model":"claude-haiku-4-6","thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"high"},"messages":[]}"#,
+    );
+    assert_eq!(
+        haiku46["output_config"],
+        serde_json::json!({"effort":"high"})
     );
     assert_eq!(
         transformed["system"][1]["text"],

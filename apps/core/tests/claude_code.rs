@@ -477,9 +477,9 @@ fn host(
         credentials,
         sessions: ycoding_core::session::store::Service::new(store.client()),
         settings: ycoding_ai::claude_code::Settings {
-            version: "2.1.335".into(),
+            version: "2.1.358".into(),
             entrypoint: "sdk-cli".into(),
-            user_agent: "claude-cli/2.1.335 (external, sdk-cli)".into(),
+            user_agent: "claude-cli/2.1.358 (external, sdk-cli)".into(),
             beta_flags: String::new(),
             debug_file: None,
         },
@@ -2071,9 +2071,9 @@ async fn runner_surfaces_direct_route_signature_error_when_binding_recovery_is_e
 
 fn p1_settings() -> Settings {
     Settings {
-        version: "2.1.335".into(),
+        version: "2.1.358".into(),
         entrypoint: "sdk-cli".into(),
-        user_agent: "claude-cli/2.1.335 (external, sdk-cli)".into(),
+        user_agent: "claude-cli/2.1.358 (external, sdk-cli)".into(),
         beta_flags: String::new(),
         debug_file: None,
     }
@@ -2104,11 +2104,11 @@ impl Account for P1Account {
 }
 
 #[test]
-fn claude_code_2_1_335_identity_betas_and_billing_fingerprint() {
-    assert_eq!(p1_settings().version, "2.1.335");
+fn claude_code_2_1_358_identity_betas_and_billing_fingerprint() {
+    assert_eq!(p1_settings().version, "2.1.358");
     assert_eq!(
         p1_settings().user_agent,
-        "claude-cli/2.1.335 (external, sdk-cli)"
+        "claude-cli/2.1.358 (external, sdk-cli)"
     );
     let incoming = http::header::HeaderMap::from_iter([(
         http::header::HeaderName::from_static("anthropic-beta"),
@@ -2130,11 +2130,11 @@ fn claude_code_2_1_335_identity_betas_and_billing_fingerprint() {
     assert_eq!(headers["x-stainless-package-version"], "0.128.0");
     assert_eq!(
         headers["user-agent"],
-        "claude-cli/2.1.335 (external, sdk-cli)"
+        "claude-cli/2.1.358 (external, sdk-cli)"
     );
     assert_eq!(
         headers["anthropic-beta"],
-        "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,custom-feature"
+        "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,custom-feature"
     );
     let transformed = claude_code::transform_body(
         parse_json(
@@ -2148,7 +2148,7 @@ fn claude_code_2_1_335_identity_betas_and_billing_fingerprint() {
         serde_json::from_str(&stringify_json(&transformed)).unwrap();
     assert_eq!(
         transformed["system"][0]["text"],
-        "x-anthropic-billing-header: cc_version=2.1.335.f83; cc_entrypoint=sdk-cli;"
+        "x-anthropic-billing-header: cc_version=2.1.358.37a; cc_entrypoint=sdk-cli;"
     );
     assert_eq!(
         transformed["system"][1]["text"],
@@ -2175,6 +2175,7 @@ fn claude_code_profile_identity_is_stable_per_profile_source() {
     let first = identity("profile-a-u2");
     assert_eq!(first["account_uuid"], "");
     assert_eq!(first["session_id"], "ses_parity");
+    assert_eq!(first["cc_entrypoint"], "sdk-cli");
     let device = first["device_id"].as_str().unwrap();
     assert_eq!(device.len(), 64);
     assert!(device.bytes().all(|byte| byte.is_ascii_hexdigit()));

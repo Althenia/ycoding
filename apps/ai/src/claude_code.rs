@@ -30,7 +30,9 @@ const LONG_CONTEXT: &str = "context-1m-2025-08-07";
 const ADVISOR_TOOL: &str = "advisor-tool-2026-03-01";
 const EXTENDED_CACHE_TTL: &str = "extended-cache-ttl-2025-04-11";
 const THINKING_BINDING: &str = "thinking-binding-controls-2026-08-01";
-const CLAUDE_CODE_RUNTIME_VERSION: &str = "v26.3.0";
+const PER_TURN_CONTROL: &str = "per-turn-control-2026-07-01";
+const MID_CONVERSATION_TOOL_CHANGES: &str = "mid-conversation-tool-changes-2026-07-01";
+const CLAUDE_CODE_RUNTIME_VERSION: &str = "v26.12.1";
 pub const RECONNECT: &str = "Claude profile requires reconnect. Sign in to this profile again.";
 
 #[derive(Clone, Debug)]
@@ -84,7 +86,7 @@ pub struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        let version = std::env::var("ANTHROPIC_CLI_VERSION").unwrap_or_else(|_| "2.1.335".into());
+        let version = std::env::var("ANTHROPIC_CLI_VERSION").unwrap_or_else(|_| "2.1.358".into());
         Self {
             user_agent: std::env::var("ANTHROPIC_USER_AGENT")
                 .unwrap_or_else(|_| format!("claude-cli/{version} (external, sdk-cli)")),
@@ -109,25 +111,88 @@ impl Settings {
     }
 }
 
+fn supports_effort(capabilities: &crate::cache::Capabilities) -> bool {
+    !capabilities.effort.is_empty()
+        || match (
+            capabilities.family,
+            capabilities.generation,
+            capabilities.minor,
+        ) {
+            ("opus", Some(4), Some(minor)) => minor >= 5,
+            ("sonnet" | "haiku", Some(4), Some(minor)) => minor >= 6,
+            (_, Some(generation), _) => generation >= 5,
+            _ => false,
+        }
+}
+
 pub fn model_betas(
     model: &LosslessString,
     configured: &str,
     excluded: &BTreeSet<String>,
 ) -> Vec<String> {
-    let mut values = vec![
-        "claude-code-20250219",
-        "oauth-2025-04-20",
-        INTERLEAVED,
-        "context-management-2025-06-27",
-        "prompt-caching-scope-2026-01-05",
-        "thinking-token-count-2026-05-13",
-    ];
-    let lower = model.as_str().unwrap_or_default().to_lowercase();
-    if !anthropic_capabilities(model).effort.is_empty()
-        || ["opus-4-5", "4-6", "4-7"]
-            .iter()
-            .any(|value| lower.contains(value))
-    {
+    let raw = model.as_str().unwrap_or_default().to_lowercase();
+    let trimmed = raw.strip_suffix("[1m]").unwrap_or(&raw);
+    let normalized = crate::cache::normalize_model_id(trimmed);
+    let normalized_lossless = LosslessString::from(normalized.as_str());
+    let capabilities = anthropic_capabilities(&normalized_lossless);
+    let haiku = capabilities.family == "haiku" || normalized.contains("haiku");
+    let legacy_claude_3 = normalized.starts_with("claude-3-");
+    let mut values = if haiku {
+        if legacy_claude_3 {
+            vec!["oauth-2025-04-20", "claude-code-20250219"]
+        } else {
+            vec![
+                "oauth-2025-04-20",
+                INTERLEAVED,
+                "context-management-2025-06-27",
+                "claude-code-20250219",
+            ]
+        }
+    } else if legacy_claude_3 {
+        vec!["claude-code-20250219", "oauth-2025-04-20"]
+    } else {
+        vec![
+            "claude-code-20250219",
+            "oauth-2025-04-20",
+            INTERLEAVED,
+            "context-management-2025-06-27",
+        ]
+    };
+    let per_turn_control = matches!(
+        normalized.as_str(),
+        "claude-opus-5-5"
+            | "claude-opus-5-6"
+            | "claude-sonnet-5-5"
+            | "claude-sonnet-5-6"
+            | "claude-haiku-5-5"
+            | "claude-fable-5-1"
+            | "claude-fable-5-2"
+            | "claude-mythos-5-2"
+    );
+    let mid_conv_tools = per_turn_control
+        || match (
+            capabilities.family,
+            capabilities.generation,
+            capabilities.minor,
+        ) {
+            ("opus", Some(4), Some(minor)) => minor >= 8,
+            ("sonnet", Some(4), Some(minor)) => minor >= 7,
+            ("sonnet", Some(5), Some(minor)) => minor >= 1,
+            ("haiku", Some(4), Some(minor)) => minor >= 6,
+            ("opus" | "haiku" | "fable" | "mythos", Some(generation), _) => generation >= 5,
+            ("sonnet", Some(generation), _) => generation >= 6,
+            _ => false,
+        };
+    if per_turn_control {
+        values.push(PER_TURN_CONTROL);
+    }
+    if mid_conv_tools {
+        values.push(MID_CONVERSATION_TOOL_CHANGES);
+    }
+    if !legacy_claude_3 {
+        values.push("thinking-token-count-2026-05-13");
+    }
+    if supports_effort(&capabilities) {
         values.push("effort-2025-11-24");
     }
     merge_betas(
@@ -538,8 +603,16 @@ pub fn transform_body(
     }
     json::set(&mut body, "system", JsonValue::Array(system));
     if get(&body, "model")
-        .and_then(json::text)
-        .is_some_and(|model| model.to_lowercase().contains("haiku"))
+        .and_then(json::string)
+        .is_some_and(|model| {
+            let raw = model.as_str().unwrap_or_default().to_lowercase();
+            let normalized =
+                crate::cache::normalize_model_id(raw.strip_suffix("[1m]").unwrap_or(&raw));
+            raw.contains("haiku")
+                && !supports_effort(&anthropic_capabilities(&LosslessString::from(
+                    normalized.as_str(),
+                )))
+        })
     {
         for key in ["output_config", "thinking"] {
             if let Some(value) = get(&body, key) {
@@ -757,9 +830,10 @@ impl Protocol for ClaudeCode {
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
             let identity = format!(
-                "{{\"device_id\":{},\"account_uuid\":\"\",\"session_id\":{}}}",
+                "{{\"device_id\":{},\"account_uuid\":\"\",\"session_id\":{},\"cc_entrypoint\":{}}}",
                 ycoding_schema::stringify_json(&s(device)),
                 ycoding_schema::stringify_json(&s(session)),
+                ycoding_schema::stringify_json(&s(self.settings.entrypoint.as_str())),
             );
             let mut metadata = get(&body, "metadata")
                 .filter(|value| matches!(value, JsonValue::Object(_)))
@@ -1180,7 +1254,7 @@ mod tests {
     use super::Settings;
 
     #[test]
-    fn defaults_to_claude_code_2_1_335() {
+    fn defaults_to_claude_code_2_1_358() {
         let previous = std::env::var_os("ANTHROPIC_CLI_VERSION");
         unsafe { std::env::remove_var("ANTHROPIC_CLI_VERSION") };
         let settings = Settings::default();
@@ -1188,10 +1262,10 @@ mod tests {
             Some(value) => unsafe { std::env::set_var("ANTHROPIC_CLI_VERSION", value) },
             None => unsafe { std::env::remove_var("ANTHROPIC_CLI_VERSION") },
         }
-        assert_eq!(settings.version, "2.1.335");
+        assert_eq!(settings.version, "2.1.358");
         assert_eq!(
             settings.user_agent,
-            "claude-cli/2.1.335 (external, sdk-cli)"
+            "claude-cli/2.1.358 (external, sdk-cli)"
         );
     }
 }
