@@ -16,9 +16,9 @@ It does not own admission or wakes (`../pending.rs`, `../run_coordinator.rs`), p
 | --- | --- |
 | `mod.rs` | `Services`, `Local`, the drain and Step loop, fallback and recovery. Large; extract a sibling before adding another concern. |
 | `messages.rs`, `compaction.rs` | Lowers history to model messages and replays provider state; runner side of compaction. |
-| `planning.rs`, `failure.rs`, `guidance.rs`, `answer.rs` | Read the current task, match failed tool receipts, keep guidance in place and assess a draft before Step settlement. |
+| `planning.rs`, `failure.rs`, `guidance.rs`, `answer.rs`, `answer/delivery.rs` | Read the current task, match failed tool receipts, keep guidance in place and check the draft and its delivery claims before Step settlement. |
 | `composition.md` | Stable, provider-independent guidance for optional native `ycoding-ui` v2 views in selectable agents' replies ([contract](../../../../../specs/ycoding-ui.md)); its examples must compile without issues. Views and recorded context are data, not tools or authority. |
-| `publisher.rs`, `publication.rs`, `notifier.rs` | Durable and live event publication, MCP notifier. |
+| `publisher.rs`, `publication.rs`, `notifier.rs`, `traffic.rs` | Durable and live event publication, filtering of tool traffic in streamed prose, MCP notifier. |
 | `ingress.rs`, `stall.rs`, `title.rs`, `helper.rs` | Slash command and shell admission, stall clocks, title task, helper-model streams. |
 | `antigravity.rs`, `auth_refresh.rs` | Antigravity ACP CLI selection and launch context; credential refresh retry. |
 | `react.rs`, `unfinished_ending.rs`, `max_steps.rs`, `harness_hooks.rs`, `diagnostics.rs` | Step decision, unfinished-ending detection, step-limit prompts, Harness² hooks, context diagnostics. |

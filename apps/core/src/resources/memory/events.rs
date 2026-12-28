@@ -1,4 +1,4 @@
-use super::{Concept, Error, Service, State, Summary, bundle::scan, format::sha256, okf};
+use super::{Concept, Error, Service, State, Summary, format::sha256, okf};
 use crate::resources::recall::event::{Event, NormalizedError};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,90 +50,160 @@ fn names(text: &str, identifier: &str) -> bool {
     })
 }
 
-fn touches(event: &Event, identifier: &str) -> bool {
-    event.paths.iter().any(|path| {
-        path == identifier
-            || path
-                .strip_suffix(identifier)
-                .is_some_and(|prefix| prefix.ends_with('/'))
-    })
+#[derive(Default)]
+pub(super) struct Cues {
+    identifiers: BTreeMap<String, BTreeSet<String>>,
+    errors: BTreeMap<String, BTreeSet<String>>,
+    phrases: BTreeMap<String, Vec<(String, String)>>,
 }
 
+fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+}
+impl Cues {
+    pub fn add(&mut self, concept: &Concept) {
+        let id = &concept.summary.id;
+        for key in identifiers(concept) {
+            let key = key
+                .strip_prefix("repo:///")
+                .unwrap_or(&key)
+                .replace('\\', "/");
+            self.identifiers
+                .entry(key.clone())
+                .or_default()
+                .insert(id.clone());
+            if let Some(first) = tokens(&key).next() {
+                self.phrases
+                    .entry(first.to_lowercase())
+                    .or_default()
+                    .push((key.clone(), id.clone()));
+            }
+        }
+        for symptom in strings(concept, SYMPTOM) {
+            if let Some(error) = NormalizedError::of(&symptom) {
+                self.errors
+                    .entry(error.as_str().into())
+                    .or_default()
+                    .insert(id.clone());
+            }
+            if symptom.chars().count() >= SYMPTOM_CHARS
+                && let Some(first) = tokens(&symptom).next()
+            {
+                self.phrases
+                    .entry(first.to_lowercase())
+                    .or_default()
+                    .push((symptom.to_lowercase(), id.clone()));
+            }
+        }
+    }
+    pub fn paths(&self, path: &str) -> BTreeSet<&str> {
+        let path = path.replace('\\', "/");
+        let mut hits = BTreeSet::new();
+        for candidate in std::iter::once(path.as_str())
+            .chain(path.match_indices('/').map(|(i, _)| &path[i + 1..]))
+        {
+            if let Some(ids) = self.identifiers.get(candidate) {
+                hits.extend(ids.iter().map(String::as_str));
+                break;
+            }
+        }
+        hits
+    }
+    fn matches(&self, event: &Event) -> Vec<&str> {
+        let touched = event
+            .paths
+            .iter()
+            .flat_map(|path| self.paths(path))
+            .collect::<BTreeSet<_>>();
+        let Some(failure) = &event.failure else {
+            return touched.into_iter().collect();
+        };
+        let mut matches = self
+            .errors
+            .get(failure.error.as_str())
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        let lower = failure.text.to_lowercase();
+        for word in tokens(&lower).collect::<BTreeSet<_>>() {
+            if let Some(phrases) = self.phrases.get(word) {
+                for (phrase, id) in phrases {
+                    if names(&failure.text, phrase) || names(&lower, phrase) {
+                        matches.insert(id.as_str());
+                    }
+                }
+            }
+        }
+        let mut ids = matches.into_iter().collect::<Vec<_>>();
+        ids.sort_by_key(|id| !touched.contains(id));
+        ids
+    }
+}
 impl Service {
     pub fn revision_at(&self, state: &State) -> Result<String, Error> {
-        self.require_current(state)?;
-        let mut concepts = scan(state, self.now())?
-            .concepts
-            .into_iter()
-            .map(|concept| format!("{}:{}", concept.summary.id, concept.summary.digest))
-            .collect::<Vec<_>>();
-        concepts.sort_unstable();
-        Ok(sha256(concepts.join("\n")))
+        self.projected(state, |generation, _| Ok(generation.revision(self.now())))
     }
-
     pub fn event_at(&self, state: &State, event: &Event) -> Result<Vec<EventHit>, Error> {
-        self.require_current(state)?;
-        let bundle = scan(state, self.now())?;
-        let used = self.recently_used(state);
-        let flagged = bundle
-            .warnings
-            .iter()
-            .map(|warning| warning.id.as_str())
-            .collect::<BTreeSet<_>>();
-        let mut hits = bundle
-            .concepts
-            .iter()
-            .filter(|concept| {
-                let summary = &concept.summary;
-                !flagged.contains(summary.id.as_str())
-                    && !summary.signals.stale
-                    && !matches!(summary.meta.status, okf::Status::Deprecated)
-                    && summary.meta.superseded_by.is_none()
-            })
-            .filter_map(|concept| {
-                let identifiers = identifiers(concept);
-                let same_path = identifiers
-                    .iter()
-                    .any(|identifier| touches(event, identifier));
-                let tool_error = match &event.failure {
-                    Some(failure) => {
-                        let lower = failure.text.to_lowercase();
-                        let symptom = strings(concept, SYMPTOM).any(|symptom| {
-                            NormalizedError::of(&symptom).as_ref() == Some(&failure.error)
-                                || (symptom.chars().count() >= SYMPTOM_CHARS
-                                    && lower.contains(&symptom.to_lowercase()))
-                        });
-                        let named = identifiers
-                            .iter()
-                            .any(|identifier| names(&failure.text, identifier));
-                        if !(symptom || named) {
-                            return None;
-                        }
-                        true
+        Ok(self
+            .events_at(state, std::slice::from_ref(event))?
+            .pop()
+            .unwrap_or_default())
+    }
+    pub fn events_at(&self, state: &State, events: &[Event]) -> Result<Vec<Vec<EventHit>>, Error> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        if events.len() > 256 {
+            return Err(Error::TooLarge);
+        }
+        self.projected(state, |generation, work| {
+            work.event_batches += 1;
+            crate::observability::retrieval::Work::EventBatch.record(1);
+            let now = self.now();
+            let mut remaining = state.limits.max_bundle_bytes.min(2 * 1024 * 1024);
+            let mut result = Vec::with_capacity(events.len());
+            let mut verified = BTreeMap::new();
+            for event in events {
+                let mut hits = Vec::new();
+                for id in generation.cues.matches(event) {
+                    if hits.len() >= 8 || remaining == 0 {
+                        break;
                     }
-                    None if same_path => false,
-                    None => return None,
-                };
-                Some((
-                    same_path,
-                    EventHit {
-                        summary: concept.summary.clone(),
-                        content: concept.content.clone(),
-                        tool_error,
-                    },
-                ))
-            })
-            .collect::<Vec<_>>();
-        hits.sort_by(|(a_path, a), (b_path, b)| {
-            b_path
-                .cmp(a_path)
-                .then_with(|| {
-                    used.contains(&b.summary.id)
-                        .cmp(&used.contains(&a.summary.id))
-                })
-                .then_with(|| a.summary.id.cmp(&b.summary.id))
-        });
-        Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+                    let Some(record) = generation.records.get(id) else {
+                        continue;
+                    };
+                    let mut summary = record.concept.summary.clone();
+                    summary.signals.stale = summary.meta.stale(now);
+                    if summary.signals.stale
+                        || !summary.meta.status.current()
+                        || summary.meta.superseded_by.is_some()
+                        || generation.warnings.iter().any(|w| w.id == id)
+                    {
+                        continue;
+                    }
+                    let Some(read) = verified
+                        .entry(id)
+                        .or_insert_with(|| self.read_at(state, id).ok())
+                        .as_ref()
+                    else {
+                        continue;
+                    };
+                    if read.digest != summary.digest || read.content.len() > remaining {
+                        continue;
+                    }
+                    remaining -= read.content.len();
+                    hits.push(EventHit {
+                        summary,
+                        content: read.content.clone(),
+                        tool_error: event.failure.is_some(),
+                    });
+                }
+                result.push(hits);
+            }
+            Ok(result)
+        })
     }
 
     fn use_file(&self, state: &State) -> Result<PathBuf, Error> {
@@ -152,8 +222,8 @@ impl Service {
     fn uses(&self, state: &State) -> BTreeMap<String, i64> {
         self.use_file(state)
             .ok()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|path| super::read_bounded(&path, 1024 * 1024).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
 
@@ -166,8 +236,12 @@ impl Service {
     }
 
     pub fn mark_used(&self, state: &State, ids: &[String], text: &str) -> Result<(), Error> {
+        self.require_current(state)?;
+        static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WRITE.lock().map_err(|_| Error::Unavailable)?;
         let now = self.now().timestamp();
         let mut uses = self.uses(state);
+        uses.retain(|_, at| *at >= now - USE_WINDOW_DAYS * 86_400 && *at <= now);
         let used = ids
             .iter()
             .filter(|id| uses.get(*id).is_none_or(|at| now - at >= 86_400))
@@ -189,7 +263,17 @@ impl Service {
         if used.is_empty() {
             return Ok(());
         }
+        crate::observability::retrieval::Work::Mention.record(used.len() as u64);
         uses.extend(used.into_iter().map(|id| (id, now)));
+        while uses.len() > state.limits.max_concepts {
+            if let Some(old) = uses
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(id, _)| id.clone())
+            {
+                uses.remove(&old);
+            }
+        }
         let path = self.use_file(state)?;
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(path.parent().unwrap_or(&path))?;

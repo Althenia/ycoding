@@ -45,62 +45,90 @@ struct Terms {
     all: BTreeSet<String>,
 }
 
+#[derive(Default)]
 pub struct Evidence {
+    names: HashMap<String, BTreeSet<String>>,
     documents: HashMap<String, Terms>,
     frequency: HashMap<String, usize>,
 }
 
 impl Evidence {
     pub fn new<'a>(documents: impl IntoIterator<Item = &'a Document>) -> Self {
-        let mut frequency = HashMap::<String, usize>::new();
-        let documents = documents
-            .into_iter()
-            .map(|document| {
-                let fields = &document.fields;
-                let leaf = document.id.rsplit('/').next().unwrap_or(&document.id);
-                let names = [words(&fields.title), words(leaf)];
-                let described = words(&fields.description);
-                let phrases = described
-                    .windows(2)
-                    .map(<[String]>::to_vec)
-                    .chain(
-                        fields
-                            .keywords
-                            .iter()
-                            .map(|keyword| words(keyword))
-                            .filter(|keyword| keyword.len() > 1),
-                    )
-                    .collect();
-                let heading = [&document.id, &fields.title]
-                    .into_iter()
-                    .chain(&fields.tags)
-                    .flat_map(|text| words(text))
-                    .collect::<BTreeSet<_>>();
-                let all = [&fields.description, &fields.body]
-                    .into_iter()
-                    .chain(&fields.keywords)
-                    .chain(&fields.identifiers)
-                    .flat_map(|text| words(text))
-                    .chain(heading.iter().cloned())
-                    .collect::<BTreeSet<_>>();
-                for word in &all {
-                    *frequency.entry(word.clone()).or_default() += 1;
-                }
-                (
-                    document.id.clone(),
-                    Terms {
-                        names: names.into(),
-                        phrases,
-                        heading,
-                        all,
-                    },
-                )
-            })
-            .collect();
-        Self {
-            documents,
-            frequency,
+        let mut result = Self::default();
+        for document in documents {
+            result.insert(document);
         }
+        result
+    }
+
+    pub(crate) fn remove(&mut self, id: &str) {
+        if let Some(terms) = self.documents.remove(id) {
+            for word in terms.all {
+                if let Some(n) = self.frequency.get_mut(&word) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.frequency.remove(&word);
+                    }
+                }
+            }
+            for word in terms.heading {
+                if let Some(ids) = self.names.get_mut(&word) {
+                    ids.remove(id);
+                    if ids.is_empty() {
+                        self.names.remove(&word);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, document: &Document) {
+        self.remove(&document.id);
+        let fields = &document.fields;
+        let leaf = document.id.rsplit('/').next().unwrap_or(&document.id);
+        let names = [words(&fields.title), words(leaf)];
+        let described = words(&fields.description);
+        let phrases = described
+            .windows(2)
+            .map(<[String]>::to_vec)
+            .chain(
+                fields
+                    .keywords
+                    .iter()
+                    .map(|keyword| words(keyword))
+                    .filter(|keyword| keyword.len() > 1),
+            )
+            .collect();
+        let heading = [&document.id, &fields.title]
+            .into_iter()
+            .chain(&fields.tags)
+            .flat_map(|text| words(text))
+            .collect::<BTreeSet<_>>();
+        let all = [&fields.description, &fields.body]
+            .into_iter()
+            .chain(&fields.keywords)
+            .chain(&fields.identifiers)
+            .flat_map(|text| words(text))
+            .chain(heading.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        for word in &all {
+            *self.frequency.entry(word.clone()).or_default() += 1;
+        }
+        for word in &heading {
+            self.names
+                .entry(word.clone())
+                .or_default()
+                .insert(document.id.clone());
+        }
+        self.documents.insert(
+            document.id.clone(),
+            Terms {
+                names: names.into(),
+                phrases,
+                heading,
+                all,
+            },
+        );
     }
 
     fn distinctive(&self, word: &str) -> bool {
@@ -133,17 +161,15 @@ impl Evidence {
             return Vec::new();
         }
         let query = words(prompt);
-        let mut ids = self
-            .documents
+        let mut ids = query
             .iter()
-            .filter(|(_, terms)| {
-                query
-                    .iter()
-                    .any(|word| terms.heading.contains(word) && self.distinctive(word))
-            })
-            .map(|(id, _)| id.as_str())
+            .filter(|word| self.distinctive(word))
+            .filter_map(|word| self.names.get(word))
+            .flatten()
+            .map(String::as_str)
             .collect::<Vec<_>>();
         ids.sort_unstable();
+        ids.dedup();
         ids
     }
 }

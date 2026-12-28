@@ -18,11 +18,10 @@ sources:
 - id: migration
   resource: repo:///docs/ycoding-migration.md
 generated:
+  at: '2026-12-28T07:21:12+07:00'
   by: agent:ycoding
-  at: '2026-12-27T00:32:57Z'
 verified: []
 ---
-
 
 ## Configuration Surfaces
 
@@ -71,7 +70,9 @@ An upgrade from Core catalog 10, 11, 12 or 13 to catalog 14 temporarily preserve
 Interrupting a Project Master pauses dispatch and tracked-work reviews across restarts until the next user message in the Master chat. A restart alone does not pause a Project.[^config-doc]
 
 Desktop starts new local runtimes with login shell exports (trying interactive login first, falling back to non-interactive login and standard user/Homebrew/mise tool directories) so local shells and MCP servers can resolve commands on the user’s PATH. Shared mode reuses a healthy compatible local service on the channel even when its version differs, and a running shared service keeps its original environment.[^config-doc]
-Both 0.4.3-alpha.3 and the Linux-only 0.4.3-alpha.2 install the terminal, runtime and Chrome host without Desktop on Linux x64. An older binary must not use the alpha store. On Apple Silicon the installer installs Desktop and the terminal together unless given `--cli-only`: `ycoding update` and `/update` replace an installed Desktop in `YCODING_DESKTOP_APP` or else `~/Applications`, and an installed Desktop checks every four hours and applies a newer release by itself when no Session is running. After a combined update is interrupted, the full 0.4.3-alpha.3 installer restores both even if one is missing.[^config-doc]
+On Apple Silicon, the installer installs Desktop and the terminal together unless given `--cli-only`. An installed Desktop checks every four hours and applies a newer release when no Session is running. Linux x64 receives the terminal, runtime and Chrome host without Desktop.[^config-doc]
+
+Version 0.5.0-alpha.1 is an opt-in Apple Silicon release. Back up the closed store and previous programs together before upgrading. Repeat an interrupted installation with the same target. If the launcher is missing, use the tagged installer with the original `YCODING_DESKTOP_APP` setting for a combined Mac installation. Returning to an earlier release requires restoring its matching pre-upgrade data and programs together.[^config-doc]
 
 At launch, Desktop can fall back once to managed discovery if a saved Shared HTTP loopback endpoint is unavailable, refuses the connection or rejects authentication and no environment password is set. This does not rewrite the saved address or change how manual connections work.[^config-doc]
 

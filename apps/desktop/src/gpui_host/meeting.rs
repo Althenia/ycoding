@@ -457,6 +457,25 @@ struct Controls<'a> {
 }
 
 impl Controls<'_> {
+    fn action(
+        &self,
+        id: &str,
+        text: &str,
+        action: Action,
+        selected: Option<bool>,
+    ) -> Stateful<Div> {
+        let tx = self.tx.clone();
+        gpui_view::action_button(
+            format!("meeting-{id}"),
+            text.into(),
+            text.into(),
+            selected,
+            Rc::new(move || {
+                let _ = tx.try_send(super::Action::Meeting(action.clone()));
+            }),
+        )
+    }
+
     fn button(
         &self,
         id: &str,
@@ -465,10 +484,8 @@ impl Controls<'_> {
         enabled: bool,
         selected: Option<bool>,
     ) -> Stateful<Div> {
-        let tx = self.tx.clone();
-        let id = format!("meeting-{id}");
         if !enabled {
-            return gpui_view::disabled_button(id, text, text.into())
+            return gpui_view::disabled_button(format!("meeting-{id}"), text, text.into())
                 .flex()
                 .items_center()
                 .min_h(px(presentation::tokens::CONTROL_SMALL))
@@ -478,16 +495,7 @@ impl Controls<'_> {
                 .text_size(px(presentation::tokens::BODY.size))
                 .line_height(px(16.));
         }
-        let button = gpui_view::action_button(
-            id,
-            text.into(),
-            text.into(),
-            selected,
-            Rc::new(move || {
-                let _ = tx.try_send(super::Action::Meeting(action.clone()));
-            }),
-        );
-        shell::text_action(button, self.palette)
+        shell::text_action(self.action(id, text, action, selected), self.palette)
             .when(selected == Some(true), |b| {
                 b.border_b_2()
                     .border_color(rgb(self.palette.accent_graphic))
@@ -3119,18 +3127,17 @@ fn translation_panel(
     }
     body = body.child(
         settings_pages::pref_option_button(
-            controls.button(
+            controls.action(
                 "tr-open-transcript",
                 "Open transcript",
                 Action::Transcript,
-                true,
                 None,
             ),
             p,
         )
         .w_full()
         .justify_center()
-        .text_color(rgb(p.ink))
+        .line_height(px(16.))
         .min_h(px(39.))
         .rounded(px(10.)),
     );
@@ -5188,7 +5195,7 @@ mod tests {
                 }
             }
         }
-        let (tx, _rx) = async_channel::unbounded();
+        let (tx, rx) = async_channel::unbounded();
         let (view, cx) = cx.add_window_view(move |_, _| ParityCheck {
             screen: Screen::Home,
             tx: tx.clone(),
@@ -5257,6 +5264,17 @@ mod tests {
                 "Screen::Translation missing {probe}"
             );
         }
+        let open = cx.debug_bounds("meeting-tr-open-transcript").unwrap();
+        cx.simulate_mouse_move(open.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("meeting-tr-open-transcript"), Some(open));
+        assert!(rx.is_empty());
+        cx.simulate_click(open.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::super::Action::Meeting(Action::Transcript))
+        ));
+        assert!(rx.is_empty());
 
         view.update(cx, |v, cx| {
             v.screen = Screen::Live;

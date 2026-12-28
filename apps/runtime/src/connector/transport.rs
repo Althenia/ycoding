@@ -2600,10 +2600,9 @@ impl Driver {
     }
 
     fn feed_transfers(&mut self) -> Result<(), Error> {
-        let mut rotate = 0;
-        let mut position = 0;
-        while position < self.transfers.len() {
-            let transfer = &self.transfers[position];
+        let mut blocked = 0;
+        while blocked < self.transfers.len() {
+            let transfer = &self.transfers[0];
             let end =
                 (transfer.offset + limits::BULK_PIECE_BYTES as usize).min(transfer.bulk.body.len());
             let (ledger, body) = if !transfer.started {
@@ -2646,35 +2645,36 @@ impl Driver {
             };
             let ending = matches!(body, v5::frame::Body::BulkEnd(_));
             let reserved = self.reserve(ledger, body.clone());
-            if ledger == v5::LedgerClass::Normal {
-                let priority = operation_priority(self.transfers[position].bulk.operation_id);
-                if !self
-                    .machine
-                    .has_normal_headroom(reserved, normal_response_headroom(priority))
-                {
-                    position += 1;
-                    continue;
-                }
+            if ledger == v5::LedgerClass::Normal
+                && !self.machine.has_normal_headroom(
+                    reserved,
+                    normal_response_headroom(operation_priority(transfer.bulk.operation_id)),
+                )
+            {
+                self.transfers.rotate_left(1);
+                blocked += 1;
+                continue;
             }
             match self.machine.enqueue(body, reserved, self.now()) {
                 Ok(()) if ending => {
-                    self.transfers.remove(position);
+                    self.transfers.pop_front();
+                    blocked = 0;
+                    continue;
                 }
                 Ok(()) => {
-                    let transfer = &mut self.transfers[position];
+                    let transfer = &mut self.transfers[0];
                     if transfer.started {
                         transfer.offset = end;
                         transfer.index += 1;
                     }
                     transfer.started = true;
-                    position += 1;
-                    rotate = position;
+                    blocked = 0;
                 }
-                Err(ProtocolError::Limit) => position += 1,
+                Err(ProtocolError::Limit) => blocked += 1,
                 Err(error) => return Err(protocol_error(error)),
             }
+            self.transfers.rotate_left(1);
         }
-        self.transfers.rotate_left(rotate);
         Ok(())
     }
 }

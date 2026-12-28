@@ -39,6 +39,74 @@ async function search(page: Page, query: string) {
   await Bun.sleep(50)
 }
 
+for (const route of ["palette", "inbox", "bell"] as const) test(`#70 ${route} marks the same pending alerts read without clearing them`, async () => {
+  const page = await browser!.openPage()
+  const url = `${fixtureOrigin}/verify/remote.html?view=chat&acceptedPreview=1&review=1&sessionView=focus&details=folded#screen/70`
+  const inbox = `[data-suite-surface="notifications-inbox"]`
+  const entries = `[...document.querySelectorAll('${inbox} li.yc-notification')]`
+  const pending = `${inbox} li.yc-notification--approval-requested`
+  const relay = `${pending}[data-alert-session="ses_archived"][data-alert-source="notice"]`
+  const option = `document.getElementById('command-palette-option-notifications.read')`
+  const bell = `document.querySelector('.yc-notification-center__trigger')`
+  const mark = `[...document.querySelectorAll('${inbox} button')].find(button => button.textContent === 'Mark all read')`
+  const open = async () => {
+    await page.navigate(url)
+    await wait(page, `${entries}.filter(row => row.dataset.requestId).length === 8 && ${entries}.some(row => row.dataset.requestId === 'rvw_question') && ${entries}.some(row => row.dataset.requestId === 'per_fixture')`)
+    await page.evaluate(`window.remoteStatus([], ['ses_fixture', 'ses_archived'])`)
+    await wait(page, `!!document.querySelector('${relay}') && !!document.querySelector('${inbox} .yc-notification--agent-completed')`)
+  }
+  try {
+    await page.setViewport(route === "bell" ? 390 : 1363, 936)
+    await page.setReducedMotion(route === "bell")
+    await page.injectOnNewDocument(`if (!sessionStorage.getItem('notification-test')) { localStorage.clear(); sessionStorage.setItem('notification-test', '1') }`)
+    await open()
+    const ids = `${entries}.filter(row => row.dataset.requestId).map(row => row.dataset.requestId).sort()`
+    const requests = await page.evaluate(ids, decodeArray(decodeString))
+    expect(requests).toContain("per_fixture")
+    expect(requests).toHaveLength(8)
+    const count = 10
+    expect(await page.evaluate(`${entries}.filter(row => row.dataset.read === 'false').length`)).toBe(count)
+    await page.evaluate(shortcut("k", { ctrl: true }))
+    await wait(page, paletteOpen)
+    expect(await page.evaluate(`${option}?.querySelector('.command-palette__description')?.textContent`)).toBe(`${count} unread`)
+    if (route === "palette") await page.evaluate(`${option}.click()`)
+    if (route !== "palette") await page.pressEscape()
+    await wait(page, paletteClosed)
+    if (route === "inbox") await page.evaluate(`${mark}.click()`)
+    if (route === "bell") {
+      await page.evaluate(`document.querySelector('#checkBar [data-action="exit"]').click()`)
+      await wait(page, `!!${bell}`)
+      expect(await page.evaluate(`${bell}.getAttribute('aria-label')`)).toBe(`Notifications, ${count} unread`)
+      await page.evaluate(`${bell}.click()`)
+      await page.evaluate(`document.querySelector('.yc-notification-panel__action[aria-label="Read all"]').click()`)
+      await page.pressEscape()
+      await page.evaluate(`location.hash = '#screen/70'`)
+    }
+    await wait(page, `!!document.querySelector('${relay}[data-read="true"]') && ${mark}?.disabled === true`)
+    expect(await page.evaluate(ids)).toEqual(requests)
+    expect(await page.evaluate(`${entries}.length`)).toBe(requests.length + 1)
+    expect(await page.evaluate(`${entries}.every(row => row.dataset.read === 'true' && !row.dataset.resolved)`)).toBe(true)
+    expect(await page.evaluate(`window.remoteDeviceRequests.some(call => call.operation === 'notice.readAll')`)).toBe(false)
+    await page.evaluate(shortcut("k", { ctrl: true }))
+    await wait(page, paletteOpen)
+    expect(await page.evaluate(`${option} === null`)).toBe(true)
+    await page.pressEscape()
+    await wait(page, paletteClosed)
+    await page.evaluate(`document.querySelector('#checkBar [data-action="exit"]').click()`)
+    await wait(page, `${bell}?.getAttribute('aria-label') === 'Notifications'`)
+    await page.navigate("about:blank")
+    await open()
+    expect(await page.evaluate(ids)).toEqual(requests)
+    expect(await page.evaluate(`[...document.querySelectorAll('${pending}')].every(row => row.dataset.read === 'true' && !row.dataset.resolved)`)).toBe(true)
+    await page.evaluate(`window.remoteStatus([], ['ses_fixture'])`)
+    await wait(page, `document.querySelector('${relay}[data-read="true"] .yc-notification__status')?.textContent === 'Resolved'`)
+    expect(await page.evaluate(`document.querySelector('${inbox} [data-request-id="per_fixture"]').hasAttribute('data-resolved')`)).toBe(false)
+    await page.evaluate(`document.querySelector('${relay} .yc-notification__dismiss').click()`)
+    await wait(page, `!document.querySelector('${relay}')`)
+    expect(await page.evaluate(ids)).toEqual(requests)
+  } finally { await page.close() }
+}, 60_000)
+
 test("the header button opens a labelled combobox over grouped actions and Escape returns focus to it", async () => {
   const page = await openChat("desktop")
   try {

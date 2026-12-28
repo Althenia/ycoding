@@ -1600,7 +1600,7 @@ async fn failed_context_hook_is_visible_and_does_not_block_following_hooks() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let mut input = services(
         &store,
         &endpoint,
@@ -1614,7 +1614,7 @@ async fn failed_context_hook_is_visible_and_does_not_block_following_hooks() {
         ycoding_core::resources::domain_state::DomainState::new(agent::Service::new(vec![
             agent::empty("test".into()),
         ]));
-    let failed = extension(&fixture, &input, "family_fail_context", 0).await;
+    let failed = extension(&fixture, &input, "family_fail_once", 0).await;
     let following = extension(&fixture, &input, "familyA", 1).await;
     input.extensions = vec![failed.clone(), following.clone()];
     let coordinator = Coordinator::new(Arc::new(Local::new(input)));
@@ -1622,7 +1622,14 @@ async fn failed_context_hook_is_visible_and_does_not_block_following_hooks() {
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
-    let body = stringify_json(&requests.recv().await.unwrap());
+    let first = requests.recv().await.unwrap();
+    let body = stringify_json(&first);
+    admit_input(&service, "after_hook", "Continue", "steer").await;
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let second = requests.recv().await.unwrap();
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
     failed.shutdown().await;
@@ -1630,6 +1637,32 @@ async fn failed_context_hook_is_visible_and_does_not_block_following_hooks() {
     fixture.cleanup();
     assert!(body.contains("Session context hook failed; its changes may be incomplete."));
     assert!(body.contains("system-A"));
+    let before = request_messages(&first);
+    let after = request_messages(&second);
+    let warning = "Session context hook failed; its changes may be incomplete.";
+    let position = before
+        .iter()
+        .position(|item| item.to_string().contains(warning))
+        .unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|item| item.to_string().contains(warning))
+            .count(),
+        1
+    );
+    let marker = after
+        .iter()
+        .position(|item| item.to_string().contains(warning))
+        .unwrap();
+    assert_eq!(before[position], after[marker]);
+    assert!(
+        marker
+            < after
+                .iter()
+                .position(|item| item["role"] == "assistant")
+                .unwrap()
+    );
 }
 
 #[compio::test]

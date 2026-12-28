@@ -856,7 +856,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
         LedgerMetric::Tokens => "tokens",
         LedgerMetric::Cost => "USD",
     };
-    let has_tokens = series.total_input + series.total_output > 0;
+    let has_tokens = series.bars.iter().any(|bar| bar.tokens_reported);
     let peak = series
         .bars
         .iter()
@@ -866,7 +866,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
     let active_bar = selected_bar.and_then(|index| series.bars.get(index));
     let bar_count = series.bars.len();
     let columns = series.bars.iter().enumerate().map(|(index, bar)| {
-        let bar_tokens = bar.input_tokens + bar.output_tokens;
+        let bar_tokens = bar.input_tokens.saturating_add(bar.output_tokens);
         let bar_height = match metric {
             LedgerMetric::Tokens if bar_tokens > 0 => {
                 Some((DAY_TRACK * (bar_tokens as f64 / axis) as f32).max(2.))
@@ -890,7 +890,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                 } else {
                     colors.secondary_ink
                 }))
-                .child(compact_tokens(bar_tokens)),
+                .child(bar.bounds.total(bar_tokens)),
             LedgerMetric::Cost if bar.measured_days == 0 => {
                 div().text_color(rgb(colors.tertiary_ink)).child("—")
             }
@@ -973,8 +973,8 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
             format!(
                 "{}: {} input, {} output, {cost_summary}",
                 bar.label,
-                compact_tokens(bar.input_tokens),
-                compact_tokens(bar.output_tokens),
+                bar.bounds.input(bar.input_tokens),
+                bar.bounds.output(bar.output_tokens),
             )
         } else if bar.measured_days == 0 {
             format!("{}: No requests", bar.label)
@@ -1280,8 +1280,8 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
             format!(
                 "{} · {} input · {} output · {cost_text}",
                 bar.label,
-                compact_tokens(bar.input_tokens),
-                compact_tokens(bar.output_tokens)
+                bar.bounds.input(bar.input_tokens),
+                bar.bounds.output(bar.output_tokens)
             )
         } else if bar.measured_days == 0 {
             format!("{} · No requests", bar.label)
@@ -1394,7 +1394,10 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                                             .rounded(px(2.))
                                             .bg(rgb(colors.accent_graphic)),
                                     )
-                                    .child(format!("{} input", compact_tokens(series.total_input))),
+                                    .child(format!(
+                                        "{} input",
+                                        series.bounds.input(series.total_input)
+                                    )),
                             )
                             .child(
                                 div()
@@ -1409,7 +1412,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                                     )
                                     .child(format!(
                                         "{} output",
-                                        compact_tokens(series.total_output)
+                                        series.bounds.output(series.total_output)
                                     )),
                             ),
                     )
@@ -1514,6 +1517,8 @@ fn spoken_figures(lines: &[String]) -> Vec<String> {
                 !lines.iter().any(|line| {
                     line.strip_prefix(*name)
                         .is_some_and(|rest| rest.starts_with(' '))
+                        || *name == "Cache read"
+                            && line.starts_with(crate::usage::PARTIAL_CACHE_COUNTS)
                 })
             })
             .map(|name| format!("{name} not reported")),
@@ -2089,8 +2094,8 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
         if bar.tokens_reported {
             parts.push(format!(
                 "{} in · {} out",
-                compact_tokens(bar.input_tokens),
-                compact_tokens(bar.output_tokens)
+                bar.bounds.input(bar.input_tokens),
+                bar.bounds.output(bar.output_tokens)
             ));
         } else {
             parts.push("No token counts".into());
@@ -3453,6 +3458,7 @@ mod tests {
                         spend: Some(Spend::Unreported),
                         input_tokens: Some(100_000),
                         output_tokens: Some(20_000),
+                        bounds: Default::default(),
                     }],
                     models: vec![],
                 };
@@ -3573,6 +3579,7 @@ mod tests {
                             label: "GPT-5".into(),
                             input_tokens: 80_000,
                             output_tokens: 20_000,
+                            bounds: Default::default(),
                             total_tokens: 100_000,
                             tokens_reported: true,
                             cost: Spend::Priced(4.25),
@@ -3585,6 +3592,7 @@ mod tests {
                             label: "Llama".into(),
                             input_tokens: 40_000,
                             output_tokens: 10_000,
+                            bounds: Default::default(),
                             total_tokens: 50_000,
                             tokens_reported: true,
                             cost: Spend::Incomplete(0.0),
@@ -4285,6 +4293,7 @@ mod tests {
                             label: "Gemini".into(),
                             input_tokens: 800_000,
                             output_tokens: 200_000,
+                            bounds: Default::default(),
                             total_tokens: 1_000_000,
                             tokens_reported: true,
                             cost: Spend::Priced(12.50),
@@ -4297,6 +4306,7 @@ mod tests {
                             label: "OpenAI".into(),
                             input_tokens: 400_000,
                             output_tokens: 100_000,
+                            bounds: Default::default(),
                             total_tokens: 500_000,
                             tokens_reported: true,
                             cost: Spend::Priced(6.25),
@@ -4695,6 +4705,7 @@ mod tests {
                             spend: Some(Spend::Priced(1.25)),
                             input_tokens: Some(2_000),
                             output_tokens: Some(500),
+                            bounds: Default::default(),
                         }],
                         models: Vec::new(),
                     }),
@@ -4767,6 +4778,7 @@ mod tests {
                         label: "12-21".into(),
                         input_tokens: 12_000,
                         output_tokens: 3_000,
+                        bounds: Default::default(),
                         total_tokens: 15_000,
                         tokens_reported: true,
                         cost: Spend::Priced(2.4),
@@ -4819,6 +4831,20 @@ mod tests {
                 "Cost $0.50",
                 "Output not reported",
                 "Cache read not reported",
+            ]
+        );
+    }
+
+    #[test]
+    fn cache_accounting_spoken_figures_do_not_contradict_partial_cache_only_evidence() {
+        let line = "Partial cache counts: read ≥12 · write ≥8";
+        assert_eq!(
+            spoken_figures(&[line.into()]),
+            [
+                line,
+                "Input not reported",
+                "Output not reported",
+                "Cost not reported"
             ]
         );
     }

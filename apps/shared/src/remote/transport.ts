@@ -1278,6 +1278,13 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (currentOwner(value) && !signal.aborted) apply(value.connection.cancelTransfer(declaration.start.transferId, now()))
     }
   }
+  const pendingProbeAt = (value: Owner) => {
+    if (visibility?.hidden || value.ping || pingInterval() <= 1_000) return Infinity
+    for (const entry of value.pending.values()) {
+      if (entry.sent) return Math.max(value.lastInboundAt, value.lastWakeProbeAt ?? -Infinity) + 1_000
+    }
+    return Infinity
+  }
   const pump = (value: Owner) => {
     if (!currentOwner(value)) return
     if (value.socket.readyState >= 2) {
@@ -1286,7 +1293,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     const paced = drain(value)
     if (!currentOwner(value)) return
-    const at = Math.min(paced ?? Infinity, value.connection.nextDeadline() ?? Infinity)
+    const at = Math.min(paced ?? Infinity, value.connection.nextDeadline() ?? Infinity, pendingProbeAt(value))
     if (value.tick?.at === at) return
     value.tick?.cancel()
     value.tick = undefined
@@ -1300,7 +1307,9 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
   }
   const advance = (value: Owner) => {
     if (!currentOwner(value)) return
-    process(value, value.connection.advance(now()))
+    const at = now()
+    process(value, value.connection.advance(at))
+    if (at >= pendingProbeAt(value)) probeQuietLink(value)
     if (currentOwner(value)) pump(value)
   }
   const acceptInput = (value: Owner) => {

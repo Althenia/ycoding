@@ -12,6 +12,7 @@ use std::{
 
 const MAGIC: &[u8; 8] = b"CUEVEC01";
 const MAX_ENTRIES: usize = 50_000;
+const MAX_FILE_BYTES: u64 = 96 * 1024 * 1024;
 
 pub fn normalized(mut vector: Vec<f32>) -> Option<Vec<f32>> {
     if vector.len() != DIMENSIONS || vector.iter().any(|v| !v.is_finite()) {
@@ -65,6 +66,9 @@ impl VectorCache {
             let Some(entries) = self
                 .path
                 .as_deref()
+                .filter(|p| {
+                    fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES)
+                })
                 .and_then(|p| fs::read(p).ok())
                 .and_then(|bytes| decode(&bytes, &self.revision))
             else {
@@ -101,6 +105,9 @@ impl VectorCache {
     }
 
     pub fn insert(&self, hash: &str, vector: Vec<f32>) {
+        if hash.len() > 128 {
+            return;
+        }
         self.load();
         if let (Some(vector), Ok(mut entries)) = (normalized(vector), self.entries.write()) {
             let key = self.key(hash);

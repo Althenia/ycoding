@@ -122,6 +122,8 @@ test("#134 reflects failed prompt delivery, retries once without duplicate effec
     )
     expect(failedFeedback).toContain("Synthetic failed prompt")
 
+    expect(await readPromptMutations(page)).toEqual([{ operation: "session.prompt", id: promptID }])
+    expect(await page.evaluate(`document.activeElement === document.querySelector('.composer-resident textarea.composer__input')`)).toBe(true)
     const failedRects = await readActionRects(page)
     expect(failedRects.map((row) => row.label)).toEqual(beforeRects.map((row) => row.label))
     for (let i = 0; i < beforeRects.length; i++) {
@@ -129,7 +131,7 @@ test("#134 reflects failed prompt delivery, retries once without duplicate effec
       expect(Math.abs(failedRects[i]!.y - beforeRects[i]!.y)).toBeLessThanOrEqual(1)
     }
 
-    await page.evaluate(`document.querySelector('[data-component-state="134"] button[data-action="retry-held-send"]').click()`)
+    await page.evaluate(`window.scriptReply('The retry was admitted once'); document.querySelector('[data-component-state="134"] button[data-action="retry-held-send"]').click()`)
     await until(page, `window.remoteMutationReport().filter((item) => item.operation === 'session.prompt').length === 2`, "retry prompt dispatched")
     const afterRetry = await readPromptMutations(page)
     expect(afterRetry).toEqual([
@@ -145,6 +147,9 @@ test("#134 reflects failed prompt delivery, retries once without duplicate effec
     )
     expect((await readPromptMutations(page)).length).toBe(2)
 
+    await until(page, `window.providerAuthState().view?.messages.some(message => message.id === 'msg_reply_' + ${JSON.stringify(promptID)})`, "retry acknowledgement in the Session history")
+    expect(await page.evaluate(`window.providerAuthState().view.messages.filter(message => message.kind === 'user' && message.text === 'Retry through 134').map(message => message.id)`)).toEqual([promptID])
+    expect(await readPromptMutations(page)).toEqual(afterRetry)
     const settledRects = await readActionRects(page)
     for (let i = 0; i < beforeRects.length; i++) {
       expect(Math.abs(settledRects[i]!.x - beforeRects[i]!.x)).toBeLessThanOrEqual(1)

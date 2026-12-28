@@ -304,9 +304,17 @@ uncertain effects never replay. Await `shutdown` to join cleanup, or `closed` to
 observe an exited generation. Diagnostics retain enum categories, not stderr or
 payloads. Processes are trusted and have ambient OS authority, not a sandbox.
 
+Session context hooks cannot reorder, rewrite or drop host messages, including
+messages without IDs. A returned origin must identify that exact message in its
+original position with the same role, content, metadata and native data. Only
+trusted hooks may append new messages under the extension contract.
+
 Failed Session context hooks emit a Core warning with extension, hook, Session
 and route identities, without request payloads. Preparation appends the bounded
-failure notice and continues through subsequent hooks.
+failure notice and continues through subsequent hooks. Sent warnings, recovery
+instructions and answer corrections stay at their original Session positions
+while the corresponding input remains eligible, including after restart.
+They are not new prompts or permission decisions.
 
 `extension::Activation` owns one Location's configured and inherited extensions.
 Construct it with the Location directory, deadlines, `Arc<Registry>`,
@@ -1185,16 +1193,19 @@ does not exceed the reported cache writes; any other count keeps the catalog
 cache-write rate for all writes. `session.step.ended` also carries the model
 context limit and `providerCache`: the route's cache mechanism
 (`session::cache_diagnostics`) with `readReported` and `writeReported`. Missing
-provider cache telemetry is unreported, not a reported zero; the token totals
-stay numeric zero.
+provider cache telemetry is unreported, not a reported zero. Across physical
+attempts, each counter is complete only when every attempt reported it. Preserve
+known subtotals even when input or pricing is incomplete. Never substitute
+context occupancy for eligible input in a [cache rate](../../specs/provider-usage.md#durable-provider-request-usage).
 
 Each logical Step ends with one durable `session.provider.request.recorded`
 fact folded into the provider request and per-model usage tables. It carries the
 request number, physical attempt count, route, prompt-cache namespace
 (`session::prompt_cache`), system and tool digests, the account identity digest,
-invalidation classification, cache-read reporting, estimated cost and tokens. A
-Step that never settled records `provider-not-reported` with zero usage; an
-interrupted Step records its request best effort after terminal failure. The
+invalidation classification, cache reporting, estimated cost and tokens. An
+interrupted Step records its request best effort after terminal failure. A
+missing report cannot erase earlier attempt counts or establish a complete
+price. The
 account identity digest hashes the saved credential identity and account
 generation, or the configured API key material, endpoint and organization; it
 does not include OAuth or bearer-token material.
@@ -1253,8 +1264,14 @@ continuation. The runner captures the Session's continuation authority (generati
 and context revision), fingerprints the request (Session, route, model, variant,
 connection identity, represented message boundary, prompt-cache namespace,
 instruction, tool and option digests), and sends `previous_response_id` with
-`continuationInputStart` only when the stored fingerprint matches. A changed
-account, model, tools or options yields a full replay. The settled response is
+`continuationInputStart` only when the stored fingerprint matches. The first
+unrepresented input begins the suffix, including any volatile items. A changed
+account, model, tools, options or represented item (including its identity and
+metadata) yields a full authorized replay, even if the lowered text is equal.
+Provider and model defaults cannot supply `previousResponseId` or
+`continuationInputStart`, including on a full retry. Unrelated settings still
+apply. Stateless WebSockets may reuse a validated process-local anchor on the
+same socket; this does not create durable continuation state. The settled response is
 remembered under the same authority; a stale generation or revision is refused
 by the store. Provider requests record `continued` or `full`.
 

@@ -239,7 +239,54 @@ impl DiagnosticRequest {
     }
 }
 
-table!(versioned 4, RequestTable, Request, "session_provider_request", {
+trait RequestCoverage: Clone {
+    fn fields(&mut self) -> (&mut Document<token_usage::Info>, &mut Option<i64>);
+
+    fn pack(&self) -> Result<Self, Error> {
+        let mut record = self.clone();
+        let (tokens, reported) = record.fields();
+        if let Some(value) = *reported {
+            let JsonValue::Object(mut object) = tokens.value().clone() else {
+                return Err(Error::Incompatible("invalid usage tokens"));
+            };
+            check(matches!(value, 0 | 1), "cache_write_reported")?;
+            let key = "$ycoding.cacheWriteReported.1".into();
+            if object.insert(key, JsonValue::Bool(value == 1)).is_some() {
+                return Err(Error::Incompatible("reserved usage token field"));
+            }
+            *tokens = Document::new(JsonValue::Object(object))?;
+        }
+        Ok(record)
+    }
+
+    fn unpack(&mut self) -> Result<(), Error> {
+        let (tokens, reported) = self.fields();
+        let key = "$ycoding.cacheWriteReported.1".into();
+        if let JsonValue::Object(object) = tokens.value()
+            && let Some(JsonValue::Bool(value)) = object.get(&key)
+        {
+            *reported = Some(i64::from(*value));
+            let mut object = object.clone();
+            object.remove(&key);
+            *tokens = Document::new(JsonValue::Object(object))?;
+        }
+        Ok(())
+    }
+}
+
+impl RequestCoverage for Request {
+    fn fields(&mut self) -> (&mut Document<token_usage::Info>, &mut Option<i64>) {
+        (&mut self.tokens, &mut self.cache_write_reported)
+    }
+}
+
+impl RequestCoverage for UsageAnalyticsRequest {
+    fn fields(&mut self) -> (&mut Document<token_usage::Info>, &mut Option<i64>) {
+        (&mut self.tokens, &mut self.cache_write_reported)
+    }
+}
+
+table!(versioned 4 write 3 with RequestCoverage, RequestTable, Request, "session_provider_request", {
     id: LosslessString, session_id: LosslessString, input_id: Option<LosslessString>, assistant_message_id: Option<LosslessString>,
     connection_identity_digest: Option<LosslessString>, source: LosslessString, agent: LosslessString, model: Document<model::Ref>,
     route_id: LosslessString, prompt_cache_key: LosslessString, system_digest: LosslessString, tool_digest: LosslessString,
@@ -260,7 +307,7 @@ table!(versioned 4, RequestTable, Request, "session_provider_request", {
     super::source_changed(tx, "session_provider_request", Self::primary_key(r), false)?;
 });
 
-table!(versioned 4, UsageAnalyticsRequestTable, UsageAnalyticsRequest, "usage_analytics_request", {
+table!(versioned 4 write 3 with RequestCoverage, UsageAnalyticsRequestTable, UsageAnalyticsRequest, "usage_analytics_request", {
     id: LosslessString, session_id: LosslessString, project_id: LosslessString, directory: LosslessString,
     workspace_id: Option<LosslessString>, session_updated: i64, agent: LosslessString, source: LosslessString,
     model: Document<model::Ref>, usage_anchor: Option<Document<usage_anchor::Ref>>, task_path: Document<Vec<LosslessString>>,

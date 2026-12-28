@@ -22,6 +22,142 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.5.0-alpha.1",
+    date: "2026-12-28",
+    title: "Pre-release: Session history and cache reporting for macOS on Apple Silicon",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Open Guided tour in the Mac app’s Screen index to explore the controls without starting a task.",
+      },
+      {
+        tag: "Added",
+        text: "In Focus, scroll up at the top or press Page Up to read earlier messages without losing your place.",
+      },
+      {
+        tag: "Added",
+        text: "Choose Jump to live to return to the latest reply.",
+      },
+      {
+        tag: "Changed",
+        text: "This is the first release to use the new Usage data format.",
+      },
+      {
+        tag: "Changed",
+        text: "Before upgrading, quit YCoding, run `ycoding service stop` and back up the closed store and the old programs together.",
+      },
+      {
+        tag: "Changed",
+        text: "Never open the upgraded store with an older version.",
+      },
+      {
+        tag: "Changed",
+        text: "To go back, restore the old programs and their matching pre-upgrade backup together.",
+      },
+      {
+        tag: "Changed",
+        text: "To update an existing installation, run `ycoding update --version 0.5.0-alpha.1`.",
+      },
+      {
+        tag: "Changed",
+        text: "Remove from workspace moves a Session to Removed, where you can restore it.",
+      },
+      {
+        tag: "Changed",
+        text: "Archive moves a Session to Archived, where Restore brings it back.",
+      },
+      {
+        tag: "Changed",
+        text: "Delete permanently removes the Session and its descendants and cannot be undone.",
+      },
+      {
+        tag: "Changed",
+        text: "The direct Claude Code connection now uses Claude Code 2.1.358 by default.",
+      },
+      {
+        tag: "Fixed",
+        text: "Sessions you open with Load more stay visible when the sidebar refreshes.",
+      },
+      {
+        tag: "Fixed",
+        text: "The sidebar and switcher remember your place separately for each filter until you change the search.",
+      },
+      {
+        tag: "Fixed",
+        text: "If older messages fail to load in Focus, scroll up at the top to retry.",
+      },
+      {
+        tag: "Fixed",
+        text: "Retrying a deletion after a lost reply affects only the original Session and its descendants.",
+      },
+      {
+        tag: "Fixed",
+        text: "The Mac app saves screen checks separately for each signed-in account and paired Mac.",
+      },
+      {
+        tag: "Fixed",
+        text: "Changes shows edits by this Session and finished subagents; edits by stopped or failed subagents are not listed there.",
+      },
+      {
+        tag: "Fixed",
+        text: "Terminal activity updates leave your draft and reading position in place.",
+      },
+      {
+        tag: "Fixed",
+        text: "The terminal tells you when tasks, subagents or commands are missing and how to refresh the list.",
+      },
+      {
+        tag: "Fixed",
+        text: "Short follow-ups can use the previous task to find relevant repository notes.",
+      },
+      {
+        tag: "Fixed",
+        text: "Recall finds exact tags such as `on-call` even when other notes use similar words.",
+      },
+      {
+        tag: "Fixed",
+        text: "Replies keep requested JSON and literal examples without including accidental tool transcripts.",
+      },
+      {
+        tag: "Fixed",
+        text: "Quoted tool calls stay in the reply instead of running as commands.",
+      },
+      {
+        tag: "Fixed",
+        text: "YCoding checks claims about publishing a release instead of treating a successful build as proof.",
+      },
+      {
+        tag: "Fixed",
+        text: "OpenAI follow-ups keep earlier instructions and tool results in order when new context arrives.",
+      },
+      {
+        tag: "Fixed",
+        text: "Haiku 5.5 keeps your selected effort level on direct Claude Code requests.",
+      },
+      {
+        tag: "Fixed",
+        text: "Usage distinguishes missing cache reads and writes from a reported zero, including after retries.",
+      },
+      {
+        tag: "Fixed",
+        text: "Cache hit percentages use only matching input counts and flag incomplete reports.",
+      },
+      {
+        tag: "Fixed",
+        text: "Usage shows partial cache counts even when the provider omits the token total.",
+      },
+      {
+        tag: "Fixed",
+        text: "An unpriced retry leaves the cost estimate marked incomplete.",
+      },
+      {
+        tag: "Fixed",
+        text: "The terminal clears a subagent’s previous cache percentage when the next reading is missing.",
+      },
+    ],
+  },
+  {
     version: "0.4.3-alpha.3",
     date: "2026-12-27",
     title: "Pre-release: Apple Silicon and Linux x64, command filters and team views",

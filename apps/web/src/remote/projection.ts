@@ -555,6 +555,7 @@ export type SessionView = {
   readonly lastError?: { readonly code: string; readonly message: string }
   readonly autonomy?: SessionAutonomyView
   readonly executionStarted?: number
+  readonly executionObserved?: "settled" | "restarted"
   readonly messages: readonly RemoteMessageView[]
   readonly compactionHistory?: RemoteCompactionHistory
   readonly compactionBrowse?: CompactionBrowseView
@@ -1270,7 +1271,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "session.renamed":
       return { ...view, title: stringField(data.title) ?? view.title, updatedAt: now }
     case "session.archived":
-      return { ...view, archived: true, removed: data.removed === true, updatedAt: now }
+      return { ...view, archived: true, removed: view.removed === true || data.removed === true, updatedAt: now }
     case "session.unarchived":
       return { ...view, archived: false, removed: false, updatedAt: now }
     case "session.agent.selected":
@@ -1294,17 +1295,17 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         contextWindow: window && { ...window, ...(estimated ? { estimated: true } : {}), ...(stepDiagnostics ? { stepDiagnostics } : {}) }, updatedAt: now }
     }
     case "session.execution.started":
-      return { ...clearAssistantRetry(view), status: "running", executionStarted: now, updatedAt: now }
+      return { ...clearAssistantRetry(view), status: "running", executionObserved: view.executionObserved === "settled" ? "restarted" : undefined, executionStarted: now, updatedAt: now }
     case "session.execution.succeeded":
-      return { ...clearAssistantRetry(view), status: "idle", executionStarted: undefined, updatedAt: now, activeAt }
+      return { ...clearAssistantRetry(view), status: "idle", executionObserved: "settled", executionStarted: undefined, updatedAt: now, activeAt }
     case "session.execution.failed":
-      return { ...clearAssistantRetry(view), status: "failed", executionStarted: undefined, lastError: readError(data.error), updatedAt: now, activeAt }
+      return { ...clearAssistantRetry(view), status: "failed", executionObserved: "settled", executionStarted: undefined, lastError: readError(data.error), updatedAt: now, activeAt }
     case "session.execution.interrupted":
-      return { ...clearAssistantRetry(view), status: "interrupted", executionStarted: undefined, updatedAt: now, activeAt }
+      return { ...clearAssistantRetry(view), status: "interrupted", executionObserved: "settled", executionStarted: undefined, updatedAt: now, activeAt }
     case "session.status":
       return applyStatus(view, data, now)
     case "session.idle":
-      return { ...clearAssistantRetry(view), status: "idle", executionStarted: undefined, updatedAt: now }
+      return { ...clearAssistantRetry(view), status: "idle", executionObserved: "settled", executionStarted: undefined, updatedAt: now }
     case "session.retry.scheduled":
       return { ...withAssistant(view, data, now, (message) => ({ ...message, parts: message.parts.filter((part) => part.kind === "tool" && part.ran !== undefined && (part.status === "completed" || part.status === "failed")), retry: readAssistantRetry(data) ?? message.retry })), status: "running", updatedAt: now }
     case "session.input.admitted":

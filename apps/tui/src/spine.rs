@@ -94,7 +94,7 @@ pub(crate) fn paint(lines: &mut [Line], width: usize, spine: &Spine) {
             (Some(node), false) => glyph(node, spine),
             (None, false) if live && row > trail => {
                 let colour = if spine.gate { spine.pulse.ink() } else { INFO };
-                let (text, colour) = flowing(row, colour);
+                let (text, colour) = flowing(row - trail - 1, colour);
                 (text, style(colour, BACKGROUND, false))
             }
             (None, false) => ("│", style(SEPARATOR, BACKGROUND, false)),

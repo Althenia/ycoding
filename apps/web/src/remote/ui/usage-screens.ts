@@ -239,7 +239,8 @@ export function usageTaskOwner(row: Pick<UsageReportRow, "owner">, deviceID?: st
   }
 }
 
-export const REPORT_PREPARING_SETTLE_DELAYS_MS: readonly number[] = [250, 750, 2000, 9000, 9000, 9000, 9000, 9000, 9000, 9000]
+export const MISSING_REPORT_RETRY_DELAYS_MS: readonly number[] = [250, 750, 2000]
+export const REPORT_PREPARING_SETTLE_DELAYS_MS: readonly number[] = [...MISSING_REPORT_RETRY_DELAYS_MS, 9000, 9000, 9000, 9000, 9000, 9000, 9000]
 
 export function usageTickRead(phases: readonly (string | undefined)[]) {
   return phases.includes("preparing") ? { reason: "settle" } as const : { reason: "reconnect", section: "quota" } as const

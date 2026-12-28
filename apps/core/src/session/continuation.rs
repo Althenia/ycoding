@@ -38,15 +38,11 @@ pub struct Fingerprint {
 
 impl Fingerprint {
     pub fn digest(&self) -> String {
-        sha256(&canonical_json(&self.value(true)))
+        sha256(&canonical_json(&self.value()))
     }
 
-    fn digest_without_volatile(&self) -> String {
-        sha256(&canonical_json(&self.value(false)))
-    }
-
-    fn value(&self, volatile: bool) -> JsonValue {
-        let encoder = ObjectEncoder::new()
+    fn value(&self) -> JsonValue {
+        ObjectEncoder::new()
             .field("sessionID", &self.session)
             .field("contextRevision", &(self.context_revision as f64))
             .field(
@@ -75,17 +71,12 @@ impl Fingerprint {
             .field("promptCacheKey", self.prompt_cache_key.as_str())
             .field("instructionsDigest", self.instructions_digest.as_str())
             .field("toolsDigest", self.tools_digest.as_str())
-            .field("optionsDigest", self.options_digest.as_str());
-        if volatile {
-            encoder
-                .field(
-                    "volatileContextDigest",
-                    self.volatile_context_digest.as_str(),
-                )
-                .finish()
-        } else {
-            encoder.finish()
-        }
+            .field("optionsDigest", self.options_digest.as_str())
+            .field(
+                "volatileContextDigest",
+                self.volatile_context_digest.as_str(),
+            )
+            .finish()
     }
 }
 
@@ -140,6 +131,17 @@ impl Service {
         fingerprint: &Fingerprint,
         complete_message_ids: &[LosslessString],
     ) -> Result<Option<State>, Error> {
+        self.select_continuation_at(fingerprint, complete_message_ids, |_| {
+            Some(fingerprint.volatile_context_digest.clone())
+        })
+    }
+
+    pub(super) fn select_continuation_at(
+        &self,
+        fingerprint: &Fingerprint,
+        complete_message_ids: &[LosslessString],
+        prefix: impl FnOnce(usize) -> Option<String>,
+    ) -> Result<Option<State>, Error> {
         if !fingerprint.provider.eq("openai") || !is_responses_route(&fingerprint.route_id) {
             return Ok(None);
         }
@@ -178,13 +180,20 @@ impl Service {
             options_digest: text(&row.options_digest),
             volatile_context_digest: text(&row.volatile_context_digest),
         };
+        let Some(volatile_context_digest) = usize::try_from(stored.represented_message_count)
+            .ok()
+            .and_then(prefix)
+        else {
+            return Ok(None);
+        };
         let candidate = Fingerprint {
+            volatile_context_digest,
             represented_through_message_id: stored.represented_through_message_id.clone(),
             represented_message_count: stored.represented_message_count,
             ..fingerprint.clone()
         };
         let matches = row.continuation_fingerprint.as_str() == Some(candidate.digest().as_str())
-            || stored.digest_without_volatile() == candidate.digest_without_volatile();
+            && stored.volatile_context_digest == candidate.volatile_context_digest;
         Ok(matches.then_some(State {
             fingerprint: stored,
             response_id: row.response_id,
@@ -238,12 +247,7 @@ pub fn instructions_digest(
         &ObjectEncoder::new()
             .field(
                 "system",
-                &JsonValue::Array(
-                    system
-                        .iter()
-                        .map(|part| JsonValue::String(part.text.clone()))
-                        .collect(),
-                ),
+                &JsonValue::Array(system.iter().map(crate::extension::context::text).collect()),
             )
             .field(
                 "updates",
@@ -259,9 +263,15 @@ pub fn instructions_digest(
 }
 
 pub fn volatile_digest(messages: &[ycoding_ai::llm::Message]) -> String {
-    sha256(&canonical_json(&JsonValue::Array(
-        messages.iter().map(message_value).collect(),
-    )))
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    for message in messages {
+        hash.update(ycoding_schema::stringify_json(&message_value(message)).as_bytes());
+    }
+    hash.finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 pub fn options_digest(request: &ycoding_ai::llm::Request) -> String {
@@ -384,19 +394,7 @@ pub fn options_digest(request: &ycoding_ai::llm::Request) -> String {
 
 fn message_value(message: &ycoding_ai::llm::Message) -> JsonValue {
     ObjectEncoder::new()
-        .field("role", format!("{:?}", message.role).as_str())
-        .field(
-            "content",
-            &JsonValue::Array(
-                message
-                    .content
-                    .iter()
-                    .map(|part| match part {
-                        ycoding_ai::llm::Part::Text(text) => JsonValue::String(text.text.clone()),
-                        other => JsonValue::String(format!("{other:?}").into()),
-                    })
-                    .collect(),
-            ),
-        )
+        .field("contextOnly", &message.context_only)
+        .field("message", &crate::extension::context::message(0, message))
         .finish()
 }

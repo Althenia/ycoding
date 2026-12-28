@@ -4,6 +4,7 @@ use crate::catalog::{definition, index_definition};
 use crate::dispatch::{Dispatch, Notice};
 use crate::metadata::{bootstrap, commit_error};
 use crate::session::{Event, collection, tool_result};
+use crate::usage_cells::coverage;
 use crate::{Catalog, Error, IndexDefinition, KeyPart, Metadata, TableSpec, tuple_key};
 use redb::{
     Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
@@ -2627,7 +2628,15 @@ impl Write<'_> {
     pub(crate) fn catalog(&self) -> Catalog {
         self.catalog
     }
-    fn materialize<T: TableSpec>(&mut self, record: T::Record) -> Result<T::Record, Error> {
+    fn materialize<T: TableSpec>(&mut self, mut record: T::Record) -> Result<T::Record, Error> {
+        coverage::restore::<T>(&mut record, |key| {
+            self.work(1)?;
+            Ok(self
+                .transaction
+                .open_table(definition("storage_metadata"))?
+                .get(key)?
+                .map(|value| value.value().to_vec()))
+        })?;
         tool_result::read::<T>(self.catalog, record, |k| {
             self.get::<crate::resources::KvTable>(k)
         })
@@ -2651,6 +2660,7 @@ impl Write<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         for key in &keys {
             table.remove(key.as_slice())?;
+            coverage::store(self.transaction, name, key, None)?;
         }
         if !keys.is_empty() {
             self.dirty = true;
@@ -3005,6 +3015,12 @@ impl Write<'_> {
             tool_result::remove::<T>(self, old, &key)?;
         }
         let encoded = tool_result::encode::<T>(self, record, &key)?;
+        coverage::store(self.transaction, T::NAME, &key, Some(record))?;
+        if T::NAME == crate::analytics::facts::CursorTable::NAME
+            && key == tuple_key(&[KeyPart::String(&crate::usage_cells::CONSUMER.into())])
+        {
+            coverage::checkpoint(self.transaction, &encoded)?;
+        }
         self.transaction
             .open_table(definition(T::NAME))?
             .insert(key.as_slice(), encoded.as_slice())?;
@@ -3071,6 +3087,7 @@ impl Write<'_> {
                 crate::session::attachment::changed::<T>(self, Some(&old), None)?;
             }
             tool_result::remove::<T>(self, &old, key)?;
+            coverage::store(self.transaction, T::NAME, key, None)?;
             self.transaction
                 .open_table(definition(T::NAME))?
                 .remove(key)?;
@@ -3369,9 +3386,24 @@ impl SnapshotStatement<'_> {
 impl Snapshot {
     fn materialize<T: TableSpec>(
         &self,
-        record: T::Record,
+        mut record: T::Record,
         budget: Option<&ReadBudget>,
     ) -> Result<T::Record, Error> {
+        coverage::restore::<T>(&mut record, |key| {
+            if let Some(budget) = budget {
+                budget.reserve()?;
+            }
+            Ok(self
+                .read
+                .open_table(definition("storage_metadata"))?
+                .get(key)?
+                .map(|value| {
+                    if let Some(budget) = budget {
+                        budget.observe("storage_metadata");
+                    }
+                    value.value().to_vec()
+                }))
+        })?;
         tool_result::read::<T>(self.catalog, record, |k| {
             self.get_with_budget::<crate::resources::KvTable>(k, budget)
         })

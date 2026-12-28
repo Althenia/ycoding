@@ -211,6 +211,7 @@ message Checked {{ required LosslessString value = 1 [(ycoding.v5.constraints) =
 #[test]
 fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     use std::collections::BTreeMap;
+    use ycoding_protocol::v5::{PeerRole, ScopeKind};
     let operations = &*ycoding_protocol::OPERATIONS;
     assert_eq!(operations.len(), 307);
     for (name, id, roles) in [
@@ -254,6 +255,7 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
         ("session.scenario.save", 4131, &[1, 2, 3][..]),
         ("session.scenario.list", 4132, &[1, 2, 3][..]),
         ("session.pending.edit", 4133, &[1, 2, 3][..]),
+        ("session.interaction.detail", 4134, &[1, 2, 3][..]),
         ("session.revert.clear", 4057, &[1, 2, 3][..]),
         ("session.revert.commit", 4058, &[1][..]),
         ("session.revert.stage", 4059, &[1, 2, 3][..]),
@@ -278,6 +280,20 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
             .unwrap();
         assert_eq!(operation.operation_id, id, "{name}");
         assert_eq!(operation.roles, roles, "{name}");
+        if matches!(id, 2036..=2039 | 2041) {
+            assert_eq!(operation.scope, ScopeKind::Location as i32, "{name}");
+            assert_eq!(operation.role_scopes.len(), 2, "{name}");
+            for role in [PeerRole::RemoteClient, PeerRole::Relay] {
+                assert!(
+                    operation.role_scopes.iter().any(|rule| {
+                        rule.role == role as i32
+                            && rule.scopes
+                                == [ScopeKind::Session as i32, ScopeKind::Workspace as i32]
+                    }),
+                    "{name} for {role:?}"
+                );
+            }
+        }
     }
     for (name, id) in [
         ("remote.mcp.get", 3054),
@@ -369,8 +385,8 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     assert_eq!(
         patterns,
         BTreeMap::from([
-            (vec![1], 140),
-            (vec![1, 2, 3], 149),
+            (vec![1], 139),
+            (vec![1, 2, 3], 150),
             (vec![2, 3], 14),
             (vec![2], 4),
         ]),

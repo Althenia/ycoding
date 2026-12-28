@@ -12,7 +12,7 @@ tags:
 - explicit-writes
 generated:
   by: agent:ycoding
-  at: '2026-12-15T10:37:50Z'
+  at: '2026-12-27T22:29:05+07:00'
 verified: []
 sources:
 - id: memory-doc
@@ -52,7 +52,7 @@ The default base is `<data>/memory`, with `memory/repository/repo_<sha256>/` and
 YCoding concepts enter memory through explicit, permission-checked writes by the `memory` tool, and every write, supersede, retire, delete, restore, purge, graph export, model install and applied vacuum needs `memory_write` plus a `file_mutation` guardrail reservation on the collection root.[^memory-doc][^tool]
 A managed write needs a body, at least one source with an id and a resource, an explicit `verified` field and at least one tag, and every declared source id must be cited by a `[^id]` footnote in prose.[^memory-doc]
 The harness stamps `generated` authorship and never accepts a new verification event or a human actor from an agent.[^memory-doc]
-No automatic path writes concepts; Harness² keeps its lessons in its own store outside memory.[^memory-doc]
+Only explicit writes can add concepts. A repository finding submitted with `x-ycoding-validation` is checked against the cited Markdown line and its SHA-256 before the worker commits it. The worker rechecks the submitting Session and its permissions and cannot replace a conflicting concept or add a verification. Harness² keeps its lessons separately.[^memory-doc]
 YCoding never extracts concepts from Session transcripts, and compaction summaries are never written to memory.[^memory-doc]
 
 ## Automatic Recall
@@ -87,6 +87,5 @@ Semantic ranking needs the local embedding model that the `model-install` action
 [^okf-spec]: Open Knowledge Format specification
 [^worktree]: repo:///apps/core/src/platform/worktree/mod.rs
 [^tool]: repo:///apps/core/src/tools/builtin/memory.rs
-[^experience]: repo:///apps/core/src/resources/memory/experience.rs
 [^recall]: repo:///apps/core/src/session/recall.rs
 [^arch-doc]: repo:///docs/architecture.md

@@ -117,28 +117,28 @@ impl Validation {
         }
         {
             let snapshot = client.snapshot()?;
-            if !recovering(&snapshot)? {
-                if !cursor.inspect(&snapshot)? {
+            let rebuilding = recovering(&snapshot)?;
+            if !rebuilding && !cursor.inspect(&snapshot)? {
+                return Ok(Step::Pending);
+            }
+            cursor.damaged |= coverage::foreign_projection(&snapshot.read)?;
+            if cursor.damaged {
+                if !rebuilding && !cursor.coverage.prove(&snapshot)? {
                     return Ok(Step::Pending);
                 }
-                if cursor.damaged {
-                    if !cursor.coverage.prove(&snapshot)? {
-                        return Ok(Step::Pending);
-                    }
+                drop(snapshot);
+                client.submit_background(start)?.wait()?;
+            } else if !rebuilding && !analytics::facts::behind_floor(&snapshot, CONSUMER)? {
+                let position = position(&snapshot)?;
+                let target = *cursor.replay_until.get_or_insert(position.high_water);
+                if position.cursor < target {
                     drop(snapshot);
-                    client.submit_background(start)?.wait()?;
-                } else if !analytics::facts::behind_floor(&snapshot, CONSUMER)? {
-                    let position = position(&snapshot)?;
-                    let target = *cursor.replay_until.get_or_insert(position.high_water);
-                    if position.cursor < target {
-                        drop(snapshot);
-                        let consumed =
-                            analytics::facts::consume(client, CONSUMER, BATCH, project_fact)?;
-                        if consumed.position.cursor < target {
-                            return Ok(Step::Replayed(consumed));
-                        }
-                        replayed = Some(consumed);
+                    let consumed =
+                        analytics::facts::consume(client, CONSUMER, BATCH, project_fact)?;
+                    if consumed.position.cursor < target {
+                        return Ok(Step::Replayed(consumed));
                     }
+                    replayed = Some(consumed);
                 }
             }
         }

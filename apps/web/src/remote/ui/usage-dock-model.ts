@@ -1,5 +1,5 @@
 import { compactTokens } from "./focus-context-model"
-import { money, type UsageReport, type UsageReportRow } from "./usage-model"
+import { cacheLowerBound, cacheOnlyNote, inputTokens, money, outputTokens, tokenCount, tokenLowerBound, type UsageReport, type UsageReportRow } from "./usage-model"
 
 export type UsageDockRange = "7d" | "4w"
 export type UsageDockMetric = "tokens" | "cost"
@@ -14,6 +14,8 @@ export type UsageDockBar = {
   readonly cost: number | undefined
   readonly requests: number
   readonly usageReportedRequests: number
+  readonly partialCache: boolean
+  readonly cacheNote?: string
   readonly pricedRequests: number
   readonly unpricedRequests: number
   readonly value: number
@@ -31,6 +33,8 @@ export type UsageDockSeries = {
   readonly totalCost: number | undefined
   readonly totalRequests: number
   readonly usageReportedRequests: number
+  readonly partialCache: boolean
+  readonly cacheNote?: string
   readonly pricedRequests: number
   readonly unpricedRequests: number
   readonly anyPriced: boolean
@@ -84,11 +88,11 @@ function rowTokens(row: UsageReportRow | undefined): {
   readonly reported: number
 } {
   if (!row) return { input: 0, output: 0, measured: false, reported: 0 }
-  const reported = row.usageReportedRequests ?? row.physical
+  const reported = row.usageReportedRequests ?? row.logical
   const measured = reported > 0
   return {
-    input: row.tokens.input,
-    output: row.tokens.output,
+    input: inputTokens(row.tokens),
+    output: outputTokens(row.tokens),
     measured,
     reported,
   }
@@ -134,7 +138,7 @@ export function buildUsageDockSeries(
         const tokens = rowTokens(row)
         const coverage = rowCoverage(row)
         const totalTokens = tokens.input + tokens.output
-        const requests = row?.physical ?? 0
+        const requests = row?.logical ?? 0
         const cost = row?.cost
         const value = metric === "cost" ? cost ?? 0 : tokens.measured ? totalTokens : 0
         return {
@@ -147,6 +151,8 @@ export function buildUsageDockSeries(
           cost,
           requests,
           usageReportedRequests: tokens.reported,
+          partialCache: row !== undefined && cacheLowerBound(row),
+          cacheNote: row && !tokens.measured ? cacheOnlyNote([row]) : undefined,
           pricedRequests: coverage.priced,
           unpricedRequests: coverage.unpriced,
           value,
@@ -163,7 +169,7 @@ export function buildUsageDockSeries(
         const output = tokenParts.reduce((sum, part) => sum + part.output, 0)
         const usageReportedRequests = tokenParts.reduce((sum, part) => sum + part.reported, 0)
         const tokensMeasured = tokenParts.some(part => part.measured)
-        const requests = days.reduce((sum, row) => sum + row.physical, 0)
+        const requests = days.reduce((sum, row) => sum + row.logical, 0)
         const pricedRequests = days.reduce((sum, row) => sum + rowCoverage(row).priced, 0)
         const unpricedRequests = days.reduce((sum, row) => sum + rowCoverage(row).unpriced, 0)
         const pricedDays = days.filter(row => row.cost !== undefined)
@@ -179,6 +185,8 @@ export function buildUsageDockSeries(
           cost,
           requests,
           usageReportedRequests,
+          partialCache: days.some(cacheLowerBound),
+          cacheNote: tokensMeasured ? undefined : cacheOnlyNote(days),
           pricedRequests,
           unpricedRequests,
           value: metric === "cost" ? cost ?? 0 : tokensMeasured ? totalTokens : 0,
@@ -213,6 +221,11 @@ export function buildUsageDockSeries(
     totalCost,
     totalRequests,
     usageReportedRequests,
+    partialCache: rawBars.some(bar => bar.partialCache),
+    cacheNote: tokensMeasured ? undefined : cacheOnlyNote((report?.rows ?? []).filter(row => {
+      const day = dayEpochFromKey(row.key.slice(0, 10))
+      return day <= todayEpoch && day > todayEpoch - (range === "7d" ? 7 : 28) * dayMs
+    })),
     pricedRequests,
     unpricedRequests,
     anyPriced,
@@ -238,15 +251,15 @@ export function usageDockOutsideProject(report: UsageReport | undefined, metric:
 }
 
 function projectFigure(row: UsageReportRow, metric: UsageDockMetric): UsageDockProjectRow {
-  const tokens = row.tokens.input + row.tokens.output
-  const tokensMeasured = (row.usageReportedRequests ?? row.physical) > 0
+  const tokens = tokenCount(row.tokens)
+  const tokensMeasured = (row.usageReportedRequests ?? row.logical) > 0
   const valueText = metric === "cost"
     ? row.cost !== undefined
       ? dockCost(row.cost, row.costCoverage?.unpricedRequests ?? 0)
       : "Not priced"
     : tokensMeasured
-      ? compactTokens(tokens)
-      : "No counts"
+      ? `${tokenLowerBound(row) ? "≥" : ""}${compactTokens(tokens)}`
+      : cacheOnlyNote([row]) ?? "No counts"
   return {
     key: row.key,
     label: row.label || row.key,

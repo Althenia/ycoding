@@ -3749,7 +3749,7 @@ pub(crate) fn session_status(app: &App, tick: usize) -> chrome::Status {
         } else {
             "⋯"
         };
-        ("cooking", SUCCESS, Some(frame))
+        ("", SUCCESS, Some(frame))
     } else if app
         .transcript
         .messages
@@ -3761,7 +3761,7 @@ pub(crate) fn session_status(app: &App, tick: usize) -> chrome::Status {
     {
         ("provider error", crate::chrome::ERROR, None)
     } else if app.id.is_some() && !app.fresh {
-        ("Synchronizing session…", SUBDUED, None)
+        ("", SUBDUED, None)
     } else {
         ("ready", SUBDUED, None)
     };
@@ -3814,6 +3814,7 @@ pub(crate) fn rail_hit(
 
 struct SessionGeometry {
     compact: bool,
+    top_padding: bool,
     header_rows: usize,
     sibling_rows: usize,
     placement: Option<crate::rail::Placement>,
@@ -3941,25 +3942,55 @@ impl SessionGeometry {
         } else {
             crate::composer::panel(app, main, height, app.presentation_time())
         };
+        let can_use_padding = dock.is_none()
+            && !answering
+            && !crate::composer::worker(app)
+            && app.clipboard_notice.is_none()
+            && crate::undo::notice(app).is_none()
+            && app.offered_editor_selection().is_none();
+        let share_padding = width < 148 && height <= 24 && can_use_padding;
         let panel_rows = picker.len();
         let mut live_spots = Vec::new();
         let live_rows = if dock.is_none() && app.sheets.view == crate::sheet::View::Focus {
-            let mut rows = if height >= 24 {
-                crate::live::summary_rows(app, main, &mut live_spots)
-            } else {
-                Vec::new()
-            };
-            rows.extend(crate::live::rows(app, main));
+            let mut rows = crate::live::rows(app, main);
             let count = if panel_rows == 0 { rows.len() } else { 0 };
-            if panel_rows > 0 {
-                live_spots.clear();
-            } else if !answering
+            if rows.is_empty()
+                && !share_padding
+                && panel_rows == 0
+                && height >= 20
+                && app.id.is_some()
+                && !answering
+                && app.collapsed_request().is_none()
+                && !crate::find::engaged(app)
+            {
+                rows.push(chrome::empty(main));
+            }
+            if panel_rows == 0
+                && !answering
                 && !crate::find::engaged(app)
                 && app.collapsed_request().is_none()
-                && let Some(line) =
-                    crate::live::starters(app, main, height, rows.len(), &mut live_spots)
+                && app.rail.tab == crate::rail::Tab::Running
+                && placement.is_some()
+                && crate::rail::side::has_running_work(app)
             {
-                rows.push(line);
+                let start = rows.len();
+                let mut spots = Vec::new();
+                let mut canvas = crate::projects::Canvas::new((main, 1));
+                crate::live::draw_summary(
+                    &mut canvas,
+                    &mut spots,
+                    vec![crate::rail::side::Summary::Links],
+                    (3, 0, main.saturating_sub(6), 1),
+                );
+                if !spots.is_empty() {
+                    live_spots.extend(spots.into_iter().map(|spot| spot.shifted(start)));
+                    rows.extend(canvas.frame(None).lines);
+                }
+                if let Some(line) =
+                    crate::live::starters(app, main, height, rows.len(), &mut live_spots)
+                {
+                    rows.push(line);
+                }
             }
             picker.extend(rows);
             count
@@ -3999,16 +4030,10 @@ impl SessionGeometry {
         };
         let tray_rows = tray.len();
         picker.extend(tray);
-        let compact = width >= 148
-            && dock.is_none()
-            && economics.is_empty()
-            && app.clipboard_notice.is_none()
-            && crate::undo::notice(app).is_none()
-            && app.offered_editor_selection().is_none()
-            && !answering
-            && !crate::composer::worker(app);
+        let compact = width >= 148 && can_use_padding && economics.is_empty();
+        let top_padding = !compact && (live_rows == 0 || !share_padding);
         let body_rows = if economics.is_empty() {
-            usize::from(!compact) + draft_rows(height, draft.len())
+            usize::from(top_padding) + draft_rows(height, draft.len())
         } else {
             economics.len()
         };
@@ -4022,6 +4047,7 @@ impl SessionGeometry {
         };
         Self {
             compact,
+            top_padding,
             header_rows,
             sibling_rows: if (!answering || height >= 21)
                 && rule >= header_rows + picker.len() + 3
@@ -4067,7 +4093,7 @@ impl SessionGeometry {
     }
 
     fn draft_start(&self) -> usize {
-        self.rule + 1 + usize::from(!self.compact)
+        self.rule + 1 + usize::from(self.top_padding)
     }
 }
 
@@ -4949,6 +4975,7 @@ fn session_body(
     let first = layout.draft_start();
     let SessionGeometry {
         compact,
+        top_padding,
         header_rows,
         sibling_rows,
         placement,
@@ -5067,15 +5094,36 @@ fn session_body(
         (row < rule).then_some((column, row as u16))
     });
     lines.extend(question_lines.into_iter().chain(picker).take(room));
+    let offset = track(app, width).start;
     if width >= crate::spine::MIN_WIDTH {
         let spine_end = transcript_end + if has_question { 0 } else { live_rows.min(room) };
+        let gate = deciding || answer.is_some() || app.collapsed_request().is_some();
+        if start > 0
+            && (app.transcript.running || gate)
+            && offset == 0
+            && spine_start == header_rows
+            && header_rows > bar_rows(height)
+            && lines[spine_start..transcript_end]
+                .first()
+                .is_some_and(|line| line.node.is_some())
+        {
+            crate::spine::put(
+                &mut lines[header_rows - 1],
+                width,
+                &[(
+                    1,
+                    "│",
+                    crate::dialog::style(chrome::SEPARATOR, chrome::BAND, false),
+                )],
+            );
+        }
         crate::spine::paint(
             &mut lines[spine_start..spine_end],
             main,
             &crate::spine::Spine {
                 more_above: start > 0,
                 running: app.transcript.running,
-                gate: deciding || answer.is_some() || app.collapsed_request().is_some(),
+                gate,
                 at_end: start + chat >= total,
                 pulse: crate::sheet_view::Pulse::of(app),
                 hues: std::array::from_fn(|index| crate::ink::hue(app, index)),
@@ -5102,7 +5150,7 @@ fn session_body(
                 )
             }));
         } else {
-            if !compact {
+            if top_padding {
                 body.push(if app.clipboard_notice.is_some() {
                     clipboard_notice(app, main)
                 } else if let Some(notice) = crate::undo::notice(app) {
@@ -5176,7 +5224,6 @@ fn session_body(
     if !deciding {
         session_completions(&mut lines, app, main, main, rule);
     }
-    let offset = track(app, width).start;
     for line in &mut lines[header_rows..footer_start] {
         shift(line, offset);
     }

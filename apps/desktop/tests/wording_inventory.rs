@@ -164,6 +164,12 @@ fn the_inventory_scanner_finds_display_text_and_keeps_protocol_values() {
         r#"    format!("{} · incomplete", cost)"#
     ));
     assert!(flagged(other_file, r#"    "$0.00 · incomplete".into()"#));
+    for file in [other_file, Path::new("apps/tui/src/usage/dashboard.rs")] {
+        assert!(flagged(file, r#"    " · incomplete""#));
+        assert!(flagged(file, r#"    format!("{}%{incomplete}", amount)"#));
+        assert!(flagged(file, r#"    .child("Cache hit incomplete")"#));
+        assert!(!flagged(file, r#"    .child("Cache hit not reported")"#));
+    }
     assert!(!flagged(
         other_file,
         r#"        "incomplete" => summary(),"#
@@ -193,4 +199,18 @@ fn the_inventory_scanner_finds_display_text_and_keeps_protocol_values() {
     ));
     assert!(element_id("usage-model-{index}-{key}-incomplete"));
     assert!(!element_id("Search incomplete"));
+}
+
+#[test]
+fn native_cache_rates_qualify_only_partial_measurements() {
+    use serde_json::json;
+    use ycoding_client::usage::cache_hit;
+
+    let mut total =
+        json!({"tokens":{"input":1600,"cache":{"read":700,"write":100}},"cacheReportedInput":1400});
+    assert_eq!(cache_hit(&total), "50% · incomplete");
+    total["tokens"]["input"] = json!(600);
+    assert_eq!(cache_hit(&total), "50%");
+    total["cacheReportedInput"] = serde_json::Value::Null;
+    assert_eq!(cache_hit(&total), "not reported");
 }

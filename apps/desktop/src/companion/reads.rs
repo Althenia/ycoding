@@ -635,6 +635,12 @@ fn unfinished(message: &Value) -> bool {
         && message["error"].is_null()
 }
 
+fn context_used(message: &Value) -> Option<u64> {
+    integer(&message["metadata"], "ycoding.contextUsed")
+        .or_else(|_| integer(&message["diagnostics"], "contextUsed"))
+        .ok()
+}
+
 pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
     for (index, message) in items.iter().enumerate().rev() {
         if text(message, "type")? != "assistant" {
@@ -647,9 +653,7 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
         else {
             continue;
         };
-        let reported = integer(&message["metadata"], "ycoding.contextUsed")
-            .or_else(|_| integer(diagnostics, "contextUsed"))
-            .ok();
+        let reported = context_used(message);
         let used = match reported {
             Some(used) => used,
             None if unfinished(message) => continue,
@@ -776,10 +780,7 @@ fn context_history(items: &[Value]) -> Vec<ContextPoint> {
         let limit = diagnostics["contextLimit"]
             .as_u64()
             .filter(|limit| *limit > 0);
-        let used = item["metadata"]["ycoding.contextUsed"]
-            .as_u64()
-            .or_else(|| diagnostics["contextUsed"].as_u64())
-            .filter(|_| limit.is_some());
+        let used = context_used(item).filter(|_| limit.is_some());
         let model = &item["model"];
         let marker = match previous {
             _ if compacted => Some("Compaction"),
@@ -824,9 +825,14 @@ pub(crate) fn step_cache(items: &[Value]) -> Option<StepCache> {
     let cache_write = integer(cache, "write").ok()?;
     let eligible = u128::from(uncached_input) + u128::from(cache_read) + u128::from(cache_write);
     let diagnostics = &message["diagnostics"]["providerCache"];
+    let limit = integer(&message["diagnostics"], "contextLimit")
+        .ok()
+        .filter(|limit| *limit > 0);
     let read_reported = diagnostics["readReported"]
         .as_bool()
-        .unwrap_or(cache_read > 0);
+        .unwrap_or(cache_read > 0)
+        && limit.is_none_or(|limit| cache_read <= limit)
+        && context_used(message).is_none_or(|used| cache_read <= used);
     let output = integer(tokens, "output").ok()?;
     let reasoning = integer(tokens, "reasoning").ok()?;
     let write_reported = diagnostics["writeReported"]

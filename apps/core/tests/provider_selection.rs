@@ -1366,6 +1366,142 @@ fn tool() -> ToolDefinition {
     }
 }
 
+#[test]
+fn every_enabled_catalog_variant_preserves_ordered_context_through_a_recovery_and_followup() {
+    use ycoding_ai::{auth::Credential, google_interactions};
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(include_str!(
+                "../../runtime/assets/models-dev.snapshot.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(r#"{"providers":{"fixture-compatible":{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{"apiKey":"synthetic","baseURL":"http://127.0.0.1:1/v1"},"models":{"alias":{"variants":[{"id":"custom","body":{"metadata":{"example":"custom"}}},{"id":"none","body":{"metadata":{"example":"none"}}}]}}}}}"#).unwrap()]).unwrap();
+    let api_key = ycoding_schema::credential::Value::decode(
+        &parse_json(r#"{"type":"key","key":"synthetic"}"#).unwrap(),
+    )
+    .unwrap();
+    let oauth = ycoding_schema::credential::Value::decode(&parse_json(r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic","refresh":"synthetic","expires":9007199254740000,"metadata":{"accountID":"synthetic"}}"#).unwrap()).unwrap();
+    let mut tested = std::collections::BTreeMap::new();
+    let mut custom = BTreeSet::new();
+    for record in &catalog.providers {
+        let provider = &record.provider.id;
+        for info in record.models.iter().filter(|info| info.enabled) {
+            let projected = ycoding_core::resources::catalog::project(info, &record.provider);
+            for variant in
+                std::iter::once(None).chain(info.variants.iter().map(|item| Some(&item.id)))
+            {
+                let resolved = model::with_variant(projected.clone(), variant).unwrap();
+                let mut models = if provider.0.as_str() == Some("antigravity") {
+                    vec![
+                        google_interactions::route(google_interactions::Config {
+                            access_token: Credential::value("synthetic"),
+                            identity: google_interactions::Identity {
+                                user_agent: "test".into(),
+                                google_api_client: "test".into(),
+                            },
+                            defaults: Default::default(),
+                        })
+                        .model(resolved.model_id.clone()),
+                    ]
+                } else {
+                    vec![model::from_catalog_model(&resolved, Some(&api_key)).unwrap()]
+                };
+                if provider.0.as_str() == Some("openai") {
+                    models.push(model::from_catalog_model(&resolved, Some(&oauth)).unwrap());
+                }
+                for native in models {
+                    let label =
+                        format!("{provider:?}/{:?}/{variant:?}/{}", info.id, native.route.id);
+                    let route = native.route.clone();
+                    let mut request = Request::new(native);
+                    let options = prompt_cache::provider_options(&prompt_cache::OptionsInput {
+                        route_id: &route.id,
+                        api_model_id: resolved.model_id.as_str().unwrap(),
+                        session_id: &"ses_fixture".into(),
+                        project_id: &"prj_test".into(),
+                        provider_id: &provider.0,
+                        baseline_key: "offline",
+                        endpoint_base_url: Some(&route.endpoint.base_url),
+                        interactive: true,
+                        settings: &prompt_cache::Settings::default(),
+                    });
+                    request.provider_options = Some(options.provider_options);
+                    if let Some(cache) = options.cache {
+                        request.cache = cache;
+                    }
+                    let mut recovery = Message::context("Fixture recovery note");
+                    recovery.volatile = true;
+                    request.system = vec!["Fixture policy".into()];
+                    request.messages = vec![Message::user("Fixture prompt"), recovery];
+                    let first = route
+                        .prepare(&request)
+                        .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                    request.messages.push(Message::assistant(vec![Part::Text(
+                        "Fixture answer".into(),
+                    )]));
+                    request.messages.push(Message::user("Fixture followup"));
+                    let next = route
+                        .prepare(&request)
+                        .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                    let field_name = ["input", "messages", "contents"]
+                        .into_iter()
+                        .find(|name| matches!(field(&first.body, name), Some(JsonValue::Array(_))))
+                        .unwrap_or_else(|| panic!("{label}: input missing"));
+                    let (Some(JsonValue::Array(before)), Some(JsonValue::Array(after))) = (
+                        field(&first.body, field_name),
+                        field(&next.body, field_name),
+                    ) else {
+                        panic!("{label}: history missing")
+                    };
+                    assert!(after.starts_with(before), "{label}: old history changed");
+                    for key in [
+                        "instructions",
+                        "tools",
+                        "system",
+                        "systemInstruction",
+                        "system_instruction",
+                        "prompt_cache_key",
+                    ] {
+                        assert_eq!(
+                            field(&first.body, key),
+                            field(&next.body, key),
+                            "{label}: {key}"
+                        );
+                    }
+                    assert_eq!(
+                        first.encoded_body.matches("Fixture recovery note").count(),
+                        1,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        next.encoded_body.matches("Fixture recovery note").count(),
+                        1,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        next.encoded_body.matches("Fixture followup").count(),
+                        1,
+                        "{label}"
+                    );
+                    if provider.0.as_str() == Some("fixture-compatible") {
+                        custom.insert(variant.map(|id| id.as_str().unwrap().to_owned()));
+                    }
+                    *tested.entry(route.id.clone()).or_insert(0usize) += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        custom,
+        BTreeSet::from([None, Some("custom".to_owned()), Some("none".to_owned())])
+    );
+    assert!(tested.len() >= 6, "{tested:?}");
+    println!("Offline prepared model/variant selections by route: {tested:?}");
+}
+
 #[compio::test]
 async fn test_039_derived_catalog_manifest_covers_entrypoints_variants_and_profiles() {
     let store = support::store();

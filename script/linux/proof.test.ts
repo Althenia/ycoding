@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { failed, listedManifests, passed, suiteRecords } from "./suite-fixture"
+import { failed, listedManifests, passed, sha, suiteRecords } from "./suite-fixture"
 import { validateSuite } from "./suite-proof"
 
 const script = path.join(import.meta.dir, "proof.py")
@@ -11,10 +11,10 @@ const named = checks.map((item) => item.step.replace("{version}", "0.4.7"))
 const steps = [...new Set(["package-0.4.7", "fixture-0.4.8", ...named.filter((step) => step !== "sandbox-ubuntu-24.04-qemu")])]
 const readings = ["ycoding-native needs glibc 2.38", "ycoding-runtime needs glibc 2.38", "ycoding-chrome-host needs glibc 2.34"]
 const sandboxed = "PASS full: a command runs inside bubblewrap and cannot write outside the workspace"
-const source = "a".repeat(64)
+const frozen = `${listedManifests}100644 ${sha("readme")}  README.md\n100644 ${sha("desktop")}  apps/desktop/src/main.rs\n100644 ${sha("web")}  apps/web/src/index.ts\n100644 ${sha("guide")}  docs/guide.md\n`
+const source = sha(frozen)
 
 const rosetta = "UNPROVEN full: this bubblewrap cannot run under Rosetta emulation; the command did not run"
-const digest = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex")
 
 function run(output: string, command: string, ...args: string[]) {
   return Bun.spawnSync(["python3", "-B", script, command, output, source, ...args], { stdout: "pipe", stderr: "pipe" })
@@ -23,12 +23,30 @@ function run(output: string, command: string, ...args: string[]) {
 async function archive(output: string, folder: string, version: string, bytes: string) {
   const name = `ycoding-${version}-linux-x64.tar.gz`
   await Bun.write(path.join(output, `${folder}-${version}`, name), bytes)
-  await Bun.write(path.join(output, `${folder}-${version}`, `ycoding-${version}-checksums.txt`), `${digest(bytes)}  ${name}\n`)
+  await Bun.write(path.join(output, `${folder}-${version}`, `ycoding-${version}-checksums.txt`), `${sha(bytes)}  ${name}\n`)
 }
 
 function receipts(output: string, only = steps) {
   for (const step of only) expect(run(output, "receipt", "0.4.7", step).exitCode).toBe(0)
 }
+
+test("stable 0.5.0 needs its own 0.5.1 fixture and rejects earlier package receipts", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-proof-stable-"))
+  try {
+    await archive(root, "package", "0.5.0", "stable bytes")
+    await archive(root, "fixture", "0.5.1", "private bytes")
+    for (const step of ["package-0.5.0", "fixture-0.5.1"]) {
+      await Bun.write(path.join(root, `${step}.log`), "built")
+      expect(run(root, "receipt", "0.5.0", step).exitCode).toBe(0)
+      expect(run(root, "current", "0.5.0", step).exitCode).toBe(0)
+      expect(await Bun.file(path.join(root, "done", `${step}.json`)).json()).toMatchObject({ version: "0.5.0", next: "0.5.1", source, step })
+      expect(run(root, "current", "0.4.7", step).exitCode).not.toBe(0)
+    }
+    await refused(root, "oldest-glibc: ", "0.5.0")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
 
 test.each(["0.4.3-alpha.2", "0.4.3-alpha.3"])("the Linux alpha %s verifies its own package and uses a stable update fixture", async (version) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-proof-alpha-"))
@@ -38,7 +56,14 @@ test.each(["0.4.3-alpha.2", "0.4.3-alpha.3"])("the Linux alpha %s verifies its o
     await Bun.write(path.join(root, `${step}.log`), "built")
     expect(run(root, "receipt", version, step).exitCode).toBe(0)
     expect(run(root, "current", version, step).exitCode).toBe(0)
+    expect(await Bun.file(path.join(root, "done", `${step}.json`)).json()).toMatchObject({ version, next: "0.4.8", source, step })
   }
+})
+
+test.each(["0.4.3-alpha.1", "0.4.3-alpha.4", "0.4.3-alpha.40", "0.4.3-alpha.4+other", "0.4.4-alpha.4"])("the Linux proof refuses %s before selecting an update fixture", (version) => {
+  const result = Bun.spawnSync(["python3", "-B", script, "fixture", version], { stdout: "pipe", stderr: "pipe" })
+  expect(result.exitCode).not.toBe(0)
+  expect(result.stdout.toString()).toBe("")
 })
 
 async function proven(lines: Record<string, string[]> = {}, also: string[] = []) {
@@ -51,7 +76,7 @@ async function proven(lines: Record<string, string[]> = {}, also: string[] = [])
     if (step.startsWith("suite-")) continue
     await Bun.write(path.join(output, `${step}.log`), [...required.map((line) => line.replaceAll("{version}", "0.4.7")), ...(lines[step] ?? usual), ""].join("\n"))
   }
-  await Bun.write(path.join(output, "source.sha256"), listedManifests)
+  await Bun.write(path.join(output, "source.sha256"), frozen)
   await suiteRecords(output, source).create()
   receipts(output, [...steps, ...also])
   return output
@@ -71,7 +96,7 @@ test("passed steps for the files on disk give one proof with the archive digest 
     expect(result.exitCode, result.stdout.toString()).toBe(0)
     const proof = await Bun.file(path.join(output, "linux-proof-0.4.7.json")).json()
     expect(proof.source).toBe(source)
-    expect(proof.archive).toEqual({ name: "ycoding-0.4.7-linux-x64.tar.gz", size: 13, sha256: digest("release bytes") })
+    expect(proof.archive).toEqual({ name: "ycoding-0.4.7-linux-x64.tar.gz", size: 13, sha256: sha("release bytes") })
     expect(proof.versions).toEqual(["ycoding-tui 0.4.7", "ycoding-runtime 0.4.7"])
     for (const [key, file] of [
       ["checksums", "package-0.4.7/ycoding-0.4.7-checksums.txt"],
@@ -79,7 +104,7 @@ test("passed steps for the files on disk give one proof with the archive digest 
       ["fixtureChecksums", "fixture-0.4.8/ycoding-0.4.8-checksums.txt"],
     ] as const) {
       const bytes = await Bun.file(path.join(output, file)).text()
-      expect(proof[key]).toEqual({ name: path.basename(file), size: bytes.length, sha256: digest(bytes) })
+      expect(proof[key]).toEqual({ name: path.basename(file), size: bytes.length, sha256: sha(bytes) })
     }
     expect(proof.checks).toHaveLength(checks.length)
     expect(proof.checks.filter((entry: { check: string }) => entry.check === "sandbox").map((entry: { system: string; mode: string }) => `${entry.system} ${entry.mode}`).sort()).toEqual(["debian-13 qemu", "ubuntu-24.04 journey"])
@@ -126,6 +151,24 @@ test("version lines of 0.4.70 give no proof", async () => {
     await Bun.write(path.join(output, "oldest-glibc.log"), [...readings, "ycoding-tui 0.4.70", "ycoding-runtime 0.4.70", ""].join("\n"))
     receipts(output, ["oldest-glibc"])
     await refused(output, 'oldest-glibc: its log has no line "ycoding-tui 0.4.7"')
+  } finally {
+    await fs.rm(output, { recursive: true, force: true })
+  }
+})
+
+test.each([
+  ["journey-debian-13-restricted", "restricted"],
+  ["browser-ubuntu-24.04", "browser"],
+] as const)("%s with the right archive but the wrong installed runtime gives no proof", async (step, mode) => {
+  const output = await proven()
+  try {
+    const log = path.join(output, `${step}.log`)
+    const before = await Bun.file(log).text()
+    const expected = `PASS ${mode}: installed ycoding-tui 0.4.7 and ycoding-runtime 0.4.7`
+    const after = before.replace(expected, `${expected}0`)
+    await Bun.write(log, after)
+    receipts(output, [step])
+    await refused(output, `${step}: its log has no line "${expected}"`)
   } finally {
     await fs.rm(output, { recursive: true, force: true })
   }
@@ -247,9 +290,23 @@ const broke = async (records: Records, given?: { [key: string]: unknown }, log =
   await records.cause(key, given)
 }
 const differs = "it does not match the records on disk"
+const carried = { carried_from: "b".repeat(64), carried_inputs: sha(listedManifests) }
+const stale = "debian-13/core-lib: stale"
 
 test.each<[string, (records: Records, output: string) => Promise<unknown>, string | undefined]>([
   ["untouched records", async () => {}, undefined],
+  ["a carried pass with matching inputs", reported(value(carried)), undefined],
+  ["a carried pass with mismatched inputs", reported(value({ ...carried, carried_inputs: carried.carried_inputs.slice(0, 12) + "f".repeat(52) })), stale],
+  ["a carried pass with a malformed origin", reported(value({ ...carried, carried_from: "not-a-source" })), stale],
+  ["a carried pass with unrelated Web inputs", reported(value({ ...carried, carried_web: sha("") })), stale],
+  ["a carried pass without its origin", reported(value({ carried_inputs: carried.carried_inputs })), stale],
+  ["a carried pass without its inputs", reported(value({ carried_from: carried.carried_from })), stale],
+  ["a carried failure with a cause", reported(async (records) => { await broke(records); await value(carried)(records) }), stale],
+  ["a later fresh attempt after a carried pass", reported(async (records) => { await value(carried)(records); await records.record("debian-13", "core", { attempt: 2 }) }), undefined],
+  ["a carried pass with its provenance removed", async (records, output) => {
+    await reported(value(carried))(records)
+    await lines((text) => text.replace(/^CARRIED .*\n/m, ""))(records, output)
+  }, differs],
   ["a program listed twice", twice("PROGRAM core-lib"), differs],
   ["a record listed twice", twice("RECORD core-lib"), differs],
   ["a missing program and a count that agrees with itself", lines((text) => text.replace(/^(PROGRAM|RECORD) core-lib.*\n/gm, "").replace("CLOSED 1 of 1", "CLOSED 0 of 0")), differs],

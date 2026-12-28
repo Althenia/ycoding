@@ -30,8 +30,8 @@ sources:
 - id: monitoring-spec
   resource: repo:///specs/operational-monitoring.md
 generated:
+  at: '2026-12-27T18:25:55+07:00'
   by: agent:ycoding
-  at: '2026-12-26T09:23:08Z'
 verified: []
 ---
 
@@ -59,7 +59,7 @@ OpenAI ChatGPT OAuth requests use the Codex backend, where OpenAI performs infer
 
 Anthropic API-key requests use Messages with Anthropic performing inference and YCoding running tools, except Anthropic server tools such as `web_search`, which run at the provider.[^arch-doc][^acp-contract]
 
-A managed Claude Code account whose model carries a native Anthropic model package uses Anthropic Messages over HTTP with the Claude Code request identity, where Anthropic performs inference and YCoding runs tools.[^arch-doc][^acp-contract] Foreign provider tool history unknown to Anthropic is replayed as assistant text, not as executable tool blocks.[^efficiency-doc]
+A managed Claude Code account on the native Anthropic route uses Messages over HTTP. Anthropic performs inference and YCoding runs tools.[^arch-doc][^acp-contract] The direct route defaults to Claude Code 2.1.358 and selects per-turn controls and mid-conversation tool changes separately for each normalized model ID.[^config-doc][^efficiency-doc] Foreign provider tool history unknown to Anthropic is replayed as assistant text, not as executable tool blocks.[^efficiency-doc]
 
 A managed Claude Code account whose model carries the package `@ycoding-ai/ai/providers/claude-agent` uses `claude-agent-acp`: Claude Code runs its inner loop in an isolated workspace with native tools disabled, the provider is suspended on each call, and YCoding runs the tools through the private `ycoding` MCP bridge.[^arch-doc]
 
@@ -110,7 +110,9 @@ Ordinary direct OpenAI Responses requests on GPT-5.6 and later request hybrid ca
 
 ChatGPT Codex requests are key-only for every model and emit no `prompt_cache_breakpoint`, `prompt_cache_options`, or `prompt_cache_retention` field.[^config-doc]
 
-With `openai_responses_state` set to `stored`, direct OpenAI Responses requests send `store: true`, while `stateless` sends `store: false` and replays durable opaque state instead of response-ID continuation.[^efficiency-doc]
+Direct OpenAI Responses sends `store: true` in stored mode. A response ID covers only the matched prefix, including the items’ identities and metadata. Send the remaining inputs in order, including volatile updates and tool results. A stored WebSocket cannot replace that ID or restore a rejected continuation.[^efficiency-doc]
+
+Stateless mode sends `store: false` and disables durable response-ID continuation. A validated follow-up on the same socket may reuse a process-local anchor. On direct HTTP and WebSocket routes, a custom body cannot change `store` or insert, replace or clear `previous_response_id`. Provider and model defaults cannot choose an ID or truncate input.[^efficiency-doc][^config-doc]
 
 ## Diagnostics and Telemetry
 
@@ -122,7 +124,7 @@ The public diagnostics response exposes only an eight-character prefix of the pr
 
 On the two ACP routes the downstream agent builds its own inference requests, so YCoding places no cache controls and sees only the usage the agent reports.[^efficiency-doc]
 
-The TUI shows separate cache read and write counts from the selected Session's latest provider Step, not totals from older requests or subagents. Missing readings remain unreported; an explicitly reported zero stays visible.[^runtime-doc]
+The TUI shows separate cache read and write counts from the selected Session's latest provider Step, not totals from older requests or subagents. Missing readings remain unreported; an explicitly reported zero stays visible. Read and write coverage are independent across attempts. A partial price cannot establish a complete Step cost.[^runtime-doc]
 
 A cache optimization is incomplete if it lowers correctness or hides provider errors.[^product-dir]
 

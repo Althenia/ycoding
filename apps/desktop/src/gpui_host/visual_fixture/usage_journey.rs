@@ -1,6 +1,5 @@
 use super::*;
 use crate::usage::{self, Control, IncidentDetail, View};
-use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
 use objc2::{class, msg_send, runtime::AnyObject};
 use serde_json::Value;
 use std::ffi::CString;
@@ -73,43 +72,28 @@ impl Application for UsageFixture {
 fn click(name: &str, window: &mut Window, cx: &mut App) -> Option<()> {
     let [left, top, width, height] =
         GEOMETRY.with(|geometry| geometry.borrow().as_ref()?.get(name).copied())?;
-    let position = gpui::point(px(left + width / 2.), px(top + height / 2.));
+    let (x, y) = (left + width / 2., top + height / 2.);
     if matches!(name, "usage-clear" | "usage-confirm-clear") {
+        let position = gpui::point(px(x), px(y));
         let scroll = cx.global::<UsageControls>().report.as_ref()?;
         let bounds = scroll.bounds();
         if !bounds.contains(&position) {
-            window.dispatch_event(
-                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+            defer_input(
+                window,
+                cx,
+                [gpui::PlatformInput::Scroll(gpui::ScrollEvent {
                     position: bounds.center(),
                     delta: gpui::ScrollDelta::Pixels(gpui::point(
                         px(0.),
                         bounds.center().y - position.y,
                     )),
                     ..Default::default()
-                }),
-                cx,
+                })],
             );
             return None;
         }
     }
-    window.dispatch_event(
-        PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position,
-            click_count: 1,
-            ..Default::default()
-        }),
-        cx,
-    );
-    window.dispatch_event(
-        PlatformInput::MouseUp(MouseUpEvent {
-            button: MouseButton::Left,
-            position,
-            click_count: 1,
-            ..Default::default()
-        }),
-        cx,
-    );
+    click_at(window, cx, x, y);
     Some(())
 }
 

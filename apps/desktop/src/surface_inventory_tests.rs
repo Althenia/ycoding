@@ -35,10 +35,27 @@ fn crate_file(path: &str) -> PathBuf {
 
 fn production(path: &str) -> String {
     let text = fs::read_to_string(crate_file(path)).unwrap_or_else(|_| panic!("read {path}"));
-    text.split("\n#[cfg(test)]")
-        .next()
-        .unwrap_or_default()
-        .to_owned()
+    let mut source = String::with_capacity(text.len());
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        if matches!(
+            line.trim_end(),
+            "#[cfg(test)]"
+                | "#[cfg(feature = \"visual-fixture\")]"
+                | "#[cfg(any(test, feature = \"visual-fixture\"))]"
+        ) {
+            for item in lines.by_ref() {
+                if item.starts_with('}')
+                    || (!item.starts_with(char::is_whitespace) && item.trim_end().ends_with(';'))
+                {
+                    break;
+                }
+            }
+        } else {
+            source.push_str(line);
+        }
+    }
+    source
 }
 
 fn quoted(line: &str) -> Option<&str> {

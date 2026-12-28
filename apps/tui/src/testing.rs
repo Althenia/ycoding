@@ -70,7 +70,16 @@ impl Grid {
 
     pub(crate) fn rows(&self) -> Vec<String> {
         (0..self.height)
-            .map(|y| self.row(y).iter().map(GridCell::symbol).collect())
+            .map(|y| {
+                let mut row = String::with_capacity(self.width);
+                let mut x = 0;
+                while x < self.width {
+                    let glyph = self.row(y)[x].symbol();
+                    row.push_str(glyph);
+                    x += terminal::cell_width(glyph).max(1);
+                }
+                row
+            })
             .collect()
     }
 }

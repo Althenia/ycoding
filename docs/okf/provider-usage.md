@@ -21,8 +21,8 @@ sources:
 - id: monitoring-spec
   resource: repo:///specs/operational-monitoring.md
 generated:
+  at: '2026-12-28T07:21:13+07:00'
   by: agent:ycoding
-  at: '2026-12-14T22:51:03Z'
 verified: []
 ---
 
@@ -78,6 +78,8 @@ The machine monitoring row `provider_quota_refresh` samples worker outcomes when
 
 ## Terminal Presentation
 
+After an upgrade, Usage waits for the runtime to validate or rebuild prepared totals. Returning to a version before 0.5.0-alpha.1 requires the previous binaries and a matching pre-upgrade backup.[^runtime-doc]
+
 The Usage screen renders one section per available configured provider, with one section per stored profile for a multi-profile provider, and it never combines account-level percentages.[^guardrail-ops]
 
 A long-lived Web Usage scope evicts inactive reports in least-recently-used order above 32 entries or 2 MiB of serialized data. Selected reports, pending reads and the last visible breakdown stay available during changes. A breakdown sort does not cancel a quota retry.[^runtime-doc]
@@ -91,6 +93,8 @@ The quota view hides unsupported snapshots, while unauthorized and failed provid
 `usageReportedRequests` counts logical requests with recorded non-cached input and output counters. Reported zero is evidence; missing or legacy counters do not establish zero consumption or qualify a request for new catalog pricing. Grouping by source separates the four Harness helper purposes from ordinary Steps.[^spec-v2]
 
 Displayed report costs are estimates and not provider bills, and missing prices remain unreported; a partial cost shows its known subtotal qualified `incomplete`, `$0.00 · incomplete` when nothing is priced, never a bare `$0.00`.[^spec-v2][^guardrail-ops]
+
+`cacheReadReported` and `cacheWriteReported` each require that counter on every contributing attempt. Explicit zero counts. A positive partial subtotal remains visible as a lower bound, even if there is no complete token report. A rate needs `cacheReportedInput` for the same requests as the read count. A matched subset gives an incomplete rate; an unpaired positive read or unknown denominator gives none. After conversion or an older writer’s cursor change, Usage rebuilds the matched totals from retained requests before publishing a rate.[^spec-v2][^runtime-doc]
 
 Report rows and totals count requests with provider-reported input and output counters, including zero. Older records without that evidence remain unknown and cannot be newly catalog-priced, but existing recorded estimates remain historical data.[^spec-v2][^runtime-doc]
 

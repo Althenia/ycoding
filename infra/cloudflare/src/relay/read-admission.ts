@@ -30,23 +30,26 @@ export function relayPeerAlive<P extends RelayPeer>(peers: ReadonlyMap<string, P
   return peers.get(peer.identity.connectionID) === peer && peer.connection.state !== "closed"
 }
 
-export async function authorizeRelayPeer<P extends RelayPeer>(peer: P, { peers, deps, drop }: Authority<P>) {
+export function relayPeerCurrent<P extends RelayPeer>(peer: P, { peers, deps, drop }: Authority<P>) {
   if (!relayPeerAlive(peers, peer)) return false
-  if (deps.now() >= peer.identity.credentialExpiresAt) {
-    drop(peer, 4401, "DIRECTION", "credential-expired")
-    return false
-  }
-  const authority =
-    peer.identity.role === "agent"
-      ? await deps.authorizeAgentCommand(peer.identity.deviceID)
-      : await deps.authorizeClientCommand(peer.identity.browserSessionID, peer.identity.deviceID)
-  if (!relayPeerAlive(peers, peer)) return false
-  if (deps.now() >= peer.identity.credentialExpiresAt) {
-    drop(peer, 4401, "DIRECTION", "credential-expired")
-    return false
-  }
+  if (deps.now() < peer.identity.credentialExpiresAt) return true
+  drop(peer, 4401, "DIRECTION", "credential-expired")
+  return false
+}
+
+export type TrackRecordChecks = Map<RelayConnection, Promise<RelayAuthority>>
+
+export async function authorizeRelayPeer<P extends RelayPeer>(peer: P, context: Authority<P>, record?: TrackRecordChecks) {
+  if (!relayPeerCurrent(peer, context)) return false
+  const identity = peer.identity
+  const check = record?.get(identity) ?? (identity.role === "agent"
+    ? context.deps.authorizeAgentCommand(identity.deviceID)
+    : context.deps.authorizeClientCommand(identity.browserSessionID, identity.deviceID))
+  record?.set(identity, check)
+  const authority = await check
+  if (!relayPeerCurrent(peer, context)) return false
   if (!authority.ok || authority.ownerID !== peer.identity.ownerID) {
-    drop(
+    context.drop(
       peer,
       !authority.ok && ["revoked_session", "expired_session"].includes(authority.reason) ? 4401 : 4403,
       "DIRECTION",

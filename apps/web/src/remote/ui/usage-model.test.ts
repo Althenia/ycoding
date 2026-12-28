@@ -433,3 +433,34 @@ test("cache figures count reads over the input that reported them and never inve
   const zero = total(1000, 0, 0, true, true, 1000)
   expect([cacheReadFigure(zero), cacheWriteFigure(zero), cacheHitFigure(zero)]).toEqual(["0", "0", "0%"])
 })
+
+test("cache accounting: reported counters remain independent of general usage coverage and a partial hit cannot look complete", () => {
+  const mixed = { logical: 2, physical: 3, usageReportedRequests: 2, cacheReadReported: false, cacheWriteReported: true,
+    cacheReportedInput: 100, tokens: { input: 30, output: 450, reasoning: 250, cache: { read: 50, write: 20 } } }
+  expect([cacheReadFigure(mixed), cacheWriteFigure(mixed), cacheHitFigure(mixed)]).toEqual(["≥50", "20", "50% · incomplete"])
+  const complete = { ...mixed, cacheReadReported: true }
+  expect(cacheHitFigure(complete)).toBe("50%")
+  expect(cacheHitFigure({ ...complete, usageReportedRequests: 1 })).toBe("50% · incomplete")
+  for (const cacheReportedInput of [0, 40, 101, undefined]) expect(cacheHitFigure({ ...complete, cacheReportedInput })).toBeUndefined()
+  const cacheOnly = { ...mixed, usageReportedRequests: 0, cacheReportedInput: undefined, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 12, write: 0 } } }
+  expect([cacheReadFigure(cacheOnly), cacheWriteFigure(cacheOnly), cacheHitFigure(cacheOnly)]).toEqual(["≥12", "0", undefined])
+  const both = { ...cacheOnly, cacheWriteReported: false, tokens: { ...cacheOnly.tokens, cache: { read: 12, write: 8 } } }
+  expect([cacheReadFigure(both), cacheWriteFigure(both), cacheHitFigure(both)]).toEqual(["≥12", "≥8", undefined])
+  expect(usageCoverage(both)).toBe("Only cache counts were reported")
+  expect(cacheHitFigure({ ...both, cacheReportedInput: 20 })).toBeUndefined()
+  const daily = dailySpend({ group: "day", rows: [{ ...row("2026-10-28"), ...both }], rowCount: 1, total: { ...row("total"), ...both } }, Date.UTC(2026, 9, 28))
+  expect(tokenFigure(daily.at(-1)!, daily.at(-1)!.tokens)).toBeUndefined()
+  expect(usageCoverage(spendMetrics(daily))).toBe("Only cache counts were reported")
+  expect(providerDistribution({ group: "day", rows: [{ ...row("2026-10-28"), ...both }], rowCount: 1, total: { ...row("total"), ...both } }, [], "tokens").segments).toEqual([])
+})
+
+test("cache accounting: an independently partial counter marks the day, period and provider amount as a lower bound", () => {
+  const today = Date.UTC(2026, 9, 28, 12)
+  const mixed = { ...row("2026-10-28"), usageReportedRequests: 2, cacheReadReported: true, cacheWriteReported: false,
+    tokens: { input: 60, output: 11, reasoning: 2, cache: { read: 25, write: 8 } } }
+  const report = { group: "day" as const, rows: [mixed], total: mixed, rowCount: 1 }
+  const days = dailySpend(report, today)
+  for (const day of [days.at(-1)!, spendMetrics(days)]) expect(tokenFigure(day, day.tokens)).toBe("≥106")
+  expect([cacheReadFigure(mixed), cacheWriteFigure(mixed), tokenFigure(mixed, 60)]).toEqual(["25", "≥8", "60"])
+  expect(providerDistribution(report, [], "tokens").segments[0]).toMatchObject({ value: 106, lowerBound: true })
+})

@@ -22,7 +22,7 @@ const jobStep = (job: string, name: string) => {
   expect(steps, `${job}: ${name}`).toHaveLength(1)
   return steps[0]!
 }
-const localReleaseTags = ["v*", "web-v*", "!v*-alpha.*"]
+const localReleaseTags = ["v*", "web-v*", "!v*-alpha.*", "!v0.5.0"]
 const fullSuites = ["types", "web", "cli", "tui-project", "tui-runtime"]
 const webOptIn = "needs.release-tui.outputs.web-deploy == 'true'"
 const targetIs = (target: string) => `needs.release-target.outputs.target == '${target}'`
@@ -809,6 +809,7 @@ test.each([
   ["v0.4.3-alpha.2", false],
   ["v0.4.3-alpha.20", false],
   ["v0.4.3-alpha.3", false],
+  ["v0.4.3-alpha.4", false],
   ["v0.4.3-alpha.30", false],
   ["v1.2.0-alpha.4", false],
   ["v1.2.0-beta.4", true],
@@ -819,7 +820,10 @@ test.each([
   ["v0.4.70", true],
   ["v0.4.7-rc.1", true],
   ["v1.0.4.7", true],
-  ["v0.5.0", true],
+  ["v0.5.0", false],
+  ["v0.5.0-rc.1", true],
+  ["v0.5.1", true],
+  ["web-v0.5.0", true],
   ["web-v0.4.7", true],
   ["tui-v0.4.7", false],
 ])("pushing the tag %s starts the release workflow: %p", (tag, starts) => {

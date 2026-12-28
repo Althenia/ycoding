@@ -8,17 +8,14 @@ use crate::{
     terminal::{self, Line},
 };
 
-pub(crate) const STALL_MS: u64 = 20_000;
-
-/// Whether the live row draws: only while the newest unit runs.
 pub(crate) fn shown(app: &App) -> bool {
-    app.id.is_some() && app.transcript.running
+    app.id.is_some()
+        && app.online
+        && (app.transcript.running || crate::rail::side::has_running_work(app))
 }
 
-/// Whether the live row animates: the shimmer and the breathing dot move only while it is shown
-/// and animations are on.
 pub(crate) fn moving(app: &App) -> bool {
-    shown(app) && app.settings.animations() && !app.transcript.still
+    shown(app) && app.transcript.running && app.settings.animations() && !app.transcript.still
 }
 
 pub(crate) fn links() -> [(&'static str, Intent); 3] {
@@ -81,18 +78,6 @@ pub(crate) fn starters(
         ("› Open artifacts", Intent::Run(Command::Files)),
     ];
     Some(actions(prompts, width, row, spots))
-}
-
-pub(crate) fn summary_rows(app: &App, width: usize, spots: &mut Vec<Hotspot>) -> Vec<Line> {
-    let room = width.saturating_sub(6);
-    let rows = crate::rail::side::live_summary(app, room);
-    if rows.is_empty() {
-        return Vec::new();
-    }
-    let height = rows.len() + if room < 64 { 2 } else { 0 };
-    let mut canvas = crate::projects::Canvas::new((width, height));
-    draw_summary(&mut canvas, spots, rows, (3, 0, room, height));
-    canvas.frame(None).lines
 }
 
 pub(crate) fn draw_summary(
@@ -185,35 +170,16 @@ pub(crate) fn draw_summary(
     }
 }
 
-/// The status row above the composer while a unit runs: a breathing dot, the shimmering
-/// `Working` label (toward amber once no event has arrived for 20 s), the dim elapsed time and
-/// interrupt key, the running subagents and the cost; then the current step on a ` └ ` line.
 pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
     if !shown(app) {
         return Vec::new();
     }
-    let resident = app.transcript.newest();
-    let start = resident
-        .iter()
-        .rposition(|message| message["type"] == "user")
-        .unwrap_or(0);
-    let messages = resident[start..].iter().collect::<Vec<_>>();
-    let Some(live) = crate::sheet::live(&messages) else {
-        return Vec::new();
-    };
     let now = app
         .transcript
         .clock
         .unwrap_or_else(|| app.presentation_time());
     let motion = moving(app).then(|| ink::sample(now));
-    let stalled = live
-        .latest
-        .is_some_and(|latest| now.saturating_sub(latest) >= STALL_MS);
-    let tone = if stalled {
-        ink::mix(ink::token(app, INFO), ink::token(app, WARNING), 0.8)
-    } else {
-        ink::token(app, INFO)
-    };
+    let tone = ink::token(app, INFO);
     let dot = match motion {
         Some(time) => {
             let phase = (time % ink::BREATHE_MS) as f64 / ink::BREATHE_MS as f64;
@@ -222,9 +188,10 @@ pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
         }
         None => tone,
     };
-    let label = "Working";
+    let running = app.transcript.running;
+    let label = if running { "Working" } else { "Background" };
     let inks = ink::shimmer(app, tone, label.chars().count(), motion);
-    let mut spans: Vec<(crate::style::ContentStyle, String)> = vec![
+    let mut spans = vec![
         (style(TEXT, BACKGROUND, false), "   ".into()),
         (style(dot, BACKGROUND, false), "●".into()),
         (style(TEXT, BACKGROUND, false), " ".into()),
@@ -235,53 +202,47 @@ pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
             .zip(inks)
             .map(|(glyph, ink)| (style(ink, BACKGROUND, true), glyph.to_string())),
     );
-    let mut meta = Vec::new();
-    if let Some(started) = live.started.filter(|started| now >= *started) {
-        meta.push(crate::message::duration(now - started));
-    }
-    if width >= 60
-        && let Some(key) = crate::atelier::key_label(app, "session_interrupt")
+    let mut room = width.saturating_sub(5 + label.len());
+    let mut append = |text: String| {
+        let needed = terminal::cell_width(&text) + 3;
+        if needed <= room {
+            room -= needed;
+            spans.push((style(LABEL, BACKGROUND, false), format!(" · {text}")));
+        }
+    };
+    if running
+        && let Some(at) = app
+            .transcript
+            .execution_started
+            .or_else(|| {
+                app.transcript
+                    .newest()
+                    .iter()
+                    .rev()
+                    .find(|message| message["type"] == "user")
+                    .and_then(|message| message["time"]["created"].as_u64())
+            })
+            .filter(|at| *at <= now)
     {
-        meta.push(format!("{key} to interrupt"));
+        append(crate::message::duration(now - at));
     }
-    if !meta.is_empty() {
-        spans.push((
-            style(LABEL, BACKGROUND, false),
-            format!("  ({})", meta.join(" · ")),
+    let agents = crate::composer::active_agents(app);
+    if agents > 0 {
+        append(crate::sheet_view::plural(agents, "subagent"));
+    }
+    let shells = crate::composer::running(app);
+    if shells > 0 {
+        append(crate::sheet_view::noun(
+            &crate::composer::running_label(app),
+            "shell",
         ));
     }
-    let mut tail = Vec::new();
-    if !stalled || width >= 72 {
-        if app.subagents > 0 {
-            tail.push(format!(
-                "{} subagent{}",
-                app.subagents,
-                if app.subagents == 1 { "" } else { "s" }
-            ));
-        }
-        let (cost, cost_ink) = crate::atelier::cost(app);
-        if cost_ink != SUBDUED {
-            tail.push(cost);
-        }
+    if running && let Some(key) = crate::atelier::key_label(app, "session_interrupt") {
+        append(format!("{key} to interrupt"));
     }
-    if stalled {
-        tail.push("no events for 20s".into());
+    let (cost, color) = crate::atelier::cost(app);
+    if color != SUBDUED {
+        append(cost);
     }
-    if !tail.is_empty() {
-        spans.push((
-            style(LABEL, BACKGROUND, false),
-            format!(" · {}", tail.join(" · ")),
-        ));
-    }
-    let detail = format!(
-        "     └ {} · {} step{}",
-        terminal::trim_cells(&live.current, width.saturating_sub(24)),
-        live.steps,
-        if live.steps == 1 { "" } else { "s" }
-    );
-    vec![
-        chrome::empty(width),
-        chrome::line(spans, width, BACKGROUND),
-        chrome::body(&detail, LABEL, 0, width),
-    ]
+    vec![chrome::line(spans, width, BACKGROUND)]
 }

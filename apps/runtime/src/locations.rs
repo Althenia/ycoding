@@ -2697,6 +2697,51 @@ impl Locations {
         }
     }
 
+    pub(crate) async fn retire_processes(&self, session: &session::Id) -> Result<(), Failure> {
+        let mut platforms: Vec<Arc<crate::PlatformServices>> = Vec::new();
+        for services in self.sets() {
+            if let Some(composed) = &services.production
+                && !platforms
+                    .iter()
+                    .any(|other| Arc::ptr_eq(&other.shell, &composed.platform.shell))
+            {
+                platforms.push(composed.platform.clone());
+            }
+        }
+        let mut failure = None;
+        let mut record = |error: std::io::Error| {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                failure.get_or_insert_with(|| {
+                    Failure::Unavailable("Deleted Session process cleanup failed".into())
+                });
+            }
+        };
+        let key = LosslessString::from("sessionID");
+        for platform in platforms {
+            for shell in platform.shell.retained() {
+                if matches!(shell.metadata.get(&key), Some(JsonValue::String(owner)) if owner == session.as_lossless())
+                    && let Err(error) = platform
+                        .shell
+                        .remove_for(&shell.id, "owner", "its Session was deleted")
+                        .await
+                {
+                    record(error);
+                }
+            }
+            match platform.pty.list(session) {
+                Ok(terminals) => {
+                    for terminal in terminals {
+                        if let Err(error) = platform.pty.remove(&terminal.id, session).await {
+                            record(error);
+                        }
+                    }
+                }
+                Err(error) => record(error),
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     pub(crate) async fn release_controls(&self, session: &session::Id) -> Result<(), Failure> {
         let locations = self.clone();
         let cancelling = session.clone();

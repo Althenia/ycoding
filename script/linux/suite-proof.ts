@@ -5,7 +5,7 @@ type Program = { name: string; package: string; kind: string; target: string; ha
 type Metadata = { packages: { name: string; manifest_path: string; targets: { name: string; kind: string[]; test?: boolean }[] }[] }
 type Manifest = { test?: { name: string; harness?: boolean }[]; bin?: { name: string; harness?: boolean }[] }
 type Cause = { class?: string; evidence?: string; source?: string; system?: string; program?: string; attempt?: number; log?: string }
-type Record = { source?: string; inventory?: string; program?: string; attempt?: number; platform?: { os?: string; machine?: string }; executable?: string; exit?: number | "timeout"; log?: string }
+type Record = { carried_from?: string; carried_inputs?: string; carried_web?: string; source?: string; inventory?: string; program?: string; attempt?: number; platform?: { os?: string; machine?: string }; executable?: string; exit?: number | "timeout"; log?: string }
 
 const packages = ["ycoding-store", "ycoding-core", "ycoding-runtime", "ycoding-tui"]
 const passing = ["test assumption", "environment"]
@@ -17,7 +17,18 @@ const digestOf = async (file: string) => (await Bun.file(file).exists()) ? sha25
 const entries = (folder: string) => fs.readdir(folder).then((names) => names.sort(), () => [])
 
 async function inventory(folder: string, output: string, sourceList: string) {
-  const listed = new Set((await Bun.file(sourceList).text()).split("\n").map((line) => line.split(" ").slice(1).join(" ")))
+  const list = await Bun.file(sourceList).text()
+  const lines = list.split("\n").filter(Boolean)
+  const listed = new Set(lines.map((line) => line.slice(line.indexOf(" ") + 1)))
+  const common = new Bun.CryptoHasher("sha256")
+  const web = new Bun.CryptoHasher("sha256")
+  for (const line of lines) {
+    const file = line.slice(line.indexOf("  ") + 2)
+    if (/^(docs\/|[^/]*\.md$|apps\/desktop\/.*\.rs$)/.test(file)) continue
+    const key = file.startsWith("apps/web/") ? web : common
+    key.update(`${line}\n`)
+  }
+  const inputs = { source: sha256(list), common: common.digest("hex"), web: web.digest("hex") }
   const metadata = await Bun.file(path.join(folder, "metadata.json")).json() as Metadata
   const found = await Promise.all(metadata.packages.filter((item) => packages.includes(item.name)).map(async (item) => {
     const directory = path.basename(path.dirname(item.manifest_path))
@@ -34,7 +45,7 @@ async function inventory(folder: string, output: string, sourceList: string) {
     })
   }))
   const programs = found.flat().sort((left, right) => left.name < right.name ? -1 : 1)
-  return { programs, hash: sha256(programs.map((item) => `${item.name}\t${item.package}\t${item.kind}\t${item.target}\t${Number(item.harness)}\n`).join("")) }
+  return { programs, inputs, hash: sha256(programs.map((item) => `${item.name}\t${item.package}\t${item.kind}\t${item.target}\t${Number(item.harness)}\n`).join("")) }
 }
 
 function summary(text: string) {
@@ -64,7 +75,7 @@ function judge(text: string, harness: boolean, status: number | "timeout") {
 }
 
 async function assess(output: string, folder: string, sourceList: string, source: string, system: string, packaged: string) {
-  const { programs, hash } = await inventory(folder, output, sourceList)
+  const { programs, inputs, hash } = await inventory(folder, output, sourceList)
   const causesFile = Bun.file(path.join(output, "suite-causes.json"))
   const causes = (await causesFile.exists() ? await causesFile.json() : {}) as { [key: string]: Cause }
   const logs = path.join(folder, system)
@@ -82,16 +93,22 @@ async function assess(output: string, folder: string, sourceList: string, source
     })))
     const last = records.at(-1)
     const state = await (async () => {
-      const empty = { tests: [0, 0, 0], names: [] as string[] }
+      const empty = { provenance: [] as string[], tests: [0, 0, 0], names: [] as string[] }
       if (!last) return { verdict: "unrun", exit: "None" as string | number, ...empty }
       const record = await Bun.file(path.join(logs, `${program.name}.${last.attempt}.json`)).json().catch(() => undefined) as Record | undefined
       const status = record?.exit
       const current = record && record.source === source && record.inventory === hash && record.program === program.name &&
         record.attempt === last.attempt && record.platform?.os === system && record.platform.machine === "x86_64" &&
         Object.keys(record.platform).length === 2 && /^[0-9a-f]{64}$/.test(record.executable ?? "") &&
-        record.log === last.log && (status === "timeout" || Number.isInteger(status))
+        last.log !== undefined && record.log === last.log && (status === "timeout" || Number.isInteger(status))
       if (!current) return { verdict: "stale", exit: status ?? "None", ...empty }
-      return { exit: status!, ...judge(await Bun.file(path.join(logs, `${program.name}.${last.attempt}.log`)).text(), program.harness, status!) }
+      const carried = "carried_from" in record || "carried_inputs" in record || "carried_web" in record
+      const readsWeb = ["runtime-combined_pressure", "runtime-connector_relay"].includes(program.name)
+      const matches = !carried || (status === 0 && typeof record.carried_from === "string" && /^[0-9a-f]{64}$/.test(record.carried_from) &&
+        source === inputs.source && record.carried_inputs === inputs.common && (readsWeb ? record.carried_web === inputs.web : !("carried_web" in record)))
+      if (!matches) return { verdict: "stale", exit: status ?? "None", ...empty }
+      const provenance = carried ? [`CARRIED ${program.name} from source=${record.carried_from}: it passed there, and its Rust code, tests, fixtures, Cargo files and compiler are the same here (inputs=${inputs.common.slice(0, 12)})`] : []
+      return { exit: status!, provenance, ...judge(await Bun.file(path.join(logs, `${program.name}.${last.attempt}.log`)).text(), program.harness, status!) }
     })()
     const keys = state.verdict === "passed" ? [] : state.names.length ? state.names.map((test) => `${program.name}::${test}`) : [program.name]
     const failures = keys.map((key) => {
@@ -106,6 +123,7 @@ async function assess(output: string, folder: string, sourceList: string, source
     `SUITE source=${source} system=${system} package=${packaged}`,
     `INVENTORY ${hash}`,
     ...judged.flatMap((item) => [
+      ...item.provenance,
       `PROGRAM ${item.program.name} verdict=${item.verdict} exit=${item.exit} passed=${item.tests[0]} failed=${item.tests[1]} ignored=${item.tests[2]}`,
       ...item.records.map((record) => `RECORD ${item.program.name} ${record.attempt} record=${record.record} log=${record.log ?? "missing"}`),
       ...item.failures.flatMap((failure) => [`FAILURE ${failure.key}`, ...failure.cause ? [`CAUSE ${failure.key} ${failure.cause.class}: ${failure.cause.evidence}`] : []]),

@@ -735,7 +735,7 @@ async fn family(client: &Client, root: Session) -> (Vec<Session>, Vec<Row>, Vec<
         let tasks = match tasks {
             Ok((tasks, more)) => {
                 if more {
-                    unread.push(format!("Incomplete task list for {parent}"));
+                    unread.push(format!("Some tasks are missing for {parent} · g refreshes"));
                 }
                 if tasks.is_empty() {
                     continue;
@@ -758,7 +758,9 @@ async fn family(client: &Client, root: Session) -> (Vec<Session>, Vec<Row>, Vec<
         let children = match children {
             Ok((children, more)) => {
                 if more {
-                    unread.push(format!("Incomplete child list for {parent}"));
+                    unread.push(format!(
+                        "Some child Sessions are missing for {parent} · g refreshes"
+                    ));
                 }
                 children
             }
@@ -809,7 +811,9 @@ async fn family(client: &Client, root: Session) -> (Vec<Session>, Vec<Row>, Vec<
     {
         Ok(reply) => {
             if shell::running_partial(&reply) {
-                unread.push(format!("Incomplete running shell list for {id}"));
+                unread.push(format!(
+                    "Some running shells are missing for {id} · g refreshes"
+                ));
             }
             for item in wire::rows(&reply) {
                 let owner = field(item, "ownerID")
@@ -861,7 +865,7 @@ async fn verify_removal(client: &Client, archives: &[Act], stops: &[Act]) -> Res
             .iter()
             .any(|root| root.project != *project || !roots.contains(root.id.as_str()))
     {
-        return Err("Project Sessions changed or incomplete; g refreshes, n loads more".into());
+        return Err("Project Sessions changed or are missing · g refreshes, n loads more".into());
     }
     let data = families(client, current).await;
     if let Some(error) = data.unread.first() {

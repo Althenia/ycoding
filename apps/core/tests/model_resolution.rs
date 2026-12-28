@@ -119,3 +119,64 @@ fn openai_scope_overrides_are_api_only() {
         }
     }
 }
+
+#[test]
+fn response_defaults_do_not_supply_a_boundary_for_an_explicit_request_id() {
+    use serde_json::json;
+    use ycoding_ai::llm::{Message, Request};
+    use ycoding_core::resources::model::from_catalog_model;
+    for (package, transport, route) in [
+        (
+            "@ycoding-ai/ai/providers/openai",
+            "http",
+            "openai-responses",
+        ),
+        (
+            "@ycoding-ai/ai/providers/openai/responses",
+            "websocket",
+            "openai-responses-websocket",
+        ),
+        ("aisdk:@ai-sdk/openai", "http", "openai-responses"),
+        (
+            "@ycoding-ai/ai/providers/openai-compatible/responses",
+            "http",
+            "openai-compatible-responses",
+        ),
+    ] {
+        let options = json!({"continuationInputStart": 999, "textVerbosity": "high"});
+        let mut settings = if package.starts_with("aisdk:") {
+            options
+        } else {
+            json!({"providerOptions": {"openai": options}})
+        };
+        settings["apiKey"] = json!("fixture");
+        settings["baseURL"] = json!("http://127.0.0.1:1/v1");
+        settings["transport"] = json!(transport);
+        let doc = json!({"providers":{"openai": {
+            "package": package, "settings": settings,
+            "models": {"gpt-reasoning": {"package": package}}
+        }}});
+        let resolved = Resolver::new(catalog(&doc.to_string()))
+            .resolve(&selection("gpt-reasoning", None), &[], None)
+            .unwrap();
+        let model = from_catalog_model(&resolved.info, None).unwrap();
+        assert_eq!(model.route.id, route);
+        let mut request = Request::new(model);
+        request.messages = vec![Message::user("first item"), Message::user("second item")];
+        for (start, first) in [(None, true), (Some(1), false)] {
+            let mut controls = json!({"store":true,"previousResponseId":"resp_valid"});
+            if let Some(start) = start {
+                controls["continuationInputStart"] = json!(start);
+            }
+            request.provider_options =
+                Some(parse_json(&json!({"openai":controls}).to_string()).unwrap());
+            let wire = request.model.route.prepare(&request).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&wire.encoded_body).unwrap();
+            assert_eq!(body["previous_response_id"], "resp_valid", "{route}");
+            assert_eq!(body["text"]["verbosity"], "high", "{route}");
+            let input = body["input"].to_string();
+            assert_eq!(input.contains("first item"), first, "{route}: {input}");
+            assert_eq!(input.matches("second item").count(), 1, "{route}: {input}");
+        }
+    }
+}

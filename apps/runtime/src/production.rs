@@ -153,6 +153,7 @@ pub(crate) struct Factory {
 }
 
 struct Bootstrap {
+    sessions: Service,
     catalog_loaded: bool,
     global: Arc<config::Configuration>,
     client: Client,
@@ -404,7 +405,7 @@ impl Core {
         let events = Feed::attach(&client);
         let git = Arc::new(git::Service::new(16 * 1024 * 1024));
         let globals_started = Instant::now();
-        let (globals, global, catalog_loaded) = match async {
+        let (globals, global, catalog_loaded, sessions) = match async {
             let (configuration, catalog) = match options.pending {
                 Some(inputs) => (inputs.configuration, Some(inputs.catalog)),
                 None => (
@@ -427,6 +428,18 @@ impl Core {
             )?
             .with_cli_environment(&production.configuration.env)
             .await;
+            let index_started = Instant::now();
+            let store = client.clone();
+            let sessions = ycoding_core::exec::spawn_blocking(move || {
+                let sessions = Service::new(store);
+                sessions.recover_index_if_needed()?;
+                sessions.index_snapshot()?;
+                Ok::<_, ycoding_core::ycoding_store::Error>(sessions)
+            })
+            .await
+            .map_err(|_| stage_failed("Session index", "recovery worker unavailable"))?
+            .map_err(|error| stage_failed("Session index", error.startup_guidance()))?;
+            crate::launch::startup_stage("session_index", index_started);
             let composition = composition::Composition::start_reports_for_version(
                 client.clone(),
                 production.analytics.clone(),
@@ -444,7 +457,7 @@ impl Core {
                 catalog,
                 &global,
             )
-            .map(|globals| (globals, global, catalog_loaded))
+            .map(|globals| (globals, global, catalog_loaded, sessions))
         }
         .await
         {
@@ -473,6 +486,7 @@ impl Core {
         };
         match Core::bootstrap(
             Bootstrap {
+                sessions,
                 catalog_loaded,
                 global,
                 client,
@@ -517,6 +531,7 @@ impl Core {
         context: &owner::Context,
     ) -> Result<Self, Failure> {
         let Bootstrap {
+            sessions,
             catalog_loaded,
             global,
             client,
@@ -526,7 +541,6 @@ impl Core {
             git,
             globals,
         } = input;
-        let sessions = Service::new(client.clone());
         let config_options = production.configuration.clone();
         let lid_path = production
             .configuration

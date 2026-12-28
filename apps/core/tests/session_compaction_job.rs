@@ -862,9 +862,12 @@ async fn seed_answers(store: &ycoding_store::Store, covered: usize, first: i64) 
 fn replayed(store: &ycoding_store::Store) -> std::collections::BTreeMap<&'static str, usize> {
     let reads = store.read_statement(usize::MAX);
     let service = Service::new(reads.client().clone());
-    let assistants = service
-        .model_history(&id())
-        .unwrap()
+    let history = service.model_history(&id()).unwrap();
+    assert!(matches!(
+        &history[0].message,
+        Info::Synthetic(summary) if summary.text.to_utf8().unwrap().contains("Earlier summary")
+    ));
+    let assistants = history
         .into_iter()
         .filter_map(|entry| match entry.message {
             Info::Assistant(assistant) => Some(assistant.id.as_lossless().clone()),
@@ -953,9 +956,11 @@ async fn replay_reads(covered: usize) -> Vec<std::collections::BTreeMap<&'static
     store.shutdown().unwrap();
     let store = ycoding_store::Store::open(&path, ycoding_store::Options::core(), support::CATALOG)
         .unwrap();
+    let service = Service::new(store.client());
     reads.push(replayed(&store));
     reclaimed(&store).await;
     reads.push(replayed(&store));
+    drop(service);
     let snapshot = store.snapshot().unwrap();
 
     let links = snapshot
@@ -983,6 +988,7 @@ async fn a_request_after_a_summary_reads_only_its_own_tail_before_during_and_aft
     let short = replay_reads(50).await;
     let long = replay_reads(12_000).await;
     for reads in short.iter().chain(&long) {
+        assert_eq!(reads, &short[0]);
         assert_eq!(reads.get(ExclusionTable::NAME), None);
         for table in [
             AccountTable::NAME,

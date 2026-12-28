@@ -101,11 +101,13 @@ fn optional_outcomes_roundtrip_and_legacy_rows_stay_unreported() {
         row.outcome = outcome.map(Into::into);
         row.cache_write_reported = Some(1);
         let bytes = UsageAnalyticsRequestTable::encode(&row).unwrap();
-        assert_eq!(bytes[0] & !0x80, 4);
+        assert_eq!(bytes[0] & !0x80, 3);
         assert_eq!(UsageAnalyticsRequestTable::decode(&bytes).unwrap(), row);
         let mut unreported = row.clone();
         unreported.cache_write_reported = None;
         let reported = UsageAnalyticsRequestTable::encode(&unreported).unwrap();
+        let alpha = common::alpha_request(common::unwrap_framed(&reported), Some(1));
+        assert_eq!(UsageAnalyticsRequestTable::decode(&alpha).unwrap(), row);
         let v3 = common::legacy_request(common::unwrap_framed(&reported), 3);
         assert_eq!(UsageAnalyticsRequestTable::decode(&v3).unwrap(), unreported);
         unreported.usage_reported = None;

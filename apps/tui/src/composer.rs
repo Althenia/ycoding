@@ -722,11 +722,8 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
         if let Some(speed) = worker_speed(app) {
             values.push(("Speed".to_owned(), speed));
         }
-        if let Some(hit) = diagnostics["cache"]["hitRatio"]
-            .as_f64()
-            .filter(|value| value.is_finite())
-        {
-            values.push(("Step hit".to_owned(), format!("{:.0}%", hit * 100.0)));
+        if let Some(hit) = crate::rail::cache_hit(app) {
+            values.push(("Step hit".to_owned(), format!("{hit}%")));
         }
     }
     for (label, flag, key) in [
@@ -1391,7 +1388,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
         Outcome::Tasks(_, _, generation, _) if generation != app.composer.generation => {}
         Outcome::Tasks(parent, top, _, result) => {
             app.composer.loading = false;
-            if Some(&parent) != self::parent(app).as_ref() {
+            if app.composer.dirty || Some(&parent) != self::parent(app).as_ref() {
                 return;
             }
             let (mut page, cache) = match result {
@@ -1447,19 +1444,14 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
             app.reconcile_child_answers();
             app.refresh_child_answer();
             if app.id.as_deref() == Some(parent.as_str()) {
-                app.subagents = app
-                    .composer
-                    .page
-                    .as_ref()
-                    .and_then(|page| page.summary["active"].as_u64())
-                    .unwrap_or(0) as usize;
+                app.subagents = active_agents(app);
             }
         }
         Outcome::TaskCache(_, generation, _) if generation != app.composer.generation => {}
         Outcome::TaskCache(parent, _, cache) => {
             app.composer.cache_loading = false;
             if Some(&parent) == self::parent(app).as_ref() {
-                app.composer.cache.extend(cache);
+                app.composer.cache = cache;
             }
         }
         Outcome::SideChats(generation, reset, result) => {
@@ -1820,7 +1812,7 @@ async fn cache_ids(client: &Client, ids: &[String]) -> BTreeMap<String, f64> {
     ids.iter()
         .zip(futures_util::future::join_all(reads).await)
         .filter_map(|(id, result)| {
-            let ratio = result.ok()?["data"]["cache"]["hitRatio"].as_f64()?;
+            let ratio = crate::rail::step_cache_ratio(&result.ok()?["data"])?;
             Some((id.clone(), ratio))
         })
         .collect()
@@ -2431,6 +2423,36 @@ fn scroll_offset(rows: usize, focus: usize, viewport: usize, top: usize) -> usiz
     (top + focus)
         .saturating_sub(viewport / 2)
         .min((top + rows).saturating_sub(viewport))
+}
+
+pub(crate) fn active_agents(app: &App) -> usize {
+    app.composer
+        .page
+        .as_ref()
+        .filter(|page| Some(&page.parent) == app.id.as_ref())
+        .map_or(app.subagents, Page::active_count)
+}
+
+impl Page {
+    pub(crate) fn active_count(&self) -> usize {
+        let shown = self
+            .tasks
+            .iter()
+            .filter(|task| field(task, "state").is_some_and(active))
+            .count();
+        if self.top
+            && self.older.is_none()
+            && self.newer.is_none()
+            && self.summary["total"]
+                .as_u64()
+                .is_none_or(|n| n == self.tasks.len() as u64)
+        {
+            return shown;
+        }
+        self.summary["active"]
+            .as_u64()
+            .map_or(shown, |count| count as usize)
+    }
 }
 
 pub(crate) fn running(app: &App) -> usize {
@@ -5021,6 +5043,65 @@ mod tests {
         );
         let rendered = text(&app, WIDE).join("\n");
         assert!(rendered.contains("75% step hit"), "{rendered}");
+    }
+
+    #[test]
+    fn cache_accounting_worker_rejects_an_unreported_or_out_of_range_step_hit() {
+        let mut app = app();
+        app.transcript.info =
+            json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker"});
+        for (reported, ratio, expected) in
+            [(true, 0.0, true), (false, 0.0, false), (true, 1.2, false)]
+        {
+            app.diagnostics = Some(json!({"context":{"total":750,"limit":1000},
+                "cache":{"readReported":reported,"writeReported":true,"hitRatio":ratio},
+                "tokens":{"cacheRead":0,"cacheWrite":24}}));
+            let shown = text(&app, WIDE).join("\n");
+            assert_eq!(shown.contains("Step hit"), expected, "{shown}");
+            assert!(
+                shown.contains("Step write") && shown.contains("24"),
+                "{shown}"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn cache_accounting_subagent_refresh_removes_a_previous_hit_when_evidence_disappears() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = subagents_app(json!([task("ses_child_1", "running", 1)]));
+        for (reported, ratio, expected) in [
+            (true, Some(0.75), Some("75% step hit")),
+            (false, None, None),
+            (true, Some(0.0), Some("0% step hit")),
+            (false, Some(0.0), None),
+        ] {
+            let mut data = json!({"model":{"providerID":"test","id":"test-model"},
+                "context":{"total":300,"limit":1000},
+                "tokens":{"uncachedInput":100,"output":200,"reasoning":0,"cacheRead":0,"cacheWrite":0},
+                "cache":{"eligible":100,"mechanism":"provider-reported","readReported":reported,"writeReported":false}});
+            if let Some(ratio) = ratio {
+                data["cache"]["hitRatio"] = json!(ratio);
+                if ratio > 0.0 {
+                    data["tokens"]["uncachedInput"] = json!(25);
+                    data["tokens"]["cacheRead"] = json!(75);
+                }
+            }
+            let read = cache_due(&mut app).expect("refresh reads current diagnostics");
+            let (outcome, (name, payload)) =
+                futures_util::join!(perform(&client, read), peer.answer(json!({"data":data})));
+            assert_eq!(name, "session.diagnostics");
+            assert_eq!(payload, json!({"params":{"sessionID":"ses_child_1"}}));
+            apply(&mut app, outcome);
+            let shown = text(&app, WIDE).join("\n");
+            assert!(shown.contains("Task ses_child_1"), "{shown}");
+            match expected {
+                Some(hit) => assert!(shown.contains(hit), "{shown}"),
+                None => assert!(!shown.contains("% step hit"), "{shown}"),
+            }
+            invalidate(&mut app);
+            settle(&mut app, json!([task("ses_child_1", "running", 1)]));
+        }
+        let _ = client.shutdown().await;
     }
 
     #[compio::test]

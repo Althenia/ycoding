@@ -88,6 +88,7 @@
 .usage-tiles { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.6fr); gap: var(--yc-space-5); padding: var(--yc-space-6) var(--yc-space-8); border: var(--yc-border-width) solid var(--yc-line-divider); border-radius: var(--yc-radius-sheet); background: var(--yc-plane-sheet); box-shadow: var(--yc-elevation-sheet); background-image: radial-gradient(ellipse at top right, color-mix(in srgb, var(--yc-accent-graphic) 8%, transparent), transparent 62%); }
 .usage-tiles--period { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .usage-summary .usage-tile { display: block; padding: var(--yc-space-4); border: var(--yc-border-width) solid var(--yc-line-divider); border-radius: var(--yc-radius-card); background: var(--yc-plane-sheet); }
+.usage-page:has(> .usage-spend) .usage-summary .usage-tile { padding: 0; border: 0; background: transparent; }
 .usage-summary .usage-tile strong { min-block-size: 0; text-align: start; font-size: var(--yc-size-2xl); line-height: var(--yc-leading-2xl); }
 .usage-tile { min-width: 0; }
 .usage-tile h3 { color: var(--yc-ink-secondary); font: var(--yc-weight-semibold) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-sans); letter-spacing: var(--yc-tracking-wide); text-transform: uppercase; }
@@ -131,7 +132,7 @@
 .usage-chart__today { display: table; margin: var(--yc-space-4) 0 0 auto !important; color: var(--yc-ink); font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
 .usage-chart > svg { display: block; width: 100%; height: 180px; margin-top: var(--yc-space-3); overflow: visible; }
 .usage-chart__axis { stroke: var(--yc-line-field); stroke-width: 1; }
-.usage-chart__bar { fill: var(--yc-line-field); transform-box: fill-box; transform-origin: bottom; animation: usage-chart-bar-grow 480ms var(--yc-ease-out, ease-out) both; transition: fill var(--yc-motion-feedback-dur) var(--yc-motion-ease); }
+.usage-chart__bar { fill: var(--yc-line-field); transform-box: fill-box; transform-origin: bottom; animation: usage-chart-bar-grow var(--yc-motion-spatial-dur) var(--yc-ease-quint-out) both; transition: fill var(--yc-motion-feedback-dur) var(--yc-motion-ease); }
 .usage-breakdown-row--selected { background: var(--yc-plane-selected); box-shadow: inset 2px 0 var(--yc-accent-graphic); }
 @media (hover: hover) { .usage-chart__bar:hover { fill: var(--yc-accent-graphic); } }
 .usage-chart__bar:focus-visible { fill: var(--yc-accent-graphic); }

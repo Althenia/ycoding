@@ -775,3 +775,95 @@ describe("Web 73 session action commands and UI", () => {
     expect(removedHtml).toContain("removed session")
   })
 })
+
+describe("Session lifecycle under load", () => {
+  test("a reversible removal hides only its target before acknowledgement and restores on refusal", async () => {
+    const pending: (() => void)[] = []
+    const f = storeTracksFixture({ respond(request, dispatch, peer) {
+      if (request.operation !== "session.archive") return false
+      expect(request.sessionID).toBe("ses_b")
+      expect(request.input).toEqual({ removed: true })
+      pending.push(() => peer.error(dispatch, "ycoding.v5.UnauthorizedError", { _tag: "UnauthorizedError", message: "The store refused the removal" }))
+      return true
+    } })
+    try {
+      await f.flushMicrotasks()
+      const rows = ["ses_a", "ses_b"].map((id) => ({ id, title: id, workspaceName: "Test", updatedAt: 5, archived: false, running: id === "ses_a" }))
+      f.store.container.setState((s) => ({ ...s, sessions: rows, carouselSessions: rows, activeSessionID: "ses_a", sessionListStatus: "loading" }))
+      const removing = f.store.archiveSession("ses_b", true, { removed: true })
+      const active = () => f.store.state().sessions.filter((row) => !row.archived && !row.removed).map((row) => row.id)
+      await f.flushMicrotasks()
+      const beforeAck = active()
+      const carousel = f.store.state().carouselSessions?.map((row) => row.id)
+      const duplicate = await f.store.archiveSession("ses_b", true, { removed: true })
+      expect(duplicate.status).toBe("failed")
+      expect(pending).toHaveLength(1)
+      pending[0]!()
+      const result = await removing
+      expect(result.status).toBe("failed")
+      expect(result.message).toContain("store refused")
+      expect(active()).toEqual(["ses_a", "ses_b"])
+      expect(f.store.state().activeSessionID).toBe("ses_a")
+      expect(beforeAck).toEqual(["ses_a"])
+      expect(carousel).toEqual(["ses_a"])
+    } finally { f.cleanup() }
+  })
+
+  test("one confirmed command hides a family from both lists and stale responses cannot resurrect it", async () => {
+    const commands: unknown[] = []
+    const pending: (() => void)[] = []
+    const f = storeTracksFixture({ respond(request, dispatch, peer) {
+      if (request.operation !== "session.remove") return false
+      expect(request.sessionID).toBe("ses_b")
+      commands.push(request.input)
+      pending.push(() => peer.result(dispatch, { data: {} }))
+      return true
+    } })
+    try {
+      await f.flushMicrotasks()
+      const rows = ["ses_a", "ses_b", "ses_c", "ses_d"].map((id) => ({ id, title: id, workspaceName: "Test", updatedAt: 5, archived: false,
+        ...(id === "ses_c" ? { parentID: "ses_b" } : id === "ses_d" ? { parentID: "ses_c" } : {}) }))
+      f.store.container.setState((s) => ({ ...s, sessions: rows, carouselSessions: rows, advertised: rows.map((row) => row.id), activeSessionID: "ses_a" }))
+      const deleting = f.store.deleteSession("ses_b")
+      await f.flushMicrotasks()
+      const normal = f.store.state().sessions.map((row) => row.id)
+      const again = await f.store.deleteSession("ses_b")
+      expect(again.status).toBe("failed")
+      expect(pending).toHaveLength(1)
+      pending[0]!()
+      expect((await deleting).status).toBe("ok")
+      expect(commands).toEqual([{ commandID: expect.stringMatching(/^.{1,128}$/) }])
+      expect(normal).toEqual(["ses_a"])
+      expect(f.store.state().activeSessionID).toBe("ses_a")
+      expect(f.store.state().advertised).not.toContain("ses_d")
+      for (const id of ["ses_b", "ses_c", "ses_d"]) {
+        expect(f.store.state().sessions.some((row) => row.id === id)).toBe(false)
+        expect(f.store.state().carouselSessions?.some((row) => row.id === id)).toBe(false)
+        expect((await f.store.restoreSession(id)).status).toBe("failed")
+      }
+    } finally { f.cleanup() }
+  })
+
+  test("a newer restore notice wins over the older workspace removal response", async () => {
+    const pending: (() => void)[] = []
+    const events: ((kind: string) => void)[] = []
+    const f = storeTracksFixture({ onHandlers(handlers) {
+      events.push((kind) => handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_SESSION_LIFECYCLE", session_id: "ses_b", event_type: kind }]))
+    }, respond(request, dispatch, peer) {
+      if (request.operation !== "session.archive") return false
+      pending.push(() => peer.result(dispatch, { data: {} }))
+      return true
+    } })
+    try {
+      await f.flushMicrotasks()
+      f.store.container.setState((s) => ({ ...s, sessions: [{ id: "ses_b", title: "B", updatedAt: 5, archived: false }] }))
+      const removing = f.store.archiveSession("ses_b", true, { removed: true })
+      await f.flushMicrotasks()
+      events[0]!("session.archived.2")
+      events[0]!("session.unarchived.2")
+      pending[0]!()
+      await removing
+      expect(f.store.state().sessions.find((row) => row.id === "ses_b")).toMatchObject({ archived: false, removed: false })
+    } finally { f.cleanup() }
+  })
+})

@@ -899,6 +899,141 @@ async fn test_040_route_stream_error_usage_and_physical_accounting() {
     }
 }
 
+#[compio::test]
+async fn direct_chat_carries_the_prefix_over_http_and_isolates_changed_tools_and_accounts() {
+    use serde_json::{Value, json};
+
+    const PATH: &str = "/v1/chat/completions";
+    let call = concat!(
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"lookup-1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"alpha\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        "\n\ndata: [DONE]\n\n"
+    );
+    let replay = Replay::start(
+        std::iter::once(Reply::stream(PATH, call))
+            .chain((0..4).map(|_| Reply::stream(PATH, frames("chat", true))))
+            .collect(),
+    )
+    .await;
+    let executor = Executor::new(replay.client());
+    let mut route = Route::openai_chat();
+    route.endpoint.base_url = format!("{}/v1", replay.base);
+    route.auth = Auth::bearer(Credential::value("fixture-a"));
+    let mut input = request(route.model("gpt-5.6"));
+    input.tools.push(tool());
+    input.cache = Policy::Explicit {
+        tools: false,
+        system: true,
+        messages: Some(MessageStrategy::Tail(50)),
+        ttl_seconds: None,
+    };
+    let options = |key: &str| {
+        Some(
+            parse_json(
+                &json!({"openai": {
+                    "promptCacheKey": key, "promptCacheOptions": {"mode":"explicit","ttl":"30m"}
+                }})
+                .to_string(),
+            )
+            .unwrap(),
+        )
+    };
+    input.provider_options = options("key-a");
+    let first = executor.generate(&input).await.unwrap();
+    assert!(first.usage.is_none());
+    input.messages.push(first.message);
+    input.messages.push(Message::new(
+        Role::Tool,
+        vec![Part::ToolResult(ToolResult {
+            id: "lookup-1".into(),
+            name: "lookup".into(),
+            result: ToolResultValue::Text(parse_json(r#""found""#).unwrap()),
+            cache: None,
+            provider_executed: None,
+            provider_metadata: None,
+            output: None,
+        })],
+    ));
+    let second = executor.generate(&input).await.unwrap();
+    let usage = second.usage.unwrap();
+    assert_eq!(usage.cache_read_input_tokens, Some(0.0));
+    assert_eq!(usage.cache_write_input_tokens, None);
+    input
+        .messages
+        .extend([second.message, Message::user("Next")]);
+    executor.generate(&input).await.unwrap();
+    input.tools[0].description = "Revised lookup".into();
+    executor.generate(&input).await.unwrap();
+    Arc::make_mut(&mut input.model.route).auth = Auth::bearer(Credential::value("fixture-b"));
+    input.provider_options = options("key-b");
+    executor.generate(&input).await.unwrap();
+
+    let captured = replay.finish().await;
+    assert_eq!(captured.len(), 5);
+    for pair in captured[..3].windows(2) {
+        let (prefix, _) = pair[0].body.split_once(r#"],"tools":"#).unwrap();
+        assert!(pair[1].body.starts_with(&format!("{prefix},")));
+    }
+    let mut bodies = Vec::new();
+    for (index, sent) in captured.iter().enumerate() {
+        let account = if index == 4 { "b" } else { "a" };
+        let headers: Vec<_> = sent
+            .headers
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim())
+            })
+            .collect();
+        let expected = format!("Bearer fixture-{account}");
+        assert_eq!(headers, [expected.as_str()]);
+        let body: Value = serde_json::from_str(&sent.body).unwrap();
+        assert_eq!(body["model"], "gpt-5.6");
+        assert_eq!(body["prompt_cache_key"], format!("key-{account}"));
+        assert_eq!(
+            body["prompt_cache_options"],
+            json!({"mode":"explicit","ttl":"30m"})
+        );
+        assert_eq!(
+            body["messages"].as_array().unwrap().len(),
+            [2, 4, 6, 6, 6][index]
+        );
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(
+            body["tools"][0]["function"]["description"],
+            if index < 3 {
+                "Lookup"
+            } else {
+                "Revised lookup"
+            }
+        );
+        bodies.push(body);
+    }
+    assert_eq!(bodies[0]["tools"], bodies[1]["tools"]);
+    assert_eq!(bodies[1]["tools"], bodies[2]["tools"]);
+    let messages = &bodies[2]["messages"];
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["content"][0]["text"], "Follow the contract.");
+    assert_eq!(messages[1]["content"][0]["text"], "Return a value.");
+    assert_eq!(messages[2]["tool_calls"][0]["id"], "lookup-1");
+    assert_eq!(messages[3]["tool_call_id"], "lookup-1");
+    assert_eq!(messages[3]["content"][0]["text"], "found");
+    assert_eq!(messages[4]["content"][0]["text"], "answer ไทย");
+    assert_eq!(messages[5]["content"][0]["text"], "Next");
+    for index in [0, 1, 3, 4, 5] {
+        assert_eq!(
+            messages[index]["content"][0]["prompt_cache_breakpoint"]["mode"],
+            "explicit"
+        );
+    }
+    let mut changed = bodies[2].clone();
+    changed["tools"][0]["function"]["description"] = json!("Revised lookup");
+    assert_eq!(bodies[3], changed);
+    changed["prompt_cache_key"] = json!("key-b");
+    assert_eq!(bodies[4], changed);
+}
+
 #[test]
 fn test_041_gpt_family_and_anthropic_direct_compatible_cache_wire() {
     for id in ["gpt-5.5", "gpt-5.6", "gpt-6", "gpt-daybreak-blue-latest"] {

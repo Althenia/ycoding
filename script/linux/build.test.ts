@@ -122,19 +122,23 @@ elif args[:1] == ["--connection"]:
                 done("FAILED refused: install.sh succeeded", 1)
             done("PASS refused: install.sh on glibc 2.35 names glibc 2.38 and changes nothing\\nPASS refused: ycoding update on glibc 2.35 names GLIBC_2.38 and changes nothing")
         if "ubuntu:23.10" in text:
-            done("ycoding-tui 0.4.7\\nycoding-runtime 0.4.7")
+            version = (Path(next(word for word in command if word.endswith(":/programs:ro")).split(":")[0]) / "ycoding-native").read_text().split()[-1]
+            done(f"ycoding-tui {version}\\nycoding-runtime {version}")
+        def journey(mode):
+            version = next(word.split("=")[1] for word in command if word.startswith("BUILD_VERSION="))
+            return f"PASS {mode}: installed ycoding-tui {version} and ycoding-runtime {version}\\nPASS {mode}: removal leaves no process and keeps configuration"
         if "journey.sh full" in text:
             sandbox = "PASS full: a command runs inside bubblewrap and cannot write outside the workspace"
             if "debian:13" in text:
                 sandbox = "UNPROVEN full: this bubblewrap cannot run under Rosetta emulation; the command did not run"
-            done(sandbox + "\\nPASS full: removal leaves no process and keeps configuration")
+            done(sandbox + "\\n" + journey("full"))
         if "journey.sh restricted" in text:
             if state.get("restricted") == "fail":
                 done(status=1)
             if state.get("restricted") == "wait":
                 (root / "waiting").write_text("")
                 time.sleep(2)
-            done("PASS absent: removal leaves no process and keeps configuration\\nPASS restricted: removal leaves no process and keeps configuration")
+            done(journey("absent") + "\\n" + journey("restricted"))
 print(f"unexpected podman {text}", file=sys.stderr)
 sys.exit(97)
 `
@@ -143,10 +147,13 @@ const stubs = {
   podman,
   bun: `#!/bin/sh
 printf 'bun %s %s %s %s\\n' "$(env | grep -c '=compile-secret$')" "$(env | grep -c '=host-secret$')" "$HOME" "$*" >>"$(dirname "$0")/../seen.log"
-case $1 in *browser.ts) echo 'PASS browser: local Web app and local relay, built from the release source; the hosted ones were not tested' ;; esac
+case $1 in *browser.ts)
+  echo "PASS browser: installed ycoding-tui $3 and ycoding-runtime $3"
+  echo 'PASS browser: local Web app and local relay, built from the release source; the hosted ones were not tested' ;;
+esac
 case $2 in create)
   mkdir -p "$6" "$6.content"
-  for name in ycoding-native ycoding-runtime ycoding-chrome-host; do echo "archived $name" >"$6.content/$name"; done
+  for name in ycoding-native ycoding-runtime ycoding-chrome-host; do echo "archived $name $4" >"$6.content/$name"; done
   tar -czf "$6/ycoding-$4-linux-x64.tar.gz" -C "$6.content" ycoding-native ycoding-runtime ycoding-chrome-host
   rm -rf "$6.content" ;;
 esac
@@ -208,6 +215,7 @@ async function building(change: (state: State) => void = () => {}) {
     output,
     data,
     build: () => Bun.spawnSync(command, options),
+    buildVersion: (version: string) => Bun.spawnSync([...command.slice(0, 2), version, frozen, output], options),
     start: () => Bun.spawn(command, options),
     state: async () => await Bun.file(path.join(root, "state.json")).json() as State,
     calls: async () => (await Bun.file(path.join(root, "podman.log")).text().catch(() => "")).split("\n").filter(Boolean),
@@ -230,8 +238,9 @@ darwin("a clean build is Ready with one proof from its own machine and volumes, 
   const result = fixture.build()
   expect(result.exitCode, text(result)).toBe(0)
   expect((await fs.readdir(path.join(fixture.output, "package-0.4.7"))).sort()).toEqual(["ycoding-0.4.7-checksums.txt", "ycoding-0.4.7-linux-x64.tar.gz"])
-  expect(await Bun.file(path.join(fixture.output, "shipped/ycoding-native")).text()).toBe("archived ycoding-native\n")
+  expect(await Bun.file(path.join(fixture.output, "shipped/ycoding-native")).text()).toBe("archived ycoding-native 0.4.7\n")
   expect(await Bun.file(path.join(fixture.output, "linux-proof-0.4.7.json")).exists()).toBe(true)
+  expect(await Bun.file(path.join(fixture.output, "source.sha256")).text()).toBe(await Bun.file(`${fixture.frozen}.sha256`).text())
   expect(result.stdout.toString().split("Ready: ")[1]).not.toContain("0.4.8")
   const state = await fixture.state()
   expect(Object.keys(state.machines)).toEqual(["ycoding-release-x64"])
@@ -243,10 +252,71 @@ darwin("a clean build is Ready with one proof from its own machine and volumes, 
   await fs.rm(path.join(fixture.output, "done/oldest-glibc.json"))
   await Bun.write(path.join(fixture.output, "stage-0.4.7/ycoding-native"), "not shipped\n")
   expect(fixture.build().exitCode).toBe(0)
-  expect(await Bun.file(path.join(fixture.output, "shipped/ycoding-native")).text()).toBe("archived ycoding-native\n")
+  expect(await Bun.file(path.join(fixture.output, "shipped/ycoding-native")).text()).toBe("archived ycoding-native 0.4.7\n")
   expect(await journeys()).toBe(4)
   expect((await fixture.calls()).filter((call) => call.startsWith("machine stop"))).toHaveLength(2)
   expect((await fixture.state()).machines["ycoding-release-x64"]!.state).toBe("stopped")
+}))
+
+darwin("stable 0.5.0 proves all 19 checks and keeps the update package private", () => using(() => {}, async (fixture) => {
+  const result = fixture.buildVersion("0.5.0")
+  expect(result.exitCode, text(result)).toBe(0)
+  const seen = (await Bun.file(path.join(fixture.root, "seen.log")).text()).split("\n")
+  const packages = seen.filter((line) => line.includes("cargo build") && line.includes("ycoding-runtime"))
+  expect(packages).toHaveLength(2)
+  expect(packages[0]).toStartWith("podman True ")
+  expect(packages[0]).toContain("YCODING_CHANNEL=latest ")
+  expect(packages[0]).toContain("YCODING_VERSION=0.5.0 ")
+  expect(packages[1]).toStartWith("podman False ")
+  expect(packages[1]).not.toContain("YCODING_ANTIGRAVITY_")
+  expect(packages[1]).toContain("YCODING_CHANNEL=latest ")
+  expect(packages[1]).toContain("YCODING_VERSION=0.5.1 ")
+  const proof = await Bun.file(path.join(fixture.output, "linux-proof-0.5.0.json")).json()
+  expect(proof.checks).toHaveLength(19)
+  expect(proof.versions).toEqual(["ycoding-tui 0.5.0", "ycoding-runtime 0.5.0"])
+  expect(proof.archive.name).toBe("ycoding-0.5.0-linux-x64.tar.gz")
+  expect(proof.fixture.name).toBe("ycoding-0.5.1-linux-x64.tar.gz")
+  expect((await fs.readdir(path.join(fixture.output, "package-0.5.0"))).sort()).toEqual(["ycoding-0.5.0-checksums.txt", "ycoding-0.5.0-linux-x64.tar.gz"])
+  expect(result.stdout.toString().split("Ready: ")[1]).not.toContain("0.5.1")
+}))
+
+darwin("the Mac-only alpha.4 stops before a Linux build or machine access", () => using((state) => { state.inspect_says = "unexpected machine access" }, async (fixture) => {
+  const result = fixture.buildVersion("0.4.3-alpha.4")
+  expect(result.exitCode).not.toBe(0)
+  expect(text(result)).toContain("Expected a numeric release or one of: 0.4.3-alpha.2, 0.4.3-alpha.3")
+  expect(await fixture.calls()).toEqual([])
+}))
+
+darwin("the 0.4.3-alpha.3 build omits protected inputs, keeps 0.4.8 private and proves the shipped versions", () => using(() => {}, async (fixture) => {
+  const version = "0.4.3-alpha.3"
+  const result = fixture.buildVersion(version)
+  expect(result.exitCode, text(result)).toBe(0)
+  const seen = (await Bun.file(path.join(fixture.root, "seen.log")).text()).split("\n")
+  expect(seen.filter((line) => line.startsWith("podman True") || line.includes("YCODING_ANTIGRAVITY_"))).toEqual([])
+  const packages = seen.filter((line) => line.includes("cargo build") && line.includes("ycoding-runtime"))
+  expect(packages).toHaveLength(2)
+  for (const release of [version, "0.4.8"]) {
+    const selected = packages.filter((line) => line.includes(`YCODING_VERSION=${release} `))
+    expect(selected).toHaveLength(1)
+    expect(selected[0]).toContain("YCODING_CHANNEL=latest ")
+  }
+  const proof = await Bun.file(path.join(fixture.output, `linux-proof-${version}.json`)).json()
+  expect(proof.versions).toEqual([`ycoding-tui ${version}`, `ycoding-runtime ${version}`])
+  expect(proof.fixture.name).toBe("ycoding-0.4.8-linux-x64.tar.gz")
+  expect(proof.archive.name).toBe(`ycoding-${version}-linux-x64.tar.gz`)
+  expect(result.stdout.toString().split("Ready: ")[1]).not.toContain("0.4.8")
+}))
+
+darwin.each(["0.4.3-alpha.3", "0.5.0"])("Linux %s refuses a frozen .env before it contacts the build machine", (version) => using((state) => { state.inspect_says = "unexpected machine access" }, async (fixture) => {
+  await Bun.write(path.join(fixture.frozen, ".env"), "YCODING_ANTIGRAVITY_CLIENT_ID=do-not-embed\n")
+  const list = Bun.spawnSync(["python3", "-B", path.join(import.meta.dir, "frozen.py"), "list", fixture.frozen])
+  expect(list.exitCode).toBe(0)
+  await Bun.write(`${fixture.frozen}.sha256`, list.stdout)
+  const result = fixture.buildVersion(version)
+  expect(result.exitCode).not.toBe(0)
+  expect(text(result)).toContain(".env")
+  expect(text(result)).not.toContain("do-not-embed")
+  expect(await fixture.calls()).toEqual([])
 }))
 
 darwin("packages compile into a folder the source copy wipes, apart from what was prepared for the test programs", () => using(() => {}, async (fixture) => {
@@ -288,7 +358,10 @@ darwin("the release-only compile inputs reach the compiler only, and no Bun step
   expect(podman.filter((line) => line.includes("suites.py link") && cargo(line)).length).toBeGreaterThan(0)
   expect(podman.filter(suites).length).toBeGreaterThan(0)
   expect(podman.filter((line) => line.includes("cargo build") && line.includes("ycoding-runtime")).length).toBeGreaterThan(0)
-  for (const line of podman) expect([line, line.split(" ")[1]]).toEqual([line, compiles(line) ? "True" : "False"])
+  const fixtures = podman.filter((line) => line.includes("YCODING_VERSION=0.4.8 "))
+  expect(fixtures).toHaveLength(1)
+  expect(fixtures[0]).not.toContain("YCODING_ANTIGRAVITY_")
+  for (const line of podman) expect([line, line.split(" ")[1]]).toEqual([line, compiles(line) && !fixtures.includes(line) ? "True" : "False"])
 }))
 
 const mine = "11111111-2222-4333-8444-555555555555"

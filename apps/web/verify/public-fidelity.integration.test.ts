@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { RELEASES } from "../src/content/changelog"
 import { SITE } from "../src/content/site"
 import { SITEMAP_PATHS } from "../src/seo/sitemap"
-import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeOptional, decodeRecord, decodeString } from "./cdp"
+import { launchBrowser, until, decodeArray, decodeBoolean, decodeNumber, decodeOptional, decodeRecord, decodeString } from "./cdp"
 
 const port = 4179
 const browserPath = process.env.YCODING_WEB_CHROME
@@ -283,12 +283,14 @@ describe("public routes and design-system behavior", () => {
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, viewport: ((value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]) } })(record["viewport"]), footer: ((value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), bottom: (decodeNumber)(record["bottom"]), position: (decodeString)(record["position"]) } })(record["footer"]), main: ((value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), bottom: (decodeNumber)(record["bottom"]) } })(record["main"]), document: ((value: unknown) => { const record = decodeRecord(value); return { ...record, height: (decodeNumber)(record["height"]), scrollHeight: (decodeNumber)(record["scrollHeight"]), scrollWidth: (decodeNumber)(record["scrollWidth"]) } })(record["document"]) } })
     await page.setViewport(2048, 1113)
     await page.navigate(url("/"))
+    await waitFor(page, "#main h1")
     const short = await measure()
     expect(Math.abs(short.footer.bottom - short.viewport.height)).toBeLessThanOrEqual(1)
     expect(Math.abs(short.footer.bottom - short.document.height)).toBeLessThanOrEqual(1)
     expect(short.document.scrollHeight).toBe(short.viewport.height)
     for (const path of ["/docs", "/changelog", "/not-a-route"]) {
       await page.navigate(url(path))
+      await waitFor(page, "#main h1")
       const tall = await measure()
       expect(tall.document.scrollWidth).toBeLessThanOrEqual(tall.viewport.width)
       if (tall.document.scrollHeight <= tall.viewport.height) {
@@ -296,6 +298,7 @@ describe("public routes and design-system behavior", () => {
       }
     }
     await page.navigate(url("/docs/quickstart"))
+    await waitFor(page, "#main h1")
     const long = await measure()
     expect(long.document.scrollHeight).toBeGreaterThan(long.viewport.height)
     expect(long.footer.position).not.toBe("fixed")
@@ -304,6 +307,7 @@ describe("public routes and design-system behavior", () => {
     await page.setViewport(390, 844)
     for (const path of ["/", "/docs/quickstart", "/changelog"]) {
       await page.navigate(url(path))
+      await waitFor(page, "#main h1")
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     }
     await page.close()
@@ -313,6 +317,7 @@ describe("public routes and design-system behavior", () => {
     const page = await requireBrowser().openPage()
     const radii = async (path: string, selectors: readonly string[]) => {
       await page.navigate(url(path))
+      await until(page, `${JSON.stringify(selectors)}.every(selector => document.querySelector(selector) instanceof HTMLElement)`)
       return page.evaluate(`[...${JSON.stringify(selectors)}].map(selector => {
         const element = document.querySelector(selector)
         if (!(element instanceof HTMLElement)) throw new Error("missing public surface: " + selector)
@@ -327,6 +332,7 @@ describe("public routes and design-system behavior", () => {
     await page.setViewport(390, 844)
     for (const path of ["/", "/docs", "/docs/quickstart", "/changelog"]) {
       await page.navigate(url(path))
+      await waitFor(page, "#main h1")
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     }
     await page.close()
@@ -674,6 +680,7 @@ describe("public routes and design-system behavior", () => {
     const page = await requireBrowser().openPage()
     await page.setViewport(390, 844)
     await page.navigate(url("/changelog"))
+    await waitFor(page, ".release__inline-filters button")
     const before = await page.evaluate(`(() => {
       const filters = [...document.querySelectorAll('.release__inline-filters button')]
       const yearTrigger = document.querySelector('.docs--changelog .docs-bar__nav-toggle')
@@ -701,6 +708,7 @@ describe("public routes and design-system behavior", () => {
     const page = await requireBrowser().openPage()
     await page.setViewport(390, 844)
     await page.navigate(url("/changelog"))
+    await waitFor(page, ".releases--timeline .release")
     const layout = await page.evaluate(`(() => {
       const lede = document.querySelector('.docs--changelog .docs-article__lede')
       const card = document.querySelector('.releases--timeline .release')
@@ -728,6 +736,7 @@ describe("public routes and design-system behavior", () => {
     const page = await requireBrowser().openPage()
     await page.setViewport(768, 1024)
     await page.navigate(url("/changelog"))
+    await waitFor(page, ".releases--timeline .release")
     await settleMotion(page)
     const layout = await page.evaluate(`(() => {
       const cards = [...document.querySelectorAll('.releases--timeline .release')]
@@ -760,6 +769,7 @@ describe("public routes and design-system behavior", () => {
     for (const [width, left, minWidth] of [[390, 16, 354], [768, 24, 716]] as const) {
       await page.setViewport(width, 1024)
       await page.navigate(url("/changelog"))
+      await waitFor(page, ".releases--timeline .release")
       await settleMotion(page)
       const layout = await page.evaluate(`(() => {
         const card = document.querySelector('.docs--changelog .releases--timeline .release')
@@ -793,6 +803,7 @@ describe("public routes and design-system behavior", () => {
     for (const width of [1280, 1440, 2048] as const) {
       await page.setViewport(width, 900)
       await page.navigate(url("/changelog"))
+      await waitFor(page, ".releases--timeline .release")
       await settleMotion(page)
       const layout = await page.evaluate(`(() => {
         const shell = document.querySelector('.docs--changelog .docs-shell')
@@ -998,6 +1009,7 @@ describe("public routes and design-system behavior", () => {
   test("uses documentation group widths, split release notes and unframed recovery content", async () => {
     const page = await requireBrowser().openPage()
     await page.navigate(url("/docs"))
+    await waitFor(page, ".docs--index .docs-article")
     const documentGroups = await page.evaluate(`(() => {
       const content=document.querySelector('.docs--index .docs-article')
       if (!(content instanceof HTMLElement)) throw new Error('Documentation index content is missing')
@@ -1013,8 +1025,10 @@ describe("public routes and design-system behavior", () => {
     expect(documentGroups.cards.every((width) => width >= 240 && width <= documentGroups.contentWidth + 1)).toBe(true)
     expect(documentGroups.overflow).toBe(false)
     await page.navigate(url("/changelog"))
+    await waitFor(page, ".releases--timeline .release")
     expect(await page.evaluate(`(() => { const release = document.querySelector(".releases--timeline .release"); if (!(release instanceof HTMLElement)) throw new Error("release missing"); return { columns: getComputedStyle(release).gridTemplateColumns.split(" ").length, before: getComputedStyle(release, "::before").content } })()`)).toEqual({ columns: 2, before: "none" })
     await page.navigate(url("/not-a-route"))
+    await waitFor(page, ".not-found__card")
     expect(await page.evaluate(`(() => { const card = document.querySelector(".not-found__card"); if (!(card instanceof HTMLElement)) throw new Error("not-found card missing"); const actions = card.querySelector(".not-found__actions"); return { border: Number.parseFloat(getComputedStyle(card).borderTopWidth), justifyItems: getComputedStyle(card).justifyItems, actions: actions instanceof HTMLElement ? getComputedStyle(actions).justifyContent : "" } })()`)).toEqual({ border: 0, justifyItems: "center", actions: "center" })
     await page.close()
   })
@@ -1022,6 +1036,7 @@ describe("public routes and design-system behavior", () => {
   test("renders changelog release status from the live changelog contract", async () => {
     const page = await requireBrowser().openPage()
     await page.navigate(url("/changelog"))
+    await waitFor(page, ".releases--timeline .release")
     const releases = await page.evaluate(`[...document.querySelectorAll(".releases--timeline .release")].map(release => ({ version: release.querySelector(".release__version")?.textContent?.trim() ?? "", date: release.querySelector(".release__date")?.textContent?.trim() ?? "", tags: [...release.querySelectorAll(".release__tags .tag")].map(tag => tag.textContent?.trim() ?? "") }))`)
     expect(releases).toEqual(RELEASES.map((release) => ({ version: `v${release.version}`, date: release.date, tags: release.tags })))
     expect(await page.evaluate(`[...document.querySelectorAll(".releases--timeline .tag")].map(tag => tag.textContent?.trim() ?? "").filter(tag => tag === "Latest" || tag === "Current")`)).toEqual([])
@@ -1310,11 +1325,7 @@ function requireBrowser() {
 }
 
 async function waitFor(page: Awaited<ReturnType<ReturnType<typeof requireBrowser>["openPage"]>>, selector: string) {
-  for (let attempt = 0; attempt < 80; attempt++) {
-    if (await page.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`)) return
-    await Bun.sleep(25)
-  }
-  throw new Error(`Public route did not mount ${selector}`)
+  await until(page, `document.querySelector(${JSON.stringify(selector)}) !== null`)
 }
 
 async function settleMotion(page: Awaited<ReturnType<ReturnType<typeof requireBrowser>["openPage"]>>) {

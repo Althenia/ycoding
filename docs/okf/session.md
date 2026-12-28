@@ -23,9 +23,10 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-26T23:40:53+00:00'
+  at: '2026-12-28T01:43:44+07:00'
 verified: []
 ---
+
 
 ## Durable Admission
 
@@ -65,7 +66,11 @@ Every YCoding run ends with visible text after its last tool result, in root and
 
 A silent response, a truncated response, a Responses answer left open with `end_turn: false`, a tool call rejected at the Step limit, a tool finish without a call, repeated malformed tool-call JSON (`tool.input-json`), or a safely recoverable malformed response can start up to three recovery Steps (four attempts total) for the same promoted input, waiting 1 s, 2 s, and 4 s. The first two keep tools with a volatile problem-specific instruction; the third is text-only and asks for an answer based on the available evidence without repeating tool calls. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool. If recovery ends with `provider.invalid-output` while an active Goal waits on a child or shell, the failure remains visible and the Goal waits without another steer or a change to its counters.[^runtime-doc][^spec-v2]
 
-YCoding checks each proposed final answer by rule: a request for JSON only needs one valid JSON value, and a claim that all checks passed needs fresh local shell results for each named check after the latest edit; a printed, skipped or unrelated command cannot clear a failing named check. A requested local file needs current read authority and a regular file at the exact path, not an old write or a symlink. A generic test claim needs a real test receipt, not a build. Specific pass counts need complete test summaries from the latest runs. A file the runner cannot inspect is unverified, not missing. A new user steer supersedes the old draft. A fault gets one more Step, with tools only for permitted missing work; the original draft stays in history without settling as a final answer. A second invalid JSON answer, unsupported passing claim or false file claim fails instead of retrying again. After a failed tool call, the next request names the likely cause and what to check: unknown effects, repeated calls, missing prerequisites, the environment or a failed assertion.[^runtime-doc]
+Sent recovery guidance, correction notices and failed-hook warnings stay at their original positions in authorized model input, including after restart. A new Project selection has a 32 KiB budget; it does not truncate earlier updates. Compaction and access changes still govern which items remain eligible.[^runtime-doc]
+
+Accidental tool transcripts do not become live or saved answers. Requested literal examples remain text and never execute a tool.[^runtime-doc]
+
+YCoding checks each proposed final answer by rule: a request for JSON only needs one valid JSON value, and a claim that all checks passed needs fresh local shell results for each named check after the latest edit; a printed, skipped or unrelated command cannot clear a failing named check. A requested local file needs current read authority and a regular file at the exact path, not an old write or a symlink. A generic test claim needs a real test receipt, not a build. Specific pass counts need complete test summaries from the latest runs. A successful build does not prove a commit, merge, push, deployment or release. A release lookup must match the tag and show that the release is not a draft. It cannot establish who published it. Correcting the report cannot repeat the action. A file the runner cannot inspect is unverified, not missing. A new user steer supersedes the old draft. A fault gets one more Step, with tools only for permitted missing work; the original draft stays in history without settling as a final answer. A second invalid JSON answer, unsupported test or delivery claim, or false file claim fails instead of retrying again. After a failed tool call, the next request names the likely cause and what to check: unknown effects, repeated calls, missing prerequisites, the environment or a failed assertion.[^runtime-doc]
 
 ## Autonomy
 

@@ -80,7 +80,11 @@ test("canonical root running can represent a live background shell without start
     expect(h.store.state().view?.executionStarted).toBeUndefined()
     h.relay.pushEvent("ses_running", { type: "session.execution.succeeded", created: 700, data: {} })
     await waitFor(() => h.store.state().view?.activeAt === 700)
-    expect(h.store.state().view?.status).toBe("running")
+    expect(h.store.state().view?.status).toBe("idle")
+    h.relay.pushStatus(["ses_running"], ["ses_pinned"])
+    await waitFor(() => h.store.state().sessionStatus?.attention.has("ses_pinned") === true)
+    expect(h.store.state().view?.status).toBe("idle")
+    expect(h.store.state().view?.executionStarted).toBeUndefined()
     expect(h.store.state().carouselSessions?.find((item) => item.id === "ses_running")?.running).toBe(true)
     h.relay.pushStatus([], [])
     await waitFor(() => h.store.state().view?.status === "idle")
@@ -330,5 +334,25 @@ test("a Session list status snapshot carries loss into list and carousel rows wh
     for (const items of [h.store.state().sessions, h.store.state().carouselSessions]) {
       expect(flags(items)?.filter((item) => item[1] || item[3])).toEqual([["ses_edited", false, false, true]])
     }
+  } finally { await h.close() }
+})
+
+test("a new execution follows the old terminal state without a stale status reversing either", async () => {
+  const h = await harness()
+  try {
+    await h.store.selectSession("ses_running")
+    h.relay.pushEvent("ses_running", { type: "session.execution.started", created: 300, data: { sessionID: "ses_running" } })
+    await waitFor(() => h.store.state().view?.executionStarted !== undefined)
+    h.relay.pushEvent("ses_running", { type: "session.execution.succeeded", created: 601, data: { sessionID: "ses_running" } })
+    await waitFor(() => h.store.state().view?.activeAt === 601)
+    expect(h.store.state().view?.status).toBe("idle")
+    h.relay.pushEvent("ses_running", { type: "session.execution.started", created: 602, data: { sessionID: "ses_running" } })
+    await waitFor(() => h.store.state().view?.executionStarted !== undefined)
+    h.relay.pushStatus([], ["ses_pinned"])
+    await waitFor(() => h.store.state().sessionStatus?.attention.has("ses_pinned") === true)
+    expect(h.store.state().view?.status).toBe("running")
+    h.relay.pushEvent("ses_running", { type: "session.execution.interrupted", created: 603, data: { sessionID: "ses_running", reason: "user" } })
+    await waitFor(() => h.store.state().view?.status === "interrupted")
+    expect(h.store.state().view?.executionStarted).toBeUndefined()
   } finally { await h.close() }
 })

@@ -1940,3 +1940,24 @@ async fn a_stalled_media_subgroup_resets_alone_and_a_stopped_media_track_ends_wh
     let (initiator, responder) = websocket_pair(limits::SERVER_FRAME_BYTES).await;
     exercise_droppable_media_track(initiator, responder).await;
 }
+
+#[compio::test]
+async fn qmux_unpaced_handshake_does_not_spend_the_first_paced_record() {
+    let (initiator, mut responder) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;
+    assert!(initiator.send(frame(0, 64)));
+    expect_frames(&mut responder, 0..1, 64).await;
+    let spacing = Duration::from_millis(750);
+    initiator.set_record_interval(spacing);
+    let started = Instant::now();
+    assert!(initiator.send(frame(1, 64)));
+    expect_frames(&mut responder, 1..2, 64).await;
+    let first = started.elapsed();
+    for ordinal in 2..6 {
+        initiator.set_record_interval(spacing);
+        assert!(initiator.send(frame(ordinal, 64)));
+    }
+    expect_frames(&mut responder, 2..6, 64).await;
+    let burst = started.elapsed();
+    assert!(first < spacing / 2, "first paced record took {first:?}");
+    assert!(burst >= spacing, "burst escaped pacing after {burst:?}");
+}

@@ -94,26 +94,36 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
     Ok(Some(options))
 }
 
-fn versions(selection: &str) -> io::Result<(&str, &str)> {
-    selection
+fn versions(selection: &str) -> io::Result<(&str, &str, bool)> {
+    let resume = selection.strip_prefix("YCODING_RESUME\n");
+    let invalid = || io::Error::other("the installer returned an invalid selection");
+    let (installed, target) = resume
+        .unwrap_or(selection)
         .strip_suffix('\n')
         .and_then(|line| line.split_once(' '))
-        .ok_or_else(|| io::Error::other("the installer returned an invalid selection"))
+        .ok_or_else(invalid)?;
+    if (resume.is_some() && installed != target)
+        || installed.chars().any(char::is_whitespace)
+        || target.chars().any(char::is_whitespace)
+    {
+        return Err(invalid());
+    }
+    Ok((installed, target, resume.is_some()))
 }
 
 fn newer_release<'a>(selection: &'a str, desktop: Option<&Desktop>) -> io::Result<Option<&'a str>> {
-    let (installed, target) = versions(selection)?;
+    let (installed, target, resume) = versions(selection)?;
     if installed == "-" {
         return Err(io::Error::other("No verified YCoding installation found"));
     }
     let candidate = Version::parse(target)?;
-    if candidate.pre.is_some() || target.chars().any(char::is_whitespace) {
+    if candidate.pre.is_some() {
         return Err(io::Error::other("Expected a stable YCoding release"));
     }
     let installed = Version::parse(installed)?.rank();
     let desktop_behind = desktop.is_some_and(|desktop| desktop.behind(target));
     Ok(
-        (candidate.rank() > installed || desktop_behind && candidate.rank() == installed)
+        (resume || candidate.rank() > installed || desktop_behind && candidate.rank() == installed)
             .then_some(target),
     )
 }
@@ -331,7 +341,7 @@ fn run_interactive(
     mut run: impl FnMut(Command) -> io::Result<std::process::Output>,
 ) -> io::Result<crate::updates::Outcome> {
     use crate::updates::Outcome;
-    let check = run(installer(None, None, &["--check"]))?;
+    let check = run(check_release(None))?;
     if !check.status.success() {
         return Err(io::Error::other("Release check failed. Try /update again."));
     }
@@ -364,7 +374,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
     let desktop = Desktop::installed(&target_install.directory);
     let mut progress = ProgressBar::stderr("Checking ycoding release");
     progress.update(10, "Checking release");
-    let check = installer(options.version.as_deref(), None, &["--check"])
+    let check = check_release(options.version.as_deref())
         .stdout(Stdio::piped())
         .output()?;
     if !check.status.success() {
@@ -375,7 +385,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         ));
     }
     let selection = String::from_utf8(check.stdout).unwrap_or_default();
-    let (installed, target) = versions(&selection).inspect_err(|_| {
+    let (installed, target, resume) = versions(&selection).inspect_err(|_| {
         progress.fail("Invalid release selection");
     })?;
     if installed == "-" {
@@ -389,7 +399,12 @@ fn update(options: &Options) -> io::Result<ExitCode> {
     Record::checked(&target_install.directory, Some(target));
     let same_version = selected.core == current.core && selected.pre == current.pre;
     let desktop_behind = desktop.as_ref().filter(|desktop| desktop.behind(target));
-    if !target_install.migrating && !options.force && same_version && desktop_behind.is_none() {
+    if !resume
+        && !target_install.migrating
+        && !options.force
+        && same_version
+        && desktop_behind.is_none()
+    {
         progress.clear();
         if cfg!(target_os = "macos")
             && !installer(None, None, &["--repair-chrome-host"])
@@ -602,6 +617,12 @@ fn install_directory() -> io::Result<InstallTarget> {
         executable.display(),
         expected.display()
     )))
+}
+
+fn check_release(version: Option<&str>) -> Command {
+    let mut command = installer(version, None, &["--check"]);
+    command.env("YCODING_PROGRESS", "1");
+    command
 }
 
 fn install(version: &str, desktop: Option<&Desktop>) -> Command {
@@ -996,6 +1017,50 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn in_app_update_does_not_skip_an_incomplete_install_with_an_equal_version() {
+        use crate::updates::Outcome;
+        use std::os::unix::process::ExitStatusExt;
+        for confirmed in [None, Some("0.5.0"), Some("0.5.1")] {
+            let mut calls = 0;
+            let result = run_interactive(confirmed, None, |command| {
+                calls += 1;
+                if calls == 1 {
+                    assert!(
+                        command
+                            .get_envs()
+                            .any(|(key, value)| key == "YCODING_PROGRESS"
+                                && value == Some(std::ffi::OsStr::new("1")))
+                    );
+                } else {
+                    assert_eq!(confirmed, Some("0.5.0"));
+                    assert!(
+                        command
+                            .get_envs()
+                            .any(|(key, value)| key == "YCODING_VERSION"
+                                && value == Some(std::ffi::OsStr::new("0.5.0")))
+                    );
+                }
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: b"YCODING_RESUME\n0.5.0 0.5.0\n".to_vec(),
+                    stderr: vec![],
+                })
+            });
+            assert_eq!(calls, if confirmed == Some("0.5.0") { 2 } else { 1 });
+            match confirmed {
+                None => {
+                    assert!(matches!(result, Ok(Outcome::Available(version)) if version == "0.5.0"))
+                }
+                Some("0.5.0") => {
+                    assert!(matches!(result, Ok(Outcome::Installed(version)) if version == "0.5.0"))
+                }
+                _ => assert!(result.is_err()),
+            }
+        }
+        assert!(newer_release("YCODING_RESUME\n0.5.1 0.5.0\n", None).is_err());
     }
 
     #[test]

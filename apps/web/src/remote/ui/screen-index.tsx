@@ -2,6 +2,7 @@ import { For, Show, createRenderEffect, on, createEffect, createMemo, createSign
 import { browserStorage } from "../../lib/storage"
 import { Icon, type IconName } from "../../ui/icon"
 import {
+  GUIDE_SCENES,
   SCREEN_COUNT,
   SCREEN_GROUPS,
   checkedCount,
@@ -17,12 +18,12 @@ import {
 } from "./screen-index-model"
 import "./screen-index.css"
 
-export function createScreenReview(scope: () => string) {
+export function createScreenReview(scope: () => string | undefined) {
   const storage = browserStorage()
   const key = createMemo(scope)
   const [checked, setChecked] = createSignal<ReadonlySet<number>>(new Set())
   const [saveError, setSaveError] = createSignal(false)
-  const load = (current: string) => {
+  const load = (current: string | undefined) => {
     setChecked(readReviewedScreens(storage, current))
     setSaveError(false)
   }
@@ -40,6 +41,7 @@ export function createScreenReview(scope: () => string) {
   }
   return {
     checked,
+    scoped: () => Boolean(key()),
     saveError,
     toggle: (screen: number) => save(toggleReviewed(checked(), screen)),
     reset: () => save(new Set()),
@@ -125,7 +127,100 @@ export function WorkspaceOpsNav(props: {
   )
 }
 
+export function createScreenGuide(scope: () => string) {
+  const [current, setCurrent] = createSignal<{ index: number }>()
+  const scene = () => GUIDE_SCENES[current()?.index ?? -1]
+  let opener: HTMLElement | undefined
+  const end = () => {
+    if (!current()) return
+    const restore = document.activeElement?.closest("#tourBar") || document.activeElement === document.body
+    setCurrent(undefined)
+    if (restore) {
+      const element = opener?.isConnected ? opener : document.querySelector<HTMLElement>('#checkBar [data-action="screens"]')
+      element?.focus({ preventScroll: true })
+    }
+    opener = undefined
+  }
+  const next = () => {
+    const active = current()
+    if (!active) return
+    if (active.index + 1 === GUIDE_SCENES.length) return end()
+    setCurrent({ index: active.index + 1 })
+  }
+  const start = () => {
+    opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+    setCurrent({ index: 0 })
+    document.querySelector<HTMLButtonElement>('#tourBar [aria-label="Next scene"]')?.focus({ preventScroll: true })
+  }
+  createRenderEffect(on(createMemo(scope), () => end(), { defer: true }))
+  createEffect(() => {
+    const selected = current()
+    if (!selected) return
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)")
+    const interrupt = (event: Event) => {
+      if (event instanceof KeyboardEvent) {
+        if (event.key === "Tab") return
+        if (event.key === "Escape") {
+          event.preventDefault()
+          event.stopPropagation()
+          end()
+          return
+        }
+      }
+      const inGuide = event.target instanceof Element && event.target.closest("#tourBar")
+      if (inGuide && (event.type === "pointerdown" || event instanceof KeyboardEvent && (event.key === "Enter" || event.key === " "))) return
+      end()
+    }
+    const events = ["pointerdown", "keydown", "wheel", "beforeinput", "popstate", "hashchange"]
+    for (const name of events) window.addEventListener(name, interrupt, true)
+    window.addEventListener("blur", end)
+    document.addEventListener("visibilitychange", end)
+    motion.addEventListener("change", end)
+    const timer = motion.matches || document.documentElement.dataset.animations === "off" ? undefined : window.setTimeout(() => {
+      if (current() === selected && !document.hidden && document.documentElement.dataset.animations !== "off") next()
+    }, GUIDE_SCENES[selected.index]!.duration)
+    onCleanup(() => {
+      window.clearTimeout(timer)
+      for (const name of events) window.removeEventListener(name, interrupt, true)
+      window.removeEventListener("blur", end)
+      document.removeEventListener("visibilitychange", end)
+      motion.removeEventListener("change", end)
+    })
+  })
+  return { current, scene, start, end, next }
+}
+
+export function ScreenGuide(props: {
+  readonly guide: ReturnType<typeof createScreenGuide>
+  readonly detail: (index: number) => string
+  readonly onOpen: (screen: number) => void
+}) {
+  const scene = props.guide.scene
+  const position = () => (props.guide.current()?.index ?? 0) + 1
+  const total = GUIDE_SCENES.length
+  return <Show when={props.guide.current()}>
+    <section id="tourBar" aria-label="Guided tour">
+      <div class="tour-scene" aria-live="polite" aria-atomic="true">
+        <div class="tour-rail" role="progressbar" aria-label="Tour progress" aria-valuemin={1} aria-valuemax={total} aria-valuenow={position()}>
+          <div style={{ width: `${position() * 100 / total}%` }} />
+        </div>
+        <strong>{scene()?.title}</strong>
+        <small>{props.detail(position() - 1)}</small>
+      </div>
+      <button type="button" class="nav-item" aria-label={`Open ${screenByNumber(scene()?.screen ?? 0)?.name ?? "screen"}`} onClick={() => {
+        const screen = scene()?.screen
+        props.guide.end()
+        if (screen !== undefined) props.onOpen(screen)
+      }}>Open</button>
+      <button type="button" class="nav-item" aria-label="Next scene" onClick={props.guide.next}><Icon name="arrow-right" size={16} /></button>
+      <button type="button" class="nav-item" aria-label="Exit tour" onClick={props.guide.end}><Icon name="close" size={16} /></button>
+    </section>
+  </Show>
+}
+
 export function ScreenIndexDialog(props: {
+  readonly onGuide: () => void
+  readonly unscoped?: boolean
   readonly open: boolean
   readonly reviewAt?: number
   readonly reviewed: ReadonlySet<number>
@@ -253,6 +348,7 @@ export function ScreenIndexDialog(props: {
                           type="button"
                           class={checked() ? "screen-check mint" : "screen-check"}
                           data-screen={entry.number}
+                          disabled={props.unscoped}
                           aria-label={`Check ${entry.name}`}
                           aria-pressed={checked()}
                           onClick={() => props.onToggleCheck(entry.number)}
@@ -271,7 +367,10 @@ export function ScreenIndexDialog(props: {
           </Show>
         </div>
         <div class="review-foot">
-          <Show when={props.saveError} fallback={<small>Checks stay in this browser</small>}><small role="alert">Checks could not be saved. Free space and retry.</small></Show>
+          <Show when={!props.unscoped} fallback={<small>Sign in and select a device to save checks.</small>}>
+            <Show when={props.saveError} fallback={<small>Checks stay in this browser</small>}><small role="alert">Checks could not be saved. Free space and retry.</small></Show>
+          </Show>
+          <button type="button" class="nav-item" data-action="guide" aria-label="Guided tour" onClick={props.onGuide}><Icon name="play" size={15} /><span>Guided tour</span></button>
           <button
             type="button"
             class="btn primary"
@@ -294,6 +393,7 @@ export function ScreenIndexDialog(props: {
 }
 
 export function ScreenReviewBar(props: {
+  readonly unscoped?: boolean
   readonly reviewAt?: number
   readonly checked: boolean
   readonly onOpenIndex: () => void
@@ -317,7 +417,8 @@ export function ScreenReviewBar(props: {
             type="button"
             class={props.checked ? "nav-item mint" : "nav-item"}
             data-action="check"
-            aria-label="Mark screen checked"
+            disabled={props.unscoped}
+            aria-label={props.unscoped ? "Sign in and select a device to save checks" : "Mark screen checked"}
             aria-pressed={props.checked}
             onClick={() => props.onToggleCheck(current().number)}
           >

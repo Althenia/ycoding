@@ -2051,7 +2051,7 @@ where
                         state.fail(QmuxError::WebSocket(error.to_string()));
                         return Poll::Ready(DriverExit::TransportError);
                     }
-                    last_record = Some(Instant::now());
+                    last_record = (!spacing.is_zero()).then(Instant::now);
                     needs_flush = true;
                     sent_count += 1;
                 }

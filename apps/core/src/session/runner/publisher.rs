@@ -133,6 +133,7 @@ pub struct Publisher {
     pub(super) queue: Queue,
     live_draft: draft::LiveDraft,
     text: Option<TextFragment>,
+    pub(super) traffic: super::traffic::Filter,
     reasoning: Option<Fragment>,
     text_ordinal: usize,
     reasoning_ordinal: usize,
@@ -171,6 +172,7 @@ impl Publisher {
             queue,
             live_draft: draft::LiveDraft::default(),
             text: None,
+            traffic: Default::default(),
             reasoning: None,
             text_ordinal: 0,
             reasoning_ordinal: 0,
@@ -437,104 +439,9 @@ impl Publisher {
                 )
                 .await?;
             }
-            llm::Event::TextDelta(delta) => {
-                let delta_utf8 = delta.text.to_utf8().unwrap_or_else(|_| {
-                    String::from_utf16_lossy(&delta.text.code_units().collect::<Vec<_>>())
-                });
-                let (ordinal, immediate_delta, flush_deltas, checkpoint_due) = {
-                    let Some(fragment) = self
-                        .text
-                        .as_mut()
-                        .filter(|fragment| fragment.id == delta.id)
-                    else {
-                        return Err(error(
-                            "provider.invalid-output",
-                            "Text delta before matching start",
-                        ));
-                    };
-                    let ordinal = fragment.ordinal;
-                    merge(
-                        &mut fragment.state,
-                        state(&self.metadata_key, delta.provider_metadata.as_ref()),
-                    );
-                    let current_phase = phase(fragment.state.as_ref());
-                    self.evidence |= super::messages::meaningful(&delta.text);
-
-                    let mut immediate_delta = None;
-                    let mut flush_deltas = false;
-                    if !delta.text.is_empty() {
-                        fragment.chunks.push(delta.text.clone());
-                        if !fragment.first_emitted {
-                            fragment.first_emitted = true;
-                            self.live_draft
-                                .push_delta(&delta.text, false, current_phase.clone());
-                            immediate_delta = Some(delta.text.clone());
-                        } else {
-                            if fragment.pending_deltas.is_empty() {
-                                fragment.pending_since = Some(now);
-                            }
-                            fragment.pending_deltas.push(delta.text.clone());
-                            fragment.pending_bytes =
-                                fragment.pending_bytes.saturating_add(delta_utf8.len());
-                            self.live_draft
-                                .push_delta(&delta.text, true, current_phase.clone());
-                            let window = delta_batch_window_ms();
-                            let elapsed = fragment.pending_since.map_or(window, |since| {
-                                if now < since {
-                                    window
-                                } else {
-                                    now.saturating_sub(since)
-                                }
-                            });
-                            if fragment.pending_bytes >= DELTA_BATCH_MAX_BYTES || elapsed >= window
-                            {
-                                flush_deltas = true;
-                            }
-                        }
-                    } else if current_phase.is_some() {
-                        self.live_draft
-                            .push_delta(&delta.text, false, current_phase);
-                    }
-
-                    if !fragment.draft_disabled && !delta_utf8.is_empty() {
-                        if fragment.dirty_draft.is_empty() {
-                            fragment.dirty_since = Some(now);
-                        }
-                        fragment.dirty_draft.push_str(&delta_utf8);
-                    }
-                    let checkpoint_due =
-                        if !fragment.draft_disabled && !fragment.dirty_draft.is_empty() {
-                            let interval = draft::CHECKPOINT_INTERVAL_MS;
-                            let elapsed = fragment.dirty_since.map_or(interval, |since| {
-                                if now < since {
-                                    interval
-                                } else {
-                                    now.saturating_sub(since)
-                                }
-                            });
-                            fragment.dirty_draft.len() >= draft::CHECKPOINT_MAX_BYTES
-                                || elapsed >= interval
-                        } else {
-                            false
-                        };
-                    (ordinal, immediate_delta, flush_deltas, checkpoint_due)
-                };
-
-                if let Some(first_delta) = immediate_delta {
-                    emit_text_delta(
-                        &self.events,
-                        &self.location,
-                        &self.session,
-                        &self.assistant,
-                        ordinal,
-                        first_delta,
-                    )?;
-                } else if flush_deltas {
-                    self.flush_pending_text_delta()?;
-                }
-                if checkpoint_due {
-                    self.flush_dirty_draft(now).await?;
-                }
+            llm::Event::TextDelta(mut delta) => {
+                delta.text = self.traffic.push(delta.text);
+                self.text_delta(delta, now).await?;
             }
             llm::Event::TextEnd(block) => {
                 if let Some(fragment) = self
@@ -953,7 +860,120 @@ impl Publisher {
         )
         .await
     }
+    async fn text_delta(&mut self, delta: llm::DeltaEvent, now: i64) -> Outcome {
+        let delta_utf8 = delta.text.to_utf8().unwrap_or_else(|_| {
+            String::from_utf16_lossy(&delta.text.code_units().collect::<Vec<_>>())
+        });
+        let (ordinal, immediate_delta, flush_deltas, checkpoint_due) = {
+            let Some(fragment) = self
+                .text
+                .as_mut()
+                .filter(|fragment| fragment.id == delta.id)
+            else {
+                return Err(error(
+                    "provider.invalid-output",
+                    "Text delta before matching start",
+                ));
+            };
+            let ordinal = fragment.ordinal;
+            merge(
+                &mut fragment.state,
+                state(&self.metadata_key, delta.provider_metadata.as_ref()),
+            );
+            let current_phase = phase(fragment.state.as_ref());
+            self.evidence |= super::messages::meaningful(&delta.text);
+
+            let mut immediate_delta = None;
+            let mut flush_deltas = false;
+            if !delta.text.is_empty() {
+                fragment.chunks.push(delta.text.clone());
+                if !fragment.first_emitted {
+                    fragment.first_emitted = true;
+                    self.live_draft
+                        .push_delta(&delta.text, false, current_phase.clone());
+                    immediate_delta = Some(delta.text.clone());
+                } else {
+                    if fragment.pending_deltas.is_empty() {
+                        fragment.pending_since = Some(now);
+                    }
+                    fragment.pending_deltas.push(delta.text.clone());
+                    fragment.pending_bytes =
+                        fragment.pending_bytes.saturating_add(delta_utf8.len());
+                    self.live_draft
+                        .push_delta(&delta.text, true, current_phase.clone());
+                    let window = delta_batch_window_ms();
+                    let elapsed = fragment.pending_since.map_or(window, |since| {
+                        if now < since {
+                            window
+                        } else {
+                            now.saturating_sub(since)
+                        }
+                    });
+                    if fragment.pending_bytes >= DELTA_BATCH_MAX_BYTES || elapsed >= window {
+                        flush_deltas = true;
+                    }
+                }
+            } else if current_phase.is_some() {
+                self.live_draft
+                    .push_delta(&delta.text, false, current_phase);
+            }
+
+            if !fragment.draft_disabled && !delta_utf8.is_empty() {
+                if fragment.dirty_draft.is_empty() {
+                    fragment.dirty_since = Some(now);
+                }
+                fragment.dirty_draft.push_str(&delta_utf8);
+            }
+            let checkpoint_due = if !fragment.draft_disabled && !fragment.dirty_draft.is_empty() {
+                let interval = draft::CHECKPOINT_INTERVAL_MS;
+                let elapsed = fragment.dirty_since.map_or(interval, |since| {
+                    if now < since {
+                        interval
+                    } else {
+                        now.saturating_sub(since)
+                    }
+                });
+                fragment.dirty_draft.len() >= draft::CHECKPOINT_MAX_BYTES || elapsed >= interval
+            } else {
+                false
+            };
+            (ordinal, immediate_delta, flush_deltas, checkpoint_due)
+        };
+
+        if let Some(first_delta) = immediate_delta {
+            emit_text_delta(
+                &self.events,
+                &self.location,
+                &self.session,
+                &self.assistant,
+                ordinal,
+                first_delta,
+            )?;
+        } else if flush_deltas {
+            self.flush_pending_text_delta()?;
+        }
+        if checkpoint_due {
+            self.flush_dirty_draft(now).await?;
+        }
+        Ok(())
+    }
     async fn end_text(&mut self, id: Option<&LosslessString>, now: i64) -> Outcome {
+        if let Some(fragment) = self.text.as_ref()
+            && id.is_none_or(|id| *id == fragment.id)
+        {
+            let text = self.traffic.finish();
+            if !text.is_empty() {
+                self.text_delta(
+                    llm::DeltaEvent {
+                        id: fragment.id.clone(),
+                        text,
+                        provider_metadata: None,
+                    },
+                    now,
+                )
+                .await?;
+            }
+        }
         self.flush_pending_text_delta()?;
         let Some(fragment) = self.text.take() else {
             if id.is_none() {

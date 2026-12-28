@@ -9,6 +9,7 @@ const NOT_REPORTED: &str = "not reported";
 pub(super) struct Bar {
     pub(super) label: String,
     pub(super) value: Option<f64>,
+    lower_bound: bool,
 }
 
 pub(super) fn cards(items: &[(&str, String)], width: usize) -> Vec<Vec<Glyph>> {
@@ -223,6 +224,11 @@ pub(super) fn bars(items: &[Bar], metric: usize, chosen: usize, width: usize) ->
     rows.push(glyphs(&axis));
     if let Some(bar) = items.get(chosen) {
         let value = metric_text(bar.value, metric);
+        let value = if bar.lower_bound && bar.value.is_some() {
+            format!("≥{value}")
+        } else {
+            value
+        };
         let room = width.saturating_sub(cell_width(&value) + 2);
         let label = truncate(&bar.label, room.max(1));
         let gap = width.saturating_sub(cell_width(&label) + cell_width(&value));
@@ -269,25 +275,8 @@ pub(super) fn performance(total: &Value) -> [(&'static str, String); 3] {
     [
         ("First token", first),
         ("Output per second", rate),
-        ("Cache read", if read.is_empty() { missing() } else { read }),
+        ("Cache read", or_missing(read)),
     ]
-}
-
-pub(super) fn cache_hit(total: &Value) -> String {
-    let tokens = &total["tokens"];
-    let read = number(&tokens["cache"]["read"]);
-    let input = read + number(&tokens["input"]) + number(&tokens["cache"]["write"]);
-    let reported = number(&total["cacheReportedInput"]);
-    if coverage(total) == Some(Coverage::Unreported) || reported <= 0.0 {
-        NOT_REPORTED.to_owned()
-    } else {
-        let incomplete = if reported < input {
-            " · incomplete"
-        } else {
-            ""
-        };
-        format!("{}%{incomplete}", to_fixed(read / reported * 100.0, 0))
-    }
 }
 
 impl Usage {
@@ -311,13 +300,6 @@ impl Usage {
                 values.len().to_string()
             }
         };
-        let or_missing = |text: String| {
-            if text.is_empty() {
-                NOT_REPORTED.to_owned()
-            } else {
-                text
-            }
-        };
         match group {
             "day" => {
                 let tokens = token_total(total, compact_number);
@@ -326,7 +308,17 @@ impl Usage {
                     .filter(|count| *count > 0.0 && !tokens.is_empty())
                     .map_or_else(
                         || NOT_REPORTED.to_owned(),
-                        |count| format!("{} tokens", compact_number(known_tokens(total) / count)),
+                        |count| {
+                            let bound = if token_lower_bound(total, known_tokens(total)) {
+                                "≥"
+                            } else {
+                                ""
+                            };
+                            format!(
+                                "{bound}{} tokens",
+                                compact_number(known_tokens(total) / count)
+                            )
+                        },
                     );
                 vec![
                     ("Daily average", average),
@@ -393,6 +385,7 @@ impl Usage {
                     .map(|row| Bar {
                         label: bar_label(row, "day"),
                         value: metric_value(row, self.metric),
+                        lower_bound: self.metric == 0 && token_lower_bound(row, known_tokens(row)),
                     })
                     .collect::<Vec<_>>();
                 lines.extend(bars(&items, self.metric, items.len() - 1, width));
@@ -445,6 +438,7 @@ impl Usage {
             .map(|row| Bar {
                 label: bar_label(row, group),
                 value: metric_value(row, self.metric),
+                lower_bound: self.metric == 0 && token_lower_bound(row, known_tokens(row)),
             })
             .collect::<Vec<_>>();
         lines.extend(bars(&items, self.metric, chosen, inner));
@@ -478,7 +472,7 @@ impl Usage {
             if !tokens.is_empty() {
                 parts.push(format!("{tokens} tokens"));
             } else if coverage(row) == Some(Coverage::Unreported) {
-                parts.push("no token counts".to_owned());
+                parts.push(cache_only_note(row).unwrap_or_else(|| "no token counts".to_owned()));
             }
             if !cost.is_empty() {
                 parts.push(cost);
@@ -486,17 +480,22 @@ impl Usage {
             match group {
                 "prompt" => {
                     let count = |value: &Value| {
-                        value
-                            .as_f64()
-                            .filter(|_| coverage(row) != Some(Coverage::Unreported))
-                            .map_or_else(|| NOT_REPORTED.to_owned(), compact_number)
+                        if value.is_number() {
+                            or_missing(token_subtotal(row, value, compact_number))
+                        } else {
+                            NOT_REPORTED.to_owned()
+                        }
                     };
                     let tokens = &row["tokens"];
                     parts = vec![
                         format!("in {}", count(&tokens["input"])),
                         format!("out {}", count(&tokens["output"])),
-                        format!("cached {}", count(&tokens["cache"]["read"])),
+                        format!("cached {}", or_missing(cache_read(row, compact_number))),
                     ];
+                    let write = cache_write(row, compact_number);
+                    if !write.is_empty() {
+                        parts.push(format!("write {write}"));
+                    }
                 }
                 "task" => {
                     parts = vec![
@@ -656,6 +655,67 @@ mod tests {
     }
 
     #[test]
+    fn cache_accounting_rejects_impossible_hits_and_marks_partial_read_coverage() {
+        let mut total = json!({"logical":2,"physical":3,"usageReportedRequests":2,
+            "cacheReadReported":false,"cacheWriteReported":true,"cacheReportedInput":100,
+            "context":{"total":800},
+            "tokens":{"input":30,"output":450,"reasoning":250,"cache":{"read":50,"write":20}}});
+        assert_eq!(cache_hit(&total), "50% · incomplete");
+        total["cacheReadReported"] = json!(true);
+        assert_eq!(cache_hit(&total), "50%");
+        total["usageReportedRequests"] = json!(1);
+        assert_eq!(cache_hit(&total), "50% · incomplete");
+        for denominator in [0, 40, 101] {
+            total["cacheReportedInput"] = json!(denominator);
+            assert_eq!(cache_hit(&total), NOT_REPORTED, "{total}");
+        }
+    }
+
+    #[test]
+    fn cache_accounting_details_keep_cache_evidence_without_reported_output() {
+        let row = json!({"logical":1,"physical":2,"usageReportedRequests":0,
+            "cacheReadReported":false,"cacheWriteReported":true,
+            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":12,"write":0}}});
+        let lines = details_lines(&row, "model");
+        assert!(
+            lines
+                .iter()
+                .any(|(line, _)| line == "Cache read ≥12 · write 0"),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|(line, _)| line.starts_with("Input ")));
+        assert_eq!(cache_hit(&row), NOT_REPORTED);
+        let mut both = row;
+        both["tokens"]["cache"]["write"] = json!(8);
+        both["cacheWriteReported"] = json!(false);
+        let lines = details_lines(&both, "model");
+        assert!(
+            lines
+                .iter()
+                .any(|(line, _)| line == "Only cache counts were reported"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(line, _)| line == "Cache read ≥12 · write ≥8"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|(line, _)| line.starts_with("Total tokens") || line.starts_with("Input "))
+        );
+        assert_eq!(cache_hit(&both), NOT_REPORTED);
+        both["tokens"]["cache"] = json!({"read":0,"write":0});
+        assert!(
+            !details_lines(&both, "model")
+                .iter()
+                .any(|(line, _)| line.starts_with("Cache read"))
+        );
+    }
+
+    #[test]
     fn an_agent_row_shows_the_totals_with_descendants_or_says_they_are_missing() {
         let reported = descendant_totals(&serde_json::json!({
             "tokens":{"input":900,"output":100,"reasoning":0,"cache":{"read":0,"write":0}},
@@ -741,10 +801,12 @@ mod tests {
         let items = [
             Bar {
                 label: "Tue".into(),
+                lower_bound: false,
                 value: Some(936_000.0),
             },
             Bar {
                 label: "Wed".into(),
+                lower_bound: false,
                 value: None,
             },
         ];

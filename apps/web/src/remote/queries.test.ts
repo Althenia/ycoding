@@ -775,6 +775,7 @@ describe("Projects reads and changes", () => {
     const sent = calls.filter((call) => call.operation === "session.remove")
     expect(sent).toHaveLength(1)
     expect(sent[0]?.request?.sessionID).toBe("ses_w1")
+    expect(sent[0]?.request?.input).toEqual({ commandID: expect.stringMatching(/^.{1,128}$/) })
     expect(calls.filter((call) => call.operation === "coordination.list")).toHaveLength(2)
   })
 

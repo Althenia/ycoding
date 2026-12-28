@@ -66,6 +66,14 @@ test("overview leads with spend, separates account quotas and Backend rates, and
       expect(await page.evaluate(`document.querySelector('.usage-quotas').textContent`)).not.toContain("tokens/min")
       expect(await page.evaluate(`document.querySelector('.usage-consumption').textContent`)).toContain("Recorded consumption · Backend")
       if (reduced) expect(await page.evaluate(`[...document.querySelectorAll('.usage-meter > span, .usage-donut__arc')].every(node => getComputedStyle(node).animationName === 'none')`)).toBe(true)
+      expect(await page.evaluate(`(() => {
+        const bars = [...document.querySelectorAll('.usage-chart__bar')]
+        const duration = CSSNumericValue.parse(getComputedStyle(document.documentElement).getPropertyValue('--yc-motion-spatial-dur').trim()).to('ms').value
+        return bars.length === 30 && bars.every(bar => {
+          const style = getComputedStyle(bar)
+          return ${reduced} ? style.animationName === 'none' : style.animationName === 'usage-chart-bar-grow' && CSSNumericValue.parse(style.animationDuration).to('ms').value === duration
+        })
+      })()`)).toBe(true)
     } finally { await page.close() }
   }
 }, 180_000)
@@ -140,6 +148,8 @@ test("the thirteen Usage destinations select their own sections and breakdown gr
     for (const [name, group] of Object.entries({ Models: "model", Daily: "day", Hourly: "hour", Monthly: "month", Sessions: "session", Projects: "project", Agents: "agent", Prompts: "prompt", Tasks: "task" })) {
       await page.evaluate(`Array.from(document.querySelectorAll('[aria-label="Usage views"] button')).find(button => button.textContent === '${name}').click()`)
       await wait(page, `window.usageRequests().some(item => item.input?.breakdown?.group === '${group}')`)
+      await wait(page, `document.querySelectorAll('#usage-breakdown-panel .usage-summary .usage-tile').length === 2`)
+      expect(await page.evaluate(`[...document.querySelectorAll('#usage-breakdown-panel .usage-summary .usage-tile')].map(tile => getComputedStyle(tile).borderInlineStartWidth)`)).toEqual(["1px", "1px"])
     }
   } finally { await page.close() }
 }, 180_000)

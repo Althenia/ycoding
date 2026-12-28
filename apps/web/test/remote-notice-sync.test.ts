@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import type { RemoteNotice } from "@ycoding-ai/remote"
 import type { PushEvent, PushOutcome } from "../../../infra/cloudflare/src/push/send"
 import { createNoticeStore } from "../../../infra/cloudflare/src/relay/notice-store"
@@ -31,6 +31,13 @@ const endpointFor = (name: string) => `https://fcm.googleapis.com/fcm/send/${nam
 const encode = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64url")
 
 const workerListeners = new Map<string, (event: unknown) => void>()
+const workerGlobals = ["addEventListener", "location", "registration"].map(key => ({ key, descriptor: Object.getOwnPropertyDescriptor(globalThis, key) }))
+afterAll(() => {
+  for (const entry of workerGlobals) {
+    if (entry.descriptor) Object.defineProperty(globalThis, entry.key, entry.descriptor)
+    if (!entry.descriptor) Reflect.deleteProperty(globalThis, entry.key)
+  }
+})
 beforeAll(async () => {
   Reflect.set(globalThis, "addEventListener", (name: string, listener: (event: unknown) => void) => workerListeners.set(name, listener))
   Reflect.set(globalThis, "location", { origin: "http://127.0.0.1" })

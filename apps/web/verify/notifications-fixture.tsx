@@ -4,7 +4,7 @@ import { RemoteProvider } from "../src/remote/context"
 import { createRemoteStore, type RemoteStore, type RemoteStoreState } from "../src/remote/store"
 import { quotaCopy } from "../src/remote/alert"
 import type { RemoteNotificationView } from "../src/remote/notifications"
-import { NotificationCenter, ToastLayer } from "../src/remote/ui/notifications"
+import { createNotificationInbox, NotificationCenter, ToastLayer } from "../src/remote/ui/notifications"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 
@@ -70,7 +70,7 @@ render(() => <RemoteProvider createStore={() => store}>
   <main style={{ "min-height": "100dvh", background: "var(--yc-plane-canvas)", color: "var(--yc-ink)" }}>
     <header data-toast-clearance style={{ display: "flex", "align-items": "center", "justify-content": "space-between", height: "var(--yc-header-h)", padding: "0 var(--yc-gutter)", "border-bottom": "1px solid var(--yc-line-subtle)", background: "var(--yc-plane-recess)" }}>
       <strong>YCoding</strong>
-      <NotificationCenter onOpenSession={(id) => opened.push(id)} onOpenUsage={(id) => openedUsage.push(id)} />
+      <NotificationCenter inbox={createNotificationInbox()} onOpenSession={(id) => opened.push(id)} onOpenUsage={(id) => openedUsage.push(id)} />
     </header>
     <p style={{ padding: "var(--yc-space-6) var(--yc-gutter)" }}>Conversation workspace</p>
     <ToastLayer sessionID="ses_alpha" onOpenSession={(id) => opened.push(id)} />

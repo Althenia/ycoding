@@ -1330,34 +1330,40 @@ async fn session_remove(
         .as_ref()
         .map(convert::domain)
         .transpose()?;
+    let Some(intent) = core
+        .sessions
+        .begin_removal(&id, command.as_ref())
+        .await
+        .map_err(|error| store_failure(error, &id))?
+    else {
+        return Ok(v5::SessionRemoveResult { data: v5::Empty {} });
+    };
     let mut initial = true;
     loop {
         let mut family =
             removal_family(core.locations.client(), &core.sessions, &id, initial).await?;
         family.sort_unstable();
+        let reservations = family
+            .iter()
+            .map(|member| core.execution.coordinator().reserve_transition(member))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Failure::Unavailable("Session removal transition unavailable".into()))?;
         for member in &family {
-            let _ = core.coordination.pause_master_async(member).await;
             let _ = core.execution.request_interrupt(member);
         }
-        let mut guards = Vec::with_capacity(family.len());
         for member in &family {
-            guards.push(
-                core.execution
-                    .coordinator()
-                    .transition(member)
-                    .await
-                    .map_err(|_| {
-                        Failure::Unavailable("Session removal transition unavailable".into())
-                    })?,
-            );
+            let _ = core.coordination.pause_master_async(member).await;
+        }
+        let mut guards = Vec::with_capacity(reservations.len());
+        for reservation in reservations {
+            guards.push(reservation.await);
         }
         let covered = family
             .iter()
             .map(|member| member.as_lossless().clone())
             .collect();
-        match core
-            .sessions
-            .remove_covered(&id, command.as_ref(), Some(covered))
+        match intent
+            .commit(Some(covered))
             .await
             .map_err(|error| store_failure(error, &id))?
         {

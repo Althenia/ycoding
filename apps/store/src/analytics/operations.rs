@@ -124,6 +124,8 @@ labels!(Metric {
     RecallSemanticScoringMicros => "recall_semantic_scoring_micros",
     RecallSemanticEligibleDocuments => "recall_semantic_eligible_documents",
     RecallSemanticScoredDocuments => "recall_semantic_scored_documents",
+    RecallWork => "recall_work",
+    RecallQueryMicros => "recall_query_micros",
     RecallOpportunity => "recall_opportunity",
     RecallContextTokens => "recall_context_tokens",
     CompactionHelperPasses => "compaction_helper_passes",
@@ -366,6 +368,7 @@ impl Metric {
             | Self::StoreDispatchMicros
             | Self::StoreObserverLagMicros
             | Self::ToolMicros
+            | Self::RecallQueryMicros
             | Self::RecallMicros
             | Self::CompactionMicros
             | Self::CompactionQueueMicros
@@ -414,6 +417,7 @@ impl Metric {
             | Self::MoqEventFragmented
             | Self::MoqTrackBackpressure
             | Self::RemoteReconciliation
+            | Self::RecallWork
             | Self::RecallOpportunity
             | Self::CompactionHelperPasses
             | Self::CompactionLocalFallback
@@ -533,6 +537,7 @@ impl Metric {
             | Self::RecallTopCosineMilliscore
             | Self::HarnessPrepareMicros
             | Self::HarnessGuidanceBytes
+            | Self::RecallWork
             | Self::RecallOpportunity
             | Self::RecallContextTokens
             | Self::CompactionHelperPasses
@@ -542,6 +547,7 @@ impl Metric {
             | Self::AgentTask
             | Self::ToolMicros
             | Self::AutonomyDecision
+            | Self::RecallQueryMicros
             | Self::RecallMicros
             | Self::CompactionMicros
             | Self::CompactionSourceBytes

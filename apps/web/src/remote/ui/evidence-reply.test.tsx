@@ -53,6 +53,17 @@ test("recorded evidence states why an invalid view cannot be shown, without its 
   expect(html).not.toContain("Component source")
 })
 
+test("one unsupported sibling leaves both accepted components readable without the rejected source", () => {
+  const chart = { v: 1, id: "times", kind: "chart", title: "Duration", text: "Measured times", columns: ["Build", "Seconds"], rows: [["Bundle", "18"]] }
+  const calculation = { ...chart, id: "batch", kind: "artifact", title: "Time saved", operation: "multiply" }
+  const html = shown(reply([JSON.stringify(chart), JSON.stringify(calculation), '{"v":2}'].join("\n")))
+  expect(html.match(/data-component="[^"]+"/g)).toEqual(['data-component="times"', 'data-component="batch"'])
+  expect(html).toContain("Unsupported UI component")
+  expect(html).toContain('aria-label="Parameter"')
+  expect(html).not.toContain("Component source")
+  expect(html).not.toContain("&quot;v&quot;")
+})
+
 test("places without room for a view print the reply's fallback text", () => {
   const item = recorded(reply(block))
   const places = [answerProse(reply(block)), evidenceReference(item)?.excerpt, transcriptContextMessages(messages(reply(block))).at(-1)?.summary]

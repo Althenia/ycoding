@@ -1942,6 +1942,16 @@ impl App {
         true
     }
 
+    pub(crate) fn forget_deleted(&mut self, id: &str) {
+        self.saved.remove(id);
+        self.saved_previews.remove(id);
+        self.saved_composers.remove(id);
+        self.views.0.retain(|view| view.id != id);
+        self.parked_outboxes.remove(id);
+        self.parked_uploads.remove(id);
+        self.model_failures.remove(id);
+    }
+
     fn observe_removal(&mut self, event: &Value) {
         if wire::field(event, "type") == Some("session.deleted")
             && let Some(session) = wire::field(&event["data"], "sessionID")
@@ -3781,9 +3791,9 @@ impl App {
             .page
             .as_ref()
             .filter(|page| page.parent == id)
-            .and_then(|page| page.summary["active"].as_u64())
+            .map(crate::composer::Page::active_count)
         {
-            self.subagents = active as usize;
+            self.subagents = active;
         }
         if let Some((receipt, outbox, sent_receipts)) = carried {
             self.receipt = receipt;
@@ -3844,7 +3854,11 @@ impl App {
                 previous.clone(),
                 std::mem::replace(&mut self.draft, Editor::tracked()),
             );
-            self.park_view(previous);
+            if crate::switcher::deleted(self, &previous) {
+                self.forget_deleted(&previous);
+            } else {
+                self.park_view(previous);
+            }
         }
         self.reset();
         self.selection = Selection::Home;
@@ -4193,7 +4207,13 @@ impl App {
         }
         match wire::field(event, "type") {
             Some("session.task.updated") => self.composer.dirty = true,
-            Some("shell.created" | "shell.exited" | "shell.deleted") => self.shell_sync.mark(),
+            Some(
+                "shell.created"
+                | "shell.exited"
+                | "shell.deleted"
+                | "session.shell.started"
+                | "session.shell.ended",
+            ) => self.shell_sync.mark(),
             _ => {}
         }
         crate::interaction::observe(self, event);
@@ -4647,6 +4667,9 @@ impl App {
     }
 
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
+        if key == Key::Escape && crate::switcher::cancel_confirmation(self) {
+            return Action::None;
+        }
         if !matches!(key, Key::Focus(_) | Key::ThemeMode(_) | Key::Reply(_))
             && let Some(action) = self.more_key(&key, dimensions)
         {
@@ -10911,7 +10934,7 @@ impl App {
             self.shell_sync.mark();
         }
         self.forget_unconfirmed_stops();
-        if self.notice == "Synchronizing Session" || self.notice.starts_with("Connection lost") {
+        if self.notice.starts_with("Connection lost") {
             self.status("Connected", false);
         }
         crate::composer::invalidate(self);
@@ -11239,6 +11262,7 @@ impl App {
 
     pub(crate) fn bind_connection(&mut self, location: Location, epoch: &str) {
         if self.epoch != epoch {
+            self.switcher = crate::switcher::State::default();
             self.reset_discovery();
             crate::meeting::reset(self);
             self.voice.reset();
@@ -11656,14 +11680,7 @@ pub(crate) async fn run(
         *opened_once = true;
         app.reconnect_overlay_at = None;
         app.fresh = app.id.is_none();
-        app.status(
-            if app.fresh {
-                "Connected"
-            } else {
-                "Synchronizing Session"
-            },
-            false,
-        );
+        app.status("Connected", false);
         if let Some(refused) = refused {
             app.status(refused, true);
         }
@@ -12020,18 +12037,20 @@ fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant>
                 .as_ref()
                 .is_some_and(crate::dot_thread::State::moving)
             || matches!(app.actions.fork, Some(crate::fork::Picker::Forking))
-            || app
-                .composer
-                .page
-                .as_ref()
-                .is_some_and(|page| page.tasks.iter().any(|task| task["state"] == "running"))
+            || ((crate::composer::visible(app) == Some(crate::composer::Tab::Subagents)
+                || crate::rail::subagent_clock_visible(app, size.0)
+                || app.sheets.view != crate::sheet::View::Focus)
+                && crate::composer::active_agents(app) > 0)
         {
             schedule(step - time % step);
         }
     }
     if app.transcript.running
-        || (app.subagents > 0 && matches!(app.modal, Modal::None) && size.1 >= 24)
-        || app.shells.iter().any(|shell| shell.status() == "running")
+        || (matches!(app.modal, Modal::None)
+            && (app.sheets.view != crate::sheet::View::Focus
+                || (app.rail.tab == crate::rail::Tab::Running
+                    && crate::rail::placement(app, size.0).is_some()))
+            && crate::rail::side::has_running_work(app))
         || matches!(app.modal, Modal::ShellOutput { .. } | Modal::Shells(_))
         || crate::composer::visible(app).is_some()
         || crate::rail::subagent_clock_visible(app, size.0)
@@ -13528,14 +13547,7 @@ fn on_session_switched(
     state.needs_baseline = true;
     state.needs_sync = app.id.is_some();
     app.fresh = app.id.is_none();
-    app.status(
-        if app.fresh {
-            "Connected"
-        } else {
-            "Synchronizing Session"
-        },
-        false,
-    );
+    app.status("Connected", false);
     if let Some(snapshot) = state.project_snapshot.as_ref() {
         apply_project_snapshot(app, snapshot);
         if app.inline_projects.is_some() || app.rail_swarm.is_some() {
@@ -14324,6 +14336,16 @@ async fn connected(
         let defer_cold_reads = synchronizing || awaiting_initial_session_snapshot(app);
         let now = Instant::now();
         state.pace.held = None;
+        if let Some((op, command)) = crate::switcher::take_reconcile(app, now) {
+            let client = client.clone();
+            let location_gen = state.location_gen;
+            jobs.spawn_read(async move {
+                Reply::Switcher(
+                    location_gen,
+                    crate::switcher::perform_change(&client, op, command, true).await,
+                )
+            });
+        }
         if let Some(search) = crate::switcher::take_search(app, now) {
             read_switcher(&state, &mut jobs, client, app, search);
         }
@@ -15116,6 +15138,7 @@ async fn connected(
             crate::meeting::watch_at(app),
             app.shell_sync.wake_at().filter(|at| *at > dispatch_at),
             crate::switcher::search_at(app),
+            crate::switcher::reconcile_at(app),
             state.pace.held,
             app.list_retry.at(),
             app.autonomy_retry.at(),
@@ -15349,6 +15372,9 @@ async fn connected(
                                 }
                                 session_work(app, &mut state, &event);
                                 app.observe_removal(&event);
+                                if matches!(kind,"session.deleted"|"session.unarchived"|"session.archived") && belongs {
+                                    state.switcher_due |= crate::switcher::observe(app,&event);
+                                }
                                 if state.sync.is_some() {
                                     if belongs {
                                         state.buffered.hold(event);
@@ -15427,8 +15453,11 @@ async fn connected(
                             Action::Manage(op)=>{
                                 let client=client.clone(); let location=app.location.clone();
                                 let location_gen=state.location_gen;
-                                let known=crate::switcher::known_roots(app);
-                                jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op,known).await)});
+                                if let Some(command)=crate::switcher::command(app,&op) {
+                                    jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform_change(&client,op,command,false).await)});
+                                } else {
+                                    jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op,Vec::new()).await)});
+                                }
                             }
                             Action::Integrations=>{
                                 let client=client.clone(); let location=app.location.clone();
@@ -16256,13 +16285,8 @@ async fn connected(
                     Reply::RenderTelemetry => render_telemetry.pending = false,
                     Reply::Skills(location_gen,outcome)=>if location_gen==state.location_gen {crate::skills::apply(app,outcome);},
                     Reply::Switcher(location_gen,outcome)=>{
-                        if location_gen != state.location_gen { continue; }
+                        if location_gen != state.location_gen && !matches!(&outcome,crate::switcher::Outcome::Settled(..)|crate::switcher::Outcome::Unconfirmed(..)) { continue; }
                         let activity=matches!(outcome,crate::switcher::Outcome::Activity(_));
-                        let deleted_current = matches!(
-                            &outcome,
-                            crate::switcher::Outcome::Changed(crate::switcher::Op::Delete(id), Ok(()))
-                                if app.id.as_deref() == Some(id.as_str())
-                        );
                         if activity {state.activity_reading=false;}
                         if activity && std::mem::take(&mut state.activity_dirty) {
                             if let crate::switcher::Outcome::Activity(partial) = outcome {
@@ -16273,9 +16297,6 @@ async fn connected(
                             }
                         } else if crate::switcher::apply(app,outcome) {
                             refresh_switcher(&mut state,&mut jobs,client,app,true);
-                        }
-                        if deleted_current {
-                            transition = Some(Transition::Landing);
                         }
                     },
                     Reply::Interaction(outcome)=>crate::interaction::apply(app,outcome),
@@ -16518,8 +16539,19 @@ async fn connected(
                 }
             }
         }
-        if let Some(parent) = app.removed.take() {
+        if let Some(parent) = app
+            .removed
+            .take()
+            .filter(|id| !crate::switcher::retired(app, id))
+        {
             transition = Some(Transition::Switch(parent));
+        } else if app
+            .id
+            .as_deref()
+            .is_some_and(|id| crate::switcher::retired(app, id))
+            && transition.is_none()
+        {
+            transition = Some(Transition::Landing);
         }
         if let Some(transition) = transition {
             if let Some(flow) =
@@ -17050,6 +17082,104 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_an_unrelated_refresh_cannot_block_the_named_remove_or_redirect_it() {
+        let mut app = family_view("ses_a", None);
+        let mut target = member("ses_b", None)["data"].clone();
+        target["time"]["pinned"] = json!(4);
+        let current = member("ses_a", None)["data"].clone();
+        app.settle_sessions(Ok(vec![current.clone(), target.clone()]));
+        app.transcript.running = true;
+        app.fresh = false;
+        app.busy = Some(Mutation::Admitted);
+        app.switching_model = Some(json!({"providerID":"test","modelID":"next"}));
+        app.draft.insert("unsent on A");
+        crate::switcher::remove_from_side(&mut app, "ses_b".into());
+        app.settle_sessions(Ok(vec![target.clone(), current.clone()]));
+        let submitted = app.edit(Key::Enter, (209, 51));
+        assert!(
+            matches!(submitted, Action::Manage(crate::switcher::Op::RemoveWorkspace(id)) if id == "ses_b")
+        );
+        let visible = |app: &App| {
+            crate::switcher::side_sessions(app)
+                .iter()
+                .any(|(s, _)| s["id"] == "ses_b")
+        };
+        assert!(!visible(&app));
+        app.settle_sessions(Ok(vec![target, current]));
+        assert!(!visible(&app));
+        crate::switcher::apply(
+            &mut app,
+            crate::switcher::Outcome::Changed(
+                crate::switcher::Op::RemoveWorkspace("ses_b".into()),
+                Err("permission denied".into()),
+            ),
+        );
+        assert!(visible(&app));
+        assert_eq!(app.id.as_deref(), Some("ses_a"));
+        assert_eq!(app.draft.text(), "unsent on A");
+        assert!(app.transcript.running);
+    }
+
+    #[test]
+    fn lifecycle_confirmation_cannot_cross_a_source_or_workspace_boundary() {
+        for change in ["offline", "epoch", "workspace", "target", "disappeared"] {
+            let mut app = family_view("ses_a", None);
+            let mut row = member("ses_b", None)["data"].clone();
+            app.settle_sessions(Ok(vec![row.clone()]));
+            crate::switcher::remove_from_side(&mut app, "ses_b".into());
+            assert!(matches!(app.modal, Modal::Sessions(_)));
+            match change {
+                "offline" => app.online = false,
+                "epoch" => app.epoch = "changed".into(),
+                "workspace" => app.location.workspace_id = Some("different".into()),
+                "target" => {
+                    row["location"]["directory"] = json!("/moved");
+                    app.settle_sessions(Ok(vec![row]));
+                }
+                _ => app.settle_sessions(Ok(vec![])),
+            }
+            assert!(
+                matches!(app.edit(Key::Enter, (110, 32)), Action::None),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn lifecycle_local_progress_preserves_ready_controls_and_pending_input() {
+        let mut app = family_view("ses_a", None);
+        app.draft.insert("keep pending");
+        let mut read = false;
+        for (index, kind) in [
+            "session.execution.started",
+            "session.context.observed",
+            "session.shell.started",
+            "session.shell.ended",
+            "session.compaction.started",
+            "session.step.started",
+            "session.step.ended",
+            "session.execution.succeeded",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let event = json!({"type":kind,"sourceEpoch":"epoch_a","durable":{"aggregateID":"ses_a","seq":index+2},"created":100+index,"data":{"sessionID":"ses_a","assistantMessageID":"msg_stream"}});
+            assert!(apply_event(&mut app, &event, &mut read));
+            assert!(
+                !read && app.can_write(),
+                "{kind} interrupted prompt readiness"
+            );
+            assert_eq!(app.draft.text(), "keep pending");
+        }
+        assert!(!app.transcript.running);
+        assert!(
+            !view::session_status(&app, 0)
+                .label
+                .contains("Synchronizing")
+        );
+    }
+
+    #[test]
     fn inline_removal_confirms_only_the_named_session_and_never_deletes() {
         let mut app = family_view("ses_root", None);
         let size = (140, 42);
@@ -17138,7 +17268,7 @@ mod tests {
         let (row, col) = target(&app, "Second chat");
         app.edit(Key::MouseDown { row, col }, size);
         app.edit(Key::Click { row, col }, size);
-        app.fresh = false;
+        app.online = false;
         assert!(matches!(app.edit(Key::Enter, size), Action::None));
         assert!(shown(&app));
         assert_eq!(app.draft.text(), "draft stays");
@@ -19613,6 +19743,12 @@ mod tests {
             app.uncertain.contains(&identity),
             "a page read before the uncertain answer cannot confirm it"
         );
+        app.fresh = true;
+        assert!(matches!(
+            crate::composer::due(&mut app),
+            Some(crate::composer::Op::Tasks { parent, generation: 1, top: true, cursor: None })
+                if parent == "ses_parent"
+        ));
         crate::composer::apply(&mut app, page(1));
         assert!(!app.uncertain.contains(&identity));
     }
@@ -25196,10 +25332,12 @@ mod tests {
         assert_eq!(app.busy, Some(Mutation::Admitted));
         assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Admitting);
         assert!(app.uncertain.is_empty());
-        assert_eq!(
-            view::session_status(&app, 0).label,
-            "Synchronizing session…"
+        assert!(
+            !view::session_status(&app, 0)
+                .label
+                .contains("Synchronizing")
         );
+        assert!(!app.can_write());
         let frame = view::frame(&app, (100, 30));
         assert!(frame.lines.iter().all(|line| {
             !line.text.contains("Disconnected") && !line.text.contains("Reconnecting")
@@ -27894,6 +28032,7 @@ mod tests {
                 "session_pin_toggle": "ctrl+g"
             }
         })));
+        app.online = true;
         app.list = vec![json!({"id":"ses_fixture","title":"Fixture","time":{"updated":1}})];
         let size = (110, 50);
         app.edit(Key::Ctrl('x'), size);
@@ -27907,6 +28046,13 @@ mod tests {
         app.edit(Key::Ctrl('e'), size);
         assert!(
             matches!(app.edit(Key::Enter, size), Action::Manage(crate::switcher::Op::Archive(id)) if id == "ses_fixture")
+        );
+        crate::switcher::apply(
+            &mut app,
+            crate::switcher::Outcome::Changed(
+                crate::switcher::Op::Archive("ses_fixture".into()),
+                Err("archive refused".into()),
+            ),
         );
         assert!(matches!(app.edit(Key::Ctrl('d'), size), Action::None));
         assert!(matches!(app.edit(Key::Ctrl('w'), size), Action::None));
@@ -29492,7 +29638,7 @@ mod tests {
         assert!(shows(&app, "shells 2+") || shows(&app, "Shells 2+"));
         app.transcript.running = true;
         assert!(shows(&app, "2+ shells"));
-        assert!(shows(&app, "SHELLS 2+"));
+        assert!(!shows(&app, "SHELLS 2+"));
         app.transcript.running = false;
         let rail = |app: &App| {
             crate::rail::side::live_summary(app, 80)
@@ -31619,7 +31765,10 @@ mod tests {
             running: true,
         });
         let running_frame = image_frame(&app);
-        assert!(running_frame.contains("cooking"), "{running_frame}");
+        assert!(
+            !running_frame.contains("cooking") && running_frame.contains("Working"),
+            "{running_frame}"
+        );
         assert!(!running_frame.contains("24s"), "{running_frame}");
 
         app.disconnected("Connection lost · retaining this view and draft");
@@ -32045,7 +32194,7 @@ mod tests {
             .unwrap();
         let syncing_frame = image_frame(&app);
         assert!(
-            syncing_frame.contains("Synchronizing session…"),
+            !syncing_frame.contains("Synchronizing session…"),
             "{syncing_frame}"
         );
         assert!(!syncing_frame.contains("ready"), "{syncing_frame}");
@@ -32129,7 +32278,7 @@ mod tests {
         app.online = true;
         let resync_frame = image_frame(&app);
         assert!(
-            resync_frame.contains("Synchronizing session…"),
+            !resync_frame.contains("Synchronizing session…"),
             "{resync_frame}"
         );
         assert!(!app.can_write());
@@ -32227,7 +32376,7 @@ mod tests {
         assert!(!returned.contains("Unknown"), "{returned}");
         assert!(returned.contains("subagents 2"), "{returned}");
         assert!(returned.contains("shells 1"), "{returned}");
-        assert!(returned.contains("Synchronizing session…"), "{returned}");
+        assert!(!returned.contains("Synchronizing session…"), "{returned}");
         assert!(!returned.contains("Loading session…"), "{returned}");
         assert_eq!(app.todos.len(), 1);
         assert!(!app.fresh);

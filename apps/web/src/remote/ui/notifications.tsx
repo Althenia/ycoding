@@ -486,9 +486,24 @@ function NotificationFeed(props: {
 const awaitsResolution = (entry: NotificationItemState) => entry.synced && entry.category === "approval-requested"
 const derivedFromSession = (entry: NotificationItemState) => entry.source === "request" || entry.source === "review" || entry.source === "waiting"
 
-function useReadAlerts() {
+export type NotificationInbox = ReturnType<typeof createNotificationInbox>
+
+export function createNotificationInbox() {
   const remote = useRemote()
-  const [readKeys, setReadKeys] = createSignal<ReadonlySet<string>>(loadReadAlertKeys())
+  const [readKeys, setReadKeys] = createSignal(loadReadAlertKeys())
+  const notices = remote.select(state => state.notifications)
+  const session = remote.select(state => state.view, (left, right) => left?.id === right?.id && left?.title === right?.title
+    && left?.requests === right?.requests && left?.review === right?.review)
+  const device = remote.select(state => state.activeDeviceID)
+  const sessions = remote.select(state => state.sessions)
+  const parent = remote.select(state => state.selectedSessionInfo?.parentID)
+  const status = remote.select(state => state.sessionStatus)
+  const sync = remote.select(state => state.noticeSync)
+  const notifications = createMemo(() => joinActionableNotifications({
+    notices: notices(), view: session(), activeDeviceID: device(), sessions: sessions(), viewParentID: parent(),
+    status: status(), readKeys: readKeys(), now: Date.now(),
+  }))
+  const view = createMemo(() => noticeCenterView(sync(), notifications()))
   const recordRead = (entries: readonly NotificationItemState[]) => {
     setReadKeys((current) => {
       const next = new Set([...current, ...entries.flatMap((entry) => [notificationReadKey(entry), ...(entry.absorbedNoticeIDs ?? []).map((id) => notificationReadKey({ id })),
@@ -499,7 +514,7 @@ function useReadAlerts() {
     })
   }
   createEffect(() => {
-    const attention = remote.state().sessionStatus?.attention
+    const attention = status()?.attention
     if (attention === undefined) return
     const prefix = notificationReadKey({ id: waitingID("") })
     setReadKeys((current) => {
@@ -517,15 +532,17 @@ function useReadAlerts() {
     recordRead([entry])
     if (!derivedFromSession(entry)) void remote.store.readNotification(entry.id)
   }
-  const markAllRead = (entries: readonly NotificationItemState[]) => {
+  const markAllRead = () => {
+    if (!view().unread) return
+    const entries = notifications()
     recordRead(entries)
-    if (!entries.some((entry) => awaitsResolution(entry) || (entry.absorbedSyncedCount ?? 0) > 0)) {
+    if (sync().loaded === sync().total && !sync().hidden && !entries.some((entry) => awaitsResolution(entry) || (entry.absorbedSyncedCount ?? 0) > 0)) {
       void remote.store.readAllNotifications()
       return
     }
     for (const entry of entries) if (!derivedFromSession(entry) && !awaitsResolution(entry)) void remote.store.readNotification(entry.id)
   }
-  return { readKeys, markRead, dismissAlert, markAllRead }
+  return { notifications, sync, view, markRead, dismissAlert, markAllRead }
 }
 
 function useSystemAlerts() {
@@ -569,12 +586,12 @@ function useSystemAlerts() {
 }
 
 export function NotificationsInboxPage(props: {
+  readonly inbox: NotificationInbox
   readonly onOpenSession: (sessionID: string) => void
   readonly onOpenTurn?: (sessionID: string, turnID: string) => void
   readonly onOpenUsage: (deviceID: string) => void
   readonly onOpenSettings: () => void
 }): JSX.Element {
-  const remote = useRemote()
   const [clock, setClock] = createSignal(Date.now())
   const system = useSystemAlerts()
   let root: HTMLElement | undefined
@@ -582,19 +599,7 @@ export function NotificationsInboxPage(props: {
     const timer = setInterval(() => setClock(Date.now()), 60_000)
     onCleanup(() => clearInterval(timer))
   })
-  const { readKeys, markRead, dismissAlert, markAllRead } = useReadAlerts()
-  const notifications = createMemo(() => joinActionableNotifications({
-    notices: remote.state().notifications,
-    view: remote.state().view,
-    activeDeviceID: remote.state().activeDeviceID,
-    sessions: remote.state().sessions,
-    viewParentID: remote.state().selectedSessionInfo?.parentID,
-    status: remote.state().sessionStatus,
-    readKeys: readKeys(),
-    now: clock(),
-  }))
-  const sync = () => remote.state().noticeSync
-  const view = createMemo(() => noticeCenterView(sync(), notifications()))
+  const { notifications, sync, view, markRead, dismissAlert, markAllRead } = props.inbox
   const groups = createMemo(() => groupNotifications(notifications(), clock()))
   const dismiss = (entry: NotificationItemState, event: MouseEvent) => {
     const focused = document.activeElement === event.currentTarget
@@ -608,7 +613,7 @@ export function NotificationsInboxPage(props: {
   return (
     <section ref={root} class="requests" data-suite-surface="notifications-inbox" aria-label="Notifications inbox">
       <div class="request__actions">
-        <button type="button" class="button button--secondary button--small" disabled={view().unread === 0} onClick={() => markAllRead(notifications())}>Mark all read</button>
+        <button type="button" class="button button--secondary button--small" disabled={view().unread === 0} onClick={markAllRead}>Mark all read</button>
         <button type="button" class="button button--ghost button--small" onClick={props.onOpenSettings}>Notification settings</button>
         <Show when={view().unread > 0}><span class="visually-hidden">{view().unread} unread</span></Show>
       </div>
@@ -631,8 +636,7 @@ export function NotificationsInboxPage(props: {
   )
 }
 
-export function NotificationCenter(props: { readonly onOpenSession: (sessionID: string) => void; readonly onOpenTurn?: (sessionID: string, turnID: string) => void; readonly onOpenUsage: (deviceID: string) => void }): JSX.Element {
-  const remote = useRemote()
+export function NotificationCenter(props: { readonly inbox: NotificationInbox; readonly onOpenSession: (sessionID: string) => void; readonly onOpenTurn?: (sessionID: string, turnID: string) => void; readonly onOpenUsage: (deviceID: string) => void }): JSX.Element {
   const [open, setOpen] = createSignal(false)
   const [leaving, setLeaving] = createSignal(false)
   const [newCount, setNewCount] = createSignal(0)
@@ -643,19 +647,7 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
     await system.enable()
     if (focused && !system.view()?.action) trigger?.focus()
   }
-  const { readKeys, markRead, dismissAlert, markAllRead } = useReadAlerts()
-  const notifications = createMemo(() => joinActionableNotifications({
-    notices: remote.state().notifications,
-    view: remote.state().view,
-    activeDeviceID: remote.state().activeDeviceID,
-    sessions: remote.state().sessions,
-    viewParentID: remote.state().selectedSessionInfo?.parentID,
-    status: remote.state().sessionStatus,
-    readKeys: readKeys(),
-    now: clock(),
-  }))
-  const sync = () => remote.state().noticeSync
-  const view = createMemo(() => noticeCenterView(sync(), notifications()))
+  const { notifications, sync, view, markRead, dismissAlert, markAllRead } = props.inbox
   const unread = () => view().unread
   const failed = () => view().failed
   const groups = createMemo(() => groupNotifications(notifications(), clock()))
@@ -728,7 +720,7 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
             <Show when={newCount() > 0}><span class="yc-notification-panel__new">{newCount()} new</span></Show>
             <span class="yc-notification-panel__spacer" />
             <Show when={unread() > 0}>
-              <button type="button" class="yc-notification-panel__action" aria-label="Read all" data-tooltip="Read all" onClick={() => { markAllRead(notifications()); trigger?.focus() }}><Icon name="check-all" size={16} /></button>
+              <button type="button" class="yc-notification-panel__action" aria-label="Read all" data-tooltip="Read all" onClick={() => { markAllRead(); trigger?.focus() }}><Icon name="check-all" size={16} /></button>
             </Show>
             <button type="button" class="yc-notification-panel__close" aria-label="Close notifications" onClick={() => close(true)}><Icon name="close" size={16} /></button>
           </header>
@@ -772,7 +764,7 @@ function OutcomeToast(props: { readonly toast: MutationToast }): JSX.Element {
     <Toast class={`mutation-toast mutation-toast--${props.toast.state}`} role="alert" onDismiss={() => remote.store.dismissMutationToast(props.toast.id)}>{(dismiss) => <>
       <span class="yc-toast__icon" aria-hidden="true" data-feedback="failure"><Icon name="alert" size={20} /></span>
       <div class="yc-toast__body"><strong>{props.toast.label} · {props.toast.state === "unknown" ? "Outcome unknown" : "Failed"}</strong><Show when={props.toast.detail}><span>{props.toast.detail}</span></Show></div>
-      <Show when={remote.state().mutations.some((mutation) => mutation.id === props.toast.id)}><button type="button" class="yc-toast__open" aria-label={`Retry ${props.toast.label}`} onClick={() => { if (dismiss()) void remote.store.retryMutation(props.toast.id) }}>Retry</button></Show>
+      <Show when={remote.state().mutations.some((mutation) => mutation.id === props.toast.id && mutation.kind !== "remove")}><button type="button" class="yc-toast__open" aria-label={`Retry ${props.toast.label}`} onClick={() => { if (dismiss()) void remote.store.retryMutation(props.toast.id) }}>Retry</button></Show>
       <button type="button" class="yc-toast__close" aria-label={`Dismiss ${props.toast.label} outcome`} onClick={dismiss}><Icon name="close" size={16} /></button>
     </>}</Toast>
   )

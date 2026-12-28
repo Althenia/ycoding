@@ -31,11 +31,10 @@ sources:
 - id: monitoring-spec
   resource: repo:///specs/operational-monitoring.md
 generated:
+  at: '2026-12-28T07:21:12+07:00'
   by: agent:ycoding
-  at: '2026-12-26T11:46:01Z'
 verified: []
 ---
-
 
 ## Components
 
@@ -67,9 +66,11 @@ YCoding stacks three transport layers: v5 is the application protocol of protobu
 
 Local clients can send 32 normal frames immediately, then pace further handoffs within the same 120-frame, 12.5-second send window. The caller’s timeout includes waiting for transmission.[^arch-doc]
 
-Native clients probe every 300 ms, the local server every second and the remote agent every ten seconds, beside a free WebSocket ping every second. Local ends wait five seconds for the Pong and the relay connector 15 seconds. Ordinary connector retries start at 250 ms and cap at two seconds. The browser also caps ordinary reconnect delays at two seconds. It parks reconnects while offline. A visible page sends a Ping every five seconds and probes immediately when sending a request after one second without incoming traffic. A hidden page sends a Ping every 20 seconds and suspends the short response timer. The v5 data handoff and QMux stream schedulers each rotate reliable, delta and bulk priorities in a 4:2:1 ratio without bypassing credit. Control traffic does not reset the rotation. Conflict delays are separate. On an agent reconnect, the relay continues processing results while it admits parked requests to the replacement leg. Failed downstream sends retire only their socket, and an unexpected live source-epoch change resynchronizes only the affected Session.[^arch-doc]
+Native clients probe every 300 ms, the local server every second and the remote agent every ten seconds, beside a free WebSocket ping every second. Local ends wait five seconds for the Pong and the relay connector 15 seconds. Ordinary connector retries start at 250 ms and cap at two seconds. The browser also caps ordinary reconnect delays at two seconds. It parks reconnects while offline. A visible page sends a Ping every five seconds when idle. It probes immediately when sending a request on a link quiet for a second, or after a second of silence while a sent request remains unanswered. A hidden page sends a Ping every 20 seconds and suspends the short response timer. The v5 data handoff and QMux stream schedulers each rotate reliable, delta and bulk priorities in a 4:2:1 ratio without bypassing credit. Control traffic does not reset the rotation. Conflict delays are separate. The first paced QMux record goes out immediately after the handshake. The connector queues bulk pieces in rotation until a full pass makes no progress. The relay shares event-track ownership checks only within one incoming record and rechecks both legs at delivery. It replies immediately to a decoded peer close.[^arch-doc] On an agent reconnect, the relay continues processing results while it admits parked requests to the replacement leg. Failed downstream sends retire only their socket, and an unexpected live source-epoch change resynchronizes only the affected Session.[^arch-doc]
 
 ## Events and Storage
+
+Catalog 14 stores prepared Usage cache coverage transactionally with the corresponding rows while retaining the 0.4.6 physical layout. Conversion preserves the original primary file and any affected pre-prune snapshot.[^arch-doc]
 
 Each group flush makes redb facts and write-model changes durable before observer publication and receipt settlement. Readers can share the preceding committed view while the group is flushing.[^arch-doc] Core publishes Session order, family reviews, activity, running-child order by parent, parent task pages, repository inventory and Board history through `SessionIndex`. When the index degrades, it returns `projection_recovering` until the recovery worker rebuilds and catches up. The recovery worker drains the derived-change journal in bounded slices, at most one 128-fact ingest page and 128 entries shared evenly across pending partitions, and refreshes its liveness heartbeat between slices and after each journal write; a partition whose entry fails keeps its checkpoint, and a slice that stops progressing still trips the stall bound. A closed or fenced store is not a missing Session.[^arch-doc]
 
@@ -92,6 +93,8 @@ Local and remote connections bound read and write handler permits and completion
 Project continuity joins the work book with published Board tasks, Session state and receipts. Core filters it before computing the revision. The dormant book keeps bounded archive references and decisions outside the due-work scan. A read does not replay a transcript, dispatch work or change authority.[^arch-doc]
 
 ## Failure and Recovery
+
+Startup verifies the recovered Session index before publishing the listener. Optional maintenance can start after readiness.[^arch-doc]
 
 At startup the YCoding runtime settles interrupted work as history: it records an open Step and its execution as failed, records a dispatched tool without a result as aborted with an unknown effect, and replays no provider request and no tool call.[^arch-doc] A pending permission, guardrail or question wait in YCoding is an in-memory entry that is lost with the process, while deferred review items are durable.[^arch-doc] Only the YCoding managed service recovers managed child Sessions, and a child with uncertain dispatched tools is held behind a durable `recovery` review item.[^arch-doc]
 

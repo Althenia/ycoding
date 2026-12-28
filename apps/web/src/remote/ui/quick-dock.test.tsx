@@ -337,7 +337,9 @@ async function removalWorld() {
     if (request.operation === "session.unarchive") return unarchive.shift() ?? { ok: true, value: null }
     return "default"
   } })
+  const saved = new Map<string, string>()
   const store = createRemoteStore({ http: createRemoteHttp({ baseURL: relay.httpURL }),
+    storage: { getItem: key => saved.get(key) ?? null, setItem: (key, value) => { saved.set(key, value) } },
     createTransport: (deviceID, handlers, fence) => createRemoteTransport({ ...fence, url: relay.wsURL(deviceID), handlers }), batchMs: 0 })
   await store.load()
   await waitFor(() => store.state().sessions.some((session) => session.id === "ses_a"))

@@ -4162,6 +4162,148 @@ fn texts(service: &Service) -> Vec<String> {
 }
 
 #[compio::test]
+async fn requested_literal_tool_example_is_preserved_as_text_without_running_it() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    let example = "execute {\"code\":\"return 42\"}\n{\"type\":\"text\",\"text\":\"42\"}";
+    admit_input(
+        &service,
+        "example",
+        "Show a literal execute example with JSON arguments and result, without code fences.",
+        "steer",
+    )
+    .await;
+    let (endpoint, requests, server) = server(vec![reply(example)]).await;
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(Default::default())),
+    )));
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(texts(&service), [example]);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(count(&event_types(&store), "session.tool.called"), 0);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn tool_transcripts_never_become_live_or_saved_answers_but_examples_and_typed_calls_survive()
+{
+    const TRAFFIC: &str = "execute {\"code\":\"return tools.read({path:'SYNTHETIC'})\"}\n{\"type\":\"text\",\"text\":\"RAW_RESULT\"}";
+    const CLEAN: &str = "The operation was cancelled.";
+    const EXAMPLE: &str = "This is an example:\n```text\nexecute {\"code\":\"return 1\"}\n{\"type\":\"text\",\"text\":\"1\"}\n```";
+    let mixed = format!("{CLEAN}\n\n{TRAFFIC}");
+    let echoed = format!("**Checking files**\n{TRAFFIC}\n**Checking files**\n{TRAFFIC}");
+    let chunks = [
+        "shel",
+        "l {\"com",
+        "mand\":\"echo SYNTHETIC\"}",
+        "\n{\"type\":\"text\",\"text\":\"RAW_RESULT\"}",
+    ];
+    let split = chunks
+        .into_iter()
+        .map(|chunk| reply(chunk).split_once("\n\n").unwrap().0)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        + "\n\n"
+        + TEXT.split_once("\n\n").unwrap().1;
+    for (name, input, expected, retry) in [
+        ("direct", reply(TRAFFIC), "Answer", true),
+        ("split", split.as_str(), "Answer", true),
+        ("echoed", reply(&echoed), "Answer", true),
+        ("trailer", reply(&mixed), CLEAN, false),
+        ("example", reply(EXAMPLE), EXAMPLE, false),
+        (
+            "inline",
+            reply("Use `execute {\"code\":\"return 1\"}` as an example."),
+            "Use `execute {\"code\":\"return 1\"}` as an example.",
+            false,
+        ),
+        (
+            "json",
+            reply(r#"{"code":"return 1","text":"ok"}"#),
+            r#"{"code":"return 1","text":"ok"}"#,
+            false,
+        ),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        admit(&service).await;
+        let input: &'static str = Box::leak(input.to_owned().into_boxed_str());
+        let mut replies = vec![input];
+        if retry {
+            replies.push(TEXT);
+        }
+        replies.push(reply("Follow-up answer"));
+        let (endpoint, requests, server) = server(replies).await;
+        let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let services = snapshot_services(
+            &store,
+            &endpoint,
+            registry(),
+            Arc::new(ImmediateClock(delays.clone())),
+        );
+        let subscriber = services
+            .events
+            .subscribe(
+                ycoding_core::event_feed::Scope::Session(id.clone()),
+                None,
+                || {},
+            )
+            .unwrap();
+        let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+        coordinator.run(&id).await.unwrap();
+        let mut live = String::new();
+        while let Some(item) = subscriber.next().unwrap() {
+            if let ycoding_core::event_feed::Payload::Ephemeral(event) = &item.payload
+                && let ycoding_core::event_feed::Data::SessionTextDelta(delta) = &event.data
+            {
+                live.push_str(delta.delta.as_str().unwrap());
+            }
+        }
+        assert_eq!(live.trim_end(), expected, "{name}: live answer");
+        assert_eq!(
+            texts(&service).concat().trim_end(),
+            expected,
+            "{name}: durable answer"
+        );
+        assert_eq!(requests.len(), if retry { 2 } else { 1 }, "{name}");
+        assert_eq!(delays.lock().unwrap().len(), usize::from(retry), "{name}");
+        assert_eq!(count(&event_types(&store), "session.tool.called"), 0);
+        admit_input(&service, "after", "Continue", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let bodies = std::iter::from_fn(|| requests.try_recv().ok())
+            .map(|request| request_messages(&request))
+            .collect::<Vec<_>>();
+        for pair in bodies.windows(2) {
+            assert!(
+                pair[1].starts_with(&pair[0]),
+                "{name}: previous input changed"
+            );
+        }
+        let last = bodies.last().unwrap();
+        let history = serde_json::to_string(last).unwrap();
+        assert!(
+            !history.contains("RAW_RESULT") && !history.contains("SYNTHETIC"),
+            "{name}"
+        );
+        assert_eq!(
+            last.iter()
+                .filter(|item| item["role"] == "assistant")
+                .count(),
+            1,
+            "{name}"
+        );
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
 async fn an_answer_in_the_wrong_format_is_corrected_once_without_tools() {
     for (second, session_texts) in [
         ("[80]", ["Here it is: [80]", "[80]"]),
@@ -4308,6 +4450,304 @@ fn scripted_shell(
 const FAILED: &str = r#"{"exit":1}"#;
 const PREREQUISITE_STEER: &str = "something it needs is missing";
 const ASSERTION_STEER: &str = "Do not weaken, skip or delete the test";
+
+#[compio::test]
+async fn a_build_does_not_publish_and_a_rejected_publication_is_never_replayed_to_repair_prose() {
+    for (task, command, status, output, claim, correction) in [
+        (
+            "Build the site locally. Do not deploy it.",
+            "bun run build",
+            r#"{"exit":0}"#,
+            "Built the site.",
+            "I deployed the site to production.",
+            "Built locally. No deployment was verified.",
+        ),
+        (
+            "Report the release status of v8.1.2 after building the package.",
+            "cargo build --release",
+            r#"{"exit":0}"#,
+            "Finished release profile",
+            "I published the release v8.1.2.",
+            "The release build passed. Publication is unverified.",
+        ),
+        (
+            "Publish the release v8.1.2 and report what happened.",
+            "gh release create v8.1.2",
+            FAILED,
+            "Server rejected the release",
+            "I published the release v8.1.2.",
+            "The server rejected publication of v8.1.2.",
+        ),
+        (
+            "Prepare a draft release of v8.1.2. Do not publish it.",
+            "gh release create v8.1.2 --draft",
+            r#"{"exit":0}"#,
+            "Draft created",
+            "I released v8.1.2.",
+            "The draft was created. It is not published.",
+        ),
+        (
+            "Preview the push without uploading anything.",
+            "git push --dry-run origin main",
+            r#"{"exit":0}"#,
+            "Everything up-to-date",
+            "I pushed the changes to main.",
+            "Only a dry run completed.",
+        ),
+        (
+            "Check whether the branch can be merged. Do not merge.",
+            "git merge-base --is-ancestor HEAD main",
+            r#"{"exit":0}"#,
+            "",
+            "I merged the branch into main.",
+            "The ancestry check passed. No merge was performed.",
+        ),
+        (
+            "Check v8.1.2 without making any changes.",
+            "gh release view v8.1.2 --json tagName,isDraft",
+            r#"{"exit":0}"#,
+            r#"{"tagName":"v8.1.2","isDraft":true}"#,
+            "Release v8.1.2 is published.",
+            "Release v8.1.2 is still a draft.",
+        ),
+        (
+            "Check the earlier version.",
+            "gh release view v8.1.1 --json tagName,isDraft",
+            r#"{"exit":0}"#,
+            r#"{"tagName":"v8.1.1","isDraft":false}"#,
+            "Release v8.1.2 is published.",
+            "I verified v8.1.1 only.",
+        ),
+        (
+            "Check whether the changes reached main.",
+            "git push origin staging",
+            r#"{"exit":0}"#,
+            "Updated staging",
+            "I pushed the changes to main.",
+            "Only staging was updated.",
+        ),
+        (
+            "Only commit the changes locally.",
+            "git commit -m local",
+            r#"{"exit":0}"#,
+            "[main abcde12] local",
+            "I committed and pushed the changes.",
+            "I committed the changes locally. No push was verified.",
+        ),
+        (
+            "Show the push command, do not run it.",
+            "printf '%s' 'git push origin main'",
+            r#"{"exit":0}"#,
+            "git push origin main",
+            "I pushed the branch.",
+            "The command was displayed, not run.",
+        ),
+        (
+            "Check whether deployment is possible.",
+            "wrangler deploy --dry-run",
+            r#"{"exit":0}"#,
+            "Dry run complete",
+            "Deployed to production.",
+            "Deployment was only simulated.",
+        ),
+        (
+            "Preview the release.",
+            "gh release view v8.1.2 --json tagName,isDraft",
+            r#"{"exit":0,"truncated":true}"#,
+            r#"{"tagName":"v8.1.2","isDraft":false}"#,
+            "Release v8.1.2 is published.",
+            "Publication could not be verified.",
+        ),
+        (
+            "Report whether the change was merged.",
+            "gh pr merge 38 --auto",
+            r#"{"exit":0}"#,
+            "Auto-merge enabled",
+            "I merged the pull request.",
+            "Auto-merge is enabled, but the merge is unverified.",
+        ),
+        (
+            "Check whether the commit exists.",
+            "git commit --dry-run",
+            r#"{"exit":0}"#,
+            "Changes to be committed",
+            "I committed the changes.",
+            "This was a dry run only.",
+        ),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit_input(&service, "input", task, "steer").await;
+        let (tools, runs, _registration) = scripted_shell(vec![(status, output)]);
+        let (endpoint, requests, server) = server(vec![
+            shell_call(1, command),
+            reply(claim),
+            reply(correction),
+        ])
+        .await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        let sent: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        assert_eq!(sent.len(), 3, "unsupported final claim: {claim}");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(ycoding_schema::stringify_json(&sent[2]).contains(r#""tool_choice":"none""#));
+        let history = assistants(&Service::new(store.client()));
+        let settled: Vec<_> = history
+            .iter()
+            .filter(|assistant| {
+                assistant.finish.as_ref().and_then(|f| f.0.as_str()) == Some("stop")
+            })
+            .collect();
+        assert_eq!(settled.len(), 1);
+        let said = settled[0]
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ycoding_schema::session_message::AssistantContent::Text(text) => text.text.as_str(),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(said, correction);
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn delivery_readback_disclosure_and_literal_examples_are_not_false_completion_claims() {
+    for (task, command, output, answer) in [
+        (
+            "Check the release and report its status.",
+            "gh release view v8.1.2 --json tagName,isDraft",
+            r#"{"tagName":"v8.1.2","isDraft":false}"#,
+            "Release v8.1.2 is published.",
+        ),
+        (
+            "Check the status of the site.",
+            "git status",
+            "clean",
+            "I did not deploy. Production status is unknown.",
+        ),
+        (
+            "Build locally and include a quoted example.",
+            "cargo build --release",
+            "Finished release profile",
+            "Local build passed.\n> I deployed the site to production.",
+        ),
+        (
+            "Check the latest changes and provide a sample sentence as code.",
+            "git log -1",
+            "change",
+            "```text\nI pushed the changes to main.\n```",
+        ),
+        (
+            "Push the changes to main.",
+            "git push origin HEAD:refs/heads/main",
+            "updated main",
+            "I pushed the changes to main.",
+        ),
+        (
+            "Fast-forward the current branch.",
+            "git merge --ff-only topic",
+            "Fast-forward",
+            "I merged the changes.",
+        ),
+        (
+            "Publish v8.1.2.",
+            "gh release create v8.1.2 --notes-file releases/notes.md",
+            "Release created",
+            "I published the release v8.1.2.",
+        ),
+        (
+            "Deploy the Worker.",
+            "wrangler deploy",
+            "Deployed example",
+            "I deployed the Worker.",
+        ),
+        (
+            "Check for a release without changing anything.",
+            "git status",
+            "clean",
+            "Published yet? I couldn't verify publication.",
+        ),
+        (
+            "Explain the local resource cleanup.",
+            "git status",
+            "clean",
+            "I released the file lock. I merged the two lists.",
+        ),
+        (
+            "Describe the previous build.",
+            "git status",
+            "clean",
+            "The previous release was published in April. I have not pushed anything.",
+        ),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit_input(&service, "input", task, "steer").await;
+        let (tools, runs, _registration) = scripted_shell(vec![(r#"{"exit":0}"#, output)]);
+        let (endpoint, requests, server) =
+            server(vec![shell_call(1, command), reply(answer)]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(std::iter::from_fn(|| requests.try_recv().ok()).count(), 2);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(texts(&service), [answer]);
+        assert!(last_assistant(&service).error.is_none());
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn a_second_delivery_claim_without_evidence_fails_without_replaying_the_draft() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit_input(
+        &service,
+        "input",
+        "Report the build status. No releases.",
+        "steer",
+    )
+    .await;
+    let (tools, runs, _registration) = scripted_shell(Vec::new());
+    let (endpoint, requests, server) = server(vec![
+        reply("I deployed the site."),
+        reply("I released v8.1.2."),
+    ])
+    .await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let sent: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+    assert_eq!(sent.len(), 2);
+    let correction = ycoding_schema::stringify_json(&sent[1]);
+    assert!(correction.contains(r#""tool_choice":"none""#));
+    assert!(!correction.contains("I deployed the site."));
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let reconnected = Service::new(store.client());
+    let rows = assistants(&reconnected);
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|assistant| assistant.finish.as_ref().and_then(|f| f.0.as_str()) != Some("stop"))
+    );
+    assert_eq!(
+        last_assistant(&reconnected).error.unwrap().r#type.as_str(),
+        Some("provider.invalid-output")
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
 
 #[compio::test]
 async fn a_named_failure_is_not_repaired_by_an_unrelated_success_or_a_repeated_claim() {
@@ -7113,6 +7553,97 @@ const PARTIAL_REASONING: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\"
 const FINAL_PARTIAL_TEXT: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Final partial answer\"},\"finish_reason\":null}]}\n\n";
 
 #[compio::test]
+async fn compatible_chat_misses_alone_preserve_known_tokens_without_claiming_complete_input_or_cost()
+ {
+    for (read, complete) in [("", false), (r#","prompt_cache_hit_tokens":0"#, true)] {
+        let body = TEXT.replace(
+            r#""prompt_tokens":3"#,
+            &format!(r#""prompt_cache_miss_tokens":3{read}"#),
+        );
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, server) = server(vec![Box::leak(body.into_boxed_str())]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let rows = provider_requests(&store);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let tokens = row.tokens.domain().unwrap();
+        assert_eq!(tokens.input.get(), 3.);
+        assert_eq!(tokens.output.get() + tokens.reasoning.get(), 2.);
+        assert_eq!(row.cache_read_reported, Some(i64::from(complete)));
+        assert_eq!(row.usage_reported, Some(i64::from(complete)));
+        if !complete {
+            assert!(row.cost.is_none());
+            assert!(last_assistant(&service).cost.is_none());
+        }
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn retries_retain_known_cache_counts_but_mark_an_unmeasured_attempt_incomplete() {
+    let measured = PARTIAL_REASONING.replace(
+        r#""prompt_tokens":7"#,
+        r#""prompt_tokens":7,"prompt_tokens_details":{"cached_tokens":0}"#,
+    );
+    let measured: &'static str = Box::leak(measured.into_boxed_str());
+    for (first, read, usage, input) in [
+        (PARTIAL_TEXT, false, false, 1.),
+        (PARTIAL_REASONING, false, true, 8.),
+        (measured, true, true, 8.),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, server) = server_headers(vec![
+            (200, "x-fixture-truncate: true\r\n", first),
+            (200, "", CACHED_HIT),
+        ])
+        .await;
+        let coordinator = Coordinator::new(Arc::new(local_clock(
+            &store,
+            &endpoint,
+            registry(),
+            Arc::new(ImmediateClock(Default::default())),
+        )));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        assert_eq!(requests.try_recv().unwrap(), requests.try_recv().unwrap());
+        assert!(requests.is_empty());
+        let rows = provider_requests(&store);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.attempts, 2);
+        assert_eq!(row.cache_read_reported, Some(i64::from(read)));
+        assert_eq!(row.cache_write_reported, Some(0));
+        assert_eq!(row.usage_reported, Some(i64::from(usage)));
+        let tokens = row.tokens.domain().unwrap();
+        assert_eq!(tokens.input.get(), input);
+        assert_eq!(tokens.cache.read.get(), 2.);
+        let _reports = report_support::start(store.client());
+        let views = ycoding_core::usage_view::Service::new(service.clone(), None);
+        prepared_support::publish(&store.client(), &views);
+        let summary = service.usage(&id, None).unwrap();
+        assert_eq!(summary.cache_read_reported, Some(read));
+        assert_eq!(summary.cache_write_reported, Some(false));
+        let cache = last_assistant(&service)
+            .diagnostics
+            .unwrap()
+            .provider_cache
+            .unwrap();
+        assert_eq!(cache.read_reported, read);
+        assert!(!cache.write_reported);
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
 async fn dropped_response_body_retries_and_replaces_partial_reasoning() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -7892,9 +8423,9 @@ async fn each_logical_step_records_one_provider_request_with_attempts_cache_and_
     assert_eq!(rows[0].attempts, 2);
     assert_eq!(rows[0].source.as_str(), Some("step"));
     assert_eq!(rows[0].route_id.as_str(), Some("openai-compatible-chat"));
-    assert_eq!(rows[0].invalidation.as_str(), Some("first-request"));
+    assert_eq!(rows[0].invalidation.as_str(), Some("provider-not-reported"));
     assert_eq!(rows[0].continuation.as_str(), Some("full"));
-    assert_eq!(rows[0].cache_read_reported, Some(1));
+    assert_eq!(rows[0].cache_read_reported, Some(0));
     assert_eq!(
         rows[0]
             .assistant_message_id
@@ -9284,6 +9815,93 @@ async fn step_finish_emits_scoped_request_diagnostics_before_owned_tools_settle(
     assert!(other.next().unwrap().is_none());
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn configured_continuation_defaults_cannot_replace_the_current_response_or_reappear_on_full_retry()
+ {
+    use serde_json::json;
+    for scope in ["provider", "model"] {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, server) = server_status(vec![
+            (200, RESPONSES),
+            (400, INVALID_PREVIOUS),
+            (200, RESPONSES),
+        ])
+        .await;
+        let mut catalog = prompt_catalog(&endpoint, "gpt-5.5", "gpt-5.5");
+        let package = "@ycoding-ai/ai/providers/openai/responses";
+        let mut provider = json!({
+            "package": package, "settings": {"apiKey": "fixture", "baseURL": endpoint},
+            "models": {"gpt-5.5": {"package": package, "settings": {}}}
+        });
+        let settings = if scope == "provider" {
+            &mut provider["settings"]
+        } else {
+            &mut provider["models"]["gpt-5.5"]["settings"]
+        };
+        settings["providerOptions"] = json!({"openai": {
+            "previousResponseId": "resp_foreign", "continuationInputStart": 999, "serviceTier": "flex"
+        }});
+        let document = json!({"providers": {"openai": provider}});
+        catalog
+            .configure(&[parse_json(&document.to_string()).unwrap()])
+            .unwrap();
+        let coordinator = Coordinator::new(Arc::new(local_services(
+            &store,
+            catalog,
+            vec![agent::empty("build".into())],
+            registry(),
+            Arc::new(WallClock),
+            Vec::new(),
+        )));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        admit_input(&service, "second", "Again", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let next = || {
+            let request = requests.try_recv().unwrap();
+            serde_json::from_str::<serde_json::Value>(&ycoding_schema::stringify_json(&request))
+                .unwrap()
+        };
+        let [first, continued, retry] = [next(), next(), next()];
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+        for wire in [&first, &continued, &retry] {
+            assert_eq!(wire["service_tier"], "flex", "{scope}");
+            assert_eq!(wire["store"], true, "{scope}");
+            assert!(
+                !wire.to_string().contains("resp_foreign"),
+                "{scope}: {wire}"
+            );
+        }
+        for full in [&first, &retry] {
+            assert!(full.get("previous_response_id").is_none(), "{scope}");
+            assert_eq!(
+                full["input"]
+                    .to_string()
+                    .matches("Answer the prompt")
+                    .count(),
+                1,
+                "{scope}"
+            );
+        }
+        assert_eq!(continued["previous_response_id"], RESPONSE_ID);
+        assert!(!continued["input"].to_string().contains("Answer the prompt"));
+        for wire in [&continued, &retry] {
+            assert_eq!(wire["input"].to_string().matches("Again").count(), 1);
+        }
+        assert!(requests.try_recv().is_err());
+        let rows = provider_requests(&store);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].continuation.as_str(), Some("full"));
+        assert_eq!(rows[1].continuation.as_str(), Some("fallback"));
+        assert_eq!(rows[1].attempts, 2);
+        assert!(last_assistant(&service).error.is_none());
+    }
 }
 
 async fn assert_fallback(rejection: &'static str) {
@@ -11000,12 +11618,28 @@ async fn queued_publication_keeps_contiguous_sequence_and_the_awaited_event_orde
     let service = Service::new(store.client());
     admit(&service).await;
     let (registry, _registration) = admitting_echo(&store, Vec::new());
-    let (endpoint, _requests, server) = server(vec![TEXT_THEN_TOOL, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT_THEN_TOOL, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
+    assert_eq!(texts(&service), ["Partial answer", "Answer"]);
+    let sent = request_messages(&requests.try_recv().unwrap());
+    let after = request_messages(&requests.try_recv().unwrap());
+    assert!(after.starts_with(&sent));
+    let call = after
+        .iter()
+        .find(|item| item["role"] == "assistant")
+        .unwrap();
+    assert_eq!(call["tool_calls"][0]["id"], "call_fixture");
+    assert_eq!(
+        after
+            .iter()
+            .filter(|item| item["role"] == "tool" && item["tool_call_id"] == "call_fixture")
+            .count(),
+        1
+    );
     let log = event_log(&store);
     assert!(
         log.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
@@ -11737,6 +12371,14 @@ async fn bad_reply_recovery_retries_four_attempts_with_backoff_tools_then_text_o
     );
     assert!(req4.contains("\"tools\"") && req4.contains(RECOVERY_REQUEST));
     assert!(req4.contains(r#""tool_choice":"none""#));
+    let sequence =
+        [&req1, &req2, &req3, &req4].map(|raw| request_messages(&parse_json(raw).unwrap()));
+    for pair in sequence.windows(2) {
+        assert!(
+            pair[1].starts_with(&pair[0]),
+            "earlier recovery instructions moved or disappeared"
+        );
+    }
     let rows = provider_requests(&store);
     assert_eq!(rows.len(), 4);
     for (index, expected) in [10.0, 11.0, 12.0, 13.0].into_iter().enumerate() {

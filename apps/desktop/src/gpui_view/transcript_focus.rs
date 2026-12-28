@@ -7,9 +7,9 @@ use gpui::{
 
 use super::{
     SceneProbe, Scoper, Section, TranscriptDisclosure, TranscriptText, TranscriptUi, action_button,
-    action_button_with_body, attachment_chip, conversation_inset, copy_button,
-    delivery_status_view, desk, disabled_button, feedback_view, queued_actions, receipt_row,
-    reply_actions, scoped_markdown, section_element, tracker, transcript, transcript_notice,
+    attachment_chip, conversation_inset, copy_button, delivery_status_view, desk, disabled_button,
+    feedback_view, queued_actions, receipt_row, reply_actions, scoped_markdown, section_element,
+    tracker, transcript, transcript_notice,
 };
 use crate::{
     atelier::{Status, Unit},
@@ -273,53 +273,125 @@ pub(super) fn displayed_phase(state: &ui::State) -> bool {
     )
 }
 
-pub(super) fn older_history(state: &ui::State, submit: &Rc<dyn Fn(Intent)>) -> Vec<AnyElement> {
-    let Some(history) = state.chat.transcript_pages.as_ref().filter(|history| {
-        displayed_phase(state)
+fn current_pages(state: &ui::State) -> Option<&ui::TranscriptPages> {
+    state.chat.transcript_pages.as_ref().filter(|history| {
+        state.connection.revision() == Some(history.revision)
+            && state.connection.generation == history.generation
             && state.chat.selected_session.as_deref() == Some(&history.page.session)
             && matches!(&state.chat.transcript, Read::Ready(transcript) if transcript.revision == history.revision)
-    }) else {
-        return Vec::new();
-    };
-    let actionable = state.connection.revision() == Some(history.revision)
-        && state.connection.generation == history.generation;
-    let mut rows = Vec::new();
-    if let Some(error) = &history.error {
-        rows.push(crate::view::safe_text(error).into_any_element());
-    }
-    if let Some(cursor) = &history.page.before {
-        rows.push(if history.loading {
-            "Reading older history…".into_any_element()
-        } else if actionable {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(history_button(
-                    "more-transcript",
-                    "Load older messages",
-                    history.read(Place::Before(cursor.clone())),
-                    submit,
-                ))
-                .when(history.page.paged, |row| {
-                    row.child(history_button(
-                        "first-transcript",
-                        "Go to the first message",
-                        history.read(Place::Oldest),
-                        submit,
-                    ))
-                })
-                .into_any_element()
-        } else {
-            disabled_button(
-                "more-transcript".into(),
-                "Load older messages",
-                "Load older messages".into(),
-            )
-            .into_any_element()
+    })
+}
+
+pub(super) fn history_scroll(
+    state: &ui::State,
+    interaction: &TranscriptUi,
+    submit: &Rc<dyn Fn(Intent)>,
+    label: &'static str,
+) -> Stateful<Div> {
+    let scroll = interaction.scroll().clone();
+    let keyboard = scroll.clone();
+    let history = current_pages(state);
+    let older = history
+        .filter(|history| !history.loading)
+        .and_then(|history| {
+            history
+                .page
+                .before
+                .as_ref()
+                .map(|cursor| history.read(Place::Before(cursor.clone())))
         });
-    }
-    rows
+    let submit = submit.clone();
+    let pull = Rc::new(move || {
+        if let Some(intent) = &older {
+            submit(intent.clone());
+        }
+    });
+    let page_up = pull.clone();
+    div()
+        .id("transcript")
+        .role(Role::Group)
+        .aria_label(label)
+        .when(history.is_some(), |area| {
+            area.focusable()
+                .tab_stop(true)
+                .focus_visible(|style| style.shadow(shell::glow(super::frame_palette())))
+        })
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .track_scroll(&scroll)
+        .overflow_y_scroll()
+        .on_scroll(move |event, _, _| {
+            let delta = event.delta.pixel_delta(px(1.));
+            if delta.y > px(0.) && delta.y >= delta.x.abs() && scroll.offset().y >= px(0.) {
+                pull();
+            }
+        })
+        .on_key_down(move |event, window, cx| {
+            let key = &event.keystroke;
+            if key.modifiers.modified() || !matches!(key.key.as_str(), "pageup" | "pagedown") {
+                return;
+            }
+            let mut offset = keyboard.offset();
+            let step = keyboard.bounds().size.height;
+            if key.key == "pageup" {
+                offset.y = (offset.y + step).min(px(0.));
+                if offset.y == px(0.) {
+                    page_up();
+                }
+            } else {
+                offset.y = (offset.y - step).max(-keyboard.max_offset().y);
+            }
+            keyboard.set_offset(offset);
+            window.refresh();
+            cx.stop_propagation();
+        })
+}
+
+pub(super) fn history_status(state: &ui::State, palette: ShellPalette) -> Option<AnyElement> {
+    let history = current_pages(state)?;
+    let (role, text, ink) = if let Some(error) = &history.error {
+        let mut text = crate::view::safe_text(error);
+        if history.page.before.is_some() {
+            text.push_str(" Scroll up at the top to retry.");
+        }
+        (Role::Alert, text, palette.danger_ink)
+    } else if history.loading
+        && matches!(history.reading.pending, Some(Place::Before(_)) | None)
+        && history.page.before.is_some()
+    {
+        (
+            Role::Status,
+            "Reading older history…".to_owned(),
+            palette.secondary_ink,
+        )
+    } else {
+        return None;
+    };
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("history-status")
+                    .role(role)
+                    .aria_label(text.clone())
+                    .px_3()
+                    .py_1()
+                    .rounded(px(crate::presentation::tokens::RADIUS_CONTROL))
+                    .bg(rgb(palette.sheet))
+                    .text_color(rgb(ink))
+                    .text_size(px(crate::presentation::tokens::LABEL.size))
+                    .child(text),
+            )
+            .into_any_element(),
+    )
 }
 
 fn history_button(
@@ -1411,7 +1483,15 @@ pub fn focus_sheet(
     });
     let floor = transcript_notice::window_floor(values, has_older_history);
     let listed = transcript_notice::window(state, history.map_or(0, |history| history.list));
-    let slots = transcript_notice::slots(scope.unwrap_or_default(), listed, values, records, floor);
+    let slots = transcript_notice::slots(
+        scope
+            .or(state.chat.selected_session.as_deref())
+            .unwrap_or_default(),
+        listed,
+        values,
+        records,
+        floor,
+    );
     let mut list = entries(values, &slots, presentation, &gates);
     let outgoing = state
         .chat
@@ -1465,10 +1545,6 @@ pub fn focus_sheet(
 
     let mut rows: Vec<Div> = Vec::new();
     let mut workspace = None;
-    let history_rows = older_history(state, &submit);
-    if !history_rows.is_empty() {
-        rows.push(row(0.).flex().flex_col().gap_2().children(history_rows));
-    }
     let meta = |unit: &Unit| {
         let mut parts = Vec::new();
         if unit.steps > 0 {
@@ -2086,28 +2162,19 @@ pub fn focus_sheet(
         .min_h_0()
         .scene_probe("transcript-scroll")
         .child(
-            div()
-                .id("transcript")
-                .role(Role::Group)
-                .aria_label("Focus")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .track_scroll(interaction.scroll())
-                .overflow_y_scroll()
-                .child(
-                    conversation_inset()
-                        .px(px(super::FOCUS_INSET))
-                        .child(manuscript)
-                        .child(div().flex_none().h(px(bottom_inset + 24.)))
-                        .child(tracker(interaction)),
-                ),
+            history_scroll(state, interaction, &submit, "Focus").child(
+                conversation_inset()
+                    .px(px(super::FOCUS_INSET))
+                    .child(manuscript)
+                    .child(div().flex_none().h(px(bottom_inset + 24.)))
+                    .child(tracker(interaction)),
+            ),
         )
         .children(
             super::artifact_viewer::artifact_drawer_view(state, submit, palette)
                 .filter(|_| interaction.drawer_floats()),
         )
+        .children(history_status(state, palette))
         .children(feedback_view(interaction, palette))
         .children(jump_to_live(interaction, palette))
         .into_any_element()
@@ -2134,12 +2201,16 @@ fn jump_to_live(interaction: &TranscriptUi, palette: ShellPalette) -> Option<Any
             .flex()
             .justify_center()
             .child(
-                action_button_with_body(
+                super::action_button_with_context(
                     "focus-jump-to-live".into(),
                     "Jump to live".to_owned(),
                     "Jump to the live answer".into(),
                     None,
-                    Rc::new(move || scroll.scroll_to_bottom()),
+                    Rc::new(move |cx| {
+                        scroll.set_offset(point(scroll.offset().x, -scroll.max_offset().y));
+                        scroll.scroll_to_bottom();
+                        cx.refresh_windows();
+                    }),
                 )
                 .bg(rgb(palette.sheet))
                 .text_color(rgb(palette.ink))

@@ -791,6 +791,13 @@ impl Coordinator {
     }
 
     pub async fn transition(&self, id: &session::Id) -> Result<TransitionGuard, Error> {
+        Ok(self.reserve_transition(id)?.await)
+    }
+
+    pub fn reserve_transition(
+        &self,
+        id: &session::Id,
+    ) -> Result<impl Future<Output = TransitionGuard> + Send + use<>, Error> {
         let lock = {
             let mut state = self
                 .0
@@ -816,10 +823,11 @@ impl Coordinator {
             inner: Arc::downgrade(&self.0),
             id: id.clone(),
         };
-        let guard = lock.lock_owned().await;
-        Ok(TransitionGuard {
-            _lock: guard,
-            _reservation: reservation,
+        Ok(async move {
+            TransitionGuard {
+                _lock: lock.lock_owned().await,
+                _reservation: reservation,
+            }
         })
     }
 }

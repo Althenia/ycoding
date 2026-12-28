@@ -18,6 +18,86 @@ const NAV_PAD: f32 = 4.;
 const NAV_BORDER: f32 = 1.;
 const TAB_WIDTH_MS: u64 = 280;
 const SWITCHER_WIDTH: f32 = 380.;
+
+#[derive(Default)]
+pub(super) struct RailScroll {
+    search: String,
+    filters: [RailPosition; RailFilter::ALL.len()],
+}
+
+#[derive(Default)]
+struct RailPosition {
+    handle: ScrollHandle,
+    rows: Vec<Option<String>>,
+}
+
+impl RailScroll {
+    pub(super) fn follow_search(&mut self, search: &str) {
+        if self.search != search {
+            search.clone_into(&mut self.search);
+            self.filters = Default::default();
+        }
+    }
+
+    fn track(
+        &mut self,
+        list: Stateful<Div>,
+        rows: Vec<Option<String>>,
+        search: &str,
+        filter: RailFilter,
+    ) -> Stateful<Div> {
+        self.follow_search(search);
+        let position = &mut self.filters[filter as usize];
+        let scroll = position.handle.clone();
+        let list = list.track_scroll(&scroll);
+        if position.rows == rows {
+            return list;
+        }
+        let prior = std::mem::replace(&mut position.rows, rows);
+        let offset = scroll.offset();
+        if offset.y >= px(0.) {
+            return list;
+        }
+        let anchor = prior
+            .iter()
+            .enumerate()
+            .skip(scroll.top_item())
+            .find_map(|(index, id)| {
+                let id = id.as_ref()?;
+                let bounds = scroll.bounds_for_item(index)?;
+                let y = bounds.top() + offset.y - scroll.bounds().top();
+                if y >= scroll.bounds().size.height || y + bounds.size.height <= px(0.) {
+                    return None;
+                }
+                let next = position
+                    .rows
+                    .iter()
+                    .position(|item| item.as_ref() == Some(id))?;
+                Some((next, y))
+            });
+        list.when_some(anchor, |list, (next, y)| {
+            list.child(
+                gpui::canvas(
+                    move |_, window, cx| {
+                        if let Some(bounds) = scroll.bounds_for_item(next) {
+                            let target = (scroll.bounds().top() + y - bounds.top())
+                                .clamp(-scroll.max_offset().y, px(0.));
+                            if (target - scroll.offset().y).abs() > px(0.5) {
+                                scroll.set_offset(point(offset.x, target));
+                                let view = window.current_view();
+                                cx.defer(move |cx| cx.notify(view));
+                            }
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+        })
+    }
+}
+
 pub(super) const STARTERS: [(&str, &str, &str); 4] = [
     ("Explain this repository", "Explain", "architecture"),
     ("Fix the failing test", "Fix a test", "diagnostics"),
@@ -1685,9 +1765,10 @@ impl Desktop {
                 cx,
             )
         };
+        let mut rows = Vec::new();
         let mut list = div()
             .id("session-rail")
-            .scene_probe("session-list")
+            .relative()
             .role(Role::Group)
             .aria_label("Sessions")
             .flex()
@@ -1745,6 +1826,7 @@ impl Desktop {
                     );
                 }
                 for section in rail.sections {
+                    rows.push(None);
                     list = list.child(
                         div()
                             .px_2()
@@ -1755,6 +1837,7 @@ impl Desktop {
                             .child(section.key.label().to_uppercase()),
                     );
                     for entry in section.entries {
+                        rows.push(Some(entry.row.id.clone()));
                         list = list.child(self.switcher_row(
                             state,
                             entry.row,
@@ -1765,6 +1848,17 @@ impl Desktop {
                             compact,
                         ));
                     }
+                }
+                if let Some(error) = &state.sessions_error {
+                    list = list.child(gpui_view::says(
+                        div()
+                            .px_2()
+                            .pt_2()
+                            .text_size(px(tokens::LABEL.size))
+                            .text_color(rgb(palette.danger_ink)),
+                        Role::Alert,
+                        format!("Sessions could not refresh. {}", view::safe_text(error)),
+                    ));
                 }
                 if let Some(archived) = rail.archived {
                     list = list.child(
@@ -1843,6 +1937,9 @@ impl Desktop {
                 );
             }
         }
+        let list = self.rail_scroll[usize::from(compact)]
+            .track(list, rows, &state.sessions_search, self.rail_filter)
+            .scene_probe("session-list");
         column()
             .min_h_0()
             .flex_1()
@@ -2508,6 +2605,95 @@ impl Desktop {
 mod tests {
     use super::*;
     use crate::{atelier::View, presentation::shell_palette};
+
+    #[gpui::test]
+    fn pagination_rail_remembers_each_filter_per_surface_until_a_new_search(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        #[derive(Default)]
+        struct Directory {
+            surfaces: [RailScroll; 2],
+            compact: bool,
+            filter: RailFilter,
+            search: &'static str,
+            inserted: bool,
+        }
+
+        impl Render for Directory {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut list = div()
+                    .id("session-rail")
+                    .relative()
+                    .w(px(240.))
+                    .h(px(120.))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll();
+                let mut rows = Vec::new();
+                for index in (if self.inserted { 0 } else { 1 })..=40 {
+                    let id = format!("session-{index}");
+                    rows.push(Some(id.clone()));
+                    list = list.child(div().flex_none().h(px(24.)).debug_selector(|| id));
+                }
+                self.surfaces[usize::from(self.compact)].track(list, rows, self.search, self.filter)
+            }
+        }
+
+        let (directory, cx) = cx.add_window_view(|_, _| Directory::default());
+        let show = |cx: &mut gpui::VisualTestContext, compact, filter, search, inserted| {
+            directory.update(cx, |view, cx| {
+                view.compact = compact;
+                view.filter = filter;
+                view.search = search;
+                view.inserted = inserted;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.debug_bounds("session-10").unwrap().top()
+        };
+        let filters = [
+            RailFilter::All,
+            RailFilter::Running,
+            RailFilter::Idle,
+            RailFilter::Waiting,
+        ];
+        let top = show(cx, false, RailFilter::All, "", false);
+        let mut saved = Vec::new();
+        for compact in [false, true] {
+            for filter in filters {
+                assert_eq!(show(cx, compact, filter, "", false), top);
+                let distance = px(139. + saved.len() as f32 * 11.);
+                cx.simulate_event(gpui::ScrollEvent {
+                    position: point(px(50.), px(55.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), -distance)),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+                let y = cx.debug_bounds("session-10").unwrap().top();
+                assert_eq!(y, top - distance);
+                saved.push((compact, filter, y));
+            }
+        }
+        for inserted in [false, true] {
+            for &(compact, filter, y) in &saved {
+                assert_eq!(
+                    show(cx, compact, filter, "", inserted),
+                    y,
+                    "compact={compact} {filter:?}, inserted={inserted}"
+                );
+            }
+        }
+        for compact in [false, true] {
+            assert_eq!(show(cx, compact, RailFilter::Running, "other", false), top);
+            for filter in filters {
+                assert_eq!(
+                    show(cx, compact, filter, "", false),
+                    top,
+                    "a new search starts at the top"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_greeting_follows_the_hour_of_the_local_day() {

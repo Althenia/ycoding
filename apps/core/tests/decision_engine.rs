@@ -1660,7 +1660,7 @@ async fn provider_admission_bounds_distinct_calls_and_returns_capacity_after_can
     let cancellations = (0..8).map(|_| Cancellation::default()).collect::<Vec<_>>();
     let ask = |i: usize, cancellation| {
         let mut request = safe_request(EscalationPolicy::SingleCall);
-        request.invocation_key = (i % 2 == 0).then(|| format!("distinct-{i}"));
+        request.invocation_key = i.is_multiple_of(2).then(|| format!("distinct-{i}"));
         request.state = json_to_schema(json!({"case":i}));
         world.engine.evaluate(request, &session, cancellation)
     };

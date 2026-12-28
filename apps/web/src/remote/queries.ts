@@ -1104,8 +1104,13 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     return { reached: true, project: created }
   }
 
-  const deleteProjectSession = async (scope: QueryScope, sessionID: string): Promise<CoordinationChange> =>
-    settleCoordination(scope, await link.request(scope, "session.remove", { sessionID }))
+  const deleteProjectSession = async (scope: QueryScope, sessionID: string): Promise<CoordinationChange> => {
+    const key = JSON.stringify([scope.deviceID, scope.generation, "session.remove", sessionID])
+    if (projectCommands.has(key)) return { reached: false, message: "This Session is already being deleted." }
+    projectCommands.add(key)
+    const outcome = await link.request(scope, "session.remove", { sessionID, input: { commandID: crypto.randomUUID() } }).finally(() => projectCommands.delete(key))
+    return settleCoordination(scope, outcome)
+  }
 
   const createProjectSession = async (scope: QueryScope, target: { readonly workspace: string } | { readonly directory: string }, id = `ses_${crypto.randomUUID().replaceAll("-", "")}`, title?: string): Promise<{ readonly reached: true; readonly sessionID: string } | CoordinationFailure> => {
     let workspaceID = "workspace" in target ? target.workspace : undefined

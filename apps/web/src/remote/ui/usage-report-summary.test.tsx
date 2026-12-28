@@ -80,3 +80,58 @@ test("the two summary figures are drawn as two bordered cards, label over figure
   const base = (header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
   expect(base(".usage-summary .usage-tile")).toMatchObject({ display: "block", border: "var(--yc-border-width) solid var(--yc-line-divider)", "border-radius": "var(--yc-radius-card)", background: "var(--yc-plane-sheet)" })
 })
+
+test("cache accounting: Activity qualifies the total, never an independently reported cache read", () => {
+  const entry = row("Model", { cacheReadReported: true, cacheWriteReported: false,
+    tokens: { input: 60, output: 11, reasoning: 2, cache: { read: 25, write: 8 } } })
+  expect(activityValue(entry, "tokens")).toEqual({ value: 106, text: "≥106 tokens" })
+  expect(summaryCards("Prompt", [entry], entry, 1)[1].value).toBe("25")
+  expect(activityValue({ ...entry, usageReportedRequests: 0 }, "tokens")).toEqual({ text: "not reported" })
+  const zero = row("Zero", { tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, cacheReadReported: true, cacheWriteReported: true })
+  const html = renderToString(() => <UsageReportSummary group="Model" rows={[zero]} total={zero} rowCount={1} metric="tokens" onMetric={() => {}} label={(item) => item.label} />)
+  expect(html).toContain('aria-label="Zero: 0 tokens"')
+  expect(html).not.toContain("No token counts reported")
+  expect(html).not.toContain("NaN")
+})
+
+const dailyCost = (rows: readonly UsageReportRow[], total: UsageReportRow, rowCount = rows.length) =>
+  renderToString(() => <UsageReportSummary group="Day" rows={rows} total={total} rowCount={rowCount} metric="cost" onMetric={() => {}} label={(item) => item.label} />)
+
+test("daily pricing distinguishes unpriced requests, missing data and an empty report from free usage", () => {
+  const unpriced = row("2026-12-27", { usageReportedRequests: 1, costCoverage: { pricedRequests: 0, unpricedRequests: 2 } })
+  const missing = row("2026-12-26", {})
+  const empty = row("Total", { logical: 0, physical: 0, usageReportedRequests: 0, costCoverage: { pricedRequests: 0, unpricedRequests: 0 } })
+  const html = dailyCost([unpriced], unpriced)
+  for (const report of [dailyCost([], empty), dailyCost([missing], missing)]) {
+    expect(report.replace(/<[^>]+>/g, "")).toContain("Daily averagenot reported")
+    expect(report).not.toMatch(/\$|NaN|Infinity/)
+  }
+  expect(html.replace(/<[^>]+>/g, "")).toContain("Daily averageNo prices for these 2 requests")
+  expect(html).not.toContain("$0.00")
+})
+
+test("daily pricing preserves a measured zero in the average and the accessible activity chart", () => {
+  const free = row("2026-12-27", { cost: 0, costProvenance: "recorded", costCoverage: { pricedRequests: 2, unpricedRequests: 0 } })
+  const html = dailyCost([free], free)
+  expect(html.replace(/<[^>]+>/g, "")).toContain("Daily average$0.00")
+  expect(html).not.toMatch(/No cost reported|NaN|Infinity/)
+  expect(html).toContain('aria-label="2026-12-27: $0.00"')
+})
+
+test("daily pricing uses all filtered days and keeps partial, estimated and coverage-free amounts distinct", () => {
+  const day = row("2026-12-27", { cost: 1, costProvenance: "recorded", costCoverage: { pricedRequests: 2, unpricedRequests: 0 } })
+  const average = (price: Partial<UsageReportRow>) => dailyCost([day], row("Total", { logical: 6, physical: 9, ...price }), 3).replace(/<[^>]+>/g, "")
+  expect(average({ cost: 9, costProvenance: "recorded" })).toContain("Daily average$3.00Most active2026-12-27")
+  expect(average({ cost: 7.5, costProvenance: "recorded", costCoverage: { pricedRequests: 4, unpricedRequests: 2 } })).toContain("Daily average$2.50 recorded")
+  expect(average({ cost: 9, costProvenance: "current_catalog", costCoverage: { pricedRequests: 6, unpricedRequests: 0 } })).toContain("Daily average$3.00 estimated")
+})
+
+test("daily pricing keeps a partly priced zero distinct from an entirely free day", () => {
+  const free = row("2026-12-26", { cost: 0, costProvenance: "recorded", costCoverage: { pricedRequests: 2, unpricedRequests: 0 } })
+  const unpriced = row("2026-12-27", { costCoverage: { pricedRequests: 0, unpricedRequests: 2 } })
+  const total = row("Total", { logical: 4, physical: 6, cost: 0, costProvenance: "recorded", costCoverage: { pricedRequests: 2, unpricedRequests: 2 } })
+  const html = dailyCost([free, unpriced], total)
+  expect(html.replace(/<[^>]+>/g, "")).toContain("Daily average$0.00 recorded")
+  expect(html).toContain('aria-label="2026-12-26: $0.00"')
+  expect(html).toContain('aria-label="2026-12-27: No prices for these 2 requests"')
+})

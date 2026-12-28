@@ -22,9 +22,10 @@ import {
 } from "./command-palette-model"
 import { modelSelectionKey, orderedModelOptions, pickModelOption } from "./composer-logic"
 import type { AutonomyMode } from "../autonomy"
-import { noticeCenterView } from "./notifications"
+import type { NotificationInbox } from "./notifications"
 import { connectionStatusView, type RemoteView } from "./shell-model"
 import { COMMAND_PALETTE_EVENT } from "./status-footer"
+import "./notifications.css"
 import "./command-palette.css"
 
 const sessionLimit = 25
@@ -59,6 +60,7 @@ export type PaletteHandlers = {
  * it instead of asking for the text inside the palette.
  */
 export function CommandPalette(props: {
+  readonly inbox: NotificationInbox
   readonly view: RemoteView
   readonly canCreateSession: boolean
   readonly sessionSelected: boolean
@@ -146,7 +148,7 @@ export function CommandPalette(props: {
       selectedWorkspaceID: state.selectedWorkspaceID,
       theme: theme.preference(),
       scheme: theme.scheme(),
-      unreadNotifications: noticeCenterView(state.noticeSync, state.notifications).unread,
+      unreadNotifications: props.inbox.view().unread,
       canReconnect: connectionStatusView({
         connection: state.connection,
         transportKind: state.transport.kind,
@@ -264,7 +266,7 @@ export function CommandPalette(props: {
       case "workspace": remote.store.selectWorkspace(intent.workspaceID); return
       case "theme": theme.setPreference(intent.preference); return
       case "scheme": theme.setScheme(intent.scheme); return
-      case "readNotifications": void remote.store.readAllNotifications(); return
+      case "readNotifications": props.inbox.markAllRead(); return
       case "model": setModelScope(modelSelectionKey(target(), remote.state().activeDeviceID, remote.state().generation)); setModelView(true); return
       case "connectProvider": {
         const current = target()

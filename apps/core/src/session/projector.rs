@@ -304,6 +304,7 @@ fn fold_decoded(
             super::runner::project_context::layout_key(&event.aggregate_id),
             super::runner::project_context::released_layout_key(&event.aggregate_id),
             super::runner::guidance::notes_key(&event.aggregate_id),
+            super::runner::guidance::supplements_key(&event.aggregate_id),
         ] {
             ycoding_store::resources::remove_kv(tx, &key)?;
         }

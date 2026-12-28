@@ -2060,7 +2060,16 @@ async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
             };
             assert_eq!(field(response, "answers"), &parse_json(expected).unwrap());
             assert_eq!(ledger[0].source.as_str(), Some("decision"));
-            assert_eq!(field(response, "usage"), ledger[0].tokens.value());
+            assert_eq!(
+                field(response, "usage"),
+                &parse_json(r#"{"input":3,"output":2,"reasoning":0,"cache":{}}"#).unwrap()
+            );
+            assert_eq!(
+                field(response, "usageComplete"),
+                &parse_json("false").unwrap()
+            );
+            assert_eq!(ledger[0].cache_read_reported, Some(0));
+            assert_eq!(ledger[0].cache_write_reported, Some(0));
             assert_eq!(
                 ledger[0].tokens.value(),
                 &parse_json(r#"{"input":3,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}"#)

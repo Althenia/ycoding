@@ -342,15 +342,16 @@ function LegacyMarkdown(props: { readonly text: string; readonly assistant?: Ans
     const blocks = new Map<Token, Composition & { readonly sourceHidden?: boolean }>()
     for (const token of tokens()) {
       if (token.type !== "code" || token.lang !== "ycoding-ui" || !token.raw.startsWith("```ycoding-ui")) continue
-      if (/"v"\s*:\s*2\b/.test(token.raw)) {
-        const fault = AtelierStream.compile(token.raw).issues[0]
-        if (fault) blocks.set(token, { components: [], issue: fault.code === "partial" ? interruptedUpdate : AtelierSpec.messages[fault.code], sourceHidden: true })
-        continue
-      }
       const block = composition(token.raw)
       const accepted = block.components.filter(item => remaining.delete(item.id))
+      const sourceHidden = /"v"\s*:\s*2\b/.test(token.raw)
+      if (sourceHidden && !accepted.length) {
+        const fault = AtelierStream.compile(token.raw).issues[0]
+        if (fault) blocks.set(token, { components: [], issue: fault.code === "partial" ? interruptedUpdate : AtelierSpec.messages[fault.code], sourceHidden })
+        continue
+      }
       const issue = block.issue ?? (accepted.length !== block.components.length ? result.issue : undefined)
-      if (accepted.length || issue) blocks.set(token, { components: accepted, issue })
+      if (accepted.length || issue) blocks.set(token, { components: accepted, issue, sourceHidden })
     }
     return blocks
   })

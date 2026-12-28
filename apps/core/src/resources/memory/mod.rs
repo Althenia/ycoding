@@ -35,6 +35,7 @@ use bundle::{indexes, prefixes, refresh, scan};
 pub use events::EventHit;
 pub use format::{Concept, Summary, Warning};
 use format::{parse, require_id, require_readable_id, sha256, text_value};
+pub use recall::RetrievalWork;
 
 const SIDECAR_LIMIT: usize = 4096;
 const TRASH: &str = ".trash";
@@ -269,9 +270,18 @@ pub struct Search<'a> {
     pub type_: Option<&'a str>,
     pub tag: Option<&'a str>,
 }
+struct PendingWrite<'a> {
+    id: &'a str,
+    content: &'a str,
+    expected_digest: Option<&'a str>,
+    allow_human_actor: bool,
+    strict: bool,
+    now: DateTime<Utc>,
+}
+type ValidationGate<'a> = (&'a boundary::Validation, &'a dyn Fn() -> Result<(), Error>);
 pub struct Service {
     options: std::sync::RwLock<Options>,
-    indexes: [std::sync::Mutex<recall::Cache>; 2],
+    indexes: [std::sync::Mutex<recall::Slot>; 2],
     clock: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     semantic: Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>>,
     migration: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Option<cutover::Refusal>>>,
@@ -579,9 +589,29 @@ impl Service {
             return Err(Error::InvalidConcept);
         }
         let pieces = [options.query.to_owned()];
-        self.search_pieces(state, options, &pieces)
+        self.search_pieces(state, options, &pieces, None)
     }
     pub fn recall_at(&self, state: &State, prompt: &str) -> Result<SearchResult, Error> {
+        if prompt.encode_utf16().count() <= evidence::PIECE_UNITS {
+            return self.search_at(
+                state,
+                Search {
+                    query: prompt,
+                    limit: Some(5),
+                    type_: None,
+                    tag: None,
+                },
+            );
+        }
+        self.prompt_candidates(state, prompt, 5, &[])
+    }
+    pub(crate) fn prompt_candidates(
+        &self,
+        state: &State,
+        prompt: &str,
+        limit: usize,
+        delivered: &[(String, String)],
+    ) -> Result<SearchResult, Error> {
         let pieces = evidence::pieces(prompt);
         let Some(first) = pieces.first() else {
             return Err(Error::InvalidConcept);
@@ -590,11 +620,12 @@ impl Service {
             state,
             Search {
                 query: first,
-                limit: Some(5),
+                limit: Some(limit),
                 type_: None,
                 tag: None,
             },
             &pieces,
+            Some(delivered),
         )
     }
     fn search_pieces(
@@ -602,45 +633,31 @@ impl Service {
         state: &State,
         options: Search<'_>,
         pieces: &[String],
+        delivered: Option<&[(String, String)]>,
     ) -> Result<SearchResult, Error> {
         self.require_current(state)?;
         let limit = options.limit.unwrap_or(10);
         if !(1..=50).contains(&limit) || discovery::trim(options.query).is_empty() {
             return Err(Error::InvalidConcept);
         }
-        let bundle = scan(state, self.now())?;
-        let data = self
-            .options
-            .read()
-            .map_err(|_| Error::Unavailable)?
-            .data
-            .clone();
-        let cache = data
-            .join("recall/index")
-            .join(sha256(state.root.as_os_str().as_encoded_bytes()));
-        if cache.starts_with(&state.root) {
-            return Err(Error::UnsafePath);
-        }
-        let mut index = self.indexes[usize::from(state.scope == Scope::Knowledge)]
-            .lock()
-            .map_err(|_| Error::Unavailable)?;
-        Ok(SearchResult {
-            hits: search::rank(
-                &mut index,
-                &cache,
-                bundle.concepts,
-                state.scope,
-                &bundle.edges,
-                self.semantic.clone(),
-                &search::Query {
-                    text: options.query,
-                    pieces,
-                    limit,
-                    type_: options.type_,
-                    tag: options.tag,
-                },
-            )?,
-            warnings: bundle.warnings,
+        self.projected(state, |generation, _| {
+            Ok(SearchResult {
+                hits: search::rank(
+                    self,
+                    state,
+                    generation,
+                    &search::Query {
+                        text: options.query,
+                        pieces,
+                        limit,
+                        type_: options.type_,
+                        tag: options.tag,
+                        automatic: delivered.is_some(),
+                        delivered: delivered.unwrap_or_default(),
+                    },
+                )?,
+                warnings: generation.warnings.clone(),
+            })
         })
     }
     pub async fn write(
@@ -687,9 +704,125 @@ impl Service {
             return Err(Error::TooLarge);
         }
         let now = self.now();
-        parse(id, content, now)?;
+        let proposal = parse(id, content, now)?;
+        if !matches!(
+            proposal.doc.yaml["x-ycoding-validation"],
+            yaml_rust2::Yaml::BadValue
+        ) {
+            return Err(Error::Rejected("validation-needs-authorized-submission"));
+        }
         create_root(&state.root)?;
         let _lock = lock(&state.root).await?;
+        self.commit_write(
+            state,
+            PendingWrite {
+                id,
+                content,
+                expected_digest,
+                allow_human_actor,
+                strict,
+                now,
+            },
+            None,
+        )
+    }
+
+    pub(crate) async fn submit_managed(
+        self: &std::sync::Arc<Self>,
+        state: State,
+        submission: boundary::Submission,
+        allowed: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        current: impl std::future::Future<Output = bool> + Send,
+    ) -> Result<WriteResult, Error> {
+        if submission.content.len() > state.limits.max_concept_bytes {
+            return Err(Error::TooLarge);
+        }
+        require_id(&submission.id)?;
+        let service = self.clone();
+        let prepared = crate::exec::try_spawn_blocking(move || {
+            if service.mutate(state.scope)? != state {
+                return Err(Error::StaleContent);
+            }
+            let proposal = parse(&submission.id, &submission.content, service.now())?;
+            let validation = boundary::Validation::prepare(&state, &proposal)?;
+            if let Some(validation) = &validation {
+                if submission.human || submission.expected.is_some() || !allowed(&validation.source)
+                {
+                    return Err(Error::Rejected("validation-not-authorized"));
+                }
+                validation.verify(&state)?;
+            }
+            Ok((state, submission, validation, allowed))
+        })
+        .map_err(|_| Error::Unavailable)?;
+        let (state, submission, validation, allowed) =
+            prepared.await.map_err(|_| Error::Unavailable)??;
+        if !current.await {
+            crate::observability::retrieval::Work::Cancelled.record(1);
+            return Err(Error::Rejected("validation-no-longer-current"));
+        }
+        let Some(validation) = validation else {
+            self.require_current(&state)?;
+            return self
+                .write_managed(
+                    state.scope,
+                    &submission.id,
+                    &submission.content,
+                    submission.expected.as_deref(),
+                    submission.human,
+                )
+                .await;
+        };
+        let service = self.clone();
+        let started = Instant::now();
+        crate::observability::retrieval::Work::Validation.record(1);
+        let job = crate::exec::try_spawn_blocking(move || {
+            let gate = || {
+                if started.elapsed() >= Duration::from_secs(10) || !allowed(&validation.source) {
+                    return Err(Error::Rejected("validation-no-longer-authorized"));
+                }
+                if service.mutate(state.scope)? != state {
+                    return Err(Error::StaleContent);
+                }
+                validation.verify(&state)?;
+                if !allowed(&validation.source) {
+                    return Err(Error::Rejected("validation-no-longer-authorized"));
+                }
+                Ok(())
+            };
+            gate()?;
+            create_root(&state.root)?;
+            let lock = collection_lock(&state.root)?;
+            lock.try_lock()
+                .map_err(|_| Error::Rejected("validation-writer-busy"))?;
+            let input = PendingWrite {
+                id: &submission.id,
+                content: &submission.content,
+                expected_digest: None,
+                allow_human_actor: false,
+                strict: true,
+                now: service.now(),
+            };
+            service.commit_write(state.clone(), input, Some((&validation, &gate)))
+        })
+        .map_err(|_| Error::Unavailable)?;
+        job.await.map_err(|_| Error::Unavailable)?
+    }
+    fn commit_write(
+        &self,
+        state: State,
+        write: PendingWrite<'_>,
+        validation: Option<ValidationGate<'_>>,
+    ) -> Result<WriteResult, Error> {
+        let PendingWrite {
+            id,
+            content,
+            expected_digest,
+            allow_human_actor,
+            strict,
+            now,
+        } = write;
+        self.require_current(&state)?;
         let target = state.root.join(format!("{id}.md"));
         let before = if safe_path(&state.root, &target)? {
             Some(read_content(&state, &target)?)
@@ -708,6 +841,19 @@ impl Service {
         {
             return Err(Error::StaleContent);
         }
+        if let Some((candidate, verify)) = validation
+            && let Some(existing) = candidate.resolve(&bundle.concepts)?
+        {
+            verify()?;
+            return Ok(WriteResult {
+                id: existing.summary.id.clone(),
+                digest: existing.summary.digest.clone(),
+                created: false,
+                warnings: Vec::new(),
+                diagnostics: Vec::new(),
+                duplicate_of: (existing.summary.id != id).then(|| existing.summary.id.clone()),
+            });
+        }
         let draft = lifecycle::prepare(
             id,
             content,
@@ -720,6 +866,9 @@ impl Service {
             },
         )?;
         if let Some(existing) = draft.duplicate_of {
+            if let Some((_, verify)) = validation {
+                verify()?;
+            }
             let digest = bundle
                 .concepts
                 .iter()
@@ -751,6 +900,9 @@ impl Service {
         }
         create_parents(&state.root, target.parent().ok_or(Error::UnsafePath)?)?;
         let unchanged = before.as_deref() == Some(content.as_str());
+        if let Some((_, verify)) = validation {
+            verify()?;
+        }
         if !unchanged {
             atomic(&state.root, &target, &content)?;
         }
@@ -1298,7 +1450,7 @@ fn create_parents(root: &Path, directory: &Path) -> Result<(), Error> {
     }
     Ok(())
 }
-async fn lock(root: &Path) -> Result<fs::File, Error> {
+fn collection_lock(root: &Path) -> Result<fs::File, Error> {
     create_parents(root, &root.join(".locks"))?;
     let target = root.join(".locks/collection.lock");
     safe_path(root, &target)?;
@@ -1309,7 +1461,10 @@ async fn lock(root: &Path) -> Result<fs::File, Error> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(target)?;
+    Ok(options.open(target)?)
+}
+async fn lock(root: &Path) -> Result<fs::File, Error> {
+    let file = collection_lock(root)?;
     let started = Instant::now();
     loop {
         match file.try_lock() {

@@ -15,8 +15,8 @@ pub fn reported(route_id: &str, provider_id: &str, usage: Option<&llm::Usage>) -
     let write = usage.and_then(|usage| usage.cache_write_input_tokens);
     Reported {
         mechanism: mechanism(route_id, provider_id, read.is_some() || write.is_some()),
-        read: read.is_some(),
-        write: write.is_some(),
+        read: super::usage::valid_counter(read),
+        write: super::usage::valid_counter(write),
     }
 }
 

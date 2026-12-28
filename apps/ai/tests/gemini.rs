@@ -431,9 +431,9 @@ fn finish_reasons_usage_absence_zero_and_replacement() {
         ),
         (
             r#"{"cachedContentTokenCount":0}"#,
+            None,
             Some(0.0),
-            Some(0.0),
-            Some(0.0),
+            None,
             None,
             None,
             None,

@@ -13,7 +13,7 @@ use compio::time::timeout;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::{Duration, Instant},
 };
 use ycoding_client::{Client, Error, Location, Scope};
@@ -111,11 +111,11 @@ enum ActiveClose {
 pub(crate) struct State {
     placed: bool,
     deleting: Option<String>,
-    deleting_in_flight: BTreeSet<String>,
+    confirmation: Option<Confirmation>,
+    changes: Changes,
     active_close: Option<ActiveClose>,
     archiving: Option<(String, String, u8)>,
     from_side: bool,
-    removing: BTreeSet<String>,
     renaming: Option<String>,
     search: Option<(String, Result<Vec<Value>, String>)>,
     search_serial: u64,
@@ -149,7 +149,245 @@ pub(crate) enum Op {
     Activity,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct Confirmation {
+    epoch: String,
+    location: Location,
+    target: Option<Place>,
+    project: Option<String>,
+}
+
+impl Confirmation {
+    fn for_row(app: &App, row: &Value) -> Self {
+        Self {
+            epoch: app.epoch.clone(),
+            location: app.location.clone(),
+            target: session_place(row),
+            project: field(row, "projectID").map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Active,
+    Archived,
+    Removed,
+    Deleted,
+}
+
+impl Op {
+    fn lifecycle(&self) -> Option<(&str, Lifecycle)> {
+        match self {
+            Self::Archive(id) => Some((id, Lifecycle::Archived)),
+            Self::RemoveWorkspace(id) => Some((id, Lifecycle::Removed)),
+            Self::Unarchive(id) => Some((id, Lifecycle::Active)),
+            Self::Delete(id) => Some((id, Lifecycle::Deleted)),
+            _ => None,
+        }
+    }
+}
+
+struct Pending {
+    op: Op,
+    command: String,
+    collecting: bool,
+    attempts: u8,
+    next: Instant,
+}
+
+#[derive(Default)]
+struct Changes {
+    pending: BTreeMap<String, Pending>,
+    applied: VecDeque<(String, Lifecycle)>,
+}
+
+impl Changes {
+    fn prior(&self, id: &str) -> Option<Lifecycle> {
+        self.applied
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, value)| *value)
+    }
+
+    fn state(&self, row: &Value) -> Lifecycle {
+        if let Some(id) = field(row, "id") {
+            if let Some(pending) = self.pending.get(id)
+                && let Some((_, desired)) = pending.op.lifecycle()
+                && desired != Lifecycle::Active
+            {
+                return desired;
+            }
+            if let Some(known) = self.prior(id) {
+                return known;
+            }
+        }
+        if is_removed(row) {
+            Lifecycle::Removed
+        } else if row["time"]["archived"].is_number() {
+            Lifecycle::Archived
+        } else {
+            Lifecycle::Active
+        }
+    }
+
+    fn settle(&mut self, id: &str, change: Lifecycle) {
+        if self.prior(id) == Some(Lifecycle::Deleted) {
+            return;
+        }
+        self.pending.remove(id);
+        self.applied.retain(|(key, _)| key != id);
+        if self.applied.len() >= 512 {
+            self.applied.pop_front();
+        }
+        self.applied.push_back((id.to_owned(), change));
+    }
+}
+
+fn submit(app: &mut App, op: Op) -> Next {
+    let Some((id, desired)) = op.lifecycle() else {
+        return Next::Op(op);
+    };
+    if !app.online || app.session_list_error.is_some() {
+        app.status("Not sent: the Session list is unavailable", true);
+        return Next::None;
+    }
+    if app.switcher.changes.pending.contains_key(id)
+        || app.switcher.changes.prior(id) == Some(Lifecycle::Deleted)
+    {
+        return Next::None;
+    }
+    if app.switcher.changes.pending.len() >= 64 {
+        app.status("Not sent: too many Session changes are pending", true);
+        return Next::None;
+    }
+    let Ok(command) = crate::session::new_id("remove") else {
+        app.status("Not sent: could not create a Session command ID", true);
+        return Next::None;
+    };
+    if desired != Lifecycle::Active {
+        begin_active_close(app, id);
+    }
+    app.switcher.changes.pending.insert(
+        id.to_owned(),
+        Pending {
+            op: op.clone(),
+            command,
+            collecting: true,
+            attempts: 0,
+            next: Instant::now(),
+        },
+    );
+    app.status(
+        match desired {
+            Lifecycle::Deleted => "Deleting Session…",
+            Lifecycle::Removed => "Removing Session from workspace…",
+            Lifecycle::Archived => "Archiving Session…",
+            Lifecycle::Active => "Restoring Session…",
+        },
+        false,
+    );
+    Next::Op(op)
+}
+
+pub(crate) fn manage_active(app: &mut App, op: Op) -> Next {
+    if !op.lifecycle().is_some_and(|(id, _)| {
+        app.id.as_deref() == Some(id) && field(app.session_info(), "id") == Some(id)
+    }) {
+        app.status("Session changed; nothing was sent", true);
+        return Next::None;
+    }
+    submit(app, op)
+}
+
+pub(crate) fn command(app: &App, op: &Op) -> Option<String> {
+    let (id, _) = op.lifecycle()?;
+    let pending = app.switcher.changes.pending.get(id)?;
+    (pending.op == *op).then(|| pending.command.clone())
+}
+
+pub(crate) fn reconcile_at(app: &App) -> Option<Instant> {
+    app.switcher
+        .changes
+        .pending
+        .values()
+        .filter(|p| !p.collecting && p.attempts < 5)
+        .map(|p| p.next)
+        .min()
+}
+
+pub(crate) fn take_reconcile(app: &mut App, now: Instant) -> Option<(Op, String)> {
+    let pending = app
+        .switcher
+        .changes
+        .pending
+        .values_mut()
+        .find(|p| !p.collecting && p.attempts < 5 && now >= p.next)?;
+    pending.collecting = true;
+    pending.attempts += 1;
+    Some((pending.op.clone(), pending.command.clone()))
+}
+
+pub(crate) fn retired(app: &App, id: &str) -> bool {
+    matches!(
+        app.switcher.changes.prior(id),
+        Some(Lifecycle::Removed | Lifecycle::Deleted)
+    )
+}
+
+pub(crate) fn deleted(app: &App, id: &str) -> bool {
+    app.switcher.changes.prior(id) == Some(Lifecycle::Deleted)
+}
+
+fn commit(app: &mut App, id: &str, change: Lifecycle) {
+    if deleted(app, id) {
+        return;
+    }
+    app.switcher.changes.settle(id, change);
+    let remove = |rows: &mut Vec<Value>| {
+        rows.retain(|row| field(row, "id") != Some(id) && field(row, "parentID") != Some(id))
+    };
+    if change == Lifecycle::Deleted {
+        remove(&mut app.list);
+        remove(&mut app.switcher.pinned);
+        remove(&mut app.switcher.roots);
+        if let Some((_, Ok(rows))) = &mut app.switcher.search {
+            remove(rows);
+        }
+        app.switcher.waiting.remove(id);
+        app.switcher.running.remove(id);
+        app.switcher.live_running.remove(id);
+        app.forget_deleted(id);
+    } else if change == Lifecycle::Active {
+        for row in app
+            .list
+            .iter_mut()
+            .chain(&mut app.switcher.pinned)
+            .chain(&mut app.switcher.roots)
+            .chain(
+                app.switcher
+                    .search
+                    .iter_mut()
+                    .filter_map(|(_, result)| result.as_mut().ok())
+                    .flatten(),
+            )
+        {
+            if field(row, "id") == Some(id)
+                && let Some(time) = row["time"].as_object_mut()
+            {
+                time.remove("archived");
+                time.remove("removed");
+            }
+        }
+        if active_close_matches(app, id) {
+            clear_active_close(app);
+        }
+    }
+}
+
 pub(crate) enum Outcome {
+    Settled(Op, String, Result<(), String>),
+    Unconfirmed(Op, String),
     Changed(Op, Result<(), String>),
     Searched {
         query: String,
@@ -205,7 +443,7 @@ pub(crate) fn open(app: &mut App) {
     }
     app.switcher = State {
         search_serial: app.switcher.search_serial,
-        removing: std::mem::take(&mut app.switcher.removing),
+        changes: std::mem::take(&mut app.switcher.changes),
         active_close: app.switcher.active_close.take(),
         running,
         live_running,
@@ -220,8 +458,13 @@ pub(crate) fn open(app: &mut App) {
 pub(crate) fn disconnected(app: &mut App) {
     app.switcher.cancel_search();
     app.switcher.activity_changes = None;
-    app.switcher.deleting_in_flight.clear();
-    app.switcher.removing.clear();
+    app.switcher.deleting = None;
+    app.switcher.confirmation = None;
+    for pending in app.switcher.changes.pending.values_mut() {
+        pending.collecting = false;
+        pending.attempts = 0;
+        pending.next = Instant::now();
+    }
     app.switcher.live_running.clear();
     app.switcher.running.clear();
     app.switcher.waiting.clear();
@@ -236,6 +479,7 @@ pub(crate) fn known_roots(app: &App) -> Vec<Value> {
         .chain(&app.switcher.roots)
     {
         if field(session, "id").is_some()
+            && app.switcher.changes.state(session) == Lifecycle::Active
             && session["parentID"].is_null()
             && !roots.iter().any(|item: &Value| item["id"] == session["id"])
         {
@@ -252,10 +496,22 @@ pub(crate) fn observe(app: &mut App, event: &Value) -> bool {
     let session_id = field(data, "sessionID");
     let target = root_id.or(session_id);
     let is_child = root_id.is_some() && session_id.is_some() && root_id != session_id;
-    if matches!(kind, "session.unarchived" | "session.deleted")
-        && let Some(id) = session_id
-    {
-        app.switcher.removing.remove(id);
+    if field(event, "sourceEpoch").is_some_and(|epoch| epoch != app.epoch) {
+        return false;
+    }
+    if let Some(id) = session_id {
+        match kind {
+            "session.unarchived" => commit(app, id, Lifecycle::Active),
+            "session.deleted" => commit(app, id, Lifecycle::Deleted),
+            "session.archived" if data["removed"] == true => commit(app, id, Lifecycle::Removed),
+            "session.archived" if !app.switcher.changes.pending.contains_key(id) => {
+                app.switcher
+                    .changes
+                    .applied
+                    .retain(|(key, value)| key != id || *value == Lifecycle::Deleted);
+            }
+            _ => {}
+        }
     }
     enum Change {
         Started,
@@ -347,7 +603,13 @@ pub(crate) fn observe(app: &mut App, event: &Value) -> bool {
 
 pub(crate) fn reload(app: &mut App, items: Vec<Value>) {
     let kept = selected(app);
-    app.list = items;
+    app.list = items
+        .into_iter()
+        .filter(|row| {
+            field(row, "id").is_none_or(|id| !deleted(app, id))
+                && field(row, "parentID").is_none_or(|id| !deleted(app, id))
+        })
+        .collect();
     if let Some(id) = kept {
         place(app, |option| option == id.as_str());
         return;
@@ -395,11 +657,10 @@ pub(crate) fn options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
             let updated = relative(session["time"]["updated"].as_u64().unwrap_or(now), now);
             let id = field(session, "id");
             let deleting = id.is_some() && app.switcher.deleting.as_deref() == id;
-            let deleting_in_flight =
-                id.is_some_and(|id| app.switcher.deleting_in_flight.contains(id));
+            let pending = id.is_some_and(|id| app.switcher.changes.pending.contains_key(id));
             SelectOption {
-                title: if deleting_in_flight {
-                    "Deleting…".to_owned()
+                title: if pending {
+                    "Change pending…".to_owned()
                 } else if deleting {
                     format!("Press {} again to confirm", shortcut(app, "session_delete"))
                 } else {
@@ -479,30 +740,22 @@ pub(crate) fn sessions<'a>(app: &'a App, filter: &str) -> Vec<(&'a Value, &'stat
 
 pub(crate) fn side_sessions(app: &App) -> Vec<(&Value, &'static str)> {
     grouped(app, "", 0)
-        .into_iter()
-        .filter(|(session, _)| {
-            session["time"]["archived"].is_null()
-                && !is_removed(session)
-                && field(session, "id").is_some_and(|id| !app.switcher.removing.contains(id))
-        })
-        .collect()
 }
 
 pub(crate) fn remove_from_side(app: &mut App, id: String) {
-    if !app.can_write() || app.session_list_error.is_some() {
-        app.status(
-            "Wait for the Session list to sync before removing a Session",
-            true,
-        );
+    if !app.online || app.session_list_error.is_some() {
+        app.status("Not sent: the Session list is unavailable", true);
         return;
     }
-    let Some(name) = side_sessions(app)
+    let Some((name, confirmation)) = side_sessions(app)
         .into_iter()
         .find(|(s, _)| field(s, "id") == Some(id.as_str()))
-        .map(|(s, _)| terminal::safe(title(s)))
+        .map(|(s, _)| (terminal::safe(title(s)), Confirmation::for_row(app, s)))
     else {
+        app.status("Session list changed; nothing was removed", true);
         return;
     };
+    app.switcher.confirmation = Some(confirmation);
     app.modal = Modal::Sessions(Select::default());
     app.switcher.from_side = true;
     app.switcher.archiving = Some((id, name, 2));
@@ -536,7 +789,10 @@ fn grouped<'a>(app: &'a App, filter: &str, tab: u8) -> Vec<(&'a Value, &'static 
     let mut pinned = known
         .iter()
         .copied()
-        .filter(|session| session["time"]["pinned"].is_number())
+        .filter(|session| {
+            session["time"]["pinned"].is_number()
+                && app.switcher.changes.state(session) == Lifecycle::Active
+        })
         .collect::<Vec<_>>();
     pinned.sort_by(|a, b| {
         let at = |session: &Value| session["time"]["pinned"].as_f64().unwrap_or_default();
@@ -547,7 +803,10 @@ fn grouped<'a>(app: &'a App, filter: &str, tab: u8) -> Vec<(&'a Value, &'static 
     let mut active = known
         .iter()
         .copied()
-        .filter(|session| !session["time"]["pinned"].is_number())
+        .filter(|session| {
+            !session["time"]["pinned"].is_number()
+                && app.switcher.changes.state(session) == Lifecycle::Active
+        })
         .collect::<Vec<_>>();
     active.sort_by_key(|session| std::cmp::Reverse(session["time"]["updated"].as_u64()));
     let waiting = active
@@ -567,17 +826,17 @@ fn grouped<'a>(app: &'a App, filter: &str, tab: u8) -> Vec<(&'a Value, &'static 
     let recent = pool
         .iter()
         .copied()
-        .filter(|session| session["time"]["archived"].is_null() && !is_removed(session))
+        .filter(|session| app.switcher.changes.state(session) == Lifecycle::Active)
         .collect::<Vec<_>>();
     let archived = pool
         .iter()
         .copied()
-        .filter(|session| session["time"]["archived"].is_number() && !is_removed(session))
+        .filter(|session| app.switcher.changes.state(session) == Lifecycle::Archived)
         .collect::<Vec<_>>();
     let removed = pool
         .iter()
         .copied()
-        .filter(|session| is_removed(session))
+        .filter(|session| app.switcher.changes.state(session) == Lifecycle::Removed)
         .collect::<Vec<_>>();
     let mut shown = BTreeSet::new();
     [
@@ -778,28 +1037,32 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         )
     });
     match (action, target, id) {
-        (Some("session_archive"), Some(session), Some(id))
-            if app.switcher.removing.contains(&id) && !is_removed(&session) =>
+        (Some("session_archive" | "session_delete"), _, Some(id))
+            if app.switcher.changes.pending.contains_key(&id) =>
         {
             Next::None
         }
-        (Some("session_delete"), Some(_), Some(id)) => {
-            if app.switcher.deleting_in_flight.contains(&id) {
-                return Next::None;
+        (Some("session_delete"), Some(session), Some(id)) => {
+            let scope = Confirmation::for_row(app, &session);
+            if let Some(original) = deleting {
+                if original != id || app.switcher.confirmation.take() != Some(scope) {
+                    app.status("Session changed; nothing was deleted", true);
+                    return Next::None;
+                }
+                return submit(app, Op::Delete(id));
             }
-            if deleting.as_ref() == Some(&id) {
-                app.switcher.deleting_in_flight.insert(id.clone());
-                begin_active_close(app, &id);
-                app.status("Deleting Session…", false);
-                return Next::Op(Op::Delete(id));
-            }
+            app.switcher.confirmation = Some(scope);
             app.switcher.deleting = Some(id);
             Next::None
         }
         (Some("session_archive"), Some(session), Some(id)) => {
-            if session["time"]["archived"].is_number() || is_removed(&session) {
-                return Next::Op(Op::Unarchive(id));
+            if matches!(
+                app.switcher.changes.state(&session),
+                Lifecycle::Archived | Lifecycle::Removed
+            ) {
+                return submit(app, Op::Unarchive(id));
             }
+            app.switcher.confirmation = Some(Confirmation::for_row(app, &session));
             app.switcher.archiving = Some((id, title(&session).to_owned(), 1));
             Next::None
         }
@@ -846,52 +1109,58 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     }
 }
 
-fn confirm(app: &mut App, key: Key) -> Next {
-    if app.switcher.from_side && matches!(key, Key::Escape | Key::Enter) {
-        app.switcher.from_side = false;
-        app.modal = Modal::None;
-        if key == Key::Enter
-            && (!app.can_write()
-                || app.session_list_error.is_some()
-                || !app.switcher.archiving.as_ref().is_some_and(|(id, _, _)| {
-                    side_sessions(app)
-                        .iter()
-                        .any(|(s, _)| field(s, "id") == Some(id.as_str()))
-                }))
-        {
-            app.switcher.archiving = None;
-            app.status("Session list changed; nothing was removed", true);
-            return Next::None;
-        }
-        if key == Key::Enter
-            && let Some((id, _, 2)) = &app.switcher.archiving
-        {
-            app.switcher.removing.insert(id.clone());
-        }
+pub(crate) fn cancel_confirmation(app: &mut App) -> bool {
+    if !matches!(app.modal, Modal::Sessions(_)) || app.switcher.archiving.is_none() {
+        return false;
     }
-    let Some((id, _, choice)) = app.switcher.archiving.as_mut() else {
+    confirm(app, Key::Escape);
+    true
+}
+
+fn confirm(app: &mut App, key: Key) -> Next {
+    let Some((_, _, choice)) = app.switcher.archiving.as_mut() else {
         return Next::None;
     };
     match key {
         Key::Left | Key::Up | Key::BackTab => *choice = choice.saturating_sub(1),
         Key::Right | Key::Down | Key::Tab => *choice = (*choice + 1).min(2),
-        Key::Escape => app.switcher.archiving = None,
-        Key::Enter => {
-            let op = match *choice {
-                1 => {
-                    let target = id.clone();
-                    begin_active_close(app, &target);
-                    Some(Op::Archive(target))
-                }
-                2 => {
-                    let target = id.clone();
-                    begin_active_close(app, &target);
-                    Some(Op::RemoveWorkspace(target))
-                }
-                _ => None,
+        Key::Escape | Key::Enter => {
+            let Some((id, _, choice)) = app.switcher.archiving.take() else {
+                return Next::None;
             };
-            app.switcher.archiving = None;
-            return op.map_or(Next::None, Next::Op);
+            let prior = app.switcher.confirmation.take();
+            let side = std::mem::take(&mut app.switcher.from_side);
+            let filter = match &app.modal {
+                Modal::Sessions(select) if !side => select.filter.text(),
+                _ => String::new(),
+            };
+            if side {
+                app.modal = Modal::None;
+            }
+            if key == Key::Escape || choice == 0 {
+                return Next::None;
+            }
+            let candidates = if side {
+                side_sessions(app)
+            } else {
+                sessions(app, &filter)
+            };
+            if !candidates.into_iter().any(|(row, _)| {
+                field(row, "id") == Some(id.as_str())
+                    && app.switcher.changes.state(row) == Lifecycle::Active
+                    && prior.as_ref() == Some(&Confirmation::for_row(app, row))
+            }) {
+                app.status("Session list changed; nothing was removed", true);
+                return Next::None;
+            }
+            return submit(
+                app,
+                if choice == 1 {
+                    Op::Archive(id)
+                } else {
+                    Op::RemoveWorkspace(id)
+                },
+            );
         }
         _ => {}
     }
@@ -997,6 +1266,15 @@ pub(crate) async fn perform(
     op: Op,
     known: Vec<Value>,
 ) -> Outcome {
+    if op.lifecycle().is_some() {
+        return match crate::session::new_id("remove") {
+            Ok(command) => match perform_change(client, op, command, false).await {
+                Outcome::Settled(op, _, result) => Outcome::Changed(op, result),
+                other => other,
+            },
+            Err(error) => Outcome::Changed(op, Err(error.to_string())),
+        };
+    }
     let change = |operation: &'static str, id: &str, payload: Option<Value>| {
         let mut request = json!({"params":{"sessionID":id}});
         if let Some(payload) = payload {
@@ -1012,14 +1290,11 @@ pub(crate) async fn perform(
         }
     };
     let result = match &op {
-        Op::Archive(id) => change("session.archive", id, None).await,
-        Op::RemoveWorkspace(id) => {
-            change("session.archive", id, Some(json!({"removed": true}))).await
+        Op::Archive(_) | Op::RemoveWorkspace(_) | Op::Unarchive(_) | Op::Delete(_) => {
+            unreachable!()
         }
-        Op::Unarchive(id) => change("session.unarchive", id, None).await,
         Op::Pin(id) => change("session.pin", id, None).await,
         Op::Unpin(id) => change("session.unpin", id, None).await,
-        Op::Delete(id) => remove(client, id, CHANGE_TIMEOUT).await,
         Op::Rename(id, title) => change("session.rename", id, Some(json!({"title":title}))).await,
         Op::Search { query, serial } => {
             let found = crate::session::sessions(client, location, Some(query)).await;
@@ -1034,36 +1309,93 @@ pub(crate) async fn perform(
     Outcome::Changed(op, result)
 }
 
-async fn remove(client: &Client, id: &str, deadline: Duration) -> Result<(), String> {
-    let request = || wire::encode(json!({"params":{"sessionID":id}}));
-    let removal = timeout(
+enum Delivery {
+    Confirmed,
+    Rejected(String),
+    Unconfirmed,
+}
+
+async fn send_change(client: &Client, op: &Op, command: &str, deadline: Duration) -> Delivery {
+    let Some((id, desired)) = op.lifecycle() else {
+        unreachable!()
+    };
+    let mut request = json!({"params":{"sessionID":id}});
+    let operation = match desired {
+        Lifecycle::Deleted => {
+            request["params"]["commandID"] = json!(command);
+            "session.remove"
+        }
+        Lifecycle::Removed => {
+            request["payload"] = json!({"removed":true});
+            "session.archive"
+        }
+        Lifecycle::Archived => "session.archive",
+        Lifecycle::Active => "session.unarchive",
+    };
+    match timeout(
         deadline,
-        client.call("session.remove", Scope::Session(id.into()), request()),
+        client.call(operation, Scope::Session(id.into()), wire::encode(request)),
     )
-    .await;
-    match removal {
-        Ok(Ok(_)) => return Ok(()),
-        Ok(Err(Error::Unknown)) | Err(_) => {}
-        Ok(Err(error)) => return Err(failure(error)),
+    .await
+    {
+        Ok(Ok(_)) => Delivery::Confirmed,
+        Ok(Err(Error::Unknown)) | Err(_) => check_change(client, id, desired).await,
+        Ok(Err(error)) => Delivery::Rejected(failure(error)),
     }
-    let read = timeout(
-        wire::READ_TIMEOUT,
-        client.call("session.get", Scope::Session(id.into()), request()),
+}
+
+async fn check_change(client: &Client, id: &str, desired: Lifecycle) -> Delivery {
+    let result = wire::read(
+        client,
+        "session.get",
+        Scope::Session(id.to_owned()),
+        json!({"params":{"sessionID":id}}),
     )
     .await;
-    match read {
-        Ok(Err(Error::Server { type_name, .. }))
-            if type_name == "ycoding.v5.SessionNotFoundError" =>
+    match result {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && desired == Lifecycle::Deleted =>
         {
-            Ok(())
+            Delivery::Confirmed
         }
-        Ok(Ok(_)) => {
-            Err("session.remove did not finish in time; the Session was not deleted".into())
+        Ok(value)
+            if field(&value["data"], "id") == Some(id)
+                && Changes::default().state(&value["data"]) == desired =>
+        {
+            Delivery::Confirmed
         }
-        _ => Err(
-            "session.remove may not have completed; check the Session list before repeating it"
-                .into(),
-        ),
+        _ => Delivery::Unconfirmed,
+    }
+}
+
+pub(crate) async fn perform_change(
+    client: &Client,
+    op: Op,
+    command: String,
+    read_only: bool,
+) -> Outcome {
+    let result = if read_only {
+        let Some((id, desired)) = op.lifecycle() else {
+            unreachable!()
+        };
+        check_change(client, id, desired).await
+    } else {
+        send_change(client, &op, &command, CHANGE_TIMEOUT).await
+    };
+    match result {
+        Delivery::Confirmed => Outcome::Settled(op, command, Ok(())),
+        Delivery::Rejected(error) => Outcome::Settled(op, command, Err(error)),
+        Delivery::Unconfirmed => Outcome::Unconfirmed(op, command),
+    }
+}
+
+#[cfg(test)]
+async fn remove(client: &Client, id: &str, deadline: Duration) -> Result<(), String> {
+    let command = crate::session::new_id("remove").map_err(|error| error.to_string())?;
+    match send_change(client, &Op::Delete(id.into()), &command, deadline).await {
+        Delivery::Confirmed => Ok(()),
+        Delivery::Rejected(error) => Err(error),
+        Delivery::Unconfirmed => Err("Deletion unconfirmed".into()),
     }
 }
 
@@ -1268,7 +1600,36 @@ where
 }
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
+    let outcome = match outcome {
+        Outcome::Settled(op, token, result) => {
+            if command(app, &op).as_deref() != Some(token.as_str()) {
+                return false;
+            }
+            Outcome::Changed(op, result)
+        }
+        Outcome::Unconfirmed(op, token) => {
+            if let Some((id, _)) = op.lifecycle()
+                && let Some(pending) = app.switcher.changes.pending.get_mut(id)
+                && pending.command == token
+            {
+                pending.collecting = false;
+                pending.next =
+                    Instant::now() + Duration::from_millis(500u64 << pending.attempts.min(5));
+                if pending.attempts == 0 {
+                    app.status("Session change unconfirmed · checking the runtime", false);
+                } else if pending.attempts == 5 {
+                    app.status(
+                        "Session change unconfirmed · waiting for a runtime update",
+                        true,
+                    );
+                }
+            }
+            return false;
+        }
+        other => other,
+    };
     match outcome {
+        Outcome::Settled(..) | Outcome::Unconfirmed(..) => unreachable!(),
         Outcome::Searched {
             query,
             serial,
@@ -1332,57 +1693,44 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
             true
         }
         Outcome::Changed(op, Ok(())) => {
-            match &op {
-                Op::Archive(id) | Op::RemoveWorkspace(id) => {
-                    if app.switcher.removing.contains(id) {
-                        app.list.retain(|s| field(s, "id") != Some(id.as_str()));
-                        app.switcher
-                            .pinned
-                            .retain(|s| field(s, "id") != Some(id.as_str()));
-                        app.switcher
-                            .roots
-                            .retain(|s| field(s, "id") != Some(id.as_str()));
-                        app.status(
-                            "Session removed · restore in Session library › Removed",
-                            false,
-                        );
-                    }
+            if let Some((id, desired)) = op.lifecycle() {
+                if !app.switcher.changes.pending.contains_key(id)
+                    && matches!(desired, Lifecycle::Removed | Lifecycle::Archived)
+                    && app.switcher.changes.prior(id) == Some(Lifecycle::Active)
+                    && !active_close_matches(app, id)
+                {
+                    return false;
+                }
+                commit(app, id, desired);
+                if desired != Lifecycle::Active {
                     ack_active_close(app, id);
                 }
-                Op::Unarchive(id) => {
-                    app.switcher.removing.remove(id);
-                    if active_close_matches(app, id) {
-                        clear_active_close(app);
-                    }
-                }
-                Op::Delete(id) => {
-                    ack_active_close(app, id);
-                    app.switcher.deleting_in_flight.remove(id);
-                    if app.switcher.deleting.as_deref() == Some(id.as_str()) {
-                        app.switcher.deleting = None;
-                    }
-                    app.list
-                        .retain(|item| field(item, "id") != Some(id.as_str()));
-                    app.switcher
-                        .pinned
-                        .retain(|item| field(item, "id") != Some(id.as_str()));
-                    app.switcher
-                        .roots
-                        .retain(|item| field(item, "id") != Some(id.as_str()));
-                    app.status("Session deleted", false);
-                }
-                _ => {}
+                app.status(
+                    match desired {
+                        Lifecycle::Active => "Session restored",
+                        Lifecycle::Archived => {
+                            "Session archived · restore in Session library › Archived"
+                        }
+                        Lifecycle::Removed => {
+                            "Session removed · restore in Session library › Removed"
+                        }
+                        Lifecycle::Deleted => "Session deleted",
+                    },
+                    false,
+                );
             }
             true
         }
         Outcome::Changed(op, Err(error)) => {
+            if let Some((id, _)) = op.lifecycle() {
+                app.switcher.changes.pending.remove(id);
+            }
             let action = match op {
                 Op::Archive(id) => {
                     fail_active_close(app, &id);
                     "archive session"
                 }
                 Op::RemoveWorkspace(id) => {
-                    app.switcher.removing.remove(&id);
                     fail_active_close(app, &id);
                     "remove session from workspace"
                 }
@@ -1390,7 +1738,6 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
                 Op::Pin(_) | Op::Unpin(_) => "update pin",
                 Op::Delete(id) => {
                     fail_active_close(app, &id);
-                    app.switcher.deleting_in_flight.remove(&id);
                     if app.switcher.deleting.as_deref() == Some(id.as_str()) {
                         app.switcher.deleting = None;
                     }
@@ -1554,10 +1901,7 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
     };
     for (option, (session, _)) in options.iter_mut().zip(sessions(app, &select.filter.text())) {
         let id = field(session, "id");
-        if id.is_none_or(|id| {
-            app.switcher.deleting.as_deref() != Some(id)
-                && !app.switcher.deleting_in_flight.contains(id)
-        }) {
+        if id.is_none_or(|id| app.switcher.deleting.as_deref() != Some(id)) {
             name_machine(option, &machine, list_size);
         }
     }
@@ -1812,9 +2156,7 @@ fn decorate(
                 });
             }
         }
-        if app.switcher.deleting.as_deref() == Some(id)
-            || app.switcher.deleting_in_flight.contains(id)
-        {
+        if app.switcher.deleting.as_deref() == Some(id) {
             paint(target, width, |column, cell| {
                 cell.0.background_color = Some(SELECTED);
                 if column == 1 {
@@ -2115,12 +2457,12 @@ mod tests {
                     .await;
                 (remove, read)
             });
+        assert_eq!(remove_call.0, "session.remove");
+        let command = remove_call.1["params"]["commandID"].as_str().unwrap();
+        assert!((1..=128).contains(&command.encode_utf16().count()));
         assert_eq!(
-            remove_call,
-            (
-                "session.remove".to_owned(),
-                json!({"params":{"sessionID":"ses_gone"}})
-            )
+            remove_call.1,
+            json!({"params":{"sessionID":"ses_gone","commandID":command}})
         );
         assert_eq!(
             read_call,
@@ -2152,10 +2494,9 @@ mod tests {
         );
         assert_eq!(remove_call.0, "session.remove");
         assert_eq!(read_call.0, "session.get");
-        assert_eq!(
-            kept,
-            Err("session.remove did not finish in time; the Session was not deleted".to_owned())
-        );
+        let pending = kept.unwrap_err();
+        assert!(pending.contains("unconfirmed"), "{pending}");
+        assert!(!pending.contains("was not deleted"), "{pending}");
         let _ = client.shutdown().await;
     }
 
@@ -2881,6 +3222,49 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_pending_delete_survives_reopening_and_hides_all_stale_copies() {
+        let mut app = crate::browse::sample();
+        let row = json!({"id":"ses_named","title":"Named","time":{"updated":1,"pinned":2}});
+        app.list = vec![row.clone()];
+        app.switcher.pinned = vec![row.clone()];
+        open(&mut app);
+        let size = (100, 30);
+        assert!(matches!(key(&mut app, Key::Ctrl('d'), size), Next::None));
+        assert!(
+            matches!(key(&mut app, Key::Ctrl('d'), size), Next::Op(Op::Delete(id)) if id=="ses_named")
+        );
+        open(&mut app);
+        assert!(side_sessions(&app).is_empty());
+        apply(
+            &mut app,
+            Outcome::Changed(Op::Delete("ses_named".into()), Ok(())),
+        );
+        reload(&mut app, vec![row.clone()]);
+        app.switcher.search = Some(("Named".into(), Ok(vec![row])));
+        assert!(sessions(&app, "Named").is_empty());
+        assert!(side_sessions(&app).is_empty());
+    }
+
+    #[test]
+    fn lifecycle_pinned_removal_is_restore_only_and_newer_restore_wins() {
+        let mut app = crate::browse::sample();
+        let row = json!({"id":"ses_named","title":"Named","time":{"updated":1,"pinned":2,"archived":3,"removed":3}});
+        reload(&mut app, vec![row]);
+        assert!(grouped(&app, "", 0).is_empty());
+        assert!(grouped(&app, "", 1).is_empty());
+        assert_eq!(grouped(&app, "", 2).len(), 1);
+        observe(
+            &mut app,
+            &json!({"type":"session.unarchived","data":{"sessionID":"ses_named"}}),
+        );
+        apply(
+            &mut app,
+            Outcome::Changed(Op::RemoveWorkspace("ses_named".into()), Ok(())),
+        );
+        assert_eq!(side_sessions(&app).len(), 1);
+    }
+
+    #[test]
     fn confirming_delete_deduplicates_in_flight_and_removes_session_immediately() {
         let mut app = crate::browse::sample();
         app.list = vec![
@@ -2967,6 +3351,14 @@ mod tests {
             key(&mut app, Key::Enter, size),
             Next::Op(Op::RemoveWorkspace(ref id)) if id == "ses_active"
         ));
+        assert!(sessions(&app, "").is_empty());
+        apply(
+            &mut app,
+            Outcome::Changed(
+                Op::RemoveWorkspace("ses_active".into()),
+                Err("store refused".into()),
+            ),
+        );
         assert!(matches!(key(&mut app, Key::Ctrl('a'), size), Next::None));
         assert!(matches!(key(&mut app, Key::BackTab, size), Next::None));
         assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
@@ -3096,12 +3488,12 @@ mod tests {
         .await
         .expect("delete timed out");
         assert!(matches!(deleted, Outcome::Changed(Op::Delete(_), Ok(()))));
+        assert_eq!(delete_call.0, "session.remove");
+        let command = delete_call.1["params"]["commandID"].as_str().unwrap();
+        assert!((1..=128).contains(&command.encode_utf16().count()));
         assert_eq!(
-            delete_call,
-            (
-                "session.remove".to_owned(),
-                json!({"params": {"sessionID": "ses_del"}})
-            )
+            delete_call.1,
+            json!({"params":{"sessionID":"ses_del","commandID":command}})
         );
     }
 }

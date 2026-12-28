@@ -275,6 +275,7 @@ export type RemoteStoreState = {
   readonly inventoryRevision?: number
   readonly sessionCreation?: SessionCreation
   readonly activeSessionID?: string
+  readonly closedSessionID?: string
   readonly view?: SessionView
   readonly live?: SessionLive
   readonly interaction?: InteractionView
@@ -367,6 +368,7 @@ export type RemoteStore = {
   readonly connect: (deviceID: string) => void
   readonly disconnect: () => void
   readonly selectSession: (sessionID: string) => Promise<void>
+  readonly leaveRemovedSession: (sessionID: string) => void
   readonly watchInteraction: (enabled: boolean) => void
   readonly revealInteraction: (revealed: boolean) => void
   readonly refreshInteraction: () => void
@@ -720,7 +722,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const sealedPartsLimit = 1024
   const unloadedLimit = 512
   const deletedSessionLimit = 512
-  const deletedSessionIDs = new WeakMap<RemoteTransport, Set<string>>()
+  const deletedSessionIDs = new Set<string>()
+  const removing = new Map<string, ReadonlySet<string>>()
+  const archiveIntents = new Map<string, { readonly archived: boolean; readonly removed: boolean }>()
+  const uncertainArchive = new Map<string, symbol>()
   const notificationTitles = new Map<string, string>()
   const activeNoticeTitleReads = new Map<string, AbortController>()
   const noticeTitleQueue = new Map<string, { readonly until: number; readonly delay: number }>()
@@ -736,19 +741,22 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const recordDeletedSession = (owner: RemoteTransport | undefined, sessionID: string) => {
-    if (!owner) return
-    let deleted = deletedSessionIDs.get(owner)
-    if (!deleted) {
-      deleted = new Set<string>()
-      deletedSessionIDs.set(owner, deleted)
-    }
-    deleted.delete(sessionID)
-    deleted.add(sessionID)
-    capSet(deleted, deletedSessionLimit)
+    if (!owner || owner !== transport) return
+    deletedSessionIDs.delete(sessionID)
+    deletedSessionIDs.add(sessionID)
+    capSet(deletedSessionIDs, deletedSessionLimit)
+    archiveIntents.delete(sessionID)
+    uncertainArchive.delete(sessionID)
   }
 
   const isDeletedSession = (owner: RemoteTransport | undefined, sessionID: string) =>
-    owner !== undefined && deletedSessionIDs.get(owner)?.has(sessionID) === true
+    owner !== undefined && owner === transport && deletedSessionIDs.has(sessionID)
+
+  const removingSession = (id: string) => {
+    for (const family of removing.values()) if (family.has(id)) return true
+    return false
+  }
+  const hiddenSession = (id: string) => deletedSessionIDs.has(id) || removingSession(id)
 
   const recordConfirmedModelSwitch = (
     current: Readonly<Record<string, { readonly revision: number; readonly model: ModelRefView }>> | undefined,
@@ -933,6 +941,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     openRootReconcile = undefined
   }
   const recordSessionArchiveEdit = (sessionID: string, archived: boolean, removed?: boolean, removedAt?: number) => {
+    const pending = archiveIntents.get(sessionID)
+    if (pending && (pending.archived !== archived || !pending.removed || removed === true)) archiveIntents.delete(sessionID)
+    if (!archived || removed !== undefined) uncertainArchive.delete(sessionID)
     if (activeListArchiveEpochs.size > 0) {
       const previous = sessionArchiveEdits.get(sessionID)
       sessionArchiveEpoch += 1
@@ -940,7 +951,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         epoch: sessionArchiveEpoch,
         archived,
         removed: archived ? (removed === true || previous?.removed === true) : false,
-      removedAt: archived ? (removedAt ?? previous?.removedAt) : undefined,
+        removedAt: archived ? (removedAt ?? previous?.removedAt) : undefined,
       })
     }
     if (openRootReconcile?.sessionID === sessionID) cancelOpenRootReconcile()
@@ -1294,6 +1305,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const owner = transport
       if (!inScope(scope) || owner === undefined || container.state.transport.kind !== "open" || container.state.connection.kind === "offline")
         return { status: "unavailable", reason: "not-connected" }
+      if (operation === "session.remove" && request?.sessionID !== undefined && typeof request.input?.commandID === "string")
+        return deleteOutcome(request.sessionID, request.input.commandID)
       return owner.request(operation, request)
     },
     recoveries: () => recoveries,
@@ -1353,6 +1366,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   /** Publishes the patch with the next generation, then discards the read resources of the connection it ends. */
   const endScope = (patch: Partial<RemoteStoreState>) => {
     const ended = currentScope()
+    const switching = patch.activeDeviceID !== ended?.deviceID
+    if (switching) {
+      deletedSessionIDs.clear()
+      uncertainArchive.clear()
+      removing.clear()
+      archiveIntents.clear()
+    }
     sends.forEach((progress) => {
       if (progress.deviceID === ended?.deviceID) {
         progress.cancelRetry?.()
@@ -1360,8 +1380,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         if (progress.files?.some((file) => file.uri.startsWith("data:"))) progress.uploadsReady = false
       }
     })
-    const mutations = (patch.mutations ?? container.state.mutations).filter((mutation) => !sends.has(mutation.id) || sends.get(mutation.id)?.deviceID === patch.activeDeviceID)
-    setState({ ...patch, generation: container.state.generation + 1,
+    const mutations = (patch.mutations ?? container.state.mutations).filter((mutation) =>
+      !(switching && mutation.kind === "remove") && (!sends.has(mutation.id) || sends.get(mutation.id)?.deviceID === patch.activeDeviceID))
+    setState({ ...patch, ...(switching ? { closedSessionID: undefined } : {}), generation: container.state.generation + 1,
       mutations: [...mutations, ...[...sends.values()].filter((progress) => progress.deviceID === patch.activeDeviceID && !mutations.some((mutation) => mutation.id === progress.mutation.id)).map((progress) => progress.mutation)],
       mutationToasts: (patch.mutationToasts ?? container.state.mutationToasts)?.filter((toast) => !sends.has(toast.id) || sends.get(toast.id)?.deviceID === patch.activeDeviceID) })
     syncInteraction()
@@ -2006,10 +2027,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         archiveChanges.set(item.sessionID, { archived: true, removed: removed || previous?.removed === true })
       }
       if (type === "session.unarchived") archiveChanges.set(item.sessionID, { archived: false, removed: false })
-      if (type === "session.deleted") {
-        deletedSessions.add(item.sessionID)
-        recordDeletedSession(transport, item.sessionID)
-      }
+      if (type === "session.deleted") deletedSessions.add(item.sessionID)
       if (type === "session.compaction.ended" || type === "session.compaction.failed") {
         const jobID = eventData && typeof eventData === "object" ? Reflect.get(eventData, "jobID") : undefined
         const failure = eventData && typeof eventData === "object" ? Reflect.get(eventData, "error") : undefined
@@ -2074,13 +2092,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
     }
     for (const [sessionID, title] of renamedTitles) syncSessionTitle(sessionID, title, false)
-    for (const sessionID of deletedSessions) {
-      purgeAnswers(container.state.activeDeviceID, sessionID)
-      notificationTitles.delete(sessionID)
-      retireNoticeTitle(sessionID)
-      delivery.updateSessionTitle(sessionID, undefined)
-    }
-    if (renamedTitles.size > 0 || deletedSessions.size > 0) drainNoticeTitles()
+    if (renamedTitles.size > 0 && !deletedSessions.size) drainNoticeTitles()
     const publishedView = view && container.state.sessionStatus?.running.has(view.id) ? reconcileSessionStatus(view, container.state.sessionStatus,
       container.state.selectedSessionInfo?.id === view.id ? container.state.selectedSessionInfo.parentID : undefined) : view
     if (reverted) reader = undefined
@@ -2114,10 +2126,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       teamCues,
     }))
     })
+    if (deletedSessions.size > 0) {
+      for (const sessionID of deletedSessions) retireRemovedSession(sessionID)
+      return
+    }
     releaseStops()
     readIncomplete()
     if (reverted || unread) void resyncSelected()
-    if (archiveChanges.size > 0 || deletedSessions.size > 0) invalidateSessionInventoryQueries()
+    if (archiveChanges.size > 0) invalidateSessionInventoryQueries()
     if (view) {
       if (refreshPending && transport && view.id === container.state.activeSessionID) void loadPendingInputs(transport, view.id, selectionToken)
       reconcileGoalDraft(view.id, view.autonomy?.goalRequest)
@@ -2290,7 +2306,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         } else {
           const rows = data.flatMap((item: unknown) => {
             const task = readTeamTask(item)
-            return task?.parentID === rootID ? [task] : []
+            return task?.parentID === rootID && !deletedSessionIDs.has(task.sessionID) ? [task] : []
           })
           const next = Reflect.get(cursors, "next")
           const total = typeof summary === "object" && summary !== null ? Reflect.get(summary, "total") : undefined
@@ -2506,7 +2522,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const shells = data.flatMap((item: unknown) => {
         const shell = readTeamShell(item)
         const machineID = container.state.activeDeviceID
-        return shell ? [{ ...shell, ...(machineID ? { machineID, machineName: deviceName(machineID) } : {}) }] : []
+        return shell && !deletedSessionIDs.has(shell.ownerID) ? [{ ...shell, ...(machineID ? { machineID, machineName: deviceName(machineID) } : {}) }] : []
       })
       setState({ team: { ...team, shells, shellTruncated: shells.length < data.length || result !== undefined && Reflect.get(result, "truncated") === true, shellRunningTruncated: shells.length < data.length || result !== undefined && (Reflect.get(result, "running_truncated") ?? Reflect.get(result, "truncated")) === true, shellStatus: "ready" } })
     }).finally(() => {
@@ -2526,7 +2542,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const next = typeof page === "object" && page !== null ? Reflect.get(page, "next") : undefined
     const chats = Array.isArray(data) ? data.flatMap((item: unknown) => {
       const chat = readTeamSideChat(item)
-      return chat ? [chat] : []
+      return chat && !deletedSessionIDs.has(chat.id) ? [chat] : []
     }) : undefined
     setState({ team: { ...container.state.team, sideChatStatus: outcome.status === "failed" && outcome.error.code === "unknown_operation" || outcome.status === "unknown" ? "unsupported" : chats === undefined ? "error" : "ready",
       sideChats: chats === undefined ? container.state.team.sideChats : cursor === undefined ? chats : [...container.state.team.sideChats.filter((old) => !chats.some((item) => item.id === old.id)), ...chats],
@@ -2720,7 +2736,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (reopened) latencyUnsupported = false
     if (opened) queueMicrotask(() => { if (isCurrentConnection(owner) && container.state.transport.kind === "open") void api.readTelemetryConsent() })
     if (status.kind === "open") scheduleLatencyUpload()
-    if (opened) void loadNotices(owner)
+    if (opened) {
+      void loadNotices(owner)
+      for (const id of uncertainArchive.keys()) void reconcileLifecycle(owner, id)
+      for (const mutation of container.state.mutations) {
+        if (mutation.kind === "remove" && mutation.state === "unknown") void reconcileLifecycle(owner, mutation.sessionID, mutation.id)
+      }
+    }
     if (opened) {
       if (container.state.sessionListStatus !== "ready") setState({ sessionListStatus: "loading" })
       void refreshSessionGroups(owner)
@@ -2811,6 +2833,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       compactionWaiters.delete(jobID)
     }
     if (trackedSend) return outcome
+    if (outcome.status === "unknown" && mutation.kind === "remove") {
+      finishMutation(mutation.id, "unknown", `Deletion unconfirmed: ${outcome.error.message}. Checking the original Session.`)
+      return outcome
+    }
     if (outcome.status === "unknown") {
       finishMutation(
         mutation.id,
@@ -2908,10 +2934,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (parentID !== undefined && !container.state.sessions.some((row) => row.id === parentID) &&
       !container.state.carouselSessions?.some((row) => row.id === parentID)) return view
     if (view.status === "failed" || view.status === "interrupted") return view
-    if (parentID === undefined && status.running.has(view.id)) return view.status === "running" ? view : { ...view, status: "running" }
+    if (parentID === undefined && status.running.has(view.id)) {
+      if (view.executionObserved === "settled" && !(container.state.team?.rootID === view.id && container.state.team.shells.some(shell => shell.status === "running")))
+        return view
+      return view.status === "running" ? view : { ...view, status: "running" }
+    }
     if (status.running.has(parentID ?? view.id)) return view
     if (view.status !== "running" && view.executionStarted === undefined) return view
-    return { ...clearAssistantRetry(view), status: "idle", executionStarted: undefined }
+    return { ...clearAssistantRetry(view), status: "idle", executionStarted: undefined, executionObserved: undefined }
   }
 
   /** The reader's rows above a new snapshot that does not reach them. They are read again right after it. */
@@ -2973,6 +3003,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       ...reads,
       id: sessionID,
       messages: unchanged ? combined : withCurrentCompactions(combined),
+      ...(!unchanged && !samePosition && base?.executionObserved && !owned.events.some(event =>
+        typeof event === "object" && event !== null && String(Reflect.get(event, "type")).startsWith("session.execution.")) &&
+        combined.at(-1)?.id !== base.messages.at(-1)?.id ? { executionObserved: undefined, executionStarted: undefined, status: "idle" as const } : {}),
       generationSpeed: snapshot.generationSpeed ?? base?.generationSpeed,
       prediction: snapshot.prediction,
       contextWindow: unchanged || samePosition ? base?.contextWindow : snapshot.contextWindow ?? (compacted ? undefined : base?.contextWindow),
@@ -3452,18 +3485,103 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const sessionGone = (outcome: RemoteRequestOutcome | undefined, sessionID: string) =>
     outcome?.status === "failed" && outcome.error.code === "not_found" && !outcome.error.message.startsWith("History exceeds") && container.state.live?.sessionID === sessionID && container.state.live.verified
 
+  const leaveRemovedSession = (id: string) => {
+    if (container.state.activeSessionID !== id) return
+    selectionToken += 1
+    selectionReads.abort()
+    selectionReads = new AbortController()
+    cancelSnapshotWork()
+    clearSubscriptionResubscribe()
+    stopTeamReads(true)
+    stopFormRead()
+    resetCapturedRefresh()
+    resetSessionUsage()
+    clearImageSources()
+    if (activeUpload) cancelUpload("The Session was removed. Attachments were not sent.")
+    if (transport) releaseSubscription(transport, id)
+    oversizedReads.forEach(controller => controller.abort())
+    oversizedReads.clear()
+    resetSubscriptionLossRetries(transport)
+    resetTaskCosts()
+    discardBatch()
+    reader = undefined
+    reconcilingSession = undefined
+    selectionReadyToken = undefined
+    selectionFailedToken = undefined
+    setState({ sessionUsage: undefined, activeSessionID: undefined, closedSessionID: id, selectedSessionInfo: undefined, view: undefined, live: undefined,
+      history: undefined, todos: undefined, team: undefined, familyActivity: undefined, teamCues: [], interaction: undefined })
+    syncInteraction()
+  }
+
+  const removalFamily = (id: string, known?: ReadonlySet<string>) => {
+    const ids = new Set([id, ...(known ?? [])])
+    const state = container.state
+    const children = new Map<string, Set<string>>()
+    const link = (child: string, parent?: string) => {
+      if (!parent || parent === child) return
+      const set = children.get(parent) ?? new Set<string>()
+      set.add(child)
+      children.set(parent, set)
+    }
+    for (const row of [...state.sessions, ...(state.carouselSessions ?? []), ...sessionPages.flatMap(page => page.rows), state.selectedSessionInfo]) {
+      if (row) link(row.id, row.parentID)
+    }
+    for (const row of state.team?.tasks ?? []) link(row.sessionID, row.parentID)
+    for (const row of state.team?.sideChats ?? []) link(row.id, state.team?.rootID)
+    for (const parent of ids) for (const child of children.get(parent) ?? []) ids.add(child)
+    return ids
+  }
+
   const retireRemovedSession = (sessionID: string) => {
-    purgeAnswers(container.state.activeDeviceID, sessionID)
-    if (openRootInfo?.id === sessionID) openRootInfo = undefined
-    if (openRootReconcile?.sessionID === sessionID) cancelOpenRootReconcile()
-    sessionPages = sessionPages.map((page) => ({ ...page, rows: page.rows.filter((row) => row.id !== sessionID) }))
-    const carouselSessions = container.state.carouselSessions?.filter((row) => row.id !== sessionID)
-    setState({
-      sessions: container.state.sessions.filter((row) => row.id !== sessionID),
-      advertised: container.state.advertised.filter((id) => id !== sessionID),
-      ...(carouselSessions === undefined ? {} : { carouselSessions }),
-      ...(container.state.activeSessionID === sessionID ? { activeSessionID: undefined, view: undefined, selectedSessionInfo: undefined, team: undefined } : {}),
+    const family = removalFamily(sessionID, removing.get(sessionID))
+    const keep = (row: SessionInfoView) => !family.has(row.id)
+    for (const id of family) {
+      recordDeletedSession(transport, id)
+      removing.delete(id)
+      purgeAnswers(container.state.activeDeviceID, id)
+      if (openRootInfo?.id === id) openRootInfo = undefined
+      if (openRootReconcile?.sessionID === id) cancelOpenRootReconcile()
+      notificationTitles.delete(id)
+      retireNoticeTitle(id)
+      delivery.updateSessionTitle(id, undefined)
+      if (sessionListAnchor === id) sessionListAnchor = undefined
+    }
+    for (const [key, progress] of sends) {
+      if (progress.deviceID !== container.state.activeDeviceID || !family.has(progress.mutation.sessionID)) continue
+      progress.cancelRetry?.()
+      sends.delete(key)
+    }
+    drainNoticeTitles()
+    sessionPages = sessionPages.map(page => ({ ...page, rows: page.rows.filter(keep) }))
+    const state = container.state
+    const keepEntry = ([id]: [string, unknown]) => !family.has(id)
+    const active = state.activeSessionID
+    const team = state.team
+    const familyActivity = state.familyActivity
+    if (openedTeamShell && family.has(openedTeamShell.ownerID)) openedTeamShell = undefined
+    batch(() => {
+      setState({
+        sessions: state.sessions.filter(keep), advertised: state.advertised.filter(id => !family.has(id)),
+        carouselSessions: state.carouselSessions?.filter(keep),
+        drafts: Object.fromEntries(Object.entries(state.drafts).filter(keepEntry)),
+        queuedPromptDrafts: Object.fromEntries(Object.entries(state.queuedPromptDrafts ?? {}).filter(keepEntry)),
+        justSent: Object.fromEntries(Object.entries(state.justSent ?? {}).filter(keepEntry)),
+        mutations: state.mutations.filter(item => !family.has(item.sessionID)),
+        mutationToasts: state.mutationToasts?.filter(item => !family.has(item.sessionID)),
+        team: team && !family.has(team.rootID) ? { ...team, tasks: team.tasks.filter(task => !family.has(task.sessionID)),
+          shells: team.shells.filter(shell => !family.has(shell.ownerID)), sideChats: team.sideChats.filter(row => !family.has(row.id)) } : undefined,
+        teamCues: state.teamCues.filter(cue => !family.has(cue.childID)),
+        familyActivity: familyActivity && !family.has(familyActivity.rootID) ? { ...familyActivity,
+          members: familyActivity.members.filter(member => !family.has(member.sessionID)) } : undefined,
+        confirmedModelSwitches: Object.fromEntries(Object.entries(state.confirmedModelSwitches ?? {}).filter(keepEntry)),
+        dismissedPredictions: state.dismissedPredictions.filter(item => !family.has(item.sessionID)),
+        promptDraftFocus: state.promptDraftFocus && !family.has(state.promptDraftFocus.sessionID) ? state.promptDraftFocus : undefined,
+        notifications: delivery.entries(),
+      })
+      if (active && family.has(active)) leaveRemovedSession(active)
     })
+    invalidateSessionInventoryQueries()
+    if (transport) invalidateCoordination(transport)
   }
 
   const loadScenarios = async (messageID?: string) => {
@@ -3999,12 +4117,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return activity || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
   })
 
-  const withOpenRoot = (rows: readonly SessionInfoView[], status = container.state.sessionStatus) => {
+  const withOpenRoot = (input: readonly SessionInfoView[], status = container.state.sessionStatus) => {
+    const rows = removing.size || deletedSessionIDs.size ? input.filter(row => !hiddenSession(row.id)) : input
     if (container.state.sessionFilter !== "all") return rows.filter((row) => sessionActivityGroup(row) === container.state.sessionFilter && (container.state.sessionFilter !== "idle" || !row.archived))
     if (container.state.sessionQuery.trim() !== "") return rows
     const root = openRootInfo
     const workspace = container.state.sessionGroups.find((group) => group.id === container.state.selectedWorkspaceID)
-    if (!root || !isConversationRoot(root) || !workspace || root.archived || root.origin === "dots-unattributed" || root.projectID !== workspace.projectID || root.directory !== workspace.directory || root.workspaceID !== workspace.workspaceID || rows.some((row) => row.id === root.id)) return rows
+    if (!root || hiddenSession(root.id) || archiveIntents.get(root.id)?.archived || !isConversationRoot(root) || !workspace || root.archived || root.origin === "dots-unattributed" || root.projectID !== workspace.projectID || root.directory !== workspace.directory || root.workspaceID !== workspace.workspaceID || rows.some((row) => row.id === root.id)) return rows
     return sortSessions([{ ...root, ...(status ? rowStatus(status, root.id) : {}) }, ...rows])
   }
 
@@ -4016,6 +4135,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const applySessionArchiveState = (sessionID: string, archived: boolean, removed?: boolean, removedAt?: number) => {
+    if (hiddenSession(sessionID)) return
     recordSessionArchiveEdit(sessionID, archived, removed, removedAt)
     const update = <T extends SessionInfoView>(row: T): T =>
       row.id === sessionID ? applySessionArchiveRow(row, archived, removed, removedAt) : row
@@ -4059,9 +4179,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     if (outcome?.status === "failed" && outcome.error.code === "not_found") {
-      recordDeletedSession(owner, sessionID)
       retireRemovedSession(sessionID)
-      invalidateSessionInventoryQueries()
     }
   }
 
@@ -4070,13 +4188,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     ...(failures ? { failed: status.failed.has(id) } : {}),
   })
 
-  const publishSessionStatus = (reported: NonNullable<RemoteStoreState["sessionStatus"]>) => {
+  const publishSessionStatus = (reported: NonNullable<RemoteStoreState["sessionStatus"]>, live = false) => {
     const status = { ...reported, since: new Map([...reported.attention].map((id) => [id, container.state.sessionStatus?.since?.get(id) ?? now()])) }
     const rows = sessionPages.map((page) => ({ ...page, rows: page.rows.map((row) => ({ ...row, ...rowStatus(status, row.id) })) }))
     sessionPages = rows
+    const selected = container.state.view
+    const parent = container.state.selectedSessionInfo?.id === selected?.id ? container.state.selectedSessionInfo?.parentID : undefined
+    const view = selected?.executionObserved === "restarted" && live
+      ? { ...selected, executionObserved: undefined }
+      : selected && reconcileSessionStatus(selected, status, parent)
     setState({ sessionStatus: status, sessions: withOpenRoot(sortSessions(rows.flatMap((page) => page.rows)), status),
-      ...(container.state.view === undefined ? {} : { view: reconcileSessionStatus(container.state.view, status,
-        container.state.selectedSessionInfo?.id === container.state.view.id ? container.state.selectedSessionInfo.parentID : undefined) }),
+      ...(view === undefined ? {} : { view }),
       carouselSessions: sortSessions(container.state.carouselSessions?.map((row) => ({ ...row, ...rowStatus(status, row.id) })) ?? []) })
   }
 
@@ -4132,7 +4254,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       previous.lost.size !== status.lost.size || [...status.lost].some((id) => !previous.lost.has(id)) ||
       [...status.running].some((id) => !previous.running.has(id)) || [...status.attention].some((id) => !previous.attention.has(id))
     statusBaseline = true
-    publishSessionStatus(status)
+    publishSessionStatus(status, true)
     if (changed || container.state.carouselStatus === "error") {
       carouselRevision += 1
       carouselRefreshPending = true
@@ -4207,11 +4329,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const status = container.state.sessionStatus ?? (typeof response === "object" && response !== null ? parseSessionStatus(Reflect.get(response, "status")) : undefined)
       return readSessionInfoList(response).flatMap((entry) => {
         const session = readSessionInfo(entry)
-        return session !== undefined ? [{ ...session, running: group === "running", attention: group === "waiting",
+        return session !== undefined && !hiddenSession(session.id) && !session.archived && !session.removed && !archiveIntents.get(session.id)?.archived ? [{ ...session, running: group === "running", attention: group === "waiting",
           ...(status === undefined ? {} : rowStatus(status, session.id, container.state.sessionStatus !== undefined)) }] : []
       })
     }
-    const withWorkspaceNames = (sessions: readonly (SessionInfoView & { readonly running: boolean })[]) => sessions.map((row) => ({ ...row,
+    const withWorkspaceNames = (sessions: readonly (SessionInfoView & { readonly running: boolean })[]) => sessions.filter(row => !hiddenSession(row.id) && !archiveIntents.get(row.id)?.archived).map((row) => ({ ...row,
       workspaceName: container.state.sessionGroups.find((group) => group.projectID === row.projectID && group.directory === row.directory && group.workspaceID === row.workspaceID)?.name
         ?? row.directory?.split("/").filter(Boolean).at(-1) ?? row.projectID ?? "Workspace" }))
     const list = (status: "waiting" | "running" | "idle") => owner.request("session.list", {
@@ -4362,12 +4484,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     const overlayArchive = <T extends SessionInfoView>(row: T): T => {
+      const pending = archiveIntents.get(row.id)
+      if (pending?.archived) return applySessionArchiveRow(row, true, pending.removed)
       const edit = sessionArchiveEdits.get(row.id)
       return edit !== undefined && edit.epoch > archiveEpoch
         ? applySessionArchiveRow(row, edit.archived, edit.removed, edit.removedAt)
         : row
     }
-    const settled = pages.map((page) => ({ ...page, rows: page.rows.map((row) => overlayArchive({ ...row,
+    const settled = pages.map((page) => ({ ...page, rows: page.rows.filter(row => !hiddenSession(row.id) && (!row.parentID || !hiddenSession(row.parentID))).map((row) => overlayArchive({ ...row,
       ...(container.state.sessionStatus === undefined ? {} : rowStatus(container.state.sessionStatus, row.id)) })) }))
     sessionPages = cursor === undefined ? settled : direction === "next"
       ? [...sessionPages, ...settled].slice(-retainedSessionPages)
@@ -4536,6 +4660,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const selectSession = async (sessionID: string, verified?: SessionInfoView) => {
+    if (hiddenSession(sessionID) || archiveIntents.get(sessionID)?.removed) return
     if (sessionID !== container.state.activeSessionID) discardBatch()
     cancelSnapshotWork()
     clearSubscriptionResubscribe()
@@ -4591,7 +4716,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       unloaded.clear()
       reader = undefined
     }
-    setState({ activeSessionID: sessionID, selectedSessionInfo: info,
+    setState({ activeSessionID: sessionID, closedSessionID: undefined, selectedSessionInfo: info,
       view: reopening && container.state.view
         ? { ...container.state.view, autonomy: container.state.view.autonomy && { ...container.state.view.autonomy, effectivePending: true } }
         : withUnsyncedSendMessages(sessionID, createSessionView(sessionID)), team: retainedTeam,
@@ -5679,44 +5804,137 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     applyTeamReply(container.state.team, task)
     return { status: "ok", message: "" }
   }
-  const archiveSession = async (sessionID: string, archived: boolean, options?: { readonly removed?: boolean }): Promise<TeamResult> => {
-    const removed = archived && options?.removed === true
-    const action = archived ? "archive" : "unarchive"
-    if (!isRemoteSessionActionAuthorized(action)) return { status: "failed", message: remoteSessionActionUnavailableReason(action) ?? `${archived ? (removed ? "Remove" : "Archive") : "Restore"} is not authorized on this runtime.` }
-    const owner = transport
-    const key = JSON.stringify([container.state.activeDeviceID, sessionID, "archive"])
-    if (!owner || container.state.transport.kind !== "open") return { status: "failed", message: "Connect to the device before changing the session list." }
-    if (teamCommands.has(key)) return { status: "failed", message: "The session list is already updating." }
-    if (isDeletedSession(owner, sessionID)) return { status: "failed", message: "This session has already been permanently deleted." }
-    teamCommands.add(key)
-    const request = archived && removed
-      ? { sessionID, input: { removed: true }, timeoutMs: 10_000 }
-      : { sessionID, timeoutMs: 10_000 }
-    const outcome = await owner.request(archived ? "session.archive" : "session.unarchive", request).finally(() => teamCommands.delete(key))
-    if (!isCurrentConnection(owner)) return { status: "unknown", message: "The connection changed. Recheck the session list." }
-    if (isDeletedSession(owner, sessionID)) return { status: "failed", message: "This session has already been permanently deleted." }
-    const team = container.state.team
-    if (outcome.status !== "ok") {
-      if (outcome.status === "unknown") {
-        sessionsToken += 1
-        carouselRevision += 1
-        carouselRefreshPending = false
-        lastCarouselReload = monotonicNow()
-        void refreshSessionGroups(owner)
-        void loadCarouselSessions(owner, carouselRevision)
-        if (team && teamWatching) void loadTeam(owner, selectionToken, team.rootID, undefined, "all")
-      }
-      return teamActionFailure(outcome, archived ? "Remove session" : "Restore session")
-    }
-    applySessionArchiveState(sessionID, archived, removed)
+  const refreshLifecycle = (owner: RemoteTransport) => {
     sessionsToken += 1
     carouselRevision += 1
     carouselRefreshPending = false
     lastCarouselReload = monotonicNow()
     void refreshSessionGroups(owner)
     void loadCarouselSessions(owner, carouselRevision)
-    if (team && teamWatching) void loadTeam(owner, selectionToken, team.rootID, undefined, "all")
-    return { status: "ok", message: "" }
+    if (container.state.team && teamWatching) void loadTeam(owner, selectionToken, container.state.team.rootID, undefined, "all")
+  }
+
+  const reconcileLifecycle = async (owner: RemoteTransport, sessionID: string, commandID?: string) => {
+    const key = JSON.stringify([container.state.generation, sessionID, commandID, "reconcile"])
+    if (teamCommands.has(key) || !isCurrentConnection(owner) || owner.status().kind !== "open") return
+    teamCommands.add(key)
+    const expected = uncertainArchive.get(sessionID)
+    const result = await owner.request("session.get", { sessionID, timeoutMs: 5_000 }).finally(() => teamCommands.delete(key))
+    if (!isCurrentConnection(owner) || isDeletedSession(owner, sessionID)) return
+    if (commandID !== undefined) {
+      if (!container.state.mutations.some(entry => entry.id === commandID && entry.state === "unknown")) return
+      if (result.status === "failed" && result.error.code === "not_found") retireRemovedSession(sessionID)
+      return
+    }
+    if (!expected || uncertainArchive.get(sessionID) !== expected || archiveIntents.has(sessionID)) return
+    if (result.status !== "ok" || !result.value || typeof result.value !== "object") return
+    const row = readSessionInfo(Reflect.get(result.value, "data"))
+    if (row?.id !== sessionID) return
+    uncertainArchive.delete(sessionID)
+    applySessionArchiveState(sessionID, row.archived, row.removed, row.removedAt)
+  }
+
+  const rememberArchive = (sessionID: string) => {
+    uncertainArchive.set(sessionID, Symbol())
+    for (const oldest of uncertainArchive.keys()) {
+      if (uncertainArchive.size <= deletedSessionLimit) break
+      uncertainArchive.delete(oldest)
+    }
+  }
+
+  const archiveSession = async (sessionID: string, archived: boolean, options?: { readonly removed?: boolean }): Promise<TeamResult> => {
+    const removed = archived && options?.removed === true
+    const action = archived ? "archive" : "unarchive"
+    if (!isRemoteSessionActionAuthorized(action)) return { status: "failed", message: remoteSessionActionUnavailableReason(action) ?? "Session management is unavailable." }
+    const owner = transport
+    if (!owner || container.state.transport.kind !== "open" || container.state.connection.kind === "offline") return { status: "failed", message: "Connect to the device before changing the session list." }
+    if (isDeletedSession(owner, sessionID)) return { status: "failed", message: "This session has already been permanently deleted." }
+    if (removingSession(sessionID)) return { status: "failed", message: "This Session is being deleted." }
+    if (archiveIntents.has(sessionID)) return { status: "failed", message: "The session list is already updating." }
+    const prior = container.state.sessions.find(row => row.id === sessionID) ?? container.state.carouselSessions?.find(row => row.id === sessionID) ??
+      (container.state.selectedSessionInfo?.id === sessionID ? container.state.selectedSessionInfo : undefined)
+    const carousel = container.state.carouselSessions?.find(row => row.id === sessionID)
+    const device = container.state.activeDeviceID
+    const intent = { archived, removed }
+    uncertainArchive.delete(sessionID)
+    archiveIntents.set(sessionID, intent)
+    const dispatched = owner.request(archived ? "session.archive" : "session.unarchive", { sessionID, ...(removed ? { input: { removed: true } } : {}), timeoutMs: 10_000 })
+    if (archived) {
+      const update = <T extends SessionInfoView>(row: T) => row.id === sessionID ? applySessionArchiveRow(row, true, removed) : row
+      sessionPages = sessionPages.map(page => ({ ...page, rows: page.rows.map(update) }))
+      setState({ sessions: container.state.sessions.map(update), carouselSessions: container.state.carouselSessions?.filter(row => row.id !== sessionID) })
+    }
+    const outcome = await dispatched
+    if (isDeletedSession(owner, sessionID)) return { status: "failed", message: "This session has already been permanently deleted." }
+    const current = archiveIntents.get(sessionID) === intent
+    if (current) archiveIntents.delete(sessionID)
+    if (!isCurrentConnection(owner)) {
+      if (current && container.state.activeDeviceID === device) {
+        rememberArchive(sessionID)
+        if (transport) void reconcileLifecycle(transport, sessionID)
+      }
+      return { status: "unknown", message: "The connection changed. Checking the original Session." }
+    }
+    if (outcome.status === "ok") {
+      if (current) applySessionArchiveState(sessionID, archived, removed)
+      refreshLifecycle(owner)
+      return { status: "ok", message: "" }
+    }
+    if (current && archived && !removingSession(sessionID)) {
+      const restore = (row: SessionInfoView) => row.id === sessionID ? applySessionArchiveRow(row, prior?.archived ?? false, prior?.removed, prior?.removedAt) : row
+      sessionPages = sessionPages.map(page => ({ ...page, rows: page.rows.map(restore) }))
+      setState({ sessions: container.state.sessions.map(restore),
+        ...(carousel ? { carouselSessions: sortSessions([...(container.state.carouselSessions ?? []), carousel]) } : {}) })
+    }
+    if (current && outcome.status === "unknown") {
+      rememberArchive(sessionID)
+      void reconcileLifecycle(owner, sessionID)
+      refreshLifecycle(owner)
+    }
+    const failure = sessionActionFailure(outcome, archived ? removed ? "Remove session" : "Archive session" : "Restore session")
+    if (current && archived) setState({ sessionListNotice: failure.message })
+    return failure
+  }
+
+  const deleteOutcome = async (sessionID: string, commandID: string): Promise<RemoteRequestOutcome> => {
+    const owner = transport
+    if (!owner || container.state.transport.kind !== "open" || container.state.connection.kind === "offline") return { status: "unavailable", reason: "not-connected" }
+    if (!isRemoteSessionActionAuthorized("remove")) return { status: "failed", error: { code: "unknown_operation", message: remoteSessionActionUnavailableReason("remove") ?? "Delete is unavailable." } }
+    const existing = container.state.mutations.find(entry => entry.kind === "remove" && entry.sessionID === sessionID)
+    if (existing?.state === "sending" || hiddenSession(sessionID)) return { status: "failed", error: { code: "invalid_message", message: "This Session is already being deleted." } }
+    const id = existing?.state === "unknown" ? existing.id : commandID
+    const family = removalFamily(sessionID)
+    if (existing && existing.id !== id) dismissSend(existing.id)
+    removing.set(sessionID, family)
+    const state = container.state
+    const page = { workspace: state.selectedWorkspaceID, filter: state.sessionFilter, query: state.sessionQuery }
+    const keep = (row: SessionInfoView) => !family.has(row.id)
+    const removedRows = state.sessions.filter(row => !keep(row))
+    const removedCarousel = state.carouselSessions?.filter(row => !keep(row)) ?? []
+    const sent = request({ id, kind: "remove", label: "Delete Session", state: "sending", sessionID, operation: "session.remove", input: { commandID: id } }, { sessionID })
+    setState({ sessions: state.sessions.filter(keep), carouselSessions: state.carouselSessions?.filter(keep), advertised: state.advertised.filter(key => !family.has(key)) })
+    const result = await sent
+    if (isDeletedSession(owner, sessionID)) return { status: "ok", value: undefined }
+    if (removing.get(sessionID) !== family) return { status: "unknown", error: { code: "outcome_unknown", message: "The original connection changed." } }
+    if (!isCurrentConnection(owner)) {
+      removing.delete(sessionID)
+      finishMutation(id, "unknown", "Deletion unconfirmed. Checking the original Session.")
+      if (transport) void reconcileLifecycle(transport, sessionID, id)
+      return { status: "unknown", error: { code: "outcome_unknown", message: "The connection changed. Deletion is unconfirmed." } }
+    }
+    if (result.status === "ok") {
+      retireRemovedSession(sessionID)
+      refreshLifecycle(owner)
+      return result
+    }
+    removing.delete(sessionID)
+    const samePage = page.workspace === container.state.selectedWorkspaceID && page.filter === container.state.sessionFilter && page.query === container.state.sessionQuery
+    const sessions = samePage ? sortSessions([...removedRows.filter(row => !hiddenSession(row.id)), ...container.state.sessions]) : container.state.sessions
+    setState({ sessions, advertised: sessions.map(row => row.id),
+      carouselSessions: sortSessions([...removedCarousel.filter(row => !hiddenSession(row.id)), ...(container.state.carouselSessions ?? [])]),
+      sessionListNotice: describeOutcome(result, "Delete Session") })
+    if (result.status === "unknown") void reconcileLifecycle(owner, sessionID, id)
+    return result
   }
 
   const sessionTarget = (sessionID: string): { readonly parentID?: string; readonly scope?: "bound" | "standalone"; readonly running?: boolean } => {
@@ -6342,9 +6560,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             const eventType = Reflect.get(notice, "event_type")
             const state = Reflect.get(notice, "state")
             if (eventType === "session.deleted.2" || eventType === "session.deleted" || state === "INDEX_SESSION_STATE_DELETED") {
-              recordDeletedSession(created, sessionID)
               retireRemovedSession(sessionID)
-              invalidateSessionInventoryQueries()
               continue
             }
             if (eventType === "session.archived.2" || eventType === "session.archived") {
@@ -6446,6 +6662,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       disconnectDevice()
     },
     selectSession,
+    leaveRemovedSession: (id) => {
+      if (container.state.selectedSessionInfo?.id === id && container.state.selectedSessionInfo.removed) leaveRemovedSession(id)
+    },
     watchInteraction: (enabled) => {
       if (interactionWatching === enabled) return
       interactionWatching = enabled
@@ -6585,75 +6804,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return { status: "ok", message: "" }
     },
     deleteSession: async (sessionID) => {
-      const owner = transport
-      if (!owner || container.state.transport.kind !== "open" || container.state.connection.kind === "offline")
-        return { status: "failed", message: "Connect to the device before deleting a Session." }
-      if (container.state.mutations.some((entry) => entry.kind === "remove" && entry.sessionID === sessionID && entry.state === "sending"))
-        return { status: "failed", message: "This Session is already being deleted." }
-      const earlier = container.state.mutations.filter((entry) => entry.kind === "remove" && entry.sessionID === sessionID && entry.state !== "sending")
-      if (earlier.length > 0) {
-        setState({
-          mutations: container.state.mutations.filter((entry) => !earlier.includes(entry)),
-          mutationToasts: (container.state.mutationToasts ?? []).filter((toast) => !earlier.some((entry) => entry.id === toast.id)),
-        })
-      }
-      const outcome = await request(
-        {
-          id: `remove_${sessionID}_${now()}`,
-          kind: "remove",
-          label: "Delete Session",
-          state: "sending",
-          sessionID,
-          operation: "session.remove",
-          input: { sessionID },
-        },
-        { sessionID },
-      )
-      if (!isCurrentConnection(owner)) return { status: "unknown", message: "The connection changed; check the Session list before retrying." }
-      if (outcome.status !== "ok") return { status: outcome.status === "unknown" ? "unknown" : "failed", message: describeOutcome(outcome, "Delete Session") }
-      const removed = new Set([sessionID])
-      for (const session of container.state.sessions) if (session.parentID === sessionID) removed.add(session.id)
-      if (container.state.selectedSessionInfo?.parentID === sessionID) removed.add(container.state.selectedSessionInfo.id)
-      for (const id of removed) {
-        recordDeletedSession(owner, id)
-        purgeAnswers(container.state.activeDeviceID, id)
-        notificationTitles.delete(id)
-        retireNoticeTitle(id)
-        delivery.updateSessionTitle(id, undefined)
-      }
-      drainNoticeTitles()
-      sessionPages = sessionPages.map((page) => ({ ...page, rows: page.rows.filter((row) => !removed.has(row.id)) }))
-      if (openRootInfo && removed.has(openRootInfo.id)) openRootInfo = undefined
-      const removingActive = container.state.activeSessionID !== undefined && removed.has(container.state.activeSessionID)
-      if (removingActive) {
-        selectionToken += 1
-        selectionReads.abort()
-        selectionReads = new AbortController()
-        cancelSnapshotWork()
-        subscribedSessionID = undefined
-        if (ownedSubscriptions.get(owner)) ownedSubscriptions.delete(owner)
-      }
-      setState({
-        sessions: container.state.sessions.filter((session) => !removed.has(session.id)),
-        carouselSessions: container.state.carouselSessions?.filter((session) => !removed.has(session.id)),
-        ...(removingActive ? {
-          activeSessionID: undefined,
-          selectedSessionInfo: undefined,
-          view: undefined,
-          live: undefined,
-          history: undefined,
-          todos: undefined,
-          team: undefined,
-          familyActivity: undefined,
-          interaction: undefined,
-          teamCues: [],
-        } : {}),
-      })
-      const scope = currentScope()
-      if (scope !== undefined) void queryClient.invalidateQueries({ queryKey: remoteKeys.coordination(scope) }, { cancelRefetch: false })
-      sessionsToken += 1
-      void loadSessions(sessionsToken)
-      return { status: "ok", message: "" }
+      const outcome = await deleteOutcome(sessionID, crypto.randomUUID())
+      return outcome.status === "ok" ? { status: "ok", message: "" } : sessionActionFailure(outcome, "Delete Session")
     },
     pinSubagent: async (childID, pinned) => {
       const owner = transport
@@ -7308,6 +7460,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       const mutation = container.state.mutations.find((entry) => entry.id === id)
       if (!mutation || mutation.state === "sending") return
+      if (mutation.kind === "remove") {
+        if (mutation.state === "unknown" && transport) await reconcileLifecycle(transport, mutation.sessionID, mutation.id)
+        return
+      }
       const owner = transport
       const token = selectionToken
       const outcome = await request({ ...mutation, state: "sending", detail: undefined }, { sessionID: mutation.kind === "permission" && typeof mutation.input.requestID === "string" && mutation.sessionID !== undefined

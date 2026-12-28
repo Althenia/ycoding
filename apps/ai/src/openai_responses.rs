@@ -22,6 +22,13 @@ use ycoding_schema::{
 };
 
 pub struct OpenAIResponses;
+pub(crate) fn direct(request: &Request) -> bool {
+    request.model.provider.0.as_str() == Some("openai")
+        && matches!(
+            request.model.route.id.as_str(),
+            "openai-responses" | "openai-responses-websocket"
+        )
+}
 impl OpenAIResponses {
     pub fn parser(request: &Request) -> Parser {
         Self::resolved_parser(&request.resolved())
@@ -417,9 +424,6 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
         0
     };
     for message in prune_messages(request).iter().skip(start) {
-        if continuation && message.volatile {
-            continue;
-        }
         let provider =
             if crate::effort::update(message, crate::effort::Provider::OpenRouter).is_some() {
                 crate::effort::Provider::OpenRouter
@@ -1355,6 +1359,8 @@ impl Parser {
             let reported = openai_shared::usage(raw, false, self.reasoning_observed, None);
             if [
                 reported.input_tokens,
+                reported.cache_read_input_tokens,
+                reported.cache_write_input_tokens,
                 reported.output_tokens,
                 reported.reasoning_tokens,
                 reported.total_tokens,
@@ -1861,6 +1867,11 @@ pub fn websocket_message(body: &JsonValue) -> Result<JsonValue, Error> {
         &json::remove(body, &["stream", "type"]),
     ))
 }
+fn websocket_request(request: &Request) -> Result<JsonValue, Error> {
+    let body = lower(request)?;
+    let wire = request.model.route.wire_body(request, &body)?;
+    websocket_message(&wire)
+}
 pub fn websocket_transport() -> JsonTransport {
     let mut transport = JsonTransport::new(websocket_message);
     transport.shared = true;
@@ -1877,19 +1888,21 @@ pub fn websocket_transport() -> JsonTransport {
                 key: key.into(),
                 fingerprint: fingerprint.into(),
                 message_boundary: openai_options::safe_integer(get(value, "messageBoundary"))?,
-                full_replay: get(value, "fullReplay").and_then(json::boolean) == Some(true),
+                full_replay: direct(request) && openai_options::store(request) == Some(true)
+                    || get(value, "fullReplay").and_then(json::boolean) == Some(true),
             })
         }),
         replay_message: Arc::new(|request, count| {
-            let mut request = request.clone();
-            request.messages.truncate(count);
-            websocket_message(&lower(&request)?)
+            if count >= request.messages.len() {
+                return websocket_request(request);
+            }
+            websocket_request(&request.with_messages(request.messages[..count].to_vec()))
         }),
         delta_message: Arc::new(|request, start| {
-            let mut request = request.clone();
-            request.messages = request.messages.get(start..).unwrap_or(&[]).to_vec();
+            let mut request =
+                request.with_messages(request.messages.get(start..).unwrap_or_default().to_vec());
             request.system.clear();
-            websocket_message(&lower(&request)?)
+            websocket_request(&request)
         }),
         normalize_output: Arc::new(normalized_output),
     });

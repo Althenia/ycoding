@@ -23,6 +23,7 @@ receipt_candidate=
 helper_candidate=
 app_candidate=
 binary_backup=
+binary_copy=
 runtime_backup=
 receipt_backup=
 helper_backup=
@@ -80,7 +81,7 @@ cleanup() {
         restore_status=1
       fi
     fi
-    if [ "$binary_installed" = true ] || [ "$binary_backed_up" = true ]; then
+    if [ "$binary_installed" = true ] && [ "$binary_backed_up" = false ]; then
       rm -f "$install_dir/ycoding" || restore_status=1
     fi
     if [ "$runtime_installed" = true ]; then
@@ -205,6 +206,7 @@ cleanup() {
     fi
   fi
   if [ -n "$candidate" ]; then rm -f "$candidate"; fi
+  if [ -n "$binary_copy" ]; then rm -f "$binary_copy"; fi
   if [ -n "$runtime_candidate" ]; then rm -f "$runtime_candidate"; fi
   if [ -n "$receipt_candidate" ]; then rm -f "$receipt_candidate"; fi
   if [ -n "$helper_candidate" ]; then rm -f "$helper_candidate"; fi
@@ -473,46 +475,70 @@ verify_active_desktop() {
 }
 
 installed_native_in() {
-  native_dir=$1
-  native_receipt="$native_dir/.ycoding-native-release"
-  [ -d "$native_dir" ] && [ ! -L "$native_dir" ] && [ -O "$native_dir" ] &&
-    [ -f "$native_dir/ycoding" ] && [ ! -L "$native_dir/ycoding" ] && [ -O "$native_dir/ycoding" ] &&
-    [ -f "$native_receipt" ] && [ ! -L "$native_receipt" ] && [ -O "$native_receipt" ] || return 1
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] &&
+    verified_native_pair "$1/ycoding" "$1/.ycoding-native-release" "$1/ycoding-runtime"
+}
+
+native_record() {
+  native_receipt=$1
+  [ -f "$native_receipt" ] && [ ! -L "$native_receipt" ] && [ -O "$native_receipt" ] || return 1
   [ "$(wc -c < "$native_receipt")" -le 512 ] && [ "$(wc -l < "$native_receipt")" -eq 1 ] || return 1
   IFS= read -r record < "$native_receipt" || return 1
   installed_version=${record%% *}
   digests=${record#* }
   expected_digest=${digests%% *}
   printf '%s\n' "$installed_version" | valid_version && layout_at_least "$installed_version" 13 &&
-    printf '%s\n' "$expected_digest" | grep -Eq '^[a-f0-9]{64}$' &&
-    [ "$(sha256 "$native_dir/ycoding")" = "$expected_digest" ] || return 1
+    printf '%s\n' "$expected_digest" | grep -Eq '^[a-f0-9]{64}$' || return 1
+  expected_runtime=
   if layout_at_least "$installed_version" 14; then
     expected_runtime=${digests#* }
     [ "$digests" != "$expected_runtime" ] && printf '%s\n' "$expected_runtime" | grep -Eq '^[a-f0-9]{64}$' &&
-      [ -f "$native_dir/ycoding-runtime" ] && [ ! -L "$native_dir/ycoding-runtime" ] && [ -O "$native_dir/ycoding-runtime" ] && [ -x "$native_dir/ycoding-runtime" ] &&
-      [ "$(sha256 "$native_dir/ycoding-runtime")" = "$expected_runtime" ] &&
       [ "$(wc -c < "$native_receipt")" -eq "$((${#installed_version} + 131))" ]
     return
   fi
   [ "$(wc -c < "$native_receipt")" -eq "$((${#installed_version} + 66))" ]
 }
 
+verified_native_pair() {
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && native_record "$2" &&
+    [ "$(sha256 "$1")" = "$expected_digest" ] || return 1
+  [ -z "$expected_runtime" ] || {
+    [ -f "$3" ] && [ ! -L "$3" ] && [ -O "$3" ] && [ -x "$3" ] &&
+      [ "$(sha256 "$3")" = "$expected_runtime" ]
+  }
+}
+
+pending_rollback_launcher() {
+  [ -n "${YCODING_VERSION:-}" ] && [ -x "$install_dir/ycoding" ] || return 1
+  for pending in "$install_dir"/.ycoding.??????; do
+    suffix=${pending##*.}
+    case "$suffix" in *[!a-zA-Z0-9]*) continue ;; esac
+    [ -x "$pending" ] && verified_native_pair "$pending" "$receipt" "$install_dir/ycoding-runtime" &&
+      [ "$installed_version" = "$version" ] && [ -n "$expected_runtime" ] || continue
+    verified_native_pair "$install_dir/ycoding" "$install_dir/.ycoding-native-receipt-backup.$suffix" "$install_dir/.ycoding-runtime-backup.$suffix" &&
+      [ -n "$expected_runtime" ] && newer_than_selected "$installed_version" || continue
+    data_versions="$installed_version $version"
+    return 0
+  done
+  return 1
+}
+
 release_records() {
-  for record_file in "$receipt" "$install_dir"/.ycoding-native-receipt-backup.?* "$install_dir"/.ycoding-native-receipt.?*; do
-    if [ -f "$record_file" ] && [ ! -L "$record_file" ] && [ -O "$record_file" ] && [ "$(wc -c < "$record_file")" -le 512 ]; then
-      cat "$record_file"
-    fi
+  for record_file in "$receipt" "$install_dir"/.ycoding-native-receipt-backup.?????? "$install_dir"/.ycoding-native-receipt.??????; do
+    if native_record "$record_file"; then printf '%s\n' "$record"; fi
   done
 }
 
 interrupted_native_install() {
   [ -d "$install_dir" ] && [ ! -L "$install_dir" ] && [ -O "$install_dir" ] || return 1
   staged=false
-  for record_file in "$install_dir"/.ycoding-native-receipt.?*; do
-    if [ -f "$record_file" ] && [ ! -L "$record_file" ] && [ -O "$record_file" ]; then staged=true; fi
+  for record_file in "$install_dir"/.ycoding-native-receipt.??????; do
+    case "${record_file##*.}" in *[!a-zA-Z0-9]*) continue ;; esac
+    if native_record "$record_file"; then staged=true; break; fi
   done
-  [ "$staged" = true ] || return 1
-  records=$(release_records | grep -E '^[0-9A-Za-z.+-]+( [a-f0-9]{64}){1,2}$') || return 1
+  if [ "$staged" = false ]; then pending_rollback_launcher; return; fi
+  records=$(release_records) || return 1
+  [ -n "$records" ] || return 1
   for present in ycoding:2 ycoding-runtime:3; do
     file="$install_dir/${present%:*}"
     [ -e "$file" ] || [ -L "$file" ] || continue
@@ -523,7 +549,6 @@ interrupted_native_install() {
   reached=
   recovery_versions=$(printf '%s\n' "$records" | awk '{ print $1 }')
   for recorded in $recovery_versions; do
-    printf '%s\n' "$recorded" | valid_version || return 1
     if [ "$check" = true ] && [ "$recorded" = "$version" ]; then
       reached=$recorded
     elif [ -z "$installed_version" ] || (version=$installed_version && newer_than_selected "$recorded"); then
@@ -533,6 +558,29 @@ interrupted_native_install() {
   installed_version=${installed_version:-$reached}
   data_versions=$recovery_versions
 }
+
+resume_same_release() (
+  [ "$installed_version" = "$version" ] || return 1
+  if [ "$interrupted_install" = true ]; then
+    for saved in "$install_dir"/.ycoding-native-receipt-backup.??????; do
+      case "${saved##*.}" in *[!a-zA-Z0-9]*) continue ;; esac
+      if native_record "$saved" && [ "$installed_version" = "$version" ]; then return 0; fi
+    done
+    [ ! -f "$install_dir/ycoding-runtime" ]
+    return
+  fi
+  for staged in "$install_dir"/.ycoding-native-receipt.??????; do
+    case "${staged##*.}" in *[!a-zA-Z0-9]*) continue ;; esac
+    native_record "$staged" && [ "$installed_version" = "$version" ] && [ -n "$expected_runtime" ] &&
+      [ ! "$receipt" -nt "$staged" ] || continue
+    for pending in "$install_dir"/.ycoding-runtime.??????; do
+      case "${pending##*.}" in *[!a-zA-Z0-9]*) continue ;; esac
+      [ -f "$pending" ] && [ ! -L "$pending" ] && [ -O "$pending" ] && [ -x "$pending" ] &&
+        [ "$(sha256 "$pending")" = "$expected_runtime" ] && return 0
+    done
+  done
+  return 1
+)
 
 stable_rust_version() {
   LC_ALL=C awk '
@@ -1125,6 +1173,7 @@ fi
 # installed release with the selected one before it installs anything.
 if [ "$check" = true ]; then
   if [ "$recognized_native" = true ]; then
+    if [ "${YCODING_PROGRESS:-}" = 1 ] && resume_same_release; then printf 'YCODING_RESUME\n'; fi
     printf '%s %s\n' "$installed_version" "$version"
   else
     printf '%s %s\n' - "$version"
@@ -1134,14 +1183,33 @@ fi
 is_linux_alpha() {
   [ "$1" = 0.4.3-alpha.2 ] || [ "$1" = 0.4.3-alpha.3 ]
 }
+mac_alpha=0.5.0-alpha.1
+if newer_than_selected 0.5.0; then
+  store_owners=$data_versions
+  if [ -f "$desktop/Contents/Info.plist" ] && [ "$(uname -s)" = Darwin ] &&
+    (verify_desktop "$desktop") 2>/dev/null &&
+    desktop_version=$(/usr/bin/plutil -extract YCodingReleaseVersion raw -o - "$desktop/Contents/Info.plist" 2>/dev/null) &&
+    printf '%s\n' "$desktop_version" | valid_version; then
+    store_owners="$store_owners $desktop_version"
+  fi
+  for minimum in 0.5.0 "$mac_alpha"; do
+    newer_than_selected "$minimum" || continue
+    for owner in $store_owners; do
+      if [ "${owner%%+*}" = "$minimum" ] || (version=$minimum; newer_than_selected "$owner"); then
+        fail "ycoding $owner cannot go back to $version; keep version $minimum or newer to protect the installed data."
+      fi
+    done
+  done
+fi
 for owner in $data_versions; do
-  is_linux_alpha "${owner%%+*}" || continue
+  is_linux_alpha "${owner%%+*}" || [ "${owner%%+*}" = 0.4.3-alpha.4 ] || continue
   case "${version%%+*}" in
     0.4.3 | 0.4.4 | 0.4.5 | 0.4.6) ;;
     *) newer_than_selected "$owner" || continue ;;
   esac
   fail "ycoding $owner cannot go back to $version; it cannot read the newer data."
 done
+rollback_launcher=false
 if [ "$recognized_native" = true ] && newer_than_selected "$installed_version"; then
   [ -n "${YCODING_VERSION:-}" ] ||
     fail "ycoding $installed_version is newer than the latest release $version. To install an older version, name it with YCODING_VERSION."
@@ -1149,6 +1217,7 @@ if [ "$recognized_native" = true ] && newer_than_selected "$installed_version"; 
     "0.4.7 0.4.6" | "0.4.7 0.4.7-"*) ;;
     "0.4.7 "*) fail "ycoding $installed_version can go back to 0.4.6 only; $version cannot read its data." ;;
   esac
+  if [ "$runtime_required" = true ] && { [ "$managed_runtime" = true ] || [ "$interrupted_install" = true ]; }; then rollback_launcher=true; fi
 fi
 if [ "$pinned" = true ]; then
   [ "$runtime_required" = true ] || fail "Pinned installation requires a signed runtime"
@@ -1188,6 +1257,10 @@ case "$target" in
   darwin-arm64 | darwin-x64 | linux-x64) ;;
   *) fail "Unsupported platform: $target" ;;
 esac
+
+if [ "$version" = "$mac_alpha" ] && [ "$target" != darwin-arm64 ]; then
+  fail "YCoding $version is available only for Apple Silicon."
+fi
 
 if [ "$target" = linux-x64 ]; then
   glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null) || glibc=
@@ -1609,6 +1682,17 @@ transaction_move() {
   [ "$interrupted" = false ] || exit 1
   (trap '' HUP INT TERM; exec mv -f "$1" "$2")
 }
+reserve_backup() {
+  if [ "$rollback_launcher" = false ]; then mktemp "$install_dir/$1.XXXXXX"; return; fi
+  destination="$install_dir/$1.${candidate##*.}"
+  [ ! -e "$destination" ] && [ ! -L "$destination" ] &&
+    (umask 077; set -C; : > "$destination") && printf '%s\n' "$destination"
+}
+install_launcher() {
+  transaction_move "$candidate" "$install_dir/ycoding" || fail "Failed to install ycoding"
+  binary_installed=true
+  candidate=
+}
 trap 'interrupted=true' HUP INT TERM
 if [ "$operating_system" = "darwin" ]; then
   if [ "$helper_required" = true ]; then
@@ -1686,16 +1770,19 @@ fi
 install_transaction=true
 if [ -f "$install_dir/ycoding" ]; then
   binary_backup=$(mktemp "$install_dir/.ycoding-backup.XXXXXX") || fail "Failed to reserve the ycoding rollback path"
-  transaction_move "$install_dir/ycoding" "$binary_backup" || fail "Failed to preserve the installed ycoding executable"
+  binary_copy=$(mktemp "$install_dir/.ycoding-backup-stage.XXXXXX") || fail "Failed to stage the ycoding backup"
+  cp -p "$install_dir/ycoding" "$binary_copy" && transaction_move "$binary_copy" "$binary_backup" || fail "Failed to preserve the installed ycoding executable"
+  binary_copy=
   binary_backed_up=true
+  if [ "$rollback_launcher" = false ]; then install_launcher; fi
 fi
 if [ -f "$receipt" ]; then
-  receipt_backup=$(mktemp "$install_dir/.ycoding-native-receipt-backup.XXXXXX") || fail "Failed to reserve the native release receipt rollback path"
+  receipt_backup=$(reserve_backup .ycoding-native-receipt-backup) || fail "Failed to reserve the native release receipt rollback path"
   transaction_move "$receipt" "$receipt_backup" || fail "Failed to preserve the native release receipt"
   receipt_backed_up=true
 fi
 if [ "$managed_runtime" = true ]; then
-  runtime_backup=$(mktemp "$install_dir/.ycoding-runtime-backup.XXXXXX") || fail "Failed to reserve the runtime rollback path"
+  runtime_backup=$(reserve_backup .ycoding-runtime-backup) || fail "Failed to reserve the runtime rollback path"
   transaction_move "$install_dir/ycoding-runtime" "$runtime_backup" || fail "Failed to preserve the installed runtime"
   runtime_backed_up=true
 fi
@@ -1714,9 +1801,7 @@ if [ -n "$chrome_host_candidate" ]; then
   chrome_host_installed=true
   chrome_host_candidate=
 fi
-transaction_move "$candidate" "$install_dir/ycoding" || fail "Failed to install ycoding"
-binary_installed=true
-candidate=
+if [ "$binary_installed" = false ] && [ "$rollback_launcher" = false ]; then install_launcher; fi
 if [ -n "$desktop_stage" ]; then
   desktop_swapping=true
   if [ -e "$desktop" ] || [ -L "$desktop" ]; then
@@ -1730,12 +1815,14 @@ if [ -n "$receipt_candidate" ]; then
   receipt_installed=true
   receipt_candidate=
 fi
+if [ "$rollback_launcher" = true ]; then install_launcher; fi
 [ "$interrupted" = false ] || { trap 'exit 1' HUP INT TERM; exit 1; }
 install_transaction=false committed=true
 trap '' HUP INT TERM PIPE
 set +e
-for leftover in "$install_dir"/.ycoding-native-receipt.?*; do
-  if [ -f "$leftover" ] && [ ! -L "$leftover" ] && [ -O "$leftover" ]; then rm -f "$leftover"; fi
+for leftover in "$install_dir"/.ycoding-native-receipt.??????; do
+  case "${leftover##*.}" in *[!a-zA-Z0-9]*) continue ;; esac
+  if (native_record "$leftover"); then rm -f "$leftover"; fi
 done
 desktop_installed=false
 if [ -n "$desktop_stage" ]; then desktop_installed=true; fi

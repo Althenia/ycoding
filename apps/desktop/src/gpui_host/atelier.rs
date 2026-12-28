@@ -55,8 +55,14 @@ impl Desktop {
             state.project_panel,
         );
         let confirmed = view::displayable(&state.chat.transcript, &state.connection);
-        self.transcript_ui
-            .sync_previews(state, self.atelier_view, self.application.as_ref(), cx);
+        if !self.screen_index.guiding() {
+            self.transcript_ui.sync_previews(
+                state,
+                self.atelier_view,
+                self.application.as_ref(),
+                cx,
+            );
+        }
         let units = atelier::units(
             confirmed.map_or(&[], Vec::as_slice),
             state.chat.session.as_ref().is_some_and(|row| row.running),

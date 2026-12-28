@@ -65,7 +65,10 @@ pub(super) fn manage(app: &App) -> Vec<Block> {
             ("Save changes", Act::Run(Command::Rename)),
             ("Fork", Act::Run(Command::Fork)),
             ("Archive", Act::Manage(Op::Archive(id.clone()))),
-            ("Delete", Act::Manage(Op::RemoveWorkspace(id))),
+            (
+                "Remove from workspace",
+                Act::Manage(Op::RemoveWorkspace(id)),
+            ),
         ]),
         buttons([
             ("Session library", Act::Run(Command::Sessions)),

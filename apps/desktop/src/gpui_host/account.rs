@@ -133,6 +133,41 @@ impl State {
         }
     }
 
+    pub(super) fn screen_scope(
+        &self,
+        system: &Read<AtRevision<SystemView>>,
+        revision: Option<u64>,
+    ) -> Option<String> {
+        let Load::Ready(overview) = &self.load else {
+            return None;
+        };
+        let Relay::Known(endpoint) = relay_of(system, revision) else {
+            return None;
+        };
+        let id = endpoint.this_machine.as_deref()?;
+        if self.relay != endpoint.relay
+            || overview.account.trim().is_empty()
+            || overview.session_expires_at <= crate::management::now_ms()
+            || id.trim().is_empty()
+            || !overview.devices.iter().any(|device| {
+                device.id == id
+                    && device.state != DeviceState::Revoked
+                    && device.revoked_at.is_none()
+            })
+        {
+            return None;
+        }
+        Some(
+            serde_json::json!([
+                "v3",
+                super::screen_index::sanitize_endpoint(&endpoint.relay),
+                overview.account,
+                id
+            ])
+            .to_string(),
+        )
+    }
+
     fn accept(&mut self, generation: u64, outcome: Outcome) -> Option<Effect> {
         if generation != self.generation {
             return None;
@@ -1091,6 +1126,38 @@ mod tests {
                 dots_consent_binding: None,
             },
         })
+    }
+
+    #[test]
+    fn review_progress_requires_the_signed_in_owner_and_this_registered_machine() {
+        let mut account = State::default();
+        let system = status("https://relay.example");
+        account.gate("own", relay_of(&system, Some(1)));
+        assert!(account.screen_scope(&system, Some(1)).is_none());
+        let mut first = overview("one");
+        first.session_expires_at = u64::MAX;
+        first.devices.push(device("dev_here", DeviceState::Online));
+        account.accept(account.generation, Outcome::Loaded(Ok(first.clone())));
+        let key = account.screen_scope(&system, Some(1)).unwrap();
+        assert!(account.screen_scope(&system, Some(2)).is_none());
+        assert!(
+            account
+                .screen_scope(&status("https://other.example"), Some(1))
+                .is_none()
+        );
+        first.session_expires_at = 1;
+        account.accept(account.generation, Outcome::Loaded(Ok(first.clone())));
+        assert!(account.screen_scope(&system, Some(1)).is_none());
+        first.session_expires_at = u64::MAX;
+        first.account = "two".into();
+        account.accept(account.generation, Outcome::Loaded(Ok(first.clone())));
+        assert_ne!(account.screen_scope(&system, Some(1)).unwrap(), key);
+        first.devices.clear();
+        first.devices.push(device("dev_here", DeviceState::Revoked));
+        account.accept(account.generation, Outcome::Loaded(Ok(first)));
+        assert!(account.screen_scope(&system, Some(1)).is_none());
+        account.accept(account.generation, Outcome::Loaded(Err(Error::SignedOut)));
+        assert!(account.screen_scope(&system, Some(1)).is_none());
     }
 
     #[test]

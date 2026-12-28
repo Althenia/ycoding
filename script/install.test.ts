@@ -21,7 +21,7 @@ afterEach(async () => {
 })
 
 describe("combined installer", () => {
-  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
+  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.4.3-alpha.4", "0.5.0-alpha.1", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
     const f = await desktopFixture(version)
     const base = `https://github.com/Althenia/ycoding/releases/download/v${version}`
     const result = await f.run()
@@ -380,7 +380,7 @@ esac
 
 describe("interrupted and older installs", () => {
   const prior = "#!/bin/sh\nexit 21\n"
-  const killAfterMoves = async (f: Awaited<ReturnType<typeof desktopFixture>>) =>
+  const killAfterMoves = async (f: { path: string }) =>
     writeExecutable(path.join(f.path.split(":")[0]!, "mv"), `#!/bin/sh
 /bin/mv "$@" || exit
 [ -n "\${KILL_AFTER:-}" ] || exit 0
@@ -448,7 +448,7 @@ exit 0
       const first = await runInstaller(f)
       expect(first.exitCode, first.stderr).toBe(0)
       await installedAs(install, "0.4.6")
-      await killAfterMoves(f as Awaited<ReturnType<typeof desktopFixture>>)
+      await killAfterMoves(f)
       const cut = await runInstaller(f, { KILL_AFTER: String(moves) })
       if (cut.exitCode === 0) break
       const again = await runInstaller(f)
@@ -493,6 +493,68 @@ exit 0
     expect(points).toBeGreaterThanOrEqual(5)
   }, 600_000)
 
+  test.each(["0.4.6", "0.4.7"])("the public launcher survives every swap to %s and a retry keeps the original", async (target) => {
+    const previous = target === "0.4.6" ? "0.4.7" : "0.4.6"
+    for (const move of [5, 6, 11, 12, 13, 14, 15]) {
+      const f = await desktopFixture(target)
+      const original = await desktopFixture(previous)
+      const first = await runInstaller({ ...original, home: f.home }, {}, [], path.join(original.fixture, "install.sh"))
+      expect(first.exitCode, first.stderr).toBe(0)
+      await installedAs(f.install, previous)
+      await killAfterMoves(f)
+      const cut = await f.invoke([], { KILL_AFTER: String(move) })
+      expect(cut.exitCode, `move ${move}`).not.toBe(0)
+      expect(await readFile(path.join(f.fixture, "moves"), "utf8")).toBe(`${move}\n`)
+      const launcher = path.join(f.install, "ycoding")
+      const installed = await readFile(launcher, "utf8")
+      const switched = target === "0.4.6" ? move >= 14 : move >= 6
+      expect(installed, `move ${move}`).toBe(switched ? nativeExecutable : prior)
+      if (target === "0.4.6" && switched) {
+        expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toBe(`${target} ${digest(nativeExecutable)} ${digest(runtimeScript(target))}\n`)
+        expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript(target))
+      }
+      const retry = await f.invoke([])
+      expect(retry.exitCode, `move ${move}: ${retry.stderr}`).toBe(0)
+      expect(await readFile(launcher, "utf8")).toBe(nativeExecutable)
+      expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(target))
+      const saved = (await readdir(f.install)).filter((name) => name.startsWith(".ycoding-backup."))
+      expect(await Promise.all(saved.map((name) => readFile(path.join(f.install, name), "utf8")))).toContain(prior)
+    }
+  }, 600_000)
+
+  test("the last rollback swap needs the named target, the staged launcher and both intact release pairs", async () => {
+    const f = await desktopFixture("0.4.6")
+    expect((await f.invoke([])).exitCode).toBe(0)
+    await installedAs(f.install, "0.4.7")
+    await killAfterMoves(f)
+    expect((await f.invoke([], { KILL_AFTER: "13" })).exitCode).not.toBe(0)
+    const requests = await releaseRequests(f)
+    const before = (await readdir(f.install)).sort()
+    const files = before.filter((name) => /^\.ycoding(?:-runtime-backup|-native-receipt-backup)?\.[a-zA-Z0-9]{6}$/.test(name))
+    expect(files).toHaveLength(3)
+    const check = await f.invoke(["--check"])
+    expect(check.stdout, check.stderr).toBe("0.4.7 0.4.6\n")
+    expect((await f.invoke(["--check"], { YCODING_VERSION: "0.4.5" })).stdout).toBe("- 0.4.5\n")
+    for (const name of [...files, ".ycoding-native-release", "ycoding-runtime", "ycoding"]) {
+      const file = path.join(f.install, name)
+      const content = await readFile(file)
+      await writeFile(file, "not a release\n")
+      const refused = await f.invoke([])
+      expect(refused.exitCode, name).not.toBe(0)
+      expect(await readFile(file, "utf8")).toBe("not a release\n")
+      await writeFile(file, content)
+    }
+    const launcher = path.join(f.install, files.find((name) => name.startsWith(".ycoding."))!)
+    const linked = path.join(f.fixture, "linked-launcher")
+    await copyFile(launcher, linked)
+    await rm(launcher)
+    await symlink(linked, launcher)
+    expect((await f.invoke([])).exitCode).not.toBe(0)
+    expect((await lstat(launcher)).isSymbolicLink()).toBe(true)
+    expect((await readdir(f.install)).sort()).toEqual(before)
+    expect(await releaseRequests(f)).toEqual(requests)
+  }, 60_000)
+
   test("0.4.7 goes back to 0.4.6 when it is named, also after that command was killed", async () => {
     for (let moves = 0; moves < 30; moves++) {
       const f = await desktopFixture("0.4.6")
@@ -506,10 +568,11 @@ exit 0
     }
   }, 600_000)
 
-  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3"].flatMap((installed) =>
-    ["0.4.2", "0.4.3-alpha.1", "0.4.3", "0.4.4", "0.4.5", "0.4.6"].map((version) => ({ installed, version })),
-  ).concat([{ installed: "0.4.3-alpha.3", version: "0.4.3-alpha.2" }]))("an alpha store cannot be rolled back: %p", async (item) => {
-    const fixture = await setup({ system: "Linux", machine: "x86_64", version: item.version })
+  const alphas = ["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.3-alpha.4"]
+  test.each(alphas.flatMap((installed, index) =>
+    ["0.4.2", "0.4.3-alpha.1", ...alphas.slice(0, index), "0.4.3", "0.4.4", "0.4.5", "0.4.6"].map((version) => ({ installed, version })),
+  ))("an alpha store cannot be rolled back: %p", async (item) => {
+    const fixture = await setup(item.installed === "0.4.3-alpha.4" ? { version: item.version } : { system: "Linux", machine: "x86_64", version: item.version })
     const install = path.join(fixture.home, ".ycoding/bin")
     await installedAs(install, item.installed)
     const result = await runInstaller(fixture)
@@ -518,6 +581,341 @@ exit 0
     expect(await releaseRequests(fixture)).toEqual([])
     expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(prior)
     expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
+  })
+
+  test("a Mac-only alpha.4 cannot replace a managed Linux alpha.3 or fetch its release files", async () => {
+    const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.4.3-alpha.4" })
+    const install = path.join(fixture.home, ".ycoding/bin")
+    await installedAs(install, "0.4.3-alpha.3")
+    const before = await readFile(path.join(install, ".ycoding-native-release"), "utf8")
+    const result = await runInstaller(fixture)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain("YCoding 0.4.3-alpha.4 has no Linux build")
+    expect(await releaseRequests(fixture)).toEqual([])
+    expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toBe(before)
+    expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(prior)
+    expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
+  })
+
+  const linuxAlpha = async (version: string) => {
+    const f = await setup({ system: "Linux", machine: "x86_64", version })
+    const files = { "ycoding-native": nativeExecutable, "ycoding-runtime": runtimeScript(version), "ycoding-chrome-host": chromeHostExecutable }
+    for (const [name, content] of Object.entries(files)) await writeExecutable(path.join(f.fixture, name), content)
+    await writeInteractionLinuxArchive(f, Object.keys(files))
+    return f
+  }
+
+  const retired = ["0.4.3", "0.4.4", "0.4.5", "0.4.6", "0.4.3-alpha.1", ...alphas]
+  const stable = "0.5.0"
+  const updateFixture = "0.5.1"
+  const stableBase = "https://github.com/Althenia/ycoding/releases/download/v0.5.0"
+  const stableAssets = [`${stableBase}/ycoding-0.5.0-checksums.txt`, `${stableBase}/ycoding-0.5.0-darwin-arm64.tar.gz`, `${stableBase}/YCoding-Desktop-v0.5.0-darwin-arm64.zip`]
+  const protectedFiles = async (home: string) => {
+    const files = [".ycoding/data/core.redb", ".ycoding/data/core.redb.pre-upgrade-v14-backup", ".ycoding/config/ycoding.json", ".ycoding/bin/.ycoding-backup.Keep01", "Applications/kept/previous"]
+    for (const file of files) await Bun.write(path.join(home, file), `original ${file}`)
+    return async () => {
+      for (const file of files) expect(await readFile(path.join(home, file), "utf8")).toBe(`original ${file}`)
+    }
+  }
+
+  const macAlpha = "0.5.0-alpha.1"
+
+  test.each(["0.4.3-alpha.3", "0.4.6"])("0.5.0-alpha.1 upgrades the Mac pair from %s only when named", async (installed) => {
+    const f = await desktopFixture(macAlpha)
+    await installedAs(f.install, installed)
+    const kept = await protectedFiles(f.home)
+    await writeFile(path.join(f.fixture, "releases"), JSON.stringify([
+      { tag_name: `v${macAlpha}`, draft: false, prerelease: true },
+      { tag_name: "v0.4.6", draft: false, prerelease: false },
+    ]))
+    const check = await f.invoke(["--check"], { YCODING_VERSION: "" })
+    expect(check.stdout, check.stderr).toBe(`${installed} 0.4.6\n`)
+    const result = await f.invoke([])
+    expect(result.exitCode, result.stderr).toBe(0)
+    const base = `https://github.com/Althenia/ycoding/releases/download/v${macAlpha}`
+    expect(await releaseRequests(f)).toEqual([releaseListURL, `${base}/ycoding-${macAlpha}-checksums.txt`, `${base}/${f.asset}`, `${base}/${f.zip}`])
+    expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toBe(`${macAlpha} ${digest(nativeExecutable)} ${digest(runtimeScript(macAlpha))}\n`)
+    expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript(macAlpha))
+    await kept()
+  })
+
+  test.each(["0.4.2", "0.4.6", "0.4.7", "0.5.0-alpha.0"])("0.5.0-alpha.1 protects active and interrupted installs from %s", async (version) => {
+    const f = await desktopFixture(version)
+    await installedAs(f.install, macAlpha)
+    const kept = await protectedFiles(f.home)
+    const receipt = path.join(f.install, ".ycoding-native-release")
+    const original = await readFile(receipt, "utf8")
+    for (const source of ["active", "staged", "backup"]) {
+      if (source !== "active") {
+        const old = `0.4.6 ${digest(prior)} ${digest(prior)}\n`
+        await writeFile(path.join(f.install, ".ycoding-native-receipt.New123"), source === "staged" ? original : old)
+        await writeFile(path.join(f.install, ".ycoding-native-receipt-backup.Old123"), source === "backup" ? original : old)
+        if (source === "staged") await rm(receipt)
+      }
+      const before = (await readdir(f.install)).sort()
+      const result = await f.invoke(["--cli-only"])
+      expect(result.exitCode, source).toBe(1)
+      expect(result.stderr).toContain(`ycoding ${macAlpha} cannot go back to ${version}; keep version ${macAlpha} or newer`)
+      expect(await releaseRequests(f)).toEqual([])
+      expect((await readdir(f.install)).sort()).toEqual(before)
+      expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(prior)
+      await kept()
+    }
+  })
+
+  test("0.5.0-alpha.1 Desktop protects its store even when the terminal receipt is older", async () => {
+    const f = await desktopFixture(macAlpha)
+    expect((await f.run()).exitCode).toBe(0)
+    await installedAs(f.install, "0.4.6")
+    const kept = await protectedFiles(f.home)
+    const before = await releaseRequests(f)
+    for (const args of [[], ["--cli-only"]]) {
+      const result = await f.invoke(args, { YCODING_VERSION: "0.4.6" })
+      expect(result.exitCode).toBe(1)
+      expect(result.stderr).toContain(`ycoding ${macAlpha} cannot go back to 0.4.6`)
+      expect(await releaseRequests(f)).toEqual(before)
+      expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript(macAlpha))
+      expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(prior)
+      await kept()
+    }
+  })
+
+  test.each(["Linux", "Darwin"])("0.5.0-alpha.1 refuses %s x64 before requesting assets", async (system) => {
+    const f = await setup({ system, machine: "x86_64", version: macAlpha })
+    const install = path.join(f.home, ".ycoding/bin")
+    await installedAs(install, "0.4.3-alpha.3")
+    const result = await runInstaller(f)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain(`YCoding ${macAlpha} is available only for Apple Silicon`)
+    expect(await releaseRequests(f)).toEqual([])
+    expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
+  })
+
+  test.each([
+    ...["0.4.2", ...retired, macAlpha].filter((version) => version !== "0.4.3-alpha.2").map((installed) => ({ installed, linux: false })),
+    ...["0.4.3-alpha.2", "0.4.3-alpha.3"].map((installed) => ({ installed, linux: true })),
+  ])("a verified install %p selects the stable v0.5.0 pair and keeps the prior binaries and data", async (item) => {
+    const installed = item.installed
+    const linux = item.linux
+    const f = linux ? await linuxAlpha(stable) : await desktopFixture(stable)
+    const install = path.join(f.home, ".ycoding/bin")
+    await installedAs(install, installed)
+    const kept = await protectedFiles(f.home)
+    const script = linux ? installer : path.join(f.fixture, "install.sh")
+    await writeFile(path.join(f.fixture, "releases"), JSON.stringify([
+      { tag_name: "v0.5.1", draft: true, prerelease: false },
+      { tag_name: "v0.5.0", draft: false, prerelease: false },
+      { tag_name: "v0.5.2", draft: false, prerelease: true },
+      { tag_name: "0.5.3", draft: false, prerelease: false },
+      { tag_name: "v0.4.6", draft: true, prerelease: true },
+      { tag_name: "v0.4.2", draft: false, prerelease: false },
+    ]))
+    const check = await runInstaller(f, { YCODING_VERSION: "" }, ["--check"], script)
+    expect(check.exitCode, check.stderr).toBe(0)
+    expect(check.stdout).toBe(`${installed} 0.5.0\n`)
+    expect(await releaseRequests(f)).toEqual([releaseListURL])
+    const result = await runInstaller(f, { YCODING_VERSION: "" }, [], script)
+    expect(result.exitCode, result.stderr).toBe(0)
+    const assets = linux ? [stableAssets[0]!, `${stableBase}/ycoding-0.5.0-linux-x64.tar.gz`] : stableAssets
+    expect(await releaseRequests(f)).toEqual([releaseListURL, releaseListURL, ...assets])
+    expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toBe(`0.5.0 ${digest(nativeExecutable)} ${digest(runtimeScript(stable))}\n`)
+    expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(nativeExecutable)
+    expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(stable))
+    if (!linux) expect(await readFile(path.join(f.home, "Applications/YCoding Desktop.app/Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript(stable))
+    for (const prefix of [".ycoding-backup.", ".ycoding-runtime-backup."]) {
+      const backups = (await readdir(install)).filter((name) => name.startsWith(prefix) && !name.endsWith(".Keep01"))
+      expect(backups).toHaveLength(1)
+      expect(await readFile(path.join(install, backups[0]!), "utf8")).toBe(prior)
+    }
+    await kept()
+  })
+
+  test.each(["0.4.2", ...retired, "0.4.6+local", "0.4.7", macAlpha, "0.5.0-rc.1"])("a stable store refuses %s before requesting any assets, even after an interruption", async (version) => {
+    const f = await setup({ version })
+    const install = path.join(f.home, ".ycoding/bin")
+    await installedAs(install, stable)
+    const kept = await protectedFiles(f.home)
+    const receipt = path.join(install, ".ycoding-native-release")
+    const original = await readFile(receipt, "utf8")
+    for (const interrupted of [false, true]) {
+      if (interrupted) {
+        await writeFile(path.join(install, ".ycoding-native-receipt.New123"), original)
+        await writeFile(path.join(install, ".ycoding-native-receipt-backup.Old123"), `0.4.6 ${digest(prior)} ${digest(prior)}\n`)
+        await rm(receipt)
+      }
+      const before = (await readdir(install)).sort()
+      const result = await runInstaller(f)
+      expect(result.exitCode, result.stderr).toBe(1)
+      expect(result.stderr).toBe(`ycoding installer: ycoding 0.5.0 cannot go back to ${version}; keep version 0.5.0 or newer to protect the installed data.\n`)
+      expect(await releaseRequests(f)).toEqual([])
+      expect((await readdir(install)).sort()).toEqual(before)
+      expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(prior)
+      expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
+      await kept()
+    }
+  })
+
+  test.each([[stable, updateFixture], [updateFixture, stable], [stable, stable]] as const)("a combined %s to %s install resumes at all 15 move boundaries", async (from, to) => {
+    const seed = await desktopFixture(from)
+    for (let move = 1; move <= 15; move++) {
+      const f = await desktopFixture(to)
+      const first = await runInstaller({ ...seed, home: f.home }, {}, [], path.join(seed.fixture, "install.sh"))
+      expect(first.exitCode, first.stderr).toBe(0)
+      if (from !== to) await installedAs(f.install, from)
+      const kept = await protectedFiles(f.home)
+      await killAfterMoves(f)
+      const cut = await f.invoke([], { KILL_AFTER: String(move) })
+      expect(cut.exitCode, `move ${move}: ${cut.stderr}`).not.toBe(0)
+      expect(await readFile(path.join(f.fixture, "moves"), "utf8")).toBe(`${move}\n`)
+      const same = from === to
+      const check = await f.invoke(["--check"], { YCODING_PROGRESS: "1" })
+      expect(check.exitCode, check.stderr).toBe(0)
+      const current = move < 14 ? from : to
+      expect(check.stdout, `move ${move}`).toBe(`${same && move < 14 ? "YCODING_RESUME\n" : ""}${current} ${to}\n`)
+      const before = (await readdir(f.install)).filter((name) => name.includes("-backup.") && !name.includes("-app-") && !name.includes("-extension-"))
+      const snapshots = await Promise.all(before.map((name) => readFile(path.join(f.install, name))))
+      const retry = await f.invoke([])
+      expect(retry.exitCode, `move ${move}: ${retry.stderr}`).toBe(0)
+      expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toBe(`${to} ${digest(nativeExecutable)} ${digest(runtimeScript(to))}\n`)
+      expect(await readFile(path.join(f.install, "ycoding"), "utf8")).toBe(nativeExecutable)
+      expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(to))
+      expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript(to))
+      expect(await Promise.all(before.map((name) => readFile(path.join(f.install, name))))).toEqual(snapshots)
+      expect((await readdir(f.install)).filter((name) => name.startsWith(".ycoding-native-receipt."))).toEqual([])
+      expect((await f.invoke(["--check"], { YCODING_PROGRESS: "1" })).stdout).toBe(`${to} ${to}\n`)
+      await kept()
+    }
+  }, 600_000)
+
+  test("a lost launcher is restored from a verified interrupted upgrade without deleting its original copies", async () => {
+    const f = await desktopFixture(stable)
+    await installedAs(f.install, "0.4.6")
+    const kept = await protectedFiles(f.home)
+    await killAfterMoves(f)
+    const cut = await f.invoke([], { KILL_AFTER: "3" })
+    expect(cut.exitCode).not.toBe(0)
+    expect(await readFile(path.join(f.fixture, "moves"), "utf8")).toBe("3\n")
+    const saved = path.join(f.install, ".ycoding-backup.Old123")
+    await copyFile(path.join(f.install, "ycoding"), saved)
+    await rm(path.join(f.install, "ycoding"))
+    const repaired = await f.invoke([])
+    expect(repaired.exitCode, repaired.stderr).toBe(0)
+    expect(await readFile(saved, "utf8")).toBe(prior)
+    expect(await readFile(path.join(f.install, "ycoding"), "utf8")).toBe(nativeExecutable)
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(stable))
+    expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript(stable))
+    await kept()
+  })
+
+  test("a linked, malformed or unrelated staged receipt cannot turn a healthy installation into a repair", async () => {
+    const f = await desktopFixture(stable)
+    const installed = await f.invoke([])
+    expect(installed.exitCode, installed.stderr).toBe(0)
+    const receipt = path.join(f.install, ".ycoding-native-release")
+    const record = await readFile(receipt, "utf8")
+    await symlink(receipt, path.join(f.install, ".ycoding-native-receipt.Lnk123"))
+    await writeFile(path.join(f.install, ".ycoding-native-receipt.Bad123"), `${record}extra`)
+    await writeFile(path.join(f.install, ".ycoding-native-receipt.Other1"), `0.5.0 ${digest(prior)} ${digest(prior)}\n`)
+    const before = (await readdir(f.install)).sort()
+    const check = await f.invoke(["--check"], { YCODING_PROGRESS: "1" })
+    expect(check.exitCode, check.stderr).toBe(0)
+    expect(check.stdout).toBe("0.5.0 0.5.0\n")
+    expect((await readdir(f.install)).sort()).toEqual(before)
+    expect(await releaseRequests(f)).toEqual(stableAssets)
+  })
+
+  test.each(["HUP", "INT", "TERM"])("%s restores the original release and its backups before commit", async (signal) => {
+    const f = await desktopFixture(stable)
+    const seed = await desktopFixture("0.4.6")
+    const first = await runInstaller({ ...seed, home: f.home }, {}, [], path.join(seed.fixture, "install.sh"))
+    expect(first.exitCode, first.stderr).toBe(0)
+    const kept = await protectedFiles(f.home)
+    await writeExecutable(path.join(f.path.split(":")[0]!, "mv"), `#!/bin/sh
+set -eu
+/bin/mv "$@"
+if [ "$3" = "$HOME/.ycoding/bin/.ycoding-native-release" ] && [ ! -e "$FIXTURE/signal" ]; then
+  printf '%s' '${signal}' > "$FIXTURE/signal"
+  kill -${signal} "$PPID"
+fi
+`)
+    const result = await f.invoke([], { YCODING_PROGRESS: "1" })
+    expect(await readFile(path.join(f.fixture, "signal"), "utf8")).toBe(signal)
+    expect(result.exitCode, result.stderr).toBe(1)
+    expect(result.stdout.split("\n").filter((line) => line === "YCODING_ROLLED_BACK")).toEqual(["YCODING_ROLLED_BACK"])
+    expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toBe(`0.4.6 ${digest(nativeExecutable)} ${digest(runtimeScript("0.4.6"))}\n`)
+    expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript("0.4.6"))
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript("0.4.6"))
+    await kept()
+    const retry = await f.invoke([])
+    expect(retry.exitCode, retry.stderr).toBe(0)
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(stable))
+    await kept()
+  }, 60_000)
+
+  test.each([["Darwin", "0.4.3-alpha.4", "0.4.8"], ["Linux", "0.4.3-alpha.3", "0.4.8"], ["Darwin", stable, updateFixture], ["Linux", stable, updateFixture]] as const)("on %s only an explicit unpinned selection returns to %s from private %s", async (system, version, newer) => {
+    const f = system === "Linux" ? await linuxAlpha(version) : await desktopFixture(version)
+    const install = path.join(f.home, ".ycoding/bin")
+    await installedAs(install, newer)
+    const script = system === "Linux" ? installer : path.join(f.fixture, "install.sh")
+    const pinned = await runInstaller(f, { YCODING_EXPECTED_RUNTIME_SHA256: digest(runtimeScript(version)) }, ["--cli-only"], script)
+    expect(pinned.exitCode).toBe(1)
+    expect(pinned.stderr).toContain(`Refusing to downgrade verified ycoding ${newer} to ${version}`)
+    expect(await releaseRequests(f)).toEqual([])
+    expect(await Bun.file(path.join(install, "ycoding-runtime")).text()).toBe(prior)
+    const result = await runInstaller(f, {}, [], script)
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await Bun.file(path.join(install, ".ycoding-native-release")).text()).toBe(`${version} ${digest(nativeExecutable)} ${digest(runtimeScript(version))}\n`)
+    expect(await Bun.file(path.join(install, "ycoding-runtime")).text()).toBe(runtimeScript(version))
+    if (system === "Darwin") expect(await Bun.file(path.join(f.home, "Applications/YCoding Desktop.app/Contents/Resources/backend/ycoding-runtime")).text()).toBe(runtimeScript(version))
+  })
+
+  test("the versioned Linux alpha.3 installer resumes an interrupted alpha.2 upgrade without permitting a return", async () => {
+    const version = "0.4.3-alpha.3"
+    const f = await linuxAlpha(version)
+    const install = path.join(f.home, ".ycoding/bin")
+    await installedAs(install, "0.4.3-alpha.2")
+    const store = path.join(f.home, ".ycoding/data/core.redb")
+    await Bun.write(store, "retained data")
+    await killAfterMoves(f)
+    const cut = await runInstaller(f, { KILL_AFTER: "4" })
+    expect(cut.exitCode).not.toBe(0)
+    const moves = Bun.file(path.join(f.fixture, "moves"))
+    expect(await moves.exists(), cut.stderr).toBe(true)
+    expect(await moves.text()).toBe("4\n")
+    const requests = await releaseRequests(f)
+    expect(requests).toHaveLength(2)
+    const refused = await runInstaller(f, { YCODING_VERSION: "0.4.3-alpha.2" })
+    expect(refused.stderr).toContain(`ycoding ${version} cannot go back to 0.4.3-alpha.2`)
+    expect(refused.exitCode).toBe(1)
+    expect(await releaseRequests(f)).toEqual(requests)
+    const retry = await runInstaller(f)
+    expect(retry.exitCode, retry.stderr).toBe(0)
+    expect(await releaseRequests(f)).toEqual([...requests, ...requests])
+    expect(await Bun.file(path.join(install, ".ycoding-native-release")).text()).toBe(`${version} ${digest(nativeExecutable)} ${digest(runtimeScript(version))}\n`)
+    expect(await Bun.file(path.join(install, "ycoding")).text()).toBe(nativeExecutable)
+    expect(await Bun.file(path.join(install, "ycoding-runtime")).text()).toBe(runtimeScript(version))
+    expect(await Bun.file(store).text()).toBe("retained data")
+  })
+
+  test("a failed alpha.4 Desktop replacement returns to the installed alpha.3 pair before commit", async () => {
+    const prior = await desktopFixture("0.4.3-alpha.3")
+    const first = await prior.run()
+    expect(first.exitCode, first.stderr).toBe(0)
+    const update = await desktopFixture("0.4.3-alpha.4")
+    const receipt = Bun.file(path.join(prior.install, ".ycoding-native-release"))
+    const original = await receipt.text()
+    await failFirstMove(update, ".ycoding-native-release")
+    const attempt = () => runInstaller({ ...update, home: prior.home }, {}, [], path.join(update.fixture, "install.sh"))
+    const failed = await attempt()
+    expect(failed.exitCode).toBe(1)
+    expect(failed.stderr).toContain("Failed to install the native release receipt")
+    expect(await receipt.text()).toBe(original)
+    expect(await Bun.file(path.join(prior.desktop, "Contents/Resources/backend/ycoding-runtime")).text()).toBe(runtimeScript(prior.version))
+    expect(await Bun.file(path.join(prior.install, "ycoding-runtime")).text()).toBe(runtimeScript(prior.version))
+    const retry = await attempt()
+    expect(retry.exitCode, retry.stderr).toBe(0)
+    expect(await receipt.text()).toBe(`${update.version} ${digest(nativeExecutable)} ${digest(runtimeScript(update.version))}\n`)
+    expect(await Bun.file(path.join(prior.desktop, "Contents/Resources/backend/ycoding-runtime")).text()).toBe(runtimeScript(update.version))
   })
 
   test.each([5, 6, 7, 8, 9, 10, 11, 12, 13])("an interrupted alpha update at move %d guards its store but can finish", async (move) => {
@@ -587,6 +985,7 @@ exit 0
     const cases = [
       { installed: "0.4.7", selected: "0.4.6", named: false },
       { installed: "0.4.7", selected: "0.4.5", named: true },
+      { installed: "0.4.7", selected: "0.4.3-alpha.4", named: true },
       { installed: "0.4.6", selected: "0.4.2", named: false },
     ]
     for (const item of cases) {
@@ -601,6 +1000,17 @@ exit 0
 })
 
 describe("native release installer", () => {
+  test("alpha.4 is opt-in, never the implicit stable version", async () => {
+    const fixture = await setup()
+    await writeFile(path.join(fixture.fixture, "releases"), JSON.stringify([
+      { tag_name: "v0.4.3-alpha.4", draft: false, prerelease: true },
+      { tag_name: "v0.4.2", draft: false, prerelease: false },
+    ]))
+    const result = await runInstaller(fixture, { YCODING_VERSION: "" }, ["--check"])
+    expect(result.stdout, result.stderr).toBe("- 0.4.2\n")
+    expect(await releaseRequests(fixture)).toEqual([releaseListURL])
+  })
+
   test("selects and verifies 0.1.0 as the first native release", async () => {
     const f = await desktopFixture("0.1.0")
     const result = await runInstaller(f, { YCODING_VERSION: "" }, [], path.join(f.fixture, "install.sh"))
@@ -2157,7 +2567,7 @@ case "\${5##*/}" in
   'YCoding Desktop.app') id=app.ycoding.desktop; [ "$(cat "$5/Contents/_CodeSignature/CodeResources")" = 'desktop seal' ] ;;
   *) exit 22 ;;
 esac
-[ "$4" = "=identifier \\\"$id\\\" and certificate leaf = H\\\"${pinnedSigner}\\\"" ]
+[ "$4" = "=identifier \\"$id\\" and certificate leaf = H\\"${pinnedSigner}\\"" ]
 printf '%s\\n' "$id" >> "$FIXTURE/signatures"
 `)
   return { ...f, run: () => runInstaller(f, { YCODING_VERSION: version }, [], script) }
@@ -2387,7 +2797,7 @@ describe.skipIf(process.platform !== "darwin")("a pinned macOS reinstall", () =>
 })
 
 describe("Linux x64 releases", () => {
-  test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.30", "0.4.3", "0.4.6"])("refuses Linux for v%s and names the first Linux version before any request", async (version) => {
+  test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.4", "0.4.3-alpha.30", "0.4.3-alpha.40", "0.4.3-alpha.5", "0.4.3", "0.4.6"])("refuses Linux for v%s and names the first Linux version before any request", async (version) => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version })
     const result = await runInstaller(fixture, { YCODING_VERSION: version })
     expect(result.exitCode).not.toBe(0)

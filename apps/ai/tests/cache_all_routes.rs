@@ -458,3 +458,216 @@ fn chat_usage_reports_the_cache_read_in_every_documented_shape_and_stays_unrepor
         assert_eq!(reported.cache_write_input_tokens, None, "{usage}");
     }
 }
+
+fn settled_usage(request: &Request, frames: &[&str]) -> ycoding_ai::llm::Usage {
+    let mut parser = request.model.route.protocol.parser(request);
+    let mut events = Vec::new();
+    for frame in frames {
+        events.extend(parser.push(&parse_json(frame).unwrap()).unwrap());
+    }
+    let reported = parser.reported_usage();
+    events.extend(parser.finish().unwrap());
+    let result = Response::from_events(events).unwrap().usage.unwrap();
+    assert_eq!(reported.as_ref(), Some(&result));
+    result
+}
+
+#[test]
+fn input_denominators_follow_the_provider_not_output_or_context_totals() {
+    let codex = openai_codex::model(
+        "gpt-6.3-astra",
+        openai_codex::Config::new(Credential::value("fixture")),
+    )
+    .unwrap();
+    let sign_in = claude_code::route(Arc::new(Account), claude_code::Settings::default());
+    let responses = [
+        r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":60,"cache_write_tokens":10},"output_tokens":25,"total_tokens":125}}}"#,
+    ];
+    let messages = [
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":30,"cache_read_input_tokens":60,"cache_creation_input_tokens":10}}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}"#,
+        r#"{"type":"message_stop"}"#,
+    ];
+    let chat = [
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":10},"completion_tokens":25,"total_tokens":125}}"#,
+    ];
+    for (request, frames) in [
+        (Request::new(codex), responses.as_slice()),
+        (
+            request(Route::openai_responses(), None, "gpt-6.3-astra"),
+            responses.as_slice(),
+        ),
+        (router("openai/gpt-6-luna"), responses.as_slice()),
+        (
+            request(Route::openai_chat(), None, "fixture"),
+            chat.as_slice(),
+        ),
+        (
+            request(Route::anthropic(), None, "claude-opus-5"),
+            messages.as_slice(),
+        ),
+        (request(sign_in, None, "claude-opus-5"), messages.as_slice()),
+    ] {
+        let usage = settled_usage(&request, frames);
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.non_cached_input_tokens,
+                usage.cache_read_input_tokens,
+                usage.cache_write_input_tokens,
+                usage.output_tokens,
+                usage.total_tokens
+            ),
+            (
+                Some(100.0),
+                Some(30.0),
+                Some(60.0),
+                Some(10.0),
+                Some(25.0),
+                Some(125.0)
+            ),
+            "{}",
+            request.model.route.id
+        );
+    }
+}
+
+#[test]
+fn a_reported_cache_count_alone_is_not_an_input_denominator() {
+    let interactions = Request::new(
+        ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
+            access_token: Credential::value("fixture"),
+            identity: ycoding_ai::google_interactions::Identity {
+                user_agent: "fixture".into(),
+                google_api_client: "fixture".into(),
+            },
+            defaults: Default::default(),
+        })
+        .model("gemini-4-neon"),
+    );
+    for (request, frame) in [
+        (
+            request(Route::openai_responses(), None, "gpt-6.3-astra"),
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens_details":{"cached_tokens":6}}}}"#,
+        ),
+        (
+            request(Route::openai_chat(), None, "fixture"),
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_cache_hit_tokens":6}}"#,
+        ),
+        (
+            request(
+                ycoding_ai::google::route(Default::default()),
+                None,
+                "gemini-3.8-flash",
+            ),
+            r#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"cachedContentTokenCount":6}}"#,
+        ),
+        (
+            interactions,
+            r#"{"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_cached_tokens":6}}}"#,
+        ),
+    ] {
+        let usage = settled_usage(&request, &[frame]);
+        assert_eq!(
+            usage.cache_read_input_tokens,
+            Some(6.0),
+            "{}",
+            request.model.route.id
+        );
+        assert_eq!(usage.cache_write_input_tokens, None);
+        assert_eq!(usage.input_tokens, None, "{}", request.model.route.id);
+        assert_eq!(usage.non_cached_input_tokens, None);
+    }
+}
+
+#[test]
+fn interrupted_cache_only_reports_keep_the_count_without_implying_a_complete_input() {
+    for (route, frame) in [
+        (
+            Route::anthropic(),
+            r#"{"type":"message_start","message":{"usage":{"cache_read_input_tokens":6,"cache_creation_input_tokens":2}}}"#,
+        ),
+        (
+            Route::openai_responses(),
+            r#"{"type":"response.in_progress","response":{"usage":{"input_tokens_details":{"cached_tokens":6,"cache_write_tokens":2}}}}"#,
+        ),
+    ] {
+        let request = Request::new(route.model("fixture"));
+        let mut parser = route.protocol.parser(&request);
+        parser.push(&parse_json(frame).unwrap()).unwrap();
+        assert!(parser.finish().is_err());
+        let observed = parser.reported_usage().unwrap();
+        assert_eq!(observed.cache_read_input_tokens, Some(6.0));
+        assert_eq!(observed.cache_write_input_tokens, Some(2.0));
+        assert_eq!(observed.input_tokens, None);
+        assert_eq!(observed.non_cached_input_tokens, None);
+        assert_eq!(observed.total_tokens, None);
+    }
+}
+
+#[test]
+fn failed_and_following_attempts_keep_missing_zero_and_reported_usage_separate() {
+    let request = request(Route::openai_responses(), None, "gpt-6.3-astra");
+    let mut first = request.model.route.protocol.parser(&request);
+    first.push(&parse_json(r#"{"type":"response.in_progress","response":{"usage":{"input_tokens":80,"input_tokens_details":{"cached_tokens":60}}}}"#).unwrap()).unwrap();
+    assert!(first.push(&parse_json(r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"unavailable"}}}"#).unwrap()).is_err());
+    let partial = first.reported_usage().unwrap();
+    assert_eq!(
+        (partial.input_tokens, partial.cache_read_input_tokens),
+        (Some(80.0), Some(60.0))
+    );
+    for (details, read) in [
+        ("{}", None),
+        (r#"{"cached_tokens":0}"#, Some(0.0)),
+        (r#"{"cached_tokens":30}"#, Some(30.0)),
+    ] {
+        let details: Value = serde_json::from_str(details).unwrap();
+        let frame = serde_json::json!({"type":"response.completed","response":{"usage":{"input_tokens":50,"input_tokens_details":details}}}).to_string();
+        let next = settled_usage(&request, &[&frame]);
+        assert_eq!(
+            (next.input_tokens, next.cache_read_input_tokens),
+            (Some(50.0), read)
+        );
+        assert_eq!(next.cache_write_input_tokens, None);
+        assert_eq!(first.reported_usage().as_ref(), Some(&partial));
+    }
+}
+
+#[test]
+fn chat_cache_hits_and_misses_supply_a_total_only_when_both_are_reported() {
+    let request = request(Route::openai_chat(), None, "deepseek-chat");
+    for (raw, total, uncached, read) in [
+        (
+            r#"{"prompt_cache_hit_tokens":60,"prompt_cache_miss_tokens":40}"#,
+            Some(100.0),
+            Some(40.0),
+            Some(60.0),
+        ),
+        (
+            r#"{"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":40}"#,
+            Some(40.0),
+            Some(40.0),
+            Some(0.0),
+        ),
+        (r#"{"prompt_cache_miss_tokens":40}"#, None, Some(40.0), None),
+        (
+            r#"{"prompt_tokens":100,"prompt_cache_hit_tokens":60,"prompt_cache_miss_tokens":100}"#,
+            Some(100.0),
+            Some(40.0),
+            Some(60.0),
+        ),
+    ] {
+        let frame =
+            format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"stop"}}],"usage":{raw}}}"#);
+        let usage = settled_usage(&request, &[&frame]);
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.non_cached_input_tokens,
+                usage.cache_read_input_tokens
+            ),
+            (total, uncached, read),
+            "{raw}"
+        );
+    }
+}

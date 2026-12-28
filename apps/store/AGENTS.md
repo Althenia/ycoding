@@ -20,7 +20,7 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 | `src/compression.rs` | Transparent version-flagged (`0x80`) `flate2` raw-deflate framing (256 B to 8 MiB, larger records are stored raw so a growing message does not hold the writer; saves up to 128 MiB, inflates up to 1 GiB) for domain tables and `usage_cells` |
 | `src/catalog.rs`, `src/key.rs`, `src/metadata.rs` | Table and index declarations, key codec, `storage_metadata` verification |
 | `src/native/mod.rs` | `catalog(DatabaseKind)`: the exact table set of each database |
-| `src/upgrade.rs`, `src/upgrade/` | Pinned predecessor manifests, backed-up upgrade to the current catalog, row converters and `projections.rs` replay checks |
+| `src/upgrade.rs`, `src/upgrade/` | Pinned predecessor manifests, backed-up catalog upgrades, row conversion, usage coverage checks and resumable sealing |
 | `src/session/` | Event, Session, message, pending, task, context and instruction tables ([guide](./src/session/AGENTS.md)) |
 | `src/project/`, `src/coordination/`, `src/resources/`, `src/model_incident/`, `src/mcp_events.rs`, `src/usage_cells.rs`, `src/workspace_view/` | Other domain tables and their operations |
 | `src/meeting/` | The separate `meetings.redb` catalog |

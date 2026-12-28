@@ -146,18 +146,18 @@ pub(super) fn headline_text(report: Option<&Report>, series: &DockSeries) -> Str
     let Some(report) = report else {
         return "—".into();
     };
-    let Some(ledger) = report.ledger.as_ref() else {
+    if report.ledger.is_none() {
         return "—".into();
-    };
+    }
     match series.metric {
         LedgerMetric::Tokens => {
-            let total = series.total_input + series.total_output;
+            let total = series.total_input.saturating_add(series.total_output);
             if series.measured_days == 0 {
                 "No requests".into()
-            } else if total == 0 && ledger.tokens.is_none() {
+            } else if !series.bars.iter().any(|bar| bar.tokens_reported) {
                 "No counts".into()
             } else {
-                compact_tokens(total)
+                series.bounds.total(total)
             }
         }
         LedgerMetric::Cost => {
@@ -186,8 +186,8 @@ pub(super) fn bar_detail_text(bar: &DockBar, _metric: LedgerMetric) -> String {
     let tokens = if bar.tokens_reported {
         format!(
             "{} in · {} out",
-            compact_tokens(bar.input_tokens),
-            compact_tokens(bar.output_tokens)
+            bar.bounds.input(bar.input_tokens),
+            bar.bounds.output(bar.output_tokens)
         )
     } else {
         "no counts".into()
@@ -508,7 +508,7 @@ pub(super) fn render(
                 .gap_1()
                 .child(bar_grid_lines(palette))
                 .children(series.bars.iter().enumerate().map(|(index, bar)| {
-                    let bar_tokens = bar.input_tokens + bar.output_tokens;
+                    let bar_tokens = bar.input_tokens.saturating_add(bar.output_tokens);
                     let height = if report.is_some() && bar.value > 0.0 {
                         ((bar.value / axis) as f32 * BAR_TRACK_HEIGHT).clamp(2.0, BAR_TRACK_HEIGHT)
                     } else {
@@ -656,7 +656,7 @@ pub(super) fn render(
                             .rounded(px(2.))
                             .bg(rgb(palette.accent_graphic)),
                     )
-                    .child(format!("{} input", compact_tokens(series.total_input))),
+                    .child(format!("{} input", series.bounds.input(series.total_input))),
             )
             .child(
                 div()
@@ -669,7 +669,10 @@ pub(super) fn render(
                             .rounded(px(2.))
                             .bg(rgb(palette.note_graphic)),
                     )
-                    .child(format!("{} output", compact_tokens(series.total_output))),
+                    .child(format!(
+                        "{} output",
+                        series.bounds.output(series.total_output)
+                    )),
             ),
         None => div()
             .id("usage-dock-unit")
@@ -1210,6 +1213,7 @@ mod tests {
                 spend: Some(Spend::Priced(1.50)),
                 input_tokens: Some(100_000),
                 output_tokens: Some(20_000),
+                bounds: Default::default(),
             },
             SpendDay {
                 date: "2026-12-14".into(),
@@ -1217,6 +1221,7 @@ mod tests {
                 spend: None,
                 input_tokens: None,
                 output_tokens: None,
+                bounds: Default::default(),
             },
             SpendDay {
                 date: "2026-12-15".into(),
@@ -1224,6 +1229,7 @@ mod tests {
                 spend: Some(Spend::Incomplete(0.80)),
                 input_tokens: Some(50_000),
                 output_tokens: Some(10_000),
+                bounds: Default::default(),
             },
             SpendDay {
                 date: "2026-12-16".into(),
@@ -1231,6 +1237,7 @@ mod tests {
                 spend: Some(Spend::Priced(2.20)),
                 input_tokens: Some(180_000),
                 output_tokens: Some(40_000),
+                bounds: Default::default(),
             },
             SpendDay {
                 date: "2026-12-17".into(),
@@ -1238,6 +1245,7 @@ mod tests {
                 spend: Some(Spend::Unreported),
                 input_tokens: Some(10_000),
                 output_tokens: Some(5_000),
+                bounds: Default::default(),
             },
             SpendDay {
                 date: "2026-12-18".into(),
@@ -1245,6 +1253,7 @@ mod tests {
                 spend: Some(Spend::Priced(0.50)),
                 input_tokens: Some(40_000),
                 output_tokens: Some(10_000),
+                bounds: Default::default(),
             },
             SpendDay {
                 date: "2026-12-19".into(),
@@ -1252,6 +1261,7 @@ mod tests {
                 spend: Some(Spend::Priced(3.00)),
                 input_tokens: Some(220_000),
                 output_tokens: Some(55_000),
+                bounds: Default::default(),
             },
         ]
     }
@@ -1383,11 +1393,35 @@ mod tests {
                 spend: Some(Spend::Priced(0.)),
                 input_tokens: tokens,
                 output_tokens: tokens,
+                bounds: Default::default(),
             };
             let series = build_ledger_bars(&[day], LedgerRange::Days7, LedgerMetric::Tokens);
             assert_eq!(
                 bar_detail_text(&series.bars[0], LedgerMetric::Tokens),
                 format!("Sat · {detail} · $0.00")
+            );
+        }
+    }
+
+    #[test]
+    fn cache_accounting_dock_keeps_the_input_bound_through_weekly_grouping() {
+        let entry = serde_json::json!({"key":"1970-01-29","logical":1,"usageReportedRequests":1,
+            "tokens":{"input":60,"output":11,"reasoning":2,"cache":{"read":25,"write":8}},
+            "cacheReadReported":true,"cacheWriteReported":false,"cost":1.25});
+        let data = serde_json::json!({"status":"ready","daily":{"total":entry,"rows":[entry]}});
+        for range in [LedgerRange::Days7, LedgerRange::Weeks4] {
+            let query = crate::usage::Query {
+                ledger_range: range,
+                ..Default::default()
+            };
+            let report = crate::usage::present(&query, &data, 28 * 86_400_000);
+            let days = &report.ledger.as_ref().unwrap().days;
+            let series = build_ledger_bars(days, range, LedgerMetric::Tokens);
+            assert_eq!(headline_text(Some(&report), &series), "≥106");
+            let last = series.bars.last().unwrap();
+            assert_eq!(
+                bar_detail_text(last, LedgerMetric::Tokens),
+                format!("{} · ≥93 in · 13 out · $1.25", last.label)
             );
         }
     }
@@ -1421,6 +1455,7 @@ mod tests {
             spend: Some(Spend::Unreported),
             input_tokens: Some(1_000),
             output_tokens: Some(500),
+            bounds: Default::default(),
         }];
         let unpriced_series =
             build_ledger_bars(&unpriced_only, LedgerRange::Days7, LedgerMetric::Cost);
@@ -1512,6 +1547,7 @@ mod tests {
                             total_tokens: 2000,
                             input_tokens: 1800,
                             output_tokens: 200,
+                            bounds: Default::default(),
                             tokens_reported: true,
                             cost: Spend::Priced(4.50),
                             requests: 3,

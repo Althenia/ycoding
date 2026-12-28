@@ -11,9 +11,14 @@ import "./usage-speed.css"
 
 const grouped = new Intl.NumberFormat("en-US")
 const oneDecimal = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 })
-const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 })
 
-type ChartSeries = { readonly id: string; readonly label: string; readonly values: readonly (number | undefined)[]; readonly color: string }
+type ChartSeries = {
+  readonly id: string
+  readonly label: string
+  readonly values: readonly (number | undefined)[]
+  readonly color: string
+  readonly lowerBounds?: readonly boolean[]
+}
 
 function SeriesChart(props: {
   readonly id: string
@@ -30,14 +35,26 @@ function SeriesChart(props: {
   const [open, setOpen] = createSignal(false)
   const values = () => props.series.map((entry) => entry.values)
   const max = createMemo(() => chartMax(values(), props.mode === "stacked"))
-  const measured = () => props.series.some((entry) => entry.values.some((value) => value !== undefined && (props.mode === "line" || value > 0)))
+  const measured = () => props.series.some((entry) => entry.values.some((value) => value !== undefined && (props.mode === "line" || props.id === "tokens" || value > 0)))
   const ids = createMemo(() => props.series.map((entry) => entry.id))
   const lines = createMemo(() => props.series.map((entry) => lineSegments(entry.values, max())))
   const bars = createMemo(() => stackedBars(values(), max()))
   const ticks = () => [props.labels[0], props.labels[Math.floor((props.labels.length - 1) / 2)], props.labels.at(-1)]
-  const summary = () => `${props.title}: ${props.series.map((entry) => `${entry.label} peak ${props.format(Math.max(0, ...entry.values.flatMap((value) => value === undefined ? [] : [value])))}`).join(", ")}; exact values are in the table`
+  const partial = () => props.series.some((entry) => entry.lowerBounds?.some(Boolean))
+  const summary = () => {
+    const peaks = props.series.flatMap((entry) => {
+      const samples = entry.values.filter((value) => value !== undefined)
+      if (!samples.length) return []
+      return [`${entry.label} peak ${entry.lowerBounds?.some(Boolean) ? "≥" : ""}${props.format(Math.max(...samples))}`]
+    })
+    return `${props.title}: ${peaks.join(", ")}; ${partial() ? "values and lower bounds" : "exact values"} are in the table`
+  }
+  const cell = (entry: ChartSeries, row: number) => {
+    const value = entry.values[row]
+    return value === undefined ? "" : `${entry.lowerBounds?.[row] ? "≥" : ""}${props.format(value)}`
+  }
   return <div class="usage-series" data-chart={props.id}>
-    <div class="usage-series__head"><div><UsageHeading level={3}><Icon name={props.icon} />{props.title}</UsageHeading><p>{props.note}</p></div>
+    <div class="usage-series__head"><div><UsageHeading level={3}><Icon name={props.icon} />{props.title}</UsageHeading><p>{props.note}{partial() ? " · ≥ marks lower bounds" : ""}</p></div>
       <Show when={measured()}><button type="button" aria-expanded={open()} aria-controls={tableID} onClick={() => setOpen(!open())}><Icon name="sessions" />{open() ? "Hide table" : "View table"}</button></Show></div>
     <Show when={measured()} fallback={<p class="usage-series__empty">{props.empty}</p>}>
       <svg viewBox={`0 0 ${chartWidth} ${chartHeight + 4}`} role="img" aria-label={summary()} preserveAspectRatio="none">
@@ -55,7 +72,7 @@ function SeriesChart(props: {
       <ul class="usage-series__legend" aria-label={`${props.title} series`}><For each={ids()}>{(id, index) => <li><span class="usage-series__swatch" style={{ background: props.series[index()]?.color }} aria-hidden="true" />{props.series[index()]?.label ?? id}</li>}</For></ul>
       <Show when={open()}><div id={tableID} class="usage-table-wrap"><table><caption>{props.title}</caption>
         <thead><tr><th scope="col">Time</th><For each={props.series}>{(entry) => <th scope="col">{entry.label}</th>}</For></tr></thead>
-        <tbody><Index each={props.labels}>{(label, row) => <tr><th scope="row">{label()}</th><For each={props.series}>{(entry) => <td>{entry.values[row] === undefined ? "" : props.format(entry.values[row]!)}</td>}</For></tr>}</Index></tbody>
+        <tbody><Index each={props.labels}>{(label, row) => <tr><th scope="row">{label()}</th><For each={props.series}>{(entry) => <td>{cell(entry, row)}</td>}</For></tr>}</Index></tbody>
       </table></div></Show>
     </Show>
   </div>
@@ -98,16 +115,18 @@ export function GenerationOverview(props: { readonly live: UsageLive | undefined
 export function UsageTrends(props: { readonly periodDays: number; readonly daily: UsageReport | undefined; readonly now: number; readonly timeZone: string | undefined; readonly zoneLabel: string; readonly scope?: string | undefined }) {
   const days = createMemo(() => trendDays(props.daily, props.now, props.timeZone).slice(-props.periodDays))
   const labels = () => days().map((day) => day.key)
+  const partialTokens = createMemo(() => days().map((day) => day.partialTokens))
+  const reported = (field: "input" | "output" | "reasoning") => days().map((day) => day.requests > 0 ? day[field] : undefined)
   const note = () => `${props.zoneLabel} · ${props.periodDays === 1 ? "Today" : `last ${props.periodDays} days`}${props.scope === undefined ? "" : ` · ${props.scope}`}`
   return <section class="usage-trends" aria-label="Performance over time" data-group="trends">
     <SeriesChart id="requests" title="Request volume" icon="sessions" note={note()} labels={labels()} series={[{ id: "requests", label: "Requests", values: days().map((day) => day.requests), color: green }]} mode="stacked" format={(value) => grouped.format(value)} empty="No requests in this period." />
-    <SeriesChart id="tokens" title="Token consumption" icon="hash" note={note()} labels={labels()} mode="stacked" format={(value) => compact.format(value)} empty="No tokens recorded in this period."
+    <SeriesChart id="tokens" title="Token consumption" icon="hash" note={note()} labels={labels()} mode="stacked" format={(value) => grouped.format(value)} empty="No tokens recorded in this period."
       series={[
-        { id: "input", label: "Input", values: days().map((day) => day.input), color: green },
-        { id: "output", label: "Output", values: days().map((day) => day.output), color: yellow },
-        { id: "reasoning", label: "Reasoning", values: days().map((day) => day.reasoning), color: muted },
-        { id: "cacheRead", label: "Cache read", values: days().map((day) => day.cacheRead), color: soft },
-        { id: "cacheWrite", label: "Cache write", values: days().map((day) => day.cacheWrite), color: border },
+        { id: "input", label: "Input", values: reported("input"), lowerBounds: partialTokens(), color: green },
+        { id: "output", label: "Output", values: reported("output"), lowerBounds: partialTokens(), color: yellow },
+        { id: "reasoning", label: "Reasoning", values: reported("reasoning"), lowerBounds: partialTokens(), color: muted },
+        { id: "cacheRead", label: "Cache read", values: days().map((day) => day.cacheRead), lowerBounds: days().map((day) => day.partialRead), color: soft },
+        { id: "cacheWrite", label: "Cache write", values: days().map((day) => day.cacheWrite), lowerBounds: days().map((day) => day.partialWrite), color: border },
       ]} />
     <SeriesChart id="ttft" title="Time to first output" icon="zap" note={`${note()} · daily percentiles`} labels={labels()} mode="line" format={latencyLabel} empty="No first-output samples in this period."
       series={[{ id: "p50", label: "p50", values: days().map((day) => day.ttftP50), color: green }, { id: "p95", label: "p95", values: days().map((day) => day.ttftP95), color: yellow }]} />

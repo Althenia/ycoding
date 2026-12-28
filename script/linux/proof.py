@@ -9,6 +9,7 @@ sys.dont_write_bytecode = True
 import suites
 
 CHECKS = json.loads((Path(__file__).parent / "checks.json").read_text())
+ALPHAS = ("0.4.3-alpha.2", "0.4.3-alpha.3")
 ROSETTA = "UNPROVEN full: this bubblewrap cannot run under Rosetta emulation; the command did not run"
 
 
@@ -29,10 +30,10 @@ def write(path, value):
 
 
 def fixture_version(version):
-    if version in {"0.4.3-alpha.2", "0.4.3-alpha.3"}:
+    if version in ALPHAS:
         return "0.4.8"
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        sys.exit("Expected a numeric release, 0.4.3-alpha.2 or 0.4.3-alpha.3")
+        sys.exit(f"Expected a numeric release or one of: {', '.join(ALPHAS)}")
     base, patch = version.rsplit(".", 1)
     return f"{base}.{int(patch) + 1}"
 
@@ -191,4 +192,5 @@ def main():
     sys.exit(1 if open_items else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

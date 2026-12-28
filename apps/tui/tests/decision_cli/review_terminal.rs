@@ -148,6 +148,7 @@ impl Pty {
         let mut command = self.env.command();
         command
             .args(args)
+            .env_remove("NO_COLOR")
             .env("TERM", "xterm-256color")
             .stdin(slave.try_clone().unwrap())
             .unwrap()
@@ -325,7 +326,12 @@ pub(super) async fn saved_session(
             .await;
     } else {
         pty.until("Last reported").await;
-        pty.until("Synchronizing session…").await;
+        assert!(
+            !pty.screen
+                .screen()
+                .contents()
+                .contains("Synchronizing session…")
+        );
     }
     assert!(!pty.screen.screen().contents().contains("Reconnecting"));
     pty.key(b"Queued while syncing\rKeep this draft editable");

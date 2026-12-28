@@ -50,6 +50,47 @@ const openComponentScreen = async (screen: number, width: number, height: number
   return page
 }
 
+test("guided navigation starts from the index, preserves checks, stops on input and never resumes", async () => {
+  const page = await openComponentScreen(135, 375, 812)
+  try {
+    const open = async () => {
+      await page.evaluate(`document.querySelector('#checkBar [data-action="screens"]').click()`)
+      await until(page, `document.querySelector('#directory[open] [data-action="guide"]') !== null`, "guided tour launcher")
+      await page.evaluate(`document.querySelector('#directory [data-action="guide"]').click()`)
+      await until(page, `document.querySelector('#tourBar [role="progressbar"]')?.getAttribute('aria-valuenow') === '1'`, "live transcript guide")
+    }
+    const before = await page.evaluate(`JSON.stringify([location.href, localStorage.getItem("ycoding.remote.view"), Object.entries(localStorage).filter(([key]) => key.startsWith('ycoding.screen-review:'))])`, decodeString)
+    await open()
+    expect(await page.evaluate(`document.querySelector('#tourBar').getBoundingClientRect().right <= innerWidth && !document.querySelector('#checkBar')`, decodeBoolean)).toBe(true)
+    await page.evaluate(`document.querySelector('#tourBar [aria-label="Next scene"]').click()`)
+    await until(page, `document.querySelector('#tourBar [role="progressbar"]')?.getAttribute('aria-valuenow') === '2'`, "second scene")
+    await page.evaluate(`document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))`)
+    expect(await page.evaluate(`!!document.querySelector('#tourBar')`, decodeBoolean)).toBe(true)
+    await page.evaluate(`document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true }))`)
+    await until(page, `!document.querySelector('#tourBar') && !!document.querySelector('#checkBar')`, "work restored")
+    await open()
+    await page.evaluate(`document.querySelector('#tourBar [aria-label="Exit tour"]').click()`)
+    await until(page, `!document.querySelector('#tourBar')`, "explicit exit")
+    await open()
+    for (const name of ["Live transcript", "Jump to a decision", "Ask while you work", "Board", "Timeline", "Interactive answer", "Explore the assembly", "Inspect a part", "Audition a voice", "Live Control", "Draw on screen", "Meeting recap"]) {
+      expect(await page.evaluate(`document.querySelector('#tourBar strong')?.textContent`, decodeString)).toBe(name)
+      await page.evaluate(`document.querySelector('#tourBar [aria-label="Next scene"]').click()`)
+    }
+    await until(page, `!document.querySelector('#tourBar') && !!document.querySelector('#checkBar')`, "finished tour")
+    await open()
+    await page.pressKey("Escape", "Escape", 27)
+    await until(page, `!document.querySelector('#tourBar') && !!document.querySelector('#checkBar')`, "keyboard exit")
+    await open()
+    await page.evaluate(`document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))`)
+    await until(page, `!document.querySelector('#tourBar')`, "direct input")
+    await page.evaluate(`new Promise(resolve => setTimeout(() => resolve(true), 3100))`)
+    expect(await page.evaluate(`!document.querySelector('#tourBar') && !!document.querySelector('[data-component-state="135"]')`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`JSON.stringify([location.href, localStorage.getItem("ycoding.remote.view"), Object.entries(localStorage).filter(([key]) => key.startsWith('ycoding.screen-review:'))])`, decodeString)).toBe(before)
+  } finally {
+    await page.close()
+  }
+}, 30_000)
+
 test("#135 matches v3 standalone suite layout at 375x812 with 4 mint/cyan/lilac/rose cards in one column", async () => {
   const page = await openComponentScreen(135, 375, 812)
   try {

@@ -1,6 +1,6 @@
 use crate::{
-    Error,
-    llm::{DeltaEvent, Event, FinishReason, ToolCall},
+    Error, json,
+    llm::{DeltaEvent, Event, FinishReason, Request, ToolCall, ToolChoice},
 };
 use ycoding_schema::parse_json;
 
@@ -10,8 +10,94 @@ const CALL_BEGIN: &str = "<｜ tool▁call▁begin｜ >";
 const CALL_END: &str = "<｜ tool▁call▁end｜ >";
 const SEPARATOR: &str = "<｜ tool▁sep｜ >";
 
+pub(super) struct TextualReply {
+    candidate: Option<String>,
+    native: bool,
+    parser: TextualTools,
+}
+
+impl TextualReply {
+    pub(super) fn new(request: &Request) -> Self {
+        let route = &request.model.route;
+        let enabled = route.id == "openai-compatible-chat"
+            && route.protocol.id() == "openai-chat"
+            && request.model.id.as_str().is_some_and(|model| {
+                model
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|id| id.to_ascii_lowercase().starts_with("deepseek-"))
+            })
+            && !request.tools.is_empty()
+            && request.tool_choice != Some(ToolChoice::None);
+        Self {
+            candidate: enabled.then(String::new),
+            native: false,
+            parser: TextualTools::default(),
+        }
+    }
+
+    pub(super) fn event(&mut self, event: Event, request: &Request) -> Result<Vec<Event>, Error> {
+        if matches!(event, Event::Finish(_)) {
+            return self.parser.event(event);
+        }
+        let Some(buffer) = &mut self.candidate else {
+            return Ok(vec![event]);
+        };
+        if let Event::TextDelta(mut delta) = event {
+            if let Some(text) = delta.text.as_str() {
+                buffer.push_str(text);
+                if CALLS_BEGIN.starts_with(buffer.as_str()) || buffer.starts_with(CALLS_BEGIN) {
+                    return Ok(Vec::new());
+                }
+                delta.text = std::mem::take(buffer).into();
+            } else if !buffer.is_empty() {
+                let mut prefix = std::mem::take(buffer).into();
+                json::concat(&mut prefix, &delta.text);
+                delta.text = prefix;
+            }
+            self.candidate = None;
+            return Ok(vec![Event::TextDelta(delta)]);
+        }
+        if matches!(
+            event,
+            Event::ToolInputStart(_) | Event::ToolCall(_) | Event::ToolInputError { .. }
+        ) {
+            self.native = true;
+        }
+        let Event::TextEnd(block) = &event else {
+            return Ok(vec![event]);
+        };
+        let raw = std::mem::take(buffer);
+        self.candidate = None;
+        if raw.is_empty() {
+            return Ok(vec![event]);
+        }
+        let delta = Event::TextDelta(DeltaEvent {
+            id: block.id.clone(),
+            text: raw.into(),
+            provider_metadata: block.provider_metadata.clone(),
+        });
+        if self.native {
+            return Ok(vec![delta, event]);
+        }
+        let mut parsed = self.parser.event(delta.clone())?;
+        parsed.extend(self.parser.event(event.clone())?);
+        let valid = parsed.iter().all(|item| match item {
+            Event::ToolCall(call) => request.tools.iter().any(|tool| tool.native.is_none() && tool.name == call.name)
+                && !matches!(&request.tool_choice, Some(ToolChoice::Tool(name)) if name != &call.name),
+            Event::TextDelta(text) => text.text.as_str().is_some_and(|s| s.trim().is_empty()),
+            _ => true,
+        });
+        if valid {
+            Ok(parsed)
+        } else {
+            Ok(vec![delta, event])
+        }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct TextualTools {
+struct TextualTools {
     buffer: String,
     call: Option<String>,
     unfinished: bool,
@@ -19,7 +105,7 @@ pub(super) struct TextualTools {
 }
 
 impl TextualTools {
-    pub(super) fn event(&mut self, event: Event) -> Result<Vec<Event>, Error> {
+    fn event(&mut self, event: Event) -> Result<Vec<Event>, Error> {
         if let Event::TextDelta(delta) = event {
             let Some(text) = delta.text.as_str() else {
                 return Ok(vec![Event::TextDelta(delta)]);

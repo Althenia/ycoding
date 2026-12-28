@@ -7,7 +7,9 @@ use crate::{
         Request, Role, ToolCall, ToolChoice, ToolInputEvent, ToolResult, ToolResultValue, Usage,
     },
     provider_error::{Failure, classify},
-    route::{Executor, Prepared, Protocol, StreamParser},
+    route::{
+        Executor, InputUsageSemantics, Prepared, Protocol, StreamParser, normalize_input_usage,
+    },
 };
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 use ycoding_schema::{JsonValue, LosslessString, llm::ToolContent, parse_json};
@@ -1470,19 +1472,24 @@ impl Parser {
             .filter(|number| number.is_finite() && *number >= 0.0)
             .or(previous.reasoning_tokens)
             .filter(|thinking| output.is_none_or(|output| *thinking <= output));
-        let input = crate::route::sum_tokens(&[non_cached, read, write]);
+        let normalized = normalize_input_usage(
+            None,
+            non_cached,
+            read,
+            write,
+            InputUsageSemantics::Exclusive,
+        );
         self.usage = Some(Usage {
-            input_tokens: input,
-            non_cached_input_tokens: non_cached,
-            cache_read_input_tokens: read,
-            cache_write_input_tokens: write,
             output_tokens: output,
             reasoning_tokens: thinking,
-            total_tokens: crate::route::sum_tokens(&[input, output]),
+            total_tokens: normalized
+                .input_tokens
+                .zip(output)
+                .map(|(input, output)| input + output),
             output_may_include_unreported_reasoning: (self.unreported && thinking.is_none())
                 .then_some(true),
             provider_metadata: Some(json::object([("anthropic", native)])),
-            ..Usage::default()
+            ..normalized
         });
     }
 }
@@ -1499,6 +1506,8 @@ impl StreamParser for Parser {
             .as_ref()
             .filter(|usage| {
                 usage.input_tokens.is_some()
+                    || usage.cache_read_input_tokens.is_some()
+                    || usage.cache_write_input_tokens.is_some()
                     || usage.output_tokens.is_some()
                     || usage.reasoning_tokens.is_some()
                     || usage

@@ -9,6 +9,7 @@ use ycoding_ai::{
     llm,
 };
 use ycoding_schema::{JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, model};
+pub(crate) const HOOK_FAILURE: &str = "Session context hook failed; its changes may be incomplete.";
 static PATH: LazyLock<JsonPath> = LazyLock::new(JsonPath::default);
 
 pub async fn prepare(
@@ -18,6 +19,21 @@ pub async fn prepare(
     context: &Context,
     extensions: &[&Extension],
 ) -> Result<llm::Request, Error> {
+    Ok(
+        prepare_ordered(request, model, route_id, context, extensions)
+            .await?
+            .0,
+    )
+}
+
+pub(crate) async fn prepare_ordered(
+    request: &llm::Request,
+    model: &model::Ref,
+    route_id: Option<&str>,
+    context: &Context,
+    extensions: &[&Extension],
+) -> Result<(llm::Request, Vec<Option<String>>), Error> {
+    let mut origins = Vec::new();
     if request.model.provider != model.provider_id {
         return Err(Error::Unauthorized);
     }
@@ -105,9 +121,8 @@ pub async fn prepare(
                             route_id = route_id,
                             "Session context hook failed"
                         );
-                        output.messages.push(llm::Message::context(
-                            "Session context hook failed; its changes may be incomplete.",
-                        ));
+                        output.messages.push(llm::Message::context(HOOK_FAILURE));
+                        origins.push(None);
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -157,8 +172,13 @@ pub async fn prepare(
                         "Session context hook failed"
                     );
                 }
-                let mut origins = BTreeSet::new();
-                for (message, value) in messages.iter_mut().zip(&message_values) {
+                if messages.len() < output.messages.len() {
+                    return Err(Error::Unauthorized);
+                }
+                let mut appended_ids = BTreeSet::new();
+                for (index, (message, value)) in
+                    messages.iter_mut().zip(&message_values).enumerate()
+                {
                     let origin = match decoder(value)?
                         .optional::<f64>("origin")
                         .map_err(|_| Error::Unauthorized)?
@@ -173,35 +193,30 @@ pub async fn prepare(
                         }
                         Some(_) => return Err(Error::Unauthorized),
                         None if !extension.shared.trusted => return Err(Error::Unauthorized),
-                        None if message.id.is_some()
-                            && output
-                                .messages
-                                .iter()
-                                .any(|original| original.id == message.id) =>
+                        None if index < output.messages.len() => index,
+                        None if message.native.is_none()
+                            && message.id.as_ref().is_none_or(|id| {
+                                !output
+                                    .messages
+                                    .iter()
+                                    .any(|original| original.id.as_ref() == Some(id))
+                                    && appended_ids.insert(id.clone())
+                            }) =>
                         {
-                            (0..output.messages.len())
-                                .find(|index| {
-                                    output.messages[*index].id == message.id
-                                        && !origins.contains(index)
-                                })
-                                .ok_or(Error::Unauthorized)?
+                            origins
+                                .push(Some(format!("{}:{}", extension.identity, registration.id)));
+                            continue;
                         }
-                        None if message.native.is_some() => return Err(Error::Unauthorized),
-                        None => continue,
+                        None => return Err(Error::Unauthorized),
                     };
-                    if !origins.insert(origin) {
+                    if origin != index {
                         return Err(Error::Unauthorized);
                     }
                     let original = &output.messages[origin];
-                    if original.id != message.id
-                        || original.role != message.role
-                        || original.volatile != message.volatile
-                        || original.metadata != message.metadata
-                        || original.native != message.native
-                    {
+                    message.context_only = original.context_only;
+                    if original != message {
                         return Err(Error::Unauthorized);
                     }
-                    message.context_only = original.context_only;
                 }
                 let mut names = BTreeSet::new();
                 let tools = tools
@@ -233,7 +248,7 @@ pub async fn prepare(
             }
         }
     }
-    Ok(output)
+    Ok((output, origins))
 }
 fn same_tool_owner(next: &llm::ToolDefinition, old: &llm::ToolDefinition) -> bool {
     next.name == old.name
@@ -271,7 +286,7 @@ fn read_hint(value: JsonValue) -> Result<Hint, Error> {
         ttl_seconds: value.optional("ttl").map_err(|_| Error::Schema)?,
     })
 }
-fn text(value: &llm::TextPart) -> JsonValue {
+pub(crate) fn text(value: &llm::TextPart) -> JsonValue {
     ObjectEncoder::new()
         .field("text", &value.text)
         .optional("cache", &value.cache.as_ref().map(hint))
@@ -328,7 +343,7 @@ fn read_tool(value: &JsonValue) -> Result<llm::ToolDefinition, Error> {
         native: value.optional("native").map_err(|_| Error::Schema)?,
     })
 }
-fn message(origin: usize, value: &llm::Message) -> JsonValue {
+pub(crate) fn message(origin: usize, value: &llm::Message) -> JsonValue {
     ObjectEncoder::new()
         .field("origin", &(origin as f64))
         .optional("id", &value.id)

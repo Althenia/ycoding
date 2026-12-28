@@ -4,7 +4,10 @@ use ycoding_ai::{
     ai_sdk,
     auth::{Auth, Credential, ProviderAuth},
     google, google_interactions,
-    llm::{Message, Model, Part, Request, ToolDefinition},
+    llm::{
+        Message, Model, Part, Reasoning, Request, Role, ToolCall, ToolDefinition, ToolResult,
+        ToolResultValue,
+    },
     openai_codex, providers,
     route::{Protocol, Route},
 };
@@ -33,6 +36,49 @@ fn steps() -> Vec<Vec<Message>> {
     history.extend([Message::user("Queued follow-up")]);
     steps.push(history.clone());
     history.extend([answer("Answer two"), Message::user("Third turn")]);
+    steps.push(history.clone());
+    history.push(Message::system("Automatic state <first>"));
+    steps.push(history.clone());
+    let mut reasoning = vec![Part::Reasoning(Reasoning {
+        text: "reasoning fixture".into(),
+        encrypted: None,
+        provider_metadata: Some(parse_json(r#"{"openai":{"itemId":"rs_fixture","reasoningEncryptedContent":"state-fixture"},"anthropic":{"signature":"sig_fixture"},"google":{"thoughtSignature":"thought_fixture"}}"#).unwrap()),
+    })];
+    let ids = ["a-one", "b-two"];
+    reasoning.extend(ids.map(|id| {
+        Part::ToolCall(ToolCall {
+            id: id.into(),
+            name: "lookup".into(),
+            input: parse_json(&format!(r#"{{"key":"{id}"}}"#)).unwrap(),
+            provider_executed: None,
+            provider_metadata: None,
+        })
+    }));
+    history.push(Message::assistant(reasoning));
+    history.push(Message::new(
+        Role::Tool,
+        ids.map(|id| {
+            Part::ToolResult(ToolResult {
+                id: id.into(),
+                name: "lookup".into(),
+                result: ToolResultValue::Text(ycoding_schema::JsonValue::String(
+                    format!("result-{id}").into(),
+                )),
+                cache: None,
+                provider_executed: None,
+                provider_metadata: None,
+                output: None,
+            })
+        })
+        .into(),
+    ));
+    steps.push(history.clone());
+    history.extend([
+        Message::system("Automatic state <second>"),
+        project("state-three"),
+    ]);
+    steps.push(history.clone());
+    history.extend([answer("Answer three"), Message::user("Fourth turn")]);
     steps.push(history);
     steps
 }
@@ -185,25 +231,83 @@ fn assert_keeps_prefix(route: &str, merges_turns: bool, bodies: &[Value]) {
             step + 2
         );
     }
-    let last = bodies.last().unwrap().to_string();
-    for state in ["state-one", "state-two"] {
+    let (_, items) = conversation(bodies.last().unwrap()).unwrap();
+    let last = Value::Array(items.clone()).to_string();
+    for state in [
+        "state-one",
+        "state-two",
+        "state-three",
+        "reasoning fixture",
+        "result-a-one",
+        "result-b-two",
+    ] {
         assert_eq!(last.matches(state).count(), 1, "{route}: {state}");
+    }
+    assert_eq!(last.matches("Automatic state").count(), 2, "{route}");
+    let calls = items
+        .iter()
+        .position(|item| item.to_string().contains("a-one"))
+        .unwrap();
+    let thought = items
+        .iter()
+        .position(|item| item.to_string().contains("reasoning fixture"))
+        .unwrap();
+    assert!(thought <= calls, "{route}: reasoning moved after calls");
+    let mut suffix = last.as_str();
+    for item in [
+        "a-one",
+        "b-two",
+        "result-a-one",
+        "result-b-two",
+        "state-three",
+        "Fourth turn",
+    ] {
+        suffix = suffix
+            .split_once(item)
+            .unwrap_or_else(|| panic!("{route}: missing or reordered {item}"))
+            .1;
     }
 }
 
 fn keeps_prefix(model: Model) {
     let route = model.route.clone();
     let merges_turns = matches!(route.protocol.id(), "anthropic-messages" | "gemini");
-    let bodies = steps()
-        .into_iter()
-        .map(|messages| {
-            let prepared = route
-                .prepare(&request(model.clone(), messages))
-                .unwrap_or_else(|error| panic!("{}: cannot start: {error:?}", route.id));
-            unmarked(&serde_json::from_str(&prepared.encoded_body).unwrap())
-        })
-        .collect::<Vec<_>>();
-    assert_keeps_prefix(&route.id, merges_turns, &bodies);
+    for cache in [
+        ycoding_ai::cache::Policy::Auto,
+        ycoding_ai::cache::Policy::None,
+    ] {
+        let bodies = steps()
+            .into_iter()
+            .map(|messages| {
+                let mut request = request(model.clone(), messages);
+                request.cache = cache.clone();
+                let prepared = route
+                    .prepare(&request)
+                    .unwrap_or_else(|error| panic!("{}: cannot start: {error:?}", route.id));
+                let body: Value = serde_json::from_str(&prepared.encoded_body).unwrap();
+                assert!(
+                    body["tools"]
+                        .as_array()
+                        .is_some_and(|tools| !tools.is_empty())
+                );
+                assert!(
+                    prepared
+                        .encoded_body
+                        .contains("Required startup instructions")
+                );
+                assert_eq!(
+                    route.prepare(&request).unwrap().encoded_body,
+                    prepared.encoded_body
+                );
+                if cache == ycoding_ai::cache::Policy::None {
+                    body
+                } else {
+                    unmarked(&body)
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_keeps_prefix(&route.id, merges_turns, &bodies);
+    }
 }
 
 macro_rules! routes {
@@ -222,13 +326,17 @@ routes! {
     openai_responses_websocket_keeps_earlier_input => openai(providers::Transport::WebSocket),
     openai_codex_http_keeps_earlier_input => codex(false),
     openai_codex_websocket_keeps_earlier_input => codex(true),
+    openai_astra_keeps_earlier_input => keyed(Route::openai_responses()).model("gpt-6.3-astra"),
     openai_responses_api_key_keeps_earlier_input => keyed(Route::openai_responses()).model("gpt-5.5"),
     openai_chat_keeps_earlier_input => keyed(Route::openai_chat()).model("gpt-4.1"),
     openai_compatible_chat_keeps_earlier_input => compatible(providers::Api::Chat),
     openai_compatible_responses_keeps_earlier_input => compatible(providers::Api::Responses),
     openrouter_openai_model_keeps_earlier_input => openrouter("openai/gpt-6-luna"),
     openrouter_anthropic_model_keeps_earlier_input => openrouter("anthropic/claude-sonnet-4.5"),
+    openrouter_qwen_keeps_earlier_input => openrouter("qwen/qwen3.6-plus"),
+    openrouter_other_keeps_earlier_input => openrouter("deepseek/deepseek-v4-pro"),
     anthropic_messages_keeps_earlier_input => keyed(Route::anthropic()).model("claude-sonnet-4-5"),
+    anthropic_native_updates_keep_earlier_input => keyed(Route::anthropic()).model("claude-opus-5-5"),
     anthropic_compatible_keeps_earlier_input => Route::anthropic_compatible(
         "https://fixture.invalid/v1",
         None,
@@ -250,21 +358,28 @@ routes! {
 
 #[test]
 fn ai_sdk_package_input_keeps_earlier_input() {
-    let mut route = Route::openai_chat();
-    route.id = "ai-sdk:@openrouter/ai-sdk-provider".into();
-    let codec =
-        Arc::new(ai_sdk::Protocol::new(&Request::new(route.model("fixture-model"))).unwrap());
-    route.protocol = codec.clone();
-    route.provider_metadata_key = None;
-    let model = route.model("fixture-model");
-    let bodies = steps()
-        .into_iter()
-        .map(|messages| {
-            let mut request = request(model.clone(), messages);
-            request.provider_options = None;
-            let body = codec.lower(&request.resolved()).unwrap();
-            unmarked(&serde_json::from_str(&stringify_json(&body)).unwrap())
-        })
-        .collect::<Vec<_>>();
-    assert_keeps_prefix("ai-sdk", false, &bodies);
+    for (id, name, merges_turns) in [
+        ("ai-sdk:@openrouter/ai-sdk-provider", "fixture-model", false),
+        ("ai-sdk:@ai-sdk/anthropic", "claude-sonnet-4-5", true),
+        ("ai-sdk:@ai-sdk/anthropic", "claude-opus-5-5", true),
+        ("ai-sdk:@ai-sdk/google", "gemini-3.8-flash", false),
+        ("ai-sdk:@ai-sdk/openai", "gpt-6.3-astra", false),
+    ] {
+        let mut route = Route::openai_chat();
+        route.id = id.into();
+        let codec = Arc::new(ai_sdk::Protocol::new(&Request::new(route.model(name))).unwrap());
+        route.protocol = codec.clone();
+        route.provider_metadata_key = None;
+        let model = route.model(name);
+        let bodies = steps()
+            .into_iter()
+            .map(|messages| {
+                let mut request = request(model.clone(), messages);
+                request.provider_options = None;
+                let body = codec.lower(&request.resolved()).unwrap();
+                unmarked(&serde_json::from_str(&stringify_json(&body)).unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_keeps_prefix(id, merges_turns, &bodies);
+    }
 }

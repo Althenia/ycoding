@@ -108,7 +108,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const decisions = createMemo(() => props.decisions)
   const working = createMemo(() => {
     const state = remote.state()
-    return sessionWorking(state.view?.status, state.team?.tasks ?? [], state.team?.shells ?? []) || (state.view !== undefined && state.sessionStatus?.running.has(state.view.id) === true)
+    return sessionWorking(state.view?.status, state.team?.tasks ?? [], state.team?.shells ?? [])
   })
   const gap = createMemo(() => remote.state().history?.gap)
   const rows = createMemo<readonly TranscriptRow[]>((previous) => transcriptRows(messages(), decisions() ?? [], previous, working(), gap()), [])
@@ -963,7 +963,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       }}</For>
     </ol>
     <Show when={preview()} keyed>{target => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
-    <div class="transcript-navigation__activity" ref={activitySlot} style={{ "--activity-reserve": heldActivityHeight() !== undefined ? `${heldActivityHeight()}px` : undefined }}><TranscriptActivityRow /></div>
+    <div class="transcript-navigation__activity" ref={activitySlot} style={{ "--activity-reserve": heldActivityHeight() !== undefined ? `${heldActivityHeight()}px` : undefined }}><TranscriptActivityRow visible={props.active !== false && visibleDocument()} /></div>
     <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onReturn={returnAnchor() !== undefined ? returnToAnchor : undefined} onFind={targets().top || targets().bottom ? openFind : undefined} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
   </div>
 }

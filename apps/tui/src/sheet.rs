@@ -134,14 +134,11 @@ fn final_text(messages: &[&Value], span: &Span) -> Option<(usize, usize)> {
     })
 }
 
-/// What the newest unit is doing while it runs: when it started, its steps, its current
-/// activity and the time of its newest event.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Live {
     pub started: Option<u64>,
     pub steps: usize,
     pub current: String,
-    pub latest: Option<u64>,
 }
 
 fn target(input: &Value) -> Option<String> {
@@ -211,21 +208,6 @@ pub(crate) fn live(messages: &[&Value]) -> Option<Live> {
         .filter(|message| message["type"] == "assistant")
         .find_map(|message| message["content"].as_array().and_then(|parts| parts.last()))
         .map_or_else(|| "Waiting for the model".to_owned(), activity);
-    let latest = unit
-        .iter()
-        .flat_map(|message| {
-            let parts = message["content"].as_array().map_or(&[][..], Vec::as_slice);
-            std::iter::once(message["time"]["created"].as_u64()).chain(parts.iter().flat_map(
-                |part| {
-                    [
-                        part["state"]["time"]["start"].as_u64(),
-                        part["state"]["time"]["end"].as_u64(),
-                    ]
-                },
-            ))
-        })
-        .flatten()
-        .max();
     Some(Live {
         started: first["time"]["created"].as_u64(),
         steps: unit
@@ -233,7 +215,6 @@ pub(crate) fn live(messages: &[&Value]) -> Option<Live> {
             .filter(|message| message["type"] == "assistant")
             .count(),
         current,
-        latest,
     })
 }
 
@@ -1614,7 +1595,6 @@ mod tests {
                 started: Some(1_000),
                 steps: 1,
                 current: "Editing apps/tui/src/sheet.rs".into(),
-                latest: Some(1_000),
             })
         );
     }

@@ -186,7 +186,11 @@ impl Selection {
             if delegated {
                 super::repository_state(recall.memory.clone(), context.child).await
             } else {
-                recall.memory.status(Scope::Repository).ok()
+                let memory = recall.memory.clone();
+                crate::exec::spawn_blocking(move || memory.status(Scope::Repository).ok())
+                    .await
+                    .ok()
+                    .flatten()
             }
         } else {
             None
@@ -207,7 +211,7 @@ impl Selection {
         {
             resolved.skills = skills;
         }
-        let active = active_skills(context, &resolved.skills);
+        let active = active_skills(context, &resolved.skills).await;
         for block in &mut resolved.blocks {
             let mut sources = Vec::new();
             for mut source in std::mem::take(&mut block.sources) {
@@ -252,24 +256,55 @@ impl Selection {
 }
 
 impl Resolved {
-    pub fn restore(mut self, recall: &Context, context: &Delegation<'_>) -> Restored {
+    pub async fn restore(mut self, recall: &Context, context: &Delegation<'_>) -> Restored {
         if self.blocks.iter().any(|block| block.delegation.is_some())
             && !super::same_location(context.store, context.child)
         {
             self.blocks.retain(|block| block.delegation.is_none());
         }
-        let active = active_skills(context, &self.skills);
         let memory = self
             .memory
-            .filter(|state| memory_current(recall, context, state));
+            .filter(|state| memory_allowed(recall, context, state));
         let mut invalidated = false;
+        if let Some(state) = memory.clone() {
+            let service = recall.memory.clone();
+            let mut blocks = std::mem::take(&mut self.blocks);
+            if let Ok((checked, invalid)) = crate::exec::spawn_blocking(move || {
+                let mut invalid = false;
+                for block in &mut blocks {
+                    block.sources.retain_mut(|source| {
+                        source["kind"] != "memory"
+                            || restore_memory(source, &service, &state, &mut invalid)
+                    });
+                }
+                if service.status(Scope::Repository).as_ref() != Ok(&state) {
+                    for block in &mut blocks {
+                        block.sources.retain(|source| source["kind"] != "memory");
+                    }
+                    invalid = true;
+                }
+                (blocks, invalid)
+            })
+            .await
+            {
+                self.blocks = checked;
+                invalidated = invalid;
+            }
+        }
+        let active = active_skills(context, &self.skills).await;
+        if self.blocks.iter().any(|block| block.delegation.is_some())
+            && !super::same_location(context.store, context.child)
+        {
+            self.blocks.retain(|block| block.delegation.is_none());
+        }
+        let memory_current = memory
+            .as_ref()
+            .is_some_and(|state| memory_allowed(recall, context, state));
         for block in &mut self.blocks {
             block
                 .sources
-                .retain_mut(|source| match source["kind"].as_str() {
-                    Some("memory") => memory.as_ref().is_some_and(|state| {
-                        restore_memory(source, recall, state, &mut invalidated)
-                    }),
+                .retain(|source| match source["kind"].as_str() {
+                    Some("memory") => memory_current && source["content"].is_string(),
                     Some("skill") => {
                         allowed_skill(recall, context, &active, &self.skills, source).is_some()
                     }
@@ -277,16 +312,10 @@ impl Resolved {
                     _ => false,
                 });
         }
-        let memory_current = memory
-            .as_ref()
-            .is_some_and(|state| memory_current(recall, context, state));
         let blocks = self
             .blocks
             .into_iter()
-            .filter_map(|mut block| {
-                if !memory_current {
-                    block.sources.retain(|source| source["kind"] != "memory");
-                }
+            .filter_map(|block| {
                 if block.sources.is_empty() {
                     return None;
                 }
@@ -329,14 +358,9 @@ fn memory_allowed(recall: &Context, context: &Delegation<'_>, state: &memory::St
             .all(|action| recall.allowed(&context.child.id, context.agent, action, &resource))
 }
 
-fn memory_current(recall: &Context, context: &Delegation<'_>, state: &memory::State) -> bool {
-    memory_allowed(recall, context, state)
-        && recall.memory.status(Scope::Repository).as_ref() == Ok(state)
-}
-
 fn restore_memory(
     source: &mut Value,
-    recall: &Context,
+    service: &memory::Service,
     state: &memory::State,
     invalidated: &mut bool,
 ) -> bool {
@@ -360,9 +384,10 @@ fn restore_memory(
         let Some(id) = matched["id"].as_str() else {
             continue;
         };
-        let read = recall.memory.read_at(state, id).ok().filter(|read| {
-            read.digest == digest && current_memory(id, &read.content, &recall.memory)
-        });
+        let read = service
+            .read_at(state, id)
+            .ok()
+            .filter(|read| read.digest == digest && current_memory(id, &read.content, service));
         if let Some(read) = read {
             content = Some(read.content);
             identities.push(matched.clone());
@@ -378,13 +403,19 @@ fn restore_memory(
     true
 }
 
-fn active_skills(context: &Delegation<'_>, catalog: &[skill::Info]) -> BTreeSet<skill::Id> {
-    context
+async fn active_skills(context: &Delegation<'_>, catalog: &[skill::Info]) -> BTreeSet<skill::Id> {
+    let Some(parent) = context
         .child
         .parent_id
         .as_ref()
         .filter(|_| !catalog.is_empty())
-        .and_then(|parent| context.store.skills(parent, &[]).ok())
+    else {
+        return BTreeSet::new();
+    };
+    context
+        .store
+        .skills_async(parent, &[])
+        .await
         .unwrap_or_default()
         .into_iter()
         .filter(|status| status.state == ycoding_schema::session_skill_status::State::Active)
@@ -443,7 +474,7 @@ pub(super) fn message(delegated: bool, sources: &[Value]) -> llm::Message {
 pub(super) fn current_memory(id: &str, content: &str, service: &memory::Service) -> bool {
     memory::format::parse(id, content, service.now()).is_ok_and(|concept| {
         !concept.summary.signals.stale
-            && !matches!(concept.summary.meta.status, memory::okf::Status::Deprecated)
+            && concept.summary.meta.status.current()
             && concept.summary.meta.superseded_by.is_none()
     })
 }

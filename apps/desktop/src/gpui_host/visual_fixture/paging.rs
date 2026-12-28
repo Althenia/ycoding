@@ -1,5 +1,18 @@
 use super::*;
-use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+use gpui::{PlatformInput, ScrollDelta, ScrollEvent};
+
+pub(super) fn pull(scroll: &ScrollHandle, window: &mut Window, cx: &mut App) {
+    let position = scroll.bounds().center();
+    defer_input(
+        window,
+        cx,
+        [PlatformInput::Scroll(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(gpui::point(px(0.), px(64.))),
+            ..Default::default()
+        })],
+    );
+}
 
 struct PagingFixture {
     state: RefCell<Arc<State>>,
@@ -135,7 +148,7 @@ pub fn paging_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
         };
         cx.spawn(async move |cx| {
             let mut before = None;
-            let mut clicked = false;
+            let mut pulled = false;
             let mut settled = 0;
             for _ in 0..600 {
                 let (tx, rx) = futures_channel::oneshot::channel();
@@ -151,17 +164,17 @@ pub fn paging_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
                     let viewport = desktop.scroll.bounds();
                     let viewport_top = f32::from(viewport.origin.y);
                     let viewport_height = f32::from(viewport.size.height);
-                    if !clicked {
-                        let [left, top, width, height] = recorded("more-transcript")?;
+                    if !pulled {
+                        if recorded("more-transcript").is_some() || recorded("first-transcript").is_some() {
+                            return Some(Err("Focus still presents history buttons".to_owned()));
+                        }
                         let [_, row, _, _] = recorded("focus-prompt-resident-0")?;
-                        if row < viewport_top || row >= viewport_top + viewport_height || top < viewport_top || top + height > viewport_top + viewport_height {
-                            return Some(Err("paging baseline and load control are not visible".to_owned()));
+                        if row < viewport_top || row >= viewport_top + viewport_height {
+                            return Some(Err("paging baseline is not visible".to_owned()));
                         }
                         before = Some(row);
-                        let position = gpui::point(px(left + width / 2.), px(top + height / 2.));
-                        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }), cx);
-                        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }), cx);
-                        clicked = true;
+                        pull(&desktop.scroll, window, cx);
+                        pulled = true;
                     } else if fixture.calls.get() == 1 && desktop.state.chat.transcript_pages.as_ref().is_some_and(|history| history.prepend == 1) {
                         settled += 1;
                         if settled >= 4 {
@@ -179,7 +192,7 @@ pub fn paging_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
                     return;
                 }
             }
-            *result.borrow_mut() = Err(format!("paging fixture did not complete within 600 frames: clicked={clicked}, reads={}, settled={settled}", fixture.calls.get()));
+            *result.borrow_mut() = Err(format!("paging fixture did not complete within 600 frames: pulled={pulled}, reads={}, settled={settled}", fixture.calls.get()));
             cx.update(|cx| cx.quit());
         }).detach();
     });

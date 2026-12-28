@@ -1253,7 +1253,17 @@ async fn active_project_revision_churn_after_503_reprepares_with_two_handbacks()
             let third = to_serde(&recv_bounded(&requests, "second refreshed request").await);
             let third_text = third["input"].to_string();
             assert!(third_text.contains("beta-done"));
-            assert!(!third_text.contains("alpha-done"));
+            assert_eq!(third_text.matches("alpha-done").count(), 1);
+            assert_eq!(third_text.matches("beta-done").count(), 1);
+            for (before, after) in [(&first, &second), (&second, &third)] {
+                assert!(
+                    after["input"]
+                        .as_array()
+                        .unwrap()
+                        .starts_with(before["input"].as_array().unwrap()),
+                    "a 503 must not replace previously sent items"
+                );
+            }
             assert_eq!(
                 third_text
                     .matches("Summarize both Project handbacks")
@@ -2448,10 +2458,18 @@ async fn project_continuity_budget_enforces_escaped_utf8_priority_anchors_and_to
     let third_json = to_serde(&third);
     let third_msgs = project_wire_messages(&third_json);
     assert!(!third_msgs.is_empty());
-    let third_bytes: usize = third_msgs.iter().map(|(raw, _)| raw.len()).sum();
+    assert_prefix(
+        &second,
+        &third,
+        "a new decision follows all prior escaped Project items",
+    );
+    let delta_bytes: usize = third_msgs[second_msgs.len()..]
+        .iter()
+        .map(|(raw, _)| raw.len())
+        .sum();
     assert!(
-        third_bytes <= 32 * 1024,
-        "delta escaped UTF-8 bytes (reused anchors + delta) {third_bytes} exceeded 32 KiB"
+        delta_bytes <= 32 * 1024,
+        "new Project data {delta_bytes} exceeded 32 KiB"
     );
     assert!(
         third_msgs

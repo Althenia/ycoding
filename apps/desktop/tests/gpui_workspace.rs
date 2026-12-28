@@ -100,10 +100,8 @@ fn stale_workspace_rows_do_not_offer_actions(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn project_board_is_requested_only_when_opened(cx: &mut TestAppContext) {
-    let mut state = ui::State {
-        page: ui::Page::Projects,
-        ..Default::default()
-    };
+    let mut state = ui::State::default();
+    state.page = ui::Page::Projects;
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 5,
         version: "test".into(),
@@ -150,10 +148,8 @@ fn project_board_is_requested_only_when_opened(cx: &mut TestAppContext) {
 }
 
 fn projects_state() -> ui::State {
-    let mut state = ui::State {
-        page: ui::Page::Projects,
-        ..Default::default()
-    };
+    let mut state = ui::State::default();
+    state.page = ui::Page::Projects;
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 5,
         version: "test".into(),
@@ -472,10 +468,8 @@ fn project_home_renders_optional_project_outcome_note(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut TestAppContext) {
-    let mut state = ui::State {
-        page: ui::Page::Team,
-        ..Default::default()
-    };
+    let mut state = ui::State::default();
+    state.page = ui::Page::Team;
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 5,
         version: "test".into(),
@@ -584,10 +578,8 @@ fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut Test
 
 #[gpui::test]
 fn team_and_usage_retain_content_read_only_across_reconnect_gap(cx: &mut TestAppContext) {
-    let mut state = ui::State {
-        page: ui::Page::Team,
-        ..Default::default()
-    };
+    let mut state = ui::State::default();
+    state.page = ui::Page::Team;
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 5,
         version: "test".into(),
@@ -808,10 +800,8 @@ fn workspaces_list_selects_a_directory_and_shows_its_project_working_copies(
             session_id: None,
         }
     };
-    let mut state = ui::State {
-        page: ui::Page::Workspaces,
-        ..Default::default()
-    };
+    let mut state = ui::State::default();
+    state.page = ui::Page::Workspaces;
     state.connection.mode = Some(ui::Mode::Own);
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 5,
@@ -979,10 +969,8 @@ fn workspaces_actions_lead_with_a_filled_new_chat_and_each_invokes(cx: &mut Test
         ),
         session_id: None,
     };
-    let mut state = ui::State {
-        page: ui::Page::Workspaces,
-        ..Default::default()
-    };
+    let mut state = ui::State::default();
+    state.page = ui::Page::Workspaces;
     state.connection.mode = Some(ui::Mode::Own);
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 7,
@@ -1109,10 +1097,8 @@ fn workspace_rows_are_flat_and_mark_the_current_and_the_unavailable_folder(
         ),
         session_id: None,
     };
-    let mut state = ui::State {
-        page: ui::Page::Workspaces,
-        ..Default::default()
-    };
+    let mut state = ui::State::default();
+    state.page = ui::Page::Workspaces;
     state.connection.mode = Some(ui::Mode::Own);
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 7,
@@ -1192,10 +1178,8 @@ fn workbench_layout_and_window_survive_a_native_relaunch_and_reset_at_640x480_an
 fn team_shows_the_master_above_indented_children_in_aligned_single_line_columns(
     cx: &mut TestAppContext,
 ) {
-    let mut state = ui::State {
-        page: ui::Page::Team,
-        ..Default::default()
-    };
+    let mut state = ui::State::default();
+    state.page = ui::Page::Team;
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 5,
         version: "test".into(),
@@ -1316,10 +1300,8 @@ fn reveal_and_click(cx: &mut gpui::VisualTestContext, selector: &'static str, he
 
 #[gpui::test]
 fn team_kill_shell_distinguishes_requested_accepted_failed_and_exited(cx: &mut TestAppContext) {
-    let mut state = ui::State {
-        page: ui::Page::Team,
-        ..Default::default()
-    };
+    let mut state = ui::State::default();
+    state.page = ui::Page::Team;
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 5,
         version: "test".into(),

@@ -4,6 +4,8 @@ mod auto;
 mod compare;
 #[path = "recall/corpus.rs"]
 mod corpus;
+#[path = "recall/delivery.rs"]
+mod delivery;
 #[path = "recall/eligibility.rs"]
 mod eligibility;
 #[path = "recall/events.rs"]
@@ -1084,7 +1086,7 @@ async fn main() {
     };
     let parent = flag("--scratch").expect("--scratch <dir>");
     let variant = flag("--variant")
-        .expect("--variant bm25|bge|hybrid|scale|prefix|precision|exchange|auto|compare|events");
+        .expect("--variant bm25|bge|hybrid|scale|prefix|precision|exchange|auto|compare|events|delivery|delivery-compare");
     assert!(
         matches!(
             variant.as_str(),
@@ -1098,6 +1100,8 @@ async fn main() {
                 | "auto"
                 | "compare"
                 | "events"
+                | "delivery"
+                | "delivery-compare"
         ),
         "unknown variant {variant}"
     );
@@ -1107,13 +1111,22 @@ async fn main() {
     let mut report = match variant.as_str() {
         "exchange" => exchange::run(&root.0),
         "auto" => auto::run(&root.0, &corpus).await,
-        "compare" => {
+        "delivery" => {
+            delivery::run(&root.0, flag("--split").as_deref().unwrap_or("development")).await
+        }
+        "compare" | "delivery-compare" => {
             let report = |name: &str| -> Value {
                 let path = flag(name).expect("--old <report> and --new <report>");
                 serde_json::from_slice(&fs::read(path).expect("benchmark report"))
                     .expect("benchmark report JSON")
             };
-            compare::compare(&report("--old"), &report("--new")).expect("comparison")
+            let old = report("--old");
+            let new = report("--new");
+            if variant == "delivery-compare" {
+                delivery::compare(&old, &new)
+            } else {
+                compare::compare(&old, &new).expect("comparison")
+            }
         }
         "events" => events::run(&root.0).await,
         "bm25" => variant_bm25(&corpus, &root.0),

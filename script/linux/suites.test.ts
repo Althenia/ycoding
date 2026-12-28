@@ -2,9 +2,9 @@ import { expect, test } from "bun:test"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { sha } from "./suite-fixture"
 
 const source = "a".repeat(64)
-const names = ["store-one", "store-two"]
 const ok = "running 1 test\ntest a_case ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s"
 const bad = "running 1 test\ntest a_case ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s"
 const inner = "running 1 test\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s"
@@ -72,15 +72,18 @@ function using(name: string, body: (fixture: Fixture) => Promise<void>) {
 
 using("a later source with the same inputs carries every passed program over, even a rebuilt one, and says from where and why", async (fixture) => {
   const inputs = (value: string) => Object.assign(process.env, { SUITE_CARRY: path.join(fixture.root, "carry"), SUITE_INPUTS: value })
-  inputs("first")
+  const input = `100644 ${sha("[package]\n")}  apps/store/Cargo.toml\n`
+  inputs(sha(input))
   try {
     expect(fixture.run()).toEqual(["store-one attempt 1", "store-two attempt 1"])
     await fs.rm(fixture.logs, { recursive: true })
     await fixture.program("two", `${ok}\n`)
-    const later = "b".repeat(64)
+    const list = `${input}100644 ${"e".repeat(64)}  docs/guide.md\n`
+    await Bun.write(path.join(fixture.root, "source.sha256"), list)
+    const later = sha(list)
     expect(fixture.run([], later)).toEqual(["one", "two"].map((name) => `store-${name} carried over from source ${source.slice(0, 12)}`))
     const report = await fixture.report(later)
-    expect(report.lines).toContain(`CARRIED store-one from source=${source}: it passed there, and its Rust code, tests, fixtures, Cargo files and compiler are the same here (inputs=first)`)
+    expect(report.lines).toContain(`CARRIED store-one from source=${source}: it passed there, and its Rust code, tests, fixtures, Cargo files and compiler are the same here (inputs=${sha(input).slice(0, 12)})`)
     expect(report.lines).toContain("CLOSED 2 of 2 programs")
     await fs.rm(fixture.logs, { recursive: true })
     inputs("changed")
@@ -355,5 +358,6 @@ test("changed Web pages run again only the programs that read them", () => {
   const code = 'import sys, os; sys.path.insert(0, sys.argv[1]); import suites; os.environ.update(SUITE_INPUTS="i", SUITE_WEB=sys.argv[2]); print([suites.carry_key(name) for name in ("runtime-connector_relay", "runtime-combined_pressure", "core-acp_runner")])'
   const keys = (web: string) => Bun.spawnSync(["python3", "-B", "-c", code, import.meta.dir, web], { stdout: "pipe" }).stdout.toString()
   expect(keys("one")).toBe("[{'inputs': 'i', 'web': 'one'}, {'inputs': 'i', 'web': 'one'}, {'inputs': 'i'}]\n")
+  expect(keys("")).toBe("[None, None, {'inputs': 'i'}]\n")
   expect(keys("two")).toBe("[{'inputs': 'i', 'web': 'two'}, {'inputs': 'i', 'web': 'two'}, {'inputs': 'i'}]\n")
 })

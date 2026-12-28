@@ -2053,7 +2053,7 @@ impl Desktop {
     fn office_snapshot(&self) -> OfficeSnapshot {
         project_office_scoped(
             &self.state,
-            &screen_index::review_scope(&self.state.settings),
+            &screen_index::office_scope(&self.state.settings),
             &self.office_store.preferences,
             self.office_store.selected_project_id.as_deref(),
         )

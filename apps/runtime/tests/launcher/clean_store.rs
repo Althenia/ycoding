@@ -51,6 +51,7 @@ async fn startup_reports_readiness_and_recovery_durations_at_info() {
         "store_prepare",
         "launch_inputs",
         "store_open",
+        "session_index",
         "global_configuration",
         "model_catalog",
         "interrupted_steps",
@@ -109,6 +110,8 @@ async fn ready_runtime_serves_session_inventory_before_optional_maintenance() {
     let ready = stage("ready");
     assert!(stage("store_prepare") < stage("store_open"));
     assert!(stage("store_open") < ready);
+    assert!(stage("store_open") < stage("session_index"));
+    assert!(stage("session_index") < stage("listener_publication"));
     assert!(ready < stage("maintenance"));
     assert!(
         !log.lines()
@@ -181,6 +184,9 @@ async fn pending_purge_prepares_local_inputs_during_open_and_keeps_the_same_stor
         assert!(stage("global_configuration") < stage("global_services"));
         assert!(stage("model_catalog") < stage("ready"));
         assert!(stage("interrupted_steps") < stage("ready"));
+        assert!(stage("store_open") < stage("session_index"));
+        assert!(stage("session_index") < stage("listener_publication"));
+        assert!(stage("listener_publication") < stage("ready"));
         assert!(stage("ready") < stage("maintenance"));
         if cached {
             assert_eq!(fs::read_to_string(&cache).unwrap(), "{}");
@@ -190,6 +196,46 @@ async fn pending_purge_prepares_local_inputs_during_open_and_keeps_the_same_stor
             assert!(!cache.exists());
         }
     }
+}
+
+#[test]
+fn unreadable_session_journal_does_not_announce_readiness_or_replace_the_store() {
+    use ycoding_core::ycoding_schema::JsonValue;
+    use ycoding_core::ycoding_store::{resources, session::Document};
+
+    let directory = Directory::new();
+    let target = directory.0.join("data/ycoding/core.redb");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let store = Store::initialize(
+        &target,
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([38; 16], 1),
+    )
+    .unwrap();
+    store
+        .submit(|tx| {
+            resources::set_kv(
+                tx,
+                &"proj.v1.meta".into(),
+                &Document::new(JsonValue::Null)?,
+                1,
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    store.shutdown().unwrap();
+    let output = directory
+        .command("test-v1", "latest")
+        .env("YCODING_PASSWORD", PASSWORD)
+        .args(["serve", "--stdio", "--port", "0"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Session index:"));
+    assert_eq!(native_identity(&target), [38; 16]);
 }
 
 #[compio::test]
@@ -282,18 +328,6 @@ async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_custom
 
     for _ in 0..2 {
         let (runtime, mut client) = open(&directory).await;
-        let agents: v5::AgentListResult = success(
-            client
-                .call("agent.list", scope.clone(), agents_request.clone())
-                .await,
-        );
-        assert!(
-            agents
-                .data
-                .items
-                .iter()
-                .any(|agent| support::units(&agent.id) == "god")
-        );
         let listed: v5::SessionListResult = success(
             client
                 .call(
@@ -307,6 +341,18 @@ async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_custom
                 .await,
         );
         assert_eq!(listed.data.data.items.len(), 1);
+        let agents: v5::AgentListResult = success(
+            client
+                .call("agent.list", scope.clone(), agents_request.clone())
+                .await,
+        );
+        assert!(
+            agents
+                .data
+                .items
+                .iter()
+                .any(|agent| support::units(&agent.id) == "god")
+        );
         stop(runtime, client);
         assert_eq!(fs::read(&settings).unwrap(), original_settings);
         assert_eq!(fs::read(&custom).unwrap(), custom_prompt);

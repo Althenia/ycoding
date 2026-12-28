@@ -22,6 +22,7 @@ mod publisher;
 pub mod react;
 mod stall;
 mod title;
+mod traffic;
 pub mod unfinished_ending;
 
 use crate::resources::recall::candidate::{Method as RecallMethod, Reason as RecallReason};
@@ -37,7 +38,7 @@ use super::{
     run_coordinator::{Drain, DrainRequest, Error, Outcome, RunFuture},
     skill,
     store::Service,
-    usage,
+    usage::{self, AttemptUsage},
     usage_attribution::Attribution,
 };
 use crate::{
@@ -442,96 +443,6 @@ enum AttemptEnd {
     Finished,
     Unfinished(Error),
     RefreshProject,
-}
-
-#[derive(Clone, Copy)]
-struct AttemptUsage {
-    counts: [f64; 5],
-    cost: Option<f64>,
-    cost_complete: bool,
-    usage_reported: bool,
-}
-impl Default for AttemptUsage {
-    fn default() -> Self {
-        Self {
-            counts: [0.0; 5],
-            cost: None,
-            cost_complete: true,
-            usage_reported: true,
-        }
-    }
-}
-impl AttemptUsage {
-    fn missing() -> Self {
-        Self {
-            cost_complete: false,
-            usage_reported: false,
-            ..Self::default()
-        }
-    }
-
-    fn reported(
-        report: &llm::Usage,
-        costs: &[ycoding_schema::model::Cost],
-        route_id: &str,
-        context_used: Option<f64>,
-    ) -> Self {
-        let tokens = usage::tokens(Some(report));
-        let normalized = ycoding_schema::token_usage::Info::decode(&tokens)
-            .expect("normalized usage encodes tokens");
-        let counts = [
-            normalized.input.get(),
-            normalized.output.get(),
-            normalized.reasoning.get(),
-            normalized.cache.read.get(),
-            normalized.cache.write.get(),
-        ];
-        let cost = usage::estimated_cost_from_llm(costs, report, &tokens, route_id, context_used);
-        let has_tokens = counts.iter().any(|&count| count > 0.0);
-        Self {
-            counts,
-            cost,
-            cost_complete: usage::reported(Some(report)) && (cost.is_some() || !has_tokens),
-            usage_reported: usage::reported(Some(report)),
-        }
-    }
-    fn add(self, next: Self) -> Self {
-        let cost_complete = self.cost_complete && next.cost_complete;
-        Self {
-            counts: std::array::from_fn(|index| self.counts[index] + next.counts[index]),
-            cost: if !cost_complete {
-                None
-            } else {
-                match (self.cost, next.cost) {
-                    (Some(left), Some(right)) => Some(left + right),
-                    (left, right) => left.or(right),
-                }
-            },
-            cost_complete,
-            usage_reported: self.usage_reported && next.usage_reported,
-        }
-    }
-    fn tokens(self) -> JsonValue {
-        let [input, output, reasoning, read, write] = self.counts;
-        ObjectEncoder::new()
-            .field("input", &input)
-            .field("output", &output)
-            .field("reasoning", &reasoning)
-            .field(
-                "cache",
-                &ObjectEncoder::new()
-                    .field("read", &read)
-                    .field("write", &write)
-                    .finish(),
-            )
-            .finish()
-    }
-    fn fields(self, encoder: ObjectEncoder) -> ObjectEncoder {
-        encoder
-            .field("cost", &self.cost.unwrap_or_default())
-            .optional("costReported", &self.cost.is_none().then_some(false))
-            .field("tokens", &self.tokens())
-    }
 }
 
 impl Work {
@@ -2749,7 +2660,7 @@ impl Local {
                         }
                     }
                     let mut notes = guidance::read(&snapshot, id)?;
-                    notes.retain(|anchor, _| sequences.values().any(|seq| seq == anchor));
+                    notes.retain(&sequences, covered);
                     Ok(Ok((
                         after,
                         sequences,
@@ -3412,6 +3323,7 @@ impl Local {
             if text_only {
                 prepared.tool_choice = Some(llm::ToolChoice::None);
             }
+            let mut hook_origins = Vec::new();
             if !services.extensions.is_empty() {
                 let context = Context {
                     session_id: session.id.clone(),
@@ -3434,7 +3346,7 @@ impl Local {
                     progress: None,
                     cancellation: code_mode::Cancellation::default(),
                 };
-                prepared = crate::extension::context::prepare(
+                (prepared, hook_origins) = crate::extension::context::prepare_ordered(
                     &prepared,
                     &selection,
                     Some(&prepared.model.route.id),
@@ -3466,7 +3378,7 @@ impl Local {
                     .as_ref()
                     .is_some_and(|analysis| analysis.contains(&session.id))
                 && let Some(after) = after
-                && !notes.contains_key(&after)
+                && !notes.instructions.contains_key(&after)
                 && let Some(instruction) =
                     match failure::instruction(&loaded, &session.id, local.decisions()).await {
                         Some(instruction) => Some(instruction.to_owned()),
@@ -3483,38 +3395,24 @@ impl Local {
                         }
                     }
             {
-                notes.insert(after, instruction);
-                guidance::write(&services.store, &session.id, &notes, services.clock.now()).await?;
+                notes.instructions.insert(after, instruction);
+                notes.changed = true;
             }
-            let instructed = |instruction: &str| {
-                let mut message = if prepared.model.route.protocol.id() == "anthropic-messages" {
-                    llm::Message::system(instruction)
-                } else {
-                    llm::Message::context(instruction)
-                };
-                message.volatile = true;
-                message
-            };
-            let placed = notes
-                .iter()
-                .map(|(anchor, text)| {
-                    let index = guidance::position(&prepared.messages, *anchor, &sequences, |id| {
-                        recall_slots.get(id).map(|(selection, _)| selection.after)
-                    });
-                    (index, instructed(text))
-                })
-                .collect::<Vec<_>>();
-            let recovering = recovery.then(|| {
-                instructed(match &answer_correction {
-                    Some(correction) => correction.text.as_ref(),
-                    None => {
-                        unfinished_ending::recovery_instruction(recovery_attempts, recovery_problem)
-                    }
-                })
+            let analysis = services
+                .analysis
+                .as_ref()
+                .is_some_and(|analysis| analysis.contains(&session.id));
+            let correction = recovery.then(|| match &answer_correction {
+                Some(correction) => correction.text.as_ref(),
+                None => {
+                    unfinished_ending::recovery_instruction(recovery_attempts, recovery_problem)
+                }
             });
-            for (index, message) in placed.into_iter().rev() {
-                prepared.messages.insert(index, message);
-            }
+            let mut additions = if analysis {
+                Vec::new()
+            } else {
+                notes.additions(after.unwrap_or(0), hook_origins, &mut prepared, correction)
+            };
             let reserved_output =
                 services
                     .compaction
@@ -3535,16 +3433,24 @@ impl Local {
                     reserved_output,
                 ));
             if let Some(package) = &mut project {
-                package.insert(
-                    &mut prepared,
+                let reserve = additions
+                    .iter()
+                    .map(|(_, message)| super::recall::message_tokens(message) as i64)
+                    .sum();
+                additions.extend(package.additions(
+                    &prepared,
                     after.unwrap_or(0),
                     covered,
                     &sequences,
-                    |id| recall_slots.get(id).map(|(selection, _)| selection.after),
-                    input_limit,
-                );
+                    input_limit.saturating_sub(reserve),
+                ));
             }
-            prepared.messages.extend(recovering);
+            if !analysis {
+                additions.extend(notes.recoveries(&prepared));
+                guidance::insert(&mut prepared, additions, &sequences, |id| {
+                    recall_slots.get(id).map(|(selection, _)| selection.after)
+                });
+            }
             let mut local_skills = std::collections::BTreeSet::new();
             if session.parent_id.is_some() && (!recall_slots.is_empty() || new_recall.is_some()) {
                 let visible = prepared
@@ -3613,7 +3519,7 @@ impl Local {
                         prepared.messages.push(message);
                         continue;
                     };
-                    let restored = selection.restore(recall, &delegation);
+                    let restored = selection.restore(recall, &delegation).await;
                     if restored.invalidated
                         && let Some(prompt) = latest
                     {
@@ -3641,7 +3547,8 @@ impl Local {
                     .retain(|_| keep(entries.next().expect("one lowered group per history entry")));
                 loaded.retain(keep);
             }
-            let mut automatic_budget = automatic_budget;
+            let mut automatic_budget =
+                recall_context.memory_budget(&prepared, input_limit, automatic_budget);
             let mut event_memories = Vec::new();
             if !replayed_memories.is_empty()
                 && let Some(recall) = &local.0.recall
@@ -3681,6 +3588,7 @@ impl Local {
                     .harness
                     .get()
                     .and_then(|hooks| hooks.lessons.clone());
+                let event_budget = automatic_budget.min(super::recall::MEMORY_TOKEN_LIMIT);
                 let mut appended = recall
                     .append_events(
                         &session.id,
@@ -3688,7 +3596,7 @@ impl Local {
                         &mut prepared,
                         super::recall::Step {
                             events: &events,
-                            budget: automatic_budget,
+                            budget: event_budget,
                             delivered: replayed_memories.clone(),
                             lessons: lessons.as_deref(),
                             shown: shown_lessons,
@@ -3696,6 +3604,7 @@ impl Local {
                     )
                     .await;
                 recalled_events = appended.injected;
+                recall_context.fresh_memory += appended.context_tokens;
                 automatic_budget = automatic_budget.saturating_sub(appended.context_tokens);
                 let items = std::mem::take(&mut appended.items);
                 event_memories.extend(
@@ -3755,7 +3664,7 @@ impl Local {
                             cue: cue.as_deref(),
                             items,
                             elapsed_ms: started.elapsed().as_millis() as i64,
-                            budget: Some(super::recall::MEMORY_TOKEN_LIMIT),
+                            budget: Some(event_budget),
                             abstention: None,
                         },
                         now,
@@ -3790,6 +3699,7 @@ impl Local {
                             &agent.id,
                             &mut prepared,
                             super::recall::Again {
+                                history: &loaded,
                                 text,
                                 window: super::recall::Window {
                                     input_limit,
@@ -3839,7 +3749,7 @@ impl Local {
                                 cue: cue.as_deref(),
                                 items,
                                 elapsed_ms: started.elapsed().as_millis() as i64,
-                                budget: Some(super::recall::MEMORY_TOKEN_LIMIT),
+                                budget: Some(appended.budget.unwrap_or(automatic_budget)),
                                 abstention: appended.abstention,
                             },
                             now,
@@ -3883,9 +3793,12 @@ impl Local {
                                     input_limit,
                                     automatic_budget: super::recall::AUTOMATIC_TOKEN_LIMIT
                                         .saturating_sub(
-                                            recall_context.automatic_skill + recall_context.replay,
+                                            recall_context.automatic_skill
+                                                + recall_context.replay
+                                                + recall_context.fresh_memory,
                                         ),
-                                    memory_budget: automatic_remaining,
+                                    memory_budget: automatic_remaining
+                                        .min(super::recall::MEMORY_TOKEN_LIMIT),
                                 },
                             )
                             .await?;
@@ -3907,21 +3820,8 @@ impl Local {
                             );
                         }
                         recall_context.delegated = delegated.context_tokens;
-                        let taken = if delegated.context_tokens <= automatic_remaining {
-                            delegated.context_tokens
-                        } else {
-                            delegated
-                                .items
-                                .iter()
-                                .filter(|item| {
-                                    item.kind == recall_schema::Kind::Memory
-                                        && item.stage == recall_schema::Stage::Restored
-                                })
-                                .filter_map(|item| item.tokens)
-                                .map(|tokens| tokens.get() as usize)
-                                .sum()
-                        };
-                        automatic_remaining = automatic_remaining.saturating_sub(taken);
+                        automatic_remaining =
+                            automatic_remaining.saturating_sub(delegated.context_tokens);
                         delegated
                     } else {
                         super::recall::Appended::none()
@@ -3939,7 +3839,7 @@ impl Local {
                             &delivered,
                         )
                         .await;
-                    recall_context.fresh_memory = appended.context_tokens;
+                    recall_context.fresh_memory += appended.context_tokens;
                     let opportunity = appended.opportunity;
                     for item in &mut appended.items {
                         if item.rejection == Some(recall_schema::Rejection::Duplicate)
@@ -3979,7 +3879,11 @@ impl Local {
                                 cue: None,
                                 items,
                                 elapsed_ms: started.elapsed().as_millis() as i64,
-                                budget: Some(automatic_budget),
+                                budget: if trigger == recall_schema::Trigger::Delegation {
+                                    delegated.budget.or(Some(automatic_budget))
+                                } else {
+                                    appended.budget.or(Some(automatic_remaining))
+                                },
                                 abstention,
                             },
                             now,
@@ -4136,6 +4040,7 @@ impl Local {
                 }
                 None => None,
             };
+            guidance::write(&services.store, &session.id, &notes, services.clock.now()).await?;
             for (user, selection, recordings, now, opportunity) in event_record
                 .into_iter()
                 .chain(notice_record)
@@ -4260,12 +4165,20 @@ impl Local {
                 .await?;
             // Keep the reconstructed effort baseline when family keys or continuation options are added.
             cache.provider_options = prepared.provider_options.clone().unwrap_or(JsonValue::Null);
-            let volatile = prepared
-                .messages
-                .iter()
-                .filter(|message| message.volatile)
-                .cloned()
-                .collect::<Vec<_>>();
+            let eligible = direct_responses
+                && !recalled
+                && project.is_none()
+                && !history_had_skills
+                && route.current.is_none()
+                && account_identity.is_some()
+                && efficiency.responses_stored
+                && efficiency.responses_continuation
+                && !stateless(&prepared)
+                && !recovery
+                && !services
+                    .analysis
+                    .as_ref()
+                    .is_some_and(|analysis| analysis.contains(&session.id));
             let fingerprint = continuation::Fingerprint {
                 session: session_text.clone(),
                 context_revision: authority.1,
@@ -4298,7 +4211,11 @@ impl Local {
                 ),
                 tools_digest: begin.tool_digest.clone(),
                 options_digest: continuation::options_digest(&prepared),
-                volatile_context_digest: continuation::volatile_digest(&volatile),
+                volatile_context_digest: if eligible {
+                    continuation::volatile_digest(&prepared.messages)
+                } else {
+                    String::new()
+                },
             };
             if efficiency.family_experiment
                 && replay.cache_shared_context
@@ -4335,58 +4252,41 @@ impl Local {
                 prepared.provider_options =
                     Some(with_openai(cache.provider_options.clone(), &openai_options));
             }
-            let eligible = direct_responses
-                && !recalled
-                && project.is_none()
-                && !history_had_skills
-                && route.current.is_none()
-                && account_identity.is_some()
-                && efficiency.responses_stored
-                && efficiency.responses_continuation
-                && !stateless(&prepared)
-                && !recovery
-                && !services
-                    .analysis
-                    .as_ref()
-                    .is_some_and(|analysis| analysis.contains(&session.id));
+            let mut start = 0;
             let state = if eligible {
-                services
-                    .store
-                    .select_continuation(
-                        &fingerprint,
-                        &loaded.iter().filter_map(message_id).collect::<Vec<_>>(),
-                    )?
-                    .filter(|state| {
-                        usize::try_from(state.fingerprint.represented_message_count)
-                            .ok()
-                            .and_then(|count| loaded.get(count))
-                            .is_some_and(|message| {
-                                matches!(message, session_message::Info::Assistant(_))
-                            })
-                    })
+                services.store.select_continuation_at(
+                    &fingerprint,
+                    &loaded.iter().filter_map(message_id).collect::<Vec<_>>(),
+                    |count| {
+                        let session_message::Info::Assistant(assistant) = loaded.get(count)? else {
+                            return None;
+                        };
+                        let lower = lowered.iter().take(count).map(Vec::len).sum::<usize>();
+                        let minimum =
+                            effort_updates.input_start(persistent_inserted.input_start(lower));
+                        let index = prepared
+                            .messages
+                            .iter()
+                            .enumerate()
+                            .skip(minimum)
+                            .find_map(|(index, message)| {
+                                (message.role == llm::Role::Assistant
+                                    && message.id.as_ref() == Some(assistant.id.as_lossless()))
+                                .then_some(index)
+                            })?;
+                        start = index + 1;
+                        Some(continuation::volatile_digest(&prepared.messages[..index]))
+                    },
+                )?
             } else {
                 None
             };
             if let Some(state) = &state {
-                let count = state.fingerprint.represented_message_count as usize;
-                let prefix_len = lowered.iter().take(count).map(Vec::len).sum::<usize>();
-                let assistant_skip = usize::from(
-                    lowered
-                        .get(count)
-                        .and_then(|group| group.first())
-                        .is_some_and(|message| message.role == llm::Role::Assistant),
-                );
-                let start = prefix_len + assistant_skip;
                 openai_options.push((
                     "previousResponseId",
                     JsonValue::String(state.response_id.clone()),
                 ));
-                openai_options.push((
-                    "continuationInputStart",
-                    JsonValue::Number(
-                        effort_updates.input_start(persistent_inserted.input_start(start)) as f64,
-                    ),
-                ));
+                openai_options.push(("continuationInputStart", JsonValue::Number(start as f64)));
                 prepared.provider_options =
                     Some(with_openai(cache.provider_options, &openai_options));
             }
@@ -4549,6 +4449,7 @@ impl Local {
                 work.queue.clone(),
             )
             .with_live_draft(work.live_draft.clone());
+            publisher.traffic.literal = traffic::requested_example(&loaded);
             publisher.reject_local_tools = text_only;
             publisher.scoped_context =
                 tracked.project.is_some() || (session.parent_id.is_some() && recalled);
@@ -4875,6 +4776,16 @@ impl Local {
                     let settlement = publisher.settlement.as_ref();
                     let malformed = match end {
                         AttemptEnd::Unfinished(failure) => Some(failure),
+                        AttemptEnd::Finished
+                            if publisher.traffic.removed
+                                && !publisher.assistant_text
+                                && !publisher.has_tool_call() =>
+                        {
+                            Some(error(
+                                "provider.invalid-output",
+                                "The provider returned tool traffic instead of an answer.",
+                            ))
+                        }
                         AttemptEnd::Finished => None,
                         AttemptEnd::RefreshProject => unreachable!("handled above"),
                     };
@@ -5035,6 +4946,12 @@ impl Local {
                                     "The reply was not one valid JSON value after correction.",
                                 ))
                             }
+                            Ok(Some(answer::AnswerAssessment::UnsupportedDelivery)) => {
+                                failure = Some(error(
+                                    "provider.invalid-output",
+                                    "The reply still makes an unsupported delivery claim after correction.",
+                                ))
+                            }
                             Ok(Some(answer::AnswerAssessment::UnsupportedTestClaim(_))) => {
                                 failure = Some(error(
                                     "provider.invalid-output",
@@ -5113,20 +5030,22 @@ impl Local {
                             .continuation_generation
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
-                        let continuation =
-                            (tracked.continuation.eligible && !superseded && correction.is_none())
-                                .then(|| response_id(settlement, &metadata_key))
-                                .flatten()
-                                .map(|response_id| {
-                                    let mut fingerprint = tracked.continuation.fingerprint.clone();
-                                    if let Some(generation) = refreshed_generation {
-                                        fingerprint.continuation_generation = generation;
-                                    }
-                                    continuation::State {
-                                        fingerprint,
-                                        response_id,
-                                    }
-                                });
+                        let continuation = (tracked.continuation.eligible
+                            && !superseded
+                            && correction.is_none()
+                            && !publisher.traffic.removed)
+                            .then(|| response_id(settlement, &metadata_key))
+                            .flatten()
+                            .map(|response_id| {
+                                let mut fingerprint = tracked.continuation.fingerprint.clone();
+                                if let Some(generation) = refreshed_generation {
+                                    fingerprint.continuation_generation = generation;
+                                }
+                                continuation::State {
+                                    fingerprint,
+                                    response_id,
+                                }
+                            });
                         if let Err(failure) = services
                             .store
                             .publish_step_end(
@@ -5510,6 +5429,7 @@ impl Local {
                         publisher.queue.clone(),
                     )
                     .with_live_draft(work.live_draft.clone());
+                    replacement.traffic.literal = publisher.traffic.literal;
                     replacement.reject_local_tools = reject_local_tools;
                     replacement.scoped_context = publisher.scoped_context;
                     *publisher = Arc::new(replacement);
@@ -6201,12 +6121,10 @@ impl Local {
                 usage,
             )
         });
-        let cache_read = usage
-            .and_then(|usage| usage.cache_read_input_tokens)
-            .unwrap_or(0.0);
+        let cache_read = totals.counts[3];
         let eligible = usage.and_then(|usage| usage.input_tokens);
         let below_minimum = cache_read == 0.0
-            && reported.as_ref().is_some_and(|reported| reported.read)
+            && totals.read_reported
             && eligible.is_some_and(|input| {
                 input.is_finite()
                     && input >= 0.0
@@ -6231,14 +6149,14 @@ impl Local {
                 tracked.pending.default_invalidation
             } else if tracked.pending.instruction_reset {
                 "prefix-changed"
-            } else if settlement.is_some() && cache_read > 0.0 {
+            } else if totals.read_reported && cache_read > 0.0 {
                 "stable-hit"
             } else if reported
                 .as_ref()
                 .is_some_and(|reported| reported.mechanism == "none")
             {
                 "cache-disabled"
-            } else if reported.as_ref().is_some_and(|reported| !reported.read) {
+            } else if !totals.read_reported {
                 "provider-not-reported"
             } else if below_minimum
                 && tracked.pending.default_invalidation == "provider-not-reported"
@@ -6264,8 +6182,8 @@ impl Local {
                     "full"
                 },
                 attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
-                cache_read_reported: reported.as_ref().map(|reported| reported.read),
-                cache_write_reported: reported.as_ref().map(|reported| reported.write),
+                cache_read_reported: settlement.map(|_| totals.read_reported),
+                cache_write_reported: settlement.map(|_| totals.write_reported),
                 timing,
                 usage_reported: totals.usage_reported,
                 cost: totals.cost,
@@ -6517,8 +6435,8 @@ impl Local {
                             invalidation: "retry-fallback",
                             continuation: "fallback",
                             attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
-                            cache_read_reported: None,
-                            cache_write_reported: None,
+                            cache_read_reported: Some(totals.read_reported),
+                            cache_write_reported: Some(totals.write_reported),
                             timing: None,
                             usage_reported: totals.usage_reported,
                             cost: totals.cost,
@@ -7612,19 +7530,8 @@ fn with_usage(
         &request.model.route.id,
         used.map(|value| value.get() as f64),
     ));
-    let mut provider_cache = cache_diagnostics::provider_cache(
-        &request.model.route.id,
-        provider,
-        settlement.usage.as_ref(),
-    );
-    if !cache_diagnostics::cache_read_within_context(
-        totals.counts[3],
-        used.map(|value| value.get()),
-        limit.map(|value| value.get()),
-    ) && let JsonValue::Object(ref mut map) = provider_cache
-    {
-        map.insert("readReported".into(), JsonValue::Bool(false));
-    }
+    let provider_cache =
+        diagnostics::provider_cache(request, provider, settlement, totals, used, limit);
     totals
         .fields(encoder)
         .optional("contextLimit", &limit)

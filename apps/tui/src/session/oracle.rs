@@ -505,6 +505,10 @@ fn switch_session_dialog_actions_call_the_runtime_and_settle() {
     assert!(
         matches!(app.edit(Key::Enter, size), Action::Manage(crate::switcher::Op::Archive(id)) if id == review())
     );
+    assert!(crate::switcher::apply(
+        &mut app,
+        crate::switcher::Outcome::Changed(crate::switcher::Op::Archive(review()), Ok(()))
+    ));
     app.list[1]["time"]["archived"] = json!(1);
     app.edit(Key::Tab, size);
     let frame = view::frame(&app, size);

@@ -170,6 +170,7 @@ tool = field(1, identity if mode.startswith("lifecycle") else "demo") + field(2,
 if mode == "bad_schema":
     tool = field(1, "demo") + field(2, name) + field(3, field(1, "Fixture tool")) + field(4, field(1, b"")) + field(5, schema) + integer(6, 1) + integer(7, 1)
 batch = field(1, tool) + (field(1, tool) if mode == "duplicate_registration" else b"")
+failed_once = False
 family_mode = mode.startswith("family")
 if family_mode:
     with open(sys.argv[2]) as records_file:
@@ -375,7 +376,8 @@ while True:
         if mode == "family_wrong_revision":
             revision += 1
         draft = read_value(transform[5][0])
-        if mode == "family_fail_context" and stage == 6:
+        if stage == 6 and (mode == "family_fail_context" or (mode == "family_fail_once" and not failed_once)):
+            failed_once = True
             send(9, field(1, transform[1][0]) + integer(2, stage) + integer(3, revision) + field(5, integer(1, 2)))
             continue
         if mode == "family_context_requires_tools" and stage == 6 and not draft["tools"][0]["description"].endswith("BB"):
@@ -416,6 +418,12 @@ while True:
                 draft["messages"][0]["role"] = "assistant"
             elif mode == "family_context_duplicate":
                 draft["messages"].append(draft["messages"][0])
+            elif mode == "family_context_drop":
+                draft["messages"].pop()
+            elif mode == "family_context_reorder":
+                draft["messages"].reverse()
+            elif mode == "family_context_rewrite":
+                draft["messages"][0]["content"] = []
             elif mode == "family_context_strip_origin":
                 draft["messages"][0].pop("origin", None)
         elif stage == 9:

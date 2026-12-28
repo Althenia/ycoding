@@ -2242,6 +2242,64 @@ mod tests {
     }
 
     #[test]
+    fn cache_accounting_scope_keeps_partial_tokens_and_independent_reported_zeroes() {
+        use serde_json::json;
+
+        for scope in ["session", "family", "subtree"] {
+            let mut summary = json!({"scope":scope,"logical":3,
+                "tokens":{"input":60,"output":11,"reasoning":2,"cache":{"read":25,"write":8}},
+                "cacheReadReported":true,"cacheWriteReported":false});
+            let rows = Section::usage(Ok(summary.clone())).pairs().unwrap();
+            assert!(
+                rows.contains(&("Reported tokens".into(), "at least 106".into())),
+                "{scope}: {rows:?}"
+            );
+            let figures = crate::usage::scope_usage(&summary);
+            assert!(figures.contains(&("Cache read", "25".into())));
+            assert!(figures.contains(&("Cache write", "≥8".into())));
+            summary["tokens"] =
+                json!({"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}});
+            summary["cacheReadReported"] = json!(false);
+            summary["cacheWriteReported"] = json!(true);
+            let figures = crate::usage::scope_usage(&summary);
+            assert!(
+                figures.contains(&("Cache write", "0".into())),
+                "{scope}: {figures:?}"
+            );
+            assert!(!figures.contains(&("Cache read", "0".into())));
+        }
+    }
+
+    #[test]
+    fn cache_accounting_latest_response_uses_input_not_context_and_rejects_impossible_reads() {
+        use serde_json::json;
+
+        let mut message = json!({"type":"assistant","model":{"providerID":"synthetic","id":"a"},
+            "tokens":{"input":60,"output":200,"reasoning":100,"cache":{"read":25,"write":15}},
+            "diagnostics":{"contextLimit":500,"contextUsed":400,
+                "providerCache":{"readReported":true,"writeReported":true}}});
+        for (used, limit, reported, hit) in [
+            (400, 500, true, Some(250)),
+            (25, 25, true, Some(250)),
+            (24, 500, false, None),
+            (400, 24, false, None),
+        ] {
+            message["metadata"]["ycoding.contextUsed"] = json!(used);
+            message["diagnostics"]["contextLimit"] = json!(limit);
+            let items = std::slice::from_ref(&message);
+            let cache = step_cache(items).unwrap();
+            assert_eq!(context_report(items).unwrap().unwrap().used, used);
+            assert_eq!(
+                (cache.read_reported, cache.hit_tenths),
+                (reported, hit),
+                "used={used}, limit={limit}"
+            );
+            assert!(cache.write_reported);
+            assert_eq!(cache.cache_write, 15);
+        }
+    }
+
+    #[test]
     fn latest_response_without_tokens_does_not_inherit_earlier_cache() {
         use serde_json::json;
 

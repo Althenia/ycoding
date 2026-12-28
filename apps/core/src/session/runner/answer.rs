@@ -1,3 +1,5 @@
+mod delivery;
+
 use crate::session::{autonomy::verification, shared_context};
 use std::{
     borrow::Cow,
@@ -28,6 +30,7 @@ pub struct AnswerPlan {
     pub checks: Checks,
     pub files: Vec<String>,
     counts: Option<TestCounts>,
+    deliveries: Vec<delivery::Receipt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +39,7 @@ pub enum AnswerAssessment {
     InvalidJson,
     MissingFile(String),
     UnsupportedTestClaim(Checks),
+    UnsupportedDelivery,
     UnverifiedFile(String),
 }
 
@@ -142,6 +146,14 @@ impl AnswerPlan {
             verification::change(call) || last_edit.is_none_or(|edit| *start >= edit)
         });
         let (checks, counts) = checks(&original, calls.iter().map(|(_, _, call)| call));
+        let current = calls
+            .iter()
+            .rposition(|(_, _, call)| verification::change(call))
+            .map_or(0, |i| i + 1);
+        let deliveries = calls[current..]
+            .iter()
+            .flat_map(|(_, _, call)| delivery::receipts(call))
+            .collect();
         Some(Self {
             request: user.id.clone(),
             format: if request
@@ -154,6 +166,7 @@ impl AnswerPlan {
             },
             checks,
             counts,
+            deliveries,
             files: requested_files(&original),
         })
     }
@@ -168,6 +181,9 @@ impl AnswerPlan {
         }
         if self.format == Format::Free {
             for line in prose(answer) {
+                if delivery::unsupported(line, &self.deliveries) {
+                    return AnswerAssessment::UnsupportedDelivery;
+                }
                 let line = line.to_ascii_lowercase();
                 let test_label = line
                     .trim_start_matches([' ', '\t', '*', '-', '#'])
@@ -533,7 +549,7 @@ fn file_name(file: &str) -> bool {
         })
 }
 
-fn test_counts(call: &JsonValue) -> Option<TestCounts> {
+fn output(call: &JsonValue) -> Option<&str> {
     if verification::field(verification::field(call, "structured")?, "truncated")
         == Some(&JsonValue::Bool(true))
     {
@@ -545,11 +561,15 @@ fn test_counts(call: &JsonValue) -> Option<TestCounts> {
     let JsonValue::String(text) = verification::field(content.first()?, "text")? else {
         return None;
     };
+    text.as_str()
+}
+
+fn test_counts(call: &JsonValue) -> Option<TestCounts> {
     let mut counts = TestCounts::default();
     let mut found = false;
     let mut bun_pass = None;
     let mut bun_skipped = 0usize;
-    for line in text.as_str()?.lines().map(str::trim) {
+    for line in output(call)?.lines().map(str::trim) {
         if let Some(result) = line.strip_prefix("test result: ") {
             let (passed, rest) = result
                 .strip_prefix("ok. ")?
@@ -653,6 +673,9 @@ impl AnswerAssessment {
             }
             Self::InvalidJson => {
                 "Your previous answer is not valid JSON, but the user asked for JSON only. Give the complete answer again as one valid JSON value, without code fences or any other text. Do not call tools."
+            }
+            Self::UnsupportedDelivery => {
+                "The current evidence does not support a claim about a commit, merge, push, deployment or release. Give the complete answer again. Distinguish what was built from what was delivered, and say what remains unverified. Do not call tools or repeat the action."
             }
             Self::UnsupportedTestClaim(Checks::Failed) => {
                 "Your previous answer says the tests pass, but the latest result for a required check or command was unsuccessful. Give the complete corrected answer: name the failure and what is still open. Do not call tools."

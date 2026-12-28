@@ -156,6 +156,13 @@ pub fn skeleton(template: &Template) -> String {
         ]);
     }
     lines.push("verified: []".into());
+    if matches!(template.kind, "constraint" | "fact" | "troubleshooting") {
+        lines.push(
+            "# Optional x-ycoding-validation: <SHA-256 of a permitted repo:/// Markdown source>"
+                .into(),
+        );
+        lines.push("# For this submission use only type, title, tags, one source (id and resource), verified: [], and x-ycoding-validation. Use one exact factual sentence from that source followed by its footnote.".into());
+    }
     lines.extend(
         template
             .fields

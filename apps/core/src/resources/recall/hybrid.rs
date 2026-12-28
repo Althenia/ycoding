@@ -52,6 +52,14 @@ pub struct Retriever {
     calibration: Calibration,
 }
 
+impl Drop for Retriever {
+    fn drop(&mut self) {
+        if let Some(semantic) = &self.semantic {
+            semantic.release_owner(self.owner_id);
+        }
+    }
+}
+
 impl Retriever {
     pub fn open(
         index: Option<PathBuf>,
@@ -133,10 +141,8 @@ impl Retriever {
                 continue;
             }
             let meta = self.engine.meta(&key);
-            let chunk_hashes = meta
-                .as_ref()
-                .map(|m| m.chunk_hashes.clone())
-                .unwrap_or_default();
+            let bytes = meta.as_ref().map_or(0, |m| m.bytes);
+            let chunk_hashes = meta.map(|m| m.chunk_hashes).unwrap_or_default();
             if query.implicit
                 && let Some((_, first, _)) = distinct.iter_mut().find(|(_, first, first_chunks)| {
                     first.content_hash == candidate.content_hash
@@ -148,7 +154,7 @@ impl Retriever {
                 first.aliases.push(key);
                 continue;
             }
-            candidate.bytes = meta.map_or(0, |m| m.bytes);
+            candidate.bytes = bytes;
             distinct.push((key, candidate, chunk_hashes));
         }
         let plain: Vec<(String, Candidate)> =
@@ -199,9 +205,6 @@ impl Retriever {
             .first()
             .map_or(0, |h| self.engine.matched_terms(&h.key, &lexical.terms));
 
-        let metas_vec = self.engine.metas();
-        let meta: HashMap<String, Meta> = metas_vec.into_iter().collect();
-
         let exact_keys: HashSet<&str> = lexical
             .exact
             .iter()
@@ -235,12 +238,14 @@ impl Retriever {
                 vector
             }
         {
-            let candidates = meta
-                .iter()
-                .filter(|(_, m)| eligible(m, &filter))
-                .map(|(key, m)| (key.as_str(), m.hash.as_str(), m.chunk_hashes.as_slice()));
             let started = Instant::now();
-            let (all_scores, eligible_documents) = semantic.score_chunks(&vector, candidates);
+            let (all_scores, eligible_documents) = self.engine.with_metadata(|meta| {
+                let candidates = meta
+                    .iter()
+                    .filter(|(_, m)| eligible(m, &filter))
+                    .map(|(key, m)| (key.as_str(), m.hash.as_str(), m.chunk_hashes.as_slice()));
+                semantic.score_chunks(&vector, candidates)
+            });
             semantic_coverage = Some(SemanticCoverage {
                 eligible_documents,
                 scored_documents: all_scores.len(),
@@ -286,7 +291,9 @@ impl Retriever {
             });
         }
         for (rank, (key, cosine)) in semantic_hits.iter().enumerate() {
-            let Some(m) = meta.get(key) else { continue };
+            let Some(m) = self.engine.meta(key) else {
+                continue;
+            };
             let c = place(&mut by_key, key, &m.id, m.kind, m.scope, &m.hash);
             c.scores.push(MethodScore {
                 method: Method::Semantic,
@@ -351,15 +358,17 @@ impl Retriever {
                     }
                 })
         };
-        let inactive_rank = |key: &str| u8::from(!meta.get(key).is_none_or(|m| m.active));
-        candidates.sort_by(|a, b| {
-            let exact = |c: &Candidate| u8::from(c.method != Method::Exact);
-            inactive_rank(&a.0)
-                .cmp(&inactive_rank(&b.0))
-                .then_with(|| exact(&a.1).cmp(&exact(&b.1)))
-                .then_with(|| primary(&b.1).total_cmp(&primary(&a.1)))
-                .then_with(|| a.1.id.cmp(&b.1.id))
-                .then_with(|| a.0.cmp(&b.0))
+        self.engine.with_metadata(|meta| {
+            let inactive_rank = |key: &str| u8::from(meta.get(key).is_some_and(|m| !m.active));
+            candidates.sort_by(|a, b| {
+                let exact = |c: &Candidate| u8::from(c.method != Method::Exact);
+                inactive_rank(&a.0)
+                    .cmp(&inactive_rank(&b.0))
+                    .then_with(|| exact(&a.1).cmp(&exact(&b.1)))
+                    .then_with(|| primary(&b.1).total_cmp(&primary(&a.1)))
+                    .then_with(|| a.1.id.cmp(&b.1.id))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
         });
         let mut candidates = self.select(candidates, query);
         candidates.truncate(limit);

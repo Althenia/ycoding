@@ -1,7 +1,7 @@
 use super::{Local, antigravity, compaction::Helper, publish};
 use crate::{
     session::{
-        cache_diagnostics, compaction_gate, context_pressure,
+        compaction_gate, context_pressure,
         helper_generation::{Generate, Generation, Request, units},
         projector, prompt_cache, provider_request, usage,
         usage_attribution::Attribution,
@@ -11,9 +11,7 @@ use crate::{
 use futures_util::FutureExt;
 use std::{collections::BTreeMap, sync::Arc};
 use ycoding_ai::llm;
-use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonValue, ObjectEncoder, session, session_message, token_usage,
-};
+use ycoding_schema::{DomainEncode, JsonValue, ObjectEncoder, session, session_message};
 
 pub(super) struct StreamInput<'a> {
     pub helper: &'a Helper,
@@ -210,64 +208,13 @@ impl Local {
             super::super::generation_meter::Outcome::Completed
         };
         meter.settle(outcome, services.clock.nanos());
-        let mut totals = [0.0; 5];
-        let mut cost = None;
-        let mut cache_read_reported = false;
-        let mut cache_write_reported = false;
+        let mut totals = usage::AttemptUsage::default();
         for finish in &finishes {
-            let reported = finish.usage.as_ref();
-            let tokens = usage::tokens(reported);
-            let normalized = token_usage::Info::decode(&tokens).ok()?;
-            for (total, value) in totals.iter_mut().zip([
-                normalized.input.get(),
-                normalized.output.get(),
-                normalized.reasoning.get(),
-                normalized.cache.read.get(),
-                normalized.cache.write.get(),
-            ]) {
-                *total += value;
-            }
-            if let Some(report) = reported
-                && let Some(priced) = usage::estimated_cost_from_llm(
-                    &usage::served_costs(
-                        &helper.costs,
-                        &request,
-                        Some(finish),
-                        services.clock.now(),
-                    ),
-                    report,
-                    &tokens,
-                    &request.model.route.id,
-                    None,
-                )
-            {
-                cost = Some(cost.unwrap_or(0.0) + priced);
-            }
-            let explicit = cache_diagnostics::reported(
-                &request.model.route.id,
-                request.model.provider.0.as_str().unwrap_or_default(),
-                reported,
-            );
-            cache_read_reported |= explicit.read;
-            cache_write_reported |= explicit.write;
+            totals.observe(finish, &helper.costs, &request, services.clock.now());
         }
-        let usage_reported = !finishes.is_empty()
-            && finishes
-                .iter()
-                .all(|finish| usage::reported(finish.usage.as_ref()));
-        let cost = cost.filter(|_| usage_reported);
-        let tokens = ObjectEncoder::new()
-            .field("input", &totals[0])
-            .field("output", &totals[1])
-            .field("reasoning", &totals[2])
-            .field(
-                "cache",
-                &ObjectEncoder::new()
-                    .field("read", &totals[3])
-                    .field("write", &totals[4])
-                    .finish(),
-            )
-            .finish();
+        let usage_reported = !finishes.is_empty() && totals.usage_reported;
+        let cost = totals.cost;
+        let tokens = totals.tokens();
         if input.source == "goal" && !finishes.is_empty() {
             publish(
                 &services.store,
@@ -284,9 +231,9 @@ impl Local {
             .await
             .ok()?;
         }
-        let invalidation = if finishes.is_empty() {
+        let invalidation = if finishes.is_empty() || !totals.read_reported {
             "provider-not-reported"
-        } else if totals[3] > 0.0 {
+        } else if totals.counts[3] > 0.0 {
             "stable-hit"
         } else {
             pending.default_invalidation
@@ -301,8 +248,8 @@ impl Local {
                 invalidation,
                 continuation: "full",
                 attempts: 1,
-                cache_read_reported: (!finishes.is_empty()).then_some(cache_read_reported),
-                cache_write_reported: (!finishes.is_empty()).then_some(cache_write_reported),
+                cache_read_reported: (!finishes.is_empty()).then_some(totals.read_reported),
+                cache_write_reported: (!finishes.is_empty()).then_some(totals.write_reported),
                 usage_reported,
                 timing: meter.recorded_timing(services.store.telemetry_enabled().ok()?),
                 cost,

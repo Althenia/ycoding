@@ -15,10 +15,8 @@ struct Usage {
 impl Render for Usage {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let actions = self.actions.clone();
-        let state = ui::State {
-            page: Page::Usage,
-            ..Default::default()
-        };
+        let mut state = ui::State::default();
+        state.page = Page::Usage;
         div()
             .size_full()
             .flex()
@@ -95,10 +93,8 @@ fn retained_session_and_project_rows_open_and_close_details_without_a_request(
         let actions = Rc::new(RefCell::new(Vec::new()));
         let observe = actions.clone();
         let (_, cx) = cx.add_window_view(move |_, _| {
-            let mut state = ui::State {
-                page: Page::Usage,
-                ..Default::default()
-            };
+            let mut state = ui::State::default();
+            state.page = Page::Usage;
             state.usage_query.view = view;
             state.connection.phase = ui::ConnectionPhase::Ready {
                 revision: 1,
@@ -169,6 +165,7 @@ fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_
         spend,
         input_tokens: None,
         output_tokens: None,
+        bounds: Default::default(),
     };
     let ledger = Ledger {
         steps: Some(6),
@@ -205,11 +202,9 @@ fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_
         ],
     };
     let state = |usage| {
-        let mut state = ui::State {
-            page: Page::Usage,
-            usage,
-            ..Default::default()
-        };
+        let mut state = ui::State::default();
+        state.page = Page::Usage;
+        state.usage = usage;
         state.usage_query.ledger_metric = ycoding_desktop::usage::LedgerMetric::Cost;
         state.connection.phase = ui::ConnectionPhase::Ready {
             revision: 1,
@@ -330,10 +325,8 @@ impl Render for Sources {
 
 fn sources(view: View, keys: &[&str]) -> Sources {
     use ycoding_desktop::usage::{Report, ReportBar, ReportSummary, Row, RowDetail, Spend};
-    let mut state = ui::State {
-        page: Page::Usage,
-        ..Default::default()
-    };
+    let mut state = ui::State::default();
+    state.page = Page::Usage;
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 7,
         version: "synthetic".into(),
@@ -355,6 +348,7 @@ fn sources(view: View, keys: &[&str]) -> Sources {
                 label: "Same visible title".into(),
                 input_tokens: 8500,
                 output_tokens: 2000,
+                bounds: Default::default(),
                 total_tokens: 10500,
                 tokens_reported: true,
                 cost: Spend::Priced(0.),

@@ -11,6 +11,33 @@ test("usage details separate reported reasoning without claiming all remaining o
   expect(text).toContain("Output (excluding reported reasoning) 18")
   expect(text).toContain("Reported reasoning 2")
 })
+
+test("cache accounting: measured model usage names both missing cache counts and distinguishes reported zero", () => {
+  const details = (coverage: { cacheReadReported?: boolean; cacheWriteReported?: boolean }) => renderToString(() => UsageStatisticsDetails({
+    tokens: { input: 1000, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+    tokenCoverage: { logical: 1, usageReportedRequests: 1, ...coverage },
+  })).replace(/<!--[^>]*-->/g, "")
+  const missing = details({ cacheReadReported: false, cacheWriteReported: false })
+  expect(missing).toContain("Input 1,000 · Output (excluding reported reasoning) 5 · Reported reasoning 0")
+  expect(missing).toContain("Cache read not reported · Cache write not reported")
+  expect(details({})).toContain("Cache read not reported · Cache write not reported")
+  expect(details({ cacheReadReported: true })).toContain("Cache read 0 · Cache write not reported")
+  expect(details({ cacheWriteReported: true })).toContain("Cache read not reported · Cache write 0")
+  expect(details({ cacheReadReported: true, cacheWriteReported: true })).toContain("Cache read 0 · Cache write 0")
+})
+
+test("cache accounting: cache-only details keep both known amounts and never fabricate general token counts", () => {
+  const details = (read: number, write: number, cacheWriteReported: boolean) => renderToString(() => UsageStatisticsDetails({
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read, write } },
+    tokenCoverage: { logical: 2, usageReportedRequests: 0, cacheReadReported: false, cacheWriteReported },
+  })).replace(/<!--[^>]*-->/g, "")
+  expect(details(12, 8, false)).toContain("Only cache counts were reported")
+  expect(details(12, 8, false)).toContain("Cache read ≥12 · Cache write ≥8")
+  expect(details(12, 8, false)).not.toMatch(/Input 0|Output \(|No requests reported token usage/)
+  expect(details(12, 0, true)).toContain("Cache read ≥12 · Cache write 0")
+  expect(details(0, 0, false)).not.toContain("Cache read")
+})
+
 const unit: UnitCostPresentation = { inputID: "first", cost: partial, main: zero, children: partial, helpers: [{ label: "Decision", cost: zero }], settled: false, complete: false, reason: "Historical attribution is partial" }
 
 test("cost shows the known amount, keeps an explicit zero, and is empty when nothing is priced", () => {

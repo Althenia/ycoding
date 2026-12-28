@@ -164,7 +164,28 @@ impl Render for Root {
         gpui_view::begin_spoken_frame();
         self.0.as_mut().map_or_else(
             || div().into_any_element(),
-            |root| root.render(window, cx).into_any_element(),
+            |root| {
+                if root.screen_index.index_open
+                    || root.screen_index.review_at.is_some()
+                    || root.screen_index.guiding()
+                {
+                    if !root.screen_index.guiding() {
+                        root.account_identity();
+                    }
+                    root.sync_screen_scope();
+                }
+                let Some(preview) = root
+                    .screen_index
+                    .preview()
+                    .filter(|_| root.atelier_workspace())
+                else {
+                    return root.render(window, cx).into_any_element();
+                };
+                let previous = std::mem::replace(&mut root.atelier_view, preview);
+                let content = root.render(window, cx).into_any_element();
+                root.atelier_view = previous;
+                content
+            },
         )
     }
 }
@@ -385,6 +406,7 @@ struct Desktop {
     searched: bool,
     pane: Pane,
     rail_filter: RailFilter,
+    rail_scroll: [shell::RailScroll; 2],
     session_filter: panels::LibraryFilter,
     pin_mode: bool,
     model: Option<ui::ModelIdentity>,
@@ -436,6 +458,7 @@ struct Desktop {
     picker_open: bool,
     composer_menu: Option<usize>,
     screen_index: screen_index::ReviewStore,
+    guide_focus: FocusHandle,
     gallery: component_states::Gallery,
     files_panel: files::Panel,
     team_ops_route: Option<screen_index::TeamOpsRoute>,
@@ -1274,8 +1297,25 @@ impl Desktop {
                 desktop.on_window_focus_recheck();
             }
         });
-        cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_activation(window, |root, window, cx| {
+            if !window.is_window_active()
+                && let Some(desktop) = &mut root.0
+                && desktop.screen_index.guiding()
+            {
+                desktop.screen_index.end_guide();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_visibility(window, |root, _, window, cx| {
+            if !window.is_visible()
+                && let Some(desktop) = &mut root.0
+            {
+                desktop.screen_index.end_guide();
+            }
+            cx.notify();
+        })
+        .detach();
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             let _ = closing.update(cx, |root, cx| {
@@ -1419,7 +1459,6 @@ impl Desktop {
         if let Some(tab) = workbench.companion_tab() {
             companion.state.tab = tab;
         }
-        let review_scope = screen_index::review_scope(&state.settings);
         let drafts = DraftSlots {
             owner: state.chat.selected_session.clone(),
             ..Default::default()
@@ -1474,6 +1513,7 @@ impl Desktop {
             searched: false,
             pane: Pane::Transcript,
             rail_filter: RailFilter::All,
+            rail_scroll: Default::default(),
             session_filter: panels::LibraryFilter::default(),
             pin_mode: false,
             model: None,
@@ -1531,8 +1571,9 @@ impl Desktop {
             gallery: component_states::Gallery::default(),
             screen_index: screen_index::ReviewStore::load(
                 layout_path.with_file_name("screen-review-v3.json"),
-                review_scope,
+                String::new(),
             ),
+            guide_focus: cx.focus_handle(),
             files_panel: files::Panel::default(),
             team_ops_route: None,
             tab_slide: (0, 0, 0),
@@ -1869,6 +1910,11 @@ impl Desktop {
         let update_installed =
             snapshot.desktop_update.installed.is_some() && !self.update_relaunch.attempted();
         self.follow_tool_footer(&snapshot);
+        if self.state.sessions_search != snapshot.sessions_search {
+            for scroll in &mut self.rail_scroll {
+                scroll.follow_search(&snapshot.sessions_search);
+            }
+        }
         let prior_page = self.state.page;
         if self.state.model_catalog_epoch != snapshot.model_catalog_epoch {
             self.requested_models = None;
@@ -1912,13 +1958,17 @@ impl Desktop {
                 self.close_request();
             }
         }
-        if self.state.settings != snapshot.settings {
-            self.screen_index
-                .set_scope(screen_index::review_scope(&snapshot.settings));
+        if self.state.connection.generation != snapshot.connection.generation
+            || self.state.settings != snapshot.settings
+            || self.state.connection.revision() != revision
+        {
+            self.screen_index.set_scope(String::new());
+            self.screen_index.end_guide();
         }
         let revision_changed = self.state.connection.revision() != revision;
         let session_changed = session_scope_changed(&self.state, &snapshot);
         if revision_changed || session_changed {
+            self.screen_index.end_guide();
             self.screen_index.cancel_workspace();
             self.companion.pending_open.clear();
             self.composer_menu = None;
@@ -2004,6 +2054,18 @@ impl Desktop {
             if self.atelier_view == crate::atelier::View::Focus
                 && self.focus_jump.is_none()
                 && self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
+                && !self
+                    .state
+                    .chat
+                    .transcript_pages
+                    .as_ref()
+                    .zip(snapshot.chat.transcript_pages.as_ref())
+                    .is_some_and(|(old, new)| {
+                        old.prepend != new.prepend
+                            && old.page.first().is_some_and(|id| {
+                                new.page.first() != Some(id) && new.page.holds(id)
+                            })
+                    })
                 && self.state.chat.transcript != snapshot.chat.transcript
                 && !latest_has_interactive(&snapshot)
             {
@@ -3001,6 +3063,20 @@ impl Desktop {
 
 impl Desktop {
     fn handle(&mut self, action: Action, window: &mut Window, cx: &mut Context<Root>) {
+        if self.screen_index.guiding()
+            && matches!(
+                &action,
+                Action::Input(_)
+                    | Action::Changed(_)
+                    | Action::Shortcut(_)
+                    | Action::RunShortcut(_)
+                    | Action::OpenScreen(_)
+                    | Action::OpsNav(_)
+                    | Action::Account(account::Action::SignOut | account::Action::SignIn)
+            )
+        {
+            self.screen_index.end_guide();
+        }
         if self.appearance_dialog.is_some()
             && !matches!(
                 action,
@@ -6126,6 +6202,20 @@ impl Desktop {
             .text_size(px(13.))
             .line_height(px(20.))
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|root, event: &gpui::KeyDownEvent, window, cx| {
+                let Some(desktop) = &mut root.0 else { return };
+                if !desktop.screen_index.guiding() || event.keystroke.key == "tab" {
+                    return;
+                }
+                let escape = event.keystroke.key == "escape";
+                if escape || !desktop.guide_focus.contains_focused(window, cx) {
+                    desktop.screen_index.end_guide();
+                    cx.notify();
+                    if escape {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_key_down(
                 cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
                     let Some(desktop) = &root.0 else {
@@ -6214,6 +6304,22 @@ impl Desktop {
                             .flex_col()
                             .flex_1()
                             .min_h_0()
+                            .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+                                if let Some(desktop) = &mut root.0
+                                    && desktop.screen_index.guiding()
+                                {
+                                    desktop.screen_index.end_guide();
+                                    cx.notify();
+                                }
+                            }))
+                            .on_scroll(cx.listener(|root, _, _, cx| {
+                                if let Some(desktop) = &mut root.0
+                                    && desktop.screen_index.guiding()
+                                {
+                                    desktop.screen_index.end_guide();
+                                    cx.notify();
+                                }
+                            }))
                             .child(top_bar)
                             .children(ops_nav)
                             .child(div().flex().flex_col().flex_1().min_h_0().child(content))

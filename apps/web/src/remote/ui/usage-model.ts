@@ -79,7 +79,14 @@ export function compactUsageTotal(value: number, metric: "spend" | "tokens") {
   const formatted = new Intl.NumberFormat(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(scaled)
   return metric === "spend" ? `$${formatted}${suffixes[magnitude - 1]}` : `${formatted}${suffixes[magnitude - 1]}`
 }
-export const tokenCount = (value: UsageTokens) => value.input + value.output + value.reasoning + value.cache.read + value.cache.write
+export const inputTokens = (value: UsageTokens) => value.input + value.cache.read + value.cache.write
+export const outputTokens = (value: UsageTokens) => value.output + value.reasoning
+export const tokenCount = (value: UsageTokens) => inputTokens(value) + outputTokens(value)
+
+export const cacheLowerBound = (row: Pick<UsageReportRow, "cacheReadReported" | "cacheWriteReported">) => row.cacheReadReported === false || row.cacheWriteReported === false
+export const partialUsage = (row: RequestUsageCoverage) => row.usageReportedRequests !== undefined && row.usageReportedRequests < row.logical
+export const tokenLowerBound = (row: CacheTotal) => partialUsage(row) || (cacheLowerBound(row) && tokenCount(row.tokens) > 0)
+export const totalTokenFigure = (row: CacheTotal, total = tokenCount(row.tokens)) => tokenFigure(row, total, cacheLowerBound(row))
 
 export function tooltipPosition(
   card: { readonly left: number; readonly top: number; readonly width: number; readonly height: number },
@@ -204,16 +211,20 @@ export function providerFilterOptions(providers: readonly UsageProvider[]) {
   })
 }
 
-export type DistributionSegment = { readonly providerID: string; readonly label: string; readonly value: number; readonly share: number; readonly costLabel: string }
+export type DistributionSegment = { readonly providerID: string; readonly label: string; readonly value: number; readonly share: number; readonly costLabel: string; readonly lowerBound?: boolean }
 
 export function providerDistribution(report: UsageReport | undefined, providers: readonly Pick<UsageProvider, "providerID" | "label">[], metric: "spend" | "tokens") {
   if (report === undefined) return { total: 0, segments: [] as DistributionSegment[] }
-  const amount = (row: UsageReportRow) => metric === "spend" ? row.cost ?? 0 : tokenCount(row.tokens)
-  const grouped = new Map<string, { value: number; cost?: number; costCoverage?: UsageReportRow["costCoverage"] }>()
-  const add = (providerID: string, value: number, price: Pick<UsageReportRow, "cost" | "costCoverage">) => {
+  const amount = (row: CacheTotal & { readonly cost?: number }) => {
+    if (metric === "spend") return row.cost ?? 0
+    return row.logical > 0 && row.usageReportedRequests === 0 ? 0 : tokenCount(row.tokens)
+  }
+  const grouped = new Map<string, { value: number; lowerBound: boolean; cost?: number; costCoverage?: UsageReportRow["costCoverage"] }>()
+  const add = (providerID: string, value: number, price: Pick<UsageReportRow, "cost" | "costCoverage">, lowerBound: boolean) => {
     const current = grouped.get(providerID)
     grouped.set(providerID, {
       value: (current?.value ?? 0) + value,
+      lowerBound: current?.lowerBound === true || lowerBound,
       cost: current?.cost === undefined && price.cost === undefined ? undefined : (current?.cost ?? 0) + (price.cost ?? 0),
       costCoverage: current === undefined ? price.costCoverage : current.costCoverage && price.costCoverage ? {
         pricedRequests: current.costCoverage.pricedRequests + price.costCoverage.pricedRequests,
@@ -223,22 +234,22 @@ export function providerDistribution(report: UsageReport | undefined, providers:
   }
   report.rows.forEach((row) => {
     const providerID = modelIdentity(row.key, providers, row.model)?.providerID ?? "other"
-    add(providerID, amount(row), row)
+    add(providerID, amount(row), row, metric === "tokens" && tokenLowerBound(row))
   })
   const listed = report.rows.reduce((sum, row) => sum + amount(row), 0)
-  const remainder = report.nextOffset === undefined ? 0 : Math.max(0, (metric === "spend" ? report.total.cost ?? 0 : tokenCount(report.total.tokens)) - listed)
+  const remainder = report.nextOffset === undefined ? 0 : Math.max(0, amount(report.total) - listed)
   if (report.nextOffset !== undefined) {
     const costCoverage = report.total.costCoverage && report.rows.every((row) => row.costCoverage !== undefined) ? {
       pricedRequests: Math.max(0, report.total.costCoverage.pricedRequests - report.rows.reduce((sum, row) => sum + row.costCoverage!.pricedRequests, 0)),
       unpricedRequests: Math.max(0, report.total.costCoverage.unpricedRequests - report.rows.reduce((sum, row) => sum + row.costCoverage!.unpricedRequests, 0)),
     } : undefined
     const cost = report.total.cost === undefined ? undefined : Math.max(0, report.total.cost - report.rows.reduce((sum, row) => sum + (row.cost ?? 0), 0))
-    add("other", remainder, { costCoverage, cost: (costCoverage?.pricedRequests ?? 0) > 0 || cost !== undefined && cost > 0.000001 ? cost : undefined })
+    add("other", remainder, { costCoverage, cost: (costCoverage?.pricedRequests ?? 0) > 0 || cost !== undefined && cost > 0.000001 ? cost : undefined }, metric === "tokens" && tokenLowerBound(report.total))
   }
   const total = [...grouped.values()].reduce((sum, value) => sum + value.value, 0)
   return { total, segments: [...grouped].filter(([, value]) => value.value > 0).map(([providerID, value]) => ({
     providerID, label: providerID === "other" ? "Other" : providerHeading(providers.find((provider) => provider.providerID === providerID) ?? { label: providerID }).name,
-    value: value.value, share: value.value / total, costLabel: reportCostText(value),
+    value: value.value, share: value.value / total, costLabel: reportCostText(value), ...(value.lowerBound ? { lowerBound: true } : {}),
   })) }
 }
 
@@ -277,7 +288,7 @@ export function quotaWindow(window: UsageWindow, now: number) {
 
 type RequestUsageCoverage = Pick<UsageReportRow, "logical" | "usageReportedRequests">
 
-export type Spend = RequestUsageCoverage & { readonly cost: number; readonly tokens: number; readonly requests: number; readonly provenance?: "estimate"; readonly costReported?: boolean; readonly costCoverage?: { readonly pricedRequests: number; readonly unpricedRequests: number } }
+export type Spend = RequestUsageCoverage & { readonly partialCache?: boolean; readonly hasCache?: boolean; readonly cost: number; readonly tokens: number; readonly requests: number; readonly provenance?: "estimate"; readonly costReported?: boolean; readonly costCoverage?: { readonly pricedRequests: number; readonly unpricedRequests: number } }
 export type SpendDay = Spend & { readonly key: string; readonly label: string }
 
 function localDate(time: number, formatter: Intl.DateTimeFormat) {
@@ -354,15 +365,16 @@ export function usageReportInputs(now: number, timeZone: string | undefined, bre
   }
 }
 
-export function usageCoverage(value: RequestUsageCoverage) {
+export function usageCoverage(value: RequestUsageCoverage & { readonly hasCache?: boolean; readonly tokens?: number | UsageTokens; readonly cacheReadReported?: boolean; readonly cacheWriteReported?: boolean }) {
   const reported = value.usageReportedRequests
   if (reported === undefined || value.logical === 0 || reported >= value.logical) return undefined
+  if (reported === 0 && (value.hasCache || (typeof value.tokens === "object" && hasCache(value.tokens, value)))) return "Only cache counts were reported"
   return reported === 0 ? "No requests reported token usage" : `Token usage partial: ${reported.toLocaleString("en-US")}/${value.logical.toLocaleString("en-US")} requests reported`
 }
 
-export function tokenFigure(coverage: RequestUsageCoverage, tokens: number) {
+export function tokenFigure(coverage: RequestUsageCoverage & { readonly partialCache?: boolean }, tokens: number, partialCache = coverage.partialCache) {
   if (coverage.logical > 0 && coverage.usageReportedRequests === 0) return undefined
-  const partial = coverage.usageReportedRequests !== undefined && coverage.usageReportedRequests < coverage.logical
+  const partial = partialUsage(coverage) || (partialCache && tokens > 0)
   return `${partial ? "≥" : ""}${tokens.toLocaleString("en-US")}`
 }
 
@@ -373,21 +385,47 @@ type CacheTotal = RequestUsageCoverage & {
   readonly cacheReportedInput?: number
 }
 
-function cacheCount(total: CacheTotal, tokens: number, reported: boolean | undefined) {
-  const figure = tokenFigure(total, tokens)
-  if (figure === undefined || reported === true) return figure
-  return tokens > 0 ? `≥${figure.replace("≥", "")}` : undefined
+export function cacheCount(tokens: number | undefined, reported?: boolean) {
+  if (tokens === undefined || !Number.isFinite(tokens) || tokens < 0 || (tokens === 0 && !reported)) return undefined
+  return { value: tokens, lowerBound: reported !== true }
 }
 
-export const cacheReadFigure = (total: CacheTotal) => cacheCount(total, total.tokens.cache.read, total.cacheReadReported)
-export const cacheWriteFigure = (total: CacheTotal) => cacheCount(total, total.tokens.cache.write, total.cacheWriteReported)
+function hasCache(tokens: UsageTokens, coverage: Pick<CacheTotal, "cacheReadReported" | "cacheWriteReported">) {
+  return cacheCount(tokens.cache.read, coverage.cacheReadReported) !== undefined || cacheCount(tokens.cache.write, coverage.cacheWriteReported) !== undefined
+}
+
+function cacheFigure(tokens: number, reported?: boolean) {
+  const count = cacheCount(tokens, reported)
+  return count === undefined ? undefined : `${count.lowerBound ? "≥" : ""}${count.value.toLocaleString("en-US")}`
+}
+
+export const cacheReadFigure = (total: CacheTotal) => cacheFigure(total.tokens.cache.read, total.cacheReadReported)
+export const cacheWriteFigure = (total: CacheTotal) => cacheFigure(total.tokens.cache.write, total.cacheWriteReported)
+
+export function cacheOnlyNote(rows: readonly UsageReportRow[]) {
+  if (!rows.length || !rows.every((row) => row.usageReportedRequests === 0)) return undefined
+  const figure = (key: "read" | "write", flag: "cacheReadReported" | "cacheWriteReported") => {
+    const counts = rows.map((row) => cacheCount(row.tokens.cache[key], row[flag]))
+    if (counts.every((count) => count === undefined)) return undefined
+    const value = counts.reduce((sum, count) => sum + (count?.value ?? 0), 0)
+    const lowerBound = counts.some((count) => count?.lowerBound !== false)
+    if (value === 0 && lowerBound) return undefined
+    return `${key} ${lowerBound ? "≥" : ""}${value.toLocaleString("en-US")}`
+  }
+  const parts = [figure("read", "cacheReadReported"), figure("write", "cacheWriteReported")].filter(Boolean)
+  return parts.length ? `Cache ${parts.join(" · ")}` : undefined
+}
 
 export function cacheHitFigure(total: CacheTotal) {
   const reported = total.cacheReportedInput
+  const read = total.tokens.cache.read
+  const write = total.tokens.cache.write
+  const input = inputTokens(total.tokens)
   if (total.logical > 0 && total.usageReportedRequests === 0) return undefined
-  if (reported === undefined || reported <= 0) return undefined
-  const input = total.tokens.input + total.tokens.cache.read + total.tokens.cache.write
-  return `${Math.round(total.tokens.cache.read / reported * 100)}%${reported < input ? " · incomplete" : ""}`
+  if (reported === undefined || !Number.isFinite(reported) || reported <= 0 || !Number.isFinite(input)) return undefined
+  if (read < 0 || write < 0 || total.tokens.input < 0 || read > reported || reported > input) return undefined
+  const partial = total.cacheReadReported === false || reported < input || partialUsage(total)
+  return `${Math.round(read / reported * 100)}%${partial ? " · incomplete" : ""}`
 }
 
 export function reportCost(value: Pick<UsageReportRow, "cost" | "costCoverage" | "costProvenance">): CostPresentation | undefined {
@@ -434,7 +472,8 @@ export function dailySpend(report: UsageReport | undefined, now: number, timeZon
     return {
       key, label: index === 29 ? "Today" : index === 28 ? "Yesterday" : new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(`${key}T00:00:00Z`)),
       cost: row?.cost ?? 0, tokens: row ? tokenCount(row.tokens) : 0, requests: row?.physical ?? 0,
-      logical: row?.logical ?? 0, usageReportedRequests: row?.usageReportedRequests,
+      logical: row?.logical ?? 0, usageReportedRequests: row?.usageReportedRequests, partialCache: row !== undefined && cacheLowerBound(row),
+      hasCache: row !== undefined && hasCache(row.tokens, row),
       costReported: row?.cost !== undefined,
       costCoverage: row === undefined ? { pricedRequests: 0, unpricedRequests: 0 } : row.costCoverage,
       provenance: row?.costProvenance === "current_catalog" ? "estimate" as const : undefined,
@@ -447,6 +486,8 @@ export function spendMetrics(days: readonly Spend[]): Spend {
     cost: days.reduce((sum, day) => sum + day.cost, 0),
     tokens: days.reduce((sum, day) => sum + day.tokens, 0),
     requests: days.reduce((sum, day) => sum + day.requests, 0),
+    partialCache: days.some((day) => day.partialCache),
+    hasCache: days.some((day) => day.hasCache),
     logical: days.reduce((sum, day) => sum + day.logical, 0),
     usageReportedRequests: days.every((day) => day.logical === 0 || day.usageReportedRequests !== undefined)
       ? days.reduce((sum, day) => sum + (day.usageReportedRequests ?? 0), 0) : undefined,

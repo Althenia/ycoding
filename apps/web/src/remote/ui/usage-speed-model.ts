@@ -1,5 +1,5 @@
 import { joinParts } from "./usage-accounting"
-import { cacheReadFigure, cacheWriteFigure, dailySpend, modelIdentity, reportCostText, type UsageDashboardReady, type UsageReport, type UsageReportRow } from "./usage-model"
+import { cacheCount, cacheReadFigure, cacheWriteFigure, dailySpend, modelIdentity, partialUsage, reportCostText, tokenFigure, type UsageDashboardReady, type UsageReport, type UsageReportRow } from "./usage-model"
 
 export type UsageLive = UsageDashboardReady["live"]
 
@@ -60,6 +60,9 @@ export function generationFigures(live: UsageLive, monthly: UsageReport | undefi
   const samples = speed?.generationSamples ?? 0
   const average = samples > 0 ? speed?.meanTokensPerSecond : undefined
   const firstOutput = speed?.firstOutputP50Ms !== undefined || speed?.firstOutputP95Ms !== undefined
+  const input = total && tokenFigure(total, total.tokens.input)
+  const read = total && cacheReadFigure(total)
+  const write = total && cacheWriteFigure(total)
   const outcomes = total?.outcomes
   const finished = outcomes === undefined ? 0 : outcomes.completed + outcomes.failed + outcomes.cancelled
   return [
@@ -70,10 +73,10 @@ export function generationFigures(live: UsageLive, monthly: UsageReport | undefi
     { id: "ttft", label: "Time to first output", value: joinParts([speed?.firstOutputP50Ms === undefined ? undefined : `p50 ${latencyLabel(speed.firstOutputP50Ms)}`, speed?.firstOutputP95Ms === undefined ? undefined : `p95 ${latencyLabel(speed.firstOutputP95Ms)}`]),
       note: firstOutput ? "Percentiles of this month's requests" : "No first-output samples this month" },
     { id: "requests", label: "Requests", value: total === undefined ? "" : grouped.format(total.physical), note: "Provider requests this month" },
-    { id: "tokens", label: "Input and output tokens", value: total === undefined ? "" : `${grouped.format(total.tokens.input)} in · ${grouped.format(total.tokens.output)} out`,
-      note: total === undefined ? "" : `${grouped.format(total.tokens.reasoning)} reasoning tokens` },
-    { id: "cache", label: "Cache usage", value: total === undefined || cacheReadFigure(total) === undefined ? "" : `${cacheReadFigure(total)} read`,
-      note: total === undefined ? "" : cacheWriteFigure(total) === undefined ? "writes not reported" : `${cacheWriteFigure(total)} written` },
+    { id: "tokens", label: "Input and output tokens", value: input === undefined || !total ? "" : `${input} in · ${tokenFigure(total, total.tokens.output)} out`,
+      note: input === undefined || !total ? "" : `${tokenFigure(total, total.tokens.reasoning)} reasoning tokens` },
+    { id: "cache", label: "Cache usage", value: read === undefined ? "" : `${read} read`,
+      note: total === undefined ? "" : write === undefined ? "writes not reported" : `${write} written` },
     { id: "cost", label: "Cost", value: total === undefined ? "" : reportCostText(total),
       note: total?.costProvenance === "current_catalog" ? "Estimate at current catalog prices" : total?.costProvenance === "recorded" ? "Recorded provider cost" : "An estimate, not a bill" },
     { id: "outcomes", label: "Request outcomes", value: outcomes === undefined ? "" : `${grouped.format(outcomes.completed)} completed · ${grouped.format(outcomes.failed)} failed · ${grouped.format(outcomes.cancelled)} cancelled`,
@@ -85,11 +88,14 @@ export type TrendDay = {
   readonly key: string
   readonly label: string
   readonly requests: number
-  readonly input: number
-  readonly output: number
-  readonly reasoning: number
-  readonly cacheRead: number
-  readonly cacheWrite: number
+  readonly input?: number
+  readonly output?: number
+  readonly reasoning?: number
+  readonly cacheRead?: number
+  readonly cacheWrite?: number
+  readonly partialTokens: boolean
+  readonly partialRead: boolean
+  readonly partialWrite: boolean
   readonly errorRate?: number
   readonly ttftP50?: number
   readonly ttftP95?: number
@@ -103,12 +109,19 @@ export function trendDays(report: UsageReport | undefined, now: number, timeZone
   const rows = new Map(report?.rows.map((row) => [row.key, row]) ?? [])
   return dailySpend(report, now, timeZone).map((day) => {
     const row = rows.get(day.key)
+    const read = cacheCount(row?.tokens.cache.read, row?.cacheReadReported)
+    const write = cacheCount(row?.tokens.cache.write, row?.cacheWriteReported)
+    const missing = day.logical > 0 && day.usageReportedRequests === 0
     const outcomes = row?.outcomes
     const finished = outcomes === undefined ? 0 : outcomes.completed + outcomes.failed + outcomes.cancelled
     return {
       key: day.key, label: day.label, requests: row?.physical ?? 0,
-      input: row?.tokens.input ?? 0, output: row?.tokens.output ?? 0, reasoning: row?.tokens.reasoning ?? 0,
-      cacheRead: row?.tokens.cache.read ?? 0, cacheWrite: row?.tokens.cache.write ?? 0,
+      input: missing ? undefined : row?.tokens.input ?? 0,
+      output: missing ? undefined : row?.tokens.output ?? 0,
+      reasoning: missing ? undefined : row?.tokens.reasoning ?? 0,
+      partialTokens: !missing && partialUsage(day),
+      cacheRead: read?.value, partialRead: read?.lowerBound ?? false,
+      cacheWrite: write?.value, partialWrite: write?.lowerBound ?? false,
       ...(outcomes === undefined || finished === 0 || finished !== row!.logical ? {} : { errorRate: outcomes.failed / finished * 100 }),
       ...(row?.speed?.firstOutputP50Ms === undefined ? {} : { ttftP50: row.speed.firstOutputP50Ms }),
       ...(row?.speed?.firstOutputP95Ms === undefined ? {} : { ttftP95: row.speed.firstOutputP95Ms }),

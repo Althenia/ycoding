@@ -1152,6 +1152,16 @@ fn maps_unified_finish_reasons_and_keeps_provider_state() {
 fn normalizes_usage_and_leaves_absent_telemetry_unreported() {
     let request = request(OPENAI, "gpt-5.6");
     assert_eq!(finish_usage(&request, EMPTY_USAGE, None), None);
+    for cached in [0, 24] {
+        let raw =
+            format!(r#"{{"inputTokens":{{"cacheRead":{cached}}},"outputTokens":{{"total":5}}}}"#);
+        let usage = finish_usage(&request, &raw, None).unwrap();
+        assert_eq!(usage.cache_read_input_tokens, Some(f64::from(cached)));
+        assert_eq!(usage.cache_write_input_tokens, None);
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.non_cached_input_tokens, None);
+        assert_eq!(usage.total_tokens, None);
+    }
     assert_eq!(
         finish_usage(
             &request,

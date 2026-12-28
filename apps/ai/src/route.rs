@@ -29,7 +29,7 @@ use url::Url;
 use ycoding_schema::{JsonValue, LosslessString, parse_json, provider, stringify_json};
 
 mod textual_tools;
-use textual_tools::TextualTools;
+use textual_tools::TextualReply;
 
 pub trait StreamParser: Send {
     fn push(&mut self, event: &JsonValue) -> Result<Vec<Event>, Error>;
@@ -272,6 +272,44 @@ impl Route {
             && matches!(self.transport, Transport::Http(Framing::Sse))
             && self.protocol.id() == "google-interactions"
     }
+    pub(crate) fn wire_body(
+        &self,
+        request: &Request,
+        body: &JsonValue,
+    ) -> Result<JsonValue, Error> {
+        let wire_body = if let Some(overlay) = &request.http.body {
+            let JsonValue::Object(fields) = overlay else {
+                return Err(Error::invalid("http.body must be a JSON object"));
+            };
+            let direct = crate::openai_responses::direct(request);
+            let forbidden: Vec<_> = fields
+                .iter()
+                .filter_map(|(key, value)| {
+                    key.as_str().filter(|key| {
+                        PROTOCOL_BODY_OVERLAY_DENYLIST.contains(key)
+                            || direct
+                                && matches!(*key, "store" | "previous_response_id")
+                                && json::get(body, key) != Some(value)
+                    })
+                })
+                .collect();
+            if !forbidden.is_empty() {
+                return Err(Error::invalid(format!(
+                    "http.body cannot overlay protocol-owned field(s): {}",
+                    forbidden.join(", ")
+                )));
+            }
+            if !matches!(body, JsonValue::Object(_)) {
+                return Err(Error::invalid(
+                    "http.body can only overlay JSON object request bodies",
+                ));
+            }
+            json::merge(body, overlay)
+        } else {
+            body.clone()
+        };
+        self.protocol.wire_body(request, wire_body)
+    }
     pub fn prepare(&self, request: &Request) -> Result<Prepared, Error> {
         let antigravity = self.provider.0.as_str() == Some("antigravity")
             || request.model.provider.0.as_str() == Some("antigravity");
@@ -299,33 +337,7 @@ impl Route {
             )));
         }
         let body = self.protocol.lower(&request)?;
-        let wire_body = if let Some(overlay) = &request.http.body {
-            let JsonValue::Object(fields) = overlay else {
-                return Err(Error::invalid("http.body must be a JSON object"));
-            };
-            let forbidden: Vec<_> = fields
-                .iter()
-                .filter_map(|(key, _)| {
-                    key.as_str()
-                        .filter(|key| PROTOCOL_BODY_OVERLAY_DENYLIST.contains(key))
-                })
-                .collect();
-            if !forbidden.is_empty() {
-                return Err(Error::invalid(format!(
-                    "http.body cannot overlay protocol-owned field(s): {}",
-                    forbidden.join(", ")
-                )));
-            }
-            if !matches!(body, JsonValue::Object(_)) {
-                return Err(Error::invalid(
-                    "http.body can only overlay JSON object request bodies",
-                ));
-            }
-            json::merge(&body, overlay)
-        } else {
-            body.clone()
-        };
-        let wire_body = self.protocol.wire_body(&request, wire_body)?;
+        let wire_body = self.wire_body(&request, &body)?;
         let encoded_body = stringify_json(&wire_body);
         let url = self.endpoint.render(&request, &body)?;
         let headers = request_headers(self.headers.iter().chain(request.http.headers.iter()))?;
@@ -730,6 +742,7 @@ impl Executor {
             .route
             .protocol
             .parser(&prepared.request);
+        let textual = TextualReply::new(&prepared.request);
         match &prepared.request.model.route.transport {
             Transport::Language(attempt) => {
                 let users = prepared
@@ -770,7 +783,7 @@ impl Executor {
                     pending_calls: Vec::new(),
                     terminal: false,
                     ended: false,
-                    textual: TextualTools::default(),
+                    textual,
                     redaction: prepared,
                 })
             }
@@ -797,7 +810,7 @@ impl Executor {
                     pending_calls: Vec::new(),
                     terminal: false,
                     ended: false,
-                    textual: TextualTools::default(),
+                    textual,
                     redaction: prepared,
                 })
             }
@@ -826,7 +839,7 @@ impl Executor {
                     pending_calls: Vec::new(),
                     terminal: false,
                     ended: false,
-                    textual: TextualTools::default(),
+                    textual,
                     redaction: prepared,
                 })
             }
@@ -840,7 +853,7 @@ impl Executor {
                     pending_calls: Vec::new(),
                     terminal: false,
                     ended: false,
-                    textual: TextualTools::default(),
+                    textual,
                     redaction: prepared,
                 })
             }
@@ -913,7 +926,7 @@ pub struct EventStream {
     pending_calls: Vec<Event>,
     terminal: bool,
     ended: bool,
-    textual: TextualTools,
+    textual: TextualReply,
     redaction: Prepared,
 }
 impl EventStream {
@@ -1075,7 +1088,7 @@ impl EventStream {
 
     fn queue_events(&mut self, events: Vec<Event>) -> Result<(), Error> {
         for event in events {
-            for event in self.textual.event(event)? {
+            for event in self.textual.event(event, &self.redaction.request)? {
                 match &event {
                     Event::ToolCall(call) if call.provider_executed != Some(true) => {
                         self.pending_calls.push(event);
@@ -1246,159 +1259,6 @@ fn cyper_error(error: &cyper::Error, read: bool) -> Error {
     )
 }
 
-#[cfg(test)]
-mod transport_source_tests {
-    use super::*;
-
-    #[derive(Debug)]
-    struct Wrapped(std::io::Error);
-
-    impl std::fmt::Display for Wrapped {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("Wrapped transport failure")
-        }
-    }
-
-    impl std::error::Error for Wrapped {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            Some(&self.0)
-        }
-    }
-
-    #[test]
-    fn nested_io_causes_keep_transient_codes_and_permanent_provider_reasons() {
-        for (kind, code) in [
-            (std::io::ErrorKind::ConnectionReset, "ECONNRESET"),
-            (std::io::ErrorKind::TimedOut, "ETIMEDOUT"),
-            (std::io::ErrorKind::BrokenPipe, "EPIPE"),
-        ] {
-            let error = Wrapped(std::io::Error::new(kind, "synthetic failure"));
-            assert_eq!(source_transport_kind(&error), Ok(Some(code)));
-        }
-        for reason in [
-            crate::provider_error::Reason::Authentication,
-            crate::provider_error::Reason::InvalidRequest,
-            crate::provider_error::Reason::QuotaExceeded,
-            crate::provider_error::Reason::ContentPolicy,
-            crate::provider_error::Reason::Interrupted,
-        ] {
-            let error = Wrapped(std::io::Error::other(Error::new(
-                reason,
-                "synthetic provider failure",
-            )));
-            assert_eq!(source_transport_kind(&error), Err(reason));
-        }
-    }
-
-    #[test]
-    fn antigravity_acp_route_prepares_valid_shape_and_rejects_invalid_shapes() {
-        use crate::{
-            auth::Credential,
-            llm::{Message, Part, Role, ToolResult, ToolResultValue},
-        };
-
-        struct Language;
-        impl LanguageAttempt for Language {
-            fn attempt(&self, _: ProcessInput) -> LanguageFuture<'_> {
-                Box::pin(async { Err(Error::invalid("not invoked")) })
-            }
-        }
-
-        let mut route = Route::openai_chat();
-        route.id = "antigravity-acp".into();
-        route.provider = provider::Id("antigravity".into());
-        route.protocol = Arc::new(crate::ai_sdk::Protocol);
-        route.transport = Transport::Language(Arc::new(Language));
-
-        let mut request = Request::new(route.model("fixture-model"));
-        request.messages.push(Message::new(
-            Role::Tool,
-            vec![
-                Part::ToolResult(ToolResult {
-                    id: "a".into(),
-                    name: "t".into(),
-                    result: ToolResultValue::Error(parse_json(r#""denied""#).unwrap()),
-                    cache: None,
-                    provider_executed: None,
-                    provider_metadata: None,
-                    output: None,
-                }),
-                Part::ToolResult(ToolResult {
-                    id: "b".into(),
-                    name: "t".into(),
-                    result: ToolResultValue::Error(parse_json(r#"{"code":7}"#).unwrap()),
-                    cache: None,
-                    provider_executed: None,
-                    provider_metadata: None,
-                    output: None,
-                }),
-            ],
-        ));
-
-        let prepared = request.model.route.prepare(&request).unwrap();
-        let prompt = json::get(&prepared.body, "prompt").unwrap();
-        let JsonValue::Array(messages) = prompt else {
-            panic!("expected prompt array");
-        };
-        let JsonValue::Array(content) = json::get(&messages[0], "content").unwrap() else {
-            panic!("expected tool message content");
-        };
-        assert_eq!(
-            json::get(&content[0], "output"),
-            Some(&parse_json(r#"{"type":"error-text","value":"denied"}"#).unwrap())
-        );
-        assert_eq!(
-            json::get(&content[1], "output"),
-            Some(&parse_json(r#"{"type":"error-json","value":{"code":7}}"#).unwrap())
-        );
-
-        let mut wrong_transport = request.clone();
-        Arc::make_mut(&mut wrong_transport.model.route).transport = Transport::Http(Framing::Sse);
-        assert!(
-            wrong_transport
-                .model
-                .route
-                .prepare(&wrong_transport)
-                .is_err()
-        );
-
-        let mut wrong_protocol = request.clone();
-        Arc::make_mut(&mut wrong_protocol.model.route).protocol =
-            Arc::new(crate::openai_chat::OpenAIChat);
-        assert!(wrong_protocol.model.route.prepare(&wrong_protocol).is_err());
-
-        let mut with_headers = request.clone();
-        Arc::make_mut(&mut with_headers.model.route)
-            .headers
-            .insert("x-test".into(), "1".into());
-        assert!(with_headers.model.route.prepare(&with_headers).is_err());
-
-        let mut wrong_endpoint = request.clone();
-        Arc::make_mut(&mut wrong_endpoint.model.route)
-            .endpoint
-            .base_url = "https://fixture.example".into();
-        assert!(wrong_endpoint.model.route.prepare(&wrong_endpoint).is_err());
-
-        let mut wrong_path = request.clone();
-        Arc::make_mut(&mut wrong_path.model.route).endpoint.path = "/responses".into();
-        assert!(wrong_path.model.route.prepare(&wrong_path).is_err());
-
-        let mut with_query = request.clone();
-        Arc::make_mut(&mut with_query.model.route)
-            .endpoint
-            .query
-            .insert("k".into(), "v".into());
-        assert!(with_query.model.route.prepare(&with_query).is_err());
-
-        let mut with_auth = request.clone();
-        Arc::make_mut(&mut with_auth.model.route).auth = Auth::bearer(Credential::value("fixture"));
-        assert!(with_auth.model.route.prepare(&with_auth).is_err());
-
-        let mut wrong_provider = request.clone();
-        wrong_provider.model.provider = provider::Id("openai".into());
-        assert!(wrong_provider.model.route.prepare(&wrong_provider).is_err());
-    }
-}
 fn response_secrets(headers: &HeaderMap) -> Vec<String> {
     headers
         .iter()
@@ -1730,35 +1590,25 @@ pub fn normalize_input_usage(
     let non_cached = count(non_cached);
     let read = count(read);
     let write = count(write);
-    if semantics == InputUsageSemantics::Exclusive {
-        return crate::llm::Usage {
-            input_tokens: sum_tokens(&[non_cached, read, write]),
-            non_cached_input_tokens: non_cached,
-            cache_read_input_tokens: read,
-            cache_write_input_tokens: write,
-            ..Default::default()
-        };
-    }
-    let input = total.or_else(|| sum_tokens(&[non_cached, read, write]));
-    let read = read.map(|read| input.map(|total| read.min(total)).unwrap_or(read));
+    let components =
+        non_cached.map(|uncached| uncached + read.unwrap_or(0.0) + write.unwrap_or(0.0));
+    let input = match semantics {
+        InputUsageSemantics::Exclusive => components,
+        InputUsageSemantics::AiSdk => total.or(components),
+        InputUsageSemantics::Inclusive => {
+            total.or_else(|| non_cached.zip(read).map(|(miss, hit)| miss + hit))
+        }
+    };
+    let read = read.map(|read| input.map_or(read, |input| read.min(input)));
     let remaining = input.map(|input| (input - read.unwrap_or(0.0)).max(0.0));
-    let write = write.map(|write| {
-        remaining
-            .map(|remaining| write.min(remaining))
-            .unwrap_or(write)
-    });
+    let write = write.map(|write| remaining.map_or(write, |remaining| write.min(remaining)));
     let derived = remaining.map(|remaining| (remaining - write.unwrap_or(0.0)).max(0.0));
-    let reported = sum_tokens(&[non_cached, read, write]);
     crate::llm::Usage {
         input_tokens: input,
-        non_cached_input_tokens: if semantics == InputUsageSemantics::AiSdk
-            && input.is_some()
-            && reported.is_some()
-            && input != reported
-        {
-            derived
+        non_cached_input_tokens: if semantics == InputUsageSemantics::Exclusive {
+            non_cached
         } else {
-            non_cached.or(derived)
+            derived.or(non_cached)
         },
         cache_read_input_tokens: read,
         cache_write_input_tokens: write,
@@ -1770,4 +1620,158 @@ pub enum InputUsageSemantics {
     Inclusive,
     Exclusive,
     AiSdk,
+}
+
+#[cfg(test)]
+mod transport_source_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Wrapped(std::io::Error);
+
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Wrapped transport failure")
+        }
+    }
+
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn nested_io_causes_keep_transient_codes_and_permanent_provider_reasons() {
+        for (kind, code) in [
+            (std::io::ErrorKind::ConnectionReset, "ECONNRESET"),
+            (std::io::ErrorKind::TimedOut, "ETIMEDOUT"),
+            (std::io::ErrorKind::BrokenPipe, "EPIPE"),
+        ] {
+            let error = Wrapped(std::io::Error::new(kind, "synthetic failure"));
+            assert_eq!(source_transport_kind(&error), Ok(Some(code)));
+        }
+        for reason in [
+            crate::provider_error::Reason::Authentication,
+            crate::provider_error::Reason::InvalidRequest,
+            crate::provider_error::Reason::QuotaExceeded,
+            crate::provider_error::Reason::ContentPolicy,
+            crate::provider_error::Reason::Interrupted,
+        ] {
+            let error = Wrapped(std::io::Error::other(Error::new(
+                reason,
+                "synthetic provider failure",
+            )));
+            assert_eq!(source_transport_kind(&error), Err(reason));
+        }
+    }
+
+    #[test]
+    fn antigravity_acp_route_prepares_valid_shape_and_rejects_invalid_shapes() {
+        use crate::{
+            auth::Credential,
+            llm::{Message, Part, Role, ToolResult, ToolResultValue},
+        };
+
+        struct Language;
+        impl LanguageAttempt for Language {
+            fn attempt(&self, _: ProcessInput) -> LanguageFuture<'_> {
+                Box::pin(async { Err(Error::invalid("not invoked")) })
+            }
+        }
+
+        let mut route = Route::openai_chat();
+        route.id = "antigravity-acp".into();
+        route.provider = provider::Id("antigravity".into());
+        route.protocol = Arc::new(crate::ai_sdk::Protocol);
+        route.transport = Transport::Language(Arc::new(Language));
+
+        let mut request = Request::new(route.model("fixture-model"));
+        request.messages.push(Message::new(
+            Role::Tool,
+            vec![
+                Part::ToolResult(ToolResult {
+                    id: "a".into(),
+                    name: "t".into(),
+                    result: ToolResultValue::Error(parse_json(r#""denied""#).unwrap()),
+                    cache: None,
+                    provider_executed: None,
+                    provider_metadata: None,
+                    output: None,
+                }),
+                Part::ToolResult(ToolResult {
+                    id: "b".into(),
+                    name: "t".into(),
+                    result: ToolResultValue::Error(parse_json(r#"{"code":7}"#).unwrap()),
+                    cache: None,
+                    provider_executed: None,
+                    provider_metadata: None,
+                    output: None,
+                }),
+            ],
+        ));
+
+        let prepared = request.model.route.prepare(&request).unwrap();
+        let prompt = json::get(&prepared.body, "prompt").unwrap();
+        let JsonValue::Array(messages) = prompt else {
+            panic!("expected prompt array");
+        };
+        let JsonValue::Array(content) = json::get(&messages[0], "content").unwrap() else {
+            panic!("expected tool message content");
+        };
+        assert_eq!(
+            json::get(&content[0], "output"),
+            Some(&parse_json(r#"{"type":"error-text","value":"denied"}"#).unwrap())
+        );
+        assert_eq!(
+            json::get(&content[1], "output"),
+            Some(&parse_json(r#"{"type":"error-json","value":{"code":7}}"#).unwrap())
+        );
+
+        let mut wrong_transport = request.clone();
+        Arc::make_mut(&mut wrong_transport.model.route).transport = Transport::Http(Framing::Sse);
+        assert!(
+            wrong_transport
+                .model
+                .route
+                .prepare(&wrong_transport)
+                .is_err()
+        );
+
+        let mut wrong_protocol = request.clone();
+        Arc::make_mut(&mut wrong_protocol.model.route).protocol =
+            Arc::new(crate::openai_chat::OpenAIChat);
+        assert!(wrong_protocol.model.route.prepare(&wrong_protocol).is_err());
+
+        let mut with_headers = request.clone();
+        Arc::make_mut(&mut with_headers.model.route)
+            .headers
+            .insert("x-test".into(), "1".into());
+        assert!(with_headers.model.route.prepare(&with_headers).is_err());
+
+        let mut wrong_endpoint = request.clone();
+        Arc::make_mut(&mut wrong_endpoint.model.route)
+            .endpoint
+            .base_url = "https://fixture.example".into();
+        assert!(wrong_endpoint.model.route.prepare(&wrong_endpoint).is_err());
+
+        let mut wrong_path = request.clone();
+        Arc::make_mut(&mut wrong_path.model.route).endpoint.path = "/responses".into();
+        assert!(wrong_path.model.route.prepare(&wrong_path).is_err());
+
+        let mut with_query = request.clone();
+        Arc::make_mut(&mut with_query.model.route)
+            .endpoint
+            .query
+            .insert("k".into(), "v".into());
+        assert!(with_query.model.route.prepare(&with_query).is_err());
+
+        let mut with_auth = request.clone();
+        Arc::make_mut(&mut with_auth.model.route).auth = Auth::bearer(Credential::value("fixture"));
+        assert!(with_auth.model.route.prepare(&with_auth).is_err());
+
+        let mut wrong_provider = request.clone();
+        wrong_provider.model.provider = provider::Id("openai".into());
+        assert!(wrong_provider.model.route.prepare(&wrong_provider).is_err());
+    }
 }

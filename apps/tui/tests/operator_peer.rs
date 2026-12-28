@@ -1313,13 +1313,14 @@ impl Install {
 
 /// A signed Desktop bundle with the release layout `script/build-desktop-release.sh` produces.
 fn build_desktop(app: &std::path::Path, version: &str, runtime: &std::path::Path) {
+    let core = version.split(['-', '+']).next().unwrap();
     let contents = app.join("Contents");
     std::fs::create_dir_all(contents.join("MacOS")).unwrap();
     std::fs::create_dir_all(contents.join("Resources/backend")).unwrap();
     std::fs::write(
         contents.join("Info.plist"),
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>app.ycoding.desktop</string><key>CFBundleExecutable</key><string>ycoding-desktop</string><key>CFBundleIconFile</key><string>AppIcon.icns</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>{version}</string><key>CFBundleShortVersionString</key><string>{version}</string><key>YCodingReleaseVersion</key><string>{version}</string></dict></plist>"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>app.ycoding.desktop</string><key>CFBundleExecutable</key><string>ycoding-desktop</string><key>CFBundleIconFile</key><string>AppIcon.icns</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>{core}</string><key>CFBundleShortVersionString</key><string>{core}</string><key>YCodingReleaseVersion</key><string>{version}</string></dict></plist>"
         ),
     )
     .unwrap();
@@ -1886,35 +1887,293 @@ fn update_brings_a_stale_desktop_to_the_installed_release() {
 }
 
 #[test]
-fn update_refuses_an_incompatible_retry_before_downloading_after_an_alpha_interruption() {
-    let install = Install::new("0.4.7");
+fn update_mac_alpha_store_refuses_older_programs_even_with_force() {
+    for target in ["0.4.2", "0.4.6", "0.4.7", "0.5.0-alpha.0"] {
+        let install = Install::new("0.5.0-alpha.1");
+        let before = install.snapshot();
+        let output = install.update(&["--version", target, "--force"]);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(&format!("ycoding 0.5.0-alpha.1 cannot go back to {target}; keep version 0.5.0-alpha.1 or newer")), "{stderr}");
+        assert!(install.requests().is_empty());
+        assert!(install.log().is_empty());
+        assert_eq!(install.snapshot(), before);
+        install.assert_no_recorded_install();
+    }
+}
+
+#[test]
+fn update_mac_alpha_pair_is_explicit_and_can_advance_to_stable() {
+    if !pinned_signing() {
+        return;
+    }
+    for (from, to) in [
+        ("0.4.3-alpha.3", "0.5.0-alpha.1"),
+        ("0.5.0-alpha.1", "0.5.0"),
+    ] {
+        let install = Install::new(from);
+        install.install_desktop(from);
+        install.publish(to, Payload::Signed, |_| {});
+        install.publish_desktop(to);
+        install.releases(&[("v0.5.0-alpha.1", false, true), ("v0.5.0", false, false)]);
+        let named = ["--version", to];
+        let explicit = to == "0.5.0-alpha.1";
+        let output = install.update(if explicit { &named } else { &[] });
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let requests = desktop_requests(to);
+        assert_eq!(install.requests(), &requests[usize::from(explicit)..]);
+        assert!(install.receipt().starts_with(&format!("{to} ")));
+        assert_eq!(install.desktop_version(), to);
+        assert_eq!(
+            std::fs::read(
+                install
+                    .desktop()
+                    .join("Contents/Resources/backend/ycoding-runtime")
+            )
+            .unwrap(),
+            std::fs::read(install.dir().join("ycoding-runtime")).unwrap()
+        );
+    }
+}
+
+#[test]
+fn update_selects_the_stable_pair_for_every_superseded_installation() {
+    for previous in [
+        "0.4.2",
+        "0.4.3",
+        "0.4.4",
+        "0.4.5",
+        "0.4.6",
+        "0.4.3-alpha.1",
+        "0.4.3-alpha.2",
+        "0.4.3-alpha.3",
+        "0.4.3-alpha.4",
+    ] {
+        let install = Install::new(previous);
+        install.releases(&[
+            ("v0.5.1", true, false),
+            ("v0.5.0", false, false),
+            ("v0.5.2", false, true),
+            ("0.5.3", false, false),
+            ("v0.4.2", false, false),
+        ]);
+        let before = install.snapshot();
+        let output = install.update(&[]);
+        assert_eq!(output.status.code(), Some(1), "{previous}");
+        assert_eq!(
+            text(&output.stdout),
+            format!("Updating ycoding from {previous} to 0.5.0\n")
+        );
+        assert!(text(&output.stderr).contains("Failed to download ycoding-0.5.0-checksums.txt"));
+        assert_eq!(
+            install.requests(),
+            [
+                RELEASE_LIST,
+                "https://github.com/Althenia/ycoding/releases/download/v0.5.0/ycoding-0.5.0-checksums.txt"
+            ]
+        );
+        assert_eq!(install.snapshot(), before);
+        assert!(install.log().is_empty());
+        install.assert_no_recorded_install();
+    }
+}
+
+#[test]
+fn update_force_never_replaces_a_stable_store_with_a_retired_release() {
+    let install = Install::new("0.5.0");
+    let before = install.snapshot();
+    for target in [
+        "0.4.2",
+        "0.4.3",
+        "0.4.4",
+        "0.4.5",
+        "0.4.6",
+        "0.4.3-alpha.2",
+        "0.4.3-alpha.3",
+        "0.4.3-alpha.4",
+        "0.5.0-alpha.1",
+    ] {
+        let output = install.update(&["--version", target, "--force"]);
+        assert_eq!(output.status.code(), Some(1), "{target}");
+        assert_eq!(
+            text(&output.stderr),
+            format!(
+                "ycoding installer: ycoding 0.5.0 cannot go back to {target}; keep version 0.5.0 or newer to protect the installed data.\nycoding update: installing {target} failed; the installer reported the cause above\n"
+            )
+        );
+        assert!(install.requests().is_empty());
+        assert!(install.log().is_empty());
+        assert_eq!(install.snapshot(), before);
+        install.assert_no_recorded_install();
+    }
+}
+
+#[test]
+fn update_retries_an_interrupted_reinstall_but_not_a_complete_same_version() {
+    let install = Install::new("0.5.0");
+    let current = install.update(&["--version", "0.5.0"]);
+    assert!(current.status.success(), "{}", text(&current.stderr));
+    assert_eq!(
+        text(&current.stdout),
+        "ycoding 0.5.0 is already installed\n"
+    );
+    assert!(install.requests().is_empty());
     let directory = install.dir();
     std::fs::rename(
         directory.join(".ycoding-native-release"),
+        directory.join(".ycoding-native-receipt-backup.Old123"),
+    )
+    .unwrap();
+    std::fs::copy(
+        directory.join(".ycoding-native-receipt-backup.Old123"),
         directory.join(".ycoding-native-receipt.New123"),
     )
     .unwrap();
-    std::fs::write(
-        directory.join(".ycoding-native-receipt-backup.Old123"),
-        format!(
-            "0.4.3-alpha.3 {} {}\n",
-            sha256(b"previous CLI"),
-            sha256(b"previous runtime")
-        ),
+    std::fs::rename(
+        directory.join("ycoding-runtime"),
+        directory.join(".ycoding-runtime-backup.Old123"),
     )
     .unwrap();
     let before = install.snapshot();
-    let output = install.update(&["--version", "0.4.6", "--force"]);
-    let stderr = text(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("ycoding 0.4.3-alpha.3 cannot go back to 0.4.6"),
-        "{stderr}"
+    let retry = install.update(&["--version", "0.5.0"]);
+    assert_eq!(retry.status.code(), Some(1));
+    assert_eq!(text(&retry.stdout), "Reinstalling ycoding 0.5.0\n");
+    assert!(text(&retry.stderr).contains("Failed to download ycoding-0.5.0-checksums.txt"));
+    assert_eq!(
+        install.requests(),
+        [
+            "https://github.com/Althenia/ycoding/releases/download/v0.5.0/ycoding-0.5.0-checksums.txt"
+        ]
     );
-    assert!(install.requests().is_empty());
-    assert!(install.log().is_empty());
     assert_eq!(install.snapshot(), before);
     install.assert_no_recorded_install();
+}
+
+#[test]
+fn update_repairs_a_missing_runtime_from_the_same_verified_release() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.5.0");
+    install.publish("0.5.0", Payload::Signed, |_| {});
+    let directory = install.dir();
+    let receipt = install.receipt();
+    let original = directory.join(".ycoding-runtime-backup.Old123");
+    std::fs::rename(directory.join("ycoding-runtime"), &original).unwrap();
+    std::fs::rename(
+        directory.join(".ycoding-native-release"),
+        directory.join(".ycoding-native-receipt-backup.Old123"),
+    )
+    .unwrap();
+    let staged = install.fixture().join("stage-0.5.0");
+    let expected = format!(
+        "0.5.0 {} {}\n",
+        sha256(&std::fs::read(staged.join("ycoding-native")).unwrap()),
+        sha256(&std::fs::read(staged.join("ycoding-runtime")).unwrap())
+    );
+    std::fs::write(directory.join(".ycoding-native-receipt.New123"), &expected).unwrap();
+    let retry = install.update(&["--version", "0.5.0"]);
+    assert!(retry.status.success(), "{}", text(&retry.stderr));
+    assert_eq!(install.requests(), asset_requests("0.5.0"));
+    assert_eq!(install.receipt(), expected);
+    assert_eq!(
+        std::fs::read_to_string(directory.join(".ycoding-native-receipt-backup.Old123")).unwrap(),
+        receipt
+    );
+    assert_eq!(
+        std::fs::read_to_string(original).unwrap(),
+        "#!/bin/sh\nexit 0\n"
+    );
+    assert_eq!(
+        std::fs::read(directory.join("ycoding-runtime")).unwrap(),
+        std::fs::read(staged.join("ycoding-runtime")).unwrap()
+    );
+}
+
+#[test]
+fn update_keeps_the_same_launcher_until_the_rollback_can_start_on_its_own() {
+    if !pinned_signing() {
+        return;
+    }
+    let target = "0.4.6";
+    let install = Install::new("0.4.7");
+    install.publish(target, Payload::Signed, |_| {});
+    install.publish_desktop(target);
+    install.install_desktop("0.4.7");
+    let before = install.receipt();
+    let cli = install.dir().join("ycoding");
+    let marker = install.fixture().join("cut");
+    write_executable(
+        &install.root.join("bin/mv"),
+        r#"#!/bin/sh
+set -eu
+/bin/mv "$@"
+if [ "$3" = "$HOME/.ycoding/bin/.ycoding-native-release" ] && [ ! -e "$FIXTURE/cut" ]; then
+    touch "$FIXTURE/cut"
+    kill -9 "$PPID"
+fi
+"#,
+    );
+    let args = ["--version", target];
+    let first = install.update(&args);
+    assert!(!first.status.success(), "{}", text(&first.stderr));
+    assert!(marker.is_file(), "{}", text(&first.stderr));
+    assert_eq!(install.desktop_version(), target);
+    assert_eq!(
+        sha256(&std::fs::read(&cli).unwrap()),
+        before.split_whitespace().nth(1).unwrap()
+    );
+    let again = install.update(&args);
+    assert!(again.status.success(), "{}", text(&again.stderr));
+    assert!(text(&again.stdout).contains("Updated ycoding to 0.4.6"));
+    let expected = desktop_requests(target);
+    assert_eq!(
+        install.requests(),
+        [&expected[1..], &expected[1..]].concat()
+    );
+    assert_eq!(install.desktop_version(), target);
+    assert_eq!(
+        install.receipt(),
+        format!(
+            "{target} {} {}\n",
+            sha256(&std::fs::read(cli).unwrap()),
+            sha256(&std::fs::read(install.dir().join("ycoding-runtime")).unwrap())
+        )
+    );
+}
+
+#[test]
+fn update_refuses_an_incompatible_retry_before_downloading_after_an_alpha_interruption() {
+    for alpha in ["0.4.3-alpha.3", "0.4.3-alpha.4", "0.5.0-alpha.1"] {
+        let install = Install::new("0.4.7");
+        let directory = install.dir();
+        std::fs::rename(
+            directory.join(".ycoding-native-release"),
+            directory.join(".ycoding-native-receipt.New123"),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join(".ycoding-native-receipt-backup.Old123"),
+            format!(
+                "{alpha} {} {}\n",
+                sha256(b"previous CLI"),
+                sha256(b"previous runtime")
+            ),
+        )
+        .unwrap();
+        let before = install.snapshot();
+        let output = install.update(&["--version", "0.4.6", "--force"]);
+        let stderr = text(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(&format!("ycoding {alpha} cannot go back to 0.4.6")),
+            "{stderr}"
+        );
+        assert!(install.requests().is_empty());
+        assert!(install.log().is_empty());
+        assert_eq!(install.snapshot(), before);
+        install.assert_no_recorded_install();
+    }
 }
 
 #[test]

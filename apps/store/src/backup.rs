@@ -46,6 +46,10 @@ pub(crate) fn catalog_upgrade_path(database: &Path, version: u64) -> PathBuf {
     suffix(database, &format!(".pre-upgrade-v{version}-backup"))
 }
 
+pub(crate) fn coverage_upgrade_path(database: &Path) -> PathBuf {
+    suffix(database, ".pre-upgrade-v14-backup-usage")
+}
+
 #[cfg(unix)]
 const RECOVERY_LEASE: &str = ".storage-recovery.lock";
 #[cfg(unix)]

@@ -2,7 +2,7 @@
 
 use super::{Builder, Canvas, Target, context, field, money, subagent_page};
 use crate::{
-    chrome::{self, INFO, SUBDUED, SUCCESS, TEXT, WARNING},
+    chrome::{self, INFO, LABEL, SUBDUED, SUCCESS, TEXT, WARNING},
     palette::Command,
     session::App,
     terminal,
@@ -334,29 +334,58 @@ fn activity(builder: &mut Builder, app: &App) {
 }
 
 fn running(builder: &mut Builder, app: &App) {
+    let subagents = crate::composer::active_agents(app);
     let title = field(&app.transcript.info, "title").unwrap_or_default();
-    let room = width(builder);
-    let (stars, sun) = sky(room);
-    let mut row = Canvas::new(builder.cols);
-    row.put(3, &stars, INFO, false);
-    row.put(3 + sun, "☀", WARNING, true);
-    builder.rows.push(row);
-    line(builder, &landscape(room), INFO, false);
+    if crate::live::shown(app) {
+        let room = width(builder);
+        let (stars, sun) = sky(room);
+        let mut row = Canvas::new(builder.cols);
+        row.put(3, &stars, INFO, false);
+        row.put(3 + sun, "☀", WARNING, true);
+        builder.rows.push(row);
+        line(builder, &landscape(room), INFO, false);
+    }
     line(builder, &format!("YCODING / {title}"), SUCCESS, true);
     line(
         builder,
         &format!(
             "{} · {} · {}",
             crate::sheet_view::noun(
-                &crate::composer::active_label(app, app.subagents),
+                &crate::composer::active_label(app, subagents),
                 "active task"
             ),
-            crate::sheet_view::plural(app.subagents, "subagent"),
+            crate::sheet_view::plural(subagents, "subagent"),
             crate::sheet_view::noun(&crate::composer::running_label(app), "shell")
         ),
         TEXT,
         false,
     );
+    if app.transcript.running {
+        if let Some(at) = app.transcript.last_progress {
+            line(
+                builder,
+                &format!(
+                    "Last execution progress: {} ms ago",
+                    at.elapsed().as_millis()
+                ),
+                SUBDUED,
+                false,
+            );
+        }
+        let messages = app.transcript.newest().iter().collect::<Vec<_>>();
+        if let Some(live) = crate::sheet::live(&messages) {
+            line(
+                builder,
+                &format!(
+                    "{} · {}",
+                    live.current,
+                    crate::sheet_view::plural(live.steps, "step")
+                ),
+                LABEL,
+                false,
+            );
+        }
+    }
     link(builder, "↳ Team", Command::Swarm);
     link(builder, "↳ Review", Command::Reviews);
     builder.blank();
@@ -376,9 +405,7 @@ pub(crate) enum Summary {
 }
 
 pub(crate) fn has_running_work(app: &App) -> bool {
-    app.subagents > 0
-        || crate::composer::running(app) > 0
-        || subagent_page(app).is_some_and(|page| page.tasks.iter().any(live))
+    crate::composer::active_agents(app) > 0 || crate::composer::running(app) > 0
 }
 
 pub(crate) fn live_summary(app: &App, width: usize) -> Vec<Summary> {
@@ -394,7 +421,7 @@ pub(crate) fn live_summary(app: &App, width: usize) -> Vec<Summary> {
         .iter()
         .filter(|shell| shell.status() == "running")
         .collect::<Vec<_>>();
-    let subagents = tasks.len().max(app.subagents);
+    let subagents = crate::composer::active_agents(app);
     if shells.is_empty() && (roster || subagents == 0) {
         return Vec::new();
     }

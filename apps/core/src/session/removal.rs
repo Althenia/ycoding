@@ -1,13 +1,18 @@
 use super::{
     key,
     projector::{append, random_event_id},
+    step_boundary::{Keyed, Registry},
     store::Service,
 };
-use std::{collections::BTreeSet, ops::Bound};
+use std::{
+    collections::BTreeSet,
+    ops::Bound,
+    sync::{Arc, OnceLock},
+};
 use ycoding_schema::{LosslessString, ObjectEncoder, session};
 use ycoding_store::{
     Client, Error, IndexEntry, IndexOrder, IndexQuery, Snapshot, Write,
-    session::{EventTable, NewEvent, Session, SessionTable},
+    session::{Event, EventTable, NewEvent, Session, SessionTable},
 };
 
 const PAGE: usize = 128;
@@ -26,6 +31,31 @@ fn receipt(command: &LosslessString) -> LosslessString {
     format!("evt_remove_{digest}").into()
 }
 
+type CommandLock = Arc<maitake_sync::Mutex<()>>;
+
+struct CommandGuard {
+    _lock: maitake_sync::OwnedMutexGuard<(), maitake_sync::blocking::DefaultMutex>,
+    _entry: Arc<Keyed<CommandLock>>,
+}
+
+#[derive(Clone)]
+pub struct RemovalIntent {
+    service: Service,
+    id: session::Id,
+    receipt: Option<LosslessString>,
+    _guard: Option<Arc<CommandGuard>>,
+}
+
+fn check_receipt(event: &Event, target: &LosslessString) -> Result<(), Error> {
+    if &event.aggregate_id != target || event.type_.as_str() != Some("session.deleted.2") {
+        return Err(Error::Domain {
+            kind: "input_identity",
+            message: "deletion command has another owner",
+        });
+    }
+    Ok(())
+}
+
 impl Service {
     pub async fn remove(&self, id: &session::Id) -> Result<Vec<session::Id>, Error> {
         match self.remove_covered(id, None, None).await? {
@@ -41,13 +71,70 @@ impl Service {
         command: Option<&LosslessString>,
         covered: Option<BTreeSet<LosslessString>>,
     ) -> Result<Removal, Error> {
-        let service = self.clone();
-        let id = id.clone();
-        let command = command.cloned();
+        match self.begin_removal(id, command).await? {
+            Some(intent) => intent.commit(covered).await,
+            None => Ok(Removal::Replayed),
+        }
+    }
+
+    pub async fn begin_removal(
+        &self,
+        id: &session::Id,
+        command: Option<&LosslessString>,
+    ) -> Result<Option<RemovalIntent>, Error> {
+        static COMMANDS: OnceLock<Registry<CommandLock>> = OnceLock::new();
+        let receipt = command.map(receipt);
+        let guard = if let Some(event_id) = &receipt {
+            let identity = std::ptr::from_ref(self.client.metadata()).addr();
+            let entry = Keyed::acquire(
+                COMMANDS.get_or_init(Default::default),
+                format!(
+                    "{identity}:{}",
+                    event_id.as_str().expect("generated deletion ID")
+                )
+                .into(),
+                || Arc::new(maitake_sync::Mutex::new(())),
+            );
+            let lock = Arc::clone(&*entry).lock_owned().await;
+            let client = self.client.clone();
+            let event_key = key(event_id);
+            let existing = crate::exec::spawn_blocking(move || {
+                client.control_snapshot()?.get::<EventTable>(&event_key)
+            })
+            .await
+            .map_err(|_| Error::Rejected("Session removal receipt read failed"))??;
+            if let Some(event) = existing {
+                check_receipt(&event, id.as_lossless())?;
+                return Ok(None);
+            }
+            Some(Arc::new(CommandGuard {
+                _lock: lock,
+                _entry: entry,
+            }))
+        } else {
+            None
+        };
+        Ok(Some(RemovalIntent {
+            service: self.clone(),
+            id: id.clone(),
+            receipt,
+            _guard: guard,
+        }))
+    }
+}
+
+impl RemovalIntent {
+    pub async fn commit(
+        &self,
+        covered: Option<BTreeSet<LosslessString>>,
+    ) -> Result<Removal, Error> {
+        let intent = self.clone();
         let priority = crate::exec::WritePriority::current();
         let (settle, settled) = futures_channel::oneshot::channel();
         crate::exec::spawn(crate::exec::with_write_priority(priority, async move {
-            let result = service.commit_removal(&id, command.as_ref(), covered).await;
+            let result = intent.commit_removal(covered).await;
+            let client = intent.service.client.clone();
+            drop(intent);
             let removed = match &result {
                 Ok(Removal::Committed(ids)) => ids
                     .iter()
@@ -57,8 +144,8 @@ impl Service {
             };
             let _ = settle.send(result);
             if !removed.is_empty() {
-                super::autonomy::release_removed(&service.client, &removed).await;
-                finish(&service.client).await;
+                super::autonomy::release_removed(&client, &removed).await;
+                finish(&client).await;
             }
         }))
         .detach();
@@ -69,30 +156,30 @@ impl Service {
 
     async fn commit_removal(
         &self,
-        id: &session::Id,
-        command: Option<&LosslessString>,
         covered: Option<BTreeSet<LosslessString>>,
     ) -> Result<Removal, Error> {
-        for member in family_in_snapshot(&self.client.snapshot()?, id.as_lossless())? {
+        let id = self.id.as_lossless().clone();
+        let client = self.service.client.clone();
+        let root = id.clone();
+        let members = crate::exec::spawn_blocking(move || {
+            family_in_snapshot(&client.control_snapshot()?, &root)
+        })
+        .await
+        .map_err(|_| Error::Rejected("Session family read failed"))??;
+        for member in members {
             let member =
                 session::Id::new(member).map_err(|error| Error::Record(Box::new(error)))?;
-            self.forks_ready(&member).await?;
+            self.service.forks_ready(&member).await?;
         }
-        let id = id.as_lossless().clone();
-        let receipt = command.map(receipt);
+        let receipt = self.receipt.clone();
         let created = chrono::Utc::now().timestamp_millis();
-        self.client
+        self.service
+            .client
             .submit_deletion(move |tx| {
                 if let Some(key_id) = &receipt
                     && let Some(event) = tx.get::<EventTable>(&key(key_id))?
                 {
-                    if event.aggregate_id != id || event.type_.as_str() != Some("session.deleted.2")
-                    {
-                        return Err(Error::Domain {
-                            kind: "input_identity",
-                            message: "deletion command has another owner",
-                        });
-                    }
+                    check_receipt(&event, &id)?;
                     return Ok(Removal::Replayed);
                 }
                 if tx.get::<SessionTable>(&key(&id))?.is_none() {

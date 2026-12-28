@@ -75,9 +75,9 @@ impl Stream {
 
     fn dispatch(
         &self,
-        root: &mut Root,
+        root: &gpui::Entity<Root>,
         window: &mut Window,
-        cx: &mut Context<Root>,
+        cx: &mut App,
         origin: Instant,
         previous_us: Option<u64>,
         direction: f32,
@@ -86,7 +86,7 @@ impl Stream {
         if request_us >= (WARMUP_MS + MEASURE_MS) * 1000 {
             return Ok(None);
         }
-        let desktop = root.0.as_mut().ok_or("missing scroll desktop")?;
+        let desktop = root.read(cx).0.as_ref().ok_or("missing scroll desktop")?;
         if !window.is_visible() || !window.is_window_active() {
             return Err("scroll window lost visibility or activation");
         }
@@ -112,11 +112,15 @@ impl Stream {
         let update_work_us = if tail_tick > previous_tick {
             let start = Instant::now();
             self.advance(previous_tick, tail_tick)?;
-            if !desktop.refresh(window, cx) {
-                return Err("stream snapshot not applied");
-            }
-            desktop.update_inputs();
-            cx.notify();
+            root.update(cx, |root, cx| {
+                let desktop = root.0.as_mut().ok_or("missing scroll desktop")?;
+                if !desktop.refresh(window, cx) {
+                    return Err("stream snapshot not applied");
+                }
+                desktop.update_inputs();
+                cx.notify();
+                Ok(())
+            })?;
             Some(micros(start.elapsed()))
         } else {
             None
@@ -198,9 +202,12 @@ async fn measure(
     loop {
         let (tx, rx) = futures_channel::oneshot::channel();
         let previous_us = frames.last().map(|frame| frame.input.request_us);
-        let input = handle
-            .update(cx, |root, window, cx| {
-                let input = stream.dispatch(root, window, cx, origin, previous_us, direction)?;
+        let input = cx
+            .update_window(handle.into(), |view, window, cx| {
+                let root = view
+                    .downcast::<Root>()
+                    .map_err(|_| "missing scroll desktop")?;
+                let input = stream.dispatch(&root, window, cx, origin, previous_us, direction)?;
                 if input.is_some() {
                     window.refresh();
                     window.on_next_frame(move |_, _| {

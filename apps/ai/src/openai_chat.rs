@@ -184,7 +184,6 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     let listed = openai_options::listed_content(request);
     let mut messages = Vec::new();
     let mut images = Vec::new();
-    let mut last_user_volatile = false;
     if !request.system.is_empty() {
         let text = join(request.system.iter().map(|part| part.text.clone()), "\n");
         let content = if marked && request.system.iter().any(|part| part.cache.is_some()) {
@@ -202,6 +201,12 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
         messages.push(json::object([("role", s("system")), ("content", content)]));
     }
     for message in &request.messages {
+        if message.role != Role::Tool && !images.is_empty() {
+            messages.push(json::object([
+                ("role", s("user")),
+                ("content", JsonValue::Array(std::mem::take(&mut images))),
+            ]));
+        }
         if let Some(effort) = crate::effort::update(message, crate::effort::Provider::OpenAI) {
             if crate::effort::mechanism(request) != Some(crate::effort::Provider::OpenAI)
                 || !crate::effort::openrouter_endpoint(&request.model.route.endpoint.base_url)
@@ -212,12 +217,6 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                     "OpenAI Chat effort update requires a supported OpenRouter endpoint and model",
                 ));
             }
-            if !images.is_empty() {
-                messages.push(json::object([
-                    ("role", s("user")),
-                    ("content", JsonValue::Array(std::mem::take(&mut images))),
-                ]));
-            }
             messages.push(json::object([
                 ("role", s("system")),
                 ("content", s("")),
@@ -226,49 +225,11 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                     json::object([("reasoning", json::object([("effort", s(effort))]))]),
                 ),
             ]));
-            last_user_volatile = false;
             continue;
         }
         if message.role == Role::System {
             let text = openai_shared::wrapped_system(message, "OpenAI Chat")?;
-            if !images.is_empty() {
-                if !message.volatile {
-                    images.push(json::object([
-                        ("type", s("text")),
-                        ("text", s(text.clone())),
-                    ]));
-                }
-                messages.push(json::object([
-                    ("role", s("user")),
-                    ("content", JsonValue::Array(std::mem::take(&mut images))),
-                ]));
-                last_user_volatile = false;
-                if !message.volatile {
-                    continue;
-                }
-            }
-            if !message.volatile
-                && !last_user_volatile
-                && let Some(previous) = messages.last_mut()
-                && get(previous, "role").and_then(json::text) == Some("user")
-            {
-                match get(previous, "content") {
-                    Some(JsonValue::String(prior)) => {
-                        let combined = join([prior.clone(), text], "\n");
-                        json::set(previous, "content", s(combined));
-                        continue;
-                    }
-                    Some(JsonValue::Array(prior)) => {
-                        let mut content = prior.clone();
-                        content.push(json::object([("type", s("text")), ("text", s(text))]));
-                        json::set(previous, "content", JsonValue::Array(content));
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
             messages.push(json::object([("role", s("user")), ("content", s(text))]));
-            last_user_volatile = message.volatile;
             continue;
         }
         if message.role == Role::Tool {
@@ -318,19 +279,11 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                     ("tool_call_id", s(part.id.clone())),
                     ("content", content),
                 ]));
-                last_user_volatile = false;
             }
             continue;
         }
-        if !images.is_empty() {
-            messages.push(json::object([
-                ("role", s("user")),
-                ("content", JsonValue::Array(std::mem::take(&mut images))),
-            ]));
-        }
         if message.role == Role::Assistant {
             messages.push(assistant(message, marked, listed)?);
-            last_user_volatile = false;
             continue;
         }
         let blocks = message
@@ -359,7 +312,6 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
             JsonValue::Array(blocks)
         };
         messages.push(json::object([("role", s("user")), ("content", content)]));
-        last_user_volatile = message.volatile;
     }
     if !images.is_empty() {
         messages.push(json::object([

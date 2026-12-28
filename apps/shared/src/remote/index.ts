@@ -49,7 +49,7 @@ export const remoteOperations = [
   "session.fork",
   "session.rename",
   "session.relocate",
-  "session.delete",
+  "session.remove",
   "session.messages",
   "session.capturedChanges.list",
   "session.compaction.list",
@@ -189,7 +189,7 @@ export const remoteSessionOperations = [
   "session.fork",
   "session.rename",
   "session.relocate",
-  "session.delete",
+  "session.remove",
   "session.messages",
   "session.capturedChanges.list",
   "session.compaction.list",
@@ -408,7 +408,7 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.list": "read",
   "session.active": "read",
   "session.get": "read",
-  "session.delete": "mutation",
+  "session.remove": "mutation",
   "session.fork": "mutation",
   "session.rename": "mutation",
   "session.relocate": "mutation",
@@ -1196,7 +1196,8 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     (input.expectedTarget === undefined || readDotsComputerTarget(input.expectedTarget) !== null)
   if (operation === "dots.detach" || operation === "dots.remove") return input === undefined || isRecord(input) && Object.keys(input).every((key) => key === "expectedTarget") &&
     (input.expectedTarget === undefined || readDotsComputerTarget(input.expectedTarget) !== null)
-  if (operation === "session.delete") return input === undefined || isRecord(input) && Object.keys(input).length === 0
+  if (operation === "session.remove") return input === undefined || isRecord(input) &&
+    Object.keys(input).every((key) => key === "commandID" && typeof input.commandID === "string" && input.commandID.length > 0 && input.commandID.length <= 128)
   if (operation === "session.fork") return input === undefined || isRecord(input) &&
     Object.keys(input).every((key) => key === "messageID") &&
     validSessionForkMessageID(input.messageID)

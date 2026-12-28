@@ -82,23 +82,23 @@ fn center(id: &str, window: &Window) -> Result<(f32, f32), String> {
 
 fn keyboard_target(window: &mut Window, cx: &mut App) -> Result<(), String> {
     let (x, y) = center("footer-subagents", window)?;
-    window.dispatch_event(
-        PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position: gpui::point(px(x), px(y)),
-            click_count: 1,
-            ..Default::default()
-        }),
+    defer_input(
+        window,
         cx,
-    );
-    window.dispatch_event(
-        PlatformInput::MouseUp(MouseUpEvent {
-            button: MouseButton::Left,
-            position: gpui::point(px(-1.), px(-1.)),
-            click_count: 1,
-            ..Default::default()
-        }),
-        cx,
+        [
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: gpui::point(px(x), px(y)),
+                click_count: 1,
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: gpui::point(px(-1.), px(-1.)),
+                click_count: 1,
+                ..Default::default()
+            }),
+        ],
     );
     Ok(())
 }

@@ -841,7 +841,7 @@ async fn consume_inner<S: Events>(
     open: impl std::future::Future<Output = Result<S, ycoding_ai::Error>>,
     allow_tool_calls: bool,
 ) -> Result<Streamed, String> {
-    use crate::session::{cache_diagnostics, usage};
+    use crate::session::usage;
     use ycoding_ai::llm;
     let clock = std::sync::Arc::clone(input.clock);
     let mut meter = input.generation.start(
@@ -858,13 +858,10 @@ async fn consume_inner<S: Events>(
         begin,
         pending: Some(pending),
         tokens: None,
-        totals: [0.0; 5],
-        cost: None,
+        totals: usage::AttemptUsage::default(),
         meter,
         outcome: crate::session::generation_meter::Outcome::Cancelled,
-        cache_read_reported: false,
-        cache_write_reported: false,
-        usage_reported: None,
+        has_finish: false,
     };
     let mut result = Streamed {
         text: "".into(),
@@ -935,70 +932,15 @@ async fn consume_inner<S: Events>(
                         result.failed = true;
                     }
                     result.reported_usage.observe(finish.usage.as_ref());
-                    let reported = usage::reported(finish.usage.as_ref());
-                    settlement.usage_reported =
-                        Some(settlement.usage_reported.unwrap_or(true) && reported);
+                    settlement.has_finish = true;
+                    settlement.totals.observe(
+                        &finish,
+                        &input.resolved.info.cost,
+                        &input.request,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
                     if finish.usage.is_some() || input.source == "title" {
-                        let reported = finish.usage.as_ref();
-                        let normalized = usage::tokens(reported);
-                        let decoded = ycoding_schema::token_usage::Info::decode(&normalized)
-                            .map_err(|error| {
-                                settlement.outcome =
-                                    crate::session::generation_meter::Outcome::Failed;
-                                error.to_string()
-                            })?;
-                        for (total, value) in settlement.totals.iter_mut().zip([
-                            decoded.input.get(),
-                            decoded.output.get(),
-                            decoded.reasoning.get(),
-                            decoded.cache.read.get(),
-                            decoded.cache.write.get(),
-                        ]) {
-                            *total += value;
-                        }
-                        settlement.tokens = Some(
-                            ObjectEncoder::new()
-                                .field("input", &settlement.totals[0])
-                                .field("output", &settlement.totals[1])
-                                .field("reasoning", &settlement.totals[2])
-                                .field(
-                                    "cache",
-                                    &ObjectEncoder::new()
-                                        .field("read", &settlement.totals[3])
-                                        .field("write", &settlement.totals[4])
-                                        .finish(),
-                                )
-                                .finish(),
-                        );
-                        if let Some(report) = reported
-                            && let Some(priced) = usage::estimated_cost_from_llm(
-                                &usage::served_costs(
-                                    &input.resolved.info.cost,
-                                    &input.request,
-                                    Some(&finish),
-                                    chrono::Utc::now().timestamp_millis(),
-                                ),
-                                report,
-                                &normalized,
-                                &input.request.model.route.id,
-                                None,
-                            )
-                        {
-                            settlement.cost = Some(settlement.cost.unwrap_or(0.0) + priced);
-                        }
-                        let explicit = cache_diagnostics::reported(
-                            &input.request.model.route.id,
-                            input
-                                .resolved
-                                .selection
-                                .provider_id
-                                .0
-                                .as_str()
-                                .unwrap_or_default(),
-                            reported,
-                        );
-                        settlement.cache_read_reported |= explicit.read;
-                        settlement.cache_write_reported |= explicit.write;
+                        settlement.tokens = Some(settlement.totals.tokens());
                     }
                 }
                 Ok(Some(_)) => {}
@@ -1033,13 +975,10 @@ struct Settlement<'a> {
     begin: crate::session::provider_request::Begin,
     pending: Option<crate::session::provider_request::Pending>,
     tokens: Option<JsonValue>,
-    totals: [f64; 5],
-    cost: Option<f64>,
+    totals: crate::session::usage::AttemptUsage,
     meter: crate::session::generation_meter::Meter,
     outcome: crate::session::generation_meter::Outcome,
-    cache_read_reported: bool,
-    cache_write_reported: bool,
-    usage_reported: Option<bool>,
+    has_finish: bool,
 }
 
 impl Settlement<'_> {
@@ -1051,8 +990,8 @@ impl Settlement<'_> {
             .take()
             .expect("helper settlement is submitted once");
         let request_id = pending.id.as_lossless().to_utf8().unwrap_or_default();
-        let usage_reported = self.usage_reported.unwrap_or(false);
-        let cost = self.cost.filter(|_| usage_reported);
+        let usage_reported = self.has_finish && self.totals.usage_reported;
+        let cost = self.totals.cost;
         let events = (|| {
             let now = chrono::Utc::now().timestamp_millis();
             let mut events = Vec::with_capacity(2);
@@ -1078,7 +1017,9 @@ impl Settlement<'_> {
                     outcome: self.outcome,
                     source: self.input.source,
                     agent: &self.input.agent.id,
-                    invalidation: if self.totals[3] > 0.0 {
+                    invalidation: if !self.has_finish || !self.totals.read_reported {
+                        "provider-not-reported"
+                    } else if self.totals.counts[3] > 0.0 {
                         "stable-hit"
                     } else {
                         pending.default_invalidation
@@ -1086,9 +1027,9 @@ impl Settlement<'_> {
                     continuation: "full",
                     attempts: 1,
                     cache_read_reported: (self.input.source != "title")
-                        .then_some(self.cache_read_reported),
+                        .then_some(self.has_finish && self.totals.read_reported),
                     cache_write_reported: (self.input.source != "title")
-                        .then_some(self.cache_write_reported),
+                        .then_some(self.has_finish && self.totals.write_reported),
                     timing: self
                         .meter
                         .recorded_timing(self.store.telemetry_enabled()?),

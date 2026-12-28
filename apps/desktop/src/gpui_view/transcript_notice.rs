@@ -237,7 +237,7 @@ fn anchor_row(
             held.waited = false;
             UNREAD.set(false);
             let delta = bounds.top() - mask.top() - held.y;
-            if held.at_end {
+            if held.at_end && (scroll.offset().y < px(0.) || delta <= px(0.)) {
                 scroll.scroll_to_bottom();
             } else {
                 scroll_by(scroll, delta);

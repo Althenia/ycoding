@@ -3,7 +3,7 @@ import { Icon, type IconName } from "../../ui/icon"
 import { REMOTE_INVITE_PATH } from "../../routes"
 import { Link } from "../../ui/link"
 import { BrandMark, ThemeToggle } from "../../ui/site"
-import { createScreenReview, GridGlyph, ScreenIndexDialog, ScreenReviewBar } from "./screen-index"
+import { createScreenGuide, createScreenReview, ScreenGuide, GridGlyph, ScreenIndexDialog, ScreenReviewBar } from "./screen-index"
 import { SCREEN_GROUPS, parseScreenHash, screenByNumber, screenReviewKey } from "./screen-index-model"
 import "./access-navigation.css"
 
@@ -19,6 +19,7 @@ export function AccessNavigation(props: { children: JSX.Element }) {
   const [list, showList] = createSignal(false)
   const [destination, setDestination] = createSignal<number>()
   const [indexOpen, setIndexOpen] = createSignal(false)
+  const guide = createScreenGuide(() => "signed-out")
   const review = createScreenReview(() => screenReviewKey())
   let opener: HTMLElement | undefined
   const showIndex = () => {
@@ -95,7 +96,8 @@ export function AccessNavigation(props: { children: JSX.Element }) {
       {props.children}
     </div>
   </div>
-  <ScreenIndexDialog open={indexOpen()} reviewAt={destination()} reviewed={review.checked()} onJump={select} saveError={review.saveError()} onToggleCheck={review.toggle} onRecheckAll={() => { if (review.reset()) select(1) }} onClose={closeIndex} />
-  <ScreenReviewBar reviewAt={destination()} checked={review.checked().has(destination() ?? 0)} onOpenIndex={showIndex} saveError={review.saveError()} onToggleCheck={review.toggle} onStep={select} onExit={() => select()} />
+  <ScreenIndexDialog unscoped onGuide={() => { closeIndex(); guide.start() }} open={indexOpen()} reviewAt={destination()} reviewed={review.checked()} onJump={select} saveError={review.saveError()} onToggleCheck={review.toggle} onRecheckAll={() => { if (review.reset()) select(1) }} onClose={closeIndex} />
+  <ScreenGuide guide={guide} detail={() => "Sign in to open this screen."} onOpen={select} />
+  <ScreenReviewBar unscoped reviewAt={guide.current() ? undefined : destination()} checked={review.checked().has(destination() ?? 0)} onOpenIndex={showIndex} saveError={review.saveError()} onToggleCheck={review.toggle} onStep={select} onExit={() => select()} />
   </>
 }

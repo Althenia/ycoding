@@ -120,6 +120,15 @@ export function responseReason(unit: PromptUnit) {
   return unit.final ? undefined : "No answer reported"
 }
 
+export function currentPromptActivity(messages: readonly RemoteMessageView[]) {
+  const start = messages.findLastIndex(message => isPrompt(message) && !pending(message))
+  const unit = visibleTranscriptMessages(start < 0 ? messages : messages.slice(start)).filter(message => !pending(message))
+  const head = unit[0]
+  if (!head) return undefined
+  const assistants = unit.filter((message): message is Assistant => message.kind === "assistant")
+  return { started: "created" in head ? head.created : undefined, steps: assistants.length, activity: liveActivity(assistants) }
+}
+
 function liveActivity(assistants: readonly Assistant[]): string | undefined {
   const step = assistants.at(-1)
   const resumed = step?.parts.some((part) => part.kind === "text" && part.text.length > 0 || part.kind === "reasoning" || part.kind === "tool" && (part.status === "running" || part.status === "streaming"))

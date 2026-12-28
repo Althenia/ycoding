@@ -518,3 +518,362 @@ async fn closed_but_retained_activation_does_not_fall_back_to_native() {
     );
     fixture.cleanup();
 }
+
+#[cfg(unix)]
+async fn trusted_peer(
+    socket: &mut compio::net::UnixStream,
+    lease: std::os::unix::net::UnixStream,
+) -> Vec<Value> {
+    use compio::io::{AsyncReadExt, AsyncWriteExt};
+    use prost::Message;
+    use std::collections::VecDeque;
+    use v6::{
+        child_frame::Body as Child, host_frame::Body as HostFrame, parent_frame::Body as Parent,
+    };
+    use ycoding_core::extension::{v6, wire};
+
+    async fn send(socket: &mut compio::net::UnixStream, body: Parent) {
+        socket
+            .write_all(wire::encode(&v6::ParentFrame { body: Some(body) }).unwrap())
+            .await
+            .0
+            .unwrap();
+    }
+    async fn receive(socket: &mut compio::net::UnixStream) -> Parent {
+        let len = socket.read_u32_le().await.unwrap() as usize;
+        assert!((1..=wire::FRAME_BYTES).contains(&len));
+        let compio::BufResult(read, bytes) =
+            socket.read_exact(vec![0; len].into_boxed_slice()).await;
+        read.unwrap();
+        v6::ParentFrame::decode(bytes.as_ref())
+            .unwrap()
+            .body
+            .unwrap()
+    }
+
+    const ID: &str = "fixture.language";
+    send(
+        socket,
+        Parent::Manifest(v6::ParentManifest {
+            pid: std::process::id(),
+            plugins: vec![v6::ParentEntry {
+                id: ID.into(),
+                version: 1,
+            }],
+        }),
+    )
+    .await;
+    let Parent::Open(open) = receive(socket).await else {
+        panic!("plugin not opened")
+    };
+    assert_eq!(open.id, ID);
+    assert_eq!(open.version, 1);
+    let generation = open.generation;
+    let reply = |body| {
+        Parent::Data(v6::ParentData {
+            generation: generation.clone(),
+            payload: v6::ChildFrame {
+                generation: generation.clone(),
+                body: Some(body),
+            }
+            .encode_to_vec(),
+        })
+    };
+    let mut captured = Vec::new();
+    let mut resolved = None;
+    let mut parts = VecDeque::new();
+    let mut retired = false;
+    let mut closed = false;
+    let mut last_request = 0;
+    loop {
+        let data = match receive(socket).await {
+            Parent::Data(data) => data,
+            Parent::Retire(_) if !retired => {
+                retired = true;
+                continue;
+            }
+            Parent::Shutdown(_) if retired && closed => break,
+            _ => panic!("unexpected parent control"),
+        };
+        assert_eq!(data.generation, generation);
+        let frame = v6::HostFrame::decode(data.payload.as_slice()).unwrap();
+        assert_eq!(frame.generation, generation);
+        match frame.body.unwrap() {
+            HostFrame::Hello(hello) => {
+                assert_eq!(hello.parent_plugin, Some(true));
+                assert_eq!(hello.identity, ID);
+                assert_eq!(hello.generation, generation);
+                assert_eq!(hello.revision, wire::REVISION);
+                send(
+                    socket,
+                    reply(Child::Ready(v6::Ready {
+                        revision: wire::REVISION,
+                        identity: ID.into(),
+                        generation: generation.clone(),
+                    })),
+                )
+                .await;
+                send(
+                    socket,
+                    reply(Child::Declared(v6::PluginDeclared {
+                        id: wire::text(&ID.into()),
+                    })),
+                )
+                .await;
+            }
+            HostFrame::LanguageResolve(resolve) if resolved.is_none() && !retired => {
+                assert_eq!(resolve.package, "@ai-sdk/openai");
+                assert_eq!(
+                    plain(&wire::read_value(resolve.model.clone()).unwrap())["modelID"],
+                    "wire-model"
+                );
+                assert_eq!(
+                    plain(&wire::read_value(resolve.options.clone()).unwrap()),
+                    json!({"name":"fixture.team"})
+                );
+                last_request = resolve.request;
+                send(
+                    socket,
+                    reply(Child::LanguageResolved(v6::LanguageResolved {
+                        request: resolve.request,
+                        handled: true,
+                        failure: None,
+                    })),
+                )
+                .await;
+                resolved = Some(resolve);
+            }
+            HostFrame::LanguageAttempt(attempt) if !retired && !closed && parts.is_empty() => {
+                let resolve = resolved.as_ref().unwrap();
+                assert_eq!(attempt.package, resolve.package);
+                assert_eq!(attempt.model, resolve.model);
+                assert_eq!(attempt.options, resolve.options);
+                let request = attempt.request;
+                assert!(request > last_request);
+                last_request = request;
+                captured.push(plain(&wire::read_value(attempt.body).unwrap()));
+                send(
+                    socket,
+                    reply(Child::LanguageParts(v6::LanguageParts {
+                        request,
+                        parts: vec![],
+                    })),
+                )
+                .await;
+                parts.extend([
+                    json!({"type":"text-delta","id":"answer","delta":"Reply"}),
+                    json!({"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":{"total":7,"cacheRead":0},"outputTokens":{"total":1}}}),
+                ]);
+            }
+            HostFrame::LanguageCredit(credit)
+                if credit.request == last_request && !parts.is_empty() =>
+            {
+                let request = credit.request;
+                let part = parts.pop_front().unwrap();
+                send(
+                    socket,
+                    reply(Child::LanguageParts(v6::LanguageParts {
+                        request,
+                        parts: vec![wire::value(&value(part))],
+                    })),
+                )
+                .await;
+                if parts.is_empty() {
+                    send(
+                        socket,
+                        reply(Child::LanguageResult(v6::LanguageResult {
+                            request,
+                            outcome: Some(v6::language_result::Outcome::Done(v6::Null {})),
+                        })),
+                    )
+                    .await;
+                }
+            }
+            HostFrame::LanguageCredit(credit) if credit.request <= last_request => {}
+            HostFrame::LanguageCancel(cancel)
+                if cancel.request < last_request
+                    || cancel.request == last_request && parts.is_empty() => {}
+            HostFrame::Shutdown(_) if !closed => {
+                send(socket, reply(Child::Stopped(v6::Stopped {}))).await;
+                send(
+                    socket,
+                    Parent::Closed(v6::ParentClosed {
+                        generation: generation.clone(),
+                        failure: None,
+                    }),
+                )
+                .await;
+                closed = true;
+            }
+            HostFrame::Shutdown(_) => {}
+            _ => panic!("unexpected plugin request"),
+        }
+    }
+    drop(lease);
+    captured
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn trusted_package_preserves_consecutive_inputs_and_isolates_sessions_and_retirement() {
+    use std::os::{fd::IntoRawFd, unix::net::UnixStream};
+    use ycoding_core::{
+        extension::ParentOwner,
+        resources::config::{Configuration, LoadOptions, Roots},
+        session::prompt_cache,
+    };
+
+    let fixture = ToolFixture::new();
+    let config = Configuration::load(LoadOptions {
+        directory: fixture.root.clone(),
+        roots: Roots::development(&fixture.root).unwrap(),
+        project: false,
+        file: None,
+        content: Some("{}".into()),
+        env: Default::default(),
+    })
+    .unwrap();
+    let (data, peer) = UnixStream::pair().unwrap();
+    let (cleanup, lease) = UnixStream::pair().unwrap();
+    let owner = ParentOwner::inherit(
+        Some(data.into_raw_fd() as u32),
+        Some(cleanup.into_raw_fd() as u32),
+    )
+    .unwrap()
+    .unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let mut socket = compio::net::UnixStream::from_std(peer).unwrap();
+    let drive = async {
+        owner.start().await.unwrap();
+        let activation = Arc::new(
+            Activation::new(
+                fixture.root.clone(),
+                Options::default(),
+                Arc::new(fixture.registry()),
+                fixture.policy.clone(),
+                Launch::default(),
+                Host::default(),
+            )
+            .with_parent_plugins(owner.handle()),
+        );
+        activation.prepare_plugins(&config).await.unwrap();
+        let context = ProviderContext::new(BTreeMap::new(), "test")
+            .unwrap()
+            .at(&fixture.root);
+        context.bind_plugins(&activation).unwrap();
+        let catalog = info("@ai-sdk/openai");
+        let model = context.language_model(&catalog).await.unwrap().unwrap();
+        assert_eq!(model.route.id, "ai-sdk:@ai-sdk/openai");
+        assert!(matches!(model.route.transport, Transport::Language(_)));
+        let baseline = prompt_cache::namespace(&prompt_cache::Namespace {
+            scope: None,
+            project_id: "project".into(),
+            directory: "/fixture".into(),
+            workspace_id: None,
+            provider_id: catalog.provider_id.0.clone(),
+            model_id: catalog.id.clone(),
+            account_identity_digest: None,
+        });
+        let prepare = |session: &str, message: &str| {
+            let mut input = Request::new(model.clone());
+            let caller = llm::Caller {
+                session_id: session.into(),
+                agent: "test".into(),
+                message_id: message.into(),
+            };
+            let options = prompt_cache::provider_options(&prompt_cache::OptionsInput {
+                route_id: &model.route.id,
+                api_model_id: model.id.as_str().unwrap(),
+                session_id: &caller.session_id,
+                project_id: &"project".into(),
+                provider_id: &model.provider.0,
+                baseline_key: &baseline,
+                endpoint_base_url: Some(&model.route.endpoint.base_url),
+                interactive: true,
+                settings: &prompt_cache::Settings::default(),
+            });
+            input.caller = Some(caller);
+            input.provider_options = Some(options.provider_options);
+            input.system.push("Stable instructions".into());
+            input.tools.push(llm::ToolDefinition {
+                name: "lookup".into(),
+                description: "Lookup".into(),
+                input_schema: value(json!({"type":"object"})),
+                output_schema: None,
+                cache: None,
+                metadata: None,
+                native: None,
+            });
+            input
+        };
+        let executor = Executor::new(Executor::http_client().unwrap());
+        let mut first = prepare("ses_first", "msg_first");
+        first.messages.push(llm::Message::user("Private first"));
+        let response = executor.generate(&first).await.unwrap();
+        assert_eq!(response.text().as_str(), Some("Reply"));
+        let usage = response.usage.unwrap();
+        assert_eq!(usage.cache_read_input_tokens, Some(0.0));
+        assert_eq!(usage.cache_write_input_tokens, None);
+        let mut next = prepare("ses_first", "msg_next");
+        next.messages = first.messages;
+        next.messages
+            .extend([response.message, llm::Message::user("Next question")]);
+        executor.generate(&next).await.unwrap();
+        let mut sibling = prepare("ses_sibling", "msg_sibling");
+        sibling.messages.push(llm::Message::user("Sibling only"));
+        executor.generate(&sibling).await.unwrap();
+        owner.retire();
+        assert_eq!(
+            executor.stream(&next).await.err().unwrap().reason,
+            Reason::Interrupted
+        );
+        assert_eq!(
+            context.language_model(&catalog).await.err().unwrap().reason,
+            Reason::Interrupted
+        );
+        activation.close().await;
+        owner.close().await.unwrap();
+        owner.join().await.unwrap();
+    };
+    let ((), requests) = ycoding_core::exec::timeout(WATCHDOG, async {
+        futures_util::join!(drive, trusted_peer(&mut socket, lease))
+    })
+    .await
+    .unwrap();
+    fixture.cleanup();
+    let [first, next, sibling] = requests.as_slice() else {
+        panic!("expected exactly three attempts")
+    };
+    assert_eq!(
+        first["prompt"],
+        json!([
+            {"role":"system","content":"Stable instructions"},
+            {"role":"user","content":[{"type":"text","text":"Private first"}]}
+        ])
+    );
+    assert_eq!(
+        first["tools"],
+        json!([{"type":"function","name":"lookup","description":"Lookup","inputSchema":{"type":"object"}}])
+    );
+    let mut expected = first.clone();
+    expected["prompt"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[{"type":"text","text":"Reply"}]}),
+        json!({"role":"user","content":[{"type":"text","text":"Next question"}]}),
+    ]);
+    assert_eq!(*next, expected);
+    assert_eq!(sibling["tools"], first["tools"]);
+    assert_eq!(
+        sibling["prompt"],
+        json!([first["prompt"][0], {"role":"user","content":[{"type":"text","text":"Sibling only"}]}])
+    );
+    for body in [first, sibling] {
+        let key = body["providerOptions"]["openai"]["promptCacheKey"]
+            .as_str()
+            .unwrap();
+        assert!(!key.is_empty());
+    }
+    assert_ne!(
+        first["providerOptions"]["openai"]["promptCacheKey"],
+        sibling["providerOptions"]["openai"]["promptCacheKey"]
+    );
+}

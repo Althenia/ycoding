@@ -531,7 +531,7 @@ async fn released_member_leaves_the_supervisor_request_and_sessions_stay_separat
 }
 
 #[compio::test]
-async fn replaced_values_stay_within_the_project_limit_and_drop_at_once() {
+async fn active_project_selection_is_bounded_and_sent_deltas_keep_their_place() {
     if isolated_project_context_test() {
         return;
     }
@@ -572,36 +572,36 @@ async fn replaced_values_stay_within_the_project_limit_and_drop_at_once() {
         requests.extend(captured(&observed));
     }
     assert_eq!(requests.len(), STEPS);
-    report("openai-responses replaced values at the limit", &requests);
+    assert_stable("openai-responses historical Project deltas", &requests);
+    let mut previous = 0;
     for (step, request) in requests.iter().enumerate() {
-        let bytes: usize = project_wire_messages(request)
+        let messages = project_wire_messages(request);
+        let bytes: usize = messages.iter().map(|(text, _)| text.len()).sum();
+        let active: usize = messages
             .iter()
+            .filter(|(_, entry)| {
+                entry["decision"].is_null() || entry["decision"]["value"] == value(step)
+            })
             .map(|(text, _)| text.len())
             .sum();
         assert!(
-            bytes <= PROJECT_LIMIT,
-            "request {step}: Project bytes {bytes}"
+            active <= PROJECT_LIMIT,
+            "request {step}: active Project bytes {active}"
         );
-        assert_eq!(request.to_string().matches(&value(step)).count(), 1);
+        if step > 0 {
+            assert!(
+                bytes <= previous + 1024,
+                "request {step}: redundant unchanged history"
+            );
+        }
+        previous = bytes;
+        let decisions = messages
+            .iter()
+            .filter_map(|(_, entry)| entry["decision"]["value"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(decisions, (0..=step).map(value).collect::<Vec<_>>());
     }
-    let drops = requests
-        .windows(2)
-        .filter(|pair| divergence(&pair[0], &pair[1]).is_some())
-        .map(|pair| {
-            (
-                project_wire_messages(&pair[0]).len(),
-                project_wire_messages(&pair[1]).len(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        (1..=2).contains(&drops.len()),
-        "superseded values are dropped together, not step by step: {}",
-        drops.len()
-    );
-    for (before, after) in drops {
-        assert!(after < before / 2, "dropped {before} -> {after}");
-    }
+    assert!(previous > PROJECT_LIMIT);
     served.await.unwrap();
     runner.shutdown().await.unwrap();
 }

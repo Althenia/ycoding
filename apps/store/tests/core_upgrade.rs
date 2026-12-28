@@ -1124,10 +1124,17 @@ fn provider_request_versions_preserve_reported_usage_without_inventing_cache_wri
     let mut row = request();
     row.outcome = Some(s("completed"));
     row.usage_reported = Some(1);
-    row.cache_write_reported = Some(0);
-    let bytes = RequestTable::encode(&row).unwrap();
-    assert_eq!(bytes[0] & !0x80, 4);
-    assert_eq!(RequestTable::decode(&bytes).unwrap(), row);
+    row.tokens = Document::new(json(r#"{"input":0.125,"output":1,"reasoning":0,"cache":{"read":0,"write":0,"other":true},"extra":[1,2]}"#)).unwrap();
+    let plain = RequestTable::encode(&row).unwrap();
+    for reported in [Some(0), Some(1), None] {
+        row.cache_write_reported = reported;
+        let bytes = RequestTable::encode(&row).unwrap();
+        assert_eq!(bytes[0] & !0x80, 3);
+        assert_eq!(RequestTable::decode(&bytes).unwrap(), row);
+        let alpha = common::alpha_request(common::unwrap_framed(&plain), reported);
+        assert_eq!(RequestTable::decode(&alpha).unwrap(), row);
+        assert!(RequestTable::decode(&alpha[..alpha.len() - 1]).is_err());
+    }
 
     row.cache_write_reported = None;
     let v3 = common::legacy_request(
@@ -1141,6 +1148,297 @@ fn provider_request_versions_preserve_reported_usage_without_inventing_cache_wri
         2,
     );
     assert_eq!(RequestTable::decode(&v2).unwrap(), row);
+}
+
+fn cell_shape(data: &[u8], counts: i64, amounts: i64) -> Option<usize> {
+    data.windows(16 + 8 * counts as usize)
+        .position(|w| w.starts_with(&counts.to_be_bytes()) && w.ends_with(&amounts.to_be_bytes()))
+}
+
+fn alpha_cell(bytes: &[u8], writes: i64, reads: i64, input: i64) -> Vec<u8> {
+    let mut raw = common::unwrap_framed(bytes);
+    if let Some(at) = cell_shape(&raw, 18, 11) {
+        raw[at..at + 8].copy_from_slice(&20_i64.to_be_bytes());
+        let pos = at + 19 * 8;
+        raw.splice(
+            pos..pos + 8,
+            [writes, reads, 12].into_iter().flat_map(i64::to_be_bytes),
+        );
+        let mut end = at + 22 * 8;
+        for _ in 0..11 {
+            let tag = raw[end];
+            end += 1;
+            if tag != 1 {
+                end += 8;
+                end += raw[end..]
+                    .iter()
+                    .position(|v| *v == if tag == 2 { 0 } else { 255 })
+                    .unwrap()
+                    + 1;
+            }
+        }
+        raw.splice(
+            end..end,
+            ycoding_store::Decimal::from_i64(input).to_bytes().unwrap(),
+        );
+    } else {
+        let at = cell_shape(&raw, 20, 12).unwrap();
+        raw[at + 19 * 8..at + 20 * 8].copy_from_slice(&writes.to_be_bytes());
+    }
+    raw
+}
+
+#[test]
+fn reopening_alpha_usage_realigns_mixed_and_cache_only_inputs_from_retained_requests() {
+    use resources::{RequestTable, UsageAnalyticsRequestTable};
+    use usage_cells::{CellTable, LeafTable};
+    use ycoding_store::Decimal;
+    for partial in [false, true] {
+        let directory = Directory::new();
+        let path = directory.database();
+        let store = Store::initialize(&path, Options::core(), target(), identity()).unwrap();
+        seed_project(&store);
+        let mut first = request();
+        first.usage_reported = Some(1);
+        first.cache_read_reported = Some(1);
+        first.tokens = Document::new(json(
+            r#"{"input":600,"output":3,"reasoning":0,"cache":{"read":700,"write":100}}"#,
+        ))
+        .unwrap();
+        let mut other = request();
+        other.id = s("prq_two");
+        other.request = 2;
+        other.cache_read_reported = Some(i64::from(partial));
+        other.usage_reported = Some(i64::from(!partial));
+        if partial {
+            other.cost = None;
+            other.tokens = Document::new(json(
+                r#"{"input":0,"output":0,"reasoning":0,"cache":{"read":20,"write":0}}"#,
+            ))
+            .unwrap();
+        }
+        store
+            .submit(move |tx| {
+                session::SessionTable::insert(tx, &session_row("ses_root", None))?;
+                for row in [first, other] {
+                    let mut backend = fact(row.clone(), "[]", "key");
+                    backend.usage_reported = row.usage_reported;
+                    RequestTable::insert(tx, &row)?;
+                    UsageAnalyticsRequestTable::insert(tx, &backend)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        while !usage_cells::maintain(&store.client()).unwrap() {}
+        while usage_cells::consume(&store.client())
+            .unwrap()
+            .position
+            .behind()
+            > 0
+        {}
+        store.shutdown().unwrap();
+        let original = dump(&path);
+        {
+            let db = redb::Database::open(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            for name in [
+                RequestTable::NAME,
+                UsageAnalyticsRequestTable::NAME,
+                CellTable::NAME,
+                LeafTable::NAME,
+            ] {
+                let mut table = tx
+                    .open_table(TableDefinition::<&[u8], &[u8]>::new(name))
+                    .unwrap();
+                for (key, bytes) in &original[name] {
+                    let raw = if name == CellTable::NAME || name == LeafTable::NAME {
+                        let cell = if name == LeafTable::NAME {
+                            LeafTable::decode(bytes).unwrap().contribution
+                        } else {
+                            CellTable::decode(bytes).unwrap()
+                        };
+                        let amount = match cell.amounts[4].to_f64().unwrap() as i64 {
+                            0 => 0,
+                            20 => 20,
+                            700 => 1400,
+                            720 => 1420,
+                            other => panic!("unexpected {other}"),
+                        };
+                        alpha_cell(bytes, cell.counts[0], cell.counts[5], amount)
+                    } else {
+                        common::alpha_request(common::unwrap_framed(bytes), Some(1))
+                    };
+                    table.insert(key.as_slice(), raw.as_slice()).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        run(&path).unwrap();
+        for _ in 0..2 {
+            let store = open(&path);
+            while !usage_cells::maintain(&store.client()).unwrap() {}
+            let cells = store
+                .snapshot()
+                .unwrap()
+                .scan::<CellTable>(Bound::Unbounded, Bound::Unbounded, 10)
+                .unwrap();
+            assert_eq!(cells.len(), 7);
+            for cell in cells {
+                assert_eq!(cell.counts[0], 2);
+                assert_eq!(cell.counts[18], 2);
+                assert_eq!(cell.counts[5], if partial { 2 } else { 1 });
+                assert_eq!(
+                    cell.counts[19],
+                    if partial { 1 } else { 2 },
+                    "cache-only: {partial}"
+                );
+                assert_eq!(cell.amounts[11], Decimal::from_i64(1400));
+                assert_eq!(
+                    cell.amounts[4],
+                    Decimal::from_i64(if partial { 720 } else { 700 })
+                );
+            }
+            store.shutdown().unwrap();
+        }
+    }
+}
+
+#[test]
+fn alpha_usage_and_sealed_history_become_rollback_readable_without_losing_the_next_write() {
+    use resources::{RequestTable, UsageAnalyticsRequestTable};
+    use usage_cells::{CellTable, LeafTable, SampleTable, UnpricedTable};
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = Store::initialize(&path, Options::core(), target(), identity()).unwrap();
+    seed_project(&store);
+    let mut req = request();
+    req.cache_read_reported = Some(1);
+    req.cost = None;
+    req.timing = Some(Document::new(json(r#"{"firstOutputMs":2,"totalMs":40}"#)).unwrap());
+    req.tokens = Document::new(json(
+        r#"{"input":9007199254740992,"output":0,"reasoning":0,"cache":{"read":1,"write":0}}"#,
+    ))
+    .unwrap();
+    let backend = fact(req.clone(), "[]", "key");
+    let original = req.clone();
+    store
+        .submit(move |tx| {
+            session::SessionTable::insert(tx, &session_row("ses_root", None))?;
+            session::MessageTable::insert(tx, &message())?;
+            RequestTable::insert(tx, &original)?;
+            UsageAnalyticsRequestTable::insert(tx, &backend)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    while !usage_cells::maintain(&store.client()).unwrap() {}
+    while usage_cells::consume(&store.client())
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+    store.shutdown().unwrap();
+    let names = [
+        CellTable::NAME,
+        LeafTable::NAME,
+        SampleTable::NAME,
+        UnpricedTable::NAME,
+    ];
+    let original = dump(&path);
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let tx = db.begin_write().unwrap();
+        for name in [RequestTable::NAME, UsageAnalyticsRequestTable::NAME] {
+            let (key, bytes) = &original[name][0];
+            let value = common::alpha_request(common::unwrap_framed(bytes), Some(1));
+            tx.open_table(TableDefinition::<&[u8], &[u8]>::new(name))
+                .unwrap()
+                .insert(key.as_slice(), value.as_slice())
+                .unwrap();
+        }
+        for name in names {
+            assert!(!original[name].is_empty());
+            let mut table = tx
+                .open_table(TableDefinition::<&[u8], &[u8]>::new(name))
+                .unwrap();
+            for (key, bytes) in &original[name] {
+                let raw = alpha_cell(bytes, 1, 1, 9_007_199_254_740_993);
+                table.insert(key.as_slice(), raw.as_slice()).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    let store = open(&path);
+    assert_eq!(
+        store.prepare_pruning(NOW, plenty).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+    let before = bytes(&path);
+    assert!(upgrade::core(&path, Options::core(), |_| Ok(0)).is_err());
+    assert_eq!(bytes(&path), before);
+    make_unclean(&path);
+    run(&path).unwrap();
+    for file in [&path, &backup::path(&path)] {
+        let rows = dump(file);
+        assert_eq!(rows["session_message"], original["session_message"]);
+        for name in [RequestTable::NAME, UsageAnalyticsRequestTable::NAME] {
+            assert_eq!(rows[name][0].1[0] & 0x7f, 3);
+        }
+        for name in names {
+            assert_eq!(rows[name].len(), original[name].len());
+            for (_, value) in &rows[name] {
+                assert!(
+                    cell_shape(&common::unwrap_framed(value), 18, 11).is_some(),
+                    "{name}"
+                );
+            }
+        }
+    }
+    let after = bytes(&path);
+    assert_eq!(
+        upgrade::core(&path, Options::core(), |_| panic!("no repeat conversion")).unwrap(),
+        Outcome::Current
+    );
+    assert_eq!(bytes(&path), after);
+    let store = open(&path);
+    req.cache_write_reported = Some(1);
+    assert_eq!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<RequestTable>(&RequestTable::primary_key(&req))
+            .unwrap(),
+        Some(req.clone())
+    );
+    assert_eq!(facts(&store), [fact(req, "[]", "key")]);
+    let mut second = request();
+    second.id = s("prq_legacy");
+    second.request = 2;
+    store
+        .submit(move |tx| RequestTable::insert(tx, &second))
+        .unwrap()
+        .wait()
+        .unwrap();
+    while !usage_cells::maintain(&store.client()).unwrap() {}
+    while usage_cells::consume(&store.client())
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+    let totals = usage_cells::session_totals(&store.snapshot().unwrap(), &s("ses_root")).unwrap();
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0].counts[0], 2);
+    assert_eq!(&totals[0].counts[18..], &[1, 1]);
+    assert_eq!(
+        totals[0].amounts[11],
+        ycoding_store::Decimal::from_i64(9_007_199_254_740_993)
+    );
+    store.shutdown().unwrap();
 }
 
 #[test]
@@ -1332,7 +1630,7 @@ fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
         }
         if rewritten.contains(&name.as_str()) || name == "session" {
             let appended: &[u8] = if name == "session_provider_request" {
-                &[0, 0, 0, 0]
+                &[0, 0, 0]
             } else if rewritten.contains(&name.as_str()) && name == "session" {
                 &[0, 0]
             } else {
@@ -1344,7 +1642,7 @@ fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
                     let mut current = value.clone();
                     if name == "session_provider_request" {
                         assert_eq!(current[0], 1);
-                        current[0] = 4;
+                        current[0] = 3;
                     }
                     current.extend_from_slice(appended);
                     if name == "session" {

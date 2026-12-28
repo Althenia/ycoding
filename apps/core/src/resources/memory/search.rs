@@ -1,24 +1,18 @@
-use super::{
-    Concept, Error, Scope, SearchHit,
-    format::{sha256, tokens},
-    recall::Cache,
-    retrieval,
-};
+use super::{Error, SearchHit, Service, State, format::tokens, recall::Generation};
 use crate::resources::discovery;
 use crate::resources::recall::{
     candidate::{Candidate, Method, MethodScore, Query as RecallQuery, Reason},
-    document::{Document, Kind},
-    evidence::{Evidence, whole_tag, words as terms},
+    document::Kind,
+    evidence::{whole_tag, words as terms},
     hybrid::Calibration,
-    index::Entry,
 };
 use icu_properties::{
     CodePointMapData,
     props::{GeneralCategory, GeneralCategoryGroup},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry as Slot},
-    time::{Duration, Instant},
+    collections::{BTreeSet, HashMap, hash_map::Entry as Slot},
+    time::Instant,
 };
 
 const SNIPPET_LENGTH: usize = 320;
@@ -35,54 +29,53 @@ pub(super) struct Query<'a> {
     pub limit: usize,
     pub type_: Option<&'a str>,
     pub tag: Option<&'a str>,
+    pub automatic: bool,
+    pub delivered: &'a [(String, String)],
+}
+
+fn tier(candidate: &Candidate) -> u8 {
+    match candidate.reason {
+        Reason::ExactId => 0,
+        Reason::ExactTitle | Reason::ExactIdentifier => 1,
+        Reason::ExactTag => 2,
+        Reason::BodyPhrase => 3,
+        _ => 4,
+    }
+}
+fn exact(generation: &Generation, piece: &str) -> Vec<(String, Reason)> {
+    let mut found = Vec::new();
+    for word in piece.split_whitespace().take(64) {
+        let key = word.trim_matches(['`', '"', '\'', ',', ';', ')', '(', '[', ']', '!', '?']);
+        if !key.contains(['/', '\\', '_']) && !key.contains("::") {
+            continue;
+        }
+        if generation.records.contains_key(key) {
+            found.push((key.to_owned(), Reason::ExactId));
+            continue;
+        }
+        for id in generation.cues.paths(key) {
+            found.push((id.to_owned(), Reason::ExactIdentifier));
+        }
+    }
+    found
 }
 
 pub(super) fn rank(
-    cache: &mut Cache,
-    cache_path: &std::path::Path,
-    concepts: Vec<Concept>,
-    scope: Scope,
-    edges: &BTreeMap<String, BTreeSet<String>>,
-    semantic: Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>>,
+    service: &Service,
+    state: &State,
+    generation: &Generation,
     query: &Query<'_>,
 ) -> Result<Vec<SearchHit>, Error> {
-    if concepts.is_empty() {
+    if generation.records.is_empty() {
         return Ok(Vec::new());
     }
-    let words = tokens(query.text)?;
-    let matching = words.iter().cloned().collect::<BTreeSet<_>>();
-    let documents: HashMap<&str, Document> = concepts
-        .iter()
-        .map(|c| {
-            let mut document = retrieval::project(c, scope, edges.get(&c.summary.id));
-            if !document.fields.relationships.is_empty() {
-                document.source.content_hash = sha256(format!(
-                    "{}\0{}",
-                    document.source.content_hash,
-                    document.fields.relationships.join("\0")
-                ));
-            }
-            (c.summary.id.as_str(), document)
-        })
-        .collect();
-    let manifest: Vec<Entry> = documents
-        .values()
-        .map(|d| Entry {
-            scope: d.scope,
-            kind: d.kind,
-            id: d.id.clone(),
-            hash: d.source.content_hash.clone(),
-        })
-        .collect();
-    let retriever = cache.retriever(cache_path, semantic);
-    let started = Instant::now();
-    let sync = retriever.sync(
-        &manifest,
-        |entry| documents.get(entry.id.as_str()).cloned(),
-        Instant::now() + Duration::from_secs(60),
-    );
-    crate::observability::retrieval::sync(started, false, sync.is_ok());
-    sync.map_err(|_| Error::Unavailable)?;
+    let retriever = &generation.retriever;
+    let evidence = &generation.evidence;
+    let matching = if query.automatic {
+        BTreeSet::new()
+    } else {
+        tokens(query.text)?.into_iter().collect()
+    };
     let request = RecallQuery {
         text: query.text.trim().to_owned(),
         kinds: vec![Kind::Concept],
@@ -101,73 +94,112 @@ pub(super) fn rank(
         limit: query.limit,
         ..RecallQuery::default()
     };
-    let started = Instant::now();
-    let ranked = retriever.search_with(
-        &request,
-        &Calibration {
-            bm25_floor: 0.0,
-            ..Calibration::default()
-        },
-    );
-    crate::observability::retrieval::ranked(
-        started,
-        crate::observability::retrieval::Route::MemoryRanked,
-        &ranked,
-    );
-    let evidence = Evidence::new(documents.values());
-    let mut automatic = HashMap::<String, Candidate>::new();
-    let mut keep = |candidate: Candidate| match automatic.entry(candidate.id.clone()) {
+
+    let mut candidates = HashMap::<String, Candidate>::new();
+    let mut ranked = Vec::new();
+    let mut keep = |candidate: Candidate| match candidates.entry(candidate.id.clone()) {
         Slot::Vacant(entry) => {
             entry.insert(candidate);
         }
         Slot::Occupied(mut entry) => {
-            if candidate.order(entry.get()).is_lt() {
+            let before = entry.get();
+            if tier(&candidate) < tier(before)
+                || tier(&candidate) == tier(before) && candidate.order(before).is_lt()
+            {
                 entry.insert(candidate);
             }
         }
     };
+    let now = service.now();
     for piece in query.pieces {
         let started = Instant::now();
-        let result = retriever.search(&RecallQuery {
+        let settings = RecallQuery {
             text: piece.trim().to_owned(),
-            limit: 50,
+            limit: if query.automatic {
+                generation.records.len().min(1000)
+            } else {
+                query.limit
+            },
             ..request.clone()
-        });
-        crate::observability::retrieval::ranked(
-            started,
-            crate::observability::retrieval::Route::MemoryAuto,
-            &result,
-        );
+        };
+        let result = if query.automatic {
+            retriever.search_with(
+                &settings,
+                &Calibration {
+                    pool: generation.records.len().clamp(50, 1000),
+                    ..Default::default()
+                },
+            )
+        } else {
+            retriever.search_with(
+                &settings,
+                &Calibration {
+                    bm25_floor: 0.0,
+                    ..Default::default()
+                },
+            )
+        };
+        let route = if query.automatic {
+            crate::observability::retrieval::Route::MemoryAuto
+        } else {
+            crate::observability::retrieval::Route::MemoryRanked
+        };
+        crate::observability::retrieval::ranked(started, route, &result);
+        if !query.automatic {
+            ranked = result.candidates;
+            break;
+        }
         let words = terms(piece);
+        let explicit = exact(generation, piece);
+        let single_code = piece.split_whitespace().count() == 1
+            && (piece.contains("::")
+                || piece.contains(['/', '\\'])
+                || piece.rsplit_once('.').is_some_and(|(_, ext)| {
+                    matches!(ext, "ts" | "rs" | "js" | "py" | "cpp" | "tsx" | "go")
+                }));
+        let certain = result.candidates.iter().any(|c| {
+            matches!(
+                c.reason,
+                Reason::ExactId | Reason::ExactTitle | Reason::ExactIdentifier
+            )
+        });
         for candidate in result.candidates {
-            let certain = matches!(
+            let direct = matches!(
                 candidate.reason,
                 Reason::ExactId | Reason::ExactTitle | Reason::ExactIdentifier
-            ) || matches!(candidate.method, Method::Semantic | Method::Rrf);
-            if certain
+            );
+            if (single_code || certain || !explicit.is_empty()) && !direct {
+                continue;
+            }
+            let semantic = matches!(candidate.method, Method::Semantic | Method::Rrf)
+                && candidate.score(Method::Semantic).is_some_and(|score| {
+                    score.score >= f64::from(Calibration::default().cosine_floor)
+                });
+            if direct
+                || semantic
                 || whole_tag(candidate.reason, &words)
                 || evidence.strong(&candidate.id, &words)
             {
                 keep(candidate);
             }
         }
-        for id in evidence.named(piece) {
-            let Some(document) = documents.get(id) else {
+        let names = if single_code || certain || !explicit.is_empty() {
+            Vec::new()
+        } else {
+            evidence.named(piece)
+        };
+        for (id, reason) in explicit
+            .into_iter()
+            .chain(names.into_iter().map(|id| (id.into(), Reason::ExactTag)))
+        {
+            let Some(record) = generation.records.get(&id) else {
                 continue;
             };
-            if !(request.types.is_empty() || request.types.contains(&document.fields.doc_type))
-                || !request
-                    .tags
-                    .iter()
-                    .all(|tag| document.fields.tags.contains(tag))
-            {
-                continue;
-            }
             keep(Candidate {
-                id: id.to_owned(),
-                kind: document.kind,
-                scope: document.scope,
-                content_hash: document.source.content_hash.clone(),
+                id,
+                kind: record.entry.kind,
+                scope: record.entry.scope,
+                content_hash: record.entry.hash.clone(),
                 bytes: 0,
                 aliases: Vec::new(),
                 method: Method::Exact,
@@ -176,55 +208,109 @@ pub(super) fn rank(
                     score: 1.0,
                     rank: 0,
                 }],
-                reason: Reason::ExactTag,
+                reason,
             });
         }
     }
-    let by_id: HashMap<&str, &Concept> = concepts
-        .iter()
-        .map(|c| (c.summary.id.as_str(), c))
-        .collect();
-    let score_of = |candidate: &Candidate| {
-        [Method::Bm25, Method::Exact, candidate.method]
+    if query.automatic {
+        ranked = candidates.into_values().collect();
+        let delivered = query
+            .delivered
+            .iter()
+            .filter_map(|(_, revision)| revision.strip_prefix("sha256:"))
+            .collect::<BTreeSet<_>>();
+        ranked.sort_by(|a, b| tier(a).cmp(&tier(b)).then_with(|| a.order(b)));
+        let mut stale = Vec::new();
+        let mut duplicate = Vec::new();
+        let mut aliases = Vec::new();
+        let mut unique = BTreeSet::<&str>::new();
+        ranked.retain(|candidate| {
+            let Some(record) = generation.records.get(&candidate.id) else {
+                return false;
+            };
+            let summary = &record.concept.summary;
+            if generation
+                .warnings
+                .iter()
+                .any(|warning| warning.id == candidate.id)
+            {
+                return false;
+            }
+            if !summary.meta.status.current()
+                || summary.meta.stale(now)
+                || summary.meta.superseded_by.is_some()
+            {
+                if stale.len() < 16 {
+                    stale.push(candidate.clone());
+                }
+                return false;
+            }
+            if delivered.contains(summary.digest.as_str()) {
+                if duplicate.len() < 16 {
+                    duplicate.push(candidate.clone());
+                }
+                return false;
+            }
+            if unique.contains(summary.digest.as_str()) {
+                if aliases.len() < 24 {
+                    aliases.push(candidate.clone());
+                }
+                return false;
+            }
+            if unique.len() >= query.limit {
+                return false;
+            }
+            unique.insert(summary.digest.as_str());
+            true
+        });
+        let spare = 64usize.saturating_sub(ranked.len());
+        ranked.extend(
+            aliases
+                .into_iter()
+                .chain(duplicate)
+                .chain(stale)
+                .take(spare),
+        );
+    }
+    let mut out = Vec::new();
+    for candidate in ranked {
+        let Some(record) = generation.records.get(&candidate.id) else {
+            continue;
+        };
+        if candidate.content_hash != record.entry.hash {
+            continue;
+        }
+        let mut summary = record.concept.summary.clone();
+        summary.signals.stale = summary.meta.stale(now);
+        let snippet = if query.automatic {
+            "".into()
+        } else {
+            let Ok(read) = service.read_at(state, &candidate.id) else {
+                continue;
+            };
+            if read.digest != summary.digest {
+                continue;
+            }
+            let super::okf::Split::Block { body, .. } = super::okf::split(&read.content) else {
+                continue;
+            };
+            snippet(body, &matching)?
+        };
+        let score = [Method::Bm25, Method::Exact, candidate.method]
             .into_iter()
             .find_map(|method| candidate.score(method))
-            .map_or(0.0, |score| score.score)
-    };
-    let listed = ranked
-        .candidates
-        .iter()
-        .map(|candidate| candidate.id.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut extra = automatic
-        .values()
-        .filter(|candidate| query.pieces.len() > 1 || !listed.contains(candidate.id.as_str()))
-        .collect::<Vec<_>>();
-    extra.sort_by(|a, b| a.order(b));
-    let order = if query.pieces.len() > 1 && !extra.is_empty() {
-        extra.truncate(query.limit);
-        extra
-    } else {
-        ranked.candidates.iter().chain(extra).collect()
-    };
-    order
-        .into_iter()
-        .filter_map(|candidate| {
-            let concept = by_id.get(candidate.id.as_str())?;
-            Some((
-                concept,
-                score_of(candidate),
-                automatic.get(&candidate.id).cloned(),
-            ))
-        })
-        .map(|(concept, score, automatic)| {
-            Ok(SearchHit {
-                summary: concept.summary.clone(),
-                score,
-                snippet: snippet(&concept.body, &matching)?,
-                automatic,
-            })
-        })
-        .collect()
+            .map_or(0.0, |score| score.score);
+        out.push(SearchHit {
+            summary,
+            score,
+            snippet,
+            automatic: query.automatic.then_some(candidate),
+        });
+        if !query.automatic && out.len() >= query.limit {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn snippet(body: &str, terms: &BTreeSet<String>) -> Result<ycoding_schema::LosslessString, Error> {

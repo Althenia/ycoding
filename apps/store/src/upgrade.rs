@@ -1,4 +1,5 @@
 pub(crate) mod artifact_removal;
+mod coverage;
 pub(crate) mod decimal;
 mod diagnostics;
 mod projections;
@@ -202,6 +203,9 @@ fn upgrade_open(
         decimal::prepare(&read, predecessor.catalog()?, &mut budget)?
     };
     let current = manifest == target.manifest() && decimals.is_none();
+    if current {
+        coverage::resume_seal(path, &metadata, storage)?;
+    }
     let pruned = Pruned::inspect(path, &read, &metadata, current, &mut budget)?;
     let outcome = if matches!(
         predecessor,
@@ -234,10 +238,22 @@ fn upgrade_open(
     };
     if matches!(&pruned, Pruned::UnsealedFirst) {
         backup::seal_first_backup(path, &read, target, &metadata, storage)?;
-        return Ok(Outcome::Current);
     }
-    if current && matches!(&pruned, Pruned::Absent | Pruned::Upgraded { sealed: true }) {
-        return Ok(Outcome::Current);
+    if current
+        && matches!(
+            &pruned,
+            Pruned::Absent | Pruned::UnsealedFirst | Pruned::Upgraded { sealed: true }
+        )
+    {
+        let plan = coverage::Plan::inspect(path, &read)?;
+        if plan.empty() {
+            return Ok(Outcome::Current);
+        }
+        plan.preserve(path, source, &read, &metadata, storage, free_bytes)?;
+        drop(read);
+        drop(database);
+        plan.apply(path, source, &metadata, storage, options)?;
+        return Ok(Outcome::Upgraded(predecessor));
     }
     storage.admit()?;
     let mut owned_backups = Vec::new();

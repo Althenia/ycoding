@@ -785,7 +785,7 @@ test("the Ubuntu alpha advertises only its Linux package and keeps neighboring r
   expect(releaseArchives("0.4.3-alpha.2")).toEqual(["ycoding-0.4.3-alpha.2-linux-x64.tar.gz"])
   expect(execute(import.meta.dir, ["executable", "darwin-arm64", "0.4.3-alpha.2"]).stderr.toString()).toContain("Linux x64 only")
   expect(execute(import.meta.dir, ["create-desktop", "0.4.3-alpha.2", "missing", "unused"]).stderr.toString()).toContain("Linux x64 only")
-  for (const version of ["0.4.3-alpha.1", "0.4.3-alpha.3", "0.4.6", "0.4.7"]) {
+  for (const version of ["0.4.3-alpha.1", "0.4.3-alpha.3", "0.4.3-alpha.4", "0.4.6", "0.4.7"]) {
     expect(releaseArchives(version)).toEqual([`ycoding-${version}-darwin-arm64.tar.gz`, `YCoding-Desktop-v${version}-darwin-arm64.zip`])
   }
 })
@@ -795,10 +795,23 @@ test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.5.0"])("Linux x64 is a 
   expect(execute(import.meta.dir, ["executable", "darwin-x64", release]).stderr.toString()).toContain(release === "0.4.3-alpha.2" ? "Linux x64 only" : "Apple Silicon")
 })
 
-test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.30", "0.4.3", "0.4.6"])("Linux x64 is refused for v%s and the first Linux version is named", (release) => {
+test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.4", "0.4.3-alpha.30", "0.4.3-alpha.40", "0.4.3-alpha.5", "0.4.3", "0.4.6"])("Linux x64 is refused for v%s and the first Linux version is named", (release) => {
   const result = execute(import.meta.dir, ["executable", "linux-x64", release])
   expect(result.exitCode).not.toBe(0)
   expect(result.stderr.toString()).toContain(`YCoding ${release} has no Linux build. Linux x64 releases start at 0.4.3-alpha.2`)
+})
+
+test("0.5.0-alpha.1 selects only Apple Silicon without changing adjacent releases", () => {
+  const version = "0.5.0-alpha.1"
+  expect(releaseArchives(version)).toEqual([`ycoding-${version}-darwin-arm64.tar.gz`, `YCoding-Desktop-v${version}-darwin-arm64.zip`])
+  for (const target of ["darwin-x64", "linux-x64", "windows-x64"]) {
+    const result = execute(import.meta.dir, ["executable", target, version])
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr.toString()).toContain("Apple Silicon only")
+  }
+  for (const release of ["0.5.0-alpha.10", "0.5.0-rc.1", "0.5.0"]) {
+    expect(execute(import.meta.dir, ["executable", "linux-x64", release]).stdout.toString()).toBe("ycoding-native\n")
+  }
 })
 
 const jointVersion = "0.4.7"
@@ -858,7 +871,7 @@ const sha = (bytes: string | Buffer) => new Bun.CryptoHasher("sha256").update(by
 
 async function proofFolder(root: string, release: string) {
   await Bun.write(path.join(root, "source.sha256"), `100644 0000  README.md\n${listedManifests}`)
-  const next = release.replace(/[0-9]+$/, (patch) => String(Number(patch) + 1))
+  const next = release === "0.5.0" ? "0.5.1" : "0.4.8"
   const packaged = async (folder: string, version: string, bytes: Buffer) => {
     const directory = `${folder}-${version}`
     const name = jointLinux(version)
@@ -916,21 +929,40 @@ function receipt(root: string, release: string, step: string) {
 
 const joint = (release = jointVersion) => ["finalize-joint", release, "prepared", "release", "proof.json", "source.sha256"]
 
-test("finalize-joint publishes the Mac, Desktop and Linux archives with five checksums", async () => {
+test.each([jointVersion, "0.4.3-alpha.3", "0.5.0"])("finalize-joint publishes the Mac, Desktop and Linux archives with five checksums for %s", async (release) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-joint-"))
   try {
-    await jointSet(root)
-    await linuxArchive(root, jointVersion)
-    await linuxProof(root)
-    const result = execute(root, joint())
+    await jointSet(root, release)
+    await linuxArchive(root, release)
+    await linuxProof(root, release)
+    const result = execute(root, joint(release))
     expect(result.exitCode, result.stderr.toString()).toBe(0)
-    const assets = ["LICENSE", "NOTICE", jointDesktop(jointVersion), jointMac(jointVersion), jointLinux(jointVersion)]
-    const checksums = `ycoding-${jointVersion}-checksums.txt`
+    const assets = ["LICENSE", "NOTICE", jointDesktop(release), jointMac(release), jointLinux(release)]
+    const checksums = `ycoding-${release}-checksums.txt`
     expect((await fs.readdir(path.join(root, "release"))).sort()).toEqual([...assets, checksums].sort())
     const records = (await Bun.file(path.join(root, "release", checksums)).text()).trim().split("\n")
-    expect(records.map((record) => record.slice(66)).sort()).toEqual(assets.sort())
+    expect(records.map((record) => record.slice(66))).toEqual([jointMac(release), jointDesktop(release), jointLinux(release), "LICENSE", "NOTICE"])
     for (const record of records)
       expect(record.slice(0, 64)).toBe(new Bun.CryptoHasher("sha256").update(await Bun.file(path.join(root, "release", record.slice(66))).arrayBuffer()).digest("hex"))
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("stable 0.5.0 refuses an earlier fixture receipt, even with an otherwise complete Linux proof", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-stable-receipt-"))
+  try {
+    await jointSet(root, "0.5.0")
+    await linuxArchive(root, "0.5.0")
+    await linuxProof(root, "0.5.0")
+    const record = path.join(root, "done/sandbox-debian-13-qemu.json")
+    const original = await Bun.file(record).json()
+    expect(original.next).toBe("0.5.1")
+    await Bun.write(record, JSON.stringify({ ...original, next: "0.4.8" }))
+    const denied = execute(root, joint("0.5.0"))
+    expect(denied.exitCode).not.toBe(0)
+    expect(denied.stderr.toString()).toContain("sandbox on debian-13 (qemu) has no current receipt")
+    expect(await fs.readdir(path.join(root, "release"))).toEqual([])
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
@@ -993,6 +1025,28 @@ test("finalize-joint refuses a Desktop runtime that differs from the Mac CLI run
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr.toString()).toContain("runtime digests do not match")
     expect(await fs.readdir(path.join(root, "release"))).toEqual([])
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each(["0.4.3-alpha.4", "0.5.0-alpha.1"])("the Mac-only %s refuses joint publication and finalizes exactly four ordered checksums", async (release) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-mac-only-"))
+  try {
+    const prepared = await jointSet(root, release)
+    const denied = execute(root, joint(release))
+    expect(denied.exitCode).not.toBe(0)
+    expect(denied.stderr.toString()).toContain(`YCoding ${release} has no joint release`)
+    const packaged = execute(root, ["finalize", release, prepared, "release"])
+    expect(packaged.exitCode, packaged.stderr.toString()).toBe(0)
+    const files = [jointMac(release), jointDesktop(release), "LICENSE", "NOTICE"]
+    const checksums = `ycoding-${release}-checksums.txt`
+    const output = path.join(root, "release")
+    expect((await fs.readdir(output)).sort()).toEqual([...files, checksums].sort())
+    const lines = await Promise.all(files.map(async (name) => `${sha(await fs.readFile(path.join(output, name)))}  ${name}\n`))
+    expect(await fs.readFile(path.join(output, checksums), "utf8")).toBe(lines.join(""))
+    await Bun.write(path.join(prepared, jointLinux(release)), "unexpected archive")
+    expect(execute(root, ["finalize", release, prepared, "extra"]).exitCode).not.toBe(0)
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }

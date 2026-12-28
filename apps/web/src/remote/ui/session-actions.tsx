@@ -187,7 +187,7 @@ export function SessionManageActions(props: {
   const [busy, setBusy] = createSignal<SessionActionBusy>()
   const [menuOpen, setMenuOpen] = createSignal(false)
   const [menuExpanded, setMenuExpanded] = createSignal(false)
-  const [confirmDelete, setConfirmDelete] = createSignal(false)
+  const [confirmDelete, setConfirmDelete] = createSignal<string>()
   const [renameDraft, setRenameDraft] = createSignal(props.session.title)
   const [selectedWorkspaceID, setSelectedWorkspaceID] = createSignal("")
   const [error, setError] = createSignal("")
@@ -198,13 +198,14 @@ export function SessionManageActions(props: {
   let closeMenu: (() => void) | undefined
   let closeConfirm: (() => void) | undefined
 
-  const owner = createMemo(() => JSON.stringify([remote.state().activeDeviceID, props.session.id]))
+  const owner = createMemo(() => JSON.stringify([remote.state().owner?.id, remote.state().activeDeviceID, remote.state().generation,
+    props.session.id, props.session.projectID, props.session.directory, props.session.workspaceID]))
   let revision = 0
   createEffect(on(owner, () => {
     revision++
     setMenuOpen(false)
     setMenuExpanded(false)
-    setConfirmDelete(false)
+    setConfirmDelete(undefined)
     setBusy(undefined)
     setNotice("")
     setError("")
@@ -274,21 +275,24 @@ export function SessionManageActions(props: {
 
   const runArchiveToggle = async () => {
     if (archiveDisabled()) return
+    const target = props.session
+    const notify = props.onArchived
+    const device = remote.scope()
     const wasArchived = archived()
     setBusy("archive")
     setError("")
     setNotice("")
     const scope = revision
     const result = wasArchived
-      ? await remote.store.restoreSession(props.session.id)
-      : await remote.store.archiveSession(props.session.id, true)
+      ? await remote.store.restoreSession(target.id)
+      : await remote.store.archiveSession(target.id, true)
+    if (!wasArchived && result.status === "ok" && remote.scope()?.deviceID === device?.deviceID && remote.scope()?.generation === device?.generation) notify?.(target)
     if (scope !== revision) return
     setBusy(undefined)
     if (result.status !== "ok") {
       setError(result.message)
       return
     }
-    if (!wasArchived) props.onArchived?.(props.session)
   }
 
   const runRemoveFromWorkspace = async () => {
@@ -297,14 +301,17 @@ export function SessionManageActions(props: {
     setError("")
     setNotice("")
     const scope = revision
-    const result = await remote.store.archiveSession(props.session.id, true, { removed: true })
+    const target = props.session
+    const notify = props.onRemoved
+    const device = remote.scope()
+    const result = await remote.store.archiveSession(target.id, true, { removed: true })
+    if (result.status === "ok" && remote.scope()?.deviceID === device?.deviceID && remote.scope()?.generation === device?.generation) notify?.(target)
     if (scope !== revision) return
     setBusy(undefined)
     if (result.status !== "ok") {
       setError(result.message)
       return
     }
-    props.onRemoved?.(props.session)
   }
 
   const runRename = async () => {
@@ -347,7 +354,7 @@ export function SessionManageActions(props: {
   }
 
   const runDelete = async () => {
-    if (deleteDisabled()) return
+    if (deleteDisabled() || confirmDelete() !== owner()) return
     setBusy("delete")
     setError("")
     setNotice("")
@@ -415,7 +422,7 @@ export function SessionManageActions(props: {
           <summary>More</summary>
           <div class="session-page__actions">
             <button type="button" class="button button--secondary" disabled={pinDisabled()} onClick={() => void runPin()}>{pinned() ? "Unpin" : "Pin"}</button>
-            <button ref={deleteTrigger} type="button" class="button button--danger" disabled={deleteDisabled()} onClick={() => { setError(""); setNotice(""); setConfirmDelete(true) }}>Delete permanently</button>
+            <button ref={deleteTrigger} type="button" class="button button--danger" disabled={deleteDisabled()} onClick={() => { setError(""); setNotice(""); setConfirmDelete(owner()) }}>Delete permanently</button>
           </div>
         </details>
       </>}</Show>
@@ -451,7 +458,7 @@ export function SessionManageActions(props: {
           aria-busy={busy() === "delete" || undefined}
           data-tooltip="Delete session"
           disabled={deleteDisabled()}
-          onClick={() => { setError(""); setNotice(""); setConfirmDelete(true) }}
+          onClick={() => { setError(""); setNotice(""); setConfirmDelete(owner()) }}
         >
           <Icon name="trash" size={16} />
         </button>
@@ -510,7 +517,7 @@ export function SessionManageActions(props: {
             onPin={() => void runPin()}
             onArchiveToggle={() => void runArchiveToggle()}
             onRemoveFromWorkspace={() => void runRemoveFromWorkspace()}
-            onDelete={() => { closeMenu?.(); setConfirmDelete(true) }}
+            onDelete={() => { closeMenu?.(); setConfirmDelete(owner()) }}
           />
         </Modal>
       </Show>
@@ -519,7 +526,7 @@ export function SessionManageActions(props: {
           class="overlay--confirm"
           label="Delete Session"
           returnFocus={(props.manageOnly ? manageTrigger : deleteTrigger) ?? manageTrigger ?? root!}
-          onClose={() => setConfirmDelete(false)}
+          onClose={() => setConfirmDelete(undefined)}
           requestClose={(close) => { closeConfirm = close }}
         >
           <p>Delete <strong>{props.session.title}</strong> permanently? This stops any running turn and deletes the Session and its history. It cannot be undone.</p>

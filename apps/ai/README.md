@@ -42,13 +42,17 @@ GPT-5.6+ direct routes gate their explicit cache options and breakpoints; older 
 
 Responses preserves encrypted reasoning and opaque compaction items, groups stateless summaries by item identity, reconciles final snapshots without duplication, and retains phase and citations. Hosted tools stay provider-executed. Chat accumulates interleaved tool arguments by index, preserves reasoning and thought fields and late signatures, separates split `<think>` content, and settles after final usage. Interrupted, truncated or refused turns cannot release native local tool calls. Unknown telemetry stays absent.
 
+Chat appends each escaped chronological system update as a separate message, including after a user message or a tool image. For stored Responses, Core verifies the represented history and supplies `continuationInputStart`, the index of the first new message. The adapter sends every message from that boundary in order, including new volatile context, and keeps the current tools.
+
+Direct OpenAI Responses rejects HTTP or WebSocket body overrides that change `store` or introduce, replace or remove `previous_response_id`. A stored request can reuse a socket, but the socket cannot substitute its own response ID or shorten the prepared input. With `store: false`, an eligible request can still reuse an in-memory anchor on the same socket. Replay and deltas include the same permitted body overrides as the prepared request. Changed wire options prevent reuse of a local response anchor.
+
 Direct Responses and Codex send recognized GPT-6 `-fast` models under their base ID with the priority tier unless the request sets a tier explicitly. GPT-6.2 Sol and Astra accept `configuration_update` items for supported effort levels on direct Responses in standard reasoning mode, including fast and ultrafast service tiers. Pro reasoning mode and OpenRouter do not use these updates.
 
 OpenRouter Responses rejects `store:true` and `previous_response_id`, preserves reasoning/usage and cache/session options, and emits top-level automatic cache control only for Anthropic model identities. It uses the shared error, transport, cancellation and redaction boundaries.
 
 ## Subscription routes
 
-Codex binds resolved subscription credentials and optional account identity to its Responses endpoint. Claude Code takes an upstream `Account` owner for account resolution and normalized quota observations; Core owns credential generation, source fencing, managed login and refresh. Credentials and account metadata are not HTTP body overlays.
+Codex binds resolved subscription credentials and optional account identity to its Responses endpoint. The [direct Claude Code route](../../docs/configuration.md#claude-code-account-profiles) defaults to Claude Code 2.1.358. `claude_code` owns its request headers, billing prefix and entrypoint metadata. It takes an upstream `Account` owner for account resolution and normalized quota observations; Core owns credential generation, source fencing, managed login and refresh. Credentials and account metadata are not HTTP body overlays.
 
 ## Standalone images
 
@@ -75,6 +79,10 @@ Official references: [Gemini Live WebSocket reference](https://aistudio.google.c
 ## Framing, cache and tools
 
 SSE retains fragments across byte boundaries, rejects invalid UTF-8, supports LF, CRLF and CR, joins multiline data, and ignores empty data, comments and retry directives. Chat stops reading at `[DONE]` but still requires a finish reason; Responses requires a terminal response object. The executor gates local tool calls on a successful terminal result across protocols. WebSocket actors own connections and heartbeats; abnormal close or delayed heartbeat fails visibly.
+
+Ordinary text, code, quoted controls and JSON examples are not tool calls. Only OpenAI-compatible Chat with a DeepSeek model accepts the standalone textual call envelope. All calls in it must name declared local tools allowed by the request's tool choice. A native tool call takes precedence. A partial call cannot be dispatched.
+
+A cache read or write alone does not establish the input total. An explicit zero is a reported count. Chat can derive a missing prompt total from both hits and misses. Anthropic input excludes cache counts, so the adapter adds reported reads and writes once to reported uncached input. On routes with inclusive input, those counts are already part of the total. Each physical attempt has its own usage.
 
 Cache policy is independent of quota reads and diagnostics. Tool schemas are normalized before provider lowering; local tool dispatch preserves validation, cancellation and success/error results. A route never executes a Session tool loop or owns durable events.
 

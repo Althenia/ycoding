@@ -15,6 +15,8 @@
   animation-delay: calc(var(--yc-stagger-index, 8) * var(--yc-dur-stagger));
 }
 
+[data-stagger] > .sessions-table__row { --yc-stagger-rise: 1px; }
+
 [data-stagger] > :nth-child(1) { --yc-stagger-index: 0; }
 [data-stagger] > :nth-child(2) { --yc-stagger-index: 1; }
 [data-stagger] > :nth-child(3) { --yc-stagger-index: 2; }
@@ -60,7 +62,7 @@
 }
 
 @keyframes yc-rise {
-  from { opacity: 0; translate: 0 calc(6px * var(--yc-motion-travel)); }
+  from { opacity: 0; translate: 0 calc(var(--yc-stagger-rise, 6px) * var(--yc-motion-travel)); }
 }
 
 @keyframes yc-grow-in {

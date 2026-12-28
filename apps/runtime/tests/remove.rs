@@ -406,3 +406,62 @@ async fn session_remove_interrupts_active_session_before_awaiting_transition() {
     .await
     .unwrap();
 }
+
+#[compio::test]
+async fn a_conflicting_deletion_receipt_cannot_interrupt_an_unrelated_active_target() {
+    timeout(Duration::from_secs(30), async {
+        let one = "ses_receipt_owner";
+        let two = "ses_receipt_running";
+        insert_session(one, "/project", None).await;
+        insert_session(two, "/project/team", None).await;
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let request = |id: &str| {
+            v5::SessionRemoveRequest {
+                params: v5::SessionRemoveRequestParams {
+                    command_id: Some(text("remove_single_owner")),
+                    session_id: text(id),
+                },
+            }
+            .encode_to_vec()
+        };
+        let _: v5::SessionRemoveResult = success(
+            client
+                .call("session.remove", session_scope(one), request(one))
+                .await,
+        );
+        let target = session::Id::new(two).unwrap();
+        let execution = &world().core.execution;
+        execution.request_resume(&target).await.unwrap();
+        timeout(
+            Duration::from_secs(5),
+            world().active_children.started(&target),
+        )
+        .await
+        .unwrap();
+        assert!(execution.is_active(&target));
+        let error = rejected(
+            client
+                .call("session.remove", session_scope(two), request(two))
+                .await,
+        );
+        assert!(
+            operation("session.remove")
+                .error_types
+                .contains(&error.type_name)
+        );
+        let cancelled = timeout(Duration::from_millis(300), execution.await_idle(&target))
+            .await
+            .is_ok();
+        let kept = world().core.sessions.get(&target).unwrap().is_some();
+        execution.request_interrupt(&target).unwrap();
+        server.shutdown().await.unwrap();
+        assert!(kept);
+        assert!(
+            !cancelled,
+            "a command already owned by another target must not signal cancellation"
+        );
+    })
+    .await
+    .unwrap();
+}

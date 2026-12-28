@@ -44,7 +44,7 @@ export YCODING_DISABLE_MODELS_FETCH=true YCODING_DISABLE_AUTOUPDATE=1
 "$bundle/ycoding-native" --standalone "$project"
 ```
 
-Quit with Ctrl+X then Q. After creating a **local** Session, reopen it in the same project and under the same account:
+Quit with Ctrl+X then lowercase q. After creating a **local** Session, reopen it in the same project and under the same account:
 
 ```bash
 "$bundle/ycoding-native" --standalone --continue "$project"

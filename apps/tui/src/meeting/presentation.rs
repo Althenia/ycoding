@@ -501,17 +501,9 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
             INFO,
             None,
         ),
-        Item::Source if state.capture_state().is_some() => (
-            "Switch source",
-            match field(room, "source") {
-                Some("meet-tab") => "Meet tab",
-                Some("system-audio") => "System audio",
-                _ => "Not reported",
-            }
-            .into(),
-            TEXT,
-            None,
-        ),
+        Item::Source if state.capture_state().is_some() => {
+            ("Switch source", capture_source(room).into(), TEXT, None)
+        }
         Item::Source => ("Source", crate::controls::capture_summary(app), TEXT, None),
         Item::Mic => (
             "Microphone",
@@ -763,13 +755,17 @@ fn source_label(source: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn capture_label(room: &serde_json::Value) -> String {
-    let source = match field(room, "source") {
+fn capture_source(room: &serde_json::Value) -> &'static str {
+    match field(room, "source") {
         Some("meet-tab") => "Meet tab",
         Some("system" | "system-audio") => "System audio",
         Some("microphone") => "Microphone",
         _ => "Source not reported",
-    };
+    }
+}
+
+fn capture_label(room: &serde_json::Value) -> String {
+    let source = capture_source(room);
     let mic = match room["include_mic"].as_bool() {
         Some(true) => "Mic on",
         Some(false) => "Mic off",

@@ -65,11 +65,8 @@ serve "$BUILD_VERSION" "/packages/package-$BUILD_VERSION"
 serve "$next" "/packages/fixture-$next"
 chmod -R a+rX "$mirror"
 
-publish() {
-  printf '[{"tag_name":"v%s","draft":false,"prerelease":false}]\n' "$1" >"$mirror/releases"
-  chmod 666 "$mirror/releases"
-}
-publish "$BUILD_VERSION"
+printf '[]\n' >"$mirror/releases"
+chmod 666 "$mirror/releases"
 
 quietly "test authority" openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=journey CA" -keyout /tmp/ca.key -out /usr/local/share/ca-certificates/journey.crt
 quietly "mirror key" openssl req -newkey rsa:2048 -nodes -subj "/CN=github.com" -keyout /tmp/mirror.key -out /tmp/mirror.csr
@@ -84,7 +81,6 @@ for _ in $(seq 1 50); do
 done
 
 journey() {
-  publish "$BUILD_VERSION"
   quietly "user tester-$1" useradd --create-home "tester-$1"
   su "tester-$1" -c "BUILD_VERSION=$BUILD_VERSION NEXT_VERSION=$next python3 -B /source/script/linux/journey.py $1"
 }

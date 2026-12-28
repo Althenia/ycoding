@@ -10,7 +10,7 @@ use fastembed::{
     UserDefinedEmbeddingModel,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -21,6 +21,7 @@ use std::{
 
 pub const QUERY_INSTRUCTION: &str = "Represent this sentence for searching relevant passages: ";
 const BATCH: usize = 8;
+const MAX_PENDING: usize = 4096;
 const MAX_TEXT_CHARS: usize = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +72,8 @@ enum Job {
     Embed(String, String),
 }
 
+type QueryVectors = VecDeque<([u8; 32], Vec<f32>)>;
+
 struct Shared {
     config: Config,
     cache: VectorCache,
@@ -78,13 +81,14 @@ struct Shared {
     probing: AtomicBool,
     model: Mutex<Option<Box<dyn Embedder>>>,
     queued: Mutex<HashSet<String>>,
+    queries: Mutex<QueryVectors>,
     owners: Mutex<HashMap<u64, HashSet<String>>>,
     next_owner: AtomicU64,
 }
 
 pub struct Semantic {
     shared: Arc<Shared>,
-    sender: Arc<Mutex<Option<mpsc::Sender<Job>>>>,
+    sender: Arc<Mutex<Option<mpsc::SyncSender<Job>>>>,
 }
 
 pub fn embedding_chunks(doc: &Document) -> Vec<(String, String)> {
@@ -127,6 +131,7 @@ impl Semantic {
                 probing: AtomicBool::new(false),
                 model: Mutex::new(None),
                 queued: Mutex::default(),
+                queries: Mutex::default(),
                 owners: Mutex::default(),
                 next_owner: AtomicU64::new(1),
             }),
@@ -136,6 +141,12 @@ impl Semantic {
 
     pub fn allocate_owner(&self) -> u64 {
         self.shared.next_owner.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn release_owner(&self, owner: u64) {
+        if let Ok(mut owners) = self.shared.owners.lock() {
+            owners.remove(&owner);
+        }
     }
 
     pub fn update_owner_hashes(&self, owner: u64, live: HashSet<String>) {
@@ -255,15 +266,26 @@ impl Semantic {
     }
 
     pub fn enqueue(&self, hash: &str, text: String) {
-        if self.shared.cache.contains(hash) {
+        if hash.len() > 128
+            || text.len() > MAX_TEXT_CHARS * 4
+            || self.status() == Status::Failed
+            || self.shared.cache.contains(hash)
+        {
             return;
         }
         let Ok(mut queued) = self.shared.queued.lock() else {
             return;
         };
-        if queued.insert(hash.to_owned()) {
+        if queued.len() < MAX_PENDING && queued.insert(hash.to_owned()) {
             drop(queued);
-            self.send(Job::Embed(hash.to_owned(), text));
+            if !send_job(
+                &self.shared,
+                &self.sender,
+                Job::Embed(hash.to_owned(), text),
+            ) && let Ok(mut queued) = self.shared.queued.lock()
+            {
+                queued.remove(hash);
+            }
         }
     }
 
@@ -275,7 +297,21 @@ impl Semantic {
         if self.status() != Status::Ready {
             return None;
         }
+        let key: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+            .as_ref()
+            .try_into()
+            .ok()?;
         let mut guard = self.shared.model.lock().ok()?;
+        if let Some((_, vector)) = self
+            .shared
+            .queries
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(digest, _)| *digest == key)
+        {
+            return Some(vector.clone());
+        }
         let model = guard.as_mut()?;
         let prompt = if text.starts_with(QUERY_INSTRUCTION) {
             text.to_owned()
@@ -283,7 +319,13 @@ impl Semantic {
             format!("{QUERY_INSTRUCTION}{text}")
         };
         let vector = model.embed(&[prompt]).ok()?.into_iter().next()?;
-        normalized(vector)
+        let vector = normalized(vector)?;
+        let mut recent = self.shared.queries.lock().ok()?;
+        if recent.len() == 64 {
+            recent.pop_front();
+        }
+        recent.push_back((key, vector.clone()));
+        Some(vector)
     }
 
     pub fn nearest<'a>(
@@ -354,32 +396,37 @@ fn load(config: &Config) -> Result<Box<dyn Embedder>, Error> {
         model,
         InitOptionsUserDefined::new()
             .with_max_length(512)
-            .with_intra_threads(config.threads.max(1))
+            .with_intra_threads(config.threads.clamp(1, 2))
             .with_auto_device(AutoDevicePolicy::PreferCPU),
     )
     .map_err(|e| Error::Model(e.to_string()))?;
     Ok(Box::new(Onnx(embedder)))
 }
 
-fn send_job(shared: &Arc<Shared>, sender: &Mutex<Option<mpsc::Sender<Job>>>, job: Job) {
+fn send_job(shared: &Arc<Shared>, sender: &Mutex<Option<mpsc::SyncSender<Job>>>, job: Job) -> bool {
     let Ok(mut sender) = sender.lock() else {
-        return;
+        return false;
     };
     if shared.status.load(Ordering::Acquire) == 3 {
-        return;
+        return false;
     }
     let tx = sender.get_or_insert_with(|| {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MAX_PENDING);
         let shared = shared.clone();
         if shared.status.load(Ordering::Acquire) != 2 {
             shared.status.store(1, Ordering::Release);
         }
-        let _ = std::thread::Builder::new()
+        let target = shared.clone();
+        if std::thread::Builder::new()
             .name("cue-embedding".into())
-            .spawn(move || worker(shared, rx));
+            .spawn(move || worker(target, rx))
+            .is_err()
+        {
+            shared.status.store(3, Ordering::Release);
+        }
         tx
     });
-    let _ = tx.send(job);
+    tx.try_send(job).is_ok()
 }
 
 fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
@@ -400,10 +447,17 @@ fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
         }
         Err(_) => {
             shared.status.store(3, Ordering::Release);
+            drop(rx);
+            if let Ok(mut queued) = shared.queued.lock() {
+                queued.clear();
+            }
             return;
         }
     }
     while let Ok(first) = rx.recv() {
+        if Arc::strong_count(&shared) == 1 {
+            break;
+        }
         let mut batch = vec![first];
         while batch.len() < BATCH
             && let Ok(job) = rx.try_recv()

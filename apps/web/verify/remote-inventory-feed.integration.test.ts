@@ -201,6 +201,45 @@ describe("remote inventory feed", () => {
     } finally { await page.close() }
   }, 90_000)
 
+  test("a second filter during row entry keeps the first result anchored on every frame", async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(1440, 900)
+      await page.setReducedMotion(false)
+      await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&inventoryCount=240&sessionListDelay=900`)
+      const movement = await page.evaluate(`(async () => {
+        const deadline = performance.now() + 15000
+        const frame = async stage => {
+          if (performance.now() >= deadline) throw new Error(stage + ': ' + JSON.stringify(window.remoteInventoryReport()))
+          await new Promise(resolve => requestAnimationFrame(resolve))
+        }
+        while (!document.querySelector('.sessions-table[aria-rowcount="25"]') || window.providerAuthState().carouselSessions?.length !== 10) await frame('initial list')
+        const root = document.querySelector('.workspace__scroll')
+        const input = root.querySelector('.sessions-page input[type=search]')
+        const filter = value => {
+          input.value = value
+          input.dispatchEvent(new InputEvent('input', { bubbles: true }))
+        }
+        filter('Inventory Session 140')
+        const target = '.sessions-table__row[data-session-id="ses_inventory_140"]'
+        while (!root.querySelector(target)) await frame('first filter')
+        const row = root.querySelector(target)
+        const top = () => row.getBoundingClientRect().top - root.getBoundingClientRect().top
+        const positions = [top()]
+        filter('Inventory Session 0')
+        while (root.querySelector('.sessions-results[aria-busy="true"]')) {
+          if (!row.isConnected || !row.querySelector('.sessions-table__select').disabled) throw new Error('Stale result was replaced or enabled')
+          positions.push(top())
+          await frame('second filter')
+        }
+        return { frames: positions.length, travel: Math.max(...positions) - Math.min(...positions) }
+      })()`, decodeRecord)
+      expect(decodeNumber(movement.frames)).toBeGreaterThan(2)
+      expect(decodeNumber(movement.travel)).toBeLessThanOrEqual(2)
+      expect(await page.evaluate(`!!document.querySelector('.sessions-table__row[data-session-id="ses_inventory_0"] .sessions-table__select:enabled')`)).toBe(true)
+    } finally { await page.close() }
+  }, 90_000)
+
   test("holds stale Sessions rows non-actionable and anchored until a delayed filter settles", async () => {
     const page = await browser!.openPage()
     try {

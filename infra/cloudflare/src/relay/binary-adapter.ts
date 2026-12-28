@@ -297,7 +297,7 @@ export class BinaryRelayAdapter {
                 : this.#relay.handleClientMessage(connectionID, frame.slice().buffer),
             ),
             ...replies.map((event) => this.#relay.handleTrackEvent(connectionID, event)),
-            ...received.trackFrames.map((trackFrame) => this.#relay.handleTrackFrame(connectionID, trackFrame)),
+            this.#relay.handleTrackFrame(connectionID, ...received.trackFrames),
             ...others.map((event) => this.#relay.handleTrackEvent(connectionID, event)),
           ]
         : []
@@ -305,8 +305,8 @@ export class BinaryRelayAdapter {
       if (received.failure)
         this.#relay.fail(connectionID, received.failure === "limit" ? FailureCategory.LIMIT : FailureCategory.MALFORMED)
       else if (received.close) {
-        if (received.close.code === undefined) closeSocket(socket, undefined, received.close.reason)
-        else this.#close(socket, connectionID, received.close.code, received.close.reason)
+        this.#closing.add(socket)
+        closeSocket(socket, received.close.code, received.close.reason)
         await this.#closed(identity, received.close.code ?? 1005)
       }
     } catch {

@@ -182,6 +182,21 @@ impl Application for Stream {
                 session_id,
                 place,
             } => self.reads.borrow_mut().push((revision, session_id, place)),
+            Intent::ReadTranscript {
+                revision,
+                session_id,
+                message,
+            } if self
+                .state
+                .borrow()
+                .chat
+                .transcript_pages
+                .as_ref()
+                .is_some_and(|history| {
+                    history.revision == revision
+                        && history.page.session == session_id
+                        && message.as_deref().is_none_or(|id| history.page.holds(id))
+                }) => {}
             Intent::WatchEditor(_)
             | Intent::ReadComposer { .. }
             | Intent::ReadModels { .. }
@@ -252,7 +267,7 @@ impl Stream {
                     )]
                 {
                     return Err(
-                        "Load older did not send exactly the retained revision, Session and cursor"
+                        "Pull did not send exactly the retained revision, Session and cursor"
                             .into(),
                     );
                 }
@@ -511,7 +526,7 @@ fn positions(desktop: &Desktop) -> Vec<Option<[f32; 4]>> {
         .flat_map(|message| {
             ["prompt", "reply"].map(|kind| probe(&format!("focus-{kind}-{}", message.id)))
         })
-        .chain(["more-transcript", CHIP, OUTPUT].map(probe))
+        .chain(["transcript-scroll", CHIP, OUTPUT].map(probe))
         .collect()
 }
 
@@ -695,8 +710,12 @@ pub fn history_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resul
                         if !stream.reads.borrow().is_empty() {
                             return Err("Older history was requested without activation".into());
                         }
+                        if probe("more-transcript").is_some() || probe("first-transcript").is_some()
+                        {
+                            return Err("Focus still presents history buttons".into());
+                        }
                         prior_y = rect("focus-prompt-previous")?[1];
-                        click("more-transcript", window, cx)?;
+                        paging::pull(&desktop.scroll, window, cx);
                     }
                     18 => stream.publish(Update::Older, desktop, window, cx)?,
                     19 => {

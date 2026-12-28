@@ -1,5 +1,4 @@
 use super::*;
-use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
 
 const REVISION: u64 = 1;
 
@@ -196,25 +195,7 @@ fn recorded(id: &str) -> Option<[f32; 4]> {
 
 fn click(id: &str, window: &mut Window, cx: &mut App) -> Option<()> {
     let [left, top, width, height] = recorded(id)?;
-    let position = gpui::point(px(left + width / 2.), px(top + height / 2.));
-    window.dispatch_event(
-        PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position,
-            click_count: 1,
-            ..Default::default()
-        }),
-        cx,
-    );
-    window.dispatch_event(
-        PlatformInput::MouseUp(MouseUpEvent {
-            button: MouseButton::Left,
-            position,
-            click_count: 1,
-            ..Default::default()
-        }),
-        cx,
-    );
+    click_at(window, cx, left + width / 2., top + height / 2.);
     Some(())
 }
 

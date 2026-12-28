@@ -18,7 +18,7 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
-use ycoding_client::usage::{Coverage, coverage};
+use ycoding_client::usage::{Coverage, cache_hit, coverage};
 use ycoding_client::wording::{self, PriceCoverage};
 use ycoding_client::{Client, Location, Scope};
 
@@ -3389,7 +3389,7 @@ impl Usage {
         if !tokens.is_empty() {
             items.push(glyphs(&[bold(&tokens, TEXT), span(" tokens", SUBDUED)]));
         }
-        if let Some(note) = coverage(total).and_then(Coverage::note) {
+        if let Some(note) = token_note(total) {
             items.push(glyphs(&[span(&note, WARNING)]));
         }
         let cost = cost_label(total);
@@ -3676,7 +3676,10 @@ impl Usage {
                         second.push(span(&format!("{tokens} tokens"), TEXT));
                     } else if coverage(row) == Some(Coverage::Unreported) {
                         second.push(span(" · ", SUBDUED));
-                        second.push(span("no token counts", SUBDUED));
+                        second.push(span(
+                            &cache_only_note(row).unwrap_or_else(|| "no token counts".to_owned()),
+                            SUBDUED,
+                        ));
                     }
                     let cost = table_cost(row);
                     if !cost.is_empty() {
@@ -3903,7 +3906,7 @@ impl Usage {
             &[
                 ("First token", performance[0].1.clone()),
                 ("Output per second", performance[1].1.clone()),
-                ("Cache hit", dashboard::cache_hit(total)),
+                ("Cache hit", cache_hit(total)),
             ],
             inner,
         ) {
@@ -4648,13 +4651,15 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
         ),
     ];
     let usage = coverage(row);
-    if let Some(note) = usage.and_then(Coverage::note) {
+    let read = cache_read(row, format_number);
+    let write = cache_write(row, format_number);
+    let has_cache = !read.is_empty() || !write.is_empty();
+    let bounded_cache = read.starts_with('≥') || write.starts_with('≥');
+    if let Some(note) = token_note(row) {
         lines.push((note, SUBDUED));
     }
     if usage != Some(Coverage::Unreported) {
         let token = |value: &Value| token_subtotal(row, value, format_number);
-        let read = cache_read(row, format_number);
-        let write = cache_write(row, format_number);
         lines.extend([
             (
                 format!(
@@ -4668,23 +4673,21 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
                 format!("Reported reasoning {}", token(&tokens["reasoning"])),
                 TEXT,
             ),
-            (
-                format!(
-                    "Cache read {} · write {}",
-                    if read.is_empty() {
-                        "not reported"
-                    } else {
-                        &read
-                    },
-                    if write.is_empty() {
-                        "not reported"
-                    } else {
-                        &write
-                    }
-                ),
-                TEXT,
-            ),
         ]);
+    }
+    if has_cache || usage != Some(Coverage::Unreported) {
+        lines.push((
+            format!(
+                "Cache read {} · write {}",
+                or_missing(read),
+                or_missing(write)
+            ),
+            if usage == Some(Coverage::Unreported) {
+                SUBDUED
+            } else {
+                TEXT
+            },
+        ));
     }
     if group == "task" {
         lines.push((format!("Duration: {}", task_duration(row)), SUBDUED));
@@ -4754,9 +4757,9 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
             TEXT,
         ));
     }
-    if row["cacheReadReported"] != true {
+    if bounded_cache {
         lines.push((
-            "≥ marks a lower bound: the provider did not report every cache read.".to_owned(),
+            "≥ marks a lower bound: some cache reads or writes were not reported.".to_owned(),
             SUBDUED,
         ));
     }
@@ -4929,7 +4932,13 @@ fn overview_figures(summary: &Value) -> [Figure; 4] {
         (value, _) if incomplete_cost(summary) => (value, WARNING),
         other => other,
     };
-    let (total, total_ink) = shown(token_total(summary, compact_number), "No token counts");
+    let unavailable =
+        if coverage(summary) == Some(Coverage::Unreported) && cache_only_note(summary).is_some() {
+            "Cache only"
+        } else {
+            "No token counts"
+        };
+    let (total, total_ink) = shown(token_total(summary, compact_number), unavailable);
     let (read, read_ink) = shown(cache_read(summary, compact_number), "not reported");
     [
         Figure {
@@ -4942,15 +4951,13 @@ fn overview_figures(summary: &Value) -> [Figure; 4] {
             caption: "TOKENS",
             value: total,
             ink: total_ink,
-            note: coverage(summary)
-                .and_then(Coverage::note)
-                .unwrap_or_else(|| {
-                    format!(
-                        "{} in · {} out",
-                        compact_number(number(&tokens["input"])),
-                        compact_number(number(&tokens["output"]))
-                    )
-                }),
+            note: token_note(summary).unwrap_or_else(|| {
+                format!(
+                    "{} in · {} out",
+                    compact_number(number(&tokens["input"])),
+                    compact_number(number(&tokens["output"]))
+                )
+            }),
         },
         Figure {
             caption: "STEPS",
@@ -5109,9 +5116,14 @@ impl Column {
             Self::Reasoning => (token(&tokens["reasoning"]), SUBDUED),
             Self::CacheRead => (cache_read(row, compact_number), SUBDUED),
             Self::CacheWrite => (cache_write(row, compact_number), SUBDUED),
-            Self::Tokens if coverage(row) == Some(Coverage::Unreported) => {
-                ("No counts".into(), SUBDUED)
-            }
+            Self::Tokens if coverage(row) == Some(Coverage::Unreported) => (
+                if cache_only_note(row).is_some() {
+                    "Cache only".into()
+                } else {
+                    "No counts".into()
+                },
+                SUBDUED,
+            ),
             Self::Tokens => (token_total(row, compact_number), TEXT),
             Self::Cost => match table_cost(row) {
                 cost if incomplete_cost(row) => (cost, WARNING),
@@ -5534,9 +5546,9 @@ impl OverviewItem {
         Self {
             model,
             steps: format_number(steps),
-            input: format_number(input),
-            output: format_number(output),
-            reasoning: format_number(reasoning),
+            input: or_dash(token_subtotal(source, &tokens["input"], format_number)),
+            output: or_dash(token_subtotal(source, &tokens["output"], format_number)),
+            reasoning: or_dash(token_subtotal(source, &tokens["reasoning"], format_number)),
             cache_read: or_dash(cache_read(source, format_number)),
             cache_write: or_dash(cache_write(source, format_number)),
             spent: cost
@@ -5739,14 +5751,37 @@ fn known_tokens(value: &Value) -> f64 {
         + number(&tokens["cache"]["write"])
 }
 
+fn cache_only_note(value: &Value) -> Option<String> {
+    let read = cache_read(value, compact_number);
+    let write = cache_write(value, compact_number);
+    joined(&[labelled("read", Some(read)), labelled("write", Some(write))])
+        .map(|counts| format!("Cache {counts}"))
+}
+
+fn token_note(value: &Value) -> Option<String> {
+    let usage = coverage(value)?;
+    if usage == Coverage::Unreported && cache_only_note(value).is_some() {
+        return Some("Only cache counts were reported".to_owned());
+    }
+    usage.note()
+}
+
+fn input_lower_bound(value: &Value) -> bool {
+    value["cacheReadReported"] != true || value["cacheWriteReported"] == false
+}
+
+fn token_lower_bound(value: &Value, total: f64) -> bool {
+    matches!(coverage(value), Some(Coverage::Partial { .. }))
+        || input_lower_bound(value) && total > 0.0
+}
+
 fn token_total(value: &Value, format: fn(f64) -> String) -> String {
     let total = known_tokens(value);
     match coverage(value) {
         Some(Coverage::Unreported) => String::new(),
-        Some(Coverage::Partial { .. }) => format!("≥{}", format(total)),
+        _ if token_lower_bound(value, total) => format!("≥{}", format(total)),
         Some(Coverage::Complete) if total == 0.0 => format(total),
         _ if value["cacheReadReported"] == true => format(total),
-        _ if total > 0.0 => format!("≥{}", format(total)),
         _ => String::new(),
     }
 }
@@ -5759,17 +5794,35 @@ fn token_subtotal(report: &Value, value: &Value, format: fn(f64) -> String) -> S
     }
 }
 
-fn cache_read(value: &Value, format: fn(f64) -> String) -> String {
-    if coverage(value) == Some(Coverage::Unreported) {
-        return String::new();
+fn cache_count(value: &Value, reported: &Value, format: fn(f64) -> String) -> String {
+    match value.as_f64() {
+        Some(count) if count >= 0.0 && reported == true => format(count),
+        Some(count) if count > 0.0 => format!("≥{}", format(count)),
+        _ => String::new(),
     }
-    let read = &value["tokens"]["cache"]["read"];
-    if value["cacheReadReported"] == true {
-        token_subtotal(value, read, format)
-    } else if number(read) > 0.0 {
-        format!("≥{}", format(number(read)))
+}
+
+fn cache_read(value: &Value, format: fn(f64) -> String) -> String {
+    cache_count(
+        &value["tokens"]["cache"]["read"],
+        &value["cacheReadReported"],
+        format,
+    )
+}
+
+fn cache_write(value: &Value, format: fn(f64) -> String) -> String {
+    cache_count(
+        &value["tokens"]["cache"]["write"],
+        &value["cacheWriteReported"],
+        format,
+    )
+}
+
+fn or_missing(count: String) -> String {
+    if count.is_empty() {
+        "not reported".into()
     } else {
-        String::new()
+        count
     }
 }
 
@@ -5778,20 +5831,6 @@ fn or_dash(count: String) -> String {
         "—".into()
     } else {
         count
-    }
-}
-
-fn cache_write(value: &Value, format: fn(f64) -> String) -> String {
-    if coverage(value) == Some(Coverage::Unreported) {
-        return String::new();
-    }
-    let write = &value["tokens"]["cache"]["write"];
-    if value["cacheWriteReported"] == true {
-        token_subtotal(value, write, format)
-    } else if number(write) > 0.0 {
-        format!("≥{}", format(number(write)))
-    } else {
-        String::new()
     }
 }
 

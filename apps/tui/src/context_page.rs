@@ -774,9 +774,7 @@ fn window(shown: &Shown, points: &[Point], back: usize) -> Window {
             split: split(&diagnostics["contextBreakdown"]),
             cache_read: reported("cacheRead", "readReported"),
             cache_write: reported("cacheWrite", "writeReported"),
-            cache_hit: (diagnostics["cache"]["readReported"] == true)
-                .then(|| diagnostics["cache"]["hitRatio"].as_f64())
-                .flatten(),
+            cache_hit: crate::rail::step_cache_ratio(diagnostics),
             cost: diagnostics["estimatedCost"].as_f64(),
             message: selected.map(|point| point.message),
         };
@@ -808,7 +806,8 @@ fn window(shown: &Shown, points: &[Point], back: usize) -> Window {
     let cache_hit = cache_read
         .zip(tokens["input"].as_u64())
         .and_then(|(read, input)| {
-            let eligible = input + read + tokens["cache"]["write"].as_u64().unwrap_or(0);
+            let write = tokens["cache"]["write"].as_u64()?;
+            let eligible = input.checked_add(read)?.checked_add(write)?;
             (eligible > 0).then(|| read as f64 / eligible as f64)
         });
     Window {

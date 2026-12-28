@@ -913,7 +913,7 @@ pub(super) fn sanitize_endpoint(raw: &str) -> String {
     }
 }
 
-pub(super) fn review_scope(settings: &Settings) -> String {
+pub(super) fn office_scope(settings: &Settings) -> String {
     match settings.mode {
         Mode::Own => "own".into(),
         Mode::Shared => {
@@ -926,14 +926,59 @@ pub(super) fn review_scope(settings: &Settings) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Guide {
+    generation: u64,
+    index: usize,
+}
+
+struct Scene {
+    screen: usize,
+    title: &'static str,
+    duration: u64,
+}
+
+const fn scene(screen: usize, title: &'static str, duration: u64) -> Scene {
+    Scene {
+        screen,
+        title,
+        duration,
+    }
+}
+
+const SCENES: [Scene; 12] = [
+    scene(24, "Live transcript", 2900),
+    scene(24, "Jump to a decision", 1900),
+    scene(26, "Ask while you work", 3300),
+    scene(2, "Board", 2150),
+    scene(3, "Timeline", 1950),
+    scene(18, "Interactive answer", 2000),
+    scene(18, "Explore the assembly", 2350),
+    scene(18, "Inspect a part", 2300),
+    scene(56, "Audition a voice", 4600),
+    scene(58, "Live Control", 4700),
+    scene(33, "Draw on screen", 2600),
+    scene(27, "Meeting recap", 3000),
+];
+
+impl Guide {
+    fn scene(self) -> &'static Scene {
+        &SCENES[self.index]
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Action {
     OpenIndex,
+    StartGuide,
+    NextScene(Guide),
+    OpenScene(Guide),
+    ExitGuide,
     Close,
     Step(usize),
     EndReview,
-    ToggleCheck(usize),
-    RecheckAll,
+    ToggleCheck(usize, u64),
+    RecheckAll(u64),
     JumpFirstMatch,
 }
 
@@ -996,6 +1041,10 @@ struct PersistedReview {
 pub(super) struct ReviewStore {
     scopes: BTreeMap<String, BTreeSet<usize>>,
     scope: String,
+    scope_generation: u64,
+    guide_generation: u64,
+    guide: Option<Guide>,
+    timer: Option<gpui::Task<()>>,
     pub review_at: Option<usize>,
     pub decision: Option<usize>,
     pub sidebar: Option<usize>,
@@ -1032,6 +1081,10 @@ impl ReviewStore {
         Self {
             scopes,
             scope,
+            scope_generation: 0,
+            guide_generation: 0,
+            guide: None,
+            timer: None,
             review_at: None,
             decision: None,
             sidebar: None,
@@ -1046,7 +1099,49 @@ impl ReviewStore {
         }
     }
 
+    fn start_guide(&mut self) {
+        self.guide_generation += 1;
+        self.guide = Some(Guide {
+            generation: self.guide_generation,
+            index: 0,
+        });
+    }
+
+    fn advance_guide(&mut self, current: Guide) {
+        if self.guide != Some(current) {
+            return;
+        }
+        self.end_guide();
+        if current.index + 1 < SCENES.len() {
+            self.guide = Some(Guide {
+                index: current.index + 1,
+                ..current
+            });
+        }
+    }
+
+    pub(super) fn end_guide(&mut self) {
+        self.timer = None;
+        self.guide = None;
+    }
+
+    pub(super) fn guiding(&self) -> bool {
+        self.guide.is_some()
+    }
+
+    pub(super) fn preview(&self) -> Option<crate::atelier::View> {
+        match self.guide?.scene().screen {
+            2 => Some(crate::atelier::View::Canvas),
+            3 => Some(crate::atelier::View::Timeline),
+            18 => Some(crate::atelier::View::Focus),
+            _ => None,
+        }
+    }
+
     fn save_checks(&mut self, checked: BTreeSet<usize>) {
+        if self.scope.is_empty() {
+            return;
+        }
         let mut payload = PersistedReview {
             version: REVIEW_SCHEMA_VERSION,
             scopes: self.scopes.clone(),
@@ -1067,8 +1162,14 @@ impl ReviewStore {
 
     pub(super) fn set_scope(&mut self, scope: String) {
         if self.scope != scope {
+            let resolving = self.scope.is_empty();
             self.scope = scope;
+            self.scope_generation += 1;
             self.save_failed = false;
+            if resolving {
+                return;
+            }
+            self.end_guide();
             self.pending_workspace = None;
             self.review_at = None;
             self.index_open = false;
@@ -1149,6 +1250,9 @@ impl ReviewStore {
     }
 
     fn current_set(&self) -> Option<&BTreeSet<usize>> {
+        if self.scope.is_empty() {
+            return None;
+        }
         self.scopes.get(&self.scope)
     }
 
@@ -1471,15 +1575,75 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn sync_screen_scope(&mut self) {
+        let key = self
+            .account
+            .screen_scope(&self.state.system, self.state.connection.revision());
+        self.screen_index.set_scope(key.unwrap_or_default());
+    }
+
+    fn arm_guide(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        let Some(step) = self.screen_index.guide else {
+            return;
+        };
+        if !super::motion_enabled(self.appearance.animations, window, cx) {
+            return;
+        }
+        self.screen_index.timer = Some(cx.spawn_in(window, async move |root, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(step.scene().duration))
+                .await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                let Some(desktop) = root.0.as_mut() else {
+                    return;
+                };
+                if desktop.screen_index.guide != Some(step) {
+                    return;
+                }
+                if super::motion_enabled(desktop.appearance.animations, window, cx) {
+                    desktop.screen_index.advance_guide(step);
+                    desktop.arm_guide(window, cx);
+                } else {
+                    desktop.screen_index.end_guide();
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     pub(super) fn screen_index_action(
         &mut self,
         action: Action,
         window: &mut Window,
         cx: &mut Context<Root>,
     ) {
-        self.composer_menu = None;
+        self.sync_screen_scope();
         match action {
+            Action::StartGuide if self.screen_index.index_open => {
+                self.close_screen_index(window, cx);
+                self.screen_index.start_guide();
+                self.arm_guide(window, cx);
+            }
+            Action::StartGuide => return,
+            Action::NextScene(step) => {
+                if self.screen_index.guide != Some(step) {
+                    return;
+                }
+                self.screen_index.advance_guide(step);
+                self.arm_guide(window, cx);
+            }
+            Action::ExitGuide => self.screen_index.end_guide(),
+            Action::OpenScene(step) => {
+                if self.screen_index.guide != Some(step) {
+                    return;
+                }
+                self.screen_index.end_guide();
+                self.screen_index.review_at = None;
+                self.open_screen_destination(step.scene().screen, window, cx);
+            }
             Action::OpenIndex => {
+                self.screen_index.end_guide();
+                self.composer_menu = None;
                 if self.screen_index.index_open {
                     self.close_screen_index(window, cx);
                 } else {
@@ -1511,10 +1675,17 @@ impl Desktop {
                 self.screen_index.review_at = None;
                 self.close_screen_index(window, cx);
             }
-            Action::ToggleCheck(id) => {
-                self.screen_index.toggle_check(id);
+            Action::ToggleCheck(id, generation) => {
+                if generation == self.screen_index.scope_generation {
+                    self.screen_index.toggle_check(id);
+                }
             }
-            Action::RecheckAll => {
+            Action::RecheckAll(generation) => {
+                if generation != self.screen_index.scope_generation
+                    || self.screen_index.scope.is_empty()
+                {
+                    return;
+                }
                 self.screen_index.clear_all();
                 if self.screen_index.save_failed {
                     cx.notify();
@@ -1551,6 +1722,7 @@ impl Desktop {
         let columns = ((inner_width + 26.) / 271.).floor().clamp(1., 3.);
         let group_width = ((inner_width + 26.) / columns - 26.).floor();
 
+        let generation = self.screen_index.scope_generation;
         let checked = self.screen_index.checked_count();
         let all_done = checked == TOTAL_SCREENS;
         let next = self.screen_index.next_unchecked();
@@ -1651,19 +1823,29 @@ impl Desktop {
                     .when(is_checked, |mark| {
                         mark.child(icons::icon(icons::Icon::Check, 11., palette.current_ink))
                     });
-                let check = super::gpui_view::action_button_with_body(
-                    format!("screen-index-check-{id}"),
-                    circle,
-                    format!("Mark {} checked", item.label),
-                    Some(is_checked),
-                    {
-                        let sender = tx.clone();
-                        Rc::new(move || {
-                            let _ =
-                                sender.try_send(HostAction::ScreenIndex(Action::ToggleCheck(id)));
-                        })
-                    },
-                )
+                let check = if self.screen_index.scope.is_empty() {
+                    super::gpui_view::disabled_button(
+                        format!("screen-index-check-{id}"),
+                        "",
+                        format!("Mark {} checked", item.label),
+                    )
+                    .child(circle)
+                } else {
+                    super::gpui_view::action_button_with_body(
+                        format!("screen-index-check-{id}"),
+                        circle,
+                        format!("Mark {} checked", item.label),
+                        Some(is_checked),
+                        {
+                            let sender = tx.clone();
+                            Rc::new(move || {
+                                let _ = sender.try_send(HostAction::ScreenIndex(
+                                    Action::ToggleCheck(id, generation),
+                                ));
+                            })
+                        },
+                    )
+                }
                 .flex()
                 .flex_none()
                 .items_center()
@@ -1701,7 +1883,7 @@ impl Desktop {
             "Start review"
         };
         let primary_action = if all_done {
-            Action::RecheckAll
+            Action::RecheckAll(generation)
         } else {
             Action::Step(next)
         };
@@ -1813,11 +1995,23 @@ impl Desktop {
                             .min_w_0()
                             .text_size(px(14.))
                             .text_color(rgb(palette.tertiary_ink))
-                            .child(if self.screen_index.save_failed {
+                            .child(if self.screen_index.scope.is_empty() {
+                                "Sign in and pair this Mac to save checks."
+                            } else if self.screen_index.save_failed {
                                 "Checks could not be saved. Retry after restoring storage."
                             } else {
                                 "Checks stay on this Mac"
                             }),
+                    )
+                    .child(
+                        self.button(
+                            "screen-index-guide",
+                            "Guided tour",
+                            None,
+                            HostAction::ScreenIndex(Action::StartGuide),
+                        )
+                        .debug_selector(|| "screen-index-guide".into())
+                        .text_color(rgb(palette.current_ink)),
                     )
                     .child(
                         self.button(
@@ -2156,7 +2350,161 @@ impl Desktop {
             )
     }
 
+    fn guide_detail(&self, step: Guide) -> String {
+        let meeting = &self.state.meeting;
+        let notes = meeting.notes.as_deref().filter(|notes| {
+            let revision = self.state.connection.revision();
+            meeting.current(revision)
+                && meeting.private_ready(revision, self.state.chat.selected_session.as_deref())
+                && meeting.id() == Some(notes.meeting_id.as_str())
+        });
+        let text = match step.index {
+            0 => notes
+                .and_then(|item| item.segments.last())
+                .map(|segment| segment.text.as_str())
+                .unwrap_or("Open a meeting with a transcript."),
+            1 => notes
+                .and_then(|item| {
+                    item.findings
+                        .iter()
+                        .find(|finding| !finding.segment_ids.is_empty())
+                })
+                .map(|finding| finding.text.as_str())
+                .unwrap_or("Open a meeting with a linked finding."),
+            2 if notes.is_some() => "Ask privately in the meeting Session.",
+            2 => "Open a meeting to ask a question.",
+            3 | 4 => self
+                .state
+                .chat
+                .session
+                .as_ref()
+                .filter(|session| Some(&session.id) == self.state.chat.selected_session.as_ref())
+                .map(|session| session.title.as_str())
+                .unwrap_or("Open a Session to explore its history."),
+            5 => "Open a Session with a 3D answer.",
+            6 => "Use the assembly’s spread control.",
+            7 => "Select a part in the 3D viewer.",
+            8 => self.voice.status(),
+            9 | 10 => {
+                return self
+                    .live_view()
+                    .map(super::live_control::pill_status_copy)
+                    .unwrap_or_else(|| "Check Mac access in Live Control.".into());
+            }
+            _ => notes
+                .and_then(|item| item.summary.as_deref())
+                .unwrap_or("Open a completed meeting to read its recap."),
+        };
+        crate::view::safe_text(text)
+    }
+
+    fn guide_bar(&self, step: Guide, palette: ShellPalette) -> AnyElement {
+        let position = step.index + 1;
+        let total = SCENES.len();
+        let scene = step.scene();
+        let name = entry(scene.screen).map_or("screen", |item| item.label);
+        let rail = div()
+            .id("tour-progress")
+            .role(Role::ProgressIndicator)
+            .aria_label("Tour progress")
+            .aria_min_numeric_value(1.)
+            .aria_max_numeric_value(total as f64)
+            .aria_numeric_value(position as f64)
+            .aria_value(format!("{position} of {total}"))
+            .w(px(66.))
+            .h(px(2.))
+            .flex_none()
+            .rounded_full()
+            .bg(rgb(palette.subtle))
+            .child(
+                div()
+                    .h_full()
+                    .w(px(66. * position as f32 / total as f32))
+                    .rounded_full()
+                    .bg(rgb(palette.accent_graphic)),
+            );
+        div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .justify_center()
+            .pb(px(12.))
+            .child(
+                div()
+                    .id("tour-bar")
+                    .debug_selector(|| "tour-bar".into())
+                    .track_focus(&self.guide_focus)
+                    .max_w(px(540.))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(28.))
+                    .occlude()
+                    .bg(rgb(palette.sheet))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .child(rail)
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.ink))
+                                    .child(scene.title),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child(self.guide_detail(step)),
+                            ),
+                    )
+                    .child(
+                        self.button(
+                            "tour-open",
+                            "Open",
+                            None,
+                            HostAction::ScreenIndex(Action::OpenScene(step)),
+                        )
+                        .aria_label(format!("Open {name}")),
+                    )
+                    .child(
+                        self.icon_chip(
+                            "tour-next",
+                            "Next scene",
+                            icons::Icon::ChevronRight,
+                            palette,
+                            HostAction::ScreenIndex(Action::NextScene(step)),
+                        )
+                        .debug_selector(|| "tour-next".into()),
+                    )
+                    .child(
+                        self.icon_chip(
+                            "tour-exit",
+                            "Exit tour",
+                            icons::Icon::Close,
+                            palette,
+                            HostAction::ScreenIndex(Action::ExitGuide),
+                        )
+                        .debug_selector(|| "tour-exit".into()),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn screen_review_bar(&self, palette: ShellPalette) -> Option<AnyElement> {
+        if let Some(step) = self.screen_index.guide {
+            return Some(self.guide_bar(step, palette));
+        }
+        let generation = self.screen_index.scope_generation;
         let current = self.screen_index.review_at?;
         let item = entry(current)?;
         let is_checked = self.screen_index.is_checked(current);
@@ -2219,7 +2567,13 @@ impl Desktop {
                                         .unwrap_or_else(|| item.label.to_owned()),
                                 ),
                         )
-                        .child(
+                        .child(if self.screen_index.scope.is_empty() {
+                            super::gpui_view::disabled_button(
+                                "review-toggle-check".into(),
+                                "Not paired",
+                                "Sign in and pair this Mac to save checks".into(),
+                            )
+                        } else {
                             div()
                                 .id("review-toggle-check")
                                 .role(Role::CheckBox)
@@ -2245,7 +2599,7 @@ impl Desktop {
                                 }))
                                 .on_click(move |_, _, _| {
                                     let _ = check_tx.try_send(HostAction::ScreenIndex(
-                                        Action::ToggleCheck(current),
+                                        Action::ToggleCheck(current, generation),
                                     ));
                                 })
                                 .when(is_checked, |pill| {
@@ -2261,8 +2615,8 @@ impl Desktop {
                                     "Checked"
                                 } else {
                                     "Mark checked"
-                                }),
-                        )
+                                })
+                        })
                         .child(self.button(
                             "review-prev",
                             "‹",
@@ -2626,27 +2980,59 @@ mod tests {
     }
 
     #[test]
-    fn review_scope_sanitizes_endpoint_credentials_query_and_fragment() {
+    fn office_scope_sanitizes_endpoint_credentials_query_and_fragment() {
         let own = Settings {
             mode: Mode::Own,
             shared_endpoint: Some("https://secret:pass@host:8443/api?token=1#frag".into()),
         };
-        assert_eq!(review_scope(&own), "own");
+        assert_eq!(office_scope(&own), "own");
 
         let shared_default = Settings {
             mode: Mode::Shared,
             shared_endpoint: None,
         };
-        assert_eq!(review_scope(&shared_default), "shared:default");
+        assert_eq!(office_scope(&shared_default), "shared:default");
 
         let shared_clean = Settings {
             mode: Mode::Shared,
             shared_endpoint: Some("https://alice:secret@Example.COM:8443/api?key=abc#top".into()),
         };
         assert_eq!(
-            review_scope(&shared_clean),
+            office_scope(&shared_clean),
             "shared:https://example.com:8443/api"
         );
+    }
+
+    #[test]
+    fn guided_scenes_finish_once_without_touching_the_manual_review() {
+        let path = std::env::temp_dir().join(format!("guide-{}", std::process::id()));
+        let mut store = ReviewStore::load(path.clone(), String::new());
+        store.review_at = Some(135);
+        store.toggle_check(23);
+        assert!(!path.exists());
+        assert_eq!(store.checked_count(), 0);
+        store.start_guide();
+        let first = store.guide.unwrap();
+        for (index, expected) in [24, 24, 26, 2, 3, 18, 18, 18, 56, 58, 33, 27]
+            .into_iter()
+            .enumerate()
+        {
+            let scene = store.guide.unwrap();
+            assert_eq!(scene.index, index);
+            assert_eq!(scene.scene().screen, expected);
+            store.advance_guide(scene);
+        }
+        assert!(store.guide.is_none());
+        store.start_guide();
+        store.advance_guide(first);
+        assert_eq!(store.guide.unwrap().index, 0);
+        let current = store.guide.unwrap();
+        store.end_guide();
+        store.advance_guide(current);
+        assert!(store.guide.is_none());
+        assert_eq!(store.review_at, Some(135));
+        assert_eq!(store.checked_count(), 0);
+        assert!(!path.exists());
     }
 
     #[test]

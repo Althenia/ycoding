@@ -139,7 +139,10 @@ impl App {
             }
             Some(Act::Manage(op)) => {
                 self.modal = Modal::Tool(page);
-                Action::Manage(op)
+                match crate::switcher::manage_active(self, op) {
+                    crate::switcher::Next::Op(op) => Action::Manage(op),
+                    _ => Action::None,
+                }
             }
             Some(Act::VoiceSettings) => {
                 let next = crate::controls::open_page(self, crate::pages::PageId::Voice);

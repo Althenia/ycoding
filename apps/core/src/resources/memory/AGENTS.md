@@ -16,13 +16,13 @@ Not here: the `memory` tool and its permission and guardrail checks (`apps/core/
 | Path | Responsibility |
 | --- | --- |
 | `mod.rs` | `Service`, `Scope`, `Limits`, `State`, `Error`, search and review entry points |
-| `boundary.rs` | The typed `Input` for the tool's actions |
+| `boundary.rs` | Typed tool actions, source validation and conflict checks for explicitly submitted findings |
 | `okf.rs`, `schema.rs` | YAML parsing, OKF families, trust and freshness; the content-schema check and its pinned commit |
 | `okf-v0.3-content.derived.schema.json` | Compiled-in derived schema, loaded by `schema.rs` |
 | `format.rs`, `edit.rs` | `parse`, `sha256`, tokens, ID rules; byte-preserving frontmatter edits |
 | `lifecycle.rs`, `bundle.rs` | Managed-write rules, supersede and retire, duplicates; bundle scan, indexes, log |
 | `templates.rs`, `experience.rs` | Concept templates; the Experience shape and its writer checks |
-| `search.rs`, `retrieval.rs`, `recall.rs` | Ranking over `resources::recall`; projection of a concept to a recall document; the cached retriever |
+| `search.rs`, `retrieval.rs`, `recall.rs`, `events.rs` | Shared collection generation, projection, candidate ranking, revision and tool-event lookups |
 | `cutover.rs`, `reset.rs` | The fenced first-use migration; the internal reset |
 | `graph.rs`, `page.html`, `generate-graph.py` | Graph export and its page template |
 | `instructions.rs` | The `ycoding/workspace-memory` guidance block |

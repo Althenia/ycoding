@@ -242,13 +242,15 @@ pub(crate) fn boundary(id: &Option<LosslessString>, seq: Option<i64>) -> bool {
 }
 
 macro_rules! table {
+    (@write $current:literal) => { $current };
+    (@write $current:literal $write:literal) => { $write };
     ($table:ident, $record:ident, $name:literal, { $($field:ident: $ty:ty),* $(,)? }, $r:ident, $primary:expr, $indexes:expr, $index:ident, $index_key:expr, $validate:expr, $tx:ident, $references:block) => {
         table!(@codec 1, 1, $table, $record, $name, { $($field:$ty),* }, {}, $r, $primary, $indexes, $index, $index_key, $validate, $tx, $references);
     };
-    (versioned $current:literal, $table:ident, $record:ident, $name:literal, { $($field:ident: $ty:ty),* $(,)? }, { $($since:literal => $added:ident: $added_ty:ty),* $(,)? }, $r:ident, $primary:expr, $indexes:expr, $index:ident, $index_key:expr, $validate:expr, $tx:ident, $references:block) => {
-        table!(@codec $current, 1..=$current, $table, $record, $name, { $($field:$ty),* }, { $($since => $added:$added_ty),* }, $r, $primary, $indexes, $index, $index_key, $validate, $tx, $references);
+    (versioned $current:literal $(write $write:literal with $codec:ident)?, $table:ident, $record:ident, $name:literal, { $($field:ident: $ty:ty),* $(,)? }, { $($since:literal => $added:ident: $added_ty:ty),* $(,)? }, $r:ident, $primary:expr, $indexes:expr, $index:ident, $index_key:expr, $validate:expr, $tx:ident, $references:block) => {
+        table!(@codec $current $(write $write with $codec)?, 1..=$current, $table, $record, $name, { $($field:$ty),* }, { $($since => $added:$added_ty),* }, $r, $primary, $indexes, $index, $index_key, $validate, $tx, $references);
     };
-    (@codec $version:literal, $accepted:pat, $table:ident, $record:ident, $name:literal, { $($field:ident: $ty:ty),* }, { $($since:literal => $added:ident: $added_ty:ty),* }, $r:ident, $primary:expr, $indexes:expr, $index:ident, $index_key:expr, $validate:expr, $tx:ident, $references:block) => {
+    (@codec $version:literal $(write $write:literal with $codec:ident)?, $accepted:pat, $table:ident, $record:ident, $name:literal, { $($field:ident: $ty:ty),* }, { $($since:literal => $added:ident: $added_ty:ty),* }, $r:ident, $primary:expr, $indexes:expr, $index:ident, $index_key:expr, $validate:expr, $tx:ident, $references:block) => {
         #[derive(Clone, Debug, PartialEq)]
         pub struct $record { $(pub $field: $ty,)* $(pub $added: $added_ty),* }
         pub struct $table;
@@ -258,7 +260,7 @@ macro_rules! table {
             const INDEXES: &'static [crate::IndexDefinition] = $indexes;
             fn primary_key($r: &Self::Record) -> Vec<u8> { $primary }
             fn encode($r: &Self::Record) -> Result<Vec<u8>, crate::Error> {
-                crate::compression::encode_framed($version, &Self::body($r)?)
+                crate::compression::encode_framed(Self::WRITE_VERSION, &Self::body($r)?)
             }
             fn logical_size($r: &Self::Record) -> Result<usize, crate::Error> {
                 Ok(1 + Self::body($r)?.len())
@@ -270,6 +272,7 @@ macro_rules! table {
                 let mut input: &[u8] = &body;
                 let mut record = $record { $($field: <$ty as crate::session::codec::Field>::decode(&mut input)?,)* $($added: if version < $since { None } else { <$added_ty as crate::session::codec::Field>::decode(&mut input)? }),* };
                 if !input.is_empty() { return Err(crate::Error::Incompatible("trailing domain record bytes")); }
+                $(if version == $write { $codec::unpack(&mut record)?; })?
                 crate::session::shorten::bound(&mut record, body.len());
                 Self::validate(&record)?;
                 Ok(record)
@@ -277,10 +280,12 @@ macro_rules! table {
             fn index_key($index: &crate::IndexDefinition, $r: &Self::Record) -> Result<Option<Vec<u8>>, crate::Error> { $index_key }
         }
         impl $table {
+            const WRITE_VERSION: u8 = table!(@write $version $($write)?);
             fn fields($r: &$record) -> Result<Vec<u8>, crate::Error> {
                 let mut bytes = Vec::new();
+                $(let $r = $codec::pack($r)?;)?
                 $(crate::session::codec::Field::encode(&$r.$field, &mut bytes)?;)*
-                $(crate::session::codec::Field::encode(&$r.$added, &mut bytes)?;)*
+                $(if $since <= Self::WRITE_VERSION { crate::session::codec::Field::encode(&$r.$added, &mut bytes)?; })*
                 Ok(bytes)
             }
             fn body($r: &$record) -> Result<Vec<u8>, crate::Error> {

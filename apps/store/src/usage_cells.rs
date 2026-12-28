@@ -1,3 +1,4 @@
+pub(crate) mod coverage;
 mod recovery;
 use crate::session::codec::Field;
 use crate::{
@@ -31,7 +32,7 @@ pub const COUNTS: &[&str] = &[
     "cost_nonnegative_requests",
     "usage_reported_requests",
     "cache_write_reported",
-    "cache_input_requests",
+    "cache_aligned_requests",
 ];
 pub const USAGE_REPORTED: usize = 17;
 pub const AMOUNTS: &[&str] = &[
@@ -50,12 +51,12 @@ pub const AMOUNTS: &[&str] = &[
 ];
 
 macro_rules! record {
-    ($name:ident {$($field:ident: $ty:ty),* $(,)?} $(, $normalize:ident)?) => {
+    ($name:ident {$($field:ident: $ty:ty),* $(,)?}) => {
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name { $(pub $field: $ty),* }
         impl Field for $name {
             fn encode(&self, bytes: &mut Vec<u8>) -> Result<(), Error> { $(Field::encode(&self.$field,bytes)?;)* Ok(()) }
-            fn decode(input: &mut &[u8]) -> Result<Self, Error> { Ok((Self { $($field: <$ty as Field>::decode(input)?),* })$(.$normalize())?) }
+            fn decode(input: &mut &[u8]) -> Result<Self, Error> { Ok(Self { $($field: <$ty as Field>::decode(input)?),* }) }
         }
     };
 }
@@ -109,7 +110,44 @@ record!(Dimensions {
     anchor_session_id: Option<LosslessString>, anchor_input_id: Option<LosslessString>,
     input_key: Option<LosslessString>, task_path: Vec<LosslessString>
 });
-record!(Cell { family: LosslessString, span: i64, bucket: i64, dimensions: Dimensions, counts: Vec<i64>, amounts: Vec<Decimal>, generation_rate: f64 }, normalize_coverage);
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub family: LosslessString,
+    pub span: i64,
+    pub bucket: i64,
+    pub dimensions: Dimensions,
+    pub counts: Vec<i64>,
+    pub amounts: Vec<Decimal>,
+    pub generation_rate: f64,
+}
+
+impl Field for Cell {
+    fn encode(&self, bytes: &mut Vec<u8>) -> Result<(), Error> {
+        Field::encode(&self.family, bytes)?;
+        Field::encode(&self.span, bytes)?;
+        Field::encode(&self.bucket, bytes)?;
+        self.dimensions.encode(bytes)?;
+        if self.counts.len() >= USAGE_REPORTED && self.amounts.len() == AMOUNTS.len() {
+            let stored = self.counts.len().min(USAGE_REPORTED + 1);
+            Field::encode(&(stored as i64), bytes)?;
+            for count in &self.counts[..stored] {
+                Field::encode(count, bytes)?;
+            }
+            Field::encode(&((AMOUNTS.len() - 1) as i64), bytes)?;
+            for amount in &self.amounts[..AMOUNTS.len() - 1] {
+                amount.encode(bytes)?;
+            }
+        } else {
+            Field::encode(&self.counts, bytes)?;
+            Field::encode(&self.amounts, bytes)?;
+        }
+        Field::encode(&self.generation_rate, bytes)
+    }
+
+    fn decode(input: &mut &[u8]) -> Result<Self, Error> {
+        Ok(Self::decode_stored(input)?.normalize_coverage())
+    }
+}
 record!(Leaf { family: LosslessString, source_id: LosslessString, span: i64, contribution: Cell, samples: Vec<Option<Decimal>>, generation_sample: Option<f64>, context: Decimal });
 record!(Sample {
     cell: Cell,
@@ -122,6 +160,17 @@ record!(Unpriced { cell: Cell, context: Decimal, requests: i64, tokens: Vec<Deci
 record!(Backfill { family: LosslessString, after: Option<LosslessString>, complete: i64 });
 
 impl Cell {
+    fn decode_stored(input: &mut &[u8]) -> Result<Self, Error> {
+        Ok(Self {
+            family: LosslessString::decode(input)?,
+            span: i64::decode(input)?,
+            bucket: i64::decode(input)?,
+            dimensions: Dimensions::decode(input)?,
+            counts: Vec::decode(input)?,
+            amounts: Vec::decode(input)?,
+            generation_rate: f64::decode(input)?,
+        })
+    }
     fn normalize_coverage(mut self) -> Self {
         if (USAGE_REPORTED..COUNTS.len()).contains(&self.counts.len()) {
             self.counts.resize(COUNTS.len(), 0);
@@ -486,6 +535,11 @@ fn projection(request: Measures<'_>, dimensions: Dimensions) -> Result<Projectio
         (tokens > 0).then_some((tokens as f64, duration as f64, provider))
     });
     let rate = generation.map(|(tokens, duration, _)| tokens / (duration / 1_000_000_000.0));
+    let eligible = request.cache_read_reported == Some(1) && request.usage_reported != Some(0);
+    let aligned = eligible
+        || (request.cache_read_reported == Some(0)
+            && request.usage_reported == Some(1)
+            && tokens.cache.read.get() == 0.0);
     let counts = vec![
         1,
         request.attempts,
@@ -510,7 +564,7 @@ fn projection(request: Measures<'_>, dimensions: Dimensions) -> Result<Projectio
         ),
         i64::from(request.usage_reported == Some(1)),
         i64::from(request.cache_write_reported == Some(1)),
-        i64::from(request.cache_read_reported == Some(1)),
+        i64::from(aligned),
     ];
     let amounts = vec![
         request.cost.unwrap_or(0.0),
@@ -539,7 +593,7 @@ fn projection(request: Measures<'_>, dimensions: Dimensions) -> Result<Projectio
     let context = amounts[1]
         .checked_add(&amounts[4])?
         .checked_add(&amounts[5])?;
-    if request.cache_read_reported == Some(1) {
+    if eligible {
         amounts[11] = context.clone();
     }
     Ok(Projection {

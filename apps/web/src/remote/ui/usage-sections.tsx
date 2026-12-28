@@ -22,7 +22,7 @@ export function UsageSectionFeedback(props: {
     <Show when={props.connected && props.retained !== true && props.state?.data === undefined && !timedOutPreparing() && (phase() === undefined || phase() === "loading" || phase() === "preparing")}>
       <LoadingPlaceholder kind={props.kind ?? "usage"} label={phase() === "preparing" ? `Preparing ${props.label}…` : `Loading ${props.label}…`} />
     </Show>
-    <Show when={props.retained !== true && props.state?.data === undefined && timedOutPreparing()}>
+    <Show when={props.retained !== true && timedOutPreparing()}>
       <p class="usage-message" role="status">Still preparing {props.label}. <button class="button button--secondary" type="button" disabled={!props.connected} onClick={props.retry}>Retry</button></p>
     </Show>
     <Show when={phase() === "error"}>

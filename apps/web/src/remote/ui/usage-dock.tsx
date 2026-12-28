@@ -30,6 +30,16 @@ export type UsageDockProps = {
   readonly onOpenContext?: () => void
 }
 
+function displayTokens(value: number, partial: boolean, partialCache = false) {
+  return `${partial || (partialCache && value > 0) ? "≥" : ""}${compactTokens(value)}`
+}
+
+function selectedTokens(bar: UsageDockBar) {
+  if (!bar.tokensMeasured) return bar.cacheNote ?? (bar.requests > 0 ? "no token counts" : "no requests")
+  const partial = bar.usageReportedRequests < bar.requests
+  return `${displayTokens(bar.input, partial, bar.partialCache)} in · ${displayTokens(bar.output, partial)} out`
+}
+
 function formatAxisValue(value: number, metric: UsageDockMetric): string {
   return metric === "cost" ? money(value, 4) : compactTokens(value)
 }
@@ -134,8 +144,8 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
     const current = series()
     if (!current.hasReport) return "—"
     if (metric() === "tokens") {
-      if (!current.tokensMeasured) return current.totalRequests > 0 ? "No token counts" : "—"
-      return `${partialTokens() ? "≥" : ""}${compactTokens(current.totalTokens)}`
+      if (!current.tokensMeasured) return current.cacheNote ? "Cache only" : current.totalRequests > 0 ? "No token counts" : "—"
+      return displayTokens(current.totalTokens, partialTokens(), current.partialCache)
     }
     if (!current.anyPriced || current.totalCost === undefined) return current.totalRequests > 0 ? "Not priced" : "—"
     return dockCost(current.totalCost, current.unpricedRequests)
@@ -238,8 +248,8 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
   const barAriaLabel = (bar: UsageDockBar) => {
     if (!series().hasReport) return `${bar.label} · no report loaded`
     if (metric() === "tokens") {
-      if (!bar.tokensMeasured) return `${bar.label} · ${bar.requests > 0 ? "no token counts" : "no requests"}`
-      return `${bar.label} · ${compactTokens(bar.totalTokens)}`
+      if (!bar.tokensMeasured) return `${bar.label} · ${selectedTokens(bar)}`
+      return `${bar.label} · ${displayTokens(bar.totalTokens, bar.usageReportedRequests < bar.requests, bar.partialCache)}`
     }
     if (bar.cost === undefined) return `${bar.label} · ${bar.requests > 0 ? "not priced" : "no requests"}`
     return `${bar.label} · ${dockCost(bar.cost, bar.unpricedRequests)}`
@@ -313,13 +323,13 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
 
     <div class="usage-dock__unit" role="status" aria-live="polite">
       <Show when={selectedBar()} fallback={
-        <Show when={series().tokensMeasured} fallback={<span>{dailyError() ?? (!series().hasReport ? "Waiting for usage report" : series().totalRequests > 0 ? "No token counts reported" : "No requests in this period")}</span>}>
-          <span><span class="usage-dock__swatch usage-dock__swatch--in" aria-hidden="true" />{partialTokens() ? "≥" : ""}{compactTokens(series().totalInput)} input</span>
-          <span><span class="usage-dock__swatch usage-dock__swatch--out" aria-hidden="true" />{partialTokens() ? "≥" : ""}{compactTokens(series().totalOutput)} output</span>
+        <Show when={series().tokensMeasured} fallback={<span>{dailyError() ?? series().cacheNote ?? (!series().hasReport ? "Waiting for usage report" : series().totalRequests > 0 ? "No token counts reported" : "No requests in this period")}</span>}>
+          <span><span class="usage-dock__swatch usage-dock__swatch--in" aria-hidden="true" />{displayTokens(series().totalInput, partialTokens(), series().partialCache)} input</span>
+          <span><span class="usage-dock__swatch usage-dock__swatch--out" aria-hidden="true" />{displayTokens(series().totalOutput, partialTokens())} output</span>
           <Show when={partialTokens()}><span>{series().usageReportedRequests}/{series().totalRequests} reported</span></Show>
         </Show>
       }>
-        {bar => <Show when={series().hasReport} fallback={<span>{dailyError() ?? "Waiting for usage report"}</span>}><span>{bar().label} · {bar().tokensMeasured ? `${compactTokens(bar().input)} in · ${compactTokens(bar().output)} out` : bar().requests > 0 ? "no token counts" : "no requests"} · {bar().cost !== undefined ? dockCost(bar().cost!, bar().unpricedRequests) : bar().requests > 0 ? "not priced" : "no spend"}</span></Show>}
+        {bar => <Show when={series().hasReport} fallback={<span>{dailyError() ?? "Waiting for usage report"}</span>}><span>{bar().label} · {selectedTokens(bar())} · {bar().cost !== undefined ? dockCost(bar().cost!, bar().unpricedRequests) : bar().requests > 0 ? "not priced" : "no spend"}</span></Show>}
       </Show>
     </div>
 

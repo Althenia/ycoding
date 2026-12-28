@@ -189,7 +189,7 @@
                          state.fail(QmuxError::WebSocket(error.to_string()));
                          return Poll::Ready(DriverExit::TransportError);
                      }
--                    last_record = Some(Instant::now());
+-                    last_record = (!spacing.is_zero()).then(Instant::now);
                      needs_flush = true;
                      sent_count += 1;
                  }
@@ -736,7 +736,41 @@
    const pongTimeout = options.pongTimeoutMs ?? 1_000
    let current: RemoteTransportStatus = { kind: "idle" }
    let owner: Owner | undefined
-@@ -1340,16 +1340,6 @@
+@@ -1278,13 +1278,6 @@
+       if (currentOwner(value) && !signal.aborted) apply(value.connection.cancelTransfer(declaration.start.transferId, now()))
+     }
+   }
+-  const pendingProbeAt = (value: Owner) => {
+-    if (visibility?.hidden || value.ping || pingInterval() <= 1_000) return Infinity
+-    for (const entry of value.pending.values()) {
+-      if (entry.sent) return Math.max(value.lastInboundAt, value.lastWakeProbeAt ?? -Infinity) + 1_000
+-    }
+-    return Infinity
+-  }
+   const pump = (value: Owner) => {
+     if (!currentOwner(value)) return
+     if (value.socket.readyState >= 2) {
+@@ -1293,7 +1286,7 @@
+     }
+     const paced = drain(value)
+     if (!currentOwner(value)) return
+-    const at = Math.min(paced ?? Infinity, value.connection.nextDeadline() ?? Infinity, pendingProbeAt(value))
++    const at = Math.min(paced ?? Infinity, value.connection.nextDeadline() ?? Infinity)
+     if (value.tick?.at === at) return
+     value.tick?.cancel()
+     value.tick = undefined
+@@ -1307,9 +1300,7 @@
+   }
+   const advance = (value: Owner) => {
+     if (!currentOwner(value)) return
+-    const at = now()
+-    process(value, value.connection.advance(at))
+-    if (at >= pendingProbeAt(value)) probeQuietLink(value)
++    process(value, value.connection.advance(now()))
+     if (currentOwner(value)) pump(value)
+   }
+   const acceptInput = (value: Owner) => {
+@@ -1349,16 +1340,6 @@
      }, Math.max(0, Math.min(pongTimeout, deadline - now())))
      value.cancelProbe = cancel
    }
@@ -753,7 +787,7 @@
    const followVisibility = () => {
      const value = owner
      if (value && currentOwner(value)) value.connection.setIdlePingInterval(pingInterval())
-@@ -1381,11 +1371,19 @@
+@@ -1390,11 +1371,19 @@
        advance(value)
        if (!currentOwner(value)) return
        if (!value.ping) {
@@ -778,7 +812,7 @@
          return
        }
        if (value.cancelProbe && (!event || value.ping.restored)) return
-@@ -2295,7 +2293,6 @@
+@@ -2304,7 +2293,6 @@
            }
          }
        }
@@ -815,7 +849,7 @@
    requests: Map<string, Admission>
    subscriptions: Map<string, PeerSubscription>
    outgoingBulk: Set<string>
-@@ -1067,25 +1061,6 @@
+@@ -1070,25 +1064,6 @@
        budget.release(RelayLimits.forwardingMetadataBytes)
      }
    }
@@ -841,7 +875,7 @@
    function drop(peer: Peer, code: number, reason: string, stage: string, observed?: { readonly code: number }) {
      if (peers.get(peer.identity.connectionID) !== peer) return
      diagnose({
-@@ -1111,7 +1086,6 @@
+@@ -1114,7 +1089,6 @@
      budget.release(peer.subscriptions.size * RelayLimits.forwardingMetadataBytes)
      peer.subscriptions.clear()
      peers.delete(peer.identity.connectionID)
@@ -849,7 +883,7 @@
      voice.drop(peer)
      peer.connection.close(FailureCategory.EPOCH, code)
      budget.release(RelayLimits.peerMetadataBytes)
-@@ -2464,12 +2438,6 @@
+@@ -2468,12 +2442,6 @@
          ? creditDelivery(peer, ledger, credit.consumedThrough)
          : released.length || received.decisions.some((entry) => entry.type === "eventBatchReleased" && entry.consumed)))
          tasks.push(resumeDeliveries(peer))
@@ -862,7 +896,7 @@
      }
      if (
        !established &&
-@@ -3257,8 +3225,6 @@
+@@ -3265,8 +3233,6 @@
            ...(peer.mode !== undefined ? { mode: peer.mode } : {}),
            seenAt: peer.seenAt,
            notices: peer.notices,
@@ -871,7 +905,7 @@
            subscriptions: [...peer.subscriptions].map(([id, item]) => [
              id,
              { scope: item.scope, epoch: item.epoch, operation: item.operation, requestID: item.requestID,
-@@ -3326,8 +3292,6 @@
+@@ -3334,8 +3300,6 @@
            seenAt: saved.seenAt,
            attachedAt: deps.monotonic(),
            notices: saved.notices,

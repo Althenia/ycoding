@@ -356,3 +356,92 @@ fn chat_recognizes_openrouter_error_status_and_rejects_late_tool_deltas() {
         Reason::InvalidProviderOutput
     );
 }
+
+#[test]
+fn a_durable_update_appends_after_text_media_and_parallel_tool_results() {
+    let model = compatible(
+        "fixture-model",
+        provider::Id("custom".into()),
+        Config {
+            base_url: Some("https://fixture.invalid/v1".into()),
+            ..Config::new(Auth::None)
+        },
+        Api::Chat,
+    )
+    .unwrap();
+    let history = vec![
+        Message::user("lookup two"),
+        Message::assistant(
+            ["first", "second"]
+                .map(|id| {
+                    Part::ToolCall(ToolCall {
+                        id: id.into(),
+                        name: "lookup".into(),
+                        input: parse_json("{}").unwrap(),
+                        provider_executed: None,
+                        provider_metadata: None,
+                    })
+                })
+                .to_vec(),
+        ),
+        Message::new(
+            Role::Tool,
+            ["first", "second"]
+                .map(|id| {
+                    Part::ToolResult(ToolResult {
+                        id: id.into(),
+                        name: "lookup".into(),
+                        result: if id == "first" {
+                            ToolResultValue::Content(vec![
+                                ToolContent::Text(ToolTextContent {
+                                    text: "ready".into(),
+                                }),
+                                ToolContent::File(ToolFileContent {
+                                    mime: "image/png".into(),
+                                    name: None,
+                                    uri: "AQID".into(),
+                                }),
+                            ])
+                        } else {
+                            ToolResultValue::Error(parse_json(r#"{"kind":"missing"}"#).unwrap())
+                        },
+                        cache: None,
+                        provider_executed: None,
+                        provider_metadata: None,
+                        output: None,
+                    })
+                })
+                .to_vec(),
+        ),
+    ];
+    for selected in [model, Route::openai_chat().model("gpt-5.6")] {
+        let mut request = Request::new(selected);
+        request.messages = history.clone();
+        let wire = |request: &Request| {
+            let prepared = request.model.route.prepare(request).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&prepared.encoded_body).unwrap();
+            body["messages"].as_array().unwrap().clone()
+        };
+        let before = wire(&request);
+        assert_eq!(before.len(), 5);
+        assert_eq!(before[1]["tool_calls"][0]["id"], "first");
+        assert_eq!(before[1]["tool_calls"][1]["id"], "second");
+        assert_eq!(before[2]["tool_call_id"], "first");
+        assert_eq!(before[3]["tool_call_id"], "second");
+        assert_eq!(before[4]["content"][0]["type"], "image_url");
+        request.messages.push(Message::system("Durable <update>"));
+        let after = wire(&request);
+        assert!(after.starts_with(&before), "{after:?}");
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(
+            after.last().unwrap()["content"],
+            "<system-update>\nDurable &lt;update&gt;\n</system-update>"
+        );
+        request.messages.push(Message::user("Next question"));
+        let prior = wire(&request);
+        request.messages.push(Message::system("Next update"));
+        let next = wire(&request);
+        assert!(next.starts_with(&prior));
+        assert_eq!(next.len(), prior.len() + 1);
+    }
+}

@@ -1,4 +1,4 @@
-use super::{Error, Local, Service, error, guidance};
+use super::{Error, Local, Service, error};
 use crate::{
     coordination::{self, Role},
     session::{
@@ -141,15 +141,6 @@ fn latest(sent: &[Sent]) -> BTreeMap<&str, &Sent> {
     latest
 }
 
-fn fits<'a>(texts: impl Iterator<Item = &'a str>, headroom: i64) -> bool {
-    let (mut bytes, mut tokens) = (0usize, 0i64);
-    for text in texts {
-        bytes = bytes.saturating_add(text.len());
-        tokens = tokens.saturating_add(msg_tokens(text));
-    }
-    bytes <= LIMIT && tokens <= headroom
-}
-
 fn continue_layout(
     mut kept: Vec<Sent>,
     selection: &Selection,
@@ -181,65 +172,18 @@ fn continue_layout(
             .is_none_or(|sent| sent.text != entry.text)
     };
     fresh.extend(selection.selected.iter().filter(|e| changed(e)).cloned());
-    let selected: BTreeSet<&str> = selection
-        .selected
-        .iter()
-        .map(|entry| entry.key.as_str())
-        .collect();
-    fresh.extend(
-        selection
-            .current
-            .iter()
-            .filter(|entry| {
-                !selected.contains(entry.key.as_str())
-                    && seen.contains_key(entry.key.as_str())
-                    && changed(entry)
-            })
-            .cloned(),
-    );
-    drop(seen);
-    kept.retain(|sent| {
-        sent.at < after
-            || !fresh.iter().any(|entry| {
-                entry.subject == sent.subject
-                    && (entry.key == sent.key || entry.key == closed_key(&sent.subject))
-            })
+    let mut bytes = 0usize;
+    let mut tokens = 0i64;
+    fresh.retain(|entry| {
+        let size = entry.text.len();
+        let cost = msg_tokens(&entry.text);
+        if bytes.saturating_add(size) > LIMIT || tokens.saturating_add(cost) > headroom {
+            return false;
+        }
+        bytes += size;
+        tokens += cost;
+        true
     });
-    if !fits(
-        kept.iter()
-            .map(|sent| sent.text.as_str())
-            .chain(fresh.iter().map(|entry| entry.text.as_str())),
-        headroom,
-    ) {
-        let seen = latest(&kept);
-        let current: BTreeSet<(String, i64)> = selection
-            .selected
-            .iter()
-            .filter_map(|entry| {
-                seen.get(entry.key.as_str())
-                    .filter(|sent| sent.text == entry.text)
-                    .map(|sent| (sent.key.clone(), sent.at))
-            })
-            .collect();
-        drop(seen);
-        let mut held = BTreeSet::new();
-        let mut rebased: Vec<Sent> = kept
-            .into_iter()
-            .rev()
-            .filter(|sent| {
-                current.contains(&(sent.key.clone(), sent.at)) && held.insert(sent.key.clone())
-            })
-            .collect();
-        rebased.reverse();
-        rebased.extend(
-            selection
-                .selected
-                .iter()
-                .filter(|entry| !held.contains(&entry.key))
-                .map(|entry| entry.sent(after)),
-        );
-        return rebased;
-    }
     kept.extend(fresh.iter().map(|entry| entry.sent(after)));
     kept
 }
@@ -1162,15 +1106,14 @@ impl Package {
         }
     }
 
-    pub(super) fn insert(
+    pub(super) fn additions(
         &mut self,
-        request: &mut llm::Request,
+        request: &llm::Request,
         after: i64,
         covered: Option<i64>,
         sequences: &BTreeMap<LosslessString, i64>,
-        recall_after: impl Fn(&LosslessString) -> Option<i64>,
         input_limit: i64,
-    ) {
+    ) -> Vec<(i64, llm::Message)> {
         let headroom =
             input_limit.saturating_sub(compaction_gate::estimated_provider_input_tokens(request));
         let can_query_work = self.work_permitted
@@ -1199,22 +1142,15 @@ impl Package {
             visible,
             sent: continue_layout(kept, &selection, after, headroom),
         };
-        let mut slots = self
-            .layout
+        self.layout
             .sent
             .iter()
             .map(|sent| {
                 let mut message = llm::Message::context(sent.text.as_str());
                 message.volatile = true;
-                let position =
-                    guidance::position(&request.messages, sent.at, sequences, &recall_after);
-                (position, message)
+                (sent.at, message)
             })
-            .collect::<Vec<_>>();
-        slots.sort_by_key(|(index, _)| *index);
-        for (index, message) in slots.into_iter().rev() {
-            request.messages.insert(index, message);
-        }
+            .collect()
     }
 
     pub(super) async fn record(

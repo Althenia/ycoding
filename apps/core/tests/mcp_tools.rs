@@ -385,7 +385,7 @@ async fn dropping_a_hosted_call_withdraws_only_its_form_and_refuses_late_replies
                 assert_eq!(jobs.get("call_tool").unwrap().status, Status::Cancelled);
                 assert_eq!(asking.settled(&stopped.id).await, form::State::Cancelled);
                 refuses_a_late_answer(&asking, &stopped.id);
-                assert_eq!(asking.forms.list(None), [kept.clone()]);
+                assert_eq!(asking.forms.list(None), std::slice::from_ref(kept));
                 asking
                     .forms
                     .reply(&kept.id, answer(json!({"answer":"still here"})))

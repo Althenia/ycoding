@@ -35,7 +35,19 @@ impl Local {
             let _ = work.context_breakdown.set(context_breakdown(request)?);
         }
         let (context_used, context_limit) = context(request, settlement);
-        let tokens = usage::tokens(settlement.usage.as_ref());
+        let costs = usage::served_costs(
+            &recording.costs,
+            request,
+            Some(settlement),
+            services.clock.now(),
+        );
+        let totals = work.prior_route_usage.add(work.request_usage(
+            settlement.usage.as_ref(),
+            &costs,
+            &request.model.route.id,
+            context_used.map(|value| value.get() as f64),
+        ));
+        let tokens = totals.tokens();
         let timing = self
             .timing(work, settlement.usage.as_ref())?
             .map(|value| Timing::decode(&value))
@@ -44,23 +56,8 @@ impl Local {
         let mut diagnostics = diagnostics::calculate(diagnostics::Calculation {
             model: recording.tracked.begin.model.clone(),
             tokens: token_usage::Info::decode(&tokens).map_err(projector::record_error)?,
-            estimated_cost: settlement
-                .usage
-                .as_ref()
-                .and_then(|report| {
-                    usage::estimated_cost_from_llm(
-                        &usage::served_costs(
-                            &recording.costs,
-                            request,
-                            Some(settlement),
-                            services.clock.now(),
-                        ),
-                        report,
-                        &tokens,
-                        &request.model.route.id,
-                        context_used.map(|value| value.get() as f64),
-                    )
-                })
+            estimated_cost: totals
+                .cost
                 .map(Usd::new)
                 .transpose()
                 .map_err(projector::record_error)?,
@@ -69,8 +66,8 @@ impl Local {
             context_limit,
             context_breakdown: work.context_breakdown.get().cloned(),
             provider_cache: Some(
-                ProviderCache::decode(&cache_diagnostics::provider_cache(
-                    &request.model.route.id,
+                ProviderCache::decode(&provider_cache(
+                    request,
                     recording
                         .tracked
                         .begin
@@ -79,7 +76,10 @@ impl Local {
                         .0
                         .as_str()
                         .unwrap_or_default(),
-                    settlement.usage.as_ref(),
+                    settlement,
+                    totals,
+                    context_used,
+                    context_limit,
                 ))
                 .map_err(projector::record_error)?,
             ),
@@ -102,6 +102,30 @@ impl Local {
             )
             .map_err(|message| error("stream", &message))
     }
+}
+
+pub(super) fn provider_cache(
+    request: &llm::Request,
+    provider: &str,
+    finish: &llm::Finish,
+    totals: usage::AttemptUsage,
+    used: Option<NonNegativeInt>,
+    limit: Option<NonNegativeInt>,
+) -> JsonValue {
+    let explicit =
+        cache_diagnostics::reported(&request.model.route.id, provider, finish.usage.as_ref());
+    let read = totals.read_reported
+        && totals.usage_reported
+        && cache_diagnostics::cache_read_within_context(
+            totals.counts[3],
+            used.map(NonNegativeInt::get),
+            limit.map(NonNegativeInt::get),
+        );
+    ycoding_schema::ObjectEncoder::new()
+        .field("mechanism", explicit.mechanism)
+        .field("readReported", &read)
+        .field("writeReported", &totals.write_reported)
+        .finish()
 }
 
 pub(super) fn context(

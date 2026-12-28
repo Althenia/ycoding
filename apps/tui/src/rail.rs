@@ -1115,10 +1115,19 @@ pub(crate) fn context_percent(app: &App) -> Option<(f64, &'static str)> {
 pub(crate) fn cache_hit(app: &App) -> Option<f64> {
     app.diagnostics
         .as_ref()
-        .filter(|value| value["cache"]["readReported"] == true)
-        .and_then(|value| value["cache"]["hitRatio"].as_f64())
-        .filter(|value| value.is_finite())
+        .and_then(step_cache_ratio)
         .map(|value| (value * 100.0).round())
+}
+
+pub(crate) fn step_cache_ratio(diagnostics: &Value) -> Option<f64> {
+    let cache = &diagnostics["cache"];
+    if cache["readReported"] != true || cache["eligible"].as_f64().is_some_and(|input| input <= 0.0)
+    {
+        return None;
+    }
+    cache["hitRatio"]
+        .as_f64()
+        .filter(|ratio| (0.0..=1.0).contains(ratio))
 }
 
 fn context(builder: &mut Builder, app: &App, expanded: bool) {

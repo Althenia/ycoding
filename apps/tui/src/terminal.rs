@@ -1960,6 +1960,7 @@ mod tests {
         ] {
             assert_eq!(decode(bytes), [stroke(name)], "{name}");
         }
+        assert_eq!(decode(b"\x1b[Z"), [Key::BackTab]);
         assert_eq!(decode(b"\x1b[1;2Z"), [Key::BackTab]);
         assert_eq!(
             decode(b"\x1b[27;2;13~"),

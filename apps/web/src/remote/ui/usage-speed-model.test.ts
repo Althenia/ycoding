@@ -141,6 +141,21 @@ test("daily trends carry outcomes, percentiles, throughput, and concurrency with
   expect(days[0]).toMatchObject({ requests: 0, input: 0 })
 })
 
+test("cache accounting: missing cache days are gaps while each measured zero and other series survive", () => {
+  const now = Date.UTC(2026, 9, 28, 12)
+  const zero = { ...tokens, cache: { read: 0, write: 0 } }
+  const daily = report([
+    { key: "2026-10-25", ...metrics, tokens: zero, cacheWriteReported: true },
+    { key: "2026-10-26", ...metrics, tokens: zero, cacheReadReported: true, cacheWriteReported: false },
+    { key: "2026-10-27", ...metrics, tokens: zero, cacheReadReported: false, speed: speed() },
+    { key: "2026-10-28", ...metrics, cacheReadReported: false, cacheWriteReported: true },
+  ])
+  const days = trendDays(daily, now).slice(-5)
+  expect(days.map((day) => [day.cacheRead, day.cacheWrite])).toEqual([[undefined, undefined], [undefined, 0], [0, undefined], [undefined, undefined], [300, 20]])
+  expect(days[3]).toMatchObject({ input: 1000, output: 400, reasoning: 50, requests: 6, rate: 36 })
+  expect(trendDays(undefined, now).every((day) => day.cacheRead === undefined && day.cacheWrite === undefined)).toBe(true)
+})
+
 test("chart geometry breaks lines at gaps, stacks bars, and scales by the largest value", () => {
   expect(chartMax([[1, undefined, 4], [2]], false)).toBe(4)
   expect(chartMax([[1, 2], [3, 1]], true)).toBe(4)

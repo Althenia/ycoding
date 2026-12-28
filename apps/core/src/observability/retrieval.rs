@@ -1,5 +1,6 @@
 use crate::resources::recall::candidate::{Retrieval, Semantic};
 use std::time::Instant;
+pub(crate) use ycoding_store::analytics::operations::recall::Work;
 use ycoding_store::analytics::operations::{self, Metric, Outcome};
 
 #[derive(Clone, Copy)]

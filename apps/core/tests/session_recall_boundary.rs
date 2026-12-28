@@ -249,3 +249,118 @@ async fn repository_references_obey_current_authority_and_never_modify_the_stabl
         .await;
     assert_eq!(request.messages, prefix.messages);
 }
+
+#[compio::test]
+async fn rejected_and_duplicate_entries_do_not_hide_smaller_authorized_references() {
+    use ycoding_core::session::recall::{Window, message_tokens};
+    use ycoding_schema::recall::{Rejection, Stage};
+    let root = filesystem_fixture::Fixture::new();
+    let git = root.0.join(".git");
+    fs::create_dir(&git).unwrap();
+    let memory = Arc::new(
+        Service::new(Options {
+            directory: root.0.clone(),
+            home: root.0.clone(),
+            data: root.0.join("data"),
+            repository: Some(Repository {
+                directory: root.0.clone(),
+                common_directory: git,
+                worktrees: vec![root.0.clone()],
+            }),
+            limits: Limits::default(),
+        })
+        .unwrap(),
+    );
+    let path = memory.status(Scope::Repository).unwrap().root;
+    fs::create_dir_all(&path).unwrap();
+    for index in 0..36 {
+        let stale = if index < 33 {
+            "status: deprecated\n"
+        } else {
+            ""
+        };
+        let text = if index == 34 {
+            "x".repeat(8000)
+        } else {
+            format!("Eligible context {index}")
+        };
+        fs::write(
+            path.join(format!("case{index}.md")),
+            format!("---\ntype: Fact\ntitle: Quartz status\n{stale}---\n{text}\n"),
+        )
+        .unwrap();
+    }
+    let seen = memory.read(Scope::Repository, "case33").unwrap();
+    let delivered = [(seen.id, format!("sha256:{}", seen.digest))];
+    let p = policy_fixture::Fixture::default();
+    let session = p.session("ses_fitting", None, 0, false, None);
+    *p.rules.lock().unwrap()=permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap();
+    let recall = Context {
+        memory,
+        ranking: None,
+        permissions: p.permissions(),
+    };
+    let user=session_message::Info::decode(&parse_json(r#"{"type":"user","id":"msg_fit","time":{"created":1,"consumed":2},"text":"Quartz status"}"#).unwrap()).unwrap();
+    let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+    request.messages.push(llm::Message::user("Quartz status"));
+    request.tools.push(llm::ToolDefinition {
+        name: "memory".into(),
+        description: "Read".into(),
+        input_schema: parse_json(r#"{"type":"object"}"#).unwrap(),
+        output_schema: None,
+        cache: None,
+        metadata: None,
+        native: None,
+    });
+    let mut cost = 0;
+    for i in 0..4 {
+        let mut prepared = request.clone();
+        let budget = match i {
+            0 => 768,
+            1 => cost,
+            2 => cost - 1,
+            _ => 0,
+        };
+        let result = recall
+            .append(
+                &session,
+                &"test".into(),
+                std::slice::from_ref(&user),
+                &mut prepared,
+                Window {
+                    input_limit: 4096,
+                    automatic_budget: budget,
+                },
+                &delivered,
+            )
+            .await;
+        assert_eq!(result.injected, i < 2);
+        if i < 2 {
+            assert_eq!(
+                result
+                    .items
+                    .iter()
+                    .filter(|item| item.stage == Stage::Injected)
+                    .map(|item| item.id.as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["case35"]
+            );
+            assert!(
+                result
+                    .items
+                    .iter()
+                    .any(|item| item.rejection == Some(Rejection::Duplicate))
+            );
+            assert!(
+                result
+                    .items
+                    .iter()
+                    .any(|item| item.rejection == Some(Rejection::OverBudget))
+            );
+            cost = message_tokens(prepared.messages.last().unwrap());
+            assert!(cost <= budget);
+        } else {
+            assert_eq!(request.messages, prepared.messages);
+        }
+    }
+}

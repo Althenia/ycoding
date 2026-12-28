@@ -1,5 +1,5 @@
 import { For, Index, Show, createMemo, createSignal, type JSX } from "solid-js"
-import { cacheReadFigure, reportCost, reportCostText, reportLabel, taskDurationText, tokenCount, tokenFigure, type UsageReportRow } from "./usage-model"
+import { cacheReadFigure, reportCostText, reportLabel, taskDurationText, tokenCount, totalTokenFigure, type UsageReportRow } from "./usage-model"
 
 export type ActivityMetric = "cost" | "tokens" | "requests"
 
@@ -10,11 +10,11 @@ export function activityValue(row: UsageReportRow, metric: ActivityMetric): { re
   if (metric === "requests") return { value: row.physical, text: `${row.physical.toLocaleString("en-US")} requests` }
   if (metric === "tokens") {
     const total = tokenCount(row.tokens)
-    const figure = tokenFigure(row, total)
+    const figure = totalTokenFigure(row, total)
     return figure === undefined ? { text: "not reported" } : { value: total, text: `${figure} tokens` }
   }
   const text = reportCostText(row)
-  return text === "" ? { text: "not reported" } : { value: reportCost(row)?.known ?? row.cost, text }
+  return text === "" ? { text: "not reported" } : { value: row.cost, text }
 }
 
 export type SummaryCard = { readonly label: string; readonly value: string }
@@ -24,7 +24,6 @@ const whole = (value: number) => value.toLocaleString("en-US")
 
 export function summaryCards(group: string, rows: readonly UsageReportRow[], total: Parameters<typeof reportCostText>[0] & Partial<UsageReportRow>, rowCount: number): readonly [SummaryCard, SummaryCard] {
   const busiest = rows.reduce<UsageReportRow | undefined>((best, row) => best === undefined || row.physical > best.physical ? row : best, undefined)
-  const cost = reportCostText(total)
   const card = (label: string, value: string | undefined) => ({ label, value: value === undefined || value === "" ? absent : value })
   const requests = card("Requests", total.physical === undefined ? undefined : whole(total.physical))
   const profiles = () => {
@@ -32,16 +31,19 @@ export function summaryCards(group: string, rows: readonly UsageReportRow[], tot
     return values.size === 0 ? undefined : whole(values.size)
   }
   if (group === "Model") return [card("Top model", busiest?.label), card("Profiles", profiles())]
-  if (group === "Day") return [card("Daily average", rows.length > 0 && cost !== "" ? `$${((reportCost(total as UsageReportRow)?.known ?? 0) / rows.length).toFixed(2)}` : undefined), card("Most active", busiest?.label)]
+  if (group === "Day") {
+    const average = rowCount > 0 ? reportCostText({ ...total, cost: total.cost === undefined ? undefined : total.cost / rowCount }) : undefined
+    return [card("Daily average", average), card("Most active", busiest?.label)]
+  }
   if (group === "Hour") return [card("Busiest hour", busiest && reportLabel(busiest, "hour")), card("Peak requests", busiest === undefined ? undefined : whole(busiest.physical))]
-  if (group === "Month") return [card("Monthly spend", cost), requests]
+  if (group === "Month") return [card("Monthly spend", reportCostText(total)), requests]
   if (group === "Session") return [card("Sessions", whole(rowCount)), requests]
   if (group === "Project") return [card("Projects", whole(rowCount)), requests]
   if (group === "Agent") return [card("Subagents", whole(rowCount)), requests]
   if (group === "Prompt") return [card("Turns", whole(rowCount)), card("Cached input", total.tokens === undefined ? undefined : cacheReadFigure(total as UsageReportRow))]
   const longest = rowCount > rows.length ? undefined : rows.reduce<UsageReportRow | undefined>((best, row) => row.duration !== undefined && row.duration.milliseconds > (best?.duration?.milliseconds ?? -1) ? row : best, undefined)
   if (group === "Task") return [card("Tasks", whole(rowCount)), card("Longest", longest === undefined ? undefined : taskDurationText(longest))]
-  return [card("Entries", whole(rowCount)), card("Estimated cost", cost)]
+  return [card("Entries", whole(rowCount)), card("Estimated cost", reportCostText(total))]
 }
 
 export function UsageReportSummary(props: {
@@ -58,7 +60,8 @@ export function UsageReportSummary(props: {
   const shown = createMemo(() => chronological() ? [...props.rows].sort((left, right) => left.key.localeCompare(right.key)).slice(-activityRows) : props.rows.slice(0, activityRows))
   const selected = () => shown().find((row) => row.key === chosen()) ?? (chronological() ? shown().at(-1) : shown()[0])
   const cards = () => summaryCards(props.group, props.rows, props.total, props.rowCount)
-  const max = createMemo(() => Math.max(0, ...shown().map((row) => activityValue(row, props.metric).value ?? 0)))
+  const values = createMemo(() => shown().map((row) => activityValue(row, props.metric)))
+  const max = createMemo(() => Math.max(0, ...values().map((entry) => entry.value ?? 0)))
   return <>
     <div class="usage-summary">
       <Index each={cards()}>{(card) => <article class="usage-tile"><h3>{card().label}</h3><strong>{card().value}</strong></article>}</Index>
@@ -68,12 +71,12 @@ export function UsageReportSummary(props: {
       <div class="usage-toggle" role="group" aria-label="Activity measure">
         <For each={metrics}>{([metric, label]) => <button type="button" aria-pressed={props.metric === metric} onClick={() => props.onMetric(metric)}>{label}</button>}</For>
       </div>
-      <Show when={max() > 0} fallback={<p class="usage-message">No {props.metric === "requests" ? "requests" : props.metric === "cost" ? "cost" : "token counts"} reported for these rows.</p>}>
+      <Show when={max() > 0 || (props.metric !== "requests" && values().some((entry) => entry.value === 0))} fallback={<p class="usage-message">No {props.metric === "requests" ? "requests" : props.metric === "cost" ? "cost" : "token counts"} reported for these rows.</p>}>
         <ul class="usage-activity__bars">
           <For each={shown()}>{(row) => {
             const measured = () => activityValue(row, props.metric)
             return <li><button type="button" aria-pressed={selected()?.key === row.key} aria-label={`${props.label(row)}: ${measured().text}`} onClick={() => setChosen(row.key)}>
-              <span class="usage-activity__track" aria-hidden="true"><Show when={measured().value !== undefined}><span class="usage-activity__bar" style={{ height: `${(measured().value! / max()) * 100}%` }} /></Show></span>
+              <span class="usage-activity__track" aria-hidden="true"><Show when={measured().value !== undefined}><span class="usage-activity__bar" style={{ height: `${(measured().value! / (max() || 1)) * 100}%` }} /></Show></span>
               <span class="usage-activity__label" aria-hidden="true">{props.label(row)}</span>
             </button></li>
           }}</For>

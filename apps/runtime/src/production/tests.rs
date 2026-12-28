@@ -3957,6 +3957,95 @@ impl ycoding_core::platform::computer::service::Invoke for NativeBoundary {
 }
 
 #[compio::test]
+async fn deleting_a_session_retires_only_its_shells_across_generations() {
+    use ycoding_core::session::lifecycle::Change;
+    use ycoding_core::ycoding_schema::shell::{CreateInput, Status};
+
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let held = f.services(&locations);
+    let platform = &held.production.as_ref().unwrap().platform;
+    let shell = &platform.shell;
+    let start = async |owner: &str| {
+        let command = if cfg!(windows) {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30"
+        };
+        let input = CreateInput::decode(&parse_json(&format!(
+            r#"{{"command":"{command}","timeout":60000,"metadata":{{"sessionID":"{owner}","toolCallID":"call_{owner}"}}}}"#
+        )).unwrap()).unwrap();
+        let mut prepared = shell
+            .prepare_with_execution(input, &platform.config, autonomy::ExecutionMode::FullAccess)
+            .unwrap();
+        shell.create(&mut prepared).await.unwrap().id
+    };
+    let id = session::Id::new("ses_one").unwrap();
+    let own = start("ses_one").await;
+    let other = start("ses_one_more").await;
+    let ended = shell.wait(&own);
+    #[cfg(unix)]
+    let terminal = {
+        let input = ycoding_core::ycoding_schema::pty::CreateInput::decode(
+            &parse_json(&format!(
+                r#"{{"sessionID":"ses_one","command":"/bin/sh","args":["-c","read x"],"cwd":"{}","maxRuntimeSeconds":60}}"#,
+                f.directory().display()
+            )).unwrap(),
+        ).unwrap();
+        platform
+            .pty
+            .create(input, Some(&platform.config))
+            .await
+            .unwrap()
+            .id
+    };
+    locations.reload(&held.info).unwrap();
+    let _current = f.services(&locations);
+    let sessions = f.sessions();
+    for action in [
+        Change::Archive,
+        Change::Unarchive,
+        Change::RemoveFromWorkspace,
+    ] {
+        sessions.change(&id, action).await.unwrap();
+        f.factory.globals.flush_controls().await.unwrap();
+        assert_eq!(shell.get(&own).await.unwrap().status, Status::Running);
+        #[cfg(unix)]
+        assert_eq!(
+            platform.pty.get(&terminal, &id).unwrap().status,
+            ycoding_core::ycoding_schema::pty::Status::Running
+        );
+    }
+    assert_eq!(
+        sessions.remove(&id).await.unwrap().as_slice(),
+        std::slice::from_ref(&id)
+    );
+    f.factory.globals.flush_controls().await.unwrap();
+    let result = ycoding_core::exec::timeout(Duration::from_secs(5), ended).await;
+    let kept = shell.get(&other).await.unwrap().status;
+    shell.remove(&other).await.unwrap();
+    if result.is_err() {
+        shell.remove(&own).await.unwrap();
+    }
+    assert_eq!(kept, Status::Running);
+    assert_eq!(
+        result
+            .expect("deleted Session left a shell running")
+            .unwrap()
+            .status,
+        Status::Killed
+    );
+    assert_eq!(
+        shell.get(&own).await.unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    #[cfg(unix)]
+    assert!(platform.pty.list(&id).unwrap().is_empty());
+    locations.close().unwrap();
+    f.factory.globals.close().await.unwrap();
+}
+
+#[compio::test]
 async fn ownership_end_cancels_held_generation_requests_and_native_work_without_late_effects() {
     use ycoding_core::platform::computer::{
         service::Coordinator,

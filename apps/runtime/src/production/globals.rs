@@ -461,10 +461,14 @@ impl Globals {
                     if interrupt && let Some(execution) = execution::Execution::global() {
                         execution.await_idle(&session).await;
                     }
-                    if deleted && let Some(locations) = locations {
+                    let processes = if deleted && let Some(locations) = locations {
+                        let result = locations.retire_processes(&session).await;
                         locations.retire_session(&session).await;
-                    }
-                    local.and(browser).and(computer)
+                        result
+                    } else {
+                        Ok(())
+                    };
+                    local.and(browser).and(computer).and(processes)
                 })
             }),
         )

@@ -1548,10 +1548,28 @@ async fn a_watched_remote_connector_sends_a_streaming_reply_in_a_few_messages_an
             panic!("expected delta {word}");
         };
         assert!(subgroup >= 1);
+        let (frame, batch) = decode_batch(&payload);
+        assert_eq!(frame.delivery_ordinal, None);
+        assert_eq!(batch.events.len(), 1);
+        let event = &batch.events[0].event;
+        assert_eq!(event.type_name, v5::PublicEvent::full_name());
+        let public = decode_strict::<v5::PublicEvent>(&event.payload).unwrap();
+        let Some(v5::public_event::Kind::SessionTextDelta(delta)) = public.kind else {
+            panic!("expected text delta {word}");
+        };
+        assert_eq!(units(&delta.data.session_id), "ses_remote_batched");
+        assert_eq!(units(&delta.data.assistant_message_id), "msg_batched");
+        assert_eq!(delta.data.ordinal, 0);
+        let payload = ycoding_protocol::decode_lossless(&delta.data.delta, 64)
+            .unwrap()
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
         let expected = format!("word{word};")
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
+        assert_eq!(payload.len(), expected.len(), "delta {word} length");
         assert!(
             payload
                 .windows(expected.len())

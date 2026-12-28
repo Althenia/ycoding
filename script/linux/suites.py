@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import json
 import os
@@ -75,6 +76,23 @@ def attempts(logs, name):
     return dict(sorted(found.items()))
 
 
+@functools.lru_cache(maxsize=1)
+def frozen_inputs(path, digest):
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        return None
+    common, web = hashlib.sha256(), hashlib.sha256()
+    for line in data.splitlines(keepends=True):
+        name = line.rstrip(b"\n").partition(b"  ")[2]
+        if name.startswith(b"apps/web/"):
+            web.update(line)
+        elif not re.match(rb"docs/|[^/]*\.md$|apps/desktop/.*\.rs$", name):
+            common.update(line)
+    return common.hexdigest(), web.hexdigest()
+
+
 def stale(logs, name, attempt, record, present, system):
     log = logs / f"{name}.{attempt}.log"
     wanted = {**present, "program": name, "attempt": attempt, "platform": {"os": system, "machine": "x86_64"}}
@@ -83,8 +101,15 @@ def stale(logs, name, attempt, record, present, system):
         wrong.append("log")
     if not re.fullmatch(r"[0-9a-f]{64}", str(record.get("executable"))):
         wrong.append("executable")
-    if not isinstance(record.get("exit"), int) and record.get("exit") != "timeout":
+    if type(record.get("exit")) is not int and record.get("exit") != "timeout":
         wrong.append("exit")
+    if any(field in record for field in ("carried_from", "carried_inputs", "carried_web")):
+        keys = frozen_inputs(logs.parent.parent / "source.sha256", present["source"])
+        if (not keys or not isinstance(record.get("carried_from"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", record["carried_from"])
+                or record.get("carried_inputs") != keys[0] or record.get("exit") != 0
+                or (record.get("carried_web") != keys[1] if name in WEB_READERS else "carried_web" in record)):
+            wrong.append("carry")
     return wrong
 
 
@@ -127,6 +152,8 @@ def latest(logs, name, harness, present, system):
         record = json.loads(path.read_text())
     except ValueError:
         return "stale", None, [0, 0, 0], []
+    if not isinstance(record, dict):
+        return "stale", None, [0, 0, 0], []
     if stale(logs, name, attempt, record, present, system):
         return "stale", record.get("exit"), [0, 0, 0], []
     verdict, tests, names = judge(logs, name, attempt, harness, record["exit"])
@@ -141,7 +168,7 @@ def rerun_list(path):
 
 def carry_key(name):
     inputs = os.environ.get("SUITE_INPUTS")
-    if not inputs:
+    if not inputs or (name in WEB_READERS and not os.environ.get("SUITE_WEB")):
         return None
     return {"inputs": inputs, **({"web": os.environ.get("SUITE_WEB")} if name in WEB_READERS else {})}
 
@@ -155,8 +182,13 @@ def carried(system, name, key):
     paths = stored(system, name)
     if not key or not paths or not all(path.is_file() for path in paths):
         return None
-    entry = json.loads(paths[0].read_text())
-    if entry["key"] != key or sha256(paths[1]) != entry["log"]:
+    try:
+        entry = json.loads(paths[0].read_text())
+    except ValueError:
+        return None
+    if not isinstance(entry, dict) or entry.get("key") != key or sha256(paths[1]) != entry.get("log"):
+        return None
+    if not isinstance(entry.get("source"), str) or not re.fullmatch(r"[0-9a-f]{64}", entry["source"]):
         return None
     return entry, paths[1]
 
@@ -196,6 +228,8 @@ def run(listing, logs, folder, source, digest, system, rerun):
             entry, ran = earlier
             shutil.copyfile(ran, log)
             record = {**present, "program": name, "attempt": attempt, "platform": platform(), "executable": executable, "exit": 0, "log": entry["log"], "started": started, "ended": started, "carried_from": entry["source"], "carried_inputs": key["inputs"]}
+            if "web" in key:
+                record["carried_web"] = key["web"]
             (logs / f"{name}.{attempt}.json").write_text(json.dumps(record) + "\n")
             print(f"{name} carried over from source {entry['source'][:12]}", flush=True)
             continue
@@ -286,12 +320,13 @@ def assess(output, folder, digest, system, package):
         verdict, status, tests, failed = latest(logs, name, facts["harness"], present, system)
         totals = [total + value for total, value in zip(totals, tests)]
         closed += verdict in ("passed", "failed")
-        for record in list(attempts(logs, name).values())[-1:]:
-            facts_of = json.loads(record.read_text())
+        records = attempts(logs, name)
+        if verdict == "passed":
+            facts_of = json.loads(records[max(records)].read_text())
             if came := facts_of.get("carried_from"):
                 lines.append(f"CARRIED {name} from source={came}: it passed there, and its Rust code, tests, fixtures, Cargo files and compiler are the same here (inputs={facts_of['carried_inputs'][:12]})")
         lines.append(f"PROGRAM {name} verdict={verdict} exit={status} passed={tests[0]} failed={tests[1]} ignored={tests[2]}")
-        for attempt, record in attempts(logs, name).items():
+        for attempt, record in records.items():
             log = logs / f"{name}.{attempt}.log"
             lines.append(f"RECORD {name} {attempt} record={sha256(record)} log={sha256(log) if log.is_file() else 'missing'}")
         if verdict == "passed":
@@ -352,7 +387,12 @@ def report(output, folder, digest):
 
 def main():
     command, *args = sys.argv[1:]
-    if command == "batches":
+    if command == "inputs":
+        keys = frozen_inputs(Path(args[0]), args[1])
+        if not keys:
+            sys.exit("The frozen source list is missing or changed")
+        print(*keys)
+    elif command == "batches":
         print("\n".join(batches(json.loads(Path(args[0]).read_text()))))
     elif command == "run":
         listing, logs, folder, source, digest, system, rerun = args
@@ -374,7 +414,7 @@ def main():
     elif command == "report":
         report(Path(args[0]), Path(args[1]), args[2])
     else:
-        sys.exit("usage: suites.py batches|compile|run|needed|check-rerun|clean|link|report")
+        sys.exit("usage: suites.py inputs|batches|compile|run|needed|check-rerun|clean|link|report")
 
 
 if __name__ == "__main__":

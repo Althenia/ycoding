@@ -603,6 +603,9 @@ async fn context_rejects_unowned_idless_duplicate_and_relabelled_messages() {
         "family_context_role",
         "family_context_duplicate",
         "family_context_strip_origin",
+        "family_context_drop",
+        "family_context_reorder",
+        "family_context_rewrite",
     ] {
         let fixture = ToolFixture::new();
         let registry = fixture.registry();
@@ -612,6 +615,9 @@ async fn context_rejects_unowned_idless_duplicate_and_relabelled_messages() {
         request.messages.push(ycoding_ai::llm::Message::user(
             "owned input without durable message ID",
         ));
+        request
+            .messages
+            .push(ycoding_ai::llm::Message::context("previous note"));
         let original = request.messages.clone();
         let model = ycoding_schema::model::Ref {
             id: "fixture".into(),

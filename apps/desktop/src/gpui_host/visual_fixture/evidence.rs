@@ -408,13 +408,14 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                             window.refresh();
                             return Ok(false);
                         }
-                        window.dispatch_event(
-                            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                        defer_input(
+                            window,
+                            cx,
+                            [gpui::PlatformInput::Scroll(gpui::ScrollEvent {
                                 position: viewport.center(),
                                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(160.))),
                                 ..Default::default()
-                            }),
-                            cx,
+                            })],
                         );
                         return Ok(false);
                     }

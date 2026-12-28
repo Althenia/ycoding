@@ -291,6 +291,7 @@ fn usage_absence_zero_null_refusal_and_errors() {
         ("{}", None),
         (r#"{"cache_read_input_tokens":null}"#, None),
         (r#"{"cache_read_input_tokens":0}"#, Some(0.0)),
+        (r#"{"cache_read_input_tokens":32}"#, Some(32.0)),
     ] {
         let frame = format!(
             r#"{{"type":"message_delta","delta":{{"stop_reason":"refusal"}},"usage":{usage}}}"#
@@ -298,8 +299,9 @@ fn usage_absence_zero_null_refusal_and_errors() {
         let response = parse_response(&request, &[&frame, r#"{"type":"message_stop"}"#]).unwrap();
         let usage = response.usage.unwrap();
         assert_eq!(usage.cache_read_input_tokens, expected);
-        assert_eq!(usage.input_tokens, expected);
-        assert_eq!(usage.total_tokens, expected);
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.non_cached_input_tokens, None);
+        assert_eq!(usage.total_tokens, None);
         assert_eq!(
             response.finish_reason,
             ycoding_ai::llm::FinishReason::ContentFilter

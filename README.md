@@ -33,7 +33,7 @@ YCoding is for developers who want an agent that works in their own checkout wit
 
 ## Quick start
 
-**Apple Silicon and Linux x64:** [0.4.3-alpha.3](./docs/releases/v0.4.3-alpha.3.md) is an opt-in pre-release. The [Ubuntu guide](./docs/ubuntu.md) covers direct extraction and development setup.
+**Apple Silicon:** [0.5.0-alpha.1](./docs/releases/v0.5.0-alpha.1.md) is an opt-in pre-release of the terminal, runtime and Mac app. The stable installer below does not select it.
 
 **Apple Silicon:** the stable installer needs `curl`, `tar`, and `shasum` or `sha256sum`.
 
@@ -60,17 +60,17 @@ Type `/connect` in the composer to add a provider profile, then describe your ta
 
 `ycoding --help` lists every option. See [installation](https://ycoding.althenia.app/docs/installation) for version selection and signature checks.
 
-For a managed installation on Apple Silicon or Linux x64, stop the previous service and back up your data. Use the tagged installer for this pre-release:
+To try the Mac alpha, quit YCoding, run `ycoding service stop` and [back up the closed store](./docs/configuration.md#core-store-downgrade) with your current programs. Older versions cannot read the upgraded store. Run `ycoding update --version 0.5.0-alpha.1` for a managed installation, or use the tagged installer:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.4.3-alpha.3/script/install.sh | YCODING_VERSION=0.4.3-alpha.3 sh
+curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.5.0-alpha.1/script/install.sh | YCODING_VERSION=0.5.0-alpha.1 sh
 ```
 
-On Linux, do not use the `ycoding.althenia.app/install.sh` command above yet: the script served there stops with `YCoding <version> is available only for Apple Silicon.`
+**Linux x64:** use [0.4.3-alpha.3](./docs/releases/v0.4.3-alpha.3.md) and the [Ubuntu guide](./docs/ubuntu.md). Neither the stable installer nor the Mac alpha above provides a Linux download.
 
-On Linux x64 the installer puts the terminal, the runtime and the Chrome host in `~/.ycoding/bin`; there is no Desktop app. It needs a processor with AVX and glibc 2.38 or newer (Ubuntu 24.04, Debian 13); the installer and `ycoding update` stop before changing anything on a processor without AVX, on an older glibc and on musl. Sandboxed commands also need [bubblewrap](https://github.com/containers/bubblewrap): `sudo apt install bubblewrap`. Without it, or where the system forbids unprivileged user namespaces (the default on Ubuntu 23.10 and newer, `sysctl kernel.apparmor_restrict_unprivileged_userns`), a sandboxed command does not run and reports why. The stable channel has no Linux archive. To update from the Linux-only alpha, use the tagged installer above; the old embedded installer cannot select this release. Do not open the upgraded store with an older version. To remove it, run `ycoding service stop`, then delete `~/.ycoding/bin` and `~/.config/google-chrome/NativeMessagingHosts/com.ycoding.extension.json` (`chromium` in place of `google-chrome` for Chromium). Configuration and Sessions under `~/.ycoding` stay.
+On Linux x64 the installer puts the terminal, the runtime and the Chrome host in `~/.ycoding/bin`; there is no Desktop app. It needs a processor with AVX and glibc 2.38 or newer (Ubuntu 24.04, Debian 13); the installer and `ycoding update` stop before changing anything on a processor without AVX, on an older glibc and on musl. Sandboxed commands also need [bubblewrap](https://github.com/containers/bubblewrap): `sudo apt install bubblewrap`. Without it, or where the system forbids unprivileged user namespaces (the default on Ubuntu 23.10 and newer, `sysctl kernel.apparmor_restrict_unprivileged_userns`), a sandboxed command does not run and reports why. If interrupted, repeat the same command. Do not open the upgraded store with an older version. To remove it, run `ycoding service stop`, then delete `~/.ycoding/bin` and `~/.config/google-chrome/NativeMessagingHosts/com.ycoding.extension.json` (`chromium` in place of `google-chrome` for Chromium). Configuration and Sessions under `~/.ycoding` stay.
 
-If a combined Mac update stops partway, repeat the full tagged installer above without `--cli-only` to restore both the terminal and the app.
+For an interrupted combined Mac update, see [recovering the terminal and Desktop](./docs/configuration.md#interrupted-mac-updates).
 
 If Chrome can’t find the native host after an update, open Chrome once and run `sh install.sh --repair-chrome-host` with the current downloaded installer. This restores missing registrations without reinstalling YCoding or restarting the service. Reload the unpacked extension and choose **Connect**.
 

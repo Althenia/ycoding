@@ -17,10 +17,9 @@ sources:
   resource: repo:///docs/configuration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T14:57:02Z'
+  at: '2026-12-27T16:12:35+07:00'
 verified: []
 ---
-
 
 ## Discovery Order
 
@@ -55,6 +54,8 @@ The top-level JSON `instructions` array is accepted by the Schema but is not rea
 References are named local paths or Git repositories configured in JSON, and a Git reference is cloned into the YCoding-managed repository cache under the data directory.[^repo-resources]
 
 ## Plugins, Tools and Themes
+
+A Session context hook cannot reorder, rewrite, duplicate or drop host messages, even when they have no ID. Only a trusted hook can append new messages. A failed hook adds a warning at that position; subsequent hooks still run.[^repo-resources]
 
 The YCoding runtime has no loader for JavaScript or TypeScript plugin files or npm plugin packages, and it reads no file under `plugin/` or `plugins/`.[^repo-resources]
 Plugins come in four kinds: built-in plugin IDs, process extensions declared under the `extensions` key, plugins attached by a parent process, and Rust plugins that run on Linux only.[^repo-resources] A Rust plugin is a self-contained executable that `ycoding-runtime harness plugin-init <identity> <binary>` runs once inside a sandbox, and it needs an enabled Harness² and an approval for the identity and binary hash.[^repo-resources]

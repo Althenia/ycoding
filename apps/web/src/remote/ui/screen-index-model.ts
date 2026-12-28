@@ -4,6 +4,21 @@ import { readStored, writeStored, type StorageLike } from "../../lib/storage"
 export const SCREEN_DESIGN_REVISION = "v3"
 export const SCREEN_COUNT = 135
 
+export const GUIDE_SCENES = [
+  { screen: 24, title: "Live transcript", duration: 2900 },
+  { screen: 24, title: "Jump to a decision", duration: 1900 },
+  { screen: 26, title: "Ask while you work", duration: 3300 },
+  { screen: 2, title: "Board", duration: 2150 },
+  { screen: 3, title: "Timeline", duration: 1950 },
+  { screen: 18, title: "Interactive answer", duration: 2000 },
+  { screen: 18, title: "Explore the assembly", duration: 2350 },
+  { screen: 18, title: "Inspect a part", duration: 2300 },
+  { screen: 56, title: "Audition a voice", duration: 4600 },
+  { screen: 58, title: "Live Control", duration: 4700 },
+  { screen: 33, title: "Draw on screen", duration: 2600 },
+  { screen: 27, title: "Meeting recap", duration: 3000 },
+] as const
+
 export type ScreenEntry = {
   readonly number: number
   readonly name: string
@@ -337,11 +352,14 @@ export function formatScreenHash(screen: number): string {
   return `#screen/${screen}`
 }
 
-export function screenReviewKey(userID?: string, deviceID?: string): string {
-  return `ycoding.screen-review:${SCREEN_DESIGN_REVISION}:${userID ?? "local"}:${deviceID ?? "default"}`
+export function screenReviewKey(userID?: string, deviceID?: string): string | undefined {
+  if (!userID?.trim() || !deviceID?.trim()) return undefined
+  const part = (value: string) => value.replaceAll("%", "%25").replaceAll(":", "%3A")
+  return `ycoding.screen-review:${SCREEN_DESIGN_REVISION}:${part(userID)}:${part(deviceID)}`
 }
 
-export function readReviewedScreens(storage: StorageLike | undefined, key: string): ReadonlySet<number> {
+export function readReviewedScreens(storage: StorageLike | undefined, key: string | undefined): ReadonlySet<number> {
+  if (!key) return new Set()
   const parsed = readStored(storage, key, (raw) => {
     const value: unknown = JSON.parse(raw)
     if (!Array.isArray(value)) return undefined
@@ -350,7 +368,8 @@ export function readReviewedScreens(storage: StorageLike | undefined, key: strin
   return new Set(parsed ?? [])
 }
 
-export function writeReviewedScreens(storage: StorageLike | undefined, key: string, reviewed: ReadonlySet<number>): boolean {
+export function writeReviewedScreens(storage: StorageLike | undefined, key: string | undefined, reviewed: ReadonlySet<number>): boolean {
+  if (!key) return false
   const sorted = [...reviewed].filter(isValidScreenNumber).sort((a, b) => a - b)
   return writeStored(storage, key, JSON.stringify(sorted))
 }

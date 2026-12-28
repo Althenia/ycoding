@@ -23,8 +23,11 @@ frozen=$(cd "$frozen" && pwd -P)
 list="$frozen.sha256"
 [ -f "$list" ] || fail "$list is missing"
 is_linux_alpha() {
-  [ "$version" = 0.4.3-alpha.2 ] || [ "$version" = 0.4.3-alpha.3 ]
+  [[ $version == *-alpha.* ]]
 }
+if [ -e "$frozen/.env" ] || [ -L "$frozen/.env" ]; then
+  fail "The frozen Linux source must not contain .env"
+fi
 for name in CLIENT_ID CLIENT_SECRET USER_AGENT X_GOOG_API_CLIENT; do
   variable="YCODING_ANTIGRAVITY_$name"
   is_linux_alpha || [ -n "${!variable:-}" ] || fail "$variable is not set"
@@ -44,8 +47,8 @@ source="$output/source"
 here="$source/script/linux"
 mark="$output/.ycoding-release-output"
 digest=$(shasum -a 256 "$list" | awk '{ print $1 }')
-inputs=$(awk '$3 !~ /^(docs|apps\/web)\// && $3 !~ /^[^\/]*\.md$/ && $3 !~ /^apps\/desktop\/.*\.rs$/' "$list" | shasum -a 256 | awk '{ print $1 }')
-web=$(awk '$3 ~ /^apps\/web\//' "$list" | shasum -a 256 | awk '{ print $1 }')
+keys=$(python3 -B "$frozen/script/linux/suites.py" inputs "$list" "$digest")
+read -r inputs web <<<"$keys"
 owner="ycoding.release.output=$(printf '%s' "$output" | shasum -a 256 | awk '{ print $1 }')"
 
 . "$frozen/script/linux/machine.sh"
@@ -180,6 +183,8 @@ unpack() {
   cp -Rp "$frozen/." "$source/"
 }
 always source unpack
+[ ! -L "$output/source.sha256" ] || fail "source.sha256 must not be a symbolic link"
+cp "$list" "$output/source.sha256"
 python3 -B "$frozen/script/linux/frozen.py" check "$source" "$list" || fail "$source differs from $list"
 printf '#!/bin/sh\ncase $1 in -czf) exec /usr/bin/tar --no-xattrs --no-mac-metadata "$@" ;; esac\nexec /usr/bin/tar "$@"\n' >"$output/portable-tar/tar"
 chmod +x "$output/portable-tar/tar"
@@ -202,7 +207,9 @@ builder() {
     -e CARGO_BUILD_JOBS=10 -e CARGO_INCREMENTAL=0 "$@"
 }
 compiler() (
-  if is_linux_alpha; then
+  local role=$1
+  shift
+  if is_linux_alpha || [ "$role" = fixture ]; then
     builder -e YCODING_CHANNEL=latest "$@"
     return
   fi
@@ -225,7 +232,7 @@ package_release() {
   local release=$1 staging="$output/stage-$1" package="$output/$2-$1"
   rm -rf "$staging" "$package"
   mkdir -p "$staging"
-  compiler -e "YCODING_VERSION=$release" -e CARGO_TARGET_DIR=/src/package-target ycoding-builder sh -ec "
+  compiler "$2" -e "YCODING_VERSION=$release" -e CARGO_TARGET_DIR=/src/package-target ycoding-builder sh -ec "
     cargo build --locked --release --target $target -p ycoding-runtime --bin ycoding-runtime --bin ycoding-chrome-host
     cargo build --locked --release --target $target -p ycoding-tui --bin ycoding-tui
     cd package-target/$target/release
@@ -297,7 +304,7 @@ done
 
 suite_folder="suites-${digest:0:12}"
 compile() {
-  compiler -e CARGO_BUILD_JOBS=4 ycoding-builder python3 -B /src/script/linux/suites.py link sh -ec "$1" </dev/null
+  compiler suite -e CARGO_BUILD_JOBS=4 ycoding-builder python3 -B /src/script/linux/suites.py link sh -ec "$1" </dev/null
 }
 suites() {
   local batch image system folder="$output/$suite_folder" running failed=0 prepared= noise=apps/core/tests/fixtures/cca-noise-reference

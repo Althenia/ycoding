@@ -83,8 +83,8 @@ import type { NoticeEvent, NoticeStore } from "./notice-store"
 import type { PushEvent, PushOutcome, QuotaPushEvent } from "../push/send"
 import type { PushSubscription } from "../push/store"
 import type { QuotaReservation } from "./quota-claims"
-import { admitContentRead, authorizeRelayPeer, pendingBulkStart, relayPeerAlive } from "./read-admission"
-import type { RelayAuthority, RelayConnection } from "./read-admission"
+import { admitContentRead, authorizeRelayPeer, pendingBulkStart, relayPeerAlive, relayPeerCurrent } from "./read-admission"
+import type { RelayAuthority, RelayConnection, TrackRecordChecks } from "./read-admission"
 import { createVoiceTracks } from "./voice-tracks"
 
 export type { RelayAuthority, RelayConnection } from "./read-admission"
@@ -484,12 +484,15 @@ export function createRelay(deps: RelayDeps) {
     }
     return true
   }
+  function currentRoute(source: Peer, browser: Peer) {
+    return source === agent && relayPeerCurrent(source, authority) && relayPeerCurrent(browser, authority)
+  }
   async function resumeDeliveries(browser: Peer) {
     if (!alive(browser) || ![...browser.trackDeliveries.values()].some((ledger) => ledger.queued.length)) return
     const source = agent
     if (!source) return
     const [sourceOk, browserOk] = await Promise.all([authorize(source), authorize(browser)])
-    if (!sourceOk || !browserOk || source !== agent || !alive(source)) return
+    if (!sourceOk || !browserOk || !currentRoute(source, browser)) return
     const connectionID = browser.identity.connectionID
     const ready = [...liveTracks.values()].flatMap((track) => {
       const downstream = track.browsers.get(connectionID)
@@ -2067,7 +2070,8 @@ export function createRelay(deps: RelayDeps) {
     return true
   }
   async function fanOutTrackBytes(
-    liveTrack: LiveTrack, subgroup: number, bytes: Uint8Array, frame: Frame | undefined, receipt?: FanoutReceipt,
+    source: Peer, liveTrack: LiveTrack, subgroup: number, bytes: Uint8Array, frame: Frame | undefined,
+    receipt?: FanoutReceipt, record?: TrackRecordChecks,
   ) {
     const priority = subgroup === 0 ? 1 : 2
     const targets: { readonly browserID: string; readonly downstream: LiveTrackBrowser; readonly browser: Peer }[] = []
@@ -2081,9 +2085,9 @@ export function createRelay(deps: RelayDeps) {
     }
     await Promise.all(
       targets.map(async ({ browserID, downstream, browser }) => {
-        if (!(await authorize(browser))) return
-        if (liveTracks.get(liveTrack.track) !== liveTrack) return
-        if (liveTrack.browsers.get(browserID) !== downstream || !alive(browser)) return
+        if (!(await authorizeRelayPeer(browser, authority, record))) return
+        if (!currentRoute(source, browser)) return
+        if (liveTracks.get(liveTrack.track) !== liveTrack || liveTrack.browsers.get(browserID) !== downstream) return
         if (subgroup > 0 && (downstream.resetDeltas?.includes(subgroup) ||
             (downstream.resetDeltas?.length ?? 0) >= maxResetDeltasPerBrowserTrack)) return
         const pendingBefore = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
@@ -2248,7 +2252,7 @@ export function createRelay(deps: RelayDeps) {
         })
         const bytes = encodeStrict(FrameSchema, frame)
         const receipt: FanoutReceipt = { ordinal: entry.ordinal, bytes: bytes.byteLength, waiting: 0, consumed: false }
-        await fanOutTrackBytes(liveTrack, 0, bytes, frame, receipt)
+        await fanOutTrackBytes(peer, liveTrack, 0, bytes, frame, receipt)
         if (receipt.waiting > 0 && !receipt.consumed) {
           receipt.legacy = peer
           flushAll()
@@ -3109,11 +3113,12 @@ export function createRelay(deps: RelayDeps) {
   async function receiveTrackFrame(
     connectionID: string,
     trackFrame: MoqTrackFrame,
+    record: TrackRecordChecks | undefined,
   ): Promise<{ readonly delivery: Promise<void> } | undefined> {
     const peer = peers.get(connectionID)
     if (!peer || peer !== agent || !alive(peer)) return undefined
     peer.seenAt = deps.monotonic()
-    if (!(await authorize(peer))) return undefined
+    if (!(await authorizeRelayPeer(peer, authority, record))) return undefined
     const trackKey = agentTrackByRequestID.get(trackFrame.requestID)
     const liveTrack = trackKey ? liveTracks.get(trackKey) : undefined
     if (!liveTrack || liveTrack.state !== "active" || liveTrack.upstream?.mode !== "tracks") return undefined
@@ -3167,7 +3172,7 @@ export function createRelay(deps: RelayDeps) {
     const delivery = inLane(`${connectionID}:track:${liveTrack.track}`, async () => {
       try {
         if (liveTracks.get(liveTrack.track) === liveTrack && peer === agent && alive(peer)) {
-          await fanOutTrackBytes(liveTrack, trackFrame.subgroup, legacyBytes, frame, receipt)
+          await fanOutTrackBytes(peer, liveTrack, trackFrame.subgroup, legacyBytes, frame, receipt, record)
           if (
             closingFragment &&
             peer === agent &&
@@ -3200,11 +3205,14 @@ export function createRelay(deps: RelayDeps) {
       event.track.startsWith("voice/")
         ? voice.event(connectionID, event)
         : inLane(ingressLane(connectionID), () => receiveTrackEvent(connectionID, event)),
-    handleTrackFrame: async (connectionID: string, frame: MoqTrackFrame) => {
-      if (frame.track.startsWith("voice/")) return voice.frame(connectionID, frame)
-      const queued = await inLane(ingressLane(connectionID), () => receiveTrackFrame(connectionID, frame))
-      if (queued) await queued.delivery
-      flushAll()
+    async handleTrackFrame(connectionID: string, ...frames: MoqTrackFrame[]) {
+      const record: TrackRecordChecks | undefined = frames.length > 1 ? new Map() : undefined
+      await Promise.all(frames.map(async (frame) => {
+        if (frame.track.startsWith("voice/")) return voice.frame(connectionID, frame)
+        const queued = await inLane(ingressLane(connectionID), () => receiveTrackFrame(connectionID, frame, record))
+        if (queued) await queued.delivery
+        flushAll()
+      }))
     },
     snapshot(): RelaySnapshot | undefined {
       if (

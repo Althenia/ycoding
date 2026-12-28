@@ -20,9 +20,18 @@ pub(super) struct Bundle {
     pub findings: Vec<(String, okf::Diagnostic)>,
     pub edges: BTreeMap<String, BTreeSet<String>>,
     pub version: Option<String>,
+    pub stamps: super::recall::Stamps,
 }
 
 pub(super) fn scan(state: &State, now: DateTime<Utc>) -> Result<Bundle, Error> {
+    reconcile(state, now, None)
+}
+
+pub(super) fn reconcile(
+    state: &State,
+    now: DateTime<Utc>,
+    prior: Option<&super::recall::Generation>,
+) -> Result<Bundle, Error> {
     let mut bundle = Bundle {
         concepts: Vec::new(),
         warnings: Vec::new(),
@@ -33,11 +42,13 @@ pub(super) fn scan(state: &State, now: DateTime<Utc>) -> Result<Bundle, Error> {
         findings: Vec::new(),
         edges: BTreeMap::new(),
         version: None,
+        stamps: Default::default(),
     };
+    bundle.stamps.track(&state.root)?;
     if !safe_path(&state.root, &state.root)? {
         return Ok(bundle);
     }
-    visit(state, &state.root, &mut bundle, now)?;
+    visit(state, &state.root, &mut bundle, now, prior)?;
     bundle
         .concepts
         .sort_by(|a, b| a.summary.id.cmp(&b.summary.id));
@@ -138,6 +149,7 @@ fn visit(
     directory: &Path,
     bundle: &mut Bundle,
     now: DateTime<Utc>,
+    prior: Option<&super::recall::Generation>,
 ) -> Result<(), Error> {
     if !fs::symlink_metadata(directory)?.is_dir() {
         return Err(Error::UnsafePath);
@@ -162,13 +174,15 @@ fn visit(
         bundle.paths.insert(relative.clone());
         if info.is_dir() {
             safe_path(&state.root, &target)?;
-            visit(state, &target, bundle, now)?;
+            bundle.stamps.track(&target)?;
+            visit(state, &target, bundle, now, prior)?;
             continue;
         }
         if info.is_file() {
             bundle.files.insert(relative.clone());
         }
         if matches!(name.as_str(), "index.md" | "log.md") {
+            bundle.stamps.track(&target)?;
             reserved(state, directory, &name, &target, &relative, bundle);
             continue;
         }
@@ -176,13 +190,17 @@ fn visit(
             continue;
         }
         bundle.count += 1;
-        let bytes = fs::symlink_metadata(&target)?.len() as usize;
+        let bytes = bundle.stamps.track(&target)?;
         bundle.bytes += bytes;
         if bundle.count > state.limits.max_concepts
             || bytes > state.limits.max_concept_bytes
             || bundle.bytes > state.limits.max_bundle_bytes
         {
             return Err(Error::TooLarge);
+        }
+        if let Some(previous) = prior.and_then(|old| old.reuse(&bundle.stamps, &target, &id)) {
+            bundle.concepts.push(previous);
+            continue;
         }
         match read_content(state, &target).and_then(|content| parse(&id, &content, now)) {
             Ok(concept) => bundle.concepts.push(concept),

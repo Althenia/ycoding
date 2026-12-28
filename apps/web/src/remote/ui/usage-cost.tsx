@@ -14,10 +14,16 @@ export function UsageStatisticsDetails(props: {
 }) {
   const coverage = () => props.tokenCoverage ?? { logical: 0 }
   const count = (value: number) => tokenFigure(coverage(), value)
+  const hasTokens = () => count(0) !== undefined
+  const cache = () => ({ ...coverage(), tokens: props.tokens })
+  const read = () => cacheReadFigure(cache())
+  const write = () => cacheWriteFigure(cache())
   return <details class="usage-unit-cost__details usage-statistics-details"><summary><Icon name="chevron-right" size={12} /> Usage details</summary>
-    <Show when={usageCoverage(coverage())}>{(note) => <p>{note()}</p>}</Show>
-    <Show when={count(0) !== undefined}><p>Input {count(props.tokens.input)} · Output (excluding reported reasoning) {count(props.tokens.output)} · Reported reasoning {count(props.tokens.reasoning)}</p>
-    <p>Cache read {cacheReadFigure({ ...coverage(), tokens: props.tokens }) ?? "not reported"} · Cache write {cacheWriteFigure({ ...coverage(), tokens: props.tokens }) ?? "not reported"}</p></Show>
+    <Show when={usageCoverage(cache())}>{(note) => <p>{note()}</p>}</Show>
+    <Show when={hasTokens()}><p>Input {count(props.tokens.input)} · Output (excluding reported reasoning) {count(props.tokens.output)} · Reported reasoning {count(props.tokens.reasoning)}</p></Show>
+    <Show when={hasTokens() || read() !== undefined || write() !== undefined}>
+      <p classList={{ "usage-message": props.tokenCoverage?.usageReportedRequests === 0 }}>Cache read {read() ?? "not reported"} · Cache write {write() ?? "not reported"}</p>
+    </Show>
     <Show when={props.cost}>{(cost) => <p>{costCoverage(cost())}</p>}</Show>
     <For each={measuredSpeedLines(props.speed)}>{(line) => <p>{line}</p>}</For>
   </details>

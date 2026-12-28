@@ -857,6 +857,19 @@ impl Engine {
             .and_then(|s| s.docs.read().ok().and_then(|d| d.get(key).cloned()))
     }
 
+    pub(super) fn with_metadata<T: Default>(
+        &self,
+        f: impl FnOnce(&HashMap<String, Meta>) -> T,
+    ) -> T {
+        let Some(store) = self.active() else {
+            return T::default();
+        };
+        let Ok(docs) = store.docs.read() else {
+            return T::default();
+        };
+        f(&docs)
+    }
+
     pub fn metas(&self) -> Vec<(String, Meta)> {
         self.active()
             .and_then(|s| {

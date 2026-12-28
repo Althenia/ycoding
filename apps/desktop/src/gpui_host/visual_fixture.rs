@@ -2072,7 +2072,6 @@ pub fn capture_frames(
                     .await;
             }
             if scene == Scene::ContextBreakdown {
-                use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
                 let pressed = window.update(cx, |_, window, cx| {
                     let meter = GEOMETRY.with(|geometry| {
                         geometry.borrow().as_ref()
@@ -2081,13 +2080,7 @@ pub fn capture_frames(
                     let Some([left, top, width, height]) = meter else {
                         return false;
                     };
-                    let position = gpui::point(px(left + width / 2.), px(top + height / 2.));
-                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
-                        button: MouseButton::Left, position, click_count: 1, ..Default::default()
-                    }), cx);
-                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
-                        button: MouseButton::Left, position, click_count: 1, ..Default::default()
-                    }), cx);
+                    click_at(window, cx, left + width / 2., top + height / 2.);
                     true
                 });
                 if !matches!(pressed, Ok(true)) {
@@ -2311,10 +2304,7 @@ pub fn capture_frames(
 
 /// Opt-in AppKit acceptance fixture for the production composer IDE toggle.
 pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
-    use gpui::{
-        KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent,
-        PlatformInput,
-    };
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
     const FOCUS_DRAFT: &str = "Draft 🧪 stays staged.";
     const FOCUS_SELECTION: (usize, usize) = (6, 2);
 
@@ -2464,26 +2454,7 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                                     "composer did not blur before the IDE click".into()
                                 ));
                             }
-                            let position =
-                                gpui::point(px(left + width / 2.), px(top + height / 2.));
-                            window.dispatch_event(
-                                PlatformInput::MouseDown(MouseDownEvent {
-                                    button: MouseButton::Left,
-                                    position,
-                                    click_count: 1,
-                                    ..Default::default()
-                                }),
-                                cx,
-                            );
-                            window.dispatch_event(
-                                PlatformInput::MouseUp(MouseUpEvent {
-                                    button: MouseButton::Left,
-                                    position,
-                                    click_count: 1,
-                                    ..Default::default()
-                                }),
-                                cx,
-                            );
+                            click_at(window, cx, left + width / 2., top + height / 2.);
                             phase = 1;
                             None
                         }
@@ -2844,8 +2815,6 @@ pub fn view_keys(viewport: Option<&str>) -> Result<(), String> {
 /// Opt-in AppKit journey: the Canvas shows `Needs you N` beside the prompt pager while gates are
 /// pending, and activating it focuses the first gate sheet.
 pub fn needs_you_journey(viewport: Option<&str>) -> Result<(), String> {
-    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
-
     fn finish(checked: Result<(), String>) -> ! {
         match checked {
             Ok(()) => {
@@ -2942,25 +2911,7 @@ pub fn needs_you_journey(viewport: Option<&str>) -> Result<(), String> {
                             return Some(Err("a gate was focused before the pill was used".into()));
                         }
                         let [left, top, width, height] = pill;
-                        let position = gpui::point(px(left + width / 2.), px(top + height / 2.));
-                        window.dispatch_event(
-                            PlatformInput::MouseDown(MouseDownEvent {
-                                button: MouseButton::Left,
-                                position,
-                                click_count: 1,
-                                ..Default::default()
-                            }),
-                            cx,
-                        );
-                        window.dispatch_event(
-                            PlatformInput::MouseUp(MouseUpEvent {
-                                button: MouseButton::Left,
-                                position,
-                                click_count: 1,
-                                ..Default::default()
-                            }),
-                            cx,
-                        );
+                        click_at(window, cx, left + width / 2., top + height / 2.);
                         clicked = true;
                         return None;
                     }
@@ -3029,8 +2980,6 @@ fn position_floating_sheet(desktop: &mut Desktop, window: &mut Window) -> Option
 /// Opt-in AppKit journey: a sheet that scrolls under the floating composer stays hit-testable
 /// above it and is blocked by the composer where they overlap.
 pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
-    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
-
     fn finish(checked: Result<(), String>) -> ! {
         match checked {
             Ok(()) => {
@@ -3044,28 +2993,6 @@ pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
                 std::process::exit(1)
             }
         }
-    }
-
-    fn click(window: &mut Window, cx: &mut App, x: f32, y: f32) {
-        let position = gpui::point(px(x), px(y));
-        window.dispatch_event(
-            PlatformInput::MouseDown(MouseDownEvent {
-                button: MouseButton::Left,
-                position,
-                click_count: 1,
-                ..Default::default()
-            }),
-            cx,
-        );
-        window.dispatch_event(
-            PlatformInput::MouseUp(MouseUpEvent {
-                button: MouseButton::Left,
-                position,
-                click_count: 1,
-                ..Default::default()
-            }),
-            cx,
-        );
     }
 
     let (width, height) = viewport
@@ -3160,10 +3087,10 @@ pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
                         + (sheet[0] + sheet[2]).min(composer[0] + composer[2]))
                         / 2.;
                     if phase == 0 {
-                        click(window, cx, x, composer[1] + 24.);
+                        click_at(window, cx, x, composer[1] + 24.);
                         phase = 1;
                     } else {
-                        click(window, cx, x, (sheet[1] + composer[1]) / 2.);
+                        click_at(window, cx, x, (sheet[1] + composer[1]) / 2.);
                         phase = 3;
                     }
                     None
@@ -3183,26 +3110,34 @@ pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
     outcome.replace(Ok(()))
 }
 
+fn defer_input<const N: usize>(window: &Window, cx: &mut App, events: [gpui::PlatformInput; N]) {
+    window.defer(cx, move |window, cx| {
+        for event in events {
+            window.dispatch_event(event, cx);
+        }
+    });
+}
+
 fn click_at(window: &mut Window, cx: &mut App, x: f32, y: f32) {
     use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
     let position = gpui::point(px(x), px(y));
-    window.dispatch_event(
-        PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position,
-            click_count: 1,
-            ..Default::default()
-        }),
+    defer_input(
+        window,
         cx,
-    );
-    window.dispatch_event(
-        PlatformInput::MouseUp(MouseUpEvent {
-            button: MouseButton::Left,
-            position,
-            click_count: 1,
-            ..Default::default()
-        }),
-        cx,
+        [
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+        ],
     );
 }
 
@@ -3482,18 +3417,21 @@ pub fn composer_paste(viewport: Option<&str>) -> Result<(), String> {
                     .into_iter()
                     .collect(),
                 );
-                window.dispatch_event(
-                    gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Entered { position, paths }),
+                defer_input(
+                    window,
                     cx,
-                );
-                window.dispatch_event(
-                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                        button: gpui::MouseButton::Left,
-                        position,
-                        click_count: 1,
-                        ..Default::default()
-                    }),
-                    cx,
+                    [
+                        gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Entered {
+                            position,
+                            paths,
+                        }),
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                            button: gpui::MouseButton::Left,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                    ],
                 );
                 phase += 1;
                 return None;
@@ -3964,13 +3902,14 @@ pub fn landing_slash_journey(viewport: Option<&str>) -> Result<(), String> {
                     }
                 }
                 1 => {
-                    window.dispatch_event(
-                        gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    defer_input(
+                        window,
+                        cx,
+                        [gpui::PlatformInput::Scroll(gpui::ScrollEvent {
                             position: gpui::point(px(x + w / 2.), px(y + h / 2.)),
                             delta: gpui::ScrollDelta::Lines(gpui::point(0., 2.)),
                             ..Default::default()
-                        }),
-                        cx,
+                        })],
                     );
                 }
                 _ => {
@@ -3995,7 +3934,25 @@ pub fn library_more_journey(viewport: Option<&str>) -> Result<(), String> {
         move |desktop, window, cx| {
             let click = |name: &str, window: &mut Window, cx: &mut App| {
                 let [x, y, width, height] = probe(name)?;
-                click_at(window, cx, x + width / 2., y + height / 2.);
+                let [_, top, _, visible] = probe("reading-track")?;
+                let (x, center) = (x + width / 2., y + height / 2.);
+                if y < top || y + height > top + visible {
+                    let middle = top + visible / 2.;
+                    defer_input(
+                        window,
+                        cx,
+                        [gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                            position: gpui::point(px(x), px(middle)),
+                            delta: gpui::ScrollDelta::Pixels(gpui::point(
+                                px(0.),
+                                px(middle - center),
+                            )),
+                            ..Default::default()
+                        })],
+                    );
+                    return None;
+                }
+                click_at(window, cx, x, center);
                 Some(())
             };
             match phase {
@@ -4007,11 +3964,11 @@ pub fn library_more_journey(viewport: Option<&str>) -> Result<(), String> {
                 }
                 1 => {
                     let (pin, search) = (probe("pin-mode")?, probe("search-sessions")?);
+                    click("pin-mode", window, cx)?;
                     println!(
                         "{}",
                         serde_json::json!({"pin-mode": pin, "search-sessions": search})
                     );
-                    click("pin-mode", window, cx)?;
                 }
                 2 => {
                     if !desktop.pin_mode {

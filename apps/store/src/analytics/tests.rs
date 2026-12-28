@@ -1051,7 +1051,7 @@ fn break_the_scan_after(written: impl FnOnce(&Path, u64) -> bool) {
     let prepared = derived.with_file_name("unscannable");
     *armed = None;
     let block = std::fs::rename(prepared, &locked)
-        .and_then(|()| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)));
+        .and_then(|()| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)));
     if let Err(error) = block {
         let _ = writeln!(std::io::stderr(), "WAL scan fault setup: {error}");
     }

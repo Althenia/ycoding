@@ -540,6 +540,9 @@ async fn aggregate_bulk_overflow_settles_only_the_overflowing_request_and_keeps_
             Some(v5::frame::Body::BulkPiece(piece)) => {
                 assert_eq!(piece.transfer_id, start.transfer_id);
                 assert_eq!(piece.offset as usize, bytes);
+                assert_eq!(piece.index as usize, bytes / 65_536);
+                assert_eq!(piece.data.len(), 65_536);
+                assert!(piece.data.iter().all(|byte| *byte == 255));
                 bytes += piece.data.len();
             }
             Some(v5::frame::Body::BulkEnd(end)) => {

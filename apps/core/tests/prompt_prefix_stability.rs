@@ -406,6 +406,64 @@ async fn responses_stored_continuation_sends_only_tool_result_delta() {
     coordinator.shutdown().await.unwrap();
 }
 
+#[compio::test]
+async fn stored_continuation_distinguishes_repeated_guidance_from_an_already_sent_note() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls.clone());
+    let (endpoint, requests, server) =
+        server(vec![RESPONSES_TOOL, RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_mode(
+        &store,
+        &endpoint,
+        tools,
+        agent::empty("build".into()),
+        vec![],
+        false,
+    )));
+    admit_input(&service, "a", "Verify the first value", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    admit_input(&service, "b", "Verify the next value", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let first = to_serde(&requests.try_recv().unwrap());
+    let tool = to_serde(&requests.try_recv().unwrap());
+    let next = to_serde(&requests.try_recv().unwrap());
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(first["input"].to_string().matches(REQUEST_NOTE).count(), 1);
+    assert_eq!(tool["previous_response_id"], "resp_tool");
+    let delta = tool["input"].as_array().unwrap();
+    assert_eq!(
+        delta.len(),
+        1,
+        "old guidance and call are already represented: {delta:?}"
+    );
+    assert_eq!(delta[0]["type"], "function_call_output");
+    assert_eq!(delta[0]["call_id"], "call_recovery");
+    let input = next["input"].as_array().unwrap();
+    if let Some(previous) = next.get("previous_response_id") {
+        assert_eq!(previous, "resp_text");
+        assert_eq!(input.len(), 2);
+        assert_eq!(responses_item_text(&input[0]), "Verify the next value");
+        assert!(responses_item_text(&input[1]).contains(REQUEST_NOTE));
+    } else {
+        assert!(input.starts_with(first["input"].as_array().unwrap()));
+        assert_eq!(next["input"].to_string().matches(REQUEST_NOTE).count(), 2);
+        assert_eq!(
+            next["input"]
+                .to_string()
+                .matches("function_call_output")
+                .count(),
+            1
+        );
+        assert!(responses_item_text(input.last().unwrap()).contains(REQUEST_NOTE));
+    }
+}
+
 fn initial_context(store: &ycoding_store::Store) {
     initial_context_for(store, "ses_one");
 }
@@ -488,10 +546,6 @@ fn check_prefix(
     let Some(JsonValue::Array(after)) = next.get(&"input".into()) else {
         return Err(format!("{transition}: next request missing input array"));
     };
-    let before = match before.split_last() {
-        Some((tail, prefix)) if is_recovery_instruction(&stringify_json(tail)) => prefix,
-        _ => before.as_slice(),
-    };
     if after.len() < before.len() {
         return Err(format!(
             "{transition}: input shrank from {} to {}",
@@ -553,6 +607,110 @@ fn assert_order(input: &[serde_json::Value], expected_markers_in_order: &[&str],
     if let Err(error) = check_order(input, expected_markers_in_order, context) {
         panic!("{error}");
     }
+}
+
+#[compio::test]
+async fn standalone_recovery_and_a_followup_preserve_the_sent_input_and_profile() {
+    use ycoding_core::{resources::config, session::standalone};
+    use ycoding_store::session::{Document, SessionTable};
+    let store = support::store();
+    initial_context(&store);
+    let fixture = tool_fixture::ToolFixture::new();
+    let roots = config::Roots::development(&fixture.root).unwrap();
+    let snapshot = config::standalone::Snapshot::read(&roots).unwrap();
+    let (endpoint, requests, server) =
+        server(vec![RESPONSES_EMPTY, RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(include_str!(
+                "fixtures/model-catalog/models-dev-reasoning.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai","settings":{{"baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let mut services = fixture_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        registry(),
+        Arc::new(WallClock),
+        vec![],
+    );
+    services.configuration = Some(stateless_config_with(
+        r#"{"efficiency":{"openai_responses_state":"stateless"}}"#,
+    ));
+    let service = services.store.clone();
+    services
+        .credentials
+        .create(
+            "standalone-test".into(),
+            "openai".into(),
+            Some("Test".into()),
+            ycoding_store::resources::Secret::new(
+                parse_json(r#"{"type":"key","key":"synthetic-standalone"}"#).unwrap(),
+            )
+            .unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    let binding = services
+        .credentials
+        .bind("openai".into(), "openai".into(), "Test".into())
+        .unwrap()
+        .domain()
+        .unwrap();
+    let model = ycoding_schema::model::Ref::decode(
+        &parse_json(r#"{"providerID":"openai","id":"gpt-reasoning","profile":"Test"}"#).unwrap(),
+    )
+    .unwrap();
+    store
+        .submit(move |tx| {
+            let mut row = support::record("ses_one");
+            row.scope = "standalone".into();
+            row.model = Some(Document::from_domain(&model)?);
+            row.profile_binding = Some(Document::from_domain(&binding)?);
+            SessionTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let id = session::Id::new("ses_one").unwrap();
+    let state = Arc::new(standalone::State::new(
+        snapshot,
+        service.get(&id).unwrap().unwrap().location,
+        service.clone(),
+        services.models.clone(),
+        services.credentials.clone(),
+    ));
+    let coordinator = Coordinator::new(Arc::new(Local::standalone(services, state)));
+    admit(&service).await;
+    coordinator.run(&id).await.unwrap();
+    admit_input(&service, "next", "Continue the original answer", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let first = requests.try_recv().unwrap();
+    let recovery = requests.try_recv().unwrap();
+    let later = requests.try_recv().unwrap();
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    fixture.cleanup();
+    assert_prefix(&first, &recovery, "standalone unanswered");
+    assert_prefix(&recovery, &later, "standalone after recovery");
+    for wire in [&first, &recovery, &later] {
+        assert_eq!(
+            to_serde(wire)["_testAuthorization"],
+            "Bearer synthetic-standalone"
+        );
+    }
+    assert_eq!(
+        to_serde(&later)["input"]
+            .to_string()
+            .matches("previous response was empty")
+            .count(),
+        1
+    );
 }
 
 #[compio::test]
@@ -628,7 +786,7 @@ async fn correcting_an_invalid_json_draft_preserves_the_prefix_without_replaying
             .into_boxed_str(),
     );
     let fixed = Box::leak(RESPONSES_TEXT.replace("Answer", "[80]").into_boxed_str());
-    let (endpoint, requests, server) = server(vec![first, fixed]).await;
+    let (endpoint, requests, server) = server(vec![first, fixed, RESPONSES_TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
         &store, &endpoint, tools,
     )));
@@ -643,6 +801,21 @@ async fn correcting_an_invalid_json_draft_preserves_the_prefix_without_replaying
     assert!(!text.contains("UNSETTLED_DRAFT"));
     assert!(text.contains("not valid JSON"));
     assert!(text.contains(r#""tool_choice":"none""#));
+    admit_input(&service, "next", "Continue with prose", "steer").await;
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let later = requests.try_recv().unwrap();
+    assert_prefix(&after, &later, "after answer correction");
+    let later = to_serde(&later);
+    assert_order(
+        later["input"].as_array().unwrap(),
+        &["not valid JSON", "[80]", "Continue with prose"],
+        "next turn",
+    );
+    assert!(!later.to_string().contains("UNSETTLED_DRAFT"));
+    assert!(later.get("tool_choice").is_none());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(requests.try_recv().is_err());
     server.await.unwrap();
@@ -657,10 +830,17 @@ async fn responses_tool_round_and_empty_recovery_keep_prefix() {
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tools, _registration) = responses_registry(calls.clone());
-    let (endpoint, requests, server) =
-        server(vec![RESPONSES_TOOL, RESPONSES_EMPTY, RESPONSES_TEXT]).await;
+    let (endpoint, requests, server) = server(vec![
+        RESPONSES_TOOL,
+        RESPONSES_EMPTY,
+        RESPONSES_TEXT,
+        RESPONSES_TEXT,
+    ])
+    .await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
-        &store, &endpoint, tools,
+        &store,
+        &endpoint,
+        tools.clone(),
     )));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
@@ -671,6 +851,32 @@ async fn responses_tool_round_and_empty_recovery_keep_prefix() {
     let third = requests.recv().await.unwrap();
     assert_prefix(&first, &second, "tool result");
     assert_prefix(&second, &third, "empty recovery");
+    coordinator.shutdown().await.unwrap();
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store, &endpoint, tools,
+    )));
+    admit_input(&service, "reopened", "Continue after reopening", "steer").await;
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let next = requests.try_recv().unwrap();
+    assert_prefix(&third, &next, "reopened after recovery with settled tool");
+    let next = to_serde(&next);
+    assert_eq!(
+        next["input"]
+            .to_string()
+            .matches("previous response was empty")
+            .count(),
+        1
+    );
+    assert_eq!(
+        next["input"]
+            .to_string()
+            .matches("function_call_output")
+            .count(),
+        1
+    );
     let first: serde_json::Value =
         serde_json::from_str(&ycoding_schema::stringify_json(&first)).unwrap();
     let second: serde_json::Value =
@@ -2536,10 +2742,6 @@ fn check_anthropic_prefix(
     let before = first["messages"]
         .as_array()
         .ok_or_else(|| "anthropic first missing messages".to_owned())?;
-    let before = match before.split_last() {
-        Some((tail, prefix)) if is_recovery_instruction(&tail.to_string()) => prefix,
-        _ => before.as_slice(),
-    };
     let after = next["messages"]
         .as_array()
         .ok_or_else(|| "anthropic next missing messages".to_owned())?;
@@ -3491,8 +3693,8 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
                 .to_string()
                 .contains("malformed or unparsable")
         );
-        assert!(!is_recovery_instruction(&third_wire));
-        let second_len = second_input.len() - 1;
+        assert_eq!(third_wire.matches("malformed or unparsable").count(), 1);
+        let second_len = second_input.len();
         let third_input = third_json["input"].as_array().unwrap();
         if !third_input
             .get(second_len)
@@ -4677,13 +4879,14 @@ async fn gpt56_public_responses_multi_feature_gauntlet_preserves_exact_prefix_or
     assert_eq!(r4["tools"], r3["tools"]);
 
     let i5 = r5["input"].as_array().unwrap();
-    assert_eq!(i5.len(), 17, "step 5 input: {i5:#?}");
+    assert_eq!(i5.len(), 18, "step 5 input: {i5:#?}");
     assert!(r5.get("tool_choice").is_none());
-    assert_eq!(i5[15]["role"], "assistant");
-    assert_eq!(responses_item_text(&i5[15]), "Recovered answer");
-    assert_eq!(i5[16]["role"], "user");
-    assert_eq!(responses_item_text(&i5[16]), "Final question");
-    assert!(has_responses_breakpoint(&i5[16]));
+    assert_eq!(i5[15], i4[15]);
+    assert_eq!(i5[16]["role"], "assistant");
+    assert_eq!(responses_item_text(&i5[16]), "Recovered answer");
+    assert_eq!(i5[17]["role"], "user");
+    assert_eq!(responses_item_text(&i5[17]), "Final question");
+    assert!(has_responses_breakpoint(&i5[17]));
 }
 
 #[compio::test]
@@ -5766,6 +5969,9 @@ async fn tool_failure_recall(read: &str) {
         seen.iter().map(delivered).collect::<Vec<_>>(),
         [0, expected, expected, expected]
     );
+    let work = memory.retrieval_work(Scope::Repository);
+    assert_eq!(work.scans, expected as u64);
+    assert_eq!(work.parsed, expected as u64);
     for pair in seen.windows(2) {
         assert_prefix(&pair[0], &pair[1], "tool failure recall");
     }

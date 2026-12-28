@@ -50,8 +50,8 @@ pub fn convert(
                 let mut message = llm::Message::new(llm::Role::User, content); message.id = id; message.metadata = user.metadata.as_ref().map(|metadata| JsonValue::Object(metadata.clone())); vec![message]
             }
             session_message::Info::Synthetic(synthetic) => { let mut message = llm::Message::context(synthetic.text.clone()); message.id = id; vec![message] }
-            session_message::Info::System(system) => vec![llm::Message::system(system.text.clone())],
-            session_message::Info::AgentSelected(agent) => vec![llm::Message::system(join(&["The active agent is now ".into(), agent.agent.clone(), ". This agent's current instructions and permissions apply. Previous agents' instructions no longer apply unless repeated in the current context.".into()], ""))],
+            session_message::Info::System(system) => { let mut message = llm::Message::system(system.text.clone()); message.id = id; vec![message] },
+            session_message::Info::AgentSelected(agent) => { let mut message = llm::Message::system(join(&["The active agent is now ".into(), agent.agent.clone(), ". This agent's current instructions and permissions apply. Previous agents' instructions no longer apply unless repeated in the current context.".into()], "")); message.id = id; vec![message] },
             session_message::Info::ModelSelected(_) => Vec::new(),
             session_message::Info::Assistant(assistant) => {
                 let has_tool = assistant
@@ -244,6 +244,43 @@ pub fn meaningful(text: &LosslessString) -> bool {
 mod tests {
     use super::{Replay, convert};
     use ycoding_schema::{DomainDecode, parse_json, session_message};
+
+    #[test]
+    fn sent_guidance_precedes_later_system_and_agent_updates() {
+        let workspace =
+            crate::resources::downstream::IsolatedWorkspace::new("ycoding-guidance-").unwrap();
+        let storage =
+            crate::resources::attachment_store::Store::new(workspace.path().to_owned()).unwrap();
+        let replay = Replay {
+            model: ycoding_schema::model::Ref::decode(
+                &parse_json(r#"{"providerID":"openai","id":"test"}"#).unwrap(),
+            )
+            .unwrap(),
+            metadata_key: "openai".into(),
+            accounts: Default::default(),
+            states: Default::default(),
+            cache_shared_context: false,
+        };
+        for update in [
+            r#"{"type":"system","id":"msg_update","text":"new state","time":{"created":3}}"#,
+            r#"{"type":"agent-switched","id":"msg_update","agent":"review","time":{"created":3}}"#,
+        ] {
+            let history = [
+                r#"{"type":"user","id":"msg_prompt","text":"Why?","time":{"created":1}}"#,
+                update,
+            ]
+            .map(|raw| session_message::Info::decode(&parse_json(raw).unwrap()).unwrap());
+            let sequence = [("msg_prompt".into(), 1), ("msg_update".into(), 3)]
+                .into_iter()
+                .collect();
+            let messages = convert(&history, &storage, &replay, None);
+            assert_eq!(
+                super::super::guidance::position(&messages, 1, &sequence, |_| None),
+                1,
+                "{update}"
+            );
+        }
+    }
 
     #[test]
     fn antigravity_media_managed_files_are_native_only_for_the_acp_route() {

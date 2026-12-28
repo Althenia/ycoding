@@ -880,8 +880,9 @@ test("performance trends render each daily series with exact values in a table a
     const page = await browser!.openPage()
     try {
       await page.setViewport(width, 900)
-      await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html`)
+      await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?cache-coverage`)
       await wait(page, `document.querySelectorAll('.usage-trends [data-chart]').length === 7`)
+      await openMore(page)
       expect(await page.evaluate(`[...document.querySelectorAll('.usage-trends [data-chart]')].map(item => item.dataset.chart)`)).toEqual(["requests", "tokens", "ttft", "latency", "errors", "throughput", "concurrency"])
       expect(await page.evaluate(`document.querySelectorAll('[data-chart="tokens"] .usage-series__legend li').length`)).toBe(5)
       expect(await page.evaluate(`document.querySelectorAll('[data-chart="errors"] rect[data-series="errorRate"]').length`)).toBe(30)
@@ -889,6 +890,14 @@ test("performance trends render each daily series with exact values in a table a
       await page.evaluate(`document.querySelector('[data-chart="ttft"] .usage-series__head button').click()`)
       expect(await page.evaluate(`document.querySelectorAll('[data-chart="ttft"] tbody tr').length`)).toBe(30)
       expect(await page.evaluate(`document.querySelector('[data-chart="ttft"] tbody tr:nth-child(5) td')?.textContent ?? 'missing'`)).toBe("")
+      await page.evaluate(`document.querySelector('[data-chart="tokens"] .usage-series__head button').focus()`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await wait(page, `document.querySelectorAll('[data-chart="tokens"] tbody tr').length === 30`)
+      expect(await page.evaluate(`[...document.querySelectorAll('[data-chart="tokens"] tbody tr')].slice(0, 4).map(row => [...row.querySelectorAll('td')].slice(-2).map(cell => cell.textContent))`)).toEqual([
+        ["", ""], ["0", "≥320"], ["≥5,600", "0"], ["5,600", "320"],
+      ])
+      expect(await page.evaluate(`document.activeElement === document.querySelector('[data-chart="tokens"] .usage-series__head button')`)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('[data-chart="tokens"] p').textContent`)).toContain("lower bounds")
       expect(await page.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
       expect(await page.evaluate(`[...document.querySelectorAll('.usage-trends .usage-series')].every(item => item.getBoundingClientRect().right <= document.querySelector('.usage-trends').getBoundingClientRect().right + 1)`)).toBe(true)
     } finally { await page.close() }

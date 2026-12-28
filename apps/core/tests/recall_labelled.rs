@@ -428,3 +428,116 @@ mod comparison {
         );
     }
 }
+
+#[compio::test]
+async fn ambiguous_followups_use_the_current_task_only_and_keep_the_wire_prefix() {
+    let corpus = serde_json::json!([
+        {"id":"notes/delete","type":"Decision","title":"Session delete","description":"ยังลบ session ไม่ได้","tags":["tombstone"],"body":"Removal records a tombstone."},
+        {"id":"notes/web","type":"Decision","title":"Web rendering","description":"A canvas flickers","tags":["canvas"],"body":"Schedule one frame."}
+    ]);
+    let fixture = fixture(corpus.as_array().unwrap()).await;
+    for (turns, expected) in [
+        (
+            vec!["Fix session delete", "still comes back after reconnect"],
+            Some("notes/delete"),
+        ),
+        (vec!["ยังลบ session ไม่ได้", "ทำต่อ"], Some("notes/delete")),
+        (vec!["ทำต่อ"], None),
+        (
+            vec!["Fix session delete", "Web rendering", "continue"],
+            Some("notes/web"),
+        ),
+        (vec!["Fix session delete", "not session delete"], None),
+        (
+            vec![
+                "Fix session delete",
+                "instead, write about baking",
+                "continue",
+            ],
+            None,
+        ),
+        (vec!["Fix session delete", "notes/web"], Some("notes/web")),
+    ] {
+        let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+        request.tools.push(llm::ToolDefinition {
+            name: "memory".into(),
+            description: "Repository knowledge".into(),
+            input_schema: parse_json(r#"{"type":"object"}"#).unwrap(),
+            output_schema: None,
+            cache: None,
+            metadata: None,
+            native: None,
+        });
+        let mut history = Vec::new();
+        for (i, token) in turns.iter().enumerate() {
+            let message = serde_json::json!({"type":"user","id":format!("msg_{i}"),"time":{"created":1,"consumed":2},"text":token});
+            history.push(
+                session_message::Info::decode(&parse_json(&message.to_string()).unwrap()).unwrap(),
+            );
+            request.messages.push(llm::Message::user(*token));
+        }
+        let wire = |request: &llm::Request| {
+            serde_json::from_str::<serde_json::Value>(&ycoding_schema::stringify_json(
+                &ycoding_ai::openai_chat::lower(request).unwrap(),
+            ))
+            .unwrap()
+        };
+        let prefix = wire(&request);
+        let appended = fixture
+            .recall
+            .append(
+                &fixture.session,
+                &"test".into(),
+                &history,
+                &mut request,
+                ycoding_core::session::recall::Window {
+                    input_limit: 4096,
+                    automatic_budget: 768,
+                },
+                &[],
+            )
+            .await;
+        let mut continuation = llm::Request::new(Route::openai_chat().model("fixture"));
+        continuation.tools = request.tools.clone();
+        continuation
+            .messages
+            .extend(turns.iter().map(|turn| llm::Message::user(*turn)));
+        let again = fixture
+            .recall
+            .append_again(
+                &fixture.session,
+                &"test".into(),
+                &mut continuation,
+                ycoding_core::session::recall::Again {
+                    text: turns.last().unwrap().to_string(),
+                    history: &history,
+                    window: ycoding_core::session::recall::Window {
+                        input_limit: 4096,
+                        automatic_budget: 768,
+                    },
+                    delivered: &[],
+                    searched: &Default::default(),
+                },
+            )
+            .await;
+        assert_eq!(again.injected, expected.is_some());
+        assert_eq!(wire(&continuation), wire(&request));
+        let after = wire(&request);
+        let sent = after["messages"].as_array().unwrap();
+        assert!(sent.starts_with(prefix["messages"].as_array().unwrap()));
+        assert_eq!(prefix["tools"], after["tools"]);
+        let ids = appended
+            .items
+            .iter()
+            .filter(|item| item.stage == ycoding_schema::recall::Stage::Injected)
+            .map(|item| item.id.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected.into_iter().collect::<Vec<_>>(), "{turns:?}");
+        assert_eq!(appended.injected, expected.is_some());
+        if let Some(id) = expected {
+            assert!(sent.last().unwrap().to_string().contains(id));
+        } else {
+            assert_eq!(after, prefix);
+        }
+    }
+}

@@ -102,10 +102,20 @@ describe("screen index model", () => {
     expect([...readReviewedScreens(storage, keyB)]).toEqual([])
     expect([...readReviewedScreens(storage, keyC)]).toEqual([])
 
-    storage.setItem(keyB, "not-json")
+    storage.setItem(keyB!, "not-json")
     expect([...readReviewedScreens(storage, keyB)]).toEqual([])
-    storage.setItem(keyC, JSON.stringify([0, 2, 99, 135, 136, "3", 2.5]))
+    storage.setItem(keyC!, JSON.stringify([0, 2, 99, 135, 136, "3", 2.5]))
     expect([...readReviewedScreens(storage, keyC)].sort((a, b) => a - b)).toEqual([2, 99, 135])
+  })
+
+  test("checks never cross incomplete or ambiguous account and device scopes", () => {
+    const storage = memoryStorage()
+    expect(screenReviewKey("a:b", "c")).not.toBe(screenReviewKey("a", "b:c"))
+    for (const key of [screenReviewKey(), screenReviewKey("a"), screenReviewKey(undefined, "c"), screenReviewKey(" ", "c")]) {
+      expect(writeReviewedScreens(storage, key, new Set([23]))).toBe(false)
+      expect([...readReviewedScreens(storage, key)]).toEqual([])
+    }
+    expect(storage.map.size).toBe(0)
   })
 
   test("steps with wraparound across 135 and chooses Start review, Continue or Recheck all", () => {
@@ -291,6 +301,7 @@ describe("screen index components", () => {
       <ScreenIndexDialog
         open={true}
         reviewAt={2}
+        onGuide={() => {}}
         reviewed={new Set([1, 2])}
         onJump={() => {}}
         onToggleCheck={() => {}}
@@ -306,6 +317,7 @@ describe("screen index components", () => {
     expect(partial.match(/class="screen-link(?: here)?"/g)?.length).toBe(135)
     expect(partial).toContain("screen-link here")
     expect(partial).toContain("Continue")
+    expect(partial).toContain("Guided tour")
     expect(partial).toContain('data-screen="18"')
     expect(partial).toContain('data-screen="96"')
     expect(partial).toContain('data-screen="100"')
@@ -320,6 +332,7 @@ describe("screen index components", () => {
       <ScreenIndexDialog
         open={true}
         reviewAt={135}
+        onGuide={() => {}}
         reviewed={new Set(Array.from({ length: 135 }, (_, index) => index + 1))}
         onJump={() => {}}
         onToggleCheck={() => {}}

@@ -18,6 +18,28 @@ macro_rules! workloads {
 }
 
 workloads!(
+    Work,
+    CollectionScan = 1 => "collection_scan",
+    ConceptParsed = 2 => "concept_parsed",
+    DocumentProjected = 3 => "document_projected",
+    CacheHit = 4 => "cache_hit",
+    EventBatch = 5 => "event_batch",
+    ReferenceRejected = 6 => "reference_rejected",
+    Skipped = 7 => "skipped",
+    Mention = 8 => "mention",
+    Validation = 9 => "validation",
+    QueueDepth = 10 => "embedding_queue_depth",
+    Cancelled = 11 => "cancelled",
+    Correction = 12 => "correction",
+);
+impl Work {
+    pub fn record(self, n: u64) {
+        if n > 0 {
+            record_workload(Metric::RecallWork, n, Outcome::Ok, self as u16, 0);
+        }
+    }
+}
+workloads!(
     Opportunity,
     Ineligible = 1 => "ineligible",
     OutOfBudget = 2 => "out_of_budget",
@@ -65,6 +87,7 @@ impl Context {
 
 pub fn workload_label(metric: Metric, workload: u16) -> Option<&'static str> {
     match metric {
+        Metric::RecallWork => Work::label(workload),
         Metric::RecallOpportunity => Opportunity::label(workload),
         Metric::RecallContextTokens => Context::label(workload),
         _ => None,
@@ -85,6 +108,15 @@ mod tests {
             workload_label(Metric::RecallContextTokens, Context::Replay as u16),
             Some("replay")
         );
+        assert_eq!(
+            workload_label(Metric::RecallWork, 1),
+            Some("collection_scan")
+        );
+        assert_eq!(
+            workload_label(Metric::RecallWork, 6),
+            Some("reference_rejected")
+        );
+        assert_eq!(workload_label(Metric::RecallWork, u16::MAX), None);
         assert_eq!(workload_label(Metric::RecallMicros, 1), None);
         assert_eq!(workload_label(Metric::RecallContextTokens, 0), None);
         assert_eq!(workload_label(Metric::RecallOpportunity, u16::MAX), None);

@@ -1,6 +1,128 @@
 use ycoding_ai::llm;
 use ycoding_schema::{DomainDecode, JsonValue, ObjectEncoder, model, token_usage};
 
+pub(crate) fn valid_counter(value: Option<f64>) -> bool {
+    value.is_some_and(|value| value.is_finite() && value >= 0.0)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AttemptUsage {
+    pub(crate) counts: [f64; 5],
+    pub(crate) cost: Option<f64>,
+    cost_complete: bool,
+    pub(crate) usage_reported: bool,
+    pub(crate) read_reported: bool,
+    pub(crate) write_reported: bool,
+}
+impl Default for AttemptUsage {
+    fn default() -> Self {
+        Self {
+            counts: [0.0; 5],
+            cost: None,
+            cost_complete: true,
+            usage_reported: true,
+            read_reported: true,
+            write_reported: true,
+        }
+    }
+}
+impl AttemptUsage {
+    pub(crate) fn missing() -> Self {
+        Self {
+            cost_complete: false,
+            usage_reported: false,
+            read_reported: false,
+            write_reported: false,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn reported(
+        report: &llm::Usage,
+        costs: &[ycoding_schema::model::Cost],
+        route_id: &str,
+        context_used: Option<f64>,
+    ) -> Self {
+        let tokens = tokens(Some(report));
+        let normalized = ycoding_schema::token_usage::Info::decode(&tokens)
+            .expect("normalized usage encodes tokens");
+        let counts = [
+            normalized.input.get(),
+            normalized.output.get(),
+            normalized.reasoning.get(),
+            normalized.cache.read.get(),
+            normalized.cache.write.get(),
+        ];
+        let cost = estimated_cost_from_llm(costs, report, &tokens, route_id, context_used);
+        let has_tokens = counts.iter().any(|&count| count > 0.0);
+        let usage_reported = complete(report, route_id);
+        Self {
+            counts,
+            cost,
+            cost_complete: usage_reported && (cost.is_some() || !has_tokens),
+            usage_reported,
+            read_reported: valid_counter(report.cache_read_input_tokens),
+            write_reported: valid_counter(report.cache_write_input_tokens),
+        }
+    }
+    pub(crate) fn add(self, next: Self) -> Self {
+        let cost_complete = self.cost_complete && next.cost_complete;
+        Self {
+            counts: std::array::from_fn(|index| self.counts[index] + next.counts[index]),
+            cost: if !cost_complete {
+                None
+            } else {
+                match (self.cost, next.cost) {
+                    (Some(left), Some(right)) => Some(left + right),
+                    (left, right) => left.or(right),
+                }
+            },
+            cost_complete,
+            usage_reported: self.usage_reported && next.usage_reported,
+            read_reported: self.read_reported && next.read_reported,
+            write_reported: self.write_reported && next.write_reported,
+        }
+    }
+    pub(crate) fn observe(
+        &mut self,
+        finish: &llm::Finish,
+        costs: &[model::Cost],
+        request: &llm::Request,
+        now: i64,
+    ) {
+        let attempt = finish.usage.as_ref().map_or_else(Self::missing, |report| {
+            Self::reported(
+                report,
+                &served_costs(costs, request, Some(finish), now),
+                &request.model.route.id,
+                None,
+            )
+        });
+        *self = self.add(attempt);
+    }
+    pub(crate) fn tokens(self) -> JsonValue {
+        let [input, output, reasoning, read, write] = self.counts;
+        ObjectEncoder::new()
+            .field("input", &input)
+            .field("output", &output)
+            .field("reasoning", &reasoning)
+            .field(
+                "cache",
+                &ObjectEncoder::new()
+                    .field("read", &read)
+                    .field("write", &write)
+                    .finish(),
+            )
+            .finish()
+    }
+    pub(crate) fn fields(self, encoder: ObjectEncoder) -> ObjectEncoder {
+        encoder
+            .field("cost", &self.cost.unwrap_or_default())
+            .optional("costReported", &self.cost.is_none().then_some(false))
+            .field("tokens", &self.tokens())
+    }
+}
+
 pub fn tokens(usage: Option<&llm::Usage>) -> JsonValue {
     ObjectEncoder::new()
         .field(
@@ -165,8 +287,14 @@ pub(crate) fn reported(usage: Option<&llm::Usage>) -> bool {
     usage.is_some_and(|usage| {
         [usage.non_cached_input_tokens, usage.output_tokens]
             .into_iter()
-            .all(|value| value.is_some_and(|value| value.is_finite() && value >= 0.0))
+            .all(valid_counter)
     })
+}
+
+fn complete(report: &llm::Usage, route_id: &str) -> bool {
+    reported(Some(report))
+        && (!matches!(route_id, "openai-chat" | "openai-compatible-chat")
+            || valid_counter(report.input_tokens))
 }
 
 pub fn estimated_cost_from_llm(
@@ -176,7 +304,7 @@ pub fn estimated_cost_from_llm(
     route_id: &str,
     context_used: Option<f64>,
 ) -> Option<f64> {
-    if costs.is_empty() || !reported(Some(report)) {
+    if costs.is_empty() || !complete(report, route_id) {
         return None;
     }
     let tier_context = if super::cache_diagnostics::subscription_context(route_id) {

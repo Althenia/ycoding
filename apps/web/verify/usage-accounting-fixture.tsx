@@ -21,6 +21,7 @@ render(() => <main class="container">
   <UsageFilterControls value={filters()} providers={[{ id: "openai", label: "OpenAI" }]} onChange={setFilters} />
   <p role="status">Selected range: {filters().range}</p>
   <UsageStatisticsDetails tokens={{ input: 1000, output: 200, reasoning: 300, cache: { read: 400, write: 50 } }} cost={cost}
+    tokenCoverage={{ logical: 3, usageReportedRequests: 3, cacheReadReported: true, cacheWriteReported: true }}
     speed={{ generationSamples: 4, generationP50TokensPerSecond: 20, generationP90TokensPerSecond: 50, providerTimedSamples: 1, observedSamples: 3, outputTokensPerSecond: 32, samples: 2 }} />
   <h2>Session allowance</h2>
   <QuotaForecastStatus asOf={600_000} forecast={estimated} />

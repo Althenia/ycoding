@@ -269,23 +269,83 @@ impl Tool for Memory {
                 }
                 "write" => {
                     let expected = optional_text(input, "expectedDigest")?;
-                    self.service
-                        .write_managed(
-                            scope,
-                            &text(input, "id")?,
-                            &text(input, "content")?,
-                            expected.as_deref(),
-                            optional_bool(input, "allowHumanActor")?.unwrap_or(false),
-                        )
-                        .await
-                        .map(|written| {
-                            if written.duplicate_of.is_none()
-                                && (written.created || Some(&written.digest) != expected.as_ref())
-                            {
-                                changed = Some(format!("write:{}:{}", written.id, written.digest));
-                            }
-                            write_output(written)
-                        })
+                    let submission = memory::boundary::Submission {
+                        id: text(input, "id")?,
+                        content: text(input, "content")?,
+                        expected: expected.clone(),
+                        human: optional_bool(input, "allowHumanActor")?.unwrap_or(false),
+                    };
+                    if context.cancellation.is_cancelled() || !context.is_current().await {
+                        crate::observability::retrieval::Work::Cancelled.record(1);
+                        return Err(Failure::Cancelled);
+                    }
+                    let authority = self.policy.permissions.clone();
+                    let owner = context.clone();
+                    let sessions = self.sessions.clone();
+                    let approved = status.clone();
+                    let pending = Arc::new(());
+                    let live = Arc::downgrade(&pending);
+                    let allowed = move |source: &Path| {
+                        if live.upgrade().is_none() || owner.cancellation.is_cancelled() {
+                            return false;
+                        }
+                        if let Some(store) = &sessions
+                            && !store.get(&owner.session_id).is_ok_and(|session| {
+                                session.is_some_and(|session| {
+                                    session
+                                        .agent
+                                        .as_ref()
+                                        .is_none_or(|agent| agent == &owner.agent)
+                                        && session.time.removed.is_none()
+                                        && session.time.archived.is_none()
+                                        && session
+                                            .location
+                                            .directory
+                                            .as_lossless()
+                                            .as_str()
+                                            .is_some_and(|dir| {
+                                                std::fs::canonicalize(dir).is_ok_and(|current| {
+                                                    current == approved.directory
+                                                })
+                                            })
+                                })
+                            })
+                        {
+                            return false;
+                        }
+                        let permitted = |action: &str, target: &Path| {
+                            matches!(
+                                authority.evaluate_effective(
+                                    &owner.session_id,
+                                    Some(&owner.agent),
+                                    &action.into(),
+                                    &path(target)
+                                ),
+                                Ok(crate::tools::policy::Effect::Allow)
+                            )
+                        };
+                        ["memory", "memory_read", "memory_write"]
+                            .into_iter()
+                            .all(|action| permitted(action, &approved.root))
+                            && source
+                                .strip_prefix(&approved.directory)
+                                .is_ok_and(|relative| permitted("read", relative))
+                            && permitted("read", source)
+                    };
+                    let result = self
+                        .service
+                        .submit_managed(status.clone(), submission, allowed, context.is_current())
+                        .await;
+                    drop(pending);
+                    result.map(|written| {
+                        if written.duplicate_of.is_none()
+                            && (written.created
+                                || expected.as_ref().is_some_and(|old| old != &written.digest))
+                        {
+                            changed = Some(format!("write:{}:{}", written.id, written.digest));
+                        }
+                        write_output(written)
+                    })
                 }
                 "supersede" => self
                     .service
@@ -357,7 +417,7 @@ impl Tool for Memory {
                 _ => return Err(Failure::message("Unknown memory action.")),
             };
             drop(reservation);
-            let value = result.map_err(memory_failure)?;
+            let mut value = result.map_err(memory_failure)?;
             let changed = changed.or_else(|| {
                 matches!(
                     action.as_str(),
@@ -373,8 +433,8 @@ impl Tool for Memory {
                     )
                 })
             });
-            if let (Some(identity), Some(sessions)) = (changed, &self.sessions) {
-                sessions
+            if let (Some(identity), Some(sessions)) = (changed, &self.sessions)
+                && sessions
                     .mark_cue(
                         context.session_id.as_lossless().clone(),
                         "memory.changed",
@@ -382,11 +442,14 @@ impl Tool for Memory {
                         self.service.now().timestamp_millis(),
                     )
                     .await
-                    .map_err(|error| {
-                        Failure::message(format!(
-                            "Memory changed but the recall cue could not be recorded: {error}"
-                        ))
-                    })?;
+                    .is_err()
+                && let JsonValue::Object(fields) = &mut value
+                && let Some(JsonValue::Array(warnings)) = fields.get_mut(&"warnings".into())
+            {
+                warnings.push(object_value([
+                    ("id".into(), json_string("memory")),
+                    ("code".into(), json_string("recall-cue-unavailable")),
+                ]));
             }
             output(value)
         })

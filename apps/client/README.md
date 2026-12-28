@@ -6,6 +6,10 @@
 
 Freeze an `atelier::Evidence` from an unambiguous Session message and event when attaching it. Retain its exact source locally. On explicit Send, pass the draft, attachments and fresh resident records to `atelier::evidence_prompt`. `None` means keep the draft and ask the reader to remove or reselect invalid context. `Some` is ordinary prompt text, not an admission. See [Connected Context](../../specs/session.md#connected-context).
 
+## Usage reports
+
+`usage::cache_hit` formats a native report’s aggregate hit rate from the read tokens and their matching `cacheReportedInput`, never the context window. Missing or inconsistent measurements read `not reported`; partial read, response or input coverage qualifies the percentage with `· incomplete`. See [provider-request usage](../../specs/provider-usage.md#durable-provider-request-usage).
+
 ## Connections and requests
 
 `history::read` streams a whole Session to the terminal and Desktop. A `Step::Start` replaces any earlier attempt; use `Step::Message` in order and publish the result only after success. Pass a Session-scoped read function bound to one connection. A matching contract enables bounded outlines and record slices. Other connections use `session.snapshot` with `before` cursors.

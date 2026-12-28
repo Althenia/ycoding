@@ -151,7 +151,7 @@ const SEARCH_ITEMS: &[SearchItem] = &[
     SearchItem {
         page_id: 51,
         label: "Voice & audio",
-        detail: "voice chat and Live Control sounds",
+        detail: "voice chat and Live Control alert sounds",
     },
     SearchItem {
         page_id: 52,
@@ -2467,7 +2467,9 @@ mod tests {
             (51, "enable attention", "Enable attention"),
             (51, "system alerts", "System alerts"),
             (51, "sound volume", "Sound volume"),
+            (51, "alert sounds", "Audio cue"),
             (51, "alert sounds", "Voice & audio"),
+            (51, "Live Control sounds", "Voice & audio"),
             (52, "record shortcut", "Record shortcut"),
             (52, "unbind", "Unbind"),
             (52, "use default", "Use default"),

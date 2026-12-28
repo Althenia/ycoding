@@ -1481,6 +1481,9 @@ mod tests {
         assert!(row_100.contains("FOCUS"), "{row_100:?}");
         assert!(row_100.contains("TIMELINE"), "{row_100:?}");
         assert!(row_100.contains("SANDBOXED"), "{row_100:?}");
-        assert!(row_100.contains("Synchronizing session…"), "{row_100:?}");
+        assert!(
+            !row_100.contains("Synchronizing session…") && !row_100.contains("ready"),
+            "{row_100:?}"
+        );
     }
 }

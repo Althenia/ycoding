@@ -39,9 +39,13 @@ test("production timers detect a silent link, bound jitter at maximum backoff an
     const initial = pings(first)
     first.holdMessages = true
     const mutation = f.transport.request("session.interrupt", { sessionID: "ses_1" })
-    f.advance(5_000)
+    f.advance(999)
+    expect(pings(first)).toBe(initial)
+    f.advance(1)
     expect(pings(first)).toBe(initial + 1)
-    f.advance(1_000)
+    f.advance(999)
+    expect(f.transport.status().kind).toBe("open")
+    f.advance(1)
     expect(f.transport.status().kind).toBe("reconnecting")
     expect((await mutation).status).toBe("unknown")
     for (const delay of [500, 1000, 2000, 2000, 2000]) {
@@ -63,6 +67,52 @@ test("production timers detect a silent link, bound jitter at maximum backoff an
     expect(f.sockets.filter((socket) => socket.readyState !== 3)).toEqual([next])
   } finally { f.transport.close() }
   expect(f.tasks.filter((task) => !task.cancelled)).toHaveLength(0)
+})
+
+test("pending reads share one silence probe starting from the latest inbound frame", async () => {
+  const f = transportFixture({ productionTimers: true })
+  try {
+    const socket = f.sockets[0]!
+    const initial = pings(socket)
+    const reads = [f.transport.request("session.list"), f.transport.request("session.list")]
+    f.advance(750)
+    socket.control({ case: "inventoryInvalidated", value: {} })
+    socket.holdMessages = true
+    f.advance(999)
+    expect(pings(socket)).toBe(initial)
+    f.advance(1)
+    expect(pings(socket)).toBe(initial + 1)
+    socket.releaseMessages()
+    for (const item of socket.dispatches) socket.result(item, { data: { data: [], cursor: {} } })
+    expect((await Promise.all(reads)).map((read) => read.status)).toEqual(["ok", "ok"])
+    f.advance(4_999)
+    expect(pings(socket)).toBe(initial + 1)
+    f.advance(1)
+    expect(pings(socket)).toBe(initial + 2)
+    expect(f.sockets).toHaveLength(1)
+  } finally { f.transport.close() }
+})
+
+test("a visible request that settles or goes into the background cannot force a fast Ping", async () => {
+  const f = transportFixture({ productionTimers: true })
+  try {
+    const socket = f.sockets[0]!
+    const initial = pings(socket)
+    const read = f.transport.request("session.list")
+    f.advance(999)
+    socket.result(socket.dispatches[0]!, { data: { data: [], cursor: {} } })
+    expect((await read).status).toBe("ok")
+    f.advance(1_001)
+    expect(pings(socket)).toBe(initial)
+    const pending = f.transport.request("session.list", { timeoutMs: 0 })
+    f.document.change(true)
+    const hidden = pings(socket)
+    f.advance(5_000)
+    expect(pings(socket)).toBe(hidden)
+    expect(f.transport.status().kind).toBe("open")
+    socket.result(socket.dispatches[1]!, { data: { data: [], cursor: {} } })
+    expect((await pending).status).toBe("ok")
+  } finally { f.transport.close() }
 })
 
 test("production timers park offline, coalesce route changes and retain a quiet hidden cadence", () => {

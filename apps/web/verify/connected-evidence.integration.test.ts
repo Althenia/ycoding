@@ -331,7 +331,7 @@ test("1000×600: Compare outputs and actions stay visible without scrolling, pos
       expect(line.inBodyClip, `${label} line "${line.text}" inBodyClip (line ${line.top}..${line.bottom} vs body ${result.body.top}..${result.body.bottom})`).toBe(true)
     }
     for (const action of result.actionChecks) {
-      expect(action.inClip, `${label} action "${action.name}" inClip`).toBe(true)
+      expect(action.inClip, `${label} action "${action.name}" inClip (${action.top}..${action.bottom}, body ${result.body.top}..${result.body.bottom})`).toBe(true)
       expect(action.hitTestable, `${label} action "${action.name}" hitTestable`).toBe(true)
     }
   }
@@ -592,6 +592,8 @@ test("progressive data and calculation stay local; expansion preserves controls 
     expect(drift).toBeLessThanOrEqual(1)
     expect(await page.evaluate(`window.point === document.activeElement && window.point.getAttribute('aria-pressed') === 'true'`)).toBe(true)
     expect(await page.evaluate(`document.body.textContent.includes('Unsupported UI component')`)).toBe(true)
+    expect(await page.evaluate(`[...window.point.closest('[data-message-id]').querySelectorAll('[data-component]')].map(card => card.dataset.component)`)).toEqual(["times", "batch"])
+    expect(await page.evaluate(`window.point.closest('[data-message-id]').textContent`)).not.toContain('{"v":2}')
     await page.evaluate(`document.documentElement.style.fontSize = '125%'; const n = document.querySelector('[aria-label="Parameter"]'); n.value = '3'; n.dispatchEvent(new InputEvent('input', { bubbles:true }))`)
     const trigger = '[data-component="batch"] [aria-label="Expand Build time saved"]'
     await page.evaluate(`${el(trigger)}.focus()`)

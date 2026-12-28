@@ -312,6 +312,127 @@ fn source_inserts_update_all_grains_samples_and_price_contexts_atomically() {
 }
 
 #[test]
+fn mixed_cache_coverage_survives_a_replacement_and_removal_for_every_grain() {
+    use std::ops::Bound;
+    use ycoding_store::{Decimal, usage_cells::CellTable};
+    let fixture = Fixture::new();
+    let mut known = fact("known", 100);
+    known.tokens = Document::new(
+        parse_json(
+            r#"{"input":9007199254740992,"output":0,"reasoning":0,"cache":{"read":1,"write":0}}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    known.cache_read_reported = Some(1);
+    known.cache_write_reported = Some(1);
+    let mut other = fact("other", 100);
+    other.cache_read_reported = Some(0);
+    other.cache_write_reported = Some(0);
+    fixture.insert(vec![known.clone(), other.clone()]);
+    let check = |n, writes, inputs, denominator| {
+        let cells = fixture
+            .store()
+            .snapshot()
+            .unwrap()
+            .scan::<CellTable>(Bound::Unbounded, Bound::Unbounded, 10)
+            .unwrap();
+        assert_eq!(cells.len(), 3);
+        for cell in cells {
+            assert_eq!(
+                (cell.counts[0], cell.counts[18], cell.counts[19]),
+                (n, writes, inputs)
+            );
+            assert_eq!(cell.amounts[11], Decimal::from_i64(denominator));
+        }
+    };
+    check(2, 1, 1, 9_007_199_254_740_993);
+    other.cache_read_reported = Some(1);
+    fixture
+        .store()
+        .submit(move |tx| UsageAnalyticsRequestTable::put(tx, &other))
+        .unwrap()
+        .wait()
+        .unwrap();
+    fixture.settle();
+    check(2, 1, 2, 9_007_199_254_741_010);
+    fixture
+        .store()
+        .submit(move |tx| {
+            UsageAnalyticsRequestTable::delete(tx, &UsageAnalyticsRequestTable::primary_key(&known))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    fixture.settle();
+    check(1, 0, 1, 17);
+}
+
+#[test]
+fn replacing_a_partial_cache_read_restores_only_proven_input_coverage_at_every_grain() {
+    use std::ops::Bound;
+    use ycoding_store::{Decimal, usage_cells::CellTable};
+    let fixture = Fixture::new();
+    let mut first = fact("full", 99);
+    first.cache_read_reported = Some(1);
+    first.cache_write_reported = Some(1);
+    let mut other = fact("partial", 99);
+    other.cost = None;
+    other.attempts = 2;
+    other.cache_read_reported = Some(0);
+    other.cache_write_reported = Some(1);
+    fixture.insert(vec![first, other.clone()]);
+    let check = |reads, reported, aligned, input| {
+        let cells = fixture
+            .store()
+            .snapshot()
+            .unwrap()
+            .scan::<CellTable>(Bound::Unbounded, Bound::Unbounded, 10)
+            .unwrap();
+        assert_eq!(cells.len(), 3);
+        for cell in cells {
+            assert_eq!(cell.amounts[4], Decimal::from_i64(reads));
+            assert_eq!(
+                (
+                    cell.counts[0],
+                    cell.counts[5],
+                    cell.counts[18],
+                    cell.counts[19]
+                ),
+                (2, reported, 2, aligned)
+            );
+            assert_eq!(cell.amounts[11], Decimal::from_i64(input));
+        }
+    };
+    let replace = |row| {
+        fixture
+            .store()
+            .submit(move |tx| UsageAnalyticsRequestTable::put(tx, &row))
+            .unwrap()
+            .wait()
+            .unwrap();
+        fixture.settle();
+    };
+    check(6, 1, 1, 17);
+    other.tokens = Document::new(
+        parse_json(r#"{"input":9,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#).unwrap(),
+    )
+    .unwrap();
+    replace(other.clone());
+    check(3, 1, 2, 17);
+    other.cache_read_reported = Some(1);
+    replace(other.clone());
+    check(3, 2, 2, 26);
+    other.usage_reported = Some(0);
+    replace(other.clone());
+    check(3, 2, 1, 17);
+    other.cache_read_reported = None;
+    other.usage_reported = None;
+    replace(other);
+    check(3, 1, 1, 17);
+}
+
+#[test]
 fn nonnegative_recorded_cost_appends_measures_without_replacing_signed_cost() {
     use std::ops::Bound;
     use ycoding_store::usage_cells::{AMOUNTS, COUNTS, CellTable};

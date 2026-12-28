@@ -14,7 +14,7 @@ test("live activity names thinking, tool execution and reply streaming and disap
 
 test("activity lives after transcript rows, outside the composer, with motion gated by preference", async () => {
   const navigation = await Bun.file(new URL("./transcript-nav.tsx", import.meta.url)).text()
-  expect(navigation.indexOf("<TranscriptActivityRow />")).toBeGreaterThan(navigation.indexOf("</ol>"))
+  expect(navigation.indexOf("<TranscriptActivityRow visible={props.active !== false && visibleDocument()} />")).toBeGreaterThan(navigation.indexOf("</ol>"))
   const stylesheet = await Bun.file(new URL("./transcript.css", import.meta.url)).text()
   expect(stylesheet).toContain("@media (prefers-reduced-motion:no-preference)")
   expect(stylesheet).toContain(':root[data-motion="off"] .transcript-activity__typing span { animation:none; }')

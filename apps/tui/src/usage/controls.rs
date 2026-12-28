@@ -230,12 +230,29 @@ fn parts(row: &Value, surface: usize) -> (f64, f64) {
     if surface == 1 {
         return (number(&row["cost"]), 0.0);
     }
+    if coverage(row) == Some(Coverage::Unreported) {
+        return (0.0, 0.0);
+    }
     let tokens = &row["tokens"];
     (
         number(&tokens["input"])
             + number(&tokens["cache"]["read"])
             + number(&tokens["cache"]["write"]),
         number(&tokens["output"]) + number(&tokens["reasoning"]),
+    )
+}
+
+fn chart_tokens(row: &Value, low: f64, high: f64, format: fn(f64) -> String) -> (String, String) {
+    let partial = matches!(coverage(row), Some(Coverage::Partial { .. }));
+    let input = if partial || low > 0.0 && input_lower_bound(row) {
+        "≥"
+    } else {
+        ""
+    };
+    let output = if partial { "≥" } else { "" };
+    (
+        format!("{input}{}", format(low)),
+        format!("{output}{}", format(high)),
     )
 }
 
@@ -715,14 +732,13 @@ impl Usage {
                     }
                 }
                 Some(row) if coverage(row) == Some(Coverage::Unreported) => {
-                    "no token counts".to_owned()
+                    cache_only_note(row).unwrap_or_else(|| "no token counts".to_owned())
                 }
                 Some(row) => {
                     let (low, high) = parts(row, metric);
+                    let (low, high) = chart_tokens(row, low, high, format_number);
                     format!(
-                        "{input} {} · output {} · total {}",
-                        format_number(low),
-                        format_number(high),
+                        "{input} {low} · output {high} · total {}",
                         token_total(row, format_number)
                     )
                 }
@@ -751,18 +767,23 @@ impl Usage {
                 span("█ ", SUCCESS),
                 span(&format!("spend · total {cost}"), TEXT),
             ]));
+        } else if coverage(total) == Some(Coverage::Unreported) {
+            blocks.push(Block::text(&[span(
+                &cache_only_note(total).unwrap_or_else(|| "No token counts".to_owned()),
+                SUBDUED,
+            )]));
         } else {
             let (low, high) = values
                 .iter()
                 .fold((0.0, 0.0), |sum, value| (sum.0 + value.0, sum.1 + value.1));
+            let (low, high) = chart_tokens(total, low, high, compact_number);
             blocks.push(Block::text(&[
                 span("█ ", SUCCESS),
-                span(&format!("{input} {}   ", compact_number(low)), TEXT),
+                span(&format!("{input} {low}   "), TEXT),
                 span("▓ ", INFO),
                 span(
                     &format!(
-                        "output {}   total {}",
-                        compact_number(high),
+                        "output {high}   total {}",
                         token_total(total, compact_number)
                     ),
                     TEXT,
@@ -1066,6 +1087,81 @@ mod tests {
     }
 
     #[test]
+    fn cache_accounting_usage_bounds_include_partial_writes_without_qualifying_reported_reads() {
+        for (write, expected) in [(Some(false), "≥106"), (Some(true), "106"), (None, "106")] {
+            let row = json!({"key":"2026-12-22","label":"Sample","logical":2,"physical":3,
+                "usageReportedRequests":2,"cacheReadReported":true,"cacheWriteReported":write,
+                "tokens":{"input":60,"output":11,"reasoning":2,"cache":{"read":25,"write":8}}});
+            let (mut usage, _) = app();
+            table(&mut usage, 7, row.clone());
+            let shown = screen(&usage, (140, 60));
+            assert!(
+                shown.matches(&format!("{expected} tokens")).count() >= 2,
+                "{shown}"
+            );
+            if write != Some(false) {
+                assert!(!shown.contains("≥106"), "{shown}");
+            }
+            let lines = details_lines(&row, "project");
+            let details = lines
+                .iter()
+                .map(|(line, _)| line.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                details.contains(&format!("Total tokens {expected}")),
+                "{details}"
+            );
+            assert!(details.contains("Cache read 25 · write"), "{details}");
+            if write != Some(true) {
+                assert!(details.contains("write ≥8"), "{details}");
+            }
+        }
+    }
+
+    #[test]
+    fn cache_accounting_without_usage_reports_only_the_two_partial_cache_counts() {
+        let row = json!({"key":"p","label":"Workspace","logical":1,"physical":2,
+            "usageReportedRequests":0,"cacheReadReported":false,"cacheWriteReported":false,
+            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":12,"write":8}}});
+        let (mut usage, _) = app();
+        table(&mut usage, 7, row);
+        let shown = screen(&usage, (140, 60));
+        assert!(shown.contains("Cache read ≥12 · write ≥8"), "{shown}");
+        assert!(
+            !shown.contains("20 tokens") && !shown.contains("no token counts"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn cache_accounting_prompt_rows_separate_missing_partial_and_measured_zero() {
+        for (reported, read, coverage, expected) in [
+            (None, 0, 2, "in 140 · out 34 · cached not reported"),
+            (Some(false), 23, 2, "in 140 · out 34 · cached ≥23"),
+            (Some(true), 0, 2, "in 140 · out 34 · cached 0"),
+            (Some(true), 23, 1, "in ≥140 · out ≥34 · cached 23"),
+            (
+                Some(true),
+                23,
+                0,
+                "in not reported · out not reported · cached 23",
+            ),
+        ] {
+            let (mut usage, _) = app();
+            table(
+                &mut usage,
+                10,
+                json!({"key":"turn","label":"msg_1","logical":2,"physical":3,
+                    "usageReportedRequests":coverage,"cacheReadReported":reported,
+                    "tokens":{"input":140,"output":34,"reasoning":0,"cache":{"read":read,"write":0}}}),
+            );
+            let shown = screen(&usage, (140, 60));
+            assert!(shown.contains(expected), "missing {expected}: {shown}");
+        }
+    }
+
+    #[test]
     fn performance_follows_the_chosen_window_and_task_and_prompt_rows_show_their_facts() {
         let (mut usage, _) = app();
         screen(&usage, (140, 42));
@@ -1093,7 +1189,7 @@ mod tests {
         table(
             &mut usage,
             10,
-            json!({"key":"turn","label":"msg_1","logical":1,"tokens":{"input":1200,"output":34,"reasoning":0,"cache":{"read":900,"write":0}}}),
+            json!({"key":"turn","label":"msg_1","logical":1,"cacheReadReported":true,"tokens":{"input":1200,"output":34,"reasoning":0,"cache":{"read":900,"write":0}}}),
         );
         let shown = screen(&usage, (140, 60));
         for text in ["in 1,200", "out 34", "cached 900"] {

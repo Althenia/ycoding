@@ -13,11 +13,12 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
+from proof import ALPHAS, fixture_version
 from provider import REPLY, Provider
 
 MODE = sys.argv[1]
 VERSION = os.environ["BUILD_VERSION"]
-NEXT = os.environ.get("NEXT_VERSION")
+NEXT = fixture_version(VERSION)
 INSTALLER = Path("/source/script/install.sh")
 PROC = Path("/proc")
 RELEASES = Path("/tmp/mirror/releases")
@@ -63,13 +64,22 @@ def install(script=INSTALLER, expect=0, **extra):
     return run("sh", expect=expect, env={**ENV, **extra}, stdin=script.read_text(), cwd=HOME, timeout=600)
 
 
+def installed_versions(version):
+    assert run(BIN / "ycoding", "--version") == f"ycoding-tui {version}", f"ycoding does not match {version}"
+    assert run(BIN / "ycoding-runtime", "--version") == f"ycoding-runtime {version}", f"ycoding-runtime does not match {version}"
+    passed(f"installed ycoding-tui {version} and ycoding-runtime {version}")
+
+
+def mirror_stable(version):
+    RELEASES.write_text(json.dumps([{"tag_name": f"v{version}", "draft": False, "prerelease": False}]) + "\n")
+
+
 def install_from_mirror():
-    if VERSION in {"0.4.3-alpha.2", "0.4.3-alpha.3"}:
+    if VERSION in ALPHAS:
         install(YCODING_VERSION=VERSION)
     else:
         install()
-    assert run("ycoding", "--version") == f"ycoding-tui {VERSION}", f"ycoding does not match {VERSION}"
-    assert run("ycoding-runtime", "--version") == f"ycoding-runtime {VERSION}", f"ycoding-runtime does not match {VERSION}"
+    installed_versions(VERSION)
 
 
 def api(operation, session=None, body=None, request=None):
@@ -237,8 +247,7 @@ def public():
     passed("the installer at the release tag is the frozen one")
 
     install(installer, YCODING_VERSION=VERSION, YCODING_EXPECTED_CLI_SHA256=built)
-    assert run("ycoding", "--version") == f"ycoding-tui {VERSION}"
-    assert run("ycoding-runtime", "--version") == f"ycoding-runtime {VERSION}"
+    installed_versions(VERSION)
     passed("pinned install from GitHub and both versions")
 
     run("ycoding", "service", "start")
@@ -251,7 +260,7 @@ def public():
     assert running() == kept, f"the service PID changed from {kept} on an update that changed nothing"
     through("Say hello again.")
     passed("a pinned update to the installed version changes no program and the service still completes a turn")
-    print("UNPROVEN public: this update proves only the no-change path, not a version change; no earlier Linux version exists, and only the local mirror journey proves a change", flush=True)
+    print("UNPROVEN public: this update proves only the no-change path, not a version change; the local mirror journey tests a version change", flush=True)
     run("ycoding", "service", "stop")
 
 
@@ -290,6 +299,8 @@ def browser():
 
 
 def main():
+    if MODE in ("full", "absent", "restricted") and os.environ.get("NEXT_VERSION") != NEXT:
+        sys.exit(f"Expected local update fixture {NEXT}")
     WORK.mkdir()
     run("git", "init", "-q")
     (CHROME / "Default").mkdir(parents=True)
@@ -313,6 +324,7 @@ def main():
 
     if MODE == "public":
         return public()
+    mirror_stable("0.4.2" if VERSION in ALPHAS else VERSION)
     if MODE == "browser":
         return browser()
 
@@ -352,18 +364,19 @@ def main():
     passed("Undo restores the files")
 
     print(f"FIXTURE: {NEXT} is a local build of the same source, used only to test update and going back. It is never released.", flush=True)
-    RELEASES.write_text(json.dumps([{"tag_name": f"v{NEXT}", "draft": False, "prerelease": False}]) + "\n")
     old = running()
-    run("ycoding", "update", timeout=600)
-    assert run("ycoding", "--version") == f"ycoding-tui {NEXT}"
-    assert run("ycoding-runtime", "--version") == f"ycoding-runtime {NEXT}"
+    if VERSION in ALPHAS:
+        run("ycoding", "update", "--version", NEXT, timeout=600)
+    else:
+        mirror_stable(NEXT)
+        run("ycoding", "update", timeout=600)
+    installed_versions(NEXT)
     updated = replaced(old)
     through("Say hello again.")
     passed(f"update to the local fixture {NEXT} replaces both programs and the service works afterwards")
 
     run("ycoding", "update", "--version", VERSION, timeout=600)
-    assert run("ycoding", "--version") == f"ycoding-tui {VERSION}"
-    assert run("ycoding-runtime", "--version") == f"ycoding-runtime {VERSION}"
+    installed_versions(VERSION)
     replaced(updated)
     assert first in json.dumps(api("session.list")), "the earlier Session is gone after going back"
     assert api("session.messages", first) == before, "the earlier Session's messages changed after going back"

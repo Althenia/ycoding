@@ -2,12 +2,22 @@
 use super::{IndexDefinition, TableDeclaration};
 
 pub fn legacy_request(mut bytes: Vec<u8>, version: u8) -> Vec<u8> {
-    assert_eq!(bytes[0], 4);
+    assert!(matches!(bytes[0], 3 | 4));
     assert!((1..=3).contains(&version));
-    for _ in version..4 {
+    for _ in version..bytes[0] {
         assert_eq!(bytes.pop(), Some(0));
     }
     bytes[0] = version;
+    bytes
+}
+
+pub fn alpha_request(bytes: Vec<u8>, reported: Option<i64>) -> Vec<u8> {
+    let mut bytes = legacy_request(bytes, 3);
+    bytes[0] = 4;
+    bytes.push(u8::from(reported.is_some()));
+    if let Some(value) = reported {
+        bytes.extend(value.to_be_bytes());
+    }
     bytes
 }
 

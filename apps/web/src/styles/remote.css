@@ -2351,6 +2351,11 @@ form .request__actions .button--secondary {
     .app--conversation.app--selected .workspace__main > :not(.reader-panel, .workspace__scroll) {
       margin-inline-end: var(--yc-scrollbar-size);
     }
+
+    .app--conversation.app--selected .workspace__main > .conversation-jump-slot {
+      inline-size: auto;
+      margin-inline: var(--conversation-inset, var(--yc-gutter)) calc(var(--conversation-inset, var(--yc-gutter)) + var(--yc-scrollbar-size));
+    }
   }
 }
 .companion [role="tabpanel"]:not([hidden]) { animation: yc-motion-fade var(--yc-motion-effect-dur) var(--yc-motion-ease) both, yc-motion-rise var(--yc-motion-spatial-dur) var(--yc-motion-ease) both; }

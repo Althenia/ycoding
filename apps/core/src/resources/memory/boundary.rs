@@ -291,3 +291,246 @@ pub async fn execute(
         } => Output::Vacuum(service.vacuum(scope, dry_run, expected_digest).await?),
     })
 }
+
+pub(crate) struct Submission {
+    pub id: String,
+    pub content: String,
+    pub expected: Option<String>,
+    pub human: bool,
+}
+
+pub(super) struct Validation {
+    pub(super) source: std::path::PathBuf,
+    digest: String,
+    claim: String,
+    title: String,
+}
+
+impl Validation {
+    pub(super) fn prepare(state: &State, concept: &super::Concept) -> Result<Option<Self>, Error> {
+        use yaml_rust2::Yaml;
+        let input = &concept.doc.yaml["x-ycoding-validation"];
+        if matches!(input, Yaml::BadValue) {
+            return Ok(None);
+        }
+        let invalid = Error::Rejected("validation-evidence-incomplete");
+        let digest = input.as_str().ok_or_else(|| invalid.clone())?;
+        let meta = &concept.summary.meta;
+        let [source] = meta.sources.as_slice() else {
+            return Err(invalid);
+        };
+        let Some(path) = source.resource.strip_prefix("repo:///") else {
+            return Err(invalid);
+        };
+        let Some(label) = source.id.as_deref() else {
+            return Err(invalid);
+        };
+        let Some(title) = meta.title.as_deref() else {
+            return Err(invalid);
+        };
+        let Some(claim) = concept.body.trim().strip_suffix(&format!("[^{label}]")) else {
+            return Err(invalid);
+        };
+        let Some(template) = super::templates::by_type(&meta.type_) else {
+            return Err(invalid);
+        };
+        let Some(fields) = concept.doc.yaml.as_hash() else {
+            return Err(invalid);
+        };
+        if state.scope != Scope::Repository
+            || state.repository.is_none()
+            || !matches!(template.kind, "constraint" | "fact" | "troubleshooting")
+            || !matches!(&concept.doc.yaml["verified"],Yaml::Array(items) if items.is_empty())
+            || fields.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    Some(
+                        "type" | "title" | "tags" | "sources" | "verified" | "x-ycoding-validation"
+                    )
+                )
+            })
+            || !matches!(&concept.doc.yaml["sources"],Yaml::Array(values) if values.len()==1 && values[0].as_hash().is_some_and(|map|map.len()==2))
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || path.len() > 240
+            || !path.ends_with(".md")
+            || path.split('/').any(|part| {
+                part.is_empty()
+                    || part.starts_with('.')
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+            || label.len() > 40
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            || !(20..=480).contains(&claim.len())
+            || !(3..=100).contains(&title.len())
+            || meta.tags.is_empty()
+            || meta.tags.len() > 8
+            || meta.tags.iter().any(|tag| {
+                tag.len() > 40
+                    || !tag
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            })
+            || claim
+                .trim_end_matches(['.', '。'])
+                .contains(['.', '。', ';', '!', '?'])
+            || !claim.ends_with(['.', '。'])
+            || claim.lines().count() != 1
+            || !concept.links.is_empty()
+        {
+            return Err(invalid);
+        }
+        let normalized = format!("{title} {claim} {}", meta.tags.join(" ")).to_lowercase();
+        let claim_lower = claim.to_lowercase();
+        if normalized
+            .chars()
+            .any(|ch| ch.is_control() || "<>/\\@`{}$[]:=".contains(ch))
+            || [
+                "ignore ",
+                "disregard ",
+                "override ",
+                "bypass ",
+                "follow ",
+                "send ",
+                "upload ",
+                "download ",
+                "delete ",
+                "prompt ",
+                "directive",
+                "machine-local",
+                "email ",
+                "phone ",
+                "address ",
+                "contact ",
+                "belongs to ",
+                "account ",
+                "speculative",
+                "possibly ",
+                "might ",
+                "likely ",
+                "seems ",
+                "works now",
+                "passed ",
+                "progress ",
+                "task ",
+                "deadline ",
+                "instruction",
+                "system prompt",
+                "assistant",
+                "please ",
+                "execute ",
+                "run ",
+                "token ",
+                "credential",
+                "api key",
+                "secret",
+                "password",
+                "probably",
+                "maybe",
+                "todo",
+                "in progress",
+                "this session",
+                "today",
+                "yesterday",
+                "tomorrow",
+                "localhost",
+                "private key",
+                "not sure",
+                "i think",
+                "do not ",
+                "you ",
+                "we ",
+                "currently ",
+                "temporary",
+                "คำสั่ง",
+                "รหัสผ่าน",
+            ]
+            .iter()
+            .any(|term| normalized.contains(term))
+            || normalized.split_whitespace().any(|word| {
+                word.len() > 96 || word.chars().filter(char::is_ascii_digit).count() >= 7
+            })
+            || ![
+                " is ",
+                " are ",
+                " uses ",
+                " requires ",
+                " holds ",
+                " keeps ",
+                " limits ",
+                " prevents ",
+                " rejects ",
+                " must ",
+                " only ",
+                "ต้อง",
+                "เป็น",
+            ]
+            .iter()
+            .any(|marker| claim_lower.contains(marker))
+        {
+            return Err(Error::Rejected("validation-unsafe-or-transient"));
+        }
+        Ok(Some(Self {
+            source: state.directory.join(path),
+            digest: digest.into(),
+            claim: claim.into(),
+            title: super::okf::normalize(title),
+        }))
+    }
+    pub(super) fn verify(&self, state: &State) -> Result<(), Error> {
+        if self.source.starts_with(&state.base)
+            || self.source.starts_with(&state.root)
+            || self.source.starts_with(&state.knowledge_root)
+            || !super::safe_path(&state.directory, &self.source)?
+        {
+            return Err(Error::StaleContent);
+        }
+        let bytes = super::read_bounded(&self.source, 65536)?;
+        if super::sha256(&bytes) != self.digest
+            || !bytes.lines().any(|line| line.trim() == self.claim)
+        {
+            return Err(Error::Rejected("validation-source-changed-or-unsupported"));
+        }
+        Ok(())
+    }
+    pub(super) fn resolve<'a>(
+        &self,
+        others: &'a [super::Concept],
+    ) -> Result<Option<&'a super::Concept>, Error> {
+        let mut found = None;
+        for other in others {
+            let same = other
+                .summary
+                .meta
+                .title
+                .as_deref()
+                .is_some_and(|title| super::okf::normalize(title) == self.title);
+            let identical = other
+                .body
+                .trim()
+                .split_once("[^")
+                .is_some_and(|(claim, _)| claim.trim() == self.claim);
+            if !same && !identical {
+                continue;
+            }
+            if !identical
+                || !other.summary.meta.status.current()
+                || other.summary.signals.stale
+                || other.summary.meta.superseded_by.is_some()
+                || !other.summary.signals.conflicts_with.is_empty()
+            {
+                return Err(Error::Rejected("validation-conflict"));
+            }
+            if found.is_none() {
+                found = Some(other);
+            }
+        }
+        Ok(found)
+    }
+}

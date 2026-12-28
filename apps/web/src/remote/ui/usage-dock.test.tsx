@@ -320,3 +320,29 @@ test("spend made outside any project shows under By project as a figure that ope
   expect(html).not.toContain("No project usage rows")
   expect(html).not.toContain('class="usage-dock__project-btn"')
 })
+
+test("cache accounting: all five token categories contribute once to daily, weekly and project totals", () => {
+  const row = { ...makeRow("2026-12-19", 60, 11, 1, 2), physical: 3, cacheReadReported: true,
+    tokens: { input: 60, output: 11, reasoning: 2, cache: { read: 25, write: 8 } } }
+  for (const [cacheWriteReported, expected] of [[false, "≥106"], [true, "106"], [undefined, "106"]] as const) {
+    const entry = { ...row, cacheWriteReported }
+    const report = { ...dailyReport, rows: [entry], total: entry, rowCount: 1 }
+    for (const range of ["7d", "4w"] as const) {
+      const series = buildUsageDockSeries(report, range, "tokens", now, "UTC")
+      expect(series).toMatchObject({ totalInput: 93, totalOutput: 13, totalTokens: 106 })
+      const html = renderDock({ initialRange: range, initialMetric: "tokens", dailyReport: report, providers: [], now, timeZone: "UTC" })
+      expect(html).toContain(`aria-label="${range === "7d" ? "Sat" : "W4"} · ${expected}"`)
+      const headline = html.match(/class="usage-dock__total"[^>]*>([\s\S]+?)<\/div>/)?.[1].replace(/<[^>]*>/g, "")
+      expect(headline).toBe(`Total tokens${expected}`)
+      expect(html).not.toContain("2/3 reported")
+    }
+    expect(usageDockProjectRows(report, "tokens")[0]?.valueText).toBe(expected)
+  }
+  const cacheOnly = { ...row, usageReportedRequests: 0, cacheReadReported: false, cacheWriteReported: false,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 12, write: 8 } } }
+  const only = { ...dailyReport, rows: [cacheOnly], total: cacheOnly, rowCount: 1 }
+  const html = renderDock({ initialRange: "7d", initialMetric: "tokens", dailyReport: only, providers: [], now, timeZone: "UTC" })
+  expect(html).toContain("Cache read ≥12 · write ≥8")
+  expect(html).not.toContain("≥20")
+  expect(html).not.toContain("No token counts reported")
+})

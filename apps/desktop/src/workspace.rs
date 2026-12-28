@@ -511,6 +511,7 @@ struct Connection {
     request: u64,
     live: [Vec<String>; 2],
     pending: HashSet<(Revision, &'static str, String, String)>,
+    deletions: std::collections::BTreeMap<String, String>,
 }
 
 pub(crate) struct PendingClaim<'a> {
@@ -592,6 +593,15 @@ impl Workspace {
         let mut state = self.lock();
         if revision <= state.revision {
             return Err(WorkspaceError::NotSent(CHANGED));
+        }
+        if client.snapshot_source().is_none()
+            || state
+                .lease
+                .as_ref()
+                .and_then(|old| old.client.snapshot_source())
+                != client.snapshot_source()
+        {
+            state.deletions.clear();
         }
         if let Some(previous) = state.lease.take() {
             previous.cancel.cancel();
@@ -1412,13 +1422,64 @@ impl Workspace {
         Ok(())
     }
 
-    pub(crate) async fn session_removed(&self, revision: u64, id: &str) -> bool {
-        let Ok(lease) = self.lease(Some(revision), false) else {
-            return false;
+    pub(crate) async fn delete_session(
+        &self,
+        lease: &Lease,
+        id: &str,
+    ) -> Result<(), WorkspaceError> {
+        let _claim = self.claim_pending(lease, "session.remove", id, id)?;
+        let command = {
+            let mut state = self.lock();
+            if !current(&state, lease) {
+                return Err(WorkspaceError::NotSent(CHANGED));
+            }
+            if let Some(prior) = state.deletions.get(id) {
+                prior.clone()
+            } else {
+                if state.deletions.len() >= 64 {
+                    return Err(WorkspaceError::NotSent(
+                        "Too many Session deletions are awaiting confirmation.",
+                    ));
+                }
+                let command = crate::application::new_id("remove_")?;
+                state.deletions.insert(id.to_owned(), command.clone());
+                command
+            }
         };
+        let result = self
+            .mutate(
+                lease,
+                "session.remove",
+                session_scope(id),
+                json!({"params":{"sessionID":id,"commandID":command}}),
+            )
+            .await
+            .map(drop);
+        if !matches!(
+            result,
+            Err(WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_))
+        ) {
+            let mut state = self.lock();
+            if current(&state, lease) && state.deletions.get(id) == Some(&command) {
+                state.deletions.remove(id);
+            }
+        }
+        result
+    }
+
+    pub(crate) async fn session_removed(&self, revision: u64, id: &str) -> Option<bool> {
+        let lease = self.lease(Some(revision), false).ok()?;
         match self.session_at(&lease, id).await {
-            Ok(record) => record.item.removed.is_some(),
-            Err(error) => matches!(error, WorkspaceError::SessionRemoved),
+            Ok(record) if record.item.removed.is_some() => Some(false),
+            Err(WorkspaceError::SessionRemoved) => {
+                let mut state = self.lock();
+                if !current(&state, &lease) {
+                    return None;
+                }
+                state.deletions.remove(id);
+                Some(true)
+            }
+            _ => None,
         }
     }
 

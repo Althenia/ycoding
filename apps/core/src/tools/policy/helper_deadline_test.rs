@@ -159,6 +159,33 @@ impl World {
     }
 
     async fn run(&self, cancellation: &Cancellation, usage: bool) -> Result<Streamed, String> {
+        let events = if usage {
+            VecDeque::from([llm::Event::StepFinish {
+                index: 0.0,
+                finish: llm::Finish {
+                    reason: llm::FinishReason::Stop,
+                    usage: Some(llm::Usage {
+                        input_tokens: Some(16.0),
+                        non_cached_input_tokens: Some(11.0),
+                        output_tokens: Some(7.0),
+                        cache_read_input_tokens: Some(3.0),
+                        cache_write_input_tokens: Some(2.0),
+                        ..Default::default()
+                    }),
+                    provider_metadata: None,
+                },
+            }])
+        } else {
+            VecDeque::new()
+        };
+        self.run_events(cancellation, events).await
+    }
+
+    async fn run_events(
+        &self,
+        cancellation: &Cancellation,
+        events: VecDeque<llm::Event>,
+    ) -> Result<Streamed, String> {
         let begin = provider_request::Begin {
             session: self.session.id.clone(),
             model: self.resolved.selection.clone(),
@@ -192,25 +219,7 @@ impl World {
             begin,
             pending,
             std::future::ready(Ok(Script {
-                events: if usage {
-                    VecDeque::from([llm::Event::StepFinish {
-                        index: 0.0,
-                        finish: llm::Finish {
-                            reason: llm::FinishReason::Stop,
-                            usage: Some(llm::Usage {
-                                input_tokens: Some(16.0),
-                                non_cached_input_tokens: Some(11.0),
-                                output_tokens: Some(7.0),
-                                cache_read_input_tokens: Some(3.0),
-                                cache_write_input_tokens: Some(2.0),
-                                ..Default::default()
-                            }),
-                            provider_metadata: None,
-                        },
-                    }])
-                } else {
-                    VecDeque::new()
-                },
+                events,
                 consumed: self.consumed.clone(),
                 stopped: self.stopped.clone(),
             })),
@@ -301,6 +310,83 @@ impl World {
                 .requests
                 .is_empty()
         );
+    }
+}
+
+#[compio::test]
+async fn helper_cache_coverage_requires_every_report_and_keeps_each_known_amount_on_cancellation() {
+    let usage = |read, write| llm::Usage {
+        non_cached_input_tokens: Some(11.),
+        output_tokens: Some(7.),
+        cache_read_input_tokens: read,
+        cache_write_input_tokens: write,
+        ..Default::default()
+    };
+    for (other, read, write, reported) in [
+        (None, 0, 0, 0),
+        (Some(usage(None, Some(0.))), 0, 1, 1),
+        (Some(usage(Some(0.), None)), 1, 0, 1),
+        (Some(usage(Some(0.), Some(0.))), 1, 1, 1),
+    ] {
+        for first in [true, false] {
+            let world = World::new();
+            let cancellation = Cancellation::default();
+            let mut reports = [Some(usage(Some(3.), Some(2.))), other.clone()];
+            if first {
+                reports.reverse();
+            }
+            let events = reports
+                .into_iter()
+                .enumerate()
+                .map(|(i, usage)| llm::Event::StepFinish {
+                    index: i as f64,
+                    finish: llm::Finish {
+                        reason: llm::FinishReason::Stop,
+                        usage,
+                        provider_metadata: None,
+                    },
+                })
+                .collect();
+            let mut call = Box::pin(world.run_events(&cancellation, events).fuse());
+            crate::exec::timeout(BOUND, async {
+                futures_util::select! {
+                    _ = world.consumed.wait().fuse() => {},
+                    _ = call => panic!("provider must remain open"),
+                }
+            })
+            .await
+            .unwrap();
+            cancellation.cancel();
+            assert!(
+                crate::exec::timeout(BOUND, call)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .cancelled
+            );
+            let snapshot = world.store.snapshot().unwrap();
+            let rows = resources::requests(
+                &snapshot,
+                world.session.id.as_lossless(),
+                IndexOrder::Ascending,
+                None,
+                10,
+            )
+            .unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0].record;
+            assert_eq!(row.cache_read_reported, Some(read));
+            assert_eq!(row.cache_write_reported, Some(write));
+            assert_eq!(row.usage_reported, Some(reported));
+            let tokens = row.tokens.domain().unwrap();
+            assert_eq!(tokens.cache.read.get(), 3.);
+            assert_eq!(tokens.cache.write.get(), 2.);
+            assert_eq!(tokens.input.get(), if reported == 1 { 22. } else { 11. });
+            if reported != 1 {
+                assert!(row.cost.is_none());
+            }
+            assert_eq!(world.stopped.load(Ordering::SeqCst), 1);
+        }
     }
 }
 

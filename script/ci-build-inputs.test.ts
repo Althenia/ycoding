@@ -166,7 +166,7 @@ test("keeps branch pushes out of CI while retaining pull requests and manual run
     expect(events).toHaveProperty("workflow_dispatch")
   }
   expect(workflowEvents("release").push).toEqual({
-    tags: ["v*", "web-v*", "!v*-alpha.*"],
+    tags: ["v*", "web-v*", "!v*-alpha.*", "!v0.5.0"],
   })
   expect(workflowEvents("release")).toHaveProperty("workflow_dispatch")
   const selector = workflowJobs("test")["build-inputs"]?.steps.find((step) => step.id === "select")

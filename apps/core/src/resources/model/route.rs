@@ -532,6 +532,13 @@ pub fn from_catalog_model(
         let provider: std::sync::Arc<dyn ycoding_ai::route::ProcessAttempt> = provider;
         Arc::make_mut(&mut model.route).transport = ycoding_ai::route::Transport::Process(provider);
     }
+    if model.route.protocol.id() == "openai-responses"
+        && let Some(JsonValue::Object(options)) = &mut model.defaults.provider_options
+        && let Some(JsonValue::Object(openai)) = options.get_mut(&"openai".into())
+    {
+        openai.remove(&"previousResponseId".into());
+        openai.remove(&"continuationInputStart".into());
+    }
     model.provider = info.provider_id.clone();
     Arc::make_mut(&mut model.route).provider = info.provider_id.clone();
     Ok(model)

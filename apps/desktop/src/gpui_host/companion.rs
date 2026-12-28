@@ -7683,6 +7683,7 @@ mod entire_session_line_tests {
         for note in [
             include_str!("../../../../docs/releases/v0.4.3-alpha.2.md"),
             include_str!("../../../../docs/releases/v0.4.3-alpha.3.md"),
+            include_str!("../../../../docs/releases/v0.5.0-alpha.1.md"),
         ] {
             assert!(note.contains("edits by stopped or failed subagents are not listed there"));
             assert!(!note.contains("lists every change the Session made"));

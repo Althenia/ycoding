@@ -2,7 +2,7 @@ use crate::{
     Error,
     json::{self, get},
     llm::{BlockEvent, DeltaEvent, Event, Finish, ToolCall, ToolInputEvent, Usage},
-    route::{InputUsageSemantics, normalize_input_usage, sum_tokens},
+    route::{InputUsageSemantics, normalize_input_usage},
 };
 use ycoding_schema::{JsonValue, LosslessString};
 
@@ -66,18 +66,19 @@ pub fn usage(raw: &JsonValue, chat: bool, reasoning: bool, discount: Option<&Jso
     );
     let input = get(raw, input_key).and_then(json::number);
     let output = get(raw, output_key).and_then(json::number);
+    let chat_count = |key| {
+        if chat {
+            get(raw, key).and_then(json::number)
+        } else {
+            None
+        }
+    };
     let read = input_details
         .and_then(|value| get(value, "cached_tokens"))
         .and_then(json::number)
-        .or_else(|| {
-            if chat {
-                get(raw, "prompt_cache_hit_tokens")
-                    .or_else(|| get(raw, "cached_tokens"))
-                    .and_then(json::number)
-            } else {
-                None
-            }
-        });
+        .or_else(|| chat_count("prompt_cache_hit_tokens"))
+        .or_else(|| chat_count("cached_tokens"));
+    let misses = chat_count("prompt_cache_miss_tokens");
     let write = input_details
         .and_then(|value| get(value, "cache_write_tokens"))
         .and_then(json::number);
@@ -134,15 +135,20 @@ pub fn usage(raw: &JsonValue, chat: bool, reasoning: bool, discount: Option<&Jso
     if let Some(discount) = discount.filter(|value| !matches!(value, JsonValue::Null)) {
         json::set(&mut native, "cache_discount", discount.clone());
     }
+    let normalized =
+        normalize_input_usage(input, misses, read, write, InputUsageSemantics::Inclusive);
     Usage {
         output_tokens: output,
         reasoning_tokens: hidden,
-        total_tokens: get(raw, "total_tokens")
-            .and_then(json::number)
-            .or_else(|| sum_tokens(&[input, output])),
+        total_tokens: get(raw, "total_tokens").and_then(json::number).or_else(|| {
+            normalized
+                .input_tokens
+                .zip(output)
+                .map(|(input, output)| input + output)
+        }),
         output_may_include_unreported_reasoning: (reasoning && hidden.is_none()).then_some(true),
         provider_metadata: metadata(native),
-        ..normalize_input_usage(input, None, read, write, InputUsageSemantics::Inclusive)
+        ..normalized
     }
 }
 #[derive(Default)]

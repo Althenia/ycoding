@@ -40,7 +40,6 @@ import {
   canUndoOrEditMessage,
   capturedChangesVisible,
   dotSteerReceipt,
-  familyTaskActivity,
   latestPromptProcessing,
   messageCopyText,
   promptReceipt,
@@ -52,7 +51,7 @@ import {
 import { parentAnswer, questionAnswerState, questionHistory } from "../question-history"
 import { FormAssessment } from "./form-request"
 import { DecisionActions } from "./decision-actions"
-import { promptUnits } from "./prompt-units"
+import { currentPromptActivity } from "./prompt-units"
 import { liveStatusLine } from "./unit-status"
 import { FormRequest } from "./form-request"
 import { guardrailCommand, guardrailHeader, permissionHeader, uniqueStrings, withQueuePosition } from "../decision-dock"
@@ -580,7 +579,7 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
     const state = remote.state()
     const view = state.view
     if (!view) return false
-    const working = sessionWorking(view.status, state.team?.tasks ?? [], state.team?.shells ?? []) || state.sessionStatus?.running.has(view.id) === true
+    const working = sessionWorking(view.status, state.team?.tasks ?? [], state.team?.shells ?? [])
     return props.message().id === unansweredID(view.messages, working)
   })
   const sessionDirectory = () => remote.state().selectedSessionInfo?.directory
@@ -965,41 +964,54 @@ const formOf = (request: PendingRequestView) => (request.kind === "form" ? reque
 const partText = (part: AssistantPart) => (part.kind === "text" || part.kind === "reasoning" ? part.text : "")
 const toolOf = (part: AssistantPart): ToolPartView | undefined => (part.kind === "tool" ? part : undefined)
 
-export function TranscriptActivityRow(): JSX.Element {
+export function TranscriptActivityRow(props: { readonly visible?: boolean } = {}): JSX.Element {
   const remote = useRemote()
   const activity = createMemo(() => {
     const state = remote.state()
     const view = state.view
     if (!view || view.id !== state.activeSessionID) return undefined
-    const family = familyTaskActivity(state.team?.tasks ?? [])
-    const running = family.running || (state.sessionStatus?.running.has(view.id) ?? state.selectedSessionInfo?.running ?? false)
-    return transcriptActivity({
-      status: running && view.status === "idle" ? "running" : view.status,
+    const sending = state.mutations.some((mutation) => (mutation.kind === "prompt" || mutation.kind === "command") && mutation.sessionID === view.id && mutation.state === "sending")
+    const background = (view.status !== "running" || view.executionObserved === "settled") && !sending && state.team?.rootID === view.id &&
+      sessionWorking(undefined, state.team.tasks, state.team.shells)
+    const current = transcriptActivity({
+      status: background ? "running" : view.status,
       connection: state.connection.kind,
       transport: state.transport.kind,
       messages: view.messages,
       requests: view.requests.length,
-      sending: state.mutations.some((mutation) => (mutation.kind === "prompt" || mutation.kind === "command") && mutation.sessionID === view.id && mutation.state === "sending"),
+      sending,
       lastError: view.lastError?.message,
     })
-  }, undefined, { equals: (previous, next) => previous?.kind === next?.kind && previous?.label === next?.label && (previous?.kind !== "status" || next?.kind === "status" && previous.tone === next.tone) })
+    return background && current?.kind === "typing" ? { kind: "typing" as const, label: "Background" } : current
+  }, undefined, { equals: (previous, next) => previous?.kind === next?.kind && previous?.label === next?.label && (previous?.kind !== "status" || next?.kind !== "status" || previous.tone === next.tone) })
   const running = createMemo(() => {
     const view = remote.state().view
-    return view?.status === "running" ? promptUnits(view.messages, view.status).at(-1) : undefined
-  })
+    return view?.status === "running" && view.executionObserved !== "settled" ? currentPromptActivity(view.messages) : undefined
+  }, undefined, { equals: (a, b) => a?.started === b?.started && a?.steps === b?.steps && a?.activity === b?.activity })
+  const clockOwner = createMemo(() => props.visible !== false && activity()?.kind === "typing" && running()?.started !== undefined ? remote.state().activeSessionID : undefined)
   const [now, setNow] = createSignal(Date.now())
   createEffect(() => {
-    if (running() === undefined) return
+    if (clockOwner() === undefined) return
+    setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1_000)
     onCleanup(() => clearInterval(timer))
   })
-  const typing = (label: string) => {
+  const typing = () => {
+    const label = activity()?.label
     const unit = running()
     return unit === undefined || label === "Sending" ? label : liveStatusLine({ ...unit, activity: unit.activity ?? label }, now())
   }
-  return <Show when={activity()} keyed>{(current) => <div class="transcript-activity" role="status" aria-live="polite" aria-atomic="true">
-    {current.kind === "typing"
-      ? <span class="transcript-activity__live"><span class="transcript-activity__typing" aria-hidden="true"><span /></span><Show when={current.label === "Sending"} fallback={<><span class="transcript-activity__word working-shimmer" data-label="Working" aria-hidden="true" /><span class="transcript-activity__line">{typing(current.label)}</span></>}><span class="transcript-activity__word">Sending</span></Show></span>
-      : <p class={`transcript-activity__status transcript-activity__status--${current.tone}`}><Icon name={current.label.startsWith("Reconnecting") ? "refresh" : "alert"} size={16} /><span>{current.label}</span></p>}
-  </div>}</Show>
+  const status = createMemo(() => {
+    const current = activity()
+    return current?.kind === "status" ? current : undefined
+  })
+  return <Show when={activity()}><div class="transcript-activity" role="status" aria-live="polite" aria-atomic="true">
+    <Show when={status()} fallback={<span class="transcript-activity__live">
+      <span class="transcript-activity__typing" aria-hidden="true"><span /></span>
+      <Show when={activity()?.label === "Sending"} fallback={<>
+        <span class="transcript-activity__word working-shimmer" data-label="Working" aria-hidden="true" />
+        <span class="transcript-activity__line">{typing()}</span>
+      </>}><span class="transcript-activity__word">Sending</span></Show>
+    </span>}>{(current) => <p class={`transcript-activity__status transcript-activity__status--${current().tone}`}><Icon name={current().label.startsWith("Reconnecting") ? "refresh" : "alert"} size={16} /><span>{current().label}</span></p>}</Show>
+  </div></Show>
 }

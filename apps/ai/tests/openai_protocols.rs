@@ -1123,53 +1123,69 @@ fn responses_wrapped_system_update_does_not_mutate_preceding_user_item() {
 }
 
 #[test]
-fn responses_stored_continuation_omits_volatile_messages_from_delta() {
-    use ycoding_ai::llm::{Role, ToolResult, ToolResultValue};
+fn responses_stored_continuation_sends_each_unrepresented_item_and_only_those_items() {
+    use serde_json::json;
+    use ycoding_ai::llm::{Role, ToolCall, ToolResult, ToolResultValue};
 
-    let route = Route::openai_responses();
-    let mut request = Request::new(route.model("gpt-5.6"));
-    request.provider_options = Some(
-        parse_json(
-            r#"{"openai":{"store":true,"previousResponseId":"resp_1","continuationInputStart":2}}"#,
-        )
-        .unwrap(),
-    );
-    let mut volatile_recall = Message::user("volatile recall");
-    volatile_recall.volatile = true;
-    request.messages = vec![
-        Message::user("u1"),
-        Message::assistant(vec![Part::Text("a1".into())]),
-        Message::new(
-            Role::Tool,
-            vec![Part::ToolResult(ToolResult {
+    for route in [
+        Route::openai_responses(),
+        Route::openai_responses_websocket(),
+    ] {
+        let mut request = Request::new(route.model("gpt-6.3-astra"));
+        request.system.push("stable instructions".into());
+        request.provider_options = Some(parse_json(r#"{"openai":{"store":true,"previousResponseId":"resp_1","continuationInputStart":3,"promptCacheKey":"scope"}}"#).unwrap());
+        let mut old = Message::context("volatile recall");
+        old.volatile = true;
+        request.messages = vec![
+            Message::user("u1"),
+            old,
+            Message::assistant(vec![Part::ToolCall(ToolCall {
                 id: "t1".into(),
                 name: "lookup".into(),
-                result: ToolResultValue::Text(ycoding_schema::JsonValue::String("tool-ok".into())),
-                cache: None,
+                input: parse_json("{}").unwrap(),
                 provider_executed: None,
                 provider_metadata: None,
-                output: None,
-            })],
-        ),
-        volatile_recall,
-    ];
-    let body: serde_json::Value =
-        serde_json::from_str(&route.prepare(&request).unwrap().encoded_body).unwrap();
-    assert_eq!(body["previous_response_id"], "resp_1");
-    let input = body["input"].as_array().unwrap();
-    assert!(
-        input
-            .iter()
-            .any(|item| { item["type"] == "function_call_output" && item["call_id"] == "t1" }),
-        "stored continuation delta missing function_call_output for t1: {body}"
-    );
-    assert!(
-        !input
-            .iter()
-            .any(|item| item.to_string().contains("volatile recall")),
-        "stored continuation delta must omit volatile messages: {body}"
-    );
-    assert_eq!(input.len(), 1, "expected only tool output in delta: {body}");
+            })]),
+            Message::new(
+                Role::Tool,
+                vec![Part::ToolResult(ToolResult {
+                    id: "t1".into(),
+                    name: "lookup".into(),
+                    result: ToolResultValue::Text(ycoding_schema::JsonValue::String(
+                        "tool-ok".into(),
+                    )),
+                    cache: None,
+                    provider_executed: None,
+                    provider_metadata: None,
+                    output: None,
+                })],
+            ),
+        ];
+        let wire = |request: &Request| {
+            let body: serde_json::Value =
+                serde_json::from_str(&route.prepare(request).unwrap().encoded_body).unwrap();
+            assert_eq!(body["previous_response_id"], "resp_1");
+            assert_eq!(body["prompt_cache_key"], "scope");
+            body["input"].clone()
+        };
+        let result = json!({"type":"function_call_output","call_id":"t1","output":"tool-ok"});
+        assert_eq!(wire(&request), json!([result]));
+        let mut update = Message::context("changed recall");
+        update.volatile = true;
+        let mut status = Message::system("new state");
+        status.volatile = true;
+        request
+            .messages
+            .extend([update, status, Message::user("next")]);
+        let expected = json!([
+            result,
+            {"role":"user","content":[{"type":"input_text","text":"changed recall"}]},
+            {"role":"system","content":[{"type":"input_text","text":"new state"}]},
+            {"role":"user","content":[{"type":"input_text","text":"next"}]}
+        ]);
+        assert_eq!(wire(&request), expected);
+        assert_eq!(wire(&request), expected);
+    }
 }
 
 #[test]

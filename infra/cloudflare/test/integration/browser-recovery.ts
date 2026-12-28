@@ -39,6 +39,7 @@ async function exercise(browser: string, origin: string, cookie: string, agent: 
   const done = Promise.withResolvers<void>()
   const state = { failedAt: 0, restored: 0, blocked: 0, mutations: 0, fault: "initial" }
   let current: Pick<ServerWebSocket<Link>, "data" | "terminate"> | undefined
+  let indexTrack: number | undefined
   let track: number | undefined
   let ordinal = 0n
   let watchdog: ReturnType<typeof setTimeout>
@@ -137,7 +138,16 @@ async function exercise(browser: string, origin: string, cookie: string, agent: 
   const send = (messages: readonly Uint8Array<ArrayBuffer>[]) => { for (const bytes of messages) agent.socket.send(bytes) }
   agent.onTrack = (event) => {
     if (event.type === "unsubscribe" && track === event.requestID) track = undefined
+    if (event.type === "unsubscribe" && indexTrack === event.requestID) indexTrack = undefined
     if (event.type !== "subscribe") return
+    strict.equal(event.receiptID, `delivery:${event.requestID}`)
+    if (event.track === "index") {
+      strict.notEqual(event.requestID, track)
+      indexTrack = event.requestID
+      send(agent.carrier.acceptSubscribe(indexTrack, 1))
+      return
+    }
+    strict.notEqual(event.requestID, indexTrack)
     strict.equal(event.track, `session/${sessionID}/live`)
     track = event.requestID
     ordinal = 0n
@@ -162,6 +172,7 @@ async function exercise(browser: string, origin: string, cookie: string, agent: 
         time: { created: 1, updated: 1 }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 }
       await respond("session.get", session)
       await respond("session.snapshot", { sourceEpoch, session, messages: [], watermark: { type: "log.synced", aggregateID: sessionID, seq } })
+      strict(indexTrack !== undefined, "Missing index subscription")
       strict(track !== undefined)
       for (const position of [seq + 1, seq + 2]) {
         const id = `evt_${position}`

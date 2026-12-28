@@ -1166,7 +1166,7 @@ impl Aggregate {
             Value::BigInt(self.counts[10]),
             Value::BigInt(self.counts[ycoding_store::usage_cells::USAGE_REPORTED]),
             Value::Boolean(self.counts[18] == self.counts[0]),
-            if self.counts[19] > 0 && self.counts[19] == self.counts[5] {
+            if self.counts[5] > 0 && self.counts[19] == self.counts[0] {
                 Value::Blob(self.amounts[11].to_bytes()?)
             } else {
                 Value::Null

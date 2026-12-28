@@ -345,3 +345,53 @@ async fn a_message_of_a_removed_session_is_refused_while_its_row_still_waits_to_
         Ok(None)
     ));
 }
+
+#[compio::test]
+async fn a_growing_family_cannot_partially_commit_or_consume_the_command() {
+    let store = support::store();
+    let sessions = Service::new(store.client());
+    child(&sessions, "ses_member", "ses_one").await;
+    let first = ["ses_one", "ses_member"]
+        .map(Into::into)
+        .into_iter()
+        .collect();
+    child(&sessions, "ses_added", "ses_member").await;
+    let command = "remove_growing".into();
+    let root = id("ses_one");
+    assert!(matches!(
+        sessions
+            .remove_covered(&root, Some(&command), Some(first))
+            .await
+            .unwrap(),
+        Removal::Changed
+    ));
+    for member in ["ses_one", "ses_member", "ses_added", "ses_two"] {
+        assert!(sessions.get(&id(member)).unwrap().is_some());
+    }
+    let all = ["ses_one", "ses_member", "ses_added"]
+        .map(Into::into)
+        .into_iter()
+        .collect();
+    let Removal::Committed(removed) = sessions
+        .remove_covered(&root, Some(&command), Some(all))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a committed family")
+    };
+    assert_eq!(removed, [id("ses_added"), id("ses_member"), root.clone()]);
+    assert!(matches!(
+        sessions
+            .remove_covered(&root, Some(&command), None)
+            .await
+            .unwrap(),
+        Removal::Replayed
+    ));
+    assert!(
+        sessions
+            .remove_covered(&id("ses_two"), Some(&command), None)
+            .await
+            .is_err()
+    );
+    assert!(sessions.get(&id("ses_two")).unwrap().is_some());
+}

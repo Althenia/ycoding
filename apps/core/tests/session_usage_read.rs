@@ -3294,6 +3294,96 @@ fn a_total_counts_cache_reported_input_only_from_requests_that_reported_reads() 
 }
 
 #[test]
+fn cache_reads_only_get_a_denominator_for_the_same_population_across_scopes() {
+    for (uncounted, reported, usage, denominator) in [
+        (0, Some(0), Some(1), Some(100.)),
+        (0, Some(1), Some(1), Some(200.)),
+        (0, None, None, None),
+        (20, Some(0), Some(1), None),
+        (80, Some(0), Some(0), None),
+        (20, None, None, None),
+        (20, Some(1), Some(0), None),
+        (20, Some(1), Some(1), Some(220.)),
+    ] {
+        let (store, service) = setup();
+        let first = cache_row(1, 60, 40, 0, 1);
+        let mut other = cache_row(2, 100, uncounted, 0, 0);
+        other.cache_read_reported = reported;
+        other.cache_write_reported = Some(1);
+        other.usage_reported = usage;
+        other.cost = None;
+        other.attempts = 2;
+        insert_rows(&store, vec![first, other]);
+        let input = report_input(r#"{"group":"model"}"#);
+        let session = id("ses_one");
+        for scope in [None, Some(&session)] {
+            demand_support::prepare(&store.client(), scope, std::slice::from_ref(&input)).unwrap();
+            let (summary, report) = match scope {
+                None => (
+                    service.usage_all().unwrap(),
+                    service.usage_report_all(&input).unwrap(),
+                ),
+                Some(id) => (
+                    service.usage(id, None).unwrap(),
+                    service.usage_report(id, None, &input).unwrap(),
+                ),
+            };
+            let summary = summary.encode();
+            let report = report.encode();
+            for metrics in [
+                &summary,
+                at(&summary, "models.0"),
+                at(&report, "total"),
+                at(&report, "rows.0"),
+            ] {
+                assert_eq!(number(metrics, "tokens.cache.read"), 40. + uncounted as f64);
+                assert_eq!(
+                    at(metrics, "cacheReadReported"),
+                    &JsonValue::Bool(reported == Some(1))
+                );
+                assert_eq!(at(metrics, "cacheWriteReported"), &JsonValue::Bool(true));
+                assert_eq!(
+                    has(metrics, "cacheReportedInput")
+                        .then(|| number(metrics, "cacheReportedInput")),
+                    denominator,
+                    "read {uncounted}, reported {reported:?}, usage {usage:?}, {metrics:?}"
+                );
+                assert_eq!(number(metrics, "cost"), 1.);
+            }
+            for metrics in [&summary, at(&report, "total"), at(&report, "rows.0")] {
+                assert_eq!(number(metrics, "costCoverage.pricedRequests"), 1.);
+                assert_eq!(number(metrics, "costCoverage.unpricedRequests"), 1.);
+            }
+            assert_eq!(
+                number(&report, "total.usageReportedRequests"),
+                if usage == Some(1) { 2. } else { 1. }
+            );
+        }
+    }
+}
+
+#[test]
+fn cache_only_partial_attempt_keeps_read_subtotal_and_true_write_zero_without_an_input_ratio() {
+    let (store, service) = setup();
+    let mut row = cache_row(1, 0, 12, 0, 0);
+    row.usage_reported = Some(0);
+    row.cost = None;
+    row.cache_write_reported = Some(1);
+    row.attempts = 2;
+    insert_rows(&store, vec![row]);
+    let report = report(&store, &service, "ses_one", r#"{"group":"model"}"#);
+    for metrics in [at(&report, "total"), at(&report, "rows.0")] {
+        assert_eq!(number(metrics, "usageReportedRequests"), 0.);
+        assert_eq!(number(metrics, "tokens.cache.read"), 12.);
+        assert_eq!(number(metrics, "tokens.cache.write"), 0.);
+        assert_eq!(at(metrics, "cacheReadReported"), &JsonValue::Bool(false));
+        assert_eq!(at(metrics, "cacheWriteReported"), &JsonValue::Bool(true));
+        assert!(!has(metrics, "cacheReportedInput"));
+        assert!(!has(metrics, "cost"));
+    }
+}
+
+#[test]
 fn usage_stays_readable_while_a_session_keeps_writing_and_then_refreshes() {
     let (store, service) = setup();
     insert(&store, vec![Spec::new("ses_one", "prq_first", 1)]);

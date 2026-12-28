@@ -44,8 +44,13 @@ for (const [where, from, count] of [["far above", 20, 20], ["just above", 100, 1
       await Bun.sleep(800)
       const before = await page.evaluate(readingRow, top)
       expect(before).toBeGreaterThanOrEqual(0)
-      await page.evaluate(`window.insert(${from}, ${count})`)
+      await page.evaluate(`(() => {
+        const root=document.querySelector('.workspace__scroll'); window.positions=[]
+        const sample=()=> { window.positions.push((${readingRow}).top); window.driftFrame=requestAnimationFrame(sample) }
+        sample(); window.insert(${from}, ${count})
+      })()` )
       await Bun.sleep(1_500)
+      expect(await page.evaluate(`(() => { cancelAnimationFrame(window.driftFrame); return window.positions.length>1 && window.positions.every(top=>Math.abs(top-${before})<=1) })()`)).toBe(true)
       expect(Math.abs((await page.evaluate(readingRow, top)) - before)).toBeLessThanOrEqual(1)
     } finally { await page.close() }
   }, 60_000)

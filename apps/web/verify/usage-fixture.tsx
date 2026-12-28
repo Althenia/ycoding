@@ -177,6 +177,10 @@ const report = (input: UsageReportInput) => {
     speed: { samples: 15, generationSamples: 15, providerTimedSamples: 6, observedSamples: 9, meanTokensPerSecond: 36.1, outputTokensPerSecond: 34, firstOutputP50Ms: 330, firstOutputP95Ms: 940 } }
   const all = entries(input).map((row, index) => ({ ...row, ...dimensionsFor(input.group, index),
     ...(refreshCycle && revision > 0 && input.group === "day" ? { cost: (row.cost ?? 0) + revision, costProvenance: "current_catalog" as const, costCoverage: { pricedRequests: row.logical, unpricedRequests: 0 } } : {}),
+    ...(params.has("cache-coverage") && input.group === "day" ? {
+      cacheReadReported: index === 1 || index > 2, cacheWriteReported: index >= 2,
+      tokens: { ...tokens, cache: { read: index < 2 ? 0 : 5_600, write: index === 0 || index === 2 ? 0 : 320 } },
+    } : {}),
     ...(largeValues && input.group === "day" && index === 29 ? { physical: 7_720, tokens: { input: 2_267_963_225, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } : {}),
   }))
   const sorted = input.group === "day" ? all : [...all].sort((a, b) => {

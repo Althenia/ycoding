@@ -1047,7 +1047,7 @@ fn new_sessions_start_in_focus_and_restore_each_view_on_return() {
 }
 
 #[test]
-fn focus_shows_the_sky_and_owner_only_while_work_runs() {
+fn focus_keeps_running_shell_details_available_in_the_running_panel() {
     let mut app = fixture();
     app.shells = vec![crate::shell::Shell {
         id: "sh_one".into(),
@@ -1058,9 +1058,28 @@ fn focus_shows_the_sky_and_owner_only_while_work_runs() {
         info: json!({"command":"cargo test","status":"running","time":{"started":1000}}),
     }];
     for size in [(80, 24), (120, 42), (160, 48)] {
+        app.rail.tab = crate::rail::Tab::Changes;
         app.set_terminal_width(size.0);
         app.presentation_time = Some(12_000);
         let shown = screen(&app, size);
+        assert!(
+            !shown.contains("YCODING /") && !shown.contains("cargo test") && !shown.contains('☀'),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Background") && shown.contains("1 shell"),
+            "{shown}"
+        );
+        app.rail.tab = crate::rail::Tab::Running;
+        let inspect = |app: &App| {
+            crate::rail::render(app, 64, 64.0, 40)
+                .lines
+                .into_iter()
+                .map(|l| l.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let details = inspect(&app);
         for word in [
             "✦",
             "☀",
@@ -1071,10 +1090,10 @@ fn focus_shows_the_sky_and_owner_only_while_work_runs() {
             "↳ Team",
             "↳ Review",
         ] {
-            assert!(shown.contains(word), "{word} at {size:?}:\n{shown}");
+            assert!(details.contains(word), "{word} at {size:?}: {details}");
         }
         app.presentation_time = Some(14_000);
-        assert!(screen(&app, size).contains("13s"));
+        assert!(inspect(&app).contains("13s"));
     }
     app.shells.clear();
     let shown = screen(&app, (160, 48));
@@ -1394,6 +1413,9 @@ fn scene(kind: &str, light: bool) -> App {
         "timeline" => View::Timeline,
         _ => View::Board,
     };
+    if kind == "live" {
+        app.rail.changes = Some(true);
+    }
     if kind == "focus" {
         app.dock_live_decision();
     }
@@ -1502,7 +1524,7 @@ fn atelier_scenes_render_and_capture() {
             ],
         ),
         ("focus", &["Permission · bash", "Clear the stale benchmark"]),
-        ("live", &["Working", "to interrupt", "└ Running"]),
+        ("live", &["Working", "to interrupt", "Running"]),
         ("timeline", &["TIMELINE", "├──╮", "├──╯", "✕", "needs you"]),
         ("gates", &["APPROVAL GATE", "▸"]),
         ("settings", &["YCoding / Settings"]),
@@ -3233,8 +3255,14 @@ fn the_focus_spine_puts_a_node_on_every_event_and_a_thread_between_them() {
     assert_eq!(
         symbols(&app, (140, 46))[prompt - 1][1],
         "│",
-        "the thread runs into the prompt node"
+        "the thread runs into the prompt node at row {prompt}: {wide:?}\n{}",
+        screen(&app, (140, 46))
     );
+    let strip = crate::atelier::session_header_rows(&app, 46) - 1;
+    let rows = symbols(&app, (140, 46));
+    assert!(rows[strip][2..].concat().starts_with("Session: Atelier"));
+    assert!(rows[strip].concat().trim_end().ends_with("140×46"));
+    assert_eq!(gutter(&app, (99, 46))[strip], " ");
 
     let narrow = gutter(&app, (90, 46));
     for node in ["●", "○", "◦", "╎"] {
@@ -4098,6 +4126,72 @@ fn live_row(app: &App, size: (usize, usize)) -> Option<(usize, crate::testing::G
 }
 
 #[test]
+fn lifecycle_one_live_row_keeps_the_reader_and_draft_still() {
+    for size in [(209, 51), (80, 24)] {
+        let mut app = fixture();
+        app.rail.changes = Some(false);
+        app.transcript.messages[4]["time"] = json!({"created":5100});
+        app.draft.insert("retained draft");
+        let mut position = None;
+        let mut trace = Vec::new();
+        let reader = crate::view::chat_geometry(&app, size);
+        for (running, children, at) in [
+            (true, 0, 6000),
+            (true, 3, 26000),
+            (true, 1, 36000),
+            (false, 1, 36001),
+            (false, 0, 36002),
+        ] {
+            app.transcript.clock = Some(at);
+            app.transcript.running = running;
+            app.subagents = children;
+            let frame = view::frame(&app, size);
+            let rows = &frame.lines;
+            assert_eq!(
+                crate::view::chat_geometry(&app, size),
+                reader,
+                "{size:?} {trace:?}"
+            );
+            let draft = rows
+                .iter()
+                .position(|row| row.text.contains("retained draft"))
+                .unwrap();
+            let activity = rows
+                .iter()
+                .position(|row| row.text.contains("● Working") || row.text.contains("Background"));
+            let false_warning = rows.iter().any(|row| {
+                row.text.contains("no events for 20s")
+                    || row.text.contains("YCODING /")
+                    || row.text.contains("cooking")
+                    || row.text.contains("Synchronizing session")
+            });
+            trace.push((
+                running,
+                children,
+                draft,
+                activity,
+                false_warning,
+                crate::live::rows(&app, size.0).len(),
+            ));
+            if let Some(prev) = position {
+                assert_eq!(prev, draft, "{size:?} {trace:?}");
+            }
+            position = Some(draft);
+        }
+        eprintln!("live geometry {size:?} {trace:?}");
+        let live = trace[0].3.unwrap();
+        assert!(
+            trace[..4]
+                .iter()
+                .all(|row| row.3 == Some(live) && !row.4 && row.5 == 1),
+            "{trace:?}"
+        );
+        assert_eq!(trace[4].3, None);
+        assert_eq!(trace[4].5, 0);
+    }
+}
+
+#[test]
 fn signal_live_samples_hold_until_the_next_step() {
     let mut app = scene("live", false);
     app.transcript.clock = None;
@@ -4148,7 +4242,7 @@ fn the_live_row_shimmers_only_while_the_unit_runs_and_animations_are_on() {
     );
     assert_eq!(
         label(&at(&|_| {}, 0)),
-        label(&at(&|_| {}, crate::live::STALL_MS.min(sweep * 3))),
+        label(&at(&|_| {}, sweep * 3)),
         "the sweep repeats"
     );
     let still = |app: &mut App| {
@@ -4169,37 +4263,20 @@ fn the_live_row_shimmers_only_while_the_unit_runs_and_animations_are_on() {
 }
 
 #[test]
-fn a_stalled_unit_turns_the_live_label_toward_amber() {
-    let size = (160, 48);
+fn silence_does_not_present_a_stall_or_change_the_live_tone() {
     let mut app = scene("live", false);
-    let messages = app.transcript.messages.iter().collect::<Vec<_>>();
-    let latest = crate::sheet::live(&messages).unwrap().latest.unwrap();
-    let tone = |app: &App| {
-        let (row, grid) = live_row(app, size).expect("the live row");
-        let x = grid.rows()[row].find("Working").unwrap();
-        let x = grid.rows()[row][..x].chars().count();
-        (grid[(x as u16, row as u16)].fg, grid.rows()[row].clone())
+    app.apply_settings(crate::settings::Settings::with(
+        json!({"theme":{"name":"ycoding","mode":"dark"},"animations":false}),
+    ));
+    let mut sample = |at| {
+        app.transcript.clock = Some(at);
+        let (row, grid) = live_row(&app, (160, 48)).unwrap();
+        let text = &grid.rows()[row];
+        assert!(!text.contains("no events"), "{text}");
+        let x = text[..text.find("Working").unwrap()].chars().count();
+        grid[(x as u16, row as u16)].fg
     };
-    app.transcript.clock = Some(latest + 1_000);
-    let (fresh, text) = tone(&app);
-    assert!(!text.contains("no events"), "{text}");
-    app.transcript.clock = Some(latest + crate::live::STALL_MS + 1_000);
-    let (stalled, text) = tone(&app);
-    assert!(text.contains("no events for 20s"), "{text}");
-    assert_ne!(fresh, stalled, "the stall changes the label tone");
-    let distance =
-        |color: iocraft::Color, to: crate::style::Color| match (color, crate::testing::rgb(to)) {
-            (iocraft::Color::Rgb { r, g, b }, iocraft::Color::Rgb { r: x, g: y, b: z }) => {
-                (i32::from(r) - i32::from(x)).abs()
-                    + (i32::from(g) - i32::from(y)).abs()
-                    + (i32::from(b) - i32::from(z)).abs()
-            }
-            _ => i32::MAX,
-        };
-    assert!(
-        distance(stalled, crate::chrome::WARNING) < distance(fresh, crate::chrome::WARNING),
-        "stalled leans amber"
-    );
+    assert_eq!(sample(6_000), sample(86_000));
 }
 
 #[test]
@@ -5755,12 +5832,12 @@ fn narrow_board_tall_sheet_keeps_title_visible_and_gate_keeps_actions_visible() 
 }
 
 #[test]
-fn focus_live_bar_prioritizes_stall_warning_at_narrow_width() {
+fn narrow_live_row_preserves_agent_count_without_false_silence_warning() {
     let mut app = fixture();
     app.transcript.running = true;
     app.subagents = 3;
     app.transcript.messages[4]["time"] = json!({"created": 5_100});
-    app.transcript.clock = Some(5_100 + crate::live::STALL_MS + 5_000);
+    app.transcript.clock = Some(5_100 + 25_000);
     let rows = crate::live::rows(&app, 60);
     let joined = rows
         .into_iter()
@@ -5768,8 +5845,8 @@ fn focus_live_bar_prioritizes_stall_warning_at_narrow_width() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        joined.contains("no events for 20s"),
-        "stall warning must survive narrow live bar truncation:\n{joined}"
+        !joined.contains("no events") && joined.contains("3 subagents") && !joined.contains('\n'),
+        "one line must retain the agent count without warning:\n{joined}"
     );
 }
 
@@ -6611,6 +6688,16 @@ fn running_work_opens_office_and_five_safe_starters_on_board_and_focus() {
             app.sheets.classic = false;
             app.rail.changes = Some(true);
             app.subagents = 1;
+            if view_kind == View::Focus {
+                let shown = screen(&app, size);
+                assert!(
+                    shown.contains("Background")
+                        && !shown.contains("Explore a bicycle")
+                        && !shown.contains("YCODING /"),
+                    "{shown}"
+                );
+                app.rail.tab = crate::rail::Tab::Running;
+            }
             let frame = view::frame(&app, size);
             let (row, col) = frame
                 .lines

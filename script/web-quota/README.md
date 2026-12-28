@@ -4,7 +4,7 @@ Run from a clean checkout of the candidate revision, not from a release archive 
 
 ## Inputs
 
-The **after** side is the checkout's `HEAD` (for the Ubuntu handoff, `v0.4.3-alpha.2`). The **before** side is the same source with [the pre-pacing delta](./baseline.patch) applied in a fresh copy. This reproduces the twelve differing source files in the matched pair: four MoQ files, two protocol files, four runtime files, the shared browser transport and the relay core. Both keep the same surrounding fixes, including the reply recovery changes. Neither an older release nor an arbitrary copy of `main` is that baseline. Do not apply the delta to the candidate itself. If it fails to apply, stop: this fixture no longer describes that revision.
+The **after** side is the checkout's `HEAD`. The **before** side is the same source with [the pre-pacing delta](./baseline.patch) applied in a fresh copy. This reproduces the twelve differing source files in the matched pair: four MoQ files, two protocol files, four runtime files, the shared browser transport and the relay core. Both keep the same bulk scheduling, close handling and per-record ownership checks. Neither an older release nor an arbitrary copy of `main` is that baseline. Do not apply the delta to the candidate itself. If it fails to apply, stop: this fixture no longer describes that revision.
 
 Use Ubuntu 24.04 x64, a non-root user with browser sandbox support, Bash, Git, Python 3.10+, Node 22, Bun 1.4.5, Rust 1.100.1 and Chrome or Chromium 152+ with its native dependencies. The native build uses the build tools in [the Linux builder](../linux/Containerfile.builder); use `build-essential`, `cmake`, `pkg-config`, `protobuf-compiler`, `libprotobuf-dev`, `perl`, `git`, `ca-certificates`, `curl`, `unzip`, `bubblewrap` and `ripgrep`. Dependency installation and compilation may need network access. The measurements use loopback only; run on an isolated host with external networking disabled after preparation if required. Do not run with a real account or a user profile. Keep the same compiler, browser, feature flags and build mode for both sides.
 
@@ -32,7 +32,7 @@ for tree in "$BEFORE_TREE" "$AFTER_TREE"; do
     cd "$tree"
     bun install --frozen-lockfile
     bun run --cwd apps/web build
-    export CARGO_TARGET_DIR="$tree/target" YCODING_VERSION=0.4.3-alpha.2
+    export CARGO_TARGET_DIR="$tree/target" YCODING_VERSION=0.5.0
     cargo build --locked --release -p ycoding-runtime --bin ycoding-runtime
     cargo build --locked --release -p ycoding-tui --bin ycoding-tui
     ln -s ycoding-tui target/release/ycoding

@@ -97,6 +97,8 @@ pub(crate) struct Transcript {
     pub bounded: bool,
     pub compactions: Vec<Compaction>,
     pub running: bool,
+    pub(crate) last_progress: Option<Instant>,
+    pub(crate) execution_started: Option<u64>,
     pub anchor: Option<Anchor>,
     pub clock: Option<u64>,
     pub zone: Option<i64>,
@@ -201,12 +203,18 @@ impl Transcript {
         }
         self.fit(window::PARKED, window::PARKED);
         self.running = false;
+        self.last_progress = None;
+        self.execution_started = None;
         self.reset_execution_observation();
     }
 
     pub fn sample_execution(&mut self, running: bool) {
         if matches!(self.execution, ExecutionObservation::Sample) {
             self.running = running;
+            if !running {
+                self.last_progress = None;
+                self.execution_started = None;
+            }
         }
     }
 
@@ -704,7 +712,22 @@ impl Transcript {
         {
             self.note(session, seq, event);
         }
-        self.live(|live| live.apply(session, epoch, event))
+        let result = self.live(|live| live.apply(session, epoch, event));
+        if !self.running {
+            self.last_progress = None;
+            self.execution_started = None;
+        } else if result == Event::Applied
+            && field(event, "type").is_some_and(|kind| {
+                kind == "session.execution.started"
+                    || kind.starts_with("session.step.")
+                    || kind.starts_with("session.text.")
+                    || kind.starts_with("session.reasoning.")
+                    || kind.starts_with("session.tool.")
+            })
+        {
+            self.last_progress = Some(Instant::now());
+        }
+        result
     }
 
     /// Records what a durable event changed and brings rows up to date that were read apart from
@@ -804,15 +827,20 @@ impl Transcript {
                 "session.execution.started" => Some(true),
                 "session.execution.succeeded"
                 | "session.execution.failed"
-                | "session.execution.interrupted" => Some(false),
+                | "session.execution.interrupted"
+                | "session.deleted" => Some(false),
                 _ => None,
             };
             if let Some(running) = running {
                 if matches!(self.execution, ExecutionObservation::Durable(seen) if seen >= seq) {
                     return Event::Ignored;
                 }
+                if running && self.through.is_some_and(|seen| seen > seq) {
+                    return Event::Ignored;
+                }
                 self.execution = ExecutionObservation::Durable(seq);
                 self.running = running;
+                self.execution_started = event["created"].as_u64().filter(|_| running);
             }
             if self.through.is_some_and(|seen| seen >= seq) {
                 return Event::Ignored;
@@ -860,7 +888,9 @@ impl Transcript {
                 {
                     self.remove(id);
                 }
-                if kind == "session.input.promoted" {
+                if kind == "session.input.promoted"
+                    && input.is_none_or(|id| self.find(id).is_none())
+                {
                     return Event::Resnapshot;
                 }
             }
@@ -896,7 +926,6 @@ impl Transcript {
                 for id in std::mem::take(&mut self.overlay_messages) {
                     self.overlay.settle_message(session, &id);
                 }
-                return Event::Resnapshot;
             }
             "session.status" if field(data, "sessionID") == Some(session) => {
                 self.messages
@@ -938,7 +967,9 @@ impl Transcript {
                         message["time"]["completed"] = event["created"].clone();
                     }
                 }
-                return Event::Resnapshot;
+                if field(data, "assistantMessageID").is_none_or(|id| self.find(id).is_none()) {
+                    return Event::Resnapshot;
+                }
             }
             "session.retry.scheduled" | "session.step.rerouted" => {
                 if let Some(id) = field(data, "assistantMessageID") {
@@ -973,16 +1004,16 @@ impl Transcript {
                 }
                 self.messages.push(message);
             }
-            "session.moved"
-            | "session.deleted"
-            | "session.archived"
-            | "session.unarchived"
-            | "session.compaction.ended"
+            "session.compaction.ended"
             | "session.compaction.started"
             | "session.compaction.failed"
             | "session.shell.started"
             | "session.shell.ended"
-            | "session.context.observed"
+            | "session.context.observed" => {}
+            "session.moved"
+            | "session.deleted"
+            | "session.archived"
+            | "session.unarchived"
             | "session.skill.activated"
             | "session.model.selected"
             | "session.agent.selected"
@@ -2490,7 +2521,7 @@ mod tests {
         view.event("ses_a","epoch_a",&event("session.input.admitted",11,json!({"inputID":"msg_exact","input":{"type":"user","delivery":"queue","data":{"text":"queued text"}}})));
         assert_eq!(view.pending("msg_exact").unwrap()["delivery"], "queue");
         let promoted = event("session.input.promoted", 13, json!({"inputID":"msg_exact"}));
-        assert_eq!(view.event("ses_a", "epoch_a", &promoted), Event::Resnapshot);
+        assert_eq!(view.event("ses_a", "epoch_a", &promoted), Event::Applied);
         assert_eq!(view.find("msg_exact").unwrap()["text"], "queued text");
         assert!(view.pending("msg_exact").is_none());
         assert_eq!(view.event("ses_a", "epoch_a", &promoted), Event::Ignored);
@@ -2898,7 +2929,7 @@ mod tests {
                 "epoch_a",
                 &make("session.step.ended", Some(18), json!({}))
             ),
-            Event::Resnapshot
+            Event::Applied
         );
         assert_eq!(
             view.event(

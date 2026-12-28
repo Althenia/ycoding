@@ -309,6 +309,13 @@ pub enum Branch {
     Unknown,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingDeletion {
+    pub revision: u64,
+    pub search: String,
+    pub rows: Vec<(usize, SessionRow)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub meeting: crate::meeting::View,
@@ -323,6 +330,9 @@ pub struct State {
     pub monitoring_read_at: Option<u64>,
     pub page: Page,
     pub sessions: Read<AtRevision<SessionPage>>,
+    pub sessions_search: String,
+    pub sessions_error: Option<String>,
+    pub sessions_boundary: Option<(u64, String)>,
     pub dot_threads: Read<AtRevision<Vec<DotThreadSummary>>>,
     pub dot_threads_search: String,
     pub pinned_dot_threads: Vec<String>,
@@ -357,6 +367,8 @@ pub struct State {
     pub session_action: SessionAction,
     pub pin_note: Option<Note>,
     pub pending_archives: std::collections::BTreeSet<String>,
+    pub(crate) deleting: BTreeMap<String, PendingDeletion>,
+    pub(crate) deleted: std::collections::VecDeque<String>,
     pub reaction_note: Option<ReactionNote>,
     pub scenarios:
         std::collections::BTreeMap<crate::scenario_sync::Key, crate::scenario_sync::Block>,
@@ -865,6 +877,9 @@ impl State {
     }
 
     pub(crate) fn work_idle(&self) -> bool {
+        if self.sessions_error.is_some() {
+            return false;
+        }
         match &self.sessions {
             Read::Unavailable => true,
             Read::Ready(page) => page
@@ -1877,6 +1892,8 @@ pub(crate) struct TranscriptPages {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Reading {
     pub pending: Option<Place>,
+    pub failed_before: bool,
+    pub request: u64,
     pub part: Option<LargePart>,
     pub search: Option<TranscriptSearch>,
 }

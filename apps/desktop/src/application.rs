@@ -1100,7 +1100,7 @@ enum Job {
     },
     MoreTranscript {
         revision: u64,
-        generation: u64,
+        claim: TranscriptClaim,
         session_id: String,
         place: Place,
         outcome:
@@ -1211,7 +1211,7 @@ enum Job {
     EndedSession {
         revision: u64,
         session_id: String,
-        removed: bool,
+        removed: Option<bool>,
     },
     ListedArchive {
         revision: u64,
@@ -2418,7 +2418,8 @@ async fn window_loop(
                         cursor: next,
                     } => {
                         let visible = lock(&snapshot);
-                        let allowed = matches!(&visible.sessions, ui::Read::Ready(page) if page.revision == revision && page.value.next.as_deref() == Some(next.as_str()));
+                        let allowed = visible.sessions_search == view.search
+                            && matches!(&visible.sessions, ui::Read::Ready(page) if page.revision == revision && page.value.next.as_deref() == Some(next.as_str()));
                         drop(visible);
                         if workspace.revision() != Some(revision) || !allowed {
                             continue;
@@ -2488,7 +2489,7 @@ async fn window_loop(
                             continue;
                         }
                         let mut state = lock(&snapshot);
-                        let Some(generation) = claim_transcript_page(
+                        let Some(claim) = claim_transcript_page(
                             snapshot.edit(&mut state),
                             revision,
                             &session_id,
@@ -2506,7 +2507,7 @@ async fn window_loop(
                                 workspace.transcript_page(&session_id, place.clone()).await;
                             Job::MoreTranscript {
                                 revision,
-                                generation,
+                                claim,
                                 session_id,
                                 place,
                                 outcome: Box::new(outcome),
@@ -3978,6 +3979,7 @@ async fn window_loop(
                             let mut state = lock(&snapshot);
                             if state.pending_archives.contains(&session_id)
                                 || state.session_action.busy
+                                    && state.chat.selected_session.as_ref() == Some(&session_id)
                                 || state.session_action.uncertain.as_ref() == Some(&session_id)
                                 || !crate::view::visible(&state.sessions, Some(revision))
                                     .is_some_and(|page| {
@@ -4405,6 +4407,16 @@ async fn window_loop(
                                 .priority_managing
                                 .insert((revision, session_id.clone(), kind))
                             {
+                                continue;
+                            }
+                            if kind == PriorityControl::Delete
+                                && !begin_deleting(
+                                    snapshot.edit(&mut lock(&snapshot)),
+                                    revision,
+                                    &session_id,
+                                )
+                            {
+                                view.priority_managing.remove(&(revision, session_id, kind));
                                 continue;
                             }
                             update(&snapshot, |state| {
@@ -4874,6 +4886,24 @@ async fn window_loop(
                                 state.project_board = None;
                             });
                         }
+                        let same_source = source.is_some() && view.project_source == source;
+                        let uncertain = {
+                            let mut current = lock(&snapshot);
+                            let state = snapshot.edit(&mut current);
+                            if !same_source {
+                                state.deleted.clear();
+                            }
+                            let interrupted = std::mem::take(&mut state.deleting);
+                            if !interrupted.is_empty() {
+                                state.notice = Some("Deletion unconfirmed after reconnect.".into());
+                            }
+                            interrupted
+                        };
+                        if same_source {
+                            for session_id in uncertain.into_keys() {
+                                check_deleted(&workspace, &mut jobs, ready.revision, session_id);
+                            }
+                        }
                         view.project_source = source;
                         lock(&view.live_overlay).clear_all();
                         for entry in &mut view.outbox {
@@ -4969,7 +4999,9 @@ async fn window_loop(
                                 lock(&view.live_overlay).clear_session(session_id);
                                 if view.selected.as_ref() == Some(session_id) {
                                     update(&snapshot, |state| {
-                                        state.notice = Some(SESSION_TRACK_ENDED.into());
+                                        if !state.deleting.contains_key(session_id) {
+                                            state.notice = Some(SESSION_TRACK_ENDED.into());
+                                        }
                                     });
                                     let workspace = workspace.clone();
                                     let session_id = session_id.clone();
@@ -6020,158 +6052,182 @@ async fn window_loop(
                     } else {
                         view.managing = false;
                     }
-                    let owner = view.selected.as_deref() == Some(session_id.as_str());
-                    let confirmed =
-                        outcome.is_ok() && owner && workspace.revision() == Some(revision);
-                    let (fork, policy) = match &outcome {
-                        Ok(result) if confirmed => (result.fork.clone(), result.policy.clone()),
-                        _ => (None, None),
-                    };
-                    update(&snapshot, |state| {
-                        if priority.is_none() {
-                            state.session_action.busy = false;
+                    if change == ui::SessionManage::Delete {
+                        if workspace.revision() != Some(revision) {
+                            continue;
                         }
-                        if confirmed {
-                            state.session_action.note = None;
-                            state.session_action.completed = state.session_action.started;
-                            if let Some((archived, removed)) = confirmed_archive_state(&change) {
-                                mark_archived(state, revision, &session_id, archived, removed);
-                            }
-                            state.session_action.accepted_goal = match &change {
-                                ui::SessionManage::SetGoal { text, .. } => {
-                                    Some((session_id.clone(), text.clone()))
+                        if !lock(&snapshot).deleting.contains_key(&session_id) {
+                            continue;
+                        }
+                        view.cancel_refresh(&mut pending_reads);
+                        match outcome {
+                            Ok(_) => finish_deleting(&mut view, &snapshot, revision, &session_id),
+                            Err(error) => {
+                                let uncertain = matches!(
+                                    &error,
+                                    WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_)
+                                );
+                                update(&snapshot, |state| {
+                                    restore_deleting(state, revision, &session_id);
+                                    state.notice = Some(if uncertain {
+                                        format!("Deletion unconfirmed: {error}")
+                                    } else {
+                                        format!("Delete failed: {error}")
+                                    });
+                                });
+                                if uncertain {
+                                    check_deleted(&workspace, &mut jobs, revision, session_id);
                                 }
-                                _ => None,
-                            };
-                            if let Some(updated_policy) = policy.clone()
-                                && let Some(companion) = state.companion.as_mut()
-                                && companion.owner.session == session_id
-                                && companion.owner.revision == revision
-                                && let ui::Read::Ready(context) = &mut companion.context
-                            {
-                                context.policy = Ok(updated_policy);
                             }
-                            if let Ok(result) = &outcome
-                                && let Some(report) = &result.report
-                            {
-                                state.notice = Some(report.clone());
+                        }
+                        pending_reads.rail = true;
+                        pending_reads.page = true;
+                    } else {
+                        let owner = view.selected.as_deref() == Some(session_id.as_str());
+                        let confirmed =
+                            outcome.is_ok() && owner && workspace.revision() == Some(revision);
+                        let (fork, policy) = match &outcome {
+                            Ok(result) if confirmed => (result.fork.clone(), result.policy.clone()),
+                            _ => (None, None),
+                        };
+                        update(&snapshot, |state| {
+                            if priority.is_none() {
+                                state.session_action.busy = false;
                             }
-                            if change.changes_policy() {
-                                state.notice = Some(match &change {
-                                    ui::SessionManage::StopGoal { .. } => {
-                                        "Session goal stopped.".into()
+                            if confirmed {
+                                state.session_action.note = None;
+                                state.session_action.completed = state.session_action.started;
+                                if let Some((archived, removed)) = confirmed_archive_state(&change)
+                                {
+                                    mark_archived(state, revision, &session_id, archived, removed);
+                                }
+                                state.session_action.accepted_goal = match &change {
+                                    ui::SessionManage::SetGoal { text, .. } => {
+                                        Some((session_id.clone(), text.clone()))
                                     }
-                                    ui::SessionManage::SetGoal { .. } => {
-                                        "Session goal accepted.".into()
-                                    }
-                                    ui::SessionManage::CompleteGoal { .. } => {
-                                        "Session goal marked complete.".into()
-                                    }
-                                    ui::SessionManage::Sandbox
-                                    | ui::SessionManage::SetExecution { .. } => {
-                                        match policy.as_ref() {
-                                            Some(updated) => format!(
-                                                "Execution mode set to {}.",
-                                                updated.execution.label()
-                                            ),
-                                            None => "Execution mode updated.".into(),
+                                    _ => None,
+                                };
+                                if let Some(updated_policy) = policy.clone()
+                                    && let Some(companion) = state.companion.as_mut()
+                                    && companion.owner.session == session_id
+                                    && companion.owner.revision == revision
+                                    && let ui::Read::Ready(context) = &mut companion.context
+                                {
+                                    context.policy = Ok(updated_policy);
+                                }
+                                if let Ok(result) = &outcome
+                                    && let Some(report) = &result.report
+                                {
+                                    state.notice = Some(report.clone());
+                                }
+                                if change.changes_policy() {
+                                    state.notice = Some(match &change {
+                                        ui::SessionManage::StopGoal { .. } => {
+                                            "Session goal stopped.".into()
                                         }
+                                        ui::SessionManage::SetGoal { .. } => {
+                                            "Session goal accepted.".into()
+                                        }
+                                        ui::SessionManage::CompleteGoal { .. } => {
+                                            "Session goal marked complete.".into()
+                                        }
+                                        ui::SessionManage::Sandbox
+                                        | ui::SessionManage::SetExecution { .. } => {
+                                            match policy.as_ref() {
+                                                Some(updated) => format!(
+                                                    "Execution mode set to {}.",
+                                                    updated.execution.label()
+                                                ),
+                                                None => "Execution mode updated.".into(),
+                                            }
+                                        }
+                                        ui::SessionManage::ApplyAutonomy { .. }
+                                        | ui::SessionManage::SetApproval(_) => {
+                                            "Session autonomy updated.".into()
+                                        }
+                                        ui::SessionManage::SaveAutonomyDefault { .. } => {
+                                            "Autonomy default updated.".into()
+                                        }
+                                        _ => "Review deferral updated.".into(),
+                                    });
+                                }
+                            } else if let Some(kind) = priority {
+                                let detail = outcome.err().map_or_else(
+                                    || SESSION_ACTION_UNCONFIRMED.to_owned(),
+                                    |error| error.to_string(),
+                                );
+                                let message = match kind {
+                                    PriorityControl::Delete => format!("Delete failed: {detail}"),
+                                    PriorityControl::Execution => {
+                                        format!("Execution mode update failed: {detail}")
                                     }
-                                    ui::SessionManage::ApplyAutonomy { .. }
-                                    | ui::SessionManage::SetApproval(_) => {
-                                        "Session autonomy updated.".into()
+                                    PriorityControl::Autonomy => {
+                                        format!("Autonomy update failed: {detail}")
                                     }
-                                    ui::SessionManage::SaveAutonomyDefault { .. } => {
-                                        "Autonomy default updated.".into()
-                                    }
-                                    _ => "Review deferral updated.".into(),
+                                };
+                                if owner {
+                                    state.session_action.note = Some(message.clone());
+                                    state.notice = Some(message);
+                                } else if workspace.revision() == Some(revision) {
+                                    state.notice = Some(message);
+                                }
+                            } else if owner {
+                                if !matches!(
+                                    (&change, &outcome),
+                                    (
+                                        ui::SessionManage::SetGoal { .. }
+                                            | ui::SessionManage::ForkAt { .. },
+                                        Err(WorkspaceError::NotSent(_) | WorkspaceError::Refused(_))
+                                    )
+                                ) {
+                                    state.session_action.uncertain = Some(session_id.clone());
+                                }
+                                state.session_action.note = Some(outcome.err().map_or_else(
+                                    || SESSION_ACTION_UNCONFIRMED.to_owned(),
+                                    |error| error.to_string(),
+                                ));
+                            }
+                        });
+                        if owner
+                            && workspace.revision() == Some(revision)
+                            && change.changes_policy()
+                        {
+                            let owner = lock(&snapshot).companion.as_ref().and_then(|data| {
+                                matches!(&data.context, ui::Read::Ready(_))
+                                    .then(|| data.owner.clone())
+                            });
+                            if let Some(owner) = owner {
+                                start_companion(
+                                    &workspace,
+                                    &snapshot,
+                                    &mut view,
+                                    &mut jobs,
+                                    companion::Request {
+                                        owner,
+                                        query: companion::Query::Context,
+                                    },
+                                );
+                            }
+                        }
+                        if let Some(fork) = fork {
+                            if !matches!(&change, ui::SessionManage::ForkAt { .. })
+                                || crate::view::current_fork(&lock(&snapshot), &change)
+                            {
+                                open_session(&mut view, &snapshot, &mut pending_reads, fork);
+                            } else {
+                                update(&snapshot, |state| {
+                                    state.notice =
+                                        Some("Fork created. Open it from Sessions.".into())
                                 });
                             }
-                        } else if let Some(kind) = priority {
-                            let detail = outcome.err().map_or_else(
-                                || SESSION_ACTION_UNCONFIRMED.to_owned(),
-                                |error| error.to_string(),
-                            );
-                            let message = match kind {
-                                PriorityControl::Delete => format!("Delete failed: {detail}"),
-                                PriorityControl::Execution => {
-                                    format!("Execution mode update failed: {detail}")
-                                }
-                                PriorityControl::Autonomy => {
-                                    format!("Autonomy update failed: {detail}")
-                                }
-                            };
-                            if owner {
-                                state.session_action.note = Some(message.clone());
-                                state.notice = Some(message);
-                            } else if workspace.revision() == Some(revision) {
-                                state.notice = Some(message);
-                            }
-                        } else if owner {
-                            if !matches!(
-                                (&change, &outcome),
-                                (
-                                    ui::SessionManage::SetGoal { .. }
-                                        | ui::SessionManage::ForkAt { .. },
-                                    Err(WorkspaceError::NotSent(_) | WorkspaceError::Refused(_))
-                                )
-                            ) {
-                                state.session_action.uncertain = Some(session_id.clone());
-                            }
-                            state.session_action.note = Some(outcome.err().map_or_else(
-                                || SESSION_ACTION_UNCONFIRMED.to_owned(),
-                                |error| error.to_string(),
-                            ));
                         }
-                    });
-                    if owner && workspace.revision() == Some(revision) && change.changes_policy() {
-                        let owner = lock(&snapshot).companion.as_ref().and_then(|data| {
-                            matches!(&data.context, ui::Read::Ready(_)).then(|| data.owner.clone())
-                        });
-                        if let Some(owner) = owner {
-                            start_companion(
-                                &workspace,
-                                &snapshot,
-                                &mut view,
-                                &mut jobs,
-                                companion::Request {
-                                    owner,
-                                    query: companion::Query::Context,
-                                },
-                            );
-                        }
-                    }
-                    if confirmed && change == ui::SessionManage::Delete {
-                        view.cancel_refresh(&mut pending_reads);
-                        if let Some(previous) = view.selected.take() {
-                            lock(&view.live_overlay).clear_session(&previous);
-                        }
-                        update(&snapshot, |state| {
-                            clear_chat(state);
-                            clear_session_action(state);
-                            state.notice = Some("Session deleted.".into());
-                            state.page = ui::Page::Sessions;
-                            state.workspace = ui::Read::Unavailable;
-                        });
-                        pending_reads.page = true;
-                    }
-                    if let Some(fork) = fork {
-                        if !matches!(&change, ui::SessionManage::ForkAt { .. })
-                            || crate::view::current_fork(&lock(&snapshot), &change)
-                        {
-                            open_session(&mut view, &snapshot, &mut pending_reads, fork);
-                        } else {
-                            update(&snapshot, |state| {
-                                state.notice = Some("Fork created. Open it from Sessions.".into())
+                        if workspace.revision() == Some(revision) {
+                            pending_reads.union(Reads {
+                                rail: true,
+                                chat: true,
+                                ..Reads::default()
                             });
                         }
-                    }
-                    if workspace.revision() == Some(revision) {
-                        pending_reads.union(Reads {
-                            rail: true,
-                            chat: true,
-                            ..Reads::default()
-                        });
                     }
                 }
                 Some(Ok(Job::EndedSession {
@@ -6179,10 +6235,18 @@ async fn window_loop(
                     session_id,
                     removed,
                 })) => {
-                    if removed && workspace.revision() == Some(revision) {
-                        publish(&workspace, &snapshot, revision, |state| {
-                            mark_archived(state, revision, &session_id, true, true);
-                        });
+                    if let Some(permanent) = removed
+                        && workspace.revision() == Some(revision)
+                    {
+                        view.cancel_refresh(&mut pending_reads);
+                        if permanent {
+                            finish_deleting(&mut view, &snapshot, revision, &session_id);
+                            pending_reads.page = true;
+                        } else {
+                            publish(&workspace, &snapshot, revision, |state| {
+                                mark_archived(state, revision, &session_id, true, true)
+                            });
+                        }
                         pending_reads.rail = true;
                     }
                 }
@@ -6355,22 +6419,23 @@ async fn window_loop(
                 }
                 Some(Ok(Job::MoreTranscript {
                     revision,
-                    generation,
+                    claim,
                     session_id,
                     place,
                     outcome,
                 })) => {
                     publish(&workspace, &snapshot, revision, |state| {
-                        if let Some(reader) = settle_transcript_page(
+                        let Some(reader) = settle_transcript_page(
                             state,
                             revision,
-                            generation,
+                            claim,
                             &session_id,
                             &place,
                             *outcome,
-                        ) {
-                            snapshot.read_at(&session_id, reader);
-                        }
+                        ) else {
+                            return;
+                        };
+                        snapshot.read_at(&session_id, reader);
                         if let Some(history) = resident_head(state, &session_id) {
                             lock(&snapshot.windows).remember(&history.page);
                         }
@@ -7714,6 +7779,13 @@ fn open_session_with_project(
     session_id: String,
     project: Option<String>,
 ) {
+    let deletion_started = {
+        let state = lock(snapshot);
+        state.deleted.contains(&session_id) || state.deleting.contains_key(&session_id)
+    };
+    if deletion_started {
+        return;
+    }
     view.pending_input_request = view.pending_input_request.wrapping_add(1);
     if let Some(job) = view.attachment_job.take() {
         job.abort();
@@ -9876,7 +9948,11 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.connection.phase = phase;
         state.connection.cause = cause;
         if !reconnecting {
+            state.deleted.clear();
+            state.deleting.clear();
             state.sessions = ui::Read::Unavailable;
+            state.sessions_boundary = None;
+            state.sessions_error = None;
             state.dot_threads = ui::Read::Unavailable;
             state.dot_thread = None;
             state.workspace = ui::Read::Unavailable;
@@ -10318,6 +10394,44 @@ async fn refresh_with_usage(
     .await
 }
 
+async fn session_range(
+    workspace: &Workspace,
+    request: &Refresh,
+    boundary: Option<&(u64, String)>,
+) -> Result<workspace::SessionPage, WorkspaceError> {
+    let mut cursor = request.cursor.clone();
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    loop {
+        if let Some((_, token)) = &cursor {
+            seen.insert(token.clone());
+        }
+        let page = workspace
+            .sessions(PageInput {
+                search: request.search.clone(),
+                cursor,
+            })
+            .await?;
+        if page.revision != request.revision {
+            return Err(INVALID_DATA);
+        }
+        let next = page.value.next;
+        if next.as_ref().is_some_and(|token| seen.contains(token)) {
+            return Err(INVALID_DATA);
+        }
+        let reached = boundary.is_none_or(|(updated, id)| {
+            page.value.items.iter().any(|item| {
+                item.parent_id.is_none() && (item.updated as u64, &item.id) <= (*updated, id)
+            })
+        });
+        items.extend(page.value.items);
+        if reached || next.is_none() {
+            return Ok(workspace::SessionPage { items, next });
+        }
+        cursor = next.map(|token| (request.revision, token));
+    }
+}
+
 async fn refresh_with_overlay(
     workspace: Workspace,
     snapshot: Snapshot,
@@ -10336,27 +10450,33 @@ async fn refresh_with_overlay(
             .as_ref()
             .is_some_and(|(serial, client)| client.session_coverage(id) == Some(*serial))
     };
-    let append = request.cursor.is_some();
-    let previous = if append {
-        match &lock(&snapshot).sessions {
-            ui::Read::Ready(page) if page.revision == request.revision => page.value.items.clone(),
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
     let rail = async {
         if !request.reads.rail {
             return;
         }
-        let dot_directory = active_dot_directory(&lock(&snapshot));
-        if !append {
-            update(&snapshot, |state| {
-                if !matches!(state.sessions, ui::Read::Ready(_)) {
-                    state.sessions = ui::Read::Loading;
-                }
-            });
-        }
+        let append = request.cursor.is_some();
+        let current = |state: &ui::State| {
+            state.sessions_search == request.search && request.cursor.as_ref().is_none_or(|(revision, cursor)| {
+                *revision == request.revision && matches!(&state.sessions, ui::Read::Ready(page) if page.revision == *revision && page.value.next.as_ref() == Some(cursor))
+            })
+        };
+        let (dot_directory, boundary) = {
+            let mut state = lock(&snapshot);
+            if state.connection.revision() != Some(request.revision) || append && !current(&state) {
+                return;
+            }
+            if !current(&state) || !matches!(state.sessions, ui::Read::Ready(_)) {
+                let state = snapshot.edit(&mut state);
+                state.sessions_search.clone_from(&request.search);
+                state.sessions_boundary = None;
+                state.sessions_error = None;
+                state.sessions = ui::Read::Loading;
+            }
+            (
+                active_dot_directory(&state),
+                state.sessions_boundary.clone(),
+            )
+        };
         let dot_threads_future = async {
             if append {
                 None
@@ -10369,24 +10489,18 @@ async fn refresh_with_overlay(
             }
         };
         let (sessions, (running, waiting), dot_threads) = futures_util::join!(
-            workspace.sessions(PageInput {
-                search: request.search.clone(),
-                cursor: request.cursor.clone(),
-            }),
+            session_range(
+                &workspace,
+                &request,
+                if append { None } else { boundary.as_ref() }
+            ),
             workspace.directory_activity(request.revision),
             dot_threads_future,
         );
         publish(&workspace, &snapshot, request.revision, |state| {
-            let known: HashMap<String, (bool, bool)> = match &state.sessions {
-                ui::Read::Ready(page) => page
-                    .value
-                    .items
-                    .iter()
-                    .filter(|row| row.status_known)
-                    .map(|row| (row.id.clone(), (row.running, row.waiting)))
-                    .collect(),
-                _ => HashMap::new(),
-            };
+            if !current(state) || state.sessions_boundary != boundary {
+                return;
+            }
             if let Some(dot_threads) = dot_threads {
                 match dot_threads {
                     Ok(threads) if threads.revision == request.revision => {
@@ -10409,32 +10523,63 @@ async fn refresh_with_overlay(
                     }
                 }
             }
-            state.sessions = to_read(sessions, |page| {
-                let mut items = previous;
-                for item in page.items {
-                    if let Some(existing) = items.iter_mut().find(|existing| existing.id == item.id)
-                    {
-                        *existing = session_row(item);
+            let previous = crate::view::visible(&state.sessions, Some(request.revision));
+            let page = match sessions {
+                Ok(page) => page,
+                Err(error) => {
+                    if previous.is_some() {
+                        state.sessions_error = Some(error.to_string());
                     } else {
-                        items.push(session_row(item));
+                        state.sessions = ui::Read::Failed(error.to_string());
                     }
+                    return;
                 }
-                for row in &mut items {
-                    let last = known.get(&row.id);
-                    row.running = match &running {
-                        Some(ids) => ids.contains(&row.id),
-                        None => last.is_some_and(|known| known.0),
-                    };
-                    row.waiting = match &waiting {
-                        Some(ids) => ids.contains(&row.id),
-                        None => last.is_some_and(|known| known.1),
-                    };
-                    row.status_known = (running.is_some() && waiting.is_some()) || last.is_some();
+            };
+            state.sessions_error = None;
+            if (append || boundary.is_some())
+                && let Some(last) = page.items.iter().rfind(|item| item.parent_id.is_none())
+            {
+                state.sessions_boundary = Some((last.updated as u64, last.id.clone()));
+            }
+            let prior = previous.map_or(&[][..], |page| page.items.as_slice());
+            let known: HashMap<_, _> = prior
+                .iter()
+                .filter(|row| row.status_known)
+                .map(|row| (row.id.as_str(), row))
+                .collect();
+            let mut items = if append { prior.to_vec() } else { Vec::new() };
+            let mut positions: HashMap<_, _> = items
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (row.id.clone(), i))
+                .collect();
+            for item in page.items {
+                let index = *positions.entry(item.id.clone()).or_insert(items.len());
+                if index == items.len() {
+                    items.push(session_row(item));
+                } else {
+                    items[index] = session_row(item);
                 }
-                ui::SessionPage {
+            }
+            for row in &mut items {
+                let last = known.get(row.id.as_str());
+                row.running = running.as_ref().map_or_else(
+                    || last.is_some_and(|row| row.running),
+                    |ids| ids.contains(&row.id),
+                );
+                row.waiting = waiting.as_ref().map_or_else(
+                    || last.is_some_and(|row| row.waiting),
+                    |ids| ids.contains(&row.id),
+                );
+                row.status_known = (running.is_some() && waiting.is_some()) || last.is_some();
+            }
+            filter_retired(state, &mut items);
+            state.sessions = ui::Read::Ready(ui::AtRevision {
+                revision: request.revision,
+                value: ui::SessionPage {
                     items,
                     next: page.next,
-                }
+                },
             });
         });
     };
@@ -10579,6 +10724,7 @@ async fn refresh_with_overlay(
             }
             if matches!(&transcript, Err(WorkspaceError::SessionRemoved)) {
                 lock(&live_overlay).clear_session(id);
+                retire_deleted(state, request.revision, id);
                 clear_chat(state);
                 clear_session_action(state);
                 state.page = ui::Page::Sessions;
@@ -10643,6 +10789,22 @@ async fn refresh_with_overlay(
                 let mut reading = resident
                     .map(|history| history.reading.clone())
                     .unwrap_or_default();
+                let error = resident
+                    .filter(|history| {
+                        history.revision == request.revision
+                            && history.generation == generation
+                            && history.reading.failed_before
+                            && history.page.before.is_some()
+                            && history.page.before == page.before
+                            && history.page.first() == page.first()
+                            && history.page.gap == page.gap
+                            && history.page.revert == page.revert
+                            && history.page.epoch == page.epoch
+                            && history.page.origin == page.origin
+                            && history.page.session == page.session
+                    })
+                    .and_then(|history| history.error.clone());
+                reading.failed_before = error.is_some();
                 reading.pending = None;
                 reading
                     .part
@@ -10659,6 +10821,7 @@ async fn refresh_with_overlay(
                         Workspace::project_transcript(page)?,
                         prepend,
                         reading,
+                        error,
                         header,
                     ),
                 })
@@ -10675,8 +10838,9 @@ async fn refresh_with_overlay(
                 return;
             }
             state.chat.transcript_refresh_error = None;
-            state.chat.transcript =
-                to_read(transcript, |(mut transcript, prepend, reading, header)| {
+            state.chat.transcript = to_read(
+                transcript,
+                |(mut transcript, prepend, reading, error, header)| {
                     apply_header(state, header);
                     let recent = state.recent_models.get_or_insert_with(|| ui::AtRevision {
                         revision: request.revision,
@@ -10735,12 +10899,13 @@ async fn refresh_with_overlay(
                         generation,
                         page: transcript.page,
                         loading: false,
-                        error: None,
+                        error,
                         prepend,
                         reading,
                     });
                     messages
-                });
+                },
+            );
             if let ui::Read::Failed(error) = &state.chat.transcript {
                 state.chat.context = ui::Read::Failed(error.clone());
                 state.chat.context_transcript = ui::Read::Failed(error.clone());
@@ -11303,12 +11468,21 @@ async fn refresh_with_overlay(
     removed.into_inner().ok().flatten()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TranscriptClaim {
+    generation: u64,
+    request: u64,
+}
+
 fn claim_transcript_page(
     state: &mut ui::State,
     revision: u64,
     session_id: &str,
     place: &Place,
-) -> Option<u64> {
+) -> Option<TranscriptClaim> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
     let generation = state.connection.generation;
     if state.connection.revision() != Some(revision)
         || state.chat.selected_session.as_deref() != Some(session_id)
@@ -11324,7 +11498,11 @@ fn claim_transcript_page(
         Place::Search { .. } => true,
         Place::Newest => false,
     };
-    if history.revision != revision || history.generation != generation || !known || history.loading
+    if history.page.session != session_id
+        || history.revision != revision
+        || history.generation != generation
+        || !known
+        || history.loading
     {
         return None;
     }
@@ -11348,8 +11526,13 @@ fn claim_transcript_page(
     }
     history.loading = true;
     history.error = None;
+    history.reading.failed_before = false;
     history.reading.pending = Some(place.clone());
-    Some(generation)
+    history.reading.request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+    Some(TranscriptClaim {
+        generation,
+        request: history.reading.request,
+    })
 }
 
 fn resident_head<'a>(state: &'a ui::State, id: &str) -> Option<&'a ui::TranscriptPages> {
@@ -11394,16 +11577,17 @@ fn revalidate_transcript(
 fn settle_transcript_page(
     state: &mut ui::State,
     revision: u64,
-    generation: u64,
+    claim: TranscriptClaim,
     session_id: &str,
     place: &Place,
     outcome: Result<AtRevision<workspace::SessionData<workspace::Transcript>>, WorkspaceError>,
 ) -> Option<Option<String>> {
     let history = state.chat.transcript_pages.as_mut()?;
-    if state.connection.generation != generation
+    if state.connection.generation != claim.generation
         || state.chat.selected_session.as_deref() != Some(session_id)
         || history.revision != revision
-        || history.generation != generation
+        || history.generation != claim.generation
+        || history.reading.request != claim.request
         || history.reading.pending.as_ref() != Some(place)
         || !history.loading
     {
@@ -11449,6 +11633,7 @@ fn settle_transcript_page(
         }
         Err(error) => {
             history.error = Some(error.to_string());
+            history.reading.failed_before = matches!(place, Place::Before(_));
             matches!(place, Place::Around(_)).then_some(None)
         }
     }
@@ -11499,6 +11684,8 @@ fn show_transcript_page(state: &mut ui::State, revision: u64, transcript: worksp
             .part
             .take_if(|part| !transcript.page.large.contains(&part.message));
         history.page = transcript.page;
+        history.reading.failed_before = false;
+        history.error = None;
         history.prepend = history.prepend.wrapping_add(1);
     }
     state.chat.transcript = ui::Read::Ready(ui::AtRevision {
@@ -12633,10 +12820,210 @@ async fn read_project_groups(
     })
 }
 
+fn deletion_family(rows: &[ui::SessionRow], root: &str) -> HashSet<String> {
+    let mut children = HashMap::<&str, Vec<&str>>::new();
+    for row in rows {
+        if let Some(parent) = row.parent_id.as_deref() {
+            children.entry(parent).or_default().push(&row.id);
+        }
+    }
+    let mut ids = HashSet::new();
+    let mut next = vec![root];
+    while let Some(id) = next.pop() {
+        if ids.insert(id.to_owned())
+            && let Some(kids) = children.remove(id)
+        {
+            next.extend(kids);
+        }
+    }
+    ids
+}
+
+fn filter_retired(state: &ui::State, rows: &mut Vec<ui::SessionRow>) {
+    if state.deleted.is_empty() && state.deleting.is_empty() {
+        return;
+    }
+    let hidden: HashSet<_> = state
+        .deleted
+        .iter()
+        .chain(state.deleting.keys())
+        .chain(
+            state
+                .deleting
+                .values()
+                .flat_map(|p| p.rows.iter().map(|(_, row)| &row.id)),
+        )
+        .collect();
+    rows.retain(|row| {
+        !hidden.contains(&row.id) && row.parent_id.as_ref().is_none_or(|id| !hidden.contains(id))
+    });
+}
+
+fn begin_deleting(state: &mut ui::State, revision: Revision, id: &str) -> bool {
+    if state.connection.revision() != Some(revision)
+        || state.deleting.contains_key(id)
+        || state.deleted.iter().any(|item| item == id)
+        || state.pending_archives.contains(id)
+    {
+        return false;
+    }
+    if state.deleting.len() >= 64 {
+        state.notice = Some("Not sent: too many Session changes in progress.".into());
+        return false;
+    }
+    let mut rows = Vec::new();
+    if let ui::Read::Ready(page) = &mut state.sessions
+        && page.revision == revision
+    {
+        let family = deletion_family(&page.value.items, id);
+        for (i, row) in std::mem::take(&mut page.value.items)
+            .into_iter()
+            .enumerate()
+        {
+            if family.contains(&row.id) {
+                rows.push((i, row));
+            } else {
+                page.value.items.push(row);
+            }
+        }
+    }
+    state.deleting.insert(
+        id.into(),
+        ui::PendingDeletion {
+            revision,
+            search: state.sessions_search.clone(),
+            rows,
+        },
+    );
+    true
+}
+
+fn restore_deleting(state: &mut ui::State, revision: Revision, id: &str) {
+    if state.connection.revision() != Some(revision)
+        || state
+            .deleting
+            .get(id)
+            .is_none_or(|p| p.revision != revision)
+    {
+        return;
+    }
+    if let Some(pending) = state.deleting.remove(id)
+        && pending.search == state.sessions_search
+        && let ui::Read::Ready(page) = &mut state.sessions
+        && page.revision == revision
+    {
+        for (index, row) in pending.rows {
+            if !state.deleted.contains(&row.id)
+                && !page.value.items.iter().any(|other| other.id == row.id)
+            {
+                page.value
+                    .items
+                    .insert(index.min(page.value.items.len()), row);
+            }
+        }
+    }
+}
+
+fn retire_deleted(state: &mut ui::State, revision: Revision, id: &str) {
+    if state.connection.revision() != Some(revision) {
+        return;
+    }
+    let mut ids = HashSet::from([id.to_owned()]);
+    if let Some(pending) = state.deleting.remove(id) {
+        ids.extend(pending.rows.into_iter().map(|(_, row)| row.id));
+    }
+    if let ui::Read::Ready(page) = &mut state.sessions
+        && page.revision == revision
+    {
+        ids.extend(deletion_family(&page.value.items, id));
+        page.value.items.retain(|row| !ids.contains(&row.id));
+    }
+    for key in ids {
+        state.pending_archives.remove(&key);
+        state.model_changes.remove(&key);
+        state.just_sent.remove(&key);
+        state.deleted.retain(|old| old != &key);
+        state.deleted.push_back(key);
+        if state.deleted.len() > 512 {
+            state.deleted.pop_front();
+        }
+    }
+    state.workspace = ui::Read::Unavailable;
+}
+
+fn finish_deleting(view: &mut View, snapshot: &Snapshot, revision: Revision, id: &str) {
+    update(snapshot, |state| {
+        if state.connection.revision() != Some(revision) {
+            return;
+        }
+        let own = state.deleting.contains_key(id);
+        retire_deleted(state, revision, id);
+        let gone = |id: &str| state.deleted.iter().any(|key| key == id);
+        if state
+            .companion
+            .as_ref()
+            .is_some_and(|data| gone(&data.owner.session))
+        {
+            state.companion = None;
+        }
+        for key in &state.deleted {
+            lock(&view.live_overlay).clear_session(key);
+        }
+        view.outbox
+            .retain(|entry| !gone(&entry.draft.ids.session_id));
+        if view.selected.as_deref().is_some_and(gone) {
+            view.selected = None;
+            view.scenario_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            clear_chat(state);
+            clear_session_action(state);
+            state.page = ui::Page::Sessions;
+            state.notice = Some(
+                if own {
+                    "Session deleted."
+                } else {
+                    SESSION_REMOVED_NOTICE
+                }
+                .into(),
+            );
+        }
+    });
+}
+
+fn check_deleted(
+    workspace: &Workspace,
+    jobs: &mut JoinSet<Job>,
+    revision: Revision,
+    session_id: String,
+) {
+    let workspace = workspace.clone();
+    jobs.spawn(async move {
+        let mut removed = None;
+        for delay in [0, 500, 2000, 8000, 16000] {
+            if delay > 0 {
+                crate::runtime::sleep(Duration::from_millis(delay)).await;
+            }
+            if workspace.revision() != Some(revision) {
+                break;
+            }
+            removed = workspace.session_removed(revision, &session_id).await;
+            if removed.is_some() {
+                break;
+            }
+        }
+        Job::EndedSession {
+            revision,
+            session_id,
+            removed,
+        }
+    });
+}
+
 fn can_remove_listed(state: &ui::State, revision: u64, session_id: &str) -> bool {
     state.connection.revision() == Some(revision)
         && !state.pending_archives.contains(session_id)
-        && !state.session_action.busy
+        && !(state.session_action.busy
+            && state.chat.selected_session.as_deref() == Some(session_id))
         && state.session_action.uncertain.as_deref() != Some(session_id)
         && crate::view::visible(&state.sessions, Some(revision)).is_some_and(|page| {
             page.items.iter().any(|row| {
@@ -12692,7 +13079,7 @@ fn mark_archived(
 fn confirmed_archive_state(change: &ui::SessionManage) -> Option<(bool, bool)> {
     match change {
         ui::SessionManage::Archive => Some((true, false)),
-        ui::SessionManage::RemoveFromWorkspace | ui::SessionManage::Delete => Some((true, true)),
+        ui::SessionManage::RemoveFromWorkspace => Some((true, true)),
         ui::SessionManage::Unarchive => Some((false, false)),
         _ => None,
     }
@@ -13244,6 +13631,12 @@ impl Workspace {
     ) -> Result<AtRevision<ManagedOutcome>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(Some(revision), true)?;
+        let _claim = matches!(
+            change,
+            SessionChange::Archive | SessionChange::Unarchive | SessionChange::RemoveFromWorkspace
+        )
+        .then(|| self.claim_pending(&lease, "session.archive", id, id))
+        .transpose()?;
         let params = json!({"sessionID":id});
         let boundary = match &change {
             SessionChange::Fork(Some(message_id)) => Some(message_id.clone()),
@@ -13271,7 +13664,14 @@ impl Workspace {
             SessionChange::Archive => session_archive_wire(id, false),
             SessionChange::RemoveFromWorkspace => session_archive_wire(id, true),
             SessionChange::Unarchive => ("session.unarchive", session_params(id)),
-            SessionChange::Delete => ("session.remove", session_params(id)),
+            SessionChange::Delete => {
+                self.delete_session(&lease, id).await?;
+                return Ok(lease.at(ManagedOutcome {
+                    fork: None,
+                    policy: None,
+                    report: None,
+                }));
+            }
             SessionChange::Move(directory) => {
                 directory_on_disk(&directory).map_err(|_| {
                     WorkspaceError::NotSent("Choose an existing absolute directory.")
@@ -13994,13 +14394,7 @@ impl Workspace {
                         "Only a member Session can be deleted from its Project.",
                     ));
                 }
-                self.mutate(
-                    &lease,
-                    "session.remove",
-                    session_scope(&session_id),
-                    session_params(&session_id),
-                )
-                .await?;
+                self.delete_session(&lease, &session_id).await?;
             }
         }
         self.projects_at(&lease, json!({"limit":50}))
@@ -15626,6 +16020,212 @@ mod workspace_page_tests {
             .await;
         }
         assert_eq!(client.calls().len(), 0);
+    }
+
+    struct RailFixture {
+        workspace: Workspace,
+        snapshot: Snapshot,
+        round: Arc<std::sync::atomic::AtomicUsize>,
+        release: async_channel::Sender<()>,
+    }
+
+    impl RailFixture {
+        fn new() -> Self {
+            use workspace_support::{
+                Script, assert_request_data, operation, request_data, success,
+            };
+            let round = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let current = round.clone();
+            let (release, delayed) = async_channel::bounded(1);
+            let client = Script::new(move |request| {
+                let round = current.load(std::sync::atomic::Ordering::SeqCst);
+                let delayed = delayed.clone();
+                Box::pin(async move {
+                    let result = match operation(&request).diagnostic_name.as_str() {
+                        "session.list" => {
+                            let input = workspace::from_domain(request_data(&request));
+                            let query = &input["query"];
+                            let mut expected = json!({"limit":40,"background":"exclude"});
+                            let start = match query["cursor"].as_str() {
+                                Some(cursor) => {
+                                    expected["parentID"] = Value::Null;
+                                    expected["cursor"] = json!(cursor);
+                                    let (epoch, start) = cursor.split_once(':').unwrap();
+                                    assert_eq!(epoch, if round == 2 { "2" } else { "0" });
+                                    start.parse::<usize>().unwrap()
+                                }
+                                None => {
+                                    if round == 4 {
+                                        expected["search"] = json!("specific");
+                                    }
+                                    0
+                                }
+                            };
+                            assert_request_data(&request, json!({"query":expected}));
+                            if round == 5 {
+                                delayed.recv().await.unwrap();
+                            }
+                            if round == 3 || round == 1 && start != 0 {
+                                return Err(crate::client::ClientError::Unavailable);
+                            }
+                            let end = if round == 4 { 1 } else { (start + 40).min(95) };
+                            let rows = (start..end).map(|n| {
+                                let mut row = json!({
+                                    "id":format!("ses_{n}"), "projectID":"prj_1", "scope":"bound",
+                                    "cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                                    "time":{"created":1,"updated":1000-n},"location":{"directory":"/work"},
+                                    "title":format!("Session {n} · {round}")
+                                });
+                                if round == 2 && n == 48 {
+                                    row["time"]["archived"] = json!(500);
+                                }
+                                row
+                            }).collect::<Vec<_>>();
+                            let cursor = if end == 95 || round == 4 {
+                                json!({})
+                            } else {
+                                json!({"next":format!("{}:{end}", if round == 2 { 2 } else { 0 })})
+                            };
+                            json!({"data":{"data":rows,"cursor":cursor}})
+                        }
+                        "session.outstanding" => {
+                            assert_request_data(&request, json!({"query":{}}));
+                            let running = if round == 2 {
+                                vec!["ses_61"]
+                            } else {
+                                vec!["ses_2"]
+                            };
+                            json!({"data":[],"running":running,"failed":[],"lost":[]})
+                        }
+                        "decision.list" => json!({"data":[]}),
+                        "dots.threads" => return Err(crate::client::ClientError::Unavailable),
+                        other => panic!("unexpected rail operation {other}"),
+                    };
+                    Ok(success(request, result))
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(2, client).unwrap();
+            let snapshot = Snapshot::default();
+            connection_ready(
+                &mut View::default(),
+                &snapshot,
+                2,
+                "test".into(),
+                1,
+                ui::Mode::Shared,
+                None,
+            );
+            update(&snapshot, |state| {
+                state.chat.selected_session = Some("ses_61".into())
+            });
+            Self {
+                workspace,
+                snapshot,
+                round,
+                release,
+            }
+        }
+
+        async fn read(&self, round: usize, cursor: Option<&str>) -> ui::SessionPage {
+            self.round.store(round, std::sync::atomic::Ordering::SeqCst);
+            refresh(
+                self.workspace.clone(),
+                self.snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: Reads {
+                        rail: true,
+                        ..Reads::default()
+                    },
+                    selected: Some("ses_61".into()),
+                    search: if round == 4 {
+                        "specific".into()
+                    } else {
+                        String::new()
+                    },
+                    cursor: cursor.map(|value| (2, value.into())),
+                    page: ui::Page::Chat,
+                },
+            )
+            .await;
+            let state = lock(&self.snapshot);
+            assert_eq!(state.chat.selected_session.as_deref(), Some("ses_61"));
+            let ui::Read::Ready(page) = &state.sessions else {
+                panic!("the confirmed directory disappeared: {:?}", state.sessions);
+            };
+            page.value.clone()
+        }
+    }
+
+    #[compio::test]
+    async fn pagination_rail_refresh_keeps_expansion_and_reconciles_status_archive_search_and_end()
+    {
+        use crate::view::{RailFilter, rail};
+        let fixture = RailFixture::new();
+        assert_eq!(fixture.read(0, None).await.items.len(), 40);
+        assert_eq!(fixture.read(0, Some("0:40")).await.items.len(), 80);
+        let page = fixture.read(2, None).await;
+        assert_eq!(
+            page.items.len(),
+            80,
+            "a background refresh folded the second page"
+        );
+        assert_eq!(page.next.as_deref(), Some("2:80"));
+        assert_eq!(page.items[61].title, "Session 61 · 2");
+        let running = rail(&page.items, false, RailFilter::Running);
+        assert_eq!(running.counts[0].1, 79);
+        assert_eq!(running.counts[2].1, 1);
+        assert_eq!(running.sections[0].entries[0].row.id, "ses_61");
+        assert_eq!(
+            running.archived.as_deref(),
+            Some("1 archived Session is hidden.")
+        );
+        let all = fixture.read(2, Some("2:80")).await;
+        assert_eq!(all.items.len(), 95);
+        assert_eq!(all.next, None);
+        assert_eq!(fixture.read(2, None).await, all);
+        let search = fixture.read(4, None).await;
+        assert_eq!(search.items.len(), 1);
+        assert_eq!(search.next, None);
+    }
+
+    #[compio::test]
+    async fn pagination_rail_failed_append_and_partial_refresh_keep_the_confirmed_page_and_cursor()
+    {
+        let fixture = RailFixture::new();
+        let first = fixture.read(0, None).await;
+        assert_eq!(fixture.read(1, first.next.as_deref()).await, first);
+        let expanded = fixture.read(0, first.next.as_deref()).await;
+        assert_eq!(expanded.items.len(), 80);
+        assert_eq!(fixture.read(1, None).await, expanded);
+        assert_eq!(fixture.read(3, None).await, expanded);
+        assert_eq!(
+            fixture.read(0, expanded.next.as_deref()).await.items.len(),
+            95
+        );
+    }
+
+    #[compio::test]
+    async fn pagination_rail_rejects_a_repeated_or_outdated_click_without_losing_the_next_page() {
+        let fixture = RailFixture::new();
+        let first = fixture.read(0, None).await;
+        let expanded = fixture.read(0, first.next.as_deref()).await;
+        let last = fixture.read(0, expanded.next.as_deref()).await;
+        assert_eq!(last.items.len(), 95);
+        assert_eq!(fixture.read(0, first.next.as_deref()).await, last);
+    }
+
+    #[compio::test]
+    async fn pagination_rail_late_append_cannot_overwrite_the_new_search() {
+        let fixture = RailFixture::new();
+        let first = fixture.read(0, None).await;
+        let mut pending = std::pin::pin!(fixture.read(5, first.next.as_deref()));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let search = fixture.read(4, None).await;
+        assert_eq!(search.items.len(), 1);
+        fixture.release.try_send(()).unwrap();
+        assert_eq!(pending.await, search);
     }
 
     #[compio::test]
@@ -21623,7 +22223,7 @@ mod workspace_page_tests {
             prepend: 0,
             reading: Default::default(),
         });
-        let generation = claim_transcript_page(
+        let claim = claim_transcript_page(
             &mut state,
             1,
             "ses_example",
@@ -21642,7 +22242,10 @@ mod workspace_page_tests {
         settle_transcript_page(
             &mut state,
             1,
-            generation + 1,
+            TranscriptClaim {
+                generation: claim.generation + 1,
+                ..claim
+            },
             "ses_example",
             &Place::Before("cursor".into()),
             Err(INVALID_DATA),
@@ -21651,7 +22254,7 @@ mod workspace_page_tests {
         settle_transcript_page(
             &mut state,
             1,
-            generation,
+            claim,
             "ses_example",
             &Place::Before("old-cursor".into()),
             Err(INVALID_DATA),
@@ -21660,7 +22263,7 @@ mod workspace_page_tests {
         settle_transcript_page(
             &mut state,
             1,
-            generation,
+            claim,
             "ses_example",
             &Place::Before("cursor".into()),
             Err(INVALID_DATA),
@@ -21669,15 +22272,15 @@ mod workspace_page_tests {
         assert!(!history.loading);
         assert!(history.error.is_some());
         assert_eq!(history.page.before.as_deref(), Some("cursor"));
-        assert_eq!(
-            claim_transcript_page(
-                &mut state,
-                1,
-                "ses_example",
-                &Place::Before("cursor".into())
-            ),
-            Some(generation)
-        );
+        let retry = claim_transcript_page(
+            &mut state,
+            1,
+            "ses_example",
+            &Place::Before("cursor".into()),
+        )
+        .unwrap();
+        assert_eq!(retry.generation, claim.generation);
+        assert_ne!(retry.request, claim.request);
         assert!(
             state
                 .chat
@@ -21691,7 +22294,7 @@ mod workspace_page_tests {
         settle_transcript_page(
             &mut state,
             1,
-            generation,
+            retry,
             "ses_example",
             &Place::Before("cursor".into()),
             Err(INVALID_DATA),
@@ -21716,7 +22319,7 @@ mod workspace_page_tests {
         settle_transcript_page(
             &mut state,
             1,
-            generation,
+            retry,
             "ses_example",
             &Place::Before("cursor".into()),
             Ok(response),
@@ -21736,6 +22339,389 @@ mod workspace_page_tests {
         assert!(!history.loading);
         assert!(history.page.before.is_none());
         assert_eq!(history.prepend, 1);
+    }
+
+    #[compio::test]
+    async fn pagination_history_pull_after_reopen_rejects_the_previous_success() {
+        reopen_during_pull(false).await;
+    }
+
+    #[compio::test]
+    async fn pagination_history_pull_after_reopen_rejects_the_previous_failure() {
+        reopen_during_pull(true).await;
+    }
+
+    async fn reopen_during_pull(late_error: bool) {
+        use workspace_support::{Script, assert_request_data, operation, success};
+        let (release, delayed) = async_channel::bounded(1);
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        let client = Script::new(move |request| {
+            let index = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let delayed = delayed.clone();
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "session.snapshot");
+                let session = if index == 2 {
+                    "ses_other"
+                } else {
+                    "ses_example"
+                };
+                assert_eq!(request.scope.target, Some(session_scope(session)));
+                let head = matches!(index, 0 | 2 | 3);
+                let mut input = json!({"params":{"sessionID":session},"query":{"limit":100}});
+                if !head {
+                    input["query"]["before"] = json!("cursor");
+                }
+                assert_request_data(&request, input);
+                if index == 1 {
+                    delayed.recv().await.unwrap();
+                    if late_error {
+                        return Err(crate::client::ClientError::Unavailable);
+                    }
+                }
+                let id = match index {
+                    0 | 3 => "msg_head",
+                    1 => "msg_late",
+                    2 => "msg_other",
+                    4 => "msg_older",
+                    _ => panic!("duplicate pull"),
+                };
+                let mut data = transcript_snapshot(
+                    json!([{"id":id,"type":"user","text":id,"time":{"created":if head {2} else {1}}}]),
+                    head.then_some("cursor"),
+                );
+                data["data"]["session"]["id"] = json!(session);
+                data["data"]["watermark"]["aggregateID"] = json!(session);
+                Ok(success(request, data))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View::default();
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        let select = async |view: &mut View, id: &str| {
+            open_session(view, &snapshot, &mut Reads::default(), id.into());
+            refresh(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: Reads {
+                        transcript: true,
+                        ..Default::default()
+                    },
+                    selected: Some(id.into()),
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Chat,
+                },
+            )
+            .await;
+        };
+        let place = Place::Before("cursor".into());
+        let claim = || {
+            claim_transcript_page(
+                snapshot.edit(&mut lock(&snapshot)),
+                2,
+                "ses_example",
+                &place,
+            )
+        };
+        select(&mut view, "ses_example").await;
+        let old = claim().unwrap();
+        let mut first = std::pin::pin!(workspace.transcript_page("ses_example", place.clone()));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        select(&mut view, "ses_other").await;
+        assert!(claim().is_none());
+        select(&mut view, "ses_example").await;
+        let current = claim().unwrap();
+        assert!(claim().is_none());
+        let fresh = workspace
+            .transcript_page("ses_example", place.clone())
+            .await;
+        release.try_send(()).unwrap();
+        let late = first.await;
+        assert_eq!(late.is_err(), late_error);
+        update(&snapshot, |state| {
+            settle_transcript_page(state, 2, old, "ses_example", &place, late);
+            let history = state.chat.transcript_pages.as_ref().unwrap();
+            assert!(
+                history.loading,
+                "a reply from a previous visit settled the fresh pull"
+            );
+            assert_eq!(history.error, None);
+            assert_eq!(history.page.before.as_deref(), Some("cursor"));
+            assert_eq!(history.prepend, 0);
+            assert_eq!(history.page.first(), Some("msg_head"));
+            settle_transcript_page(state, 2, current, "ses_example", &place, fresh);
+            let history = state.chat.transcript_pages.as_ref().unwrap();
+            assert!(!history.loading);
+            assert_eq!(history.error, None);
+            assert_eq!(history.page.before, None);
+            assert_eq!(history.prepend, 1);
+            let rows = crate::view::visible(&state.chat.transcript, Some(2)).unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+                ["msg_older", "msg_head"]
+            );
+        });
+        let calls = client.calls();
+        assert_eq!(calls.len(), 5);
+        assert_ne!(calls[1].request_id, calls[4].request_id);
+    }
+
+    #[compio::test]
+    async fn pagination_history_pull_failure_survives_the_same_head_but_not_a_new_boundary() {
+        use workspace_support::{Script, assert_request_data, operation, success};
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let client = Script::new(move |request| {
+            let call = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "session.snapshot");
+                assert_eq!(request.scope.target, Some(session_scope("ses_example")));
+                let query = if call == 1 {
+                    json!({"limit":100,"before":"cursor"})
+                } else {
+                    json!({"limit":100})
+                };
+                assert_request_data(
+                    &request,
+                    json!({"params":{"sessionID":"ses_example"},"query":query}),
+                );
+                if call == 1 {
+                    return Err(crate::client::ClientError::ReadUnavailable(
+                        "Could not load older messages.",
+                    ));
+                }
+                assert!(matches!(call, 0 | 2 | 3));
+                let before = if call == 3 {
+                    Some("replaced")
+                } else {
+                    Some("cursor")
+                };
+                Ok(success(
+                    request,
+                    transcript_snapshot(
+                        json!([{"id":"msg_now","type":"user","text":"Now","time":{"created":2}}]),
+                        before,
+                    ),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View::default();
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        open_session(
+            &mut view,
+            &snapshot,
+            &mut Reads::default(),
+            "ses_example".into(),
+        );
+        let head = || {
+            refresh(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: Reads {
+                        transcript: true,
+                        ..Default::default()
+                    },
+                    selected: Some("ses_example".into()),
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Chat,
+                },
+            )
+        };
+        head().await;
+        let place = Place::Before("cursor".into());
+        let claim = claim_transcript_page(
+            snapshot.edit(&mut lock(&snapshot)),
+            2,
+            "ses_example",
+            &place,
+        )
+        .unwrap();
+        let response = workspace
+            .transcript_page("ses_example", place.clone())
+            .await;
+        update(&snapshot, |state| {
+            assert_eq!(
+                settle_transcript_page(state, 2, claim, "ses_example", &place, response),
+                None
+            );
+        });
+        for (cursor, expected) in [
+            ("cursor", Some("Could not load older messages.")),
+            ("replaced", None),
+        ] {
+            head().await;
+            let state = lock(&snapshot);
+            let history = state.chat.transcript_pages.as_ref().unwrap();
+            assert_eq!(history.page.before.as_deref(), Some(cursor));
+            assert_eq!(history.page.first(), Some("msg_now"));
+            assert_eq!(history.error.as_deref(), expected);
+            assert!(!history.loading);
+            assert_eq!(history.prepend, 0);
+        }
+        assert_eq!(client.calls().len(), 4);
+    }
+
+    #[compio::test]
+    async fn pagination_history_pull_matching_failure_keeps_the_reader_until_one_retry() {
+        use workspace_support::{Script, assert_request_data, operation, success};
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let client = Script::new(move |request| {
+            let call = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "session.snapshot");
+                assert_eq!(request.scope.target, Some(session_scope("ses_example")));
+                let mut query = json!({"limit":100});
+                if call > 0 {
+                    query["before"] = json!("cursor");
+                }
+                assert_request_data(
+                    &request,
+                    json!({"params":{"sessionID":"ses_example"},"query":query}),
+                );
+                let response = match call {
+                    0 => transcript_snapshot(
+                        json!([{"id":"msg_now","type":"user","text":"Now","time":{"created":2}}]),
+                        Some("cursor"),
+                    ),
+                    1 => {
+                        return Err(crate::client::ClientError::ReadUnavailable(
+                            "The history read timed out.",
+                        ));
+                    }
+                    2 => transcript_snapshot(
+                        json!([{"id":"msg_old","type":"user","text":"Old","time":{"created":1}}]),
+                        None,
+                    ),
+                    _ => panic!("duplicate pull"),
+                };
+                Ok(success(request, response))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View::default();
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        open_session(
+            &mut view,
+            &snapshot,
+            &mut Reads::default(),
+            "ses_example".into(),
+        );
+        refresh(
+            workspace.clone(),
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    transcript: true,
+                    ..Default::default()
+                },
+                selected: view.selected,
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            },
+        )
+        .await;
+        for attempt in 1..=2 {
+            let intent = {
+                let state = lock(&snapshot);
+                let history = state.chat.transcript_pages.as_ref().unwrap();
+                history.read(Place::Before(history.page.before.clone().unwrap()))
+            };
+            let Intent::MoreTranscript {
+                revision,
+                session_id,
+                place,
+            } = intent
+            else {
+                panic!("expected history pull")
+            };
+            let claim = || {
+                claim_transcript_page(
+                    snapshot.edit(&mut lock(&snapshot)),
+                    revision,
+                    &session_id,
+                    &place,
+                )
+            };
+            let request = claim().unwrap();
+            assert!(claim().is_none());
+            assert!(
+                lock(&snapshot)
+                    .chat
+                    .transcript_pages
+                    .as_ref()
+                    .unwrap()
+                    .error
+                    .is_none()
+            );
+            let response = workspace.transcript_page(&session_id, place.clone()).await;
+            update(&snapshot, |state| {
+                let result =
+                    settle_transcript_page(state, revision, request, &session_id, &place, response);
+                let history = state.chat.transcript_pages.as_ref().unwrap();
+                assert!(!history.loading);
+                let rows = crate::view::visible(&state.chat.transcript, Some(2)).unwrap();
+                let text = rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
+                if attempt == 1 {
+                    assert_eq!(result, None);
+                    assert_eq!(
+                        history.error.as_deref(),
+                        Some("The history read timed out.")
+                    );
+                    assert_eq!(history.page.before.as_deref(), Some("cursor"));
+                    assert_eq!(history.prepend, 0);
+                    assert_eq!(text, ["Now"]);
+                } else {
+                    assert_eq!(result, Some(Some("msg_now".into())));
+                    assert_eq!(history.error, None);
+                    assert_eq!(history.page.before, None);
+                    assert_eq!(history.prepend, 1);
+                    assert_eq!(text, ["Old", "Now"]);
+                }
+            });
+            assert_eq!(client.calls().len(), attempt + 1);
+            if attempt == 2 {
+                assert!(claim().is_none());
+            }
+        }
+        let calls = client.calls();
+        assert_ne!(calls[1].request_id, calls[2].request_id);
     }
 
     #[compio::test]
@@ -21801,7 +22787,7 @@ mod workspace_page_tests {
             prepend: 0,
             reading: Default::default(),
         });
-        let generation =
+        let first_claim =
             claim_transcript_page(&mut state, 1, "ses_example", &Place::Before("first".into()))
                 .unwrap();
         let first_workspace = workspace.clone();
@@ -21814,15 +22800,15 @@ mod workspace_page_tests {
         let history = state.chat.transcript_pages.as_mut().unwrap();
         history.page.before = Some("second".into());
         history.loading = false;
-        assert_eq!(
-            claim_transcript_page(
-                &mut state,
-                1,
-                "ses_example",
-                &Place::Before("second".into())
-            ),
-            Some(generation)
-        );
+        let second_claim = claim_transcript_page(
+            &mut state,
+            1,
+            "ses_example",
+            &Place::Before("second".into()),
+        )
+        .unwrap();
+        assert_eq!(second_claim.generation, first_claim.generation);
+        assert_ne!(second_claim.request, first_claim.request);
         let second_workspace = workspace.clone();
         let second = crate::runtime::spawn(async move {
             second_workspace
@@ -21834,7 +22820,7 @@ mod workspace_page_tests {
         settle_transcript_page(
             &mut state,
             1,
-            generation,
+            second_claim,
             "ses_example",
             &Place::Before("second".into()),
             second.await.unwrap(),
@@ -21843,7 +22829,7 @@ mod workspace_page_tests {
         settle_transcript_page(
             &mut state,
             1,
-            generation,
+            first_claim,
             "ses_example",
             &Place::Before("first".into()),
             first.await.unwrap(),
@@ -30332,12 +31318,12 @@ mod workspace_page_tests {
         })
         .unwrap();
         let refused = wait(
-            "the refused removal",
+            "the unconfirmed removal",
             Box::new(|state| {
                 state
                     .notice
                     .as_deref()
-                    .is_some_and(|notice| notice.starts_with("Delete failed: "))
+                    .is_some_and(|notice| notice.starts_with("Deletion unconfirmed"))
             }),
         )
         .await;
@@ -32508,6 +33494,20 @@ mod live_voice_tests {
         assert!(!can_remove_listed(&state, 7, "ses_removed"));
         assert!(can_remove_listed(&state, 7, "ses_active"));
         assert!(can_remove_listed(&state, 7, "ses_archived"));
+        state.session_action.busy = true;
+        assert!(
+            can_remove_listed(&state, 7, "ses_archived"),
+            "the active Session cannot block a different removal"
+        );
+        state.pending_archives.insert("ses_archived".into());
+        assert!(!can_remove_listed(&state, 7, "ses_archived"));
+        state.pending_archives.clear();
+        state.session_action.busy = false;
+        assert_eq!(
+            confirmed_archive_state(&ui::SessionManage::Delete),
+            None,
+            "permanent deletion never becomes a reversible archive"
+        );
 
         apply_listed_archive_outcome(&mut state, 6, "ses_active", true, true, Ok(()));
         assert!(!state.chat.session.as_ref().unwrap().removed);
@@ -32539,6 +33539,41 @@ mod live_voice_tests {
         assert!(!restored.archived && !restored.removed);
         assert!(!state.chat.session.as_ref().unwrap().archived);
         assert!(!state.chat.session.as_ref().unwrap().removed);
+        let ui::Read::Ready(page) = &mut state.sessions else {
+            unreachable!()
+        };
+        page.value
+            .items
+            .push(make_row("ses_grandchild", Some("ses_child"), false, false));
+        let stale = page.value.items.clone();
+        assert!(begin_deleting(&mut state, 7, "ses_active"));
+        assert!(!begin_deleting(&mut state, 7, "ses_active"));
+        assert_eq!(
+            crate::view::visible(&state.sessions, Some(7))
+                .unwrap()
+                .items
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ses_archived", "ses_removed"]
+        );
+        assert!(state.chat.session.is_some());
+        restore_deleting(&mut state, 7, "ses_active");
+        assert_eq!(
+            crate::view::visible(&state.sessions, Some(7))
+                .unwrap()
+                .items,
+            stale
+        );
+        assert!(begin_deleting(&mut state, 7, "ses_active"));
+        retire_deleted(&mut state, 7, "ses_active");
+        let mut late = stale;
+        filter_retired(&state, &mut late);
+        assert_eq!(
+            late.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["ses_archived", "ses_removed"]
+        );
+        assert!(!can_remove_listed(&state, 7, "ses_active"));
     }
 }
 

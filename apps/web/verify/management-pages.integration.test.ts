@@ -484,6 +484,34 @@ test("the MCP form adds an HTTPS server, disconnects and reconnects it, and send
   }
 }, 60000)
 
+test("#99 Escape returns keyboard focus to the original shelf button, not another visible file", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1#screen/99`)
+    const shelf = `#session-companion-panel:not([inert]) [data-artifact-dock]`
+    const open = `[...document.querySelectorAll('.suite-page .artifact-viewer button')].find(button => button.textContent === 'Open artifact shelf')`
+    await until(page, `!!${open}`, "Open artifact shelf")
+    await page.evaluate(`${open}.click()`)
+    await until(page, `!!document.querySelector('${shelf} input[type="file"]')`, "local file picker")
+    await page.evaluate(`(() => {
+      const picker = document.querySelector('${shelf} input[type="file"]')
+      const files = new DataTransfer()
+      for (const name of ['report.txt', 'notes.md']) files.items.add(new File(['Release notes'], name, { type: 'text/plain' }))
+      picker.files = files.files
+      picker.dispatchEvent(new Event('change', { bubbles: true }))
+    })()`)
+    await until(page, `!!document.querySelector('.artifact-dock__viewer[aria-label="Preview report.txt"]')`, "initial preview")
+    await page.pressEscape()
+    await until(page, `!document.querySelector('.artifact-dock__viewer')`, "initial preview closed")
+    await page.evaluate(`window.originalOpener = document.querySelector('${shelf} button[data-local-artifact-id][title="notes.md"]'); window.originalOpener.focus()`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await until(page, `document.activeElement?.closest('.artifact-dock__viewer')?.getAttribute('aria-label') === 'Preview notes.md'`, "focus entered second preview")
+    await page.pressEscape()
+    await until(page, `!document.querySelector('.artifact-dock__viewer')`, "second preview closed")
+    expect(await page.evaluate(`window.originalOpener.isConnected && window.originalOpener.checkVisibility() && document.activeElement === window.originalOpener`)).toBe(true)
+  } finally { await page.close() }
+}, 30_000)
+
 test("Artifact viewer opens the Session shelf on Board and the MCP app page explains a missing completed result", async () => {
   const page = await browser.openPage()
   try {

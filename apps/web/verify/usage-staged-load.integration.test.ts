@@ -680,6 +680,28 @@ test("Stats coalesces publications during its first read into one lookup without
   } finally { await page.close() }
 }, 30_000)
 
+test("a missing section gets its own three attempts once dashboard preparation finishes", async () => {
+  const page = await browser!.openPage()
+  try {
+    await enterManually(page)
+    await page.evaluate(`stageNext({ dashboardPreparing: true }); for (let n = 0; n < 4; n++) stageNext({ omitMonthly: true }); stageEnter()`)
+    await until(page, "stageSnapshot().sections.monthly.retry === 1 && stageSnapshot().refresh.busy === false")
+    const log = await requests(page)
+    expect(log.map(entry => entry.slots)).toEqual([
+      ["daily", "monthly", "breakdown"], ["daily", "monthly", "breakdown"], ["monthly"], ["monthly"], ["monthly"],
+    ])
+    expect(log.every(entry => entry.refresh === false)).toBe(true)
+    const state = await snapshot(page)
+    expect(placeholders(state, "monthly")).toBe(0)
+    expect(content(state, "daily")).toBe(30)
+    expect(content(state, "breakdown")).toBe(25)
+    await page.evaluate("stageUsagePublished()")
+    await settled(page)
+    expect(await count(page)).toBe(6)
+    expect(field(await snapshot(page), "sections", "monthly", "retry")).toBe(0)
+  } finally { await page.close() }
+}, 30_000)
+
 test("repeated preparing reports preserve retry budget across loading, stop after 3 retries with actionable retry, recover manually, never refetch quota-only, and clean up on scope switch", async () => {
   const page = await browser!.openPage()
   try {
@@ -696,6 +718,7 @@ test("repeated preparing reports preserve retry budget across loading, stop afte
     expect(placeholders(afterExhaustion, "breakdown")).toBe(0)
     expect(field(afterExhaustion, "sections", "breakdown", "retry")).toBe(1)
 
+    expect(await page.evaluate(`document.querySelector('#usage-breakdown-panel [role="status"]')?.textContent`)).toContain("Still preparing breakdown.")
     await page.evaluate("document.querySelector('#usage-breakdown-panel button')?.click()")
     await until(page, "stageRequests().length === 5 && stageRequests()[4]?.settledAt && stageSnapshot().sections.breakdown.content > 0 && stageSnapshot().sections.breakdown.retry === 0")
     const recoveredRequests = await requests(page)

@@ -232,6 +232,26 @@ test("carrier failures send the QMux close first and close the WebSocket with th
   })
 })
 
+test("a decoded peer close replies before the native linger deadline and never closes the replacement", async () => {
+  await withDevice(async (d) => {
+    await d.agent.open(60_000)
+    await d.client.open(60_000)
+    await d.agent.deliver(d.agent.carrier.close(1011, "local_fault"))
+    const reply = [{ code: 1011, reason: "local_fault" }]
+    expect(d.agent.closes).toEqual(reply)
+    const replacement = d.peer("agent")
+    await replacement.open(60_000)
+    await d.agent.disconnect({ deviceStaysActive: true, wake: false })
+    await d.advance(closeDelayMs)
+    enqueueStatus(replacement, "ses_back")
+    await replacement.exchange()
+    await d.client.exchange()
+    expect(forwardedStatus(d.client)).toEqual([["ses_back"]])
+    expect(d.agent.closes).toEqual(reply)
+    expect(d.closed).toEqual([1011])
+  })
+})
+
 test("a peer MoQ close is handled as that WebSocket close", async () => {
   await withDevice(async (d) => {
     await d.agent.open(60_000)
@@ -617,11 +637,12 @@ function eventCredits(agent: DevicePeer) {
     : [])
 }
 
-async function openTransfer(d: DeviceFixture, window: number, shared = false) {
+async function openTransfer(d: DeviceFixture, window: number, shared = false, agentLifetime = 120_000) {
   const agent = d.peer("agent", "device", operations, "tracks")
   const browser = d.peer("client", "browser", operations, "tracks", window)
   const sibling = d.peer("client", "sibling", operations, "tracks")
-  for (const peer of [agent, browser, sibling]) await peer.open(120_000)
+  await agent.open(agentLifetime)
+  for (const peer of [browser, sibling]) await peer.open(120_000)
   const track = "session/ses_upstream/live"
   const requestID = await subscribeWithReceipts(browser, track)
   const other = shared ? await subscribeWithReceipts(sibling, track) : undefined
@@ -772,6 +793,33 @@ test("relay record boundary survives the original subscriber cancelling with a j
     expect(t.sibling.trackFrames.map((item) => item.requestID)).toEqual([next])
     expect(decodeStrict(FrameSchema, t.sibling.trackFrames[0].bytes).deliveryOrdinal).toBe(1n)
     expect(d.closed).toEqual([])
+  })
+})
+
+test("an expired sender cannot release another queued piece while credit waits for browser authority", async () => {
+  await withDevice(async (d) => {
+    const t = await openTransfer(d, 4096, false, 10_000)
+    await t.publish(1n)
+    expect(t.browser.trackFrames).toHaveLength(1)
+    const key = `delivery:${t.requestID}`
+    const first = t.browser.trackFrames[0]
+    if (!first) throw new Error("Missing initial delivery")
+    const bytes = first.bytes.length
+    expect(t.browser.connection.consumeTrack(key, LedgerClass.EVENT, 1n, performance.now(), bytes)).toEqual([])
+    await d.advance(defaultBudgets.creditDelayMs + 1)
+    const gate = d.holdNextBrowserRead("browser")
+    const credit = t.browser.exchange()
+    await gate.entered
+    await t.agent.settle()
+    jest.setSystemTime(new Date(Date.now() + 10_000))
+    gate.release()
+    await credit
+    await t.browser.exchange()
+    await t.agent.exchange()
+    expect(t.browser.trackFrames).toHaveLength(1)
+    expect(eventCredits(t.agent)).toEqual([])
+    expect(t.agent.moq.closes).toEqual([{ code: 4401, reason: "DIRECTION:credential-expired" }])
+    expect(t.browser.closes).toEqual([])
   })
 })
 
@@ -2001,6 +2049,92 @@ test("a retired fan-out cannot prune a same-name replacement during browser auth
     expect(agent.trackEvents.filter((event) => event.type === "unsubscribe").map((event) => event.requestID))
       .toEqual([original.requestID, next.requestID])
     expect(d.closed).toEqual([])
+  })
+})
+
+async function watchedRecord(d: DeviceFixture, expiry?: "sender" | "recipient") {
+  const agent = d.peer("agent", "device", operations, "tracks")
+  const first = d.peer("client", "first", operations, "tracks")
+  const second = d.peer("client", "second", operations, "tracks")
+  await agent.open(expiry === "sender" ? 1_000 : 60_000)
+  await first.open(expiry === "recipient" ? 1_000 : 60_000)
+  await second.open(60_000)
+  const track = "session/ses_paced/live"
+  for (const browser of [first, second]) await browser.subscribeTrack(track)
+  await agent.exchange()
+  const upstream = agent.trackEvents.find((event) => event.type === "subscribe" && event.track === track)
+  if (upstream?.type !== "subscribe") throw new Error("Missing upstream subscribe")
+  await agent.acceptTrack(upstream.requestID)
+  for (const browser of [first, second]) await browser.exchange()
+  const frame = (n: bigint) => sampleEventFrame("ses_paced", "sub_paced", "epoch", `evt_${n}`, n)
+  const record = (...ordinals: bigint[]) => concat(...ordinals.map((n) => agent.carrier.sendOnTrack(upstream.requestID, frame(n))))
+  return { agent, first, second, frame, record }
+}
+
+test("one agent record checks each participating leg once, the next record checks each again", async () => {
+  await withDevice(async (d) => {
+    const { agent, first, second, frame, record } = await watchedRecord(d)
+    const before = { ...d.lookups }
+    const messages = d.inbound()
+    await agent.deliverInterleaved([record(1n, 2n, 3n), record(4n, 5n, 6n)])
+    expect(d.inbound() - messages).toBe(2)
+    const read = { browser: d.lookups.browser - before.browser, device: d.lookups.device - before.device }
+    for (const browser of [first, second]) {
+      await browser.exchange()
+      expect(browser.trackFrames.map((entry) => entry.bytes)).toEqual([1n, 2n, 3n, 4n, 5n, 6n].map(frame))
+    }
+    expect(d.closed).toEqual([])
+    expect(read).toEqual({ browser: 4, device: 6 })
+  })
+})
+
+test.each(["expiry", "revocation"] as const)("a packed record stops at recipient %s while a sibling check waits", async (fault: "expiry" | "revocation") => {
+  await withDevice(async (d) => {
+    const { agent, first, second, frame, record } = await watchedRecord(d, "recipient")
+    const gate = d.holdNextBrowserRead("second")
+    const delivery = agent.deliver([record(1n, 2n)])
+    await gate.entered
+    await first.settle()
+    expect(first.trackFrames.map((entry) => entry.bytes)).toEqual([frame(1n)])
+    if (fault === "expiry") jest.setSystemTime(new Date(Date.now() + 1_000))
+    if (fault === "revocation") {
+      const response = await d.fetch(new Request("https://relay.internal/_ycoding/v5/revoke-session", {
+        method: "POST", headers: { "x-ycoding-internal": "1", "x-ycoding-target-session": "first" },
+      }))
+      expect(response.status).toBe(204)
+    }
+    gate.release()
+    await delivery
+    await first.exchange()
+    await second.exchange()
+    expect(first.trackFrames.map((entry) => entry.bytes)).toEqual([frame(1n)])
+    const reason = fault === "expiry" ? "DIRECTION:credential-expired" : "DIRECTION:session-revoked"
+    expect(first.moq.closes).toEqual([{ code: 4401, reason }])
+    expect(second.trackFrames.map((entry) => entry.bytes)).toEqual([frame(1n), frame(2n)])
+    expect(second.closes).toEqual([])
+    expect(agent.closes).toEqual([])
+  })
+})
+
+test("a packed record stops at sender expiry before forwarding to a waiting recipient", async () => {
+  await withDevice(async (d) => {
+    const { agent, first, second, frame, record } = await watchedRecord(d, "sender")
+    const gate = d.holdNextBrowserRead("second")
+    const delivery = agent.deliver([record(1n, 2n)])
+    await gate.entered
+    await first.settle()
+    expect(first.trackFrames.map((entry) => entry.bytes)).toEqual([frame(1n)])
+    jest.setSystemTime(new Date(Date.now() + 1_000))
+    gate.release()
+    await delivery
+    await first.exchange()
+    await second.exchange()
+    await agent.exchange()
+    expect(second.trackFrames).toEqual([])
+    expect(first.trackFrames.map((entry) => entry.bytes)).toEqual([frame(1n)])
+    expect(agent.moq.closes).toEqual([{ code: 4401, reason: "DIRECTION:credential-expired" }])
+    expect(first.closes).toEqual([])
+    expect(second.closes).toEqual([])
   })
 })
 

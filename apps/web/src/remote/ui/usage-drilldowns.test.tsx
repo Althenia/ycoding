@@ -481,6 +481,25 @@ describe("UsagePage real component rendering for #117, #122, #123, #124, #126, #
     expect(html).not.toContain("Agent by usage")
   })
 
+  test("cache accounting: performance trend names omit missing peaks and qualify mixed counts", () => {
+    const inputs = usageReportInputs(dayStart, undefined)
+    const key = new Date(dayStart).toISOString().slice(0, 10)
+    const summary = (read: number, cacheReadReported: boolean) => {
+      const row = makeReportRow(key, key, { cacheReadReported, tokens: { input: 30, output: 400, reasoning: 50, cache: { read, write: 0 } } })
+      const html = renderUsagePage({ screen: 124 }, (stage) => ({
+        ...stage,
+        reports: { [usageStageReportKey("daily", inputs.daily)]: { phase: "ready", asOf: now, data: makeReport("day", [row]) } },
+      }))
+      return html.match(/aria-label="Token consumption: ([^"]+)"/)?.[1]
+    }
+    expect(summary(0, false)).toContain("Input peak 30")
+    expect(summary(0, false)).not.toContain("Cache read peak")
+    expect(summary(0, true)).toContain("Cache read peak 0")
+    expect(summary(120, false)).toContain("Cache read peak ≥120")
+    expect(summary(120, true)).toContain("Cache read peak 120")
+    expect(summary(120, true)).not.toContain("Cache write peak")
+  })
+
   test("#124 Performance stats renders UsageTrends and ModelSpeedComparison from real reports", () => {
     const inputs = usageReportInputs(dayStart, undefined)
     const html = renderUsagePage({ screen: 124 }, (stage) => ({

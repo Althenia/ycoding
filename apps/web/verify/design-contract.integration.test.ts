@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { SITEMAP_PATHS } from "../src/seo/sitemap"
 import { PUBLIC_ROUTE_PATTERNS, REMOTE_ROUTE_PATHS } from "../src/routes"
 import { REMOTE_SCENARIOS } from "./remote-scenarios"
-import { launchBrowser, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeRecord, decodeString } from "./cdp"
+import { launchBrowser, until, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeRecord, decodeString } from "./cdp"
 
 const port = 4197
 const browserPath = process.env.YCODING_WEB_CHROME
@@ -373,11 +373,11 @@ describe("web design contract inventory", () => {
           await page.setColorScheme(theme)
           await page.setReducedMotion(reduced)
           await page.navigate(url(`/verify/remote.html?scenario=conversation-tool-terminal-output-1440&theme=${theme}`))
-          for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.body.innerText.includes('Test Suite Execution Output')`); attempt += 1) await Bun.sleep(50)
+          await until(page, `document.querySelector('.app .composer__body') !== null && document.body.innerText.includes('Test Suite Execution Output')`)
           // The idle composer edge carries the 3:1 boundary; while running the processing glow replaces it (W39).
           const planes = await page.evaluate(measure, (value: unknown) => { const record = decodeRecord(value); return { deskToSheet: decodeNumber(record["deskToSheet"]), edgeOnDesk: decodeNumber(record["edgeOnDesk"]), edgeOnSheet: decodeNumber(record["edgeOnSheet"]), edgeOnRaised: decodeNumber(record["edgeOnRaised"]) } })
           await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find((button) => button.textContent.trim() === 'Simulate streaming step').click()`)
-          for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.transcript-activity__typing') !== null`); attempt += 1) await Bun.sleep(50)
+          await until(page, `document.querySelector('.transcript-activity__typing') !== null`)
           await Bun.sleep(400)
           if (theme === "light") expect(planes.deskToSheet, theme).toBeGreaterThanOrEqual(1.04)
           for (const key of ["edgeOnDesk", "edgeOnSheet", "edgeOnRaised"] as const) expect(planes[key], `${theme} ${key}`).toBeGreaterThanOrEqual(3)
@@ -389,7 +389,7 @@ describe("web design contract inventory", () => {
           expect(running.filter((animation) => animation.loop || animation.travel), `${theme} reduced`).toEqual([])
           expect(running.filter((animation) => animation.duration > 150), `${theme} reduced`).toEqual([])
           await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
-          for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[href="/remote/sessions"]') !== null`); attempt += 1) await Bun.sleep(50)
+          await until(page, `document.querySelector('.overlay--sessions-sheet a[href="/remote/sessions"]') !== null`)
           const exit = await page.evaluate(`new Promise((resolve) => {
             const start = performance.now()
             document.querySelector('.overlay--sessions-sheet a[href="/remote/sessions"]').click()

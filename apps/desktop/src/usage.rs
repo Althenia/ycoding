@@ -1,6 +1,6 @@
 //! Requests and presentation for the native Desktop Usage route.
 
-use ycoding_client::usage::{Coverage, coverage};
+use ycoding_client::usage::{Coverage, cache_hit, coverage};
 use ycoding_client::wording::{self, NO_RECORDED_COST, NOT_PRICED, PriceCoverage};
 
 use serde_json::{Value, json};
@@ -113,7 +113,11 @@ fn utc_date(label: &str) -> Option<u64> {
 }
 
 fn date_key(timestamp: u64) -> String {
-    let day = (timestamp / DAY) as i64 + 719_468;
+    date_from_day((timestamp / DAY) as i64)
+}
+
+fn date_from_day(day: i64) -> String {
+    let day = day + 719_468;
     let era = day / 146_097;
     let day_of_era = day - era * 146_097;
     let year_of_era =
@@ -182,15 +186,9 @@ impl Zone {
 
     fn wire(&self, now: u64) -> Option<String> {
         (!self.utc).then(|| {
-            self.name.clone().unwrap_or_else(|| {
-                let minutes = (self.offset)(now as i64) / 60;
-                format!(
-                    "{}{:02}:{:02}",
-                    if minutes < 0 { '-' } else { '+' },
-                    minutes.abs() / 60,
-                    minutes.abs() % 60
-                )
-            })
+            self.name
+                .clone()
+                .unwrap_or_else(|| offset_label((self.offset)(now as i64)))
         })
     }
 
@@ -318,11 +316,31 @@ pub(crate) fn incident_bounds(
     Ok((from, through))
 }
 
-pub(crate) fn utc_iso_timestamp(timestamp: u64) -> String {
-    let day = date_key(timestamp);
-    let seconds = timestamp / 1000 % 86400;
+fn offset_label(offset: i64) -> String {
+    let minutes = offset / 60;
     format!(
-        "{day}T{:02}:{:02}:{:02}.{:03}Z",
+        "{}{:02}:{:02}",
+        if minutes < 0 { '-' } else { '+' },
+        minutes.abs() / 60,
+        minutes.abs() % 60
+    )
+}
+
+pub(crate) fn utc_iso_timestamp(timestamp: u64) -> String {
+    iso_timestamp(timestamp, 0)
+}
+
+fn iso_timestamp(timestamp: u64, offset: i64) -> String {
+    let wall = (timestamp / 1000) as i64 + offset;
+    let day = date_from_day(wall.div_euclid(86_400));
+    let seconds = wall.rem_euclid(86_400);
+    let suffix = if offset == 0 {
+        "Z".into()
+    } else {
+        offset_label(offset)
+    };
+    format!(
+        "{day}T{:02}:{:02}:{:02}.{:03}{suffix}",
         seconds / 3600,
         seconds / 60 % 60,
         seconds % 60,
@@ -810,6 +828,7 @@ pub struct ReportBar {
     pub output_tokens: u64,
     pub total_tokens: u64,
     pub tokens_reported: bool,
+    pub bounds: TokenBounds,
     pub cost: Spend,
     pub requests: u64,
     pub key: Option<String>,
@@ -819,9 +838,7 @@ pub struct ReportBar {
 
 pub fn bar_value(bar: &ReportBar, metric: ReportMetric) -> Option<f64> {
     match metric {
-        ReportMetric::Tokens => {
-            (bar.tokens_reported && bar.total_tokens > 0).then_some(bar.total_tokens as f64)
-        }
+        ReportMetric::Tokens => bar.tokens_reported.then_some(bar.total_tokens as f64),
         ReportMetric::Cost => match bar.cost {
             Spend::Priced(amount) if amount.is_finite() && amount > 0.0 => Some(amount),
             Spend::Incomplete(amount) if amount.is_finite() && amount > 0.0 => Some(amount),
@@ -835,7 +852,7 @@ pub fn bar_value_label(bar: &ReportBar, metric: ReportMetric) -> String {
     match metric {
         ReportMetric::Tokens => {
             if bar.tokens_reported {
-                format!("{} tokens", compact_tokens(bar.total_tokens))
+                format!("{} tokens", bar.bounds.total(bar.total_tokens))
             } else {
                 "No token counts".into()
             }
@@ -1030,50 +1047,28 @@ pub(crate) fn scope_spend(summary: &Value) -> Spend {
 
 pub(crate) fn scope_usage(summary: &Value) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
-    let usage = coverage(summary);
-    let tokens = &summary["tokens"];
     let total = token_count(summary);
-    let measured = tokens.is_object()
-        && (total > 0
-            || summary["cacheReadReported"] == true
-            || matches!(usage, Some(Coverage::Partial { .. } | Coverage::Complete)));
-    match usage {
-        Some(Coverage::Unreported) => {
-            rows.extend(usage.and_then(Coverage::note).map(|note| ("Tokens", note)))
-        }
-        _ if measured => {
-            let bound = if matches!(usage, Some(Coverage::Partial { .. })) {
-                "≥"
+    if let Some(count) = total {
+        let bounds = TokenBounds::from_metrics(summary);
+        rows.push((
+            "Tokens",
+            bounded_tokens(count, bounds != TokenBounds::Complete, wording::grouped),
+        ));
+    }
+    if let Some(note) = token_note(summary) {
+        rows.push((
+            if total.is_some() {
+                "Token counts"
             } else {
-                ""
-            };
-            rows.push(("Tokens", format!("{bound}{}", wording::grouped(total))));
-            rows.extend(
-                usage
-                    .and_then(Coverage::note)
-                    .map(|note| ("Token counts", note)),
-            );
-        }
-        _ => {}
+                "Tokens"
+            },
+            note,
+        ));
     }
     rows.push(("Recorded cost", scope_spend(summary).label()));
     rows.extend(PriceCoverage::read(summary).map(|coverage| ("Prices", coverage.label())));
-    if !measured {
-        return rows;
-    }
-    let cache = &tokens["cache"];
-    match (
-        cache["read"].as_u64(),
-        summary["cacheReadReported"].as_bool(),
-    ) {
-        (Some(read), Some(true)) => rows.push(("Cache read", wording::grouped(read))),
-        (Some(read), _) if read > 0 => {
-            rows.push(("Cache read", format!("≥{}", wording::grouped(read))))
-        }
-        _ => {}
-    }
-    if let Some(write) = cache["write"].as_u64() {
-        rows.push(("Cache write", wording::grouped(write)));
+    if total.is_some() || has_cache_counts(summary) {
+        rows.extend(cache_figures(summary, wording::grouped));
     }
     rows
 }
@@ -1086,6 +1081,62 @@ pub struct SpendDay {
     pub spend: Option<Spend>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub bounds: TokenBounds,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TokenBounds {
+    #[default]
+    Complete,
+    Input,
+    Both,
+}
+
+impl TokenBounds {
+    fn from_metrics(value: &Value) -> Self {
+        if matches!(
+            coverage(value),
+            Some(Coverage::Partial { .. } | Coverage::Unreported)
+        ) {
+            Self::Both
+        } else if value["cacheReadReported"] == false || value["cacheWriteReported"] == false {
+            Self::Input
+        } else {
+            Self::Complete
+        }
+    }
+
+    fn report(value: &Value, total: u64) -> Self {
+        let bounds = Self::from_metrics(value);
+        if total == 0 && bounds == Self::Input {
+            Self::Complete
+        } else if total > 0 && value["cacheReadReported"].is_null() {
+            bounds.max(Self::Input)
+        } else {
+            bounds
+        }
+    }
+
+    pub fn input(self, count: u64) -> String {
+        bounded_tokens(count, self != Self::Complete, compact_tokens)
+    }
+
+    pub fn output(self, count: u64) -> String {
+        bounded_tokens(count, self == Self::Both, compact_tokens)
+    }
+
+    pub fn total(self, count: u64) -> String {
+        self.input(count)
+    }
+}
+
+fn bounded_tokens(count: u64, partial: bool, format: fn(u64) -> String) -> String {
+    let value = format(count);
+    if partial {
+        format!("≥{value}")
+    } else {
+        value
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1108,6 +1159,7 @@ pub struct DockBar {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub tokens_reported: bool,
+    pub bounds: TokenBounds,
     pub cost: Option<f64>,
     pub measured_days: usize,
     pub unpriced_days: usize,
@@ -1122,6 +1174,7 @@ pub struct DockSeries {
     pub bars: Vec<DockBar>,
     pub total_input: u64,
     pub total_output: u64,
+    pub bounds: TokenBounds,
     pub total_cost: Option<f64>,
     pub measured_days: usize,
     pub unpriced_days: usize,
@@ -1162,24 +1215,10 @@ pub fn build_ledger_bars(
     range: LedgerRange,
     metric: LedgerMetric,
 ) -> DockSeries {
-    struct DayStats {
-        input: u64,
-        output: u64,
-        tokens_reported: bool,
-        cost: Option<f64>,
-        measured_days: usize,
-        unpriced_days: usize,
-        partial_cost: bool,
-    }
-    let day_stats = |slice: &[SpendDay]| -> DayStats {
-        let input = slice
-            .iter()
-            .map(|day| day.input_tokens.unwrap_or(0))
-            .sum::<u64>();
-        let output = slice
-            .iter()
-            .map(|day| day.output_tokens.unwrap_or(0))
-            .sum::<u64>();
+    let bucket = |slice: &[SpendDay], label: String| {
+        let mut input_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        let mut bounds = TokenBounds::Complete;
         let mut measured_days = 0usize;
         let mut unpriced_days = 0usize;
         let mut priced_sum = 0.0_f64;
@@ -1188,6 +1227,13 @@ pub fn build_ledger_bars(
         for day in slice {
             let has_tokens = day.input_tokens.is_some() || day.output_tokens.is_some();
             tokens_reported |= has_tokens;
+            input_tokens = input_tokens.saturating_add(day.input_tokens.unwrap_or(0));
+            output_tokens = output_tokens.saturating_add(day.output_tokens.unwrap_or(0));
+            if day.spend.is_some() && !has_tokens {
+                bounds = TokenBounds::Both;
+            } else {
+                bounds = bounds.max(day.bounds);
+            }
             match &day.spend {
                 Some(Spend::Priced(amount)) => {
                     measured_days += 1;
@@ -1215,71 +1261,48 @@ pub fn build_ledger_bars(
         }
         let cost = has_priced.then_some(priced_sum);
         let partial_cost = unpriced_days > 0 && has_priced;
-        DayStats {
-            input,
-            output,
+        DockBar {
+            label,
+            input_tokens,
+            output_tokens,
+            bounds,
             tokens_reported,
             cost,
             measured_days,
             unpriced_days,
             partial_cost,
+            value: match metric {
+                LedgerMetric::Tokens => input_tokens.saturating_add(output_tokens) as f64,
+                LedgerMetric::Cost => cost.unwrap_or(0.),
+            },
         }
     };
     let raw_bars: Vec<DockBar> = match range {
-        LedgerRange::Days7 => days
+        LedgerRange::Days7 => days[days.len().saturating_sub(7)..]
             .iter()
-            .rev()
-            .take(7)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|day| {
-                let stats = day_stats(std::slice::from_ref(day));
-                let value = match metric {
-                    LedgerMetric::Tokens => (stats.input + stats.output) as f64,
-                    LedgerMetric::Cost => stats.cost.unwrap_or(0.0),
-                };
-                DockBar {
-                    label: day.weekday.to_owned(),
-                    input_tokens: stats.input,
-                    output_tokens: stats.output,
-                    tokens_reported: stats.tokens_reported,
-                    cost: stats.cost,
-                    measured_days: stats.measured_days,
-                    unpriced_days: stats.unpriced_days,
-                    partial_cost: stats.partial_cost,
-                    value,
-                }
-            })
+            .map(|day| bucket(std::slice::from_ref(day), day.weekday.into()))
             .collect(),
-        LedgerRange::Weeks4 => {
-            let mut bars = Vec::with_capacity(4);
-            for week in 0..4 {
+        LedgerRange::Weeks4 => (0..4)
+            .map(|week| {
                 let end = days.len().saturating_sub((3 - week) * 7);
                 let start = end.saturating_sub(7);
-                let slice = &days[start..end];
-                let stats = day_stats(slice);
-                let value = match metric {
-                    LedgerMetric::Tokens => (stats.input + stats.output) as f64,
-                    LedgerMetric::Cost => stats.cost.unwrap_or(0.0),
-                };
-                bars.push(DockBar {
-                    label: format!("W{}", week + 1),
-                    input_tokens: stats.input,
-                    output_tokens: stats.output,
-                    tokens_reported: stats.tokens_reported,
-                    cost: stats.cost,
-                    measured_days: stats.measured_days,
-                    unpriced_days: stats.unpriced_days,
-                    partial_cost: stats.partial_cost,
-                    value,
-                });
-            }
-            bars
-        }
+                bucket(&days[start..end], format!("W{}", week + 1))
+            })
+            .collect(),
     };
-    let total_input = raw_bars.iter().map(|bar| bar.input_tokens).sum::<u64>();
-    let total_output = raw_bars.iter().map(|bar| bar.output_tokens).sum::<u64>();
+    let total_input = raw_bars
+        .iter()
+        .map(|bar| bar.input_tokens)
+        .fold(0, u64::saturating_add);
+    let total_output = raw_bars
+        .iter()
+        .map(|bar| bar.output_tokens)
+        .fold(0, u64::saturating_add);
+    let bounds = raw_bars
+        .iter()
+        .map(|bar| bar.bounds)
+        .max()
+        .unwrap_or_default();
     let measured_days = raw_bars.iter().map(|bar| bar.measured_days).sum::<usize>();
     let unpriced_days = raw_bars.iter().map(|bar| bar.unpriced_days).sum::<usize>();
     let priced_bars = raw_bars
@@ -1297,6 +1320,7 @@ pub fn build_ledger_bars(
         bars: raw_bars,
         total_input,
         total_output,
+        bounds,
         total_cost,
         measured_days,
         unpriced_days,
@@ -2347,25 +2371,91 @@ fn identity(value: &Value) -> Option<String> {
     Some(label)
 }
 
-fn token_count(value: &Value) -> u64 {
+fn token_parts(value: &Value) -> (Option<u64>, Option<u64>) {
+    let usage = coverage(value);
+    if usage == Some(Coverage::Unreported) {
+        return (None, None);
+    }
     let tokens = &value["tokens"];
-    [
+    let input = [
         &tokens["input"],
-        &tokens["output"],
-        &tokens["reasoning"],
         &tokens["cache"]["read"],
         &tokens["cache"]["write"],
-    ]
-    .into_iter()
-    .filter_map(|count| {
-        count.as_u64().or_else(|| {
-            count
-                .as_f64()
-                .filter(|count| *count >= 0. && count.fract() == 0.)
-                .map(|count| count as u64)
-        })
+    ];
+    let output = [&tokens["output"], &tokens["reasoning"]];
+    let sum = |fields: &[&Value]| {
+        fields
+            .iter()
+            .filter_map(|value| value.as_f64().filter(|count| *count >= 0.))
+            .reduce(|a, b| a + b)
+            .map(|n| n.round() as u64)
+    };
+    let parts = (sum(&input), sum(&output));
+    if usage.is_none()
+        && parts.0.unwrap_or(0) == 0
+        && parts.1.unwrap_or(0) == 0
+        && !has_cache_counts(value)
+    {
+        return (None, None);
+    }
+    parts
+}
+
+fn ledger_labels(value: &Value) -> (Option<String>, Option<String>) {
+    let (input, output) = token_parts(value);
+    let bounds = TokenBounds::from_metrics(value);
+    let label = |n| compact_count(n as f64);
+    let input = input.map(|n| bounded_tokens(n, bounds != TokenBounds::Complete, label));
+    let output = output.map(|n| bounded_tokens(n, bounds == TokenBounds::Both, label));
+    (input, output)
+}
+
+fn token_count(value: &Value) -> Option<u64> {
+    let (input, output) = token_parts(value);
+    match (input, output) {
+        (Some(input), Some(output)) => Some(input.saturating_add(output)),
+        _ => input.or(output),
+    }
+}
+
+pub(crate) const PARTIAL_CACHE_COUNTS: &str = "Partial cache counts:";
+
+const CACHE_COUNTERS: [(&str, &str, &str); 2] = [
+    ("Cache read", "read", "cacheReadReported"),
+    ("Cache write", "write", "cacheWriteReported"),
+];
+
+fn cache_count(value: &Value, key: &str, mark: &str) -> Option<u64> {
+    crate::workspace::integer(&value["tokens"]["cache"], key)
+        .ok()
+        .filter(|count| *count > 0 || value[mark] == true)
+}
+
+fn has_cache_counts(value: &Value) -> bool {
+    CACHE_COUNTERS
+        .into_iter()
+        .any(|(_, key, mark)| cache_count(value, key, mark).is_some())
+}
+
+fn token_note(value: &Value) -> Option<String> {
+    let usage = coverage(value)?;
+    if usage == Coverage::Unreported && has_cache_counts(value) {
+        return Some("Only cache counts were reported".into());
+    }
+    usage.note()
+}
+
+fn cache_figures(value: &Value, format: fn(u64) -> String) -> [(&'static str, String); 2] {
+    let legacy = coverage(value).is_none()
+        && value["cacheReadReported"].is_null()
+        && value["cacheWriteReported"].is_null();
+    CACHE_COUNTERS.map(|(label, key, mark)| {
+        let amount = cache_count(value, key, mark).map_or_else(
+            || NOT_REPORTED.into(),
+            |n| bounded_tokens(n, value[mark] != true && !legacy, format),
+        );
+        (label, amount)
     })
-    .fold(0, u64::saturating_add)
 }
 
 fn activity(daily: &Value, now: u64) -> Vec<ActivityDay> {
@@ -2377,7 +2467,7 @@ fn activity(daily: &Value, now: u64) -> Vec<ActivityDay> {
     let maximum = by_date
         .values()
         .copied()
-        .map(token_count)
+        .filter_map(token_count)
         .max()
         .unwrap_or(0)
         .max(1);
@@ -2385,19 +2475,18 @@ fn activity(daily: &Value, now: u64) -> Vec<ActivityDay> {
         .map(|day| {
             let date = date_key(day * DAY);
             let record = by_date.get(date.as_str()).copied();
-            let tokens = record.map_or(0, token_count);
+            let measured = record.and_then(token_count);
+            let tokens = measured.unwrap_or(0);
             let token_label = record.and_then(|row| {
-                let usage = coverage(row);
-                if usage == Some(Coverage::Unreported) {
-                    usage.and_then(Coverage::note)
-                } else {
-                    let prefix = if matches!(usage, Some(Coverage::Partial { .. })) {
-                        "≥"
-                    } else {
-                        ""
-                    };
-                    Some(format!("{prefix}{tokens} tokens"))
-                }
+                let Some(count) = measured else {
+                    return token_note(row);
+                };
+                let amount = bounded_tokens(
+                    count,
+                    TokenBounds::report(row, count) != TokenBounds::Complete,
+                    |n| n.to_string(),
+                );
+                Some(format!("{amount} tokens"))
             });
             let level = if tokens == 0 {
                 0
@@ -2439,18 +2528,12 @@ fn stats_count(value: u64) -> String {
 }
 
 fn stats_tokens(metrics: &Value) -> Option<String> {
-    let tokens = token_count(metrics);
-    let usage = coverage(metrics);
-    if usage == Some(Coverage::Unreported) {
-        return None;
-    }
-    let complete = match usage {
-        Some(Coverage::Partial { .. }) => false,
-        Some(Coverage::Complete) if tokens == 0 => true,
-        _ => metrics["cacheReadReported"] == true,
-    };
-    (complete || tokens > 0 || usage.is_some())
-        .then(|| format!("{}{}", if complete { "" } else { "≥" }, stats_count(tokens)))
+    let tokens = token_count(metrics)?;
+    Some(bounded_tokens(
+        tokens,
+        TokenBounds::report(metrics, tokens) != TokenBounds::Complete,
+        stats_count,
+    ))
 }
 
 fn metrics(value: &Value) -> Vec<String> {
@@ -2475,8 +2558,9 @@ fn report_metrics(value: &Value, detailed: bool, cost: Option<String>) -> Vec<St
         ],
     );
     let usage = coverage(value);
-    lines.extend(usage.and_then(Coverage::note));
-    if usage != Some(Coverage::Unreported) {
+    lines.extend(token_note(value));
+    let total = stats_tokens(value);
+    if total.is_some() {
         let tokens = &value["tokens"];
         let prefix = if matches!(usage, Some(Coverage::Partial { .. })) {
             "≥"
@@ -2487,28 +2571,30 @@ fn report_metrics(value: &Value, detailed: bool, cost: Option<String>) -> Vec<St
             ("Input", &tokens["input"]),
             ("Output", &tokens["output"]),
             ("Reasoning", &tokens["reasoning"]),
-            ("Cache write", &tokens["cache"]["write"]),
         ] {
             if let Some(amount) = value_label(field) {
                 lines.push(format!("{label} {prefix}{amount}"));
             }
         }
-        if let Some(read) = value_label(&tokens["cache"]["read"]) {
-            match value["cacheReadReported"].as_bool() {
-                Some(true) => lines.push(format!("Cache read {prefix}{read}")),
-                Some(false)
-                    if tokens["cache"]["read"]
-                        .as_f64()
-                        .is_some_and(|read| read > 0.) =>
-                {
-                    lines.push(format!("Cache read ≥{read}"));
-                }
-                _ => {}
+    }
+    if value["tokens"]["cache"].is_object() {
+        let counts = cache_figures(value, |count| count.to_string());
+        if usage == Some(Coverage::Unreported)
+            && value["cacheReadReported"] != true
+            && value["cacheWriteReported"] != true
+        {
+            let [(_, read), (_, write)] = counts;
+            if read != NOT_REPORTED || write != NOT_REPORTED {
+                lines.push(format!(
+                    "{PARTIAL_CACHE_COUNTS} read {read} · write {write}"
+                ));
             }
+        } else {
+            lines.extend(counts.map(|(label, amount)| format!("{label} {amount}")));
         }
-        if let Some(total) = stats_tokens(value).filter(|_| usage.is_some() || tokens.is_object()) {
-            lines.push(format!("Total tokens {total}"));
-        }
+    }
+    if let Some(total) = total {
+        lines.push(format!("Total tokens {total}"));
     }
     lines.extend(record(
         &value["outcomes"],
@@ -2654,15 +2740,15 @@ fn pricing_metrics(value: &Value, detailed: bool) -> Vec<String> {
     lines
 }
 
-fn forecast_exhaustion(at: u64, now: u64, as_of: u64) -> String {
-    if at <= now.max(as_of) {
+fn forecast_exhaustion(at: u64, observed: u64, zone: &Zone) -> String {
+    if at <= observed {
         "now".into()
     } else {
-        local_timestamp(at)
+        iso_timestamp(at, (zone.offset)(at as i64))
     }
 }
 
-fn forecast_summary(estimate: &Value, now: u64, as_of: u64) -> Option<String> {
+fn forecast_summary(estimate: &Value, observed: u64, zone: &Zone) -> Option<String> {
     let amount = |value: f64| {
         let unit = match text(estimate, "unit") {
             Some("percent") => "percentage points",
@@ -2699,7 +2785,7 @@ fn forecast_summary(estimate: &Value, now: u64, as_of: u64) -> Option<String> {
             if let Some(at) = estimate["exhaustionAt"].as_u64() {
                 format!(
                     "Estimated exhaustion {}{evidence}",
-                    forecast_exhaustion(at, now, as_of)
+                    forecast_exhaustion(at, observed, zone)
                 )
             } else if let Some(rate) = estimate["ratePerHour"].as_f64() {
                 if rate == 0. {
@@ -2926,15 +3012,17 @@ fn matched_quota_windows(
     providers: &[Value],
     forecast: &Value,
     now: u64,
+    zone: &Zone,
 ) -> Vec<QuotaWindow> {
     let mut windows = quota_windows(&snapshot["windows"], now);
-    let as_of = forecast["asOf"].as_u64().unwrap_or(now);
+    let observed = now.max(forecast["asOf"].as_u64().unwrap_or(now));
     let raw = entries(&snapshot["windows"]).filter(|window| text(window, "label").is_some());
     for (raw, window) in raw.zip(&mut windows) {
         let matched = forecast["quotas"].as_array().and_then(|estimates| {
             ycoding_client::quota::dashboard_forecast(providers, estimates, snapshot, raw)
         });
-        if let Some(label) = matched.and_then(|estimate| forecast_summary(estimate, now, as_of)) {
+        if let Some(label) = matched.and_then(|estimate| forecast_summary(estimate, observed, zone))
+        {
             window.details.push(label);
         } else if text(raw, "id").is_some() {
             window.details.push(
@@ -2955,7 +3043,9 @@ fn matched_quota_windows(
                         .details
                         .push(pace["exhaustionAt"].as_u64().map_or_else(
                             || "Will run out".into(),
-                            |at| format!("Will run out {}", forecast_exhaustion(at, now, as_of)),
+                            |at| {
+                                format!("Will run out {}", forecast_exhaustion(at, observed, zone))
+                            },
                         ))
                 }
                 _ => {}
@@ -3157,13 +3247,13 @@ fn task_duration(entry: &Value) -> String {
 
 fn provider_limit_rows(query: &Query, value: &Value, now: u64) -> Vec<Row> {
     if matches!(query.view, View::Overview | View::Usage) {
-        quota_rows(&value["quota"], now)
+        quota_rows(&value["quota"], now, &query.zone)
     } else {
         Vec::new()
     }
 }
 
-fn quota_rows(quota: &Value, now: u64) -> Vec<Row> {
+fn quota_rows(quota: &Value, now: u64, zone: &Zone) -> Vec<Row> {
     let forecast = &quota["forecast"];
     let snapshots = quota_snapshots(quota);
     let providers = quota["providers"].as_array().map_or(&[][..], Vec::as_slice);
@@ -3189,7 +3279,7 @@ fn quota_rows(quota: &Value, now: u64) -> Vec<Row> {
             provider_row.quota = Some(QuotaProvider {
                 account,
                 status: text(provider, "status").map(str::to_owned),
-                windows: matched_quota_windows(provider, providers, forecast, now),
+                windows: matched_quota_windows(provider, providers, forecast, now, zone),
             });
             provider_row
         })
@@ -3208,20 +3298,15 @@ fn covered_spend(cost: Option<f64>, coverage: &Value) -> Spend {
     }
 }
 
-fn token_amount(metrics: &Value, key: &str) -> Option<String> {
-    let usage = coverage(metrics);
-    if usage == Some(Coverage::Unreported) {
-        return None;
-    }
-    let prefix = if matches!(usage, Some(Coverage::Partial { .. })) {
-        "≥"
-    } else {
-        ""
-    };
-    Some(format!(
-        "{prefix}{}",
-        compact_count(metrics["tokens"][key].as_f64()?)
-    ))
+fn token_figures(metrics: &Value, format: fn(u64) -> String) -> [String; 3] {
+    let measured = token_count(metrics).is_some();
+    let partial = matches!(coverage(metrics), Some(Coverage::Partial { .. }));
+    ["input", "output", "reasoning"].map(|key| {
+        match crate::workspace::integer(&metrics["tokens"], key) {
+            Ok(n) if measured => bounded_tokens(n, partial, format),
+            _ => NOT_REPORTED.into(),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -3246,17 +3331,13 @@ fn ledger_with_offset(value: &Value, now: u64, range: LedgerRange, period_offset
             .map(|day| {
                 let date = date_key(day * DAY);
                 let row = by_date.get(date.as_str()).copied();
-                let token_u64 = |key: &str| {
-                    row.filter(|metrics| coverage(metrics) != Some(Coverage::Unreported))
-                        .and_then(|metrics| metrics["tokens"][key].as_f64())
-                        .filter(|value| value.is_finite() && *value >= 0.0)
-                        .map(|value| value.round() as u64)
-                };
+                let (input_tokens, output_tokens) = row.map(token_parts).unwrap_or_default();
                 SpendDay {
                     weekday: WEEKDAYS[((day + 4) % 7) as usize],
                     spend: row.map(spend),
-                    input_tokens: token_u64("input"),
-                    output_tokens: token_u64("output"),
+                    input_tokens,
+                    output_tokens,
+                    bounds: row.map(TokenBounds::from_metrics).unwrap_or_default(),
                     date,
                 }
             })
@@ -3267,17 +3348,19 @@ fn ledger_with_offset(value: &Value, now: u64, range: LedgerRange, period_offset
     let models = entries(&value["breakdown"]["rows"])
         .take(OVERVIEW_MODELS)
         .filter_map(|row| {
+            let (input, output) = ledger_labels(row);
             Some(ModelSpend {
                 name: identity(&row["model"]).or_else(|| text(row, "label").map(str::to_owned))?,
                 steps: row["logical"].as_u64().unwrap_or(0),
-                input: token_amount(row, "input"),
-                output: token_amount(row, "output"),
+                input,
+                output,
                 cost: spend(row),
             })
         })
         .collect();
-    let tokens = token_amount(total, "input")
-        .zip(token_amount(total, "output"))
+    let (input, output) = ledger_labels(total);
+    let tokens = input
+        .zip(output)
         .map(|(input, output)| format!("{input} input · {output} output"));
     Ledger {
         steps: total["logical"].as_u64(),
@@ -3427,35 +3510,9 @@ fn performance_rows(query: &Query, value: &Value, now: u64) -> Vec<Row> {
 
 fn day_lines(day: &Value) -> Vec<String> {
     let speed = &day["speed"];
-    let tokens = [
-        ("input", "input"),
-        ("output", "output"),
-        ("reasoning", "reasoning"),
-    ]
-    .into_iter()
-    .map(|(key, label)| (label, token_amount(day, key)))
-    .chain(["read", "write"].into_iter().map(|key| {
-        let amount = day["tokens"]["cache"][key]
-            .as_f64()
-            .filter(|_| coverage(day) != Some(Coverage::Unreported))
-            .filter(|count| {
-                *count > 0.
-                    || day[if key == "read" {
-                        "cacheReadReported"
-                    } else {
-                        "cacheWriteReported"
-                    }] == true
-            })
-            .map(compact_count);
-        let label = if key == "read" {
-            "cache read"
-        } else {
-            "cache write"
-        };
-        (label, amount)
-    }))
-    .map(|(label, amount)| format!("{label} {}", amount.unwrap_or_else(|| NOT_REPORTED.into())))
-    .collect::<Vec<_>>();
+    let compact = |count| compact_count(count as f64);
+    let [(_, read), (_, write)] = cache_figures(day, compact);
+    let [input, output, reasoning] = token_figures(day, compact);
     let error_rate = finished_requests(&day["outcomes"])
         .filter(|(finished, _)| *finished > 0 && day["logical"].as_u64() == Some(*finished))
         .map_or_else(
@@ -3466,7 +3523,9 @@ fn day_lines(day: &Value) -> Vec<String> {
         );
     vec![
         format!("Requests {}", exact_count(&day["physical"])),
-        format!("Tokens {}", tokens.join(" · ")),
+        format!(
+            "Tokens input {input} · output {output} · reasoning {reasoning} · cache read {read} · cache write {write}"
+        ),
         percentiles(
             "Time to first output",
             speed,
@@ -3505,53 +3564,8 @@ fn month_rows(month: &Value) -> Vec<Row> {
     } else {
         NOT_REPORTED.into()
     };
-    let reported = coverage(total) != Some(Coverage::Unreported);
-    let tokens = |value: &Value| {
-        if reported {
-            exact_count(value)
-        } else {
-            NOT_REPORTED.into()
-        }
-    };
-    let read = total["tokens"]["cache"]["read"]
-        .as_u64()
-        .filter(|read| reported && (*read > 0 || total["cacheReadReported"] == true));
-    let written = total["tokens"]["cache"]["write"]
-        .as_u64()
-        .filter(|write| reported && (*write > 0 || total["cacheWriteReported"] == true));
-    let all_input: u64 = ["/tokens/input", "/tokens/cache/read", "/tokens/cache/write"]
-        .iter()
-        .filter_map(|path| total.pointer(path).and_then(Value::as_u64))
-        .sum();
-    let cache_hit = total["cacheReportedInput"]
-        .as_f64()
-        .filter(|input| reported && *input > 0.)
-        .map_or_else(
-            || NOT_REPORTED.into(),
-            |input| {
-                let read = total["tokens"]["cache"]["read"].as_u64().unwrap_or(0);
-                format!(
-                    "{:.0}%{}",
-                    (read as f64 / input * 100.).round(),
-                    if input < all_input as f64 {
-                        " · incomplete"
-                    } else {
-                        ""
-                    }
-                )
-            },
-        );
-    let bounded = |count: Option<u64>, flag: &str| {
-        count.map_or_else(
-            || NOT_REPORTED.into(),
-            |count| {
-                let bound = if total[flag] == true { "" } else { "≥" };
-                format!("{bound}{}", grouped_decimal(count as f64, 0))
-            },
-        )
-    };
-    let cache_read = bounded(read, "cacheReadReported");
-    let cache_write = bounded(written, "cacheWriteReported");
+    let [input, output, reasoning] = token_figures(total, wording::grouped);
+    let [(_, cache_read), (_, cache_write)] = cache_figures(total, wording::grouped);
     let note = match text(total, "costProvenance") {
         Some("current_catalog") => "Estimate at current catalog prices",
         Some("recorded") => "Recorded provider cost",
@@ -3569,10 +3583,7 @@ fn month_rows(month: &Value) -> Vec<Row> {
             )
         },
     );
-    let mut lines: Vec<String> = coverage(total)
-        .and_then(Coverage::note)
-        .into_iter()
-        .collect();
+    let mut lines: Vec<String> = token_note(total).into_iter().collect();
     lines.extend([
         format!("Average generation speed {average}"),
         percentiles(
@@ -3582,13 +3593,8 @@ fn month_rows(month: &Value) -> Vec<Row> {
             "firstOutputP95Ms",
         ),
         format!("Requests {}", exact_count(&total["physical"])),
-        format!(
-            "Tokens {} in · {} out · {} reasoning",
-            tokens(&total["tokens"]["input"]),
-            tokens(&total["tokens"]["output"]),
-            tokens(&total["tokens"]["reasoning"])
-        ),
-        format!("Cache hit {cache_hit}"),
+        format!("Tokens {input} in · {output} out · {reasoning} reasoning"),
+        format!("Cache hit {}", cache_hit(total)),
         format!("Cache read {cache_read} · written {cache_write}"),
         format!("Cost {} · {note}", spend(total).label()),
         format!("Request outcomes {outcomes}"),
@@ -3617,38 +3623,11 @@ fn month_rows(month: &Value) -> Vec<Row> {
 }
 
 fn bar_from_entry(entry: &Value, label: String, group: Option<&str>) -> ReportBar {
-    let usage = coverage(entry);
-    let tokens_reported = usage != Some(Coverage::Unreported)
-        && (entry["tokens"]["input"].is_number()
-            || entry["tokens"]["output"].is_number()
-            || entry["tokens"]["total"].is_number());
-    let token_u64 = |key: &str| {
-        entry["tokens"][key]
-            .as_f64()
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|value| value.round() as u64)
-            .unwrap_or(0)
-    };
-    let input_tokens = if tokens_reported {
-        token_u64("input")
-    } else {
-        0
-    };
-    let output_tokens = if tokens_reported {
-        token_u64("output")
-    } else {
-        0
-    };
-    let total_tokens = if tokens_reported {
-        let reported_total = token_u64("total");
-        if reported_total > 0 {
-            reported_total
-        } else {
-            input_tokens.saturating_add(output_tokens)
-        }
-    } else {
-        0
-    };
+    let (input, output) = token_parts(entry);
+    let tokens_reported = input.is_some() || output.is_some();
+    let input_tokens = input.unwrap_or(0);
+    let output_tokens = output.unwrap_or(0);
+    let total_tokens = input_tokens.saturating_add(output_tokens);
     let dimensions = &entry["dimensions"];
     let key = text(entry, "key").map(str::to_owned);
     let workspace = text(dimensions, "workspaceID")
@@ -3666,6 +3645,7 @@ fn bar_from_entry(entry: &Value, label: String, group: Option<&str>) -> ReportBa
         output_tokens,
         total_tokens,
         tokens_reported,
+        bounds: TokenBounds::report(entry, total_tokens),
         cost: spend(entry),
         requests: entry["logical"].as_u64().unwrap_or(0),
         key,
@@ -3730,6 +3710,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                     output_tokens: 0,
                     total_tokens: 0,
                     tokens_reported: false,
+                    bounds: TokenBounds::Complete,
                     cost: Spend::Unreported,
                     requests: requests.max(1),
                     key: None,
@@ -3878,7 +3859,9 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                         ),
                     ))
                 }));
-            report.rows.extend(quota_rows(&value["quota"], now));
+            report
+                .rows
+                .extend(quota_rows(&value["quota"], now, &query.zone));
             let overview_ledger =
                 ledger_with_offset(value, now, query.ledger_range, query.period_offset);
             report.summary = Some(ReportSummary {
@@ -3899,7 +3882,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
         View::Usage => {
             let quota = &value["quota"];
             let forecast = &quota["forecast"];
-            report.rows = quota_rows(quota, now);
+            report.rows = quota_rows(quota, now, &query.zone);
             let provider_count = report.rows.len();
             report.summary = Some(ReportSummary {
                 primary_caption: "Quota checks".into(),
@@ -3960,10 +3943,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
             });
             report.rows.extend(performance_rows(query, value, now));
             let total = &daily["total"];
-            let mut totals: Vec<_> = coverage(total)
-                .and_then(Coverage::note)
-                .into_iter()
-                .collect();
+            let mut totals: Vec<_> = token_note(total).into_iter().collect();
             if let Some(tokens) = stats_tokens(total) {
                 totals.push(format!("Total tokens {tokens}"));
             }
@@ -4082,94 +4062,132 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                     format!("Total{inclusive}"),
                     report_metrics(breakdown_total),
                 ));
-                report
-                    .rows
-                    .extend(entries(&breakdown["rows"]).take(REPORT_PAGE_SIZE).enumerate().filter_map(|(position, entry)| {
-                        let retained_key = text(entry, "key").filter(|_| !request_accounting);
-                        let rendered = entry["label"].as_str();
-                        let name = match (group, retained_key, rendered) {
-                            (Some("session"), Some(key), label) if label.is_none_or(|label| label.trim().is_empty() || label == key) =>
-                                format!("Session {key}"),
-                            (Some("project"), Some(key), label) if label.is_none_or(|label| label.trim().is_empty()) => key.into(),
-                            (Some("prompt"), _, label) if entry["dimensions"]["anchor"].is_object() || label.is_some_and(|label| label.starts_with("msg_")) =>
-                                ycoding_client::wording::prompt_label(None, query.offset as usize + position + 1),
-                            _ => identity(&entry["model"])
-                                .or_else(|| text(entry, "label").map(str::to_owned))?,
-                        };
-                        if bars.len() < 12 {
-                            bars.push(bar_from_entry(entry, name.clone(), group));
-                        }
-                        let mut lines = report_metrics(entry);
-                        let dimensions = &entry["dimensions"];
-                        if request_accounting && text(dimensions, "group") == group {
-                            match text(dimensions, "attribution") {
-                                Some("complete") => lines.push("Complete attribution".into()),
-                                Some("partial") => lines.push("Partial attribution".into()),
-                                Some("unattributed") => lines.push("Unattributed usage".into()),
-                                _ => {}
+                report.rows.extend(
+                    entries(&breakdown["rows"])
+                        .take(REPORT_PAGE_SIZE)
+                        .enumerate()
+                        .filter_map(|(position, entry)| {
+                            let retained_key = text(entry, "key").filter(|_| !request_accounting);
+                            let rendered = entry["label"].as_str();
+                            let name = match (group, retained_key, rendered) {
+                                (Some("session"), Some(key), label)
+                                    if label.is_none_or(|label| {
+                                        label.trim().is_empty() || label == key
+                                    }) =>
+                                {
+                                    format!("Session {key}")
+                                }
+                                (Some("project"), Some(key), label)
+                                    if label.is_none_or(|label| label.trim().is_empty()) =>
+                                {
+                                    key.into()
+                                }
+                                (Some("prompt"), _, label)
+                                    if entry["dimensions"]["anchor"].is_object()
+                                        || label.is_some_and(|label| label.starts_with("msg_")) =>
+                                {
+                                    ycoding_client::wording::prompt_label(
+                                        None,
+                                        query.offset as usize + position + 1,
+                                    )
+                                }
+                                _ => identity(&entry["model"])
+                                    .or_else(|| text(entry, "label").map(str::to_owned))?,
+                            };
+                            if bars.len() < 12 {
+                                bars.push(bar_from_entry(entry, name.clone(), group));
                             }
-                        }
-                        if query.view == View::Tasks && text(dimensions, "sessionID").is_some() {
-                            lines.push(format!("Duration: {}", task_duration(entry)));
-                            let owner = &entry["owner"];
-                            let id = text(owner, "sessionID");
-                            if let Some(id) = id {
-                                let name = text(owner, "title").filter(|title| !title.is_empty()).unwrap_or(id);
-                                lines.push(format!("Owner: {name}"));
+                            let mut lines = report_metrics(entry);
+                            let dimensions = &entry["dimensions"];
+                            if request_accounting && text(dimensions, "group") == group {
+                                match text(dimensions, "attribution") {
+                                    Some("complete") => lines.push("Complete attribution".into()),
+                                    Some("partial") => lines.push("Partial attribution".into()),
+                                    Some("unattributed") => lines.push("Unattributed usage".into()),
+                                    _ => {}
+                                }
                             }
-                            if let Some(session) = text(dimensions, "sessionID") {
-                                report.task_links.push(TaskLink {
-                                    session: session.into(),
-                                    owner: id
-                                        .filter(|_| owner["title"].is_string())
-                                        .map(str::to_owned),
+                            if query.view == View::Tasks && text(dimensions, "sessionID").is_some()
+                            {
+                                lines.push(format!("Duration: {}", task_duration(entry)));
+                                let owner = &entry["owner"];
+                                let id = text(owner, "sessionID");
+                                if let Some(id) = id {
+                                    let name = text(owner, "title")
+                                        .filter(|title| !title.is_empty())
+                                        .unwrap_or(id);
+                                    lines.push(format!("Owner: {name}"));
+                                }
+                                if let Some(session) = text(dimensions, "sessionID") {
+                                    report.task_links.push(TaskLink {
+                                        session: session.into(),
+                                        owner: id
+                                            .filter(|_| owner["title"].is_string())
+                                            .map(str::to_owned),
+                                    });
+                                }
+                            }
+                            for (key, label) in [
+                                ("main", "Main"),
+                                ("children", "Children"),
+                                ("helpers", "Helpers"),
+                            ] {
+                                let contribution = report_metrics(&entry[key]);
+                                if !contribution.is_empty() {
+                                    lines.push(format!(
+                                        "{label}{} · {}",
+                                        if query.view == View::Tasks {
+                                            " (inclusive)"
+                                        } else {
+                                            ""
+                                        },
+                                        contribution.join(" · ")
+                                    ));
+                                }
+                            }
+                            let mut row = row(format!("{name}{inclusive}"), lines);
+                            if request_accounting && text(dimensions, "group") == group {
+                                row.accounting = AccountingTarget::from_dimensions(dimensions);
+                            }
+                            if let Some(key) = retained_key {
+                                let mut lines = pricing_metrics(entry, true);
+                                if let Some(workspace) = text(dimensions, "workspaceID")
+                                    .or_else(|| text(dimensions, "workspace"))
+                                {
+                                    lines.push(format!("Workspace {workspace}"));
+                                }
+                                if let Some(variant) = text(&entry["model"], "variant") {
+                                    lines.push(format!("Selected effort {variant}"));
+                                }
+                                match text(dimensions, "profileState") {
+                                    Some("provider-default") => {
+                                        lines.push("Provider default at request time".into())
+                                    }
+                                    Some("recorded") => lines.push("Recorded profile".into()),
+                                    _ => {}
+                                }
+                                if lines.iter().any(|line| line.contains('≥')) {
+                                    let missing = match (
+                                        entry["cacheReadReported"] != true,
+                                        entry["cacheWriteReported"] != true,
+                                    ) {
+                                        (true, true) => "cache read and write counts",
+                                        (true, false) => "cache read counts",
+                                        (false, true) => "cache write counts",
+                                        (false, false) => "token counts",
+                                    };
+                                    lines.push(format!(
+                                        "≥ marks a lower bound: some {missing} are missing."
+                                    ));
+                                }
+                                row.detail = Some(RowDetail {
+                                    key: key.into(),
+                                    lines,
                                 });
                             }
-                        }
-                        for (key, label) in [
-                            ("main", "Main"),
-                            ("children", "Children"),
-                            ("helpers", "Helpers"),
-                        ] {
-                            let contribution = report_metrics(&entry[key]);
-                            if !contribution.is_empty() {
-                                lines.push(format!(
-                                    "{label}{} · {}",
-                                    if query.view == View::Tasks {
-                                        " (inclusive)"
-                                    } else {
-                                        ""
-                                    },
-                                    contribution.join(" · ")
-                                ));
-                            }
-                        }
-                        let mut row = row(format!("{name}{inclusive}"), lines);
-                        if request_accounting && text(dimensions, "group") == group {
-                            row.accounting = AccountingTarget::from_dimensions(dimensions);
-                        }
-                        if let Some(key) = retained_key {
-                            let mut lines = pricing_metrics(entry, true);
-                            if let Some(workspace) = text(dimensions, "workspaceID")
-                                .or_else(|| text(dimensions, "workspace"))
-                            {
-                                lines.push(format!("Workspace {workspace}"));
-                            }
-                            if let Some(variant) = text(&entry["model"], "variant") {
-                                lines.push(format!("Selected effort {variant}"));
-                            }
-                            match text(dimensions, "profileState") {
-                                Some("provider-default") => lines.push("Provider default at request time".into()),
-                                Some("recorded") => lines.push("Recorded profile".into()),
-                                _ => {}
-                            }
-                            if entry["cacheReadReported"] != true && token_count(entry) > 0 {
-                                lines.push("≥ marks a lower bound: the provider did not report every cache read.".into());
-                            }
-                            row.detail = Some(RowDetail { key: key.into(), lines });
-                        }
-                        Some(row)
-                    }));
+                            Some(row)
+                        }),
+                );
                 let top_label = bars
                     .first()
                     .map(|bar| bar.label.clone())
@@ -4473,6 +4491,61 @@ mod tests {
     }
 
     #[test]
+    fn usage_forecast_and_pace_show_the_report_zone_at_each_exhaustion_time() {
+        let details = |mut query: Query, now: u64, estimate: u64, pace: u64| {
+            query.view = View::Usage;
+            let data = json!({"status":"ready","quota":{"status":"ready","providers":[{
+                "providerID":"synthetic","status":"available",
+                "windows":[{"id":"week","label":"Weekly","unit":"percent","used":10}]
+            }],"forecast":{"asOf":now,"quotas":[{
+                "providerID":"synthetic","windowID":"week","unit":"percent",
+                "state":"estimated","evidence":"low","exhaustionAt":estimate,
+                "pace":{"verdict":"will-run-out","exhaustionAt":pace}
+            }]}}});
+            let report = present(&query, &data, now);
+            report.rows[0].quota.as_ref().unwrap().windows[0]
+                .details
+                .clone()
+        };
+        assert_eq!(
+            details(zoned("America/St_Johns", |_| -12_600), 0, 125, 600_125),
+            [
+                "10%",
+                "Estimated exhaustion 1969-12-31T20:30:00.125-03:30 · low evidence",
+                "Will run out 1969-12-31T20:40:00.125-03:30",
+            ]
+        );
+        assert_eq!(
+            details(zoned("Asia/Kolkata", |_| 19_800), 125, 125, 600_125),
+            [
+                "10%",
+                "Estimated exhaustion now · low evidence",
+                "Will run out 1970-01-01T05:40:00.125+05:30",
+            ]
+        );
+        let spring = zoned("America/New_York", |at| {
+            if at < 1_772_953_200_000 {
+                -18_000
+            } else {
+                -14_400
+            }
+        });
+        assert_eq!(
+            details(
+                spring,
+                1_772_953_199_000,
+                1_772_953_199_999,
+                1_772_953_200_125
+            ),
+            [
+                "10%",
+                "Estimated exhaustion 2026-03-08T01:59:59.999-05:00 · low evidence",
+                "Will run out 2026-03-08T03:00:00.125-04:00",
+            ]
+        );
+    }
+
+    #[test]
     fn usage_recorded_consumption_preserves_absent_empty_and_scoped_data() {
         let query = Query {
             view: View::Usage,
@@ -4513,11 +4586,12 @@ mod tests {
         let limited = &snapshots[0];
         let healthy = &snapshots[1];
         let mut forecast = json!({"asOf":now,"quotas":fixture["estimates"]});
-        let reported_limited = matched_quota_windows(limited, snapshots, &forecast, now);
+        let zone = Zone::default();
+        let reported_limited = matched_quota_windows(limited, snapshots, &forecast, now, &zone);
         assert_eq!(reported_limited[0].details, ["100%", "Exhausted"]);
-        let reported_healthy = matched_quota_windows(healthy, snapshots, &forecast, now);
+        let reported_healthy = matched_quota_windows(healthy, snapshots, &forecast, now, &zone);
         assert_eq!(reported_healthy[0].details, ["5%", "Exhausted"]);
-        let unrequested = matched_quota_windows(healthy, snapshots, &Value::Null, now);
+        let unrequested = matched_quota_windows(healthy, snapshots, &Value::Null, now, &zone);
         assert_eq!(
             unrequested[0].details,
             ["5%", "No forecast: forecasts were not loaded"]
@@ -4526,7 +4600,7 @@ mod tests {
             "providerID":"anthropic","profile":"Healthy","windowID":"seven-day","unit":"percent",
             "updatedAt":now,"state":"insufficient","evidence":"insufficient"
         }));
-        let reported_healthy = matched_quota_windows(healthy, snapshots, &forecast, now);
+        let reported_healthy = matched_quota_windows(healthy, snapshots, &forecast, now, &zone);
         assert_eq!(
             reported_healthy[0].details,
             ["5%", "No forecast: no matching limit observation"]
@@ -5406,6 +5480,382 @@ mod tests {
         assert_eq!(query.filters[1].as_deref(), Some("work"));
         query.change(Control::Select(View::Overview), None).unwrap();
         assert!(query.filters.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn cache_accounting_rows_and_details_keep_read_and_write_coverage_independent() {
+        let entry = |key, read, write, reads: Option<bool>, writes: Option<bool>| {
+            json!({"key":key, "label":key, "logical":3,"usageReportedRequests":3,
+                "tokens":{"input":60,"output":11,"reasoning":2,"cache":{"read":read,"write":write}},
+                "cacheReadReported":reads,"cacheWriteReported":writes})
+        };
+        let mixed = entry("Mixed", 25, 8, Some(true), Some(false));
+        let data = json!({"status":"ready","breakdown":{"total":mixed,"rows":[
+            entry("Zero read",0,0,Some(true),Some(false)),
+            entry("Zero write",0,0,None,Some(true)),
+            mixed,
+            entry("Other way",25,8,Some(false),Some(true)),
+            entry("Unknown",0,0,None,None)
+        ]}});
+        let report = present(
+            &Query {
+                view: View::Models,
+                ..Default::default()
+            },
+            &data,
+            0,
+        );
+        assert_eq!(report.rows.len(), 6);
+        for (index, read, write) in [
+            (0, "25", "≥8"),
+            (1, "0", "not reported"),
+            (2, "not reported", "0"),
+            (3, "25", "≥8"),
+            (4, "≥25", "8"),
+            (5, "not reported", "not reported"),
+        ] {
+            let row = &report.rows[index];
+            if index > 0 {
+                assert!(row.detail.is_some());
+            }
+            for shown in
+                std::iter::once(&row.lines).chain(row.detail.iter().map(|detail| &detail.lines))
+            {
+                for (side, expected) in [("Cache read ", read), ("Cache write ", write)] {
+                    assert_eq!(
+                        shown
+                            .iter()
+                            .filter_map(|line| line.strip_prefix(side))
+                            .collect::<Vec<_>>(),
+                        [expected],
+                        "{}: {shown:?}",
+                        row.label
+                    );
+                }
+            }
+        }
+        let detail = &report.rows[3].detail.as_ref().unwrap().lines;
+        assert!(
+            detail
+                .iter()
+                .any(|line| line.starts_with("≥ marks a lower bound") && line.contains("write")),
+            "{detail:?}"
+        );
+    }
+
+    #[test]
+    fn cache_accounting_cache_only_evidence_survives_without_fabricating_a_token_total() {
+        let value = json!({"key":"m","label":"Measured", "logical":1,"physical":2,"usageReportedRequests":0,
+            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":12,"write":0}},
+            "cacheReadReported":false,"cacheWriteReported":true});
+        let data = json!({"status":"ready","breakdown":{"total":value,"rows":[value]}});
+        let report = present(
+            &Query {
+                view: View::Models,
+                ..Default::default()
+            },
+            &data,
+            0,
+        );
+        for lines in [
+            &report.rows[0].lines,
+            &report.rows[1].lines,
+            &report.rows[1].detail.as_ref().unwrap().lines,
+        ] {
+            assert!(lines.contains(&"Cache read ≥12".into()), "{lines:?}");
+            assert!(lines.contains(&"Cache write 0".into()), "{lines:?}");
+            assert!(!lines.iter().any(|line| line.starts_with("Total tokens")
+                || line.starts_with("Input ")
+                || line.starts_with("Output ")));
+        }
+        let month = performance_report(
+            None,
+            json!({"status":"ready","monthly":{"total":value,"rows":[]}}),
+        );
+        let shown = lines(&month, "This month");
+        assert!(shown.contains(&"Cache read ≥12 · written 0".into()));
+        assert!(shown.contains(&"Cache hit not reported".into()));
+    }
+
+    #[test]
+    fn cache_accounting_partial_attempts_keep_only_known_cache_subtotals() {
+        for (read, write, note) in [
+            (25, 8, Some("Partial cache counts: read ≥25 · write ≥8")),
+            (
+                12,
+                0,
+                Some("Partial cache counts: read ≥12 · write not reported"),
+            ),
+            (
+                0,
+                8,
+                Some("Partial cache counts: read not reported · write ≥8"),
+            ),
+            (0, 0, None),
+        ] {
+            let value = json!({"key":"m","label":"Measured","logical":1,"physical":2,"usageReportedRequests":0,
+                "tokens":{"input":60,"output":11,"reasoning":2,"cache":{"read":read,"write":write}},
+                "cacheReadReported":false,"cacheWriteReported":false});
+            let data = json!({"status":"ready","breakdown":{"total":value,"rows":[value]}});
+            let report = present(
+                &Query {
+                    view: View::Models,
+                    ..Default::default()
+                },
+                &data,
+                0,
+            );
+            let row = &report.rows[1];
+            for lines in [
+                &report.rows[0].lines,
+                &row.lines,
+                &row.detail.as_ref().unwrap().lines,
+            ] {
+                assert_eq!(
+                    lines
+                        .iter()
+                        .find(|line| line.starts_with("Partial cache counts:"))
+                        .map(String::as_str),
+                    note,
+                    "{lines:?}"
+                );
+                assert!(!lines.iter().any(|line| line.starts_with("Total tokens")
+                    || line.starts_with("Input ")
+                    || line.starts_with("Output ")
+                    || line.starts_with("Cache ")));
+                assert_eq!(
+                    lines
+                        .iter()
+                        .any(|line| line == "Only cache counts were reported"),
+                    note.is_some()
+                );
+            }
+            assert_eq!(bar_value(&report.bars[0], ReportMetric::Tokens), None);
+        }
+    }
+
+    #[test]
+    fn cache_accounting_stats_keep_cache_subtotals_without_an_overall_measurement() {
+        let mixed = json!({"key":"2026-09-22","physical":2,"logical":2,"usageReportedRequests":0,
+            "cacheReadReported":false,"cacheWriteReported":false,
+            "tokens":{"input":60,"output":11,"reasoning":2,"cache":{"read":25,"write":8}}});
+        let data = json!({"status":"ready","daily":{"total":mixed,"rows":[mixed]},
+            "thisMonth":{"status":"ready","monthly":{"total":mixed,"rows":[]}},
+            "monthly":{"rows":[]}, "breakdown":{"rowCount":1}});
+        let report = present(
+            &Query {
+                view: View::Stats,
+                ..Default::default()
+            },
+            &data,
+            utc_date("2026-09-22").unwrap(),
+        );
+        assert!(lines(&report, "2026-09-22").contains(&"Tokens input not reported · output not reported · reasoning not reported · cache read ≥25 · cache write ≥8".into()));
+        let month = lines(&report, "This month");
+        assert!(month.contains(&"Cache hit not reported".into()));
+        assert!(month.contains(&"Cache read ≥25 · written ≥8".into()));
+        assert!(month.contains(&"Only cache counts were reported".into()));
+        assert_eq!(
+            report.activity.last().unwrap().token_label.as_deref(),
+            Some("Only cache counts were reported")
+        );
+        assert_eq!(report.summary.unwrap().primary_value, "No token counts");
+        let overview = present(&Query::default(), &data, utc_date("2026-09-22").unwrap());
+        let ledger = overview.ledger.unwrap();
+        assert_eq!(ledger.tokens, None);
+        let day = ledger.days.last().unwrap();
+        assert_eq!((day.input_tokens, day.output_tokens), (None, None));
+    }
+
+    #[test]
+    fn cache_accounting_chart_and_overview_never_turn_legacy_placeholders_into_measured_zero() {
+        let now = utc_date("2026-09-22").unwrap();
+        for (reported, value, label) in [
+            (None, None, "No token counts"),
+            (Some(0), None, "No token counts"),
+            (Some(1), Some(0.), "0 tokens"),
+        ] {
+            let entry = json!({"key":"2026-09-22","label":"Example","logical":1,"usageReportedRequests":reported,
+                "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}});
+            let data = json!({"status":"ready", "daily":{"total":entry,"rows":[entry]}, "breakdown":{"total":entry,"rows":[entry]}});
+            let models = present(
+                &Query {
+                    view: View::Models,
+                    ..Default::default()
+                },
+                &data,
+                now,
+            );
+            assert_eq!(bar_value(&models.bars[0], ReportMetric::Tokens), value);
+            assert_eq!(
+                bar_value_label(&models.bars[0], ReportMetric::Tokens),
+                label
+            );
+            assert_eq!(
+                models.rows[0]
+                    .lines
+                    .iter()
+                    .any(|line| line == "Total tokens 0"),
+                value.is_some()
+            );
+            let ledger = present(&Query::default(), &data, now).ledger.unwrap();
+            assert_eq!(
+                ledger.tokens.as_deref(),
+                value.map(|_| "0 input · 0 output")
+            );
+            assert_eq!(ledger.days.last().unwrap().input_tokens, value.map(|_| 0));
+            let stats = present(
+                &Query {
+                    view: View::Stats,
+                    ..Default::default()
+                },
+                &json!({"status":"ready","daily":data["daily"],"monthly":{"rows":[]},"breakdown":{},"thisMonth":{"status":"ready","monthly":{"total":entry}}}),
+                now,
+            );
+            let shown = if value.is_some() { "0" } else { "not reported" };
+            assert!(lines(&stats, "2026-09-22").contains(&format!("Tokens input {shown} · output {shown} · reasoning {shown} · cache read not reported · cache write not reported")));
+            assert!(lines(&stats, "This month").contains(&format!(
+                "Tokens {shown} in · {shown} out · {shown} reasoning"
+            )));
+        }
+    }
+
+    #[test]
+    fn cache_accounting_overview_and_models_count_all_categories_once_and_keep_known_bounds() {
+        let mut value = json!({"key":"2026-09-22","label":"Model", "logical":2,"usageReportedRequests":2,
+            "tokens":{"input":60,"output":11,"reasoning":2,"cache":{"read":25,"write":8}},
+            "cacheReadReported":true,"cacheWriteReported":true});
+        for (reported, writes, input, output) in [
+            (2, true, Some("93"), Some("13")),
+            (2, false, Some("≥93"), Some("13")),
+            (1, true, Some("≥93"), Some("≥13")),
+            (0, false, None, None),
+        ] {
+            value["cacheWriteReported"] = json!(writes);
+            value["usageReportedRequests"] = json!(reported);
+            let data = json!({"status":"ready","daily":{"total":value,"rows":[value]},"breakdown":{"rows":[value]}});
+            let report = present(&Query::default(), &data, utc_date("2026-09-22").unwrap());
+            let ledger = report.ledger.unwrap();
+            assert_eq!(ledger.models[0].input.as_deref(), input);
+            assert_eq!(ledger.models[0].output.as_deref(), output);
+            assert_eq!(
+                ledger.tokens,
+                input
+                    .zip(output)
+                    .map(|(i, o)| format!("{i} input · {o} output"))
+            );
+            let day = ledger.days.last().unwrap();
+            assert_eq!(
+                (day.input_tokens, day.output_tokens),
+                input.map_or((None, None), |_| (Some(93), Some(13)))
+            );
+        }
+    }
+
+    #[test]
+    fn cache_accounting_chart_and_summary_use_the_same_known_token_categories() {
+        let mut value = json!({"key":"m","label":"Measured", "logical":2,"usageReportedRequests":2,
+            "tokens":{"input":60,"output":11,"reasoning":2,"cache":{"read":25,"write":8}},
+            "cacheReadReported":true,"cacheWriteReported":true});
+        for (reads, writes, reported, label, amount) in [
+            (true, true, 2, "106 tokens", Some(106.)),
+            (true, false, 2, "≥106 tokens", Some(106.)),
+            (false, true, 2, "≥106 tokens", Some(106.)),
+            (true, true, 1, "≥106 tokens", Some(106.)),
+            (false, false, 0, "No token counts", None),
+        ] {
+            value["cacheReadReported"] = json!(reads);
+            value["cacheWriteReported"] = json!(writes);
+            value["usageReportedRequests"] = json!(reported);
+            let data = json!({"status":"ready","breakdown":{"total":value,"rows":[value]}});
+            let report = present(
+                &Query {
+                    view: View::Projects,
+                    ..Default::default()
+                },
+                &data,
+                0,
+            );
+            let bar = &report.bars[0];
+            assert_eq!(bar_value(bar, ReportMetric::Tokens), amount);
+            assert_eq!(bar_value_label(bar, ReportMetric::Tokens), label);
+            if let Some(count) = label.strip_suffix(" tokens") {
+                for item in &report.rows {
+                    assert!(
+                        item.lines.contains(&format!("Total tokens {count}")),
+                        "{item:?}"
+                    );
+                }
+            } else {
+                assert!(report.rows.iter().all(|row| {
+                    !row.lines
+                        .iter()
+                        .any(|line| line.starts_with("Cache ") || line.starts_with("Total tokens"))
+                }));
+                for row in &report.rows {
+                    assert!(
+                        row.lines
+                            .contains(&"Partial cache counts: read ≥25 · write ≥8".into()),
+                        "{row:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_accounting_stats_do_not_turn_partial_days_or_months_into_complete_counts() {
+        let mixed = json!({"key":"2026-09-22","physical":3,"logical":3,"usageReportedRequests":2,
+            "cacheReadReported":false,"cacheWriteReported":false,"cacheReportedInput":50,
+            "tokens":{"input":60,"output":11,"reasoning":2,"cache":{"read":25,"write":8}}});
+        let data = json!({"status":"ready","daily":{"total":mixed,"rows":[mixed]},
+            "thisMonth":{"status":"ready","monthly":{"total":mixed,"rows":[]}},
+            "monthly":{"rows":[]}, "breakdown":{"rowCount":1}});
+        let report = present(
+            &Query {
+                view: View::Stats,
+                ..Default::default()
+            },
+            &data,
+            utc_date("2026-09-22").unwrap() + 43_200_000,
+        );
+        assert!(
+            lines(&report, "2026-09-22").contains(
+                &"Tokens input ≥60 · output ≥11 · reasoning ≥2 · cache read ≥25 · cache write ≥8"
+                    .into()
+            )
+        );
+        let month = lines(&report, "This month");
+        for line in [
+            "Tokens ≥60 in · ≥11 out · ≥2 reasoning",
+            "Cache hit 50% · incomplete",
+            "Cache read ≥25 · written ≥8",
+        ] {
+            assert!(month.iter().any(|shown| shown == line), "{line}: {month:?}");
+        }
+    }
+
+    #[test]
+    fn cache_accounting_month_requires_an_actual_read_and_a_valid_reported_input() {
+        for (read, input, hit) in [
+            (None, Some(100), "not reported"),
+            (Some(0), Some(100), "0%"),
+            (Some(0), Some(0), "not reported"),
+            (Some(25), None, "not reported"),
+            (Some(25), Some(20), "not reported"),
+            (Some(25), Some(125), "20%"),
+        ] {
+            let month = json!({"status":"ready","monthly":{"total":{
+                "logical":1,"physical":1,"cacheReadReported":true,"cacheWriteReported":false,
+                "tokens":{"input":100,"output":200,"reasoning":100,"cache":{"read":read,"write":0}},
+                "cacheReportedInput":input},"rows":[]}});
+            let report = performance_report(None, month);
+            let shown = lines(&report, "This month");
+            assert!(
+                shown.contains(&format!("Cache hit {hit}")),
+                "read={read:?}, input={input:?}: {shown:?}"
+            );
+        }
     }
 
     #[test]
@@ -6352,6 +6802,7 @@ mod tests {
                 spend: (index > 0).then_some(Spend::Priced(10.0)),
                 input_tokens: (index > 0).then_some(100_000),
                 output_tokens: (index > 0).then_some(20_000),
+                bounds: Default::default(),
             })
             .collect::<Vec<_>>();
         let tokens = build_ledger_bars(&days, LedgerRange::Days7, LedgerMetric::Tokens);
@@ -6426,6 +6877,7 @@ mod tests {
                 spend: None,
                 input_tokens: None,
                 output_tokens: None,
+                bounds: Default::default(),
             },
             SpendDay {
                 date: "2026-12-19".into(),
@@ -6433,6 +6885,7 @@ mod tests {
                 spend: Some(Spend::Priced(0.0)),
                 input_tokens: Some(0),
                 output_tokens: Some(0),
+                bounds: Default::default(),
             },
         ];
         let series = build_ledger_bars(&days, LedgerRange::Days7, LedgerMetric::Cost);
@@ -6452,6 +6905,7 @@ mod tests {
             spend: Some(Spend::Priced(1.0)),
             input_tokens: None,
             output_tokens: None,
+            bounds: Default::default(),
         }];
         let token_series = build_ledger_bars(
             &priced_without_tokens,
@@ -6473,6 +6927,7 @@ mod tests {
                 spend: None,
                 input_tokens: None,
                 output_tokens: None,
+                bounds: Default::default(),
             },
             SpendDay {
                 date: "2026-12-14".into(),
@@ -6480,6 +6935,7 @@ mod tests {
                 spend: Some(Spend::Unreported),
                 input_tokens: Some(50_000),
                 output_tokens: Some(10_000),
+                bounds: Default::default(),
             },
             SpendDay {
                 date: "2026-12-15".into(),
@@ -6487,6 +6943,7 @@ mod tests {
                 spend: Some(Spend::Incomplete(4.5)),
                 input_tokens: Some(40_000),
                 output_tokens: Some(5_000),
+                bounds: Default::default(),
             },
             SpendDay {
                 date: "2026-12-16".into(),
@@ -6494,6 +6951,7 @@ mod tests {
                 spend: Some(Spend::Priced(10.0)),
                 input_tokens: Some(60_000),
                 output_tokens: Some(15_000),
+                bounds: Default::default(),
             },
         ];
         let cost = build_ledger_bars(&days, LedgerRange::Days7, LedgerMetric::Cost);

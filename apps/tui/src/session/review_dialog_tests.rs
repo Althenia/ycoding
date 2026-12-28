@@ -188,7 +188,7 @@ fn nested_live_question_refreshes_the_waiting_cue_without_stealing_the_draft() {
         &json!({"sourceEpoch":"live-epoch","type":"form.replied","data":{"sessionID":"ses_live","id":"frm_live"}}),
     );
     assert!(app.decisions.is_empty());
-    assert!(screen(&app, size).contains("cooking"));
+    assert!(screen(&app, size).contains("● Working"));
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn pending_permission_preserves_the_open_team_picker_and_never_admits_the_draft(
 }
 
 #[test]
-fn terminal_execution_keeps_cooking_clear_across_a_stale_active_read_and_watermark() {
+fn terminal_execution_keeps_live_feedback_clear_across_a_stale_active_read_and_watermark() {
     let mut app = live_session();
     let size = (100, 28);
     let execution = |kind: &str, seq| {
@@ -271,30 +271,30 @@ fn terminal_execution_keeps_cooking_clear_across_a_stale_active_read_and_waterma
     };
     let terminal = execution("succeeded", 9);
     sync_live_session(&mut app, 8, true, Vec::new());
-    assert!(screen(&app, size).contains("cooking"));
+    assert!(screen(&app, size).contains("● Working"));
     let mut needs_sync = false;
     assert!(apply_event(&mut app, &terminal, &mut needs_sync));
-    assert!(needs_sync);
-    assert!(!screen(&app, size).contains("cooking"));
+    assert!(!needs_sync);
+    assert!(!screen(&app, size).contains("● Working"));
     sync_live_session(&mut app, 9, true, Vec::new());
     let visible = screen(&app, size);
     assert!(
-        visible.contains("ready") && !visible.contains("cooking"),
+        visible.contains("ready") && !visible.contains("● Working"),
         "{visible}"
     );
 
     let mut app = live_session();
     sync_live_session(&mut app, 9, true, Vec::new());
     assert!(apply_event(&mut app, &terminal, &mut needs_sync));
-    assert!(!screen(&app, size).contains("cooking"));
+    assert!(!screen(&app, size).contains("● Working"));
     assert!(apply_event(
         &mut app,
         &execution("started", 10),
         &mut needs_sync
     ));
-    assert!(screen(&app, size).contains("cooking"));
+    assert!(screen(&app, size).contains("● Working"));
     assert!(apply_event(&mut app, &terminal, &mut needs_sync));
-    assert!(screen(&app, size).contains("cooking"));
+    assert!(screen(&app, size).contains("● Working"));
 
     let mut app = live_session();
     sync_live_session(&mut app, 9, true, Vec::new());
@@ -310,7 +310,7 @@ fn terminal_execution_keeps_cooking_clear_across_a_stale_active_read_and_waterma
         &execution("started", 10),
         &mut needs_sync
     ));
-    assert!(screen(&app, size).contains("cooking"));
+    assert!(screen(&app, size).contains("● Working"));
 }
 
 #[test]

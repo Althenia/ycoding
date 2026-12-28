@@ -216,6 +216,12 @@ for (const width of [390, 1440]) {
         await page.evaluate(
           `(() => { document.querySelector('.file-change-card__summary').click(); const button=document.querySelector('.file-change-card__file-toggle'); button.click(); const root=document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:-200})); window.anchor=document.querySelector('[data-message-id="probe_reply_4"]'); root.scrollTop+=window.anchor.getBoundingClientRect().top-root.getBoundingClientRect().top-16; root.dispatchEvent(new Event('scroll')); button.focus({preventScroll:true}); window.fileButton=button; window.fileRow=button.closest('li'); window.todoRow=document.querySelector('.todo-panel__item'); window.anchorBefore={top:window.anchor.getBoundingClientRect().top,height:window.anchor.getBoundingClientRect().height,scroll:root.scrollTop,breadcrumb:document.querySelector('.top-bar__switcher').getBoundingClientRect().height}; })()`,
         )
+        await page.evaluate(`(() => {
+          window.positions=[]; const sample=()=>{
+            window.positions.push({top:window.anchor.getBoundingClientRect().top, focus:document.activeElement===window.fileButton, retained:window.anchor.isConnected, count:document.querySelectorAll('.transcript-activity').length})
+            window.sampleID=requestAnimationFrame(sample)
+          }; sample()
+        })()`)
         await page.evaluate(
           `(async () => { window.transcriptDelta('\\nconst other = 3'); window.remoteStatus(['ses_fixture'], []); await window.transcriptRefresh(); window.remoteCaptureStep('probe_tail') })()`,
         )
@@ -224,6 +230,10 @@ for (const width of [390, 1440]) {
         const after = await page.evaluate(
           `({same:window.fileRow===document.querySelector('.file-change-card__file'),expanded:document.querySelector('.file-change-card__file-toggle').getAttribute('aria-expanded'),focus:document.activeElement===window.fileButton,todo:window.todoRow===document.querySelector('.todo-panel__item'),top:window.anchor.getBoundingClientRect().top,height:window.anchor.getBoundingClientRect().height,scroll:document.querySelector('.workspace__scroll').scrollTop,breadcrumb:document.querySelector('.top-bar__switcher').getBoundingClientRect().height,before:window.anchorBefore})`, (value: unknown) => { const record = decodeRecord(value); return { ...record, same: (decodeBoolean)(record["same"]), expanded: (decodeString)(record["expanded"]), focus: (decodeBoolean)(record["focus"]), todo: (decodeBoolean)(record["todo"]), top: (decodeNumber)(record["top"]), height: (decodeNumber)(record["height"]), scroll: (decodeNumber)(record["scroll"]), breadcrumb: (decodeNumber)(record["breadcrumb"]), before: ((value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), height: (decodeNumber)(record["height"]), scroll: (decodeNumber)(record["scroll"]), breadcrumb: (decodeNumber)(record["breadcrumb"]) } })(record["before"]) } },
         )
+        expect(await page.evaluate(`(() => {
+          cancelAnimationFrame(window.sampleID)
+          return window.positions.every(sample => sample.retained && sample.focus && sample.count<=1 && Math.abs(sample.top-window.anchorBefore.top)<=1)
+        })()`)).toBe(true)
         expect(after.same).toBe(true)
         expect(after.expanded).toBe("true")
         expect(after.focus).toBe(true)

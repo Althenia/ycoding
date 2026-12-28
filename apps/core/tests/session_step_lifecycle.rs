@@ -63,6 +63,43 @@ fn state() -> continuation::State {
     }
 }
 
+#[compio::test]
+async fn a_continuation_requires_the_same_ordered_items_not_just_the_last_durable_id() {
+    use ycoding_ai::llm::Message;
+    let store = support::store();
+    let service = Service::new(store.client());
+    started(&store, &service).await;
+    let mut first = Message::context("same words");
+    first.id = Some("msg_first".into());
+    first.volatile = true;
+    let mut second = first.clone();
+    second.id = Some("msg_second".into());
+    let mut saved = state();
+    let mut requested = saved.fingerprint.clone();
+    requested.volatile_context_digest =
+        continuation::volatile_digest(&[first.clone(), second.clone()]);
+    saved.fingerprint = requested.clone();
+    assert!(service.remember_continuation(saved, 1).await.unwrap());
+    assert!(
+        service
+            .select_continuation(&requested, &[])
+            .unwrap()
+            .is_some()
+    );
+    let mut changed = first.clone();
+    changed.metadata = Some(parse_json(r#"{"kind":"changed"}"#).unwrap());
+    for candidate in [vec![], vec![second.clone(), first], vec![changed, second]] {
+        requested.volatile_context_digest = continuation::volatile_digest(&candidate);
+        assert!(
+            service
+                .select_continuation(&requested, &[])
+                .unwrap()
+                .is_none(),
+            "reuse after removal, reorder or metadata change"
+        );
+    }
+}
+
 async fn started(store: &ycoding_store::Store, service: &Service) {
     store
         .submit(|tx| {

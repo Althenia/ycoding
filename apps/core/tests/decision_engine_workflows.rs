@@ -621,6 +621,18 @@ async fn recalled(
             &[],
         )
         .await;
+    let charged = appended
+        .items
+        .iter()
+        .filter(|item| item.stage == ycoding_schema::recall::Stage::Injected)
+        .map(|item| item.tokens.unwrap().get() as usize)
+        .sum::<usize>();
+    let packed = request.messages[1..]
+        .iter()
+        .map(ycoding_core::session::recall::message_tokens)
+        .sum::<usize>();
+    assert_eq!(charged, packed);
+    assert!(packed <= automatic_budget.min(1536));
     let text = request.messages[1..]
         .iter()
         .flat_map(|message| &message.content)
@@ -667,10 +679,14 @@ async fn a_prompt_receives_the_ranked_memories_and_keeps_the_usual_order_when_ra
     .await;
     let (shown, items) = recalled(&world, "ses_failed", "allow", 768, None).await;
     assert_eq!(shown, ["alpha", "bravo"], "{items:?}");
+    assert_eq!(world.calls(), 1);
 
     let world = World::new(vec![]).await;
     let (shown, items) = recalled(&world, "ses_fits", "allow", 2048, None).await;
     assert_eq!(shown, ["alpha", "bravo", "gamma"], "{items:?}");
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|(_, rejection)| rejection.is_none()));
+    assert_eq!(world.calls(), 0);
     let (shown, items) = recalled(&world, "ses_denied", "deny", 768, None).await;
     assert!(shown.is_empty() && items.is_empty(), "{items:?}");
     assert_eq!(world.calls(), 0);
@@ -1138,7 +1154,9 @@ async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_
     let mut bins = [(0usize, 0usize, 0.0); 5];
     let mut held_tasks = std::collections::BTreeSet::new();
     let mut raw_hits = 0usize;
-    for (index, example) in examples.iter().enumerate() {
+    let mut cohort = None;
+    let training = ["calibration-a", "calibration-b", "calibration-c"];
+    for example in examples {
         let names = example["candidates"].as_array().unwrap();
         let ranking = example["ranking"]
             .as_array()
@@ -1147,20 +1165,22 @@ async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_
             .map(|place| names[place.as_u64().unwrap() as usize].as_str().unwrap())
             .collect::<Vec<_>>();
         let confidence = example["confidence"].as_f64().unwrap();
+        let task = example["session"].as_str().unwrap();
+        let held_out = task[1..].parse::<u32>().unwrap().is_multiple_of(2);
         let world = World::new(vec![
-            ranked(&ranking, confidence),
+            ranked(&[training[2], training[0], training[1]], 0.95),
             ranked(&ranking, confidence),
         ])
         .await;
-        let _ = assess_recall_candidates(
+        let shadow = assess_recall_candidates(
             &world.engine,
             &world.session("ses_calibration"),
             RecallAssessmentInput {
                 workflow: decision::workflows::RECALL,
                 query: "training only".into(),
-                candidates: names
-                    .iter()
-                    .map(|name| recall_candidate(name.as_str().unwrap(), false, 100))
+                candidates: training
+                    .into_iter()
+                    .map(|id| recall_candidate(id, false, 100))
                     .collect(),
                 token_budget: 200,
                 max_items: 3,
@@ -1169,10 +1189,16 @@ async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_
             &Cancellation::default(),
         )
         .await;
+        assert_eq!(shadow.selected_ids, training);
+        assert_eq!(shadow.path, ExecutionPath::Deterministic);
+        let initial = world.provider.seen.lock().unwrap()[0].to_string();
+        assert!(training.iter().all(|id| initial.contains(id)));
+        assert!(ranking.iter().all(|id| !initial.contains(id)));
+        assert!(!initial.contains(example["query"].as_str().unwrap()));
         validate_ranking(&world, true);
         let outcome = assess_recall_candidates(
             &world.engine,
-            &world.session(&format!("ses_example_{index}")),
+            &world.session(&format!("ses_example_{task}")),
             RecallAssessmentInput {
                 workflow: decision::workflows::RECALL,
                 query: example["query"].as_str().unwrap().into(),
@@ -1188,9 +1214,21 @@ async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_
         )
         .await;
         assert_eq!(world.calls(), 2);
+        let evaluated = world.provider.seen.lock().unwrap()[1].to_string();
+        assert!(training.iter().all(|id| !evaluated.contains(id)));
+        assert!(ranking.iter().all(|id| evaluated.contains(id)));
+        let rows = world.feedback.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].policy, Policy::On);
+        assert_eq!(rows[0].decisions, 2);
+        assert_eq!(rows[0].cohort.workflow, decision::workflows::RECALL);
+        assert_eq!(rows[0].cohort.model, "anthropic/fast-judge");
+        assert!(!rows[0].cohort.version.is_empty());
+        assert_eq!(
+            cohort.get_or_insert_with(|| rows[0].cohort.clone()),
+            &rows[0].cohort
+        );
         let useful = example["useful"].as_str().unwrap();
-        let task = example["session"].as_str().unwrap();
-        let held_out = task[1..].parse::<u32>().unwrap().is_multiple_of(2);
         let count = counts.entry(held_out).or_default();
         count[0] += 1;
         count[1] += usize::from(names[..2].iter().any(|name| name == useful));
@@ -1207,10 +1245,14 @@ async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_
         }
     }
     let [total, usual, ranking] = counts[&true];
+    let cohort = cohort.unwrap();
     println!(
-        "held-out synthetic recall: {} tasks, {total} labels, usual order {usual}, raw helper {raw_hits}, applied ranking {ranking}, Brier {:.3}, uncalibrated below 30 labels",
+        "held-out synthetic recall: {} tasks, {total} labels, usual order {usual}, raw helper {raw_hits}, applied ranking {ranking}, Brier {:.3}, uncalibrated below 30 labels; workflow {}, model {}, question version {}",
         held_tasks.len(),
-        squared / total as f64
+        squared / total as f64,
+        cohort.workflow,
+        cohort.model,
+        cohort.version,
     );
     for (bin, (n, right, confidence)) in
         bins.into_iter().enumerate().filter(|(_, (n, _, _))| *n > 0)
@@ -1227,6 +1269,10 @@ async fn the_labelled_examples_compare_the_usual_order_with_the_ranking_on_held_
         (3, 6, 6, 6)
     );
     assert!((squared / total as f64 - 0.016_983_333_333_333_333).abs() < 1e-12);
+    assert_eq!(
+        held_tasks,
+        std::collections::BTreeSet::from(["t2", "t4", "t6"])
+    );
     assert_eq!(counts[&true], [6, 3, 6]);
     assert_eq!(counts[&false], [6, 3, 5]);
 }

@@ -1514,17 +1514,8 @@ pub fn transcript(
         .flex_1()
         .min_h_0()
         .child(
-            div()
-                .id("transcript")
+            transcript_focus::history_scroll(state, interaction, &submit, "Transcript")
                 .scene_probe("transcript-scroll")
-                .role(Role::Group)
-                .aria_label("Transcript")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .track_scroll(interaction.scroll())
-                .overflow_y_scroll()
                 .child(conversation_inset().child(transcript_rows(
                     state,
                     presentation,
@@ -1540,6 +1531,7 @@ pub fn transcript(
             artifact_viewer::artifact_drawer_view(state, submit, palette)
                 .filter(|_| interaction.drawer_floats()),
         )
+        .children(transcript_focus::history_status(state, palette))
         .children(feedback_view(interaction, palette))
 }
 
@@ -1563,7 +1555,6 @@ fn transcript_rows(
         .text_size(px(14.))
         .line_height(px(22.));
     let display_phase = transcript_focus::displayed_phase(state);
-    panel = panel.children(transcript_focus::older_history(state, &submit));
     let mut confirmed_ids = std::collections::HashSet::new();
     if let Read::Failed(error) = &state.chat.transcript {
         panel = panel.child(transcript_failure(error, palette, submit.clone()));
@@ -1629,7 +1620,7 @@ fn transcript_rows(
         let scope = history.map(|history| history.session_id.as_str());
         let list = transcript_notice::window(state, history.map_or(0, |history| history.list));
         let placed = transcript_notice::slots(
-            scope.unwrap_or_default(),
+            scope.unwrap_or(session_key),
             list,
             &messages.value,
             records,
@@ -2901,27 +2892,49 @@ mod conversation_layout_tests {
     use super::*;
     use gpui::{Context, MouseButton, TestAppContext, px, size};
 
-    #[gpui::test]
-    fn load_older_button_emits_the_resident_owner_and_cursor(cx: &mut TestAppContext) {
-        struct Fixture {
-            state: ui::State,
-            actions: Rc<std::cell::RefCell<Vec<Intent>>>,
-            interaction: TranscriptUi,
+    struct Paging {
+        state: ui::State,
+        actions: Rc<std::cell::RefCell<Vec<Intent>>>,
+        interaction: TranscriptUi,
+    }
+
+    impl Render for Paging {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let actions = self.actions.clone();
+            let Read::Ready(messages) = &self.state.chat.transcript else {
+                unreachable!()
+            };
+            let units = crate::atelier::units(&messages.value, false);
+            div().size_full().flex().flex_col().child(focus_sheet(
+                &self.state,
+                &units,
+                None,
+                None,
+                Default::default(),
+                crate::presentation::shell_palette("dark", true),
+                false,
+                Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                Rc::new(|_, _, _, _| {}),
+                &self.interaction,
+            ))
         }
-        impl Render for Fixture {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let actions = self.actions.clone();
-                div().size_full().flex().child(transcript(
-                    &self.state,
-                    Default::default(),
-                    crate::presentation::shell_palette("dark", true),
-                    false,
-                    Rc::new(move |intent| actions.borrow_mut().push(intent)),
-                    Rc::new(|_, _, _, _| {}),
-                    &self.interaction,
-                ))
-            }
+    }
+
+    fn prompt(index: u64) -> ui::Message {
+        ui::Message {
+            id: format!("msg_{index}"),
+            created: index,
+            streaming: false,
+            author: "You".into(),
+            text: format!("Prompt {index}"),
+            from_user: true,
+            delivery: ui::DeliveryStatus::Sent,
+            parts: vec![],
+            rating: None,
         }
+    }
+
+    fn paging(count: u64) -> Paging {
         let mut state = ui::State::default();
         state.connection.phase = ui::ConnectionPhase::Ready {
             revision: 4,
@@ -2931,7 +2944,7 @@ mod conversation_layout_tests {
         state.chat.selected_session = Some("ses_fixture".into());
         state.chat.transcript = ui::Read::Ready(ui::AtRevision {
             revision: 4,
-            value: vec![],
+            value: (10..10 + count).map(prompt).collect(),
         });
         state.chat.transcript_pages = Some(ui::TranscriptPages {
             revision: 4,
@@ -2950,17 +2963,291 @@ mod conversation_layout_tests {
             )
             .unwrap(),
         });
-        let actions = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let output = actions.clone();
-        let (_, cx) = cx.add_window_view(move |_, _| Fixture {
+        state.chat.transcript_pages.as_mut().unwrap().page.paged = true;
+        Paging {
             state,
-            actions: output,
+            actions: Rc::default(),
             interaction: TranscriptUi::default(),
+        }
+    }
+
+    fn wheel(cx: &mut gpui::VisualTestContext, delta: gpui::ScrollDelta) {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(px(72.), px(104.)),
+            delta,
+            ..Default::default()
         });
-        let button = cx.debug_bounds("more-transcript").unwrap();
-        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    fn pixels(dy: f32) -> gpui::ScrollDelta {
+        gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(dy)))
+    }
+
+    fn page_update(
+        view: &gpui::Entity<Paging>,
+        cx: &mut gpui::VisualTestContext,
+        change: impl FnOnce(&mut ui::State),
+    ) {
+        view.update(cx, |fixture, cx| {
+            change(&mut fixture.state);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn response_repair_focus_keeps_execute_in_details_and_requested_json_in_the_reply_live_and_on_reopen(
+        cx: &mut TestAppContext,
+    ) {
+        use serde_json::json;
+
+        let session = "ses_fixture";
+        let thought = "**Comparing model inventory**";
+        let input = json!({"code":"return 42"});
+        let output = r#"{"value":42}"#;
+        let example = format!("execute {input}\n{output}\n\n```json\n{output}\n```");
+        let question = "Show the call as literal text and the result as JSON.";
+        let mut overlay = crate::live_overlay::TranscriptOverlay::default();
+        let mut messages = vec![ui::Message {
+            text: question.into(),
+            ..prompt(10)
+        }];
+        for (kind, mut data) in [
+            (
+                "session.reasoning.delta",
+                json!({"ordinal":0, "delta":thought}),
+            ),
+            (
+                "session.tool.input.started",
+                json!({"callID":"call_1", "name":"execute"}),
+            ),
+            (
+                "session.tool.input.delta",
+                json!({"callID":"call_1", "delta":input.to_string()}),
+            ),
+            (
+                "session.tool.progress",
+                json!({"callID":"call_1", "content":[{"type":"text", "text":output}]}),
+            ),
+        ] {
+            data["sessionID"] = json!(session);
+            data["assistantMessageID"] = json!("msg_step");
+            overlay.observe_event(&json!({"type":kind,"data":data}), Some(session));
+        }
+        overlay.apply_to_messages(session, &mut messages);
+        let mut fixture = paging(0);
+        let actions = fixture.actions.clone();
+        let interaction = fixture.interaction.clone();
+        fixture.state.chat.transcript = Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: messages,
+        });
+        let (view, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.simulate_resize(size(px(960.), px(900.)));
+        let check_tool = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("focus-prompt-msg_10").is_some());
+            assert!(
+                cx.debug_bounds("reasoning-ses_fixture-msg_step-0-summary")
+                    .is_some()
+            );
+            assert!(cx.debug_bounds("focus-tool-msg_step-call_1-chip").is_some());
+            assert!(
+                cx.debug_bounds("focus-tool-msg_step-call_1-output")
+                    .is_none()
+            );
+            assert!(cx.debug_bounds("focus-reply-msg_step").is_none());
+            assert!(cx.debug_bounds("message-copy-msg_step").is_none());
+        };
+        check_tool(cx);
+        interaction.select_all();
+        assert_eq!(interaction.selected_markdown().as_deref(), Some(question));
+        assert!(overlay.observe_event(
+            &json!({"type":"session.text.delta", "data":{
+                "sessionID":session, "assistantMessageID":"msg_answer", "ordinal":0, "delta":example
+            }}),
+            Some(session)
+        ));
+        page_update(&view, cx, |state| {
+            let Read::Ready(messages) = &mut state.chat.transcript else {
+                unreachable!()
+            };
+            overlay.apply_to_messages(session, &mut messages.value);
+            assert_eq!(messages.value.last().unwrap().text, example);
+        });
+        check_tool(cx);
+        assert!(cx.debug_bounds("focus-reply-msg_answer").is_some());
+        let raw = json!({
+            "sourceEpoch":"epoch", "session":{"id":session}, "watermark":{"aggregateID":session,"seq":9},
+            "messages":[
+                {"id":"msg_10", "type":"user", "time":{"created":1}, "text":question},
+                {"id":"msg_step", "type":"assistant", "agent":"architech", "time":{"created":2,"completed":3},"content":[
+                    {"type":"reasoning", "text":thought},
+                    {"type":"tool", "id":"call_1", "name":"execute", "state":{"status":"completed", "input":input, "result":output}}
+                ]},
+                {"id":"msg_answer", "type":"assistant", "agent":"architech", "time":{"created":4,"completed":5},"content":[{"type":"text", "text":example}]}
+            ]
+        });
+        let page = crate::workspace::transcript_paging::Page::parse(&raw, session).unwrap();
+        let snapshot = crate::Workspace::project_transcript(page).unwrap();
+        overlay.reconcile_snapshot(session, &snapshot.page.messages);
+        let mut messages = snapshot
+            .messages
+            .into_iter()
+            .map(crate::application::ui_transcript_message)
+            .collect();
+        overlay.apply_to_messages(session, &mut messages);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].text, question);
+        assert!(messages[1].text.is_empty());
+        assert_eq!(
+            crate::atelier::units(&messages, false)[0].answer.as_deref(),
+            Some(example.as_str())
+        );
+        page_update(&view, cx, |state| {
+            state.chat.transcript = Read::Ready(ui::AtRevision {
+                revision: 4,
+                value: messages,
+            });
+        });
+        check_tool(cx);
+        let copy = cx.debug_bounds("message-copy-msg_answer").unwrap();
+        cx.simulate_click(copy.center(), Default::default());
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(example)
+        );
+        let chip = cx.debug_bounds("focus-tool-msg_step-call_1-chip").unwrap();
+        cx.simulate_click(chip.center(), Default::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("focus-tool-msg_step-call_1-output")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("focus-reply-msg_step").is_none());
+        interaction.select_all();
+        let disclosed = interaction.selected_markdown().unwrap();
+        assert!(disclosed.contains("\"code\": \"return 42\""));
+        assert!(disclosed.matches(output).count() >= 3);
+        assert!(actions.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn pagination_focus_pulls_at_the_top_keeps_the_reader_and_returns_to_live(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = paging(30);
+        let actions = fixture.actions.clone();
+        let scroll = fixture.interaction.scroll().clone();
+        let (view, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.simulate_resize(size(px(600.), px(300.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("more-transcript").is_none());
+        assert!(cx.debug_bounds("first-transcript").is_none());
+        wheel(cx, pixels(-120.));
+        wheel(cx, pixels(30.));
+        assert!(scroll.offset().y < px(0.));
+        assert!(
+            actions.borrow().is_empty(),
+            "reading away from the top is local"
+        );
+        wheel(cx, pixels(200.));
         assert!(
             matches!(&actions.borrow()[..], [Intent::MoreTranscript { revision: 4, session_id, place }] if session_id == "ses_fixture" && *place == ycoding_client::transcript::Place::Before("cursor".into()))
+        );
+        let before = cx.debug_bounds("focus-prompt-msg_10").unwrap().top();
+        page_update(&view, cx, |state| {
+            state.chat.transcript_pages.as_mut().unwrap().loading = true
+        });
+        wheel(cx, pixels(48.));
+        assert_eq!(actions.borrow().len(), 1);
+        assert_eq!(
+            cx.debug_bounds("focus-prompt-msg_10").unwrap().top(),
+            before
+        );
+        page_update(&view, cx, |state| {
+            let history = state.chat.transcript_pages.as_mut().unwrap();
+            history.loading = false;
+            history.prepend += 1;
+            history.page.before = Some("next".into());
+            let Read::Ready(rows) = &mut state.chat.transcript else {
+                unreachable!()
+            };
+            rows.value.splice(0..0, (5..10).map(prompt));
+            rows.value.push(ui::Message {
+                streaming: true,
+                from_user: false,
+                text: "Live answer".into(),
+                ..prompt(40)
+            });
+        });
+        assert!((cx.debug_bounds("focus-prompt-msg_10").unwrap().top() - before).abs() <= px(1.));
+        assert!(scroll.offset().y < px(0.));
+        wheel(cx, gpui::ScrollDelta::Lines(gpui::point(0., 1000.)));
+        assert!(
+            matches!(&actions.borrow()[..], [_, Intent::MoreTranscript {place, ..}] if *place == ycoding_client::transcript::Place::Before("next".into()))
+        );
+        page_update(&view, cx, |state| {
+            let history = state.chat.transcript_pages.as_mut().unwrap();
+            history.prepend += 1;
+            history.page.before = None;
+            let Read::Ready(rows) = &mut state.chat.transcript else {
+                unreachable!()
+            };
+            rows.value.splice(0..0, (0..5).map(prompt));
+        });
+        wheel(cx, pixels(4000.));
+        assert!(cx.debug_bounds("focus-prompt-msg_0").unwrap().top() < px(100.));
+        assert_eq!(actions.borrow().len(), 2);
+        let jump = cx.debug_bounds("focus-jump-to-live").unwrap();
+        cx.simulate_click(jump.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert_eq!(actions.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    fn pagination_short_chat_needs_an_upward_pull_and_retries_only_on_current_history(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = paging(0);
+        let actions = fixture.actions.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.simulate_resize(size(px(600.), px(300.)));
+        wheel(cx, pixels(-35.));
+        wheel(cx, gpui::ScrollDelta::Lines(gpui::point(10., 0.)));
+        assert!(actions.borrow().is_empty());
+        wheel(cx, pixels(35.));
+        assert_eq!(actions.borrow().len(), 1);
+        page_update(&view, cx, |state| {
+            state.chat.transcript_pages.as_mut().unwrap().error = Some("Page unavailable".into());
+        });
+        assert_eq!(actions.borrow().len(), 1);
+        wheel(cx, pixels(35.));
+        assert_eq!(actions.borrow().len(), 2);
+        page_update(&view, cx, |state| state.connection.generation += 1);
+        wheel(cx, pixels(35.));
+        page_update(&view, cx, |state| {
+            state.connection.generation = 0;
+            state.chat.selected_session = Some("ses_elsewhere".into());
+        });
+        wheel(cx, pixels(35.));
+        assert_eq!(actions.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    fn pagination_keyboard_pages_the_focused_transcript_without_selecting_a_message(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = paging(1);
+        let actions = fixture.actions.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.simulate_resize(size(px(600.), px(300.)));
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("pageup");
+        assert!(
+            matches!(&actions.borrow()[..], [Intent::MoreTranscript {revision: 4, session_id, place}] if session_id == "ses_fixture" && *place == ycoding_client::transcript::Place::Before("cursor".into()))
         );
     }
 

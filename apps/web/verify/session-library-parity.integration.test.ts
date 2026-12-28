@@ -441,6 +441,60 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
     }
   }, 30_000)
 
+  test("#73 opens standalone Manage session for the requested Session and returns to its conversation (W226)", async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(1363, 936)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&priorityPins=1&session_id=ses_idle_pinned&device_id=${deviceID}#screen/73`)
+      const suite = '.suite-page[aria-label="Session tools"]'
+      const target = `${suite} .session-tool-page .session-actions--page[data-session-id="ses_idle_pinned"]`
+      const title = `${target} input[aria-label="Session title"]`
+      await waitForExpression(page, `location.hash === '#screen/73' && document.querySelector('${title}')?.value === 'Pinned idle' && document.querySelector('#checkBar')?.textContent.includes('73 / 135')`, "requested Session on page 73")
+      expect(await page.evaluate(`document.querySelector('${suite} .preferences__heading h1')?.textContent`)).toBe("Manage session")
+      expect(await page.evaluate(`document.querySelectorAll('.session-actions--page').length`)).toBe(1)
+      expect(await page.evaluate(`document.querySelectorAll('dialog[open], [role="dialog"], .sessions-table, .session-actions__panel').length`)).toBe(0)
+      expect(await page.evaluate(`(() => {
+        const host = document.querySelector('${target}')
+        const title = host.querySelector('input[aria-label="Session title"]')
+        const move = host.querySelector('select[aria-label="Target workspace"]')
+        return [title.checkVisibility(), title.closest('label').textContent.trim(), move.checkVisibility(), move.closest('label').querySelector('span').textContent.trim()]
+      })()`)).toEqual([true, "Title", true, "Move to"])
+      const controls = `[...document.querySelectorAll('${target} button')].filter(button => button.checkVisibility()).map(button => button.textContent.trim())`
+      expect(await page.evaluate(controls)).toEqual(["Save changes", "Fork", "Archive", "Remove", "Session library", "Restore changes", "Open conversation"])
+      const details = `${target} details.session-page__more`
+      expect(await page.evaluate(`document.querySelector('${details}').open`)).toBe(false)
+      await page.evaluate(`document.querySelector('${details} summary').click()`)
+      expect(await page.evaluate(`[...document.querySelectorAll('${details} button')].filter(button => button.checkVisibility()).map(button => button.textContent.trim())`)).toEqual(["Unpin", "Delete permanently"])
+      await page.evaluate(`document.querySelector('${details} summary').click(); [...document.querySelectorAll('${target} button')].find(button => button.textContent === 'Open conversation').click()`)
+      await waitForExpression(page, `location.hash === '#screen/1' && document.querySelector('.conversation-pane[data-session-view="focus"]')?.checkVisibility() && !document.querySelector('.session-actions--page') && new URLSearchParams(location.search).get('session_id') === 'ses_idle_pinned'`, "same Session conversation")
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+    } finally { await page.close() }
+  }, 30_000)
+
+  test("#73 Manage targets the matching Session in the filtered library, not a sibling", async () => {
+    const relay = await libraryRelay()
+    const page = await browser!.openPage()
+    try {
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&relaySessions=1&relay=${encodeURIComponent(relay.wsURL(deviceID))}#screen/71`)
+      const table = '.sessions-page .sessions-table[role="table"][aria-label="Sessions"]'
+      const rows = `${table} .sessions-table__row[data-device-id="${deviceID}"][data-workspace-id="${libraryWorkspaceID}"][data-project-id="${libraryProjectID}"]`
+      await waitForExpression(page, `document.querySelectorAll('${rows}').length === 4`, "four rows in the expected library")
+      await page.evaluate(setSearch("ing root work"))
+      await waitForExpression(page, `window.providerAuthState().sessionQuery === 'ing root work' && window.providerAuthState().sessionListStatus === 'ready' && document.querySelectorAll('${rows}').length === 2 && !!document.querySelector('${rows}[data-session-id="ses_waiting_01"]')`, "matching roots only")
+      const target = `${rows}[data-session-id="ses_running_01"] .session-actions[data-session-id="ses_running_01"] button[data-tooltip="Manage session"]`
+      expect(await page.evaluate(`document.querySelectorAll('${target}').length`)).toBe(1)
+      await page.evaluate(`document.querySelector('${target}').focus()`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await waitForExpression(page, `!!document.querySelector('dialog[open] .session-actions__panel')`, "Manage dialog")
+      expect(await page.evaluate(`document.querySelector('dialog[open] input[aria-label="Session title"]').value`)).toBe("Running root work")
+      await page.pressEscape()
+      await waitForExpression(page, `!document.querySelector('dialog[open]') && document.activeElement === document.querySelector('${target}')`, "focus on the same Session")
+    } finally {
+      await page.close()
+      await relay.stop()
+    }
+  }, 30_000)
+
   test("renders v3 rail, scoped identities, real lifecycle/status rows, search, empty workspace, and mobile actions without carousel", async () => {
     const relay = await libraryRelay()
     const page = await browser!.openPage()
@@ -689,7 +743,7 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
     }
   }, 45_000)
 
-  test("surfaces cross-workspace active roots and distinguishes Archive Restore from Remove from workspace Undo removal without session.remove", async () => {
+  test("cross-workspace roots, reversible actions and a separately confirmed permanent deletion", async () => {
     const otherWorkspaceID = "wsp_other"
     const otherProjectID = "prj_other"
     const otherDirectory = "/workspace/other"
@@ -748,6 +802,9 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
           return { ok: true, value: { data: {} } }
         }
         if (request.operation === "session.remove") {
+          expect(request.sessionID).toBe("ses_idle_01")
+          expect(request.input).toEqual({ commandID: expect.stringMatching(/^.{1,128}$/) })
+          rowsByID.delete("ses_idle_01")
           ops.push({ operation: "session.remove" })
           return { ok: true, value: { data: {} } }
         }
@@ -811,6 +868,17 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
       await waitForExpression(page, `document.querySelector('.sessions-page__undo') === null`, "Undo removal clears after session.unarchive")
       expect(ops.filter((entry) => entry.operation === "session.unarchive")).toHaveLength(2)
       expect(ops.some((entry) => entry.operation === "session.remove")).toBe(false)
+      const row = `.sessions-table__row[data-session-id="ses_idle_01"]`
+      await waitForExpression(page, `document.querySelector('${row}') !== null`, "restored target is available")
+      await page.evaluate(`document.querySelector('${row} button[data-tooltip="Manage session"]').click()`)
+      await waitForExpression(page, `document.querySelector('dialog[open] .session-actions__panel') !== null`, "manage before permanent deletion")
+      await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].find(button => button.textContent.trim() === 'Delete permanently').click()`)
+      await waitForExpression(page, `document.querySelector('dialog[open] .device-cleanup-actions') !== null`, "named confirmation")
+      expect(ops.filter(item => item.operation === "session.remove")).toHaveLength(0)
+      await page.evaluate(`(() => { const button=document.querySelector('dialog[open] .device-cleanup-actions .button--danger'); button.click(); button.click() })()`)
+      await waitForExpression(page, `document.querySelector('${row}') === null && !document.querySelector('dialog[open]')`, "deleted target stays absent")
+      expect(ops.filter(item => item.operation === "session.remove")).toHaveLength(1)
+      expect(await page.evaluate(`!!document.querySelector('.sessions-table__row[data-session-id="ses_running_01"]') && !document.querySelector('.sessions-page__undo')`)).toBe(true)
     } finally {
       await page.close()
       await relay.stop()

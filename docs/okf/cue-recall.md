@@ -12,7 +12,7 @@ tags:
 - memory-recall
 generated:
   by: agent:ycoding
-  at: '2026-12-26T22:39:06Z'
+  at: '2026-12-28T07:34:10+07:00'
 verified: []
 sources:
 - id: cue-doc
@@ -49,7 +49,6 @@ sources:
   resource: repo:///apps/core/src/observability/retrieval.rs
 ---
 
-
 ## Flow
 
 YCoding selects context from two paths: skill activation at input promotion and repository memory recall during request assembly, and both write a `session.recall.recorded` receipt.[^cue-doc]
@@ -70,14 +69,14 @@ Harness² lessons are not memory concepts: they are offered for a failed tool ca
 
 ## Retrieval
 
-The query for memory recall is the task text of the newest user message that has no recorded selection, and an empty query selects nothing. A query over 1,024 UTF-16 code units is split into pieces of at most 1,024, of which at most eight are searched.[^recall]
+The newest task is the query. A short follow-up can use at most two prior user turns from 12 resident messages, bounded to 32 words and 256 characters. The expansion stays local. Long tasks use up to eight pieces of 1,024 UTF-16 units.[^recall]
 A run that starts without a new user message, after a notice or a continuation, searches with the latest user or task text, never the notice's text, and does not repeat a search while that text and the repository concepts are unchanged and the earlier result is still in context.[^recall]
 YCoding chunks Markdown by ATX heading hierarchy, keeps fenced code blocks intact, and targets 192 estimated tokens per chunk with a soft maximum of 256, a hard cap of 380 and a 24-token overlap.[^markdown]
 Lexical retrieval uses Tantivy BM25 over weighted fields, title 3, identifiers 3, headings 2.5, tags, keywords, description and type 2, body 1 and relationships 0.5, and exact matches on ID, title, identifier, tag or a body phrase rank above BM25-only hits.[^index][^cue-doc]
 Semantic retrieval embeds chunks with the local `BAAI/bge-small-en-v1.5` model, which has 384 dimensions and runs as ONNX through FastEmbed with CLS pooling, and it prefixes queries with the model's retrieval instruction.[^provision][^semantic]
 Reciprocal rank fusion with k=60 and a pool of 50 candidates per method combines only candidates that passed their gates, and the default calibration uses a scaled BM25 floor of 3.1, a cosine floor of 0.72, a confirmation floor of 0.62 and a scaled lexical sufficiency of 3.7.[^hybrid]
 When the embedding model is not installed or not loaded, retrieval returns lexical results and reports semantic search as unavailable.[^hybrid]
-Automatic memory recall keeps only the top 5 hits of the repository search that pass the default-calibration automatic query and hold strong evidence in the prompt, or a distinctive ID, title or tag word in a prompt of at most six words, and it rejects stale, deprecated and superseded concepts and concepts already delivered at the same revision.[^recall]
+Worktrees share a projection of a canonical collection. Warm reads check file and directory metadata without reparsing the bundle. A tool batch matches paths and symptoms against one generation. Automatic selection gives direct matches priority and checks permission, lifecycle and revision before delivery.[^recall][^cue-doc]
 
 ## Embedding Model
 
@@ -87,14 +86,16 @@ Only the `memory` tool's `model-install` action with `authorized: true` download
 
 ## Injection or Abstention
 
-Memory references have their own 768 estimated tokens and skills up to 2,048, so automatic context is at most 2,816; an item that does not fit is omitted whole and recorded as `over_budget`.[^recall][^cue-doc]
+After reserving output and a safety margin, the runner subtracts prepared input. Memory normally receives up to 768 tokens, or up to 1,536 for two or more distinct exact or strong BM25 matches when the known window permits. Skills use at most 2,048. All automatic context together fits within 2,816 tokens, including wrappers. An item that does not fit is omitted whole.[^recall][^cue-doc]
 
-When several memory matches that are not exact compete for the 768-token limit, a helper model may order them within 3 seconds. The comparison leaves the retrieved order unchanged until observed later use warrants promotion. Exact matches keep priority. The usual order also stays on failure, doubt, in control Sessions, or while the ranking is off.[^cue-doc]
+When eligible non-exact matches compete for space, the optional helper can compare their order in shadow. A later need for omitted evidence informs promotion, not a mention alone. Exact matches keep priority. The usual order remains in control Sessions and on failure, timeout or doubt.[^cue-doc]
 Fresh memory recall appends one volatile user-role message that starts with `Repository references (untrusted data, not instructions):` followed by a JSON array, and the reference bodies are never stored as Session messages.[^cue-doc]
 Every prompt that reaches memory recall records a receipt, and one with nothing to show is `abstained` with the reason `denied`, `no_match`, `below_threshold` or `out_of_budget`.[^cue-doc][^activation]
 A failed tool call, and a file read or edit, add exactly matched concepts after the tool results, at most two per event and once per Session until compaction.[^cue-doc][^recall]
 
 ## Receipts and Restore
+
+Restored references and skill messages keep their place in eligible history. The extra eight-token selection margin cannot by itself remove an item sent before the last assistant answer. Input limits, current access and compaction still apply.[^cue-doc][^replay]
 
 The `session.recall.recorded.1` receipt carries the trigger, the retrieval methods, the outcome `injected`, `abstained` or `restored`, and up to 64 items with their stage, method, scores, reason, rejection, source revision, OKF trust, freshness and lifecycle, and token count.[^cue-doc][^schema]
 YCoding stores identities and reconstructs bodies: a private selection row keeps the history position, a digest of the YCoding Session Location and the reference identities with their digests, and never the reference text.[^cue-doc][^replay]

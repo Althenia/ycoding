@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { decodeCompatible, decodeLossless, session_pending_edit_RequestSchema } from "../protocol/v5/index"
+import { decodeCompatible, decodeLossless, session_pending_edit_RequestSchema, session_remove_RequestSchema } from "../protocol/v5/index"
 import {
   isRemoteOperation,
   isRemoteSessionOperation,
@@ -25,6 +25,21 @@ import {
 import { prepareRemoteRequest } from "./wire"
 
 describe("shared remote session action bindings and validators", () => {
+  test("permanent deletion binds the original scope and command without widening reversible inputs", () => {
+    for (const commandID of ["x", "🟣".repeat(64)]) {
+      expect(validRemoteInput("session.remove", { commandID })).toBe(true)
+      const request = prepareRemoteRequest("session.remove", { sessionID: "ses_target", input: { commandID } })
+      expect(request.scope.target).toMatchObject({ case: "session", value: "ses_target" })
+      const decoded = decodeCompatible(session_remove_RequestSchema, request.payload)
+      expect(decodeLossless(decoded.params!.sessionID!)).toBe("ses_target")
+      expect(decodeLossless(decoded.params!.commandID!)).toBe(commandID)
+      expect(validRemoteInput("session.archive", { commandID })).toBe(false)
+    }
+    expect(validRemoteInput("session.remove", undefined)).toBe(true)
+    for (const input of [{ commandID: "" }, { commandID: "🟣".repeat(64) + "x" }, { commandID: 3 }, { sessionID: "ses_other" }, { removed: true }])
+      expect(validRemoteInput("session.remove", input)).toBe(false)
+  })
+
   test("pending edits use message params and an explicit revision with unchanged multiline text", () => {
     const input = { messageID: "msg_pending", expectedRevision: 0, text: "First\n  second " }
     expect(validRemoteInput("session.pending.edit", input)).toBe(true)

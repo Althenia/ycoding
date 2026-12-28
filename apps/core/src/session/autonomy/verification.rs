@@ -444,7 +444,7 @@ fn segments(command: &str) -> Vec<&str> {
     commands
 }
 
-fn command_words(command: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn command_words(command: &str) -> impl Iterator<Item = &str> {
     let mut parts = command.split_whitespace().peekable();
     while parts.peek().is_some_and(|word| {
         word.split_once('=').is_some_and(|(name, _)| {
@@ -481,16 +481,21 @@ fn command_matches(command: &str, check: &str) -> bool {
         .all(|word| actual.next() == Some(word))
 }
 
-pub(crate) fn test_commands(call: &JsonValue) -> Vec<&str> {
-    if !local_shell(call) || !matches!(string(call, "status"), Some("completed" | "error")) {
-        return Vec::new();
-    }
-    let Some(command) = field(call, "input").and_then(|input| string(input, "command")) else {
-        return Vec::new();
-    };
-    segments(command.trim())
+pub(crate) fn shell_commands(call: &JsonValue) -> impl Iterator<Item = &str> {
+    let command =
+        if local_shell(call) && matches!(string(call, "status"), Some("completed" | "error")) {
+            field(call, "input").and_then(|input| string(input, "command"))
+        } else {
+            None
+        };
+    command
         .into_iter()
+        .flat_map(|cmd| segments(cmd.trim()))
         .map(str::trim)
+}
+
+pub(crate) fn test_commands(call: &JsonValue) -> Vec<&str> {
+    shell_commands(call)
         .filter(|part| test_check(part))
         .collect()
 }
