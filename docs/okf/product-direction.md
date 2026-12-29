@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-29T07:46:15+07:00'
+  at: '2026-12-29T17:49:44+07:00'
 verified: []
 ---
 
@@ -53,7 +53,7 @@ The four records are Session history, OKF memory, Recall, and Harness² guidance
 
 The macOS Desktop app is a Rust GPUI application published as an Apple silicon release asset.[^product-dir]
 
-The two Apple Silicon archives share one signed runtime. The opt-in prereleases 0.5.0-alpha.1 and 0.5.0-alpha.2 are for Apple Silicon only. The second includes terminal navigation and fixes for reading long replies. The web client shares the version without a site deployment.[^product-dir]
+The two Apple Silicon archives share one signed runtime. The opt-in prereleases 0.5.0-alpha.1, 0.5.0-alpha.2 and 0.5.0-alpha.3 are for Apple Silicon only. Alpha.2 includes terminal navigation and fixes for reading long replies. Alpha.3 includes voice steering and scopes repeat approvals to the selected command or window. The web client shares the version without a site deployment.[^product-dir]
 
 A change that affects Sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.[^product-dir]
 

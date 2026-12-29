@@ -767,6 +767,7 @@ fn fold_decoded(
             | "session.harness.before.1"
             | "session.harness.after.1"
             | "session.guardrail.approved.1"
+            | "session.guardrail.approved.2"
             | "session.permission.approved.1"
             | "session.question.settled.1"
             | "session.review.deferred.1"

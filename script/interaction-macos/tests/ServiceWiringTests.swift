@@ -1,7 +1,9 @@
 import AppKit
 
 final class Approval: OwnerAuthentication {
-    @MainActor func confirm(_ reason: String) async throws {}
+    let runtime = true
+    @MainActor private(set) var prompts = 0
+    @MainActor func confirm(_ reason: String) async throws { prompts += 1 }
     @MainActor func cancel() {}
 }
 
@@ -206,8 +208,9 @@ struct ServiceWiringTests {
         replies.fileHandleForReading.readabilityHandler = { notices.append($0.availableData) }
         let gate = LiveGate()
         gate.version = 4
+        let approval = Approval()
         let service = Service(fence: InteractionFence(), output: Output(handle: replies.fileHandleForWriting), gate: gate,
-                              authentication: Approval(), picking: NoChooser(), ownerPID: getpid(),
+                              authentication: approval, picking: NoChooser(), ownerPID: getpid(),
                               placement: { lookups.lookup($0) })
         let generation = UUID()
         func command(_ id: Int, _ fields: String) throws -> Command {
@@ -221,6 +224,7 @@ struct ServiceWiringTests {
         } catch {
             finish("commands did not decode: \(error)")
         }
+        if approval.prompts != 0 { finish("attaching to the exact window prompted for approval") }
         if let refusal = notices.states("refused").first {
             unavailable("the real Service refused to attach (\(refusal["code"] ?? "no code")): console session awake \(WindowHost.awake()), pill visible \(service.pill?.visible as Any) panels \(service.pill?.panels.map { "\($0.title) shown=\($0.isVisible) occlusion=\($0.occlusionState.rawValue) frame=\($0.frame)" } ?? []), Accessibility trusted \(AXIsProcessTrusted())")
         }

@@ -33,7 +33,9 @@ The decision order is:
 
 Within one source layer, rules sort by descending numeric priority, then deterministic lexical file path and rule ID. A rule matches when one of its action patterns matches the action and one of its resource patterns matches any resource. Patterns use the permission wildcard: `*` matches any text, `?` one character, and a trailing ` *` also matches the bare prefix. Read tools (`read`, `glob`, `grep`, `webfetch`, `websearch`) are not reviewed for invalid configuration.
 
-An `ask` result whose matched rule IDs have all been approved with `always` for the root family in a compatible execution mode (`full_access` grants apply in both modes; `sandboxed` grants apply only while `sandboxed`) is allowed without a request. A `deny` result is never bypassed.
+Shell classification checks the complete command, each safely unwrapped segment and its literal command spelling. Each check uses the same configuration layers. A deny in any check blocks the command. All distinct `ask` rule IDs must be covered.
+
+An `ask` result whose matched rule IDs have all been approved with `always` for the root family and matching [command scope](#human-review) in a compatible execution mode (`full_access` grants apply in both modes; `sandboxed` grants apply only while `sandboxed`) is allowed without a request. A `deny` result is never bypassed.
 
 JSON/JSONC configuration recovery treats `guardrails` as one security unit. It accepts `enabled`, `max_concurrent_shells`, `shell_wait_seconds`, `max_concurrent_subagents`, and `max_pending_reviews`. Any invalid value or other property, including `decide_reviews`, `decide_hard_reviews`, and `hard_review_expiry_minutes`, replaces the object with `{ "enabled": true }`; omitted caps resolve to 8 concurrent shells, 8 concurrent subagents, and 16 pending reviews. `GET /api/config/diagnostics` reports the source path, `jsonPath: "$.guardrails"`, the rejection reason and message, and `failClosed: true`. Invalid permission rules likewise fail closed in their global or agent ruleset.
 
@@ -90,10 +92,12 @@ Every Git and deletion pattern also appears with a leading `* ` so it matches af
 A review request blocks the guarded operation until the user replies. Every review offers:
 
 - `once` permits that operation attempt;
-- `always` permits the attempt and approves the request's matched rule IDs for the root family, stored as a private durable `session.guardrail.approved` event `{ sessionID, ruleIDs, execution }` on the root Session;
+- `always` permits the attempt and records a private `session.guardrail.approved.2` event on the root Session ([durable schema](../apps/schema/src/session_event.rs));
 - `reject` fails the blocked operation.
 
-Approved rule IDs are shared by descendants across Locations and restarts and are deleted with the family. Every grant records the execution mode at grant time (`sandboxed` or `full_access`); `sandboxed` grants apply only while `sandboxed` (and legacy events without `execution` default to `sandboxed`), while `full_access` grants apply in both modes. Core evaluates every action freshly; an approval passes only when all matched rule IDs are approved for the active execution mode and never settles a deny. Recorded `session.guardrail.approved` events that carry only `directories` remain decodable and approve nothing. The stored approval is an object so later fields can be added without a new event version. `once` is not reusable. Goals and advisory judgments grant no guardrail approval.
+The grant binds rule IDs and execution mode. Shell grants also carry `commandScope`, the SHA-256 of the JSON-encoded sorted, distinct [shell grant keys](../apps/core/src/tools/policy/shell_prefix.rs). These are literal executable prefixes for safely parsed POSIX segments or the exact line for the fallback. The event contains no command text. A non-shell grant cannot cover a shell request. Neither version appears in public Session logs. MCP and Dots receive a resolved guardrail notification with reason `approved`, never the grant or its command scope. Version 1 retains its rule-ID semantics; a missing execution mode defaults to `sandboxed` and directory-only records grant nothing.
+
+Descendants share grants across Locations and restarts until the family is deleted. A `sandboxed` grant applies only while sandboxed; a `full_access` grant applies in either mode. Core checks current rules before reuse and again before applying a live approval. A deny always blocks. An approval cannot settle a pending ask with changed rule IDs. A matching live shell `always` also settles other pending asks with the same root, command scope and rule IDs, in admission order and subject to the shell limit. `once`, Goals and advisory judgments supply no reusable approval.
 
 Parent Session views may answer reviews created by descendants in the same root family. An unrelated Session receives a not-found response. The first valid reply atomically claims the pending request; a concurrent or later reply receives a not-found response.
 
@@ -137,7 +141,7 @@ Every settlement that removes a pending request publishes `guardrail.replied`, `
 
 Guardrail asked, replied, and decided events are ephemeral. Durable Session history owns approvals, review-box items, and closed-request outcomes. Pending review state is process-local and rehydrates through the request API on client reconnect; backend shutdown ends pending reviews and their waiting actions.
 
-The Reply body is the public union `once | always | reject`. Deferred items are decided only through `session.review.decide` (see [session](./session.md#root-family-defer-execution-mode-and-category-authority)); an approval admits one identical re-issued request from the same Session by fingerprint, after evaluation and deny checks, and is consumed durably. A review-box `always` also records the item's rule IDs as a root-family approval. The review-box guardrail payload keeps `hardReview` (always `false`) and `directories` (always empty) for durable history.
+The Reply body is the public union `once | always | reject`. Deferred items are decided only through `session.review.decide` (see [session](./session.md#root-family-defer-execution-mode-and-category-authority)); an approval admits one identical re-issued request from the same Session by fingerprint, after evaluation and deny checks, and is consumed durably. A review-box `always` also records the item's rule IDs and any shell command scope as a root-family approval. The review-box guardrail payload keeps `hardReview` (always `false`) and `directories` (always empty) for durable history.
 
 Single-use review grants bind the action, ordered resources, working directory, matched rule IDs, and canonical request metadata. Review events retain fingerprints and redacted payloads, not raw mutation bodies or MCP argument values.
 

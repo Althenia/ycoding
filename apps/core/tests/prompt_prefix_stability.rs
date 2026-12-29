@@ -1181,12 +1181,21 @@ async fn responses_interaction_status_preserves_background_tool_contract() {
         .find(|tool| tool["name"] == "interaction")
         .unwrap();
     let parameters = interaction["parameters"].to_string();
-    for field in ["positionPercent", "drag", "left", "right"] {
+    for field in [
+        "positionPercent",
+        "drag",
+        "left",
+        "right",
+        "bundleID",
+        "targetID",
+    ] {
         assert!(parameters.contains(field), "missing {field}");
     }
     let description = interaction["description"].as_str().unwrap();
     assert!(description.contains("background"));
     assert!(description.contains("Chrome extension"));
+    assert!(!description.contains("native approval"));
+    assert!(description.contains("bundleID"));
     assert!(!description.contains("`computer`"));
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();

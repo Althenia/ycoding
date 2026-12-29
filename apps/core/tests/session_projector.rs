@@ -526,6 +526,11 @@ async fn guardrail_approvals_are_durable_events_that_project_no_message() {
         ))
         .await
         .unwrap();
+    service.publish(NewEvent {
+        type_: "session.guardrail.approved.2".into(),
+        ..event("session.guardrail.approved", "evt_guardrail_scoped", 2,
+            r#","ruleIDs":["review"],"execution":"sandboxed","commandScope":"99cab55e1d91a9b4f883bc5d1d129fafc9ed08b9db34c72f3b27373e8ac8d165""#)
+    }).await.unwrap();
     assert!(
         service
             .snapshot(

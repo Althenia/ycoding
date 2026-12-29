@@ -680,23 +680,27 @@ exit 0
     }
   })
 
-  const preview = "0.5.0-alpha.2"
-  const previousBuilds = [macAlpha, preview]
+  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3"]
+  const previewPairs = previousBuilds.slice(1).flatMap((preview, index) =>
+    previousBuilds.slice(0, index + 2).map((previous) => ({ previous, preview })),
+  )
 
-  test.each(previousBuilds.flatMap((previous) => ["Linux", "Darwin"].map((system) => ({ previous, system }))))("Mac-only preview refuses %p without a download", async (item) => {
-    const f = await setup({ system: item.system, machine: "x86_64", version: preview })
+  test.each(previewPairs.flatMap((pair) => ["Linux", "Darwin"].map((system) => ({ ...pair, system }))))("Mac-only preview refuses %p without a download", async (item) => {
+    const f = await setup({ system: item.system, machine: "x86_64", version: item.preview })
     const install = path.join(f.home, ".ycoding/bin")
     await installedAs(install, item.previous)
     const kept = await protectedFiles(f.home)
     const result = await runInstaller(f)
     expect(result.exitCode).toBe(1)
-    expect(result.stderr).toContain(`YCoding ${preview} is available only for Apple Silicon`)
+    expect(result.stderr).toContain(`YCoding ${item.preview} is available only for Apple Silicon`)
     expect(await releaseRequests(f)).toEqual([])
     expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
     await kept()
   })
 
-  test.each(previousBuilds)("Mac-only preview replaces %s only when named and keeps the matching data", async (previous) => {
+  test.each(previewPairs)("Mac-only preview replaces %p only when named and keeps the matching data", async (item) => {
+    const previous = item.previous
+    const preview = item.preview
     const f = await desktopFixture(preview)
     const localRuntime = runtimeScript(previous).replace("exit 14", "exit 15")
     expect(localRuntime).not.toBe(runtimeScript(preview))

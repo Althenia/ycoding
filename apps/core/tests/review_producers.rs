@@ -469,6 +469,80 @@ async fn permission_auto_approval_and_awake_asks_do_not_defer() {
     assert!(harness.items(&automatic).is_empty() && harness.items(&awake).is_empty());
 }
 
+#[cfg(unix)]
+#[compio::test]
+async fn deferred_always_reuses_only_the_selected_command_after_service_recreation() {
+    let h = harness();
+    let root = h.fixture.session("ses_root", None, 0, false, None);
+    let other = h.fixture.session("ses_outside", None, 0, false, None);
+    asleep(&h, &root).await;
+    h.fixture.rules.lock().unwrap().push(permission::Rule {
+        action: "shell".into(),
+        resource: "*".into(),
+        effect: permission::Effect("ask".into()),
+    });
+    let command = |id, line| {
+        let (resources, save) =
+            ycoding_core::tools::policy::shell_targets_for_platform(line, false);
+        permission::Request {
+            action: "shell".into(),
+            resources,
+            save: Some(save),
+            ..request(&root, id, line)
+        }
+    };
+    let original = "touch /outside/one";
+    let variant = "touch /outside/two -c";
+    assert!(matches!(
+        h.permissions(16)
+            .assert(command("per_a", original), None)
+            .await,
+        Err(permissions::Error::Deferred { .. })
+    ));
+    let item = h.items(&root).remove(0);
+    h.decide(&root, &item, r#"{"kind":"permission","reply":"always"}"#)
+        .await;
+    h.permissions(16)
+        .assert(command("per_b", variant), None)
+        .await
+        .unwrap();
+    let g = h.guardrails(16);
+    let pending = g.assert(shell(&root, original)).unwrap();
+    assert!(matches!(
+        pending.wait.unwrap().await.unwrap(),
+        Err(guardrails::Error::Deferred { .. })
+    ));
+    let item = h.items(&root).remove(0);
+    h.decide(&root, &item, r#"{"kind":"guardrail","reply":"always"}"#)
+        .await;
+    let next = h.guardrails(16);
+    assert_eq!(
+        next.evaluate(&shell(&root, variant)).unwrap().effect,
+        Effect::Allow
+    );
+    assert_eq!(
+        next.evaluate(&shell(&other, variant)).unwrap().effect,
+        Effect::Ask
+    );
+    assert_eq!(
+        next.evaluate(&shell(&root, "git clean -n")).unwrap().effect,
+        Effect::Ask
+    );
+    assert_eq!(
+        next.evaluate(&shell(&root, "touch /outside/one && cat two"))
+            .unwrap()
+            .effect,
+        Effect::Ask
+    );
+    assert_eq!(
+        next.evaluate(&shell(&root, "rm -rf /")).unwrap().effect,
+        Effect::Deny
+    );
+    assert!(h.items(&root).is_empty());
+    assert_eq!(h.events("guardrail.deferred").len(), 1);
+    assert_eq!(h.events("permission.deferred").len(), 1);
+}
+
 #[compio::test]
 async fn a_sleeping_guardrail_review_defers_redacted_and_grants_one_identical_reissue() {
     let harness = harness();

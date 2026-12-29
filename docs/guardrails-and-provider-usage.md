@@ -73,7 +73,7 @@ Deferred actions are not replayed; an approval covers one identical re-issued re
 - `Allow for this session`
 - `Deny`
 
-`Allow for this session` (`always`) approves the reviewed request's rule IDs for the whole root Session family, including child Sessions. The approval is stored as a private durable `session.guardrail.approved` event on the root Session, so it survives restarts and applies in every process using the same database; it is not a tool-permission grant. A later review whose matched rule IDs are all approved passes without a request, while a `deny` rule is never bypassed. `once` is never reusable.
+`Allow for this session` (`always`) applies to the reviewed rules across the root Session and its children, including after a restart. For a shell command it also binds the [command scope](../specs/session-guardrails.md#human-review). For example, approving `rg --files` can cover `rg -n name src` under the same rule, but not `cat file` or `rg name | sort`. A live approval settles matching pending commands too. A rule change can require a new review or block the command. Guardrail approval grants no tool permission. `once` covers only one attempt.
 
 ### Runtime configuration
 
@@ -284,7 +284,7 @@ session.guardrail.request.list    sessionID
 session.guardrail.request.reply   sessionID, requestID, payload { reply }
 ```
 
-The reply body uses the public union `once | always | reject`; `always` records the reviewed request's rule IDs for the root Session family.
+The reply body uses the public union `once | always | reject`; `always` records the reviewed rule IDs and any shell command scope for the root Session family.
 
 Provider usage uses these v5 operations:
 

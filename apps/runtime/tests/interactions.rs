@@ -833,7 +833,7 @@ async fn guardrail_always_reply_records_a_durable_rule_approval_for_the_root_fam
 
         let prefix = tuple_key(&[
             KeyPart::String(&"ses_g_always".into()),
-            KeyPart::String(&"session.guardrail.approved.1".into()),
+            KeyPart::String(&"session.guardrail.approved.2".into()),
         ]);
         let events = world()
             .store

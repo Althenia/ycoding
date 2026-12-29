@@ -1,4 +1,4 @@
-use ycoding_schema::LosslessString;
+use ycoding_schema::{DomainEncode, LosslessString, stringify_json};
 
 pub fn shell_targets(command: &str) -> (Vec<LosslessString>, Vec<LosslessString>) {
     shell_targets_for_platform(command, cfg!(windows))
@@ -19,6 +19,43 @@ fn exact_line(command: &str) -> (Vec<LosslessString>, Vec<LosslessString>) {
     (vec![exact.clone()], vec![exact])
 }
 
+pub(crate) fn command_scope(action: &str, resources: &[LosslessString]) -> Option<LosslessString> {
+    if action != "shell" {
+        return None;
+    }
+    let mut grants = resources
+        .iter()
+        .flat_map(|resource| {
+            resource
+                .as_str()
+                .map_or_else(|| vec![resource.clone()], |line| shell_targets(line).1)
+        })
+        .collect::<Vec<_>>();
+    grants.sort();
+    grants.dedup();
+    Some(crate::session::prompt_cache::sha256(&stringify_json(&grants.encode())).into())
+}
+
+pub(crate) fn canonical_segment(line: &str) -> Option<String> {
+    if cfg!(windows) || !line.contains(['\'', '"', '\t', ' ']) {
+        return None;
+    }
+    let tokens = tokenize(line)?;
+    let command = tokens.first()?;
+    let name = command.executable()?;
+    let args = line[command.end..].trim_start_matches([' ', '\t']);
+    if command.raw == name
+        && (args.is_empty() || line[command.end..].strip_prefix(' ') == Some(args))
+    {
+        return None;
+    }
+    Some(if args.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} {args}")
+    })
+}
+
 #[derive(Clone, Debug)]
 struct Token<'a> {
     raw: &'a str,
@@ -28,6 +65,131 @@ struct Token<'a> {
     has_unquoted_glob: bool,
     has_expansion: bool,
     assignment_prefix: bool,
+}
+
+impl<'a> Token<'a> {
+    fn literal(&self) -> Option<&'a str> {
+        if self.has_expansion || self.has_unquoted_glob {
+            return None;
+        }
+        if self.plain {
+            return Some(self.raw);
+        }
+        let quote = self
+            .raw
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '\'' | '"'))?;
+        let word = self.raw.strip_prefix(quote)?.strip_suffix(quote)?;
+        (!word.contains([quote, '\\'])).then_some(word)
+    }
+
+    fn executable(&self) -> Option<&'a str> {
+        let name = self.literal()?;
+        (!self.assignment_prefix
+            && !name.is_empty()
+            && !is_reserved_word(name)
+            && !name.contains([
+                '*', '?', '[', ']', '$', '`', ';', '|', '&', '<', '>', '(', ')',
+            ])
+            && !name.contains(char::is_whitespace))
+        .then_some(name)
+    }
+}
+
+fn changes_execution(token: &Token<'_>) -> bool {
+    if !token.assignment_prefix {
+        return false;
+    }
+    let name = token.raw.split('=').next().unwrap_or_default();
+    matches!(
+        name,
+        "PATH"
+            | "HOME"
+            | "ENV"
+            | "BASH_ENV"
+            | "SHELLOPTS"
+            | "ZDOTDIR"
+            | "IFS"
+            | "CDPATH"
+            | "GIT_SSH"
+            | "GIT_SSH_COMMAND"
+            | "GIT_EXTERNAL_DIFF"
+            | "GIT_EXEC_PATH"
+            | "GIT_PAGER"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "PYTHONPATH"
+            | "PYTHONHOME"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "PAGER"
+            | "LESSOPEN"
+            | "LESSCLOSE"
+    ) || ["LD_", "DYLD_", "GIT_CONFIG", "BASH_FUNC_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn runs_program(name: &str, args: &[Token<'_>]) -> bool {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    if matches!(
+        name,
+        "eval"
+            | "exec"
+            | "command"
+            | "source"
+            | "."
+            | "sudo"
+            | "doas"
+            | "xargs"
+            | "env"
+            | "timeout"
+            | "nice"
+            | "nohup"
+            | "export"
+    ) {
+        return true;
+    }
+    for arg in args {
+        let Some(word) = arg.literal() else {
+            if arg.raw.starts_with('-') {
+                return true;
+            }
+            continue;
+        };
+        if word == "--" && name != "find" {
+            break;
+        }
+        let option = word.split('=').next().unwrap_or_default();
+        let short = option
+            .strip_prefix('-')
+            .filter(|v| !v.starts_with('-'))
+            .unwrap_or_default();
+        if match name {
+            "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => {
+                short.contains('c') || option == "--command"
+            }
+            "node" | "nodejs" | "bun" | "ruby" | "perl" => {
+                short.starts_with(['e', 'E', 'p'])
+                    || matches!(option, "--eval" | "--print" | "--require" | "--import")
+            }
+            "rg" => option == "--pre",
+            "find" => matches!(option, "-exec" | "-execdir" | "-ok" | "-okdir"),
+            "git" => {
+                matches!(
+                    option,
+                    "--exec-path" | "--upload-pack" | "--receive-pack" | "--ext-diff"
+                ) || word.starts_with("alias.")
+                    || word.starts_with("core.sshCommand=")
+            }
+            _ if name.starts_with("python") || name.starts_with("pypy") => short.contains('c'),
+            _ => false,
+        } {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_posix(command: &str) -> Option<(Vec<LosslessString>, Vec<LosslessString>)> {
@@ -533,21 +695,14 @@ fn parse_segment(segment: &str) -> Option<(&str, &str)> {
     }
     let cmd_idx = unwrap_command(&tokens)?;
     let cmd = tokens.get(cmd_idx)?;
-    if !cmd.plain
-        || cmd.raw.is_empty()
-        || cmd.has_expansion
-        || cmd.has_unquoted_glob
-        || cmd.assignment_prefix
-        || is_reserved_word(cmd.raw)
+    let name = cmd.executable()?;
+    if tokens[..cmd_idx].iter().any(changes_execution) || runs_program(name, &tokens[cmd_idx + 1..])
     {
-        return None;
-    }
-    if tokens.get(cmd_idx + 1).is_some() && segment.as_bytes().get(cmd.end) != Some(&b' ') {
         return None;
     }
     let inner = segment[cmd.start..].trim();
     if inner.is_empty() {
         return None;
     }
-    Some((inner, cmd.raw))
+    Some((inner, name))
 }

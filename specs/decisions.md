@@ -30,6 +30,8 @@ The implemented generative adapter admits native `openai-responses`, `openai-res
 
 ## Scope and defaults
 
+A human `always` reply grants only the reviewed scope, independently for permissions and [guardrails](./session-guardrails.md#human-review). Matching literal shell commands may reuse it with other arguments in the same root family and compatible execution mode. A decision helper cannot create an `always` grant.
+
 Audit answer names, string choices, and invocation keys use `sha256:` followed by the first 16 hexadecimal digest characters. Boolean choices retain their typed value. Audit records contain no raw caller-controlled identifiers.
 
 Match-verification evidence separates the classifier's executable segment and resolved targets from the original resource text. Its instructions exclude comments, embedded statements, quoted/printed text, and names as grounds for dismissal. Unit tests verify this framing and evidence shape; they do not prove model resistance to adversarial instructions.

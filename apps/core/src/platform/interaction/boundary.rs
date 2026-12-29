@@ -1,4 +1,4 @@
-use super::{Authority, Error, text};
+use super::{Authority, Control, Error, Operation, text, validation};
 use crate::platform::computer::boundary::{Context, Held, Permission, Policy, Review};
 use serde_json::{Value, json};
 use std::sync::{Arc, LazyLock};
@@ -45,14 +45,22 @@ pub async fn execute(
             .map(|u| format!("{}{}", u.origin().ascii_serialization(), u.path()))
             .unwrap_or_else(|| text(selection, "platform").to_owned());
         let metadata = json!({"operation":"request","operationDigest":digest(selection)});
-        permission(
-            policy,
-            context,
-            "interaction",
-            vec![resource.clone()],
-            metadata.clone(),
-        )
-        .await?;
+        let mut resources = vec![resource.clone()];
+        if let Some(bundle) = selection["bundleID"].as_str() {
+            resources.push(bundle.to_owned());
+        }
+        permission(policy, context, "interaction", resources, metadata.clone()).await?;
+        if let Some(bundle) = selection["bundleID"].as_str() {
+            permission(
+                policy,
+                context,
+                "computer",
+                vec![bundle.to_owned()],
+                metadata,
+            )
+            .await?;
+            return request_window(authority, session, selection).await;
+        }
         let _held = if url.is_some() {
             Some(Held(
                 policy
@@ -209,15 +217,10 @@ pub async fn execute(
                 )
                 .await}));
         }
-        "confirm" if !macos => {
-            permission(
-                policy,
-                context,
-                "browser_irreversible",
-                resources.clone(),
-                metadata.clone(),
-            )
-            .await?;
+        "confirm" => {
+            if !macos {
+                permission(policy, context, "browser_irreversible", resources, metadata).await?;
+            }
             return authority
                 .confirm_by_permission(
                     session,
@@ -228,24 +231,6 @@ pub async fn execute(
                 .map(|refused| {
                     refused.map_or_else(
                         || json!({"type":"confirmed"}),
-                        |result| json!({"type":"result","result":result}),
-                    )
-                })
-                .map_err(|_| {
-                    "Interaction confirmation is unavailable for this action and revision".into()
-                });
-        }
-        "confirm" => {
-            return authority
-                .confirmation(
-                    session,
-                    generation,
-                    input["revision"].as_u64().ok_or("Invalid revision")?,
-                    input["action"].clone(),
-                )
-                .map(|refused| {
-                    refused.map_or_else(
-                        || json!({"type":"confirmation_pending"}),
                         |result| json!({"type":"result","result":result}),
                     )
                 })
@@ -294,6 +279,75 @@ pub async fn execute(
         json!({"type":"result","result":authority.propose(session,generation,revision,&call_id,input["action"].clone(),input["intent"].as_u64(),input.get("expect").cloned()).await}),
     )
 }
+async fn request_window(
+    authority: &Arc<Authority>,
+    session: &str,
+    selection: &Value,
+) -> Result<Value, String> {
+    let driver = authority
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drivers
+        .get("macos")
+        .cloned();
+    let Some(driver) = driver else {
+        return Ok(json!({"type":"status","status":{"state":"unavailable"}}));
+    };
+    let discovery = json!({"purpose":"windows","selection":selection});
+    let result = crate::exec::timeout(
+        authority.options.timeout,
+        driver.call(Operation::Inventory, discovery, super::signal()),
+    )
+    .await
+    .map_err(|_| "Mac window discovery timed out")?
+    .map_err(|e| e.to_string())?;
+    if !authority.usable(session) {
+        return Err("Interaction is unavailable for this Session".into());
+    }
+    let mut windows = result
+        .as_array()
+        .filter(|rows| rows.len() <= 64)
+        .ok_or("Invalid Mac window inventory")?
+        .iter()
+        .filter(|window| {
+            window["bundleID"] == selection["bundleID"]
+                && validation::allows_target("macos", window)
+        })
+        .collect::<Vec<_>>();
+    windows.sort_by_key(|w| text(w, "id"));
+    if windows
+        .windows(2)
+        .any(|pair| pair[0]["id"] == pair[1]["id"])
+    {
+        return Err("Duplicate Mac window identity".into());
+    }
+    let target = match (selection.get("targetID"), windows.as_slice()) {
+        (Some(id), _) => windows
+            .iter()
+            .copied()
+            .find(|w| w["id"] == *id)
+            .ok_or("The requested Mac window is not available")?,
+        (None, [window]) => *window,
+        (None, _) => {
+            let choices = windows
+                .iter()
+                .map(|w| json!({"targetID":w["id"],"label":w["label"]}))
+                .collect::<Vec<_>>();
+            return Ok(json!({"type":"windows","windows":choices}));
+        }
+    };
+    let status = authority
+        .open(
+            session,
+            json!({"platform":"macos"}),
+            Control::Background,
+            Some(target),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"type":"status","status":status}))
+}
+
 async fn permission(
     policy: &dyn Policy,
     context: &Context,

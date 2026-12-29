@@ -20,10 +20,9 @@ sources:
   resource: repo:///docs/architecture.md
 generated:
   by: agent:ycoding
-  at: '2026-12-26T13:33:12Z'
+  at: '2026-12-29T17:49:45+07:00'
 verified: []
 ---
-
 
 ## Independence from Permissions
 
@@ -39,7 +38,7 @@ Guardrails Auto approves every guardrail `ask` review from a readable rule (defa
 
 ## Mediation at the Tool Boundary
 
-A YCoding file-editing tool calls `LeafPolicy::reserve` for `file_mutation` before it writes, and the guardrail service classifies the action for the root Session family.[^arch-doc] A live YCoding guardrail review emits the event `guardrail.asked`, a client answers with `session.guardrail.request.reply`, and the service emits `guardrail.replied`.[^arch-doc] With Defer on, an unresolved request stays in Review without prompting. The action remains blocked, but independent work can continue.[^guardrail-ops] YCoding records `session.guardrail.decided.1` (with optional `decidedBy` and tool-call `source` when present, including deferred review-box settlements) when a guardrail request is settled automatically, by closing it, or by reconsideration, and `session.guardrail.approved.1` for a root-family guardrail `always` approval tagged with the execution mode at grant time.[^arch-doc][^spec-v2] Grants created in Sandboxed mode apply only while Sandboxed; grants created in Full Access apply in both modes.[^spec-v2]
+A YCoding file-editing tool calls `LeafPolicy::reserve` for `file_mutation` before it writes, and the guardrail service classifies the action for the root Session family.[^arch-doc] A live YCoding guardrail review emits the event `guardrail.asked`, a client answers with `session.guardrail.request.reply`, and the service emits `guardrail.replied`.[^arch-doc] With Defer on, an unresolved request stays in Review without prompting. The action remains blocked, but independent work can continue.[^guardrail-ops] YCoding records `session.guardrail.decided.1` (with optional `decidedBy` and tool-call `source` when present, including deferred review-box settlements) when a guardrail request is settled automatically, by closing it, or by reconsideration, and `session.guardrail.approved.2` for a root-family guardrail `always` approval tagged with the execution mode and, for shell reviews, a command scope. Version 1 replays rule IDs. Live shell approvals can settle pending flag variants after rule checks on the original line, unwrapped segments and literal command spelling.[^arch-doc][^spec-v2] Grants created in Sandboxed mode apply only while Sandboxed; grants created in Full Access apply in both modes.[^spec-v2]
 
 At the 500 ms checkpoint, a still-pending review can raise a root-owned **Guardrail approval needed** alert. The terminal defaults to Status only; Include text can add the matching Session title. Event and channel settings still apply. Resolution before the checkpoint suppresses the alert.[^guardrail-ops][^spec-v2]
 

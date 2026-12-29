@@ -70,6 +70,7 @@ pub const FEED_TYPES: &[&str] = &[
     "session.guardrail.escalated.1",
     "session.guardrail.decided.1",
     "session.guardrail.approved.1",
+    "session.guardrail.approved.2",
     "session.guardrail.dismissed.1",
     "permission.asked",
     "permission.replied",
@@ -3165,7 +3166,7 @@ fn map_item(
             reason = text(get(&data, "reply")).map(str::to_owned);
             ("session.guardrail.changed", "resolved".to_owned())
         }
-        "session.guardrail.approved" => {
+        "session.guardrail.approved" | "session.guardrail.approved.2" => {
             request_id = text(get(&data, "requestID")).map(str::to_owned);
             reason = Some("approved".to_owned());
             ("session.guardrail.changed", "resolved".to_owned())

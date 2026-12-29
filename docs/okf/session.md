@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-29T07:46:15+07:00'
+  at: '2026-12-29T17:50:01+07:00'
 verified: []
 ---
 
@@ -72,6 +72,8 @@ Accidental tool transcripts do not become live or saved answers. Requested liter
 YCoding checks each proposed final answer by rule: a request for JSON only needs one valid JSON value, and a claim that all checks passed needs fresh local shell results for each named check after the latest edit; a printed, skipped or unrelated command cannot clear a failing named check. A requested local file needs current read authority and a regular file at the exact path, not an old write or a symlink. A generic test claim needs a real test receipt, not a build. Specific pass counts need complete test summaries from the latest runs. A successful build does not prove a commit, merge, push, deployment or release. A release lookup must match the tag and show that the release is not a draft. It cannot establish who published it. Correcting the report cannot repeat the action. A file the runner cannot inspect is unverified, not missing. A new user steer supersedes the old draft. A fault gets one more Step, with tools only for permitted missing work; the original draft stays in history without settling as a final answer. A second invalid JSON answer, unsupported test or delivery claim, or false file claim fails instead of retrying again. After a failed tool call, the next request names the likely cause and what to check: unknown effects, repeated calls, missing prerequisites, the environment or a failed assertion.[^runtime-doc]
 
 ## Autonomy
+
+A YCoding request for a named Mac window can return `pending` before attachment. On `session.interaction.changed`, a client checks the requesting Session ID and grant generation and waits for `active` before observation. A one-use confirmation still binds an irreversible action to its exact revision.[^runtime-doc]
 
 YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `answers`, each `manual`, `approve_for_me` or `auto`, plus root-family `execution` (`sandboxed` default or `full_access`), `defer` and an optional Goal.[^arch-doc] Permissions Auto settles every `ask` request once while preserving Project coordinator denies, configured denies, permission-ceiling denies and native spending.[^runtime-doc][^spec-v2] Guardrails Auto approves every `ask` review regardless of defer while `deny` rules block, and Answers Auto uses a hidden tool-less typed decision route for eligible ordinary questions after valid defaults and unique recommendations, using the asking Session’s model, profile and variant unless `agents.auto.model` overrides them. Unavailable or uncertain results remain unanswered, and settlement rechecks the request and authority.[^arch-doc] Forms with external acknowledgment fields require an explicit reply and are not evaluated by answer helpers.[^runtime-doc] Advisory `decision` judgments in YCoding never count as approval, a user answer or proof of completion.[^agents]
 

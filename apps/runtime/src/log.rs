@@ -1095,6 +1095,7 @@ pub fn excluded(type_: &str) -> bool {
         "session.profile.bound.1"
             | "session.tool.progress.1"
             | "session.guardrail.approved.1"
+            | "session.guardrail.approved.2"
             | "session.permission.approved.1"
             | "session.input.edited.1"
             | "session.question.settled.1"

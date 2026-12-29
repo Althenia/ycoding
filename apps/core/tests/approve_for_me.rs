@@ -1108,6 +1108,11 @@ async fn guardrail_approve_for_me_allows_once_without_always_and_blocks_deny() {
             .durable_events(&session, "session.guardrail.approved.1")
             .is_empty()
     );
+    assert!(
+        harness
+            .durable_events(&session, "session.guardrail.approved.2")
+            .is_empty()
+    );
     let decided = harness.durable_events(&session, "session.guardrail.decided.1");
     assert_eq!(decided.len(), 2);
     for event in &decided {

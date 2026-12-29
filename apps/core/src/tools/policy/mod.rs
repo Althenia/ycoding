@@ -146,10 +146,17 @@ pub fn decision(
     configured: &[permission::Rule],
     remembered: &[permission::Rule],
 ) -> Effect {
-    if resources
-        .iter()
-        .any(|resource| evaluate(action, resource, configured).effect.0.as_str() == Some("deny"))
-    {
+    let denied = |resource: &LosslessString| {
+        evaluate(action, resource, configured).effect.0.as_str() == Some("deny")
+    };
+    if resources.iter().any(|resource| {
+        denied(resource)
+            || (matches!(action.as_str(), Some("shell" | "sandbox_escalation"))
+                && resource
+                    .as_str()
+                    .and_then(shell_prefix::canonical_segment)
+                    .is_some_and(|word| denied(&word.into())))
+    }) {
         return Effect::Deny;
     }
     let rules = [configured, remembered].concat();

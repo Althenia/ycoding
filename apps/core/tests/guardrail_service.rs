@@ -46,7 +46,7 @@ fn input(session: &SessionId, command: &str) -> Input {
 fn approved_events(fixture: &Fixture, session: &SessionId) -> Vec<JsonValue> {
     let prefix = ycoding_store::tuple_key(&[
         ycoding_store::KeyPart::String(session.as_lossless()),
-        ycoding_store::KeyPart::String(&"session.guardrail.approved.1".into()),
+        ycoding_store::KeyPart::String(&"session.guardrail.approved.2".into()),
     ]);
     fixture
         .store
@@ -263,7 +263,7 @@ async fn always_approves_the_reviewed_rule_ids_for_the_root_family_across_restar
     assert_eq!(approved.len(), 1);
     assert_eq!(
         ycoding_schema::stringify_json(&approved[0]),
-        r#"{"sessionID":"ses_root","ruleIDs":["test.other"],"execution":"sandboxed"}"#
+        r#"{"sessionID":"ses_root","ruleIDs":["test.other"],"execution":"sandboxed","commandScope":"99cab55e1d91a9b4f883bc5d1d129fafc9ed08b9db34c72f3b27373e8ac8d165"}"#
     );
     assert!(approved_events(&fixture, &child).is_empty());
 
@@ -300,6 +300,229 @@ async fn always_approves_the_reviewed_rule_ids_for_the_root_family_across_restar
         restarted.assert(input(&child, "touch /other/d")),
         Err(Error::Blocked(_))
     ));
+}
+
+#[compio::test]
+async fn shell_always_settles_pending_flag_variants_only_in_the_approved_family_and_rule() {
+    let fixture = Fixture::default();
+    let root = fixture.session("ses_all", None, 0, false, None);
+    let child = fixture.session("ses_child", Some("ses_all"), 0, false, None);
+    let other = fixture.session("ses_other", None, 0, false, None);
+    let config = Settings {
+        custom: Arc::new(|| {
+            vec![CustomLayer {
+                rules: vec![
+                    rule("protected", "deny", "rg --blocked *"),
+                    rule("different", "ask", "rg --upload *"),
+                    rule("common", "ask", "*"),
+                ],
+                invalid_files: vec![],
+            }]
+        }),
+        limits: Limits {
+            shells: 1,
+            ..Limits::default()
+        },
+        ..settings()
+    };
+    let service = Guardrails::new(fixture.authority(), config.clone(), fixture.publisher());
+    let first = service.assert(input(&child, "rg pattern one")).unwrap();
+    let second = service
+        .assert(input(&root, "rg --hidden another two"))
+        .unwrap();
+    let independent = service.assert(input(&other, "rg --files")).unwrap();
+    let extra = service.assert(input(&child, "rg --upload data")).unwrap();
+    let changed = service.assert(input(&root, "cat two")).unwrap();
+    assert_eq!(service.for_session(&root).unwrap().len(), 4);
+    service
+        .reply(&child, &first.request.unwrap().id, guardrail::Reply::Always)
+        .unwrap();
+    let slot = first.wait.unwrap().await.unwrap().unwrap();
+    assert_eq!(service.for_session(&root).unwrap().len(), 2);
+    assert_eq!(service.for_session(&other).unwrap().len(), 1);
+    let mut waiting = second.wait.unwrap();
+    assert!(pending(&mut waiting).await);
+    slot.release();
+    waiting.await.unwrap().unwrap().release();
+    for item in [independent, extra, changed] {
+        let request = item.request.unwrap();
+        service
+            .reply(&request.session_id, &request.id, guardrail::Reply::Reject)
+            .unwrap();
+        assert!(matches!(
+            item.wait.unwrap().await.unwrap(),
+            Err(Error::Declined)
+        ));
+    }
+    assert_eq!(approved_events(&fixture, &root).len(), 1);
+    service.shutdown();
+    let restarted = Guardrails::new(fixture.authority(), config, fixture.publisher());
+    for (command, expected) in [
+        ("rg -ni next dir", Effect::Allow),
+        ("env LANG=C rg --files", Effect::Allow),
+        ("rg --blocked here", Effect::Deny),
+        ("rg --upload file", Effect::Ask),
+        ("cat two", Effect::Ask),
+        ("rg a && cat b", Effect::Ask),
+        ("rg --pre other two", Effect::Ask),
+    ] {
+        assert_eq!(
+            restarted.evaluate(&input(&child, command)).unwrap().effect,
+            expected,
+            "{command}"
+        );
+    }
+}
+
+#[compio::test]
+async fn shell_scope_rechecks_each_wrapped_and_quoted_command_before_reuse() {
+    let fixture = Fixture::default();
+    let root = fixture.session("ses_recheck", None, 0, false, None);
+    let service = Guardrails::new(
+        fixture.authority(),
+        Settings {
+            custom: Arc::new(|| {
+                vec![CustomLayer {
+                    rules: vec![
+                        rule("blocked", "deny", "rg --blocked *"),
+                        rule("restricted", "ask", "rg --upload *"),
+                        rule("common", "ask", "*"),
+                    ],
+                    invalid_files: vec![],
+                }]
+            }),
+            ..settings()
+        },
+        fixture.publisher(),
+    );
+    let first = service.assert(input(&root, "rg --files")).unwrap();
+    service
+        .reply(&root, &first.request.unwrap().id, guardrail::Reply::Always)
+        .unwrap();
+    first.wait.unwrap().await.unwrap().unwrap().release();
+    let decisions = [
+        "env LANG=C rg --files",
+        "'rg' --upload here",
+        "env LANG=C rg --blocked here",
+        "rg foo && rg --blocked here",
+        "timeout 3 'rg' --upload here",
+        "rg foo | rg --files",
+    ]
+    .map(|command| service.evaluate(&input(&root, command)).unwrap().effect);
+    assert_eq!(
+        decisions,
+        [
+            Effect::Allow,
+            Effect::Ask,
+            Effect::Deny,
+            Effect::Deny,
+            Effect::Ask,
+            Effect::Allow,
+        ]
+    );
+}
+
+#[compio::test]
+async fn always_does_not_cover_pending_commands_reclassified_under_a_new_rule() {
+    let fixture = Fixture::default();
+    let root = fixture.session("ses_changed", None, 0, false, None);
+    let rules = Arc::new(Mutex::new(vec![rule("common", "ask", "rg *")]));
+    let current = rules.clone();
+    let service = Guardrails::new(
+        fixture.authority(),
+        Settings {
+            custom: Arc::new(move || {
+                vec![CustomLayer {
+                    rules: current.lock().unwrap().clone(),
+                    invalid_files: vec![],
+                }]
+            }),
+            ..settings()
+        },
+        fixture.publisher(),
+    );
+    let first = service.assert(input(&root, "rg pattern one")).unwrap();
+    let changed = service.assert(input(&root, "rg --hidden two")).unwrap();
+    let denied = service.assert(input(&root, "rg --blocked three")).unwrap();
+    let covered = service.assert(input(&root, "rg --files")).unwrap();
+    *rules.lock().unwrap() = vec![
+        rule("private", "ask", "rg --hidden *"),
+        rule("refused", "deny", "rg --blocked *"),
+        rule("common", "ask", "rg *"),
+    ];
+    service
+        .reply(&root, &first.request.unwrap().id, guardrail::Reply::Always)
+        .unwrap();
+    first.wait.unwrap().await.unwrap().unwrap().release();
+    assert_eq!(service.for_session(&root).unwrap().len(), 2);
+    covered.wait.unwrap().await.unwrap().unwrap().release();
+    assert_eq!(service.for_session(&root).unwrap().len(), 2);
+    assert_eq!(
+        service
+            .evaluate(&input(&root, "rg --hidden other"))
+            .unwrap()
+            .effect,
+        Effect::Ask
+    );
+    assert_eq!(
+        service
+            .evaluate(&input(&root, "rg --blocked other"))
+            .unwrap()
+            .effect,
+        Effect::Deny
+    );
+    assert!(matches!(
+        service.reply(&root, &changed.request.unwrap().id, guardrail::Reply::Once),
+        Err(Error::Declined)
+    ));
+    assert!(matches!(
+        changed.wait.unwrap().await.unwrap(),
+        Err(Error::Declined)
+    ));
+    assert!(matches!(
+        service.reply(&root, &denied.request.unwrap().id, guardrail::Reply::Always),
+        Err(Error::Blocked(_))
+    ));
+    assert!(matches!(
+        denied.wait.unwrap().await.unwrap(),
+        Err(Error::Blocked(_))
+    ));
+    assert_eq!(approved_events(&fixture, &root).len(), 1);
+}
+
+#[compio::test]
+async fn a_deny_added_while_waiting_beats_an_always_reply() {
+    let fixture = Fixture::default();
+    let root = fixture.session("ses_changed", None, 0, false, None);
+    let decision = Arc::new(Mutex::new("ask"));
+    let selected = decision.clone();
+    let service = Guardrails::new(
+        fixture.authority(),
+        Settings {
+            custom: Arc::new(move || {
+                vec![CustomLayer {
+                    rules: vec![rule("common", *selected.lock().unwrap(), "rg *")],
+                    invalid_files: vec![],
+                }]
+            }),
+            ..settings()
+        },
+        fixture.publisher(),
+    );
+    let admission = service.assert(input(&root, "rg -n file")).unwrap();
+    *decision.lock().unwrap() = "deny";
+    let reply = service.reply(
+        &root,
+        &admission.request.unwrap().id,
+        guardrail::Reply::Always,
+    );
+    assert!(matches!(reply, Err(Error::Blocked(_))));
+    assert!(matches!(
+        admission.wait.unwrap().await.unwrap(),
+        Err(Error::Blocked(_))
+    ));
+    assert!(approved_events(&fixture, &root).is_empty());
+    assert!(service.for_session(&root).unwrap().is_empty());
 }
 
 #[compio::test]

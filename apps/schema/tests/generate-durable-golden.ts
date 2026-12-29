@@ -8,6 +8,7 @@ export function durableManifestGolden() {
   return legacyDurable.flatMap((key) => {
     if (key === "session.revert.committed.1") return [key, "session.message.rated.1", "session.scenario.saved.1"]
     if (key === predecessor) return [key, current]
+    if (key === "session.guardrail.approved.1") return [key, "session.guardrail.approved.2"]
     if (key === "session.question.settled.1") return ["session.input.edited.1", key]
     return [key]
   })

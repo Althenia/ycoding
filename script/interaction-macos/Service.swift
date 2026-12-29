@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import LocalAuthentication
+import Security
 
 private let frameLimit = 1_048_576
 
@@ -52,12 +53,28 @@ private enum Consent: String, Encodable {
 }
 
 protocol OwnerAuthentication: AnyObject {
+    @MainActor var runtime: Bool { get }
     @MainActor func confirm(_ reason: String) async throws
     @MainActor func cancel()
 }
 
 final class DeviceOwnerAuthentication: OwnerAuthentication {
     private var context: LAContext?
+
+    @MainActor lazy var runtime: Bool = {
+        var token = audit_token_t()
+        var size = socklen_t(MemoryLayout.size(ofValue: token))
+        guard getsockopt(STDIN_FILENO, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,
+              size == MemoryLayout.size(ofValue: token) else { return false }
+        let data = withUnsafeBytes(of: &token) { Data($0) }
+        let attributes = [kSecGuestAttributeAudit as String: data] as CFDictionary
+        let rule = #"identifier "app.ycoding.runtime" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363""# as CFString
+        var code: SecCode?
+        var requirement: SecRequirement?
+        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(rule, [], &requirement) == errSecSuccess, let requirement else { return false }
+        return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+    }()
 
     @MainActor func confirm(_ reason: String) async throws {
         let auth = LAContext()
@@ -156,6 +173,7 @@ private struct Response: Encodable {
     var candidateID: UUID?
     var reason: PauseReason?
     var version: Int?
+    var sessionGrants: Bool?
     var capabilities: HelperCapabilities.Reply?
     var shown: Bool?
     var text: [RecognizedText]?
@@ -360,6 +378,7 @@ final class Service {
                 connection = command.generation
                 let version = gate.version
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", version: version,
+                    sessionGrants: authentication.runtime,
                     capabilities: HelperCapabilities.negotiate(version).flatMap { version >= 4 ? $0 : nil }
                         .map { $0.reply(accessibility: AXIsProcessTrusted(), screenRecording: CGPreflightScreenCaptureAccess()) }))
             case .inventory:
@@ -367,6 +386,7 @@ final class Service {
                 let labels = try await Task.detached { try WindowHost.inventory() }.value
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", targets: labels))
             case .choose:
+                guard authentication.runtime else { throw Refusal.notAuthorized }
                 guard !chooserUsed, !attached, binding == nil else { throw Refusal.invalidRequest }
                 chooserUsed = true
                 choosing = true
@@ -374,6 +394,7 @@ final class Service {
                 let selected = await choose(command.choices)
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", selected: selected))
             case .attach:
+                guard authentication.runtime else { throw Refusal.notAuthorized }
                 guard !attached, binding == nil, let target = command.target, let mode = ControlMode(wire: command.control) else {
                     throw Refusal.invalidRequest
                 }
@@ -705,26 +726,20 @@ final class Service {
     }
 
     private func attach(_ target: InteractionTarget, command: Command, mode: ControlMode) async throws {
-        let description = try WindowHost.consentDescription(target)
+        try WindowHost.verifyTarget(target)
         guard AXIsProcessTrusted() else { throw Refusal.permissionMissing }
         let lease = try fence.begin(target)
-        let app = safeLabel(description.app)
-        let title = safeLabel(description.title)
-        let verb = switch mode {
-        case .background: "observe and control"
-        case .attended: "work with you in"
-        case .showMe: "show you controls in"
-        }
         do {
-            try await authenticate("Allow YCoding to \(verb) \(app), window \(target.windowID): \(title)")
-            try WindowHost.verifyTarget(target)
             let panel = ensurePill()
             panel.bind(mode)
             guard await panel.show() else {
                 panel.unbind(announce: false)
                 throw Refusal.notAuthorized
             }
-            do { try fence.activate(lease, target: target, visible: panel.visible) } catch {
+            do {
+                try WindowHost.verifyTarget(target)
+                try fence.activate(lease, target: target, visible: panel.visible)
+            } catch {
                 panel.unbind(announce: false)
                 throw error
             }
@@ -766,23 +781,18 @@ final class Service {
 
     private func authorize(_ command: Command, lease: UUID, target: InteractionTarget) async throws {
         guard let revision = command.revision, let controlID = command.controlID, let action = command.action else { throw Refusal.invalidRequest }
-        let verb: String
         switch action {
-        case "press", "click": verb = action
-        case "replaceText": verb = "replace the value of"
+        case "press", "click", "replaceText": break
         case "drag":
             guard let percent = command.positionPercent, (0...100).contains(percent) else { throw Refusal.invalidRequest }
-            verb = "drag to \(percent)% on"
         case "key":
             guard let key = command.key, key == "left" || key == "right" else { throw Refusal.invalidRequest }
-            verb = "move the caret \(key) in"
         default: throw Refusal.invalidRequest
         }
         try fence.check(lease, target: target, revision: revision)
         let mode = binding?.mode ?? .background
-        let label = try await Task.detached { try WindowHost.confirm(target, revision: revision, controlID: controlID, action: action, mode: mode) }.value
-        let app = try WindowHost.consentDescription(target).app
-        try await authenticate("Allow YCoding to \(verb) \(safeLabel(label)) in \(safeLabel(app)), window \(target.windowID)")
+        _ = try await Task.detached { try WindowHost.confirm(target, revision: revision, controlID: controlID, action: action, mode: mode) }.value
+        try WindowHost.verifyTarget(target)
         try fence.check(lease, target: target, revision: revision)
         let value = Confirmation(id: UUID(), lease: lease, target: target, revision: revision, action: action,
             controlID: controlID, text: command.text, key: command.key, positionPercent: command.positionPercent,

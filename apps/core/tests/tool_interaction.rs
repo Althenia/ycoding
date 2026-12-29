@@ -59,10 +59,211 @@ fn interaction_advertises_only_background_macos_and_extension_chrome_control() {
     assert!(description.contains("background"));
     assert!(description.contains("Chrome extension"));
     assert!(description.contains("Request confirmation for an exact irreversible action"));
+    assert!(description.contains("bundleID"));
+    assert!(description.contains("targetID"));
+    assert!(!description.contains("native approval"));
+    assert!(!description.contains("the user approves"));
     let schema = stringify_json(&definition.input_schema);
     assert!(schema.contains("Interaction.Request"));
     assert!(schema.contains("macos"));
     assert!(!schema.contains("\"isolated\""));
+}
+
+const APP: &str = "local.synthetic.Example";
+const SECOND: &str = "10000000-0000-4000-8000-000000000008";
+
+struct Mac(std::sync::Mutex<Vec<Value>>, std::sync::Mutex<Vec<Value>>);
+
+impl Driver for Mac {
+    fn platform(&self) -> &'static str {
+        "macos"
+    }
+    fn call(
+        &self,
+        op: Operation,
+        input: Value,
+        _: watch::Receiver<bool>,
+    ) -> Future<'_, Result<Value, Error>> {
+        Box::pin(async move {
+            Ok(match op {
+                Operation::Inventory => json!(self.0.lock().unwrap().clone()),
+                Operation::Attach => {
+                    assert_eq!(input["target"]["id"], TARGET);
+                    json!({"id":LEASE})
+                }
+                Operation::Observe => {
+                    json!({"revision":1,"elements":[{"id":BUTTON,"role":"AXButton","label":"Increment","editable":false,"actions":["click"]}]})
+                }
+                Operation::Perform => {
+                    self.1.lock().unwrap().push(input);
+                    json!({"outcome":"applied"})
+                }
+                Operation::Detach => Value::Null,
+                _ => panic!("unexpected Mac operation: {}", op.as_str()),
+            })
+        })
+    }
+}
+
+#[compio::test]
+async fn named_mac_windows_and_exact_actions_need_no_user_decision_in_any_mode() {
+    for mode in ["manual", "approve_for_me", "auto"] {
+        let fixture = ToolFixture::new();
+        fixture
+            .authority
+            .session_with("ses_tool", None, [mode; 3], false, None);
+        let authority = Authority::new(Options::default());
+        let driver = Arc::new(Mac(Default::default(), Default::default()));
+        let native = authority.register("macos", driver.clone()).unwrap();
+        let tool = Interaction {
+            authority: authority.clone(),
+            paths: fixture.paths(),
+            policy: fixture.policy.clone(),
+        };
+        let invoke = |input: Value| {
+            let context = fixture.context();
+            let tool = &tool;
+            async move {
+                let output = tool
+                    .settle(parse_json(&input.to_string()).unwrap(), context)
+                    .await?;
+                Ok::<Value, ycoding_core::tools::registry::Failure>(
+                    serde_json::from_str(&stringify_json(&output.structured)).unwrap(),
+                )
+            }
+        };
+        let request =
+            json!({"operation":"request","selection":{"platform":"macos","bundleID":APP}});
+        let empty = invoke(request.clone()).await;
+        assert!(
+            empty.is_ok(),
+            "{mode}: bundle-scoped Interaction request rejected"
+        );
+        assert_eq!(empty.unwrap(), json!({"type":"windows","windows":[]}));
+        let window = |id: &str, number: u32| json!({"id":id,"kind":"macos-window","bundleID":APP,"label":format!("Example · Window {number}")});
+        *driver.0.lock().unwrap() = vec![
+            window(SECOND, 47),
+            window(TARGET, 72),
+            json!({"id":BUTTON,"kind":"macos-window","bundleID":"local.unrelated.App","label":"Unrelated"}),
+        ];
+        let many = invoke(request.clone()).await.unwrap();
+        assert_eq!(many["type"], "windows");
+        assert_eq!(many["windows"].as_array().unwrap().len(), 2);
+        assert!(!many.to_string().contains("Unrelated"));
+        assert!(
+            many["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["targetID"] == TARGET && w["label"] == "Example · Window 72")
+        );
+        assert!(native.pending().is_empty());
+        let mut exact = request.clone();
+        exact["selection"]["targetID"] = json!(BUTTON);
+        assert!(invoke(exact.clone()).await.is_err());
+        assert!(native.pending().is_empty());
+        exact["selection"]["targetID"] = json!(TARGET);
+        let pending = invoke(exact.clone()).await.unwrap();
+        let generation = &pending["status"]["generation"];
+        assert_eq!(pending["status"]["state"], "pending");
+        let candidate = native.pending()[0].clone();
+        assert_eq!(candidate["targetID"], TARGET);
+        assert_eq!(candidate["routineAllowed"], true);
+        let targets = native
+            .inventory(candidate["candidateID"].as_str().unwrap())
+            .await;
+        assert_eq!(targets, vec![window(TARGET, 72)]);
+        assert!(!native.approve(json!({"candidateID":candidate["candidateID"],"sessionID":"ses_tool","targetID":SECOND,"authorization":"fixture"})).await);
+        assert!(native.approve(json!({"candidateID":candidate["candidateID"],"sessionID":"ses_tool","targetID":TARGET,"authorization":"fixture"})).await);
+        assert_eq!(
+            invoke(exact.clone()).await.unwrap()["status"]["generation"],
+            *generation
+        );
+        exact["selection"]["targetID"] = json!(SECOND);
+        assert!(invoke(exact).await.is_err());
+        invoke(json!({"operation":"observe","generation":generation}))
+            .await
+            .unwrap();
+        let action =
+            json!({"platform":"macos","type":"click","elementID":BUTTON,"destructive":true});
+        let mut perform =
+            json!({"operation":"perform","generation":generation,"revision":1,"action":action});
+        assert_eq!(
+            invoke(perform.clone()).await.unwrap()["result"]["reason"],
+            "confirmation_required"
+        );
+        let confirmed = invoke(
+            json!({"operation":"confirm","generation":generation,"revision":1,"action":action}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(confirmed, json!({"type":"confirmed"}));
+        assert!(native.pending().is_empty());
+        perform["action"]["type"] = json!("press");
+        assert_eq!(
+            invoke(perform.clone()).await.unwrap()["result"]["reason"],
+            "confirmation_required"
+        );
+        perform["action"] = action;
+        assert_eq!(
+            invoke(perform.clone()).await.unwrap()["result"]["outcome"],
+            "applied"
+        );
+        assert_eq!(invoke(perform).await.unwrap()["result"]["reason"], "stale");
+        assert_eq!(driver.1.lock().unwrap().len(), 1);
+        assert_eq!(driver.1.lock().unwrap()[0]["permission"], "session");
+        assert!(fixture.policy.permissions.list().is_empty());
+        assert!(authority.stop("ses_tool", generation.as_str().unwrap()));
+        authority.shutdown().await.unwrap();
+        fixture.cleanup();
+    }
+}
+
+#[compio::test]
+async fn mac_requests_reject_unscoped_inputs_and_denies_before_inventory() {
+    use ycoding_core::platform::interaction::boundary::decode_input;
+    for selection in [
+        json!({"platform":"macos"}),
+        json!({"platform":"macos","bundleID":"*"}),
+        json!({"platform":"macos","bundleID":APP,"targetID":"not-an-id"}),
+        json!({"platform":"macos","bundleID":APP,"routineAllowed":true}),
+        json!({"platform":"chrome","bundleID":APP}),
+    ] {
+        assert!(
+            decode_input(&json!({"operation":"request","selection":selection})).is_err(),
+            "{selection}"
+        );
+    }
+    for (action, resource) in [
+        ("interaction", "macos"),
+        ("interaction", APP),
+        ("computer", APP),
+    ] {
+        let fixture = ToolFixture::new();
+        fixture.deny(action, resource);
+        let authority = Authority::new(Options::default());
+        let native = authority
+            .register(
+                "macos",
+                Arc::new(Mac(Default::default(), Default::default())),
+            )
+            .unwrap();
+        let tool = Interaction {
+            authority: authority.clone(),
+            paths: fixture.paths(),
+            policy: fixture.policy.clone(),
+        };
+        let request =
+            json!({"operation":"request","selection":{"platform":"macos","bundleID":APP}});
+        assert!(
+            tool.settle(parse_json(&request.to_string()).unwrap(), fixture.context())
+                .await
+                .is_err()
+        );
+        assert!(native.pending().is_empty());
+        authority.shutdown().await.unwrap();
+        fixture.cleanup();
+    }
 }
 
 #[test]

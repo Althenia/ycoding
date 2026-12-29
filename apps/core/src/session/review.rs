@@ -875,7 +875,7 @@ impl Service {
                 created: now,
             })
         };
-        let approved_rules = approved_rules(&target.item, &target.decision);
+        let guardrail_grant = guardrail_grant(&target.item, &target.decision);
         let saved = saved_resources(&target.item, &target.decision);
         let rejection = (!recorded)
             .then(|| rejected(&target.item, &target.decision, now))
@@ -950,16 +950,17 @@ impl Service {
                             super::autonomy::State::read(row.autonomy.as_ref()).execution_mode()
                         })
                         .unwrap_or_default();
-                    if !approved_rules.is_empty() {
+                    if let Some((approved_rules, command_scope)) = guardrail_grant {
                         review_fold::append(
                             tx,
                             &target.root,
-                            "session.guardrail.approved.1",
+                            "session.guardrail.approved.2",
                             now,
                             ObjectEncoder::new()
                                 .field("sessionID", &target.root)
                                 .field("ruleIDs", &approved_rules)
                                 .field("execution", execution.as_str())
+                                .optional("commandScope", &command_scope)
                                 .finish(),
                         )?;
                     }
@@ -1576,15 +1577,24 @@ fn dismissal(item: &Folded) -> String {
     )
 }
 
-fn approved_rules(item: &Folded, decision: &Decision) -> Vec<LosslessString> {
+fn guardrail_grant(
+    item: &Folded,
+    decision: &Decision,
+) -> Option<(Vec<LosslessString>, Option<LosslessString>)> {
     match (decision, &item.deferral.payload) {
         (
             Decision::Guardrail {
                 reply: guardrail::Reply::Always,
             },
             Payload::Guardrail(payload),
-        ) => payload.rule_ids.clone(),
-        _ => Vec::new(),
+        ) if !payload.rule_ids.is_empty() => Some((
+            payload.rule_ids.clone(),
+            crate::tools::policy::shell_prefix::command_scope(
+                payload.action.as_str()?,
+                &payload.resources,
+            ),
+        )),
+        _ => None,
     }
 }
 

@@ -99,6 +99,7 @@ pub const DURABLE: &[&str] = &[
     "session.input.edited.1",
     "session.question.settled.1",
     "session.guardrail.approved.1",
+    "session.guardrail.approved.2",
     "session.permission.approved.1",
     "coordination.group.created.2",
     "coordination.group.changed.1",

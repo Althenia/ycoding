@@ -173,6 +173,7 @@ async fn manual_waits_for_a_human_and_auto_approves_every_ask_from_readable_rule
                 ));
                 assert_eq!(harness.reviews.list(&root).unwrap().len(), 1);
                 assert!(durable(&harness, &root, "session.guardrail.approved.1").is_empty());
+                assert!(durable(&harness, &root, "session.guardrail.approved.2").is_empty());
                 continue;
             } else {
                 assert_eq!(admission.effect, Effect::Ask);
@@ -186,6 +187,7 @@ async fn manual_waits_for_a_human_and_auto_approves_every_ask_from_readable_rule
             assert!(harness.reviews.list(&root).unwrap().is_empty());
             assert!(durable(&harness, &root, "session.guardrail.escalated.1").is_empty());
             assert!(durable(&harness, &root, "session.guardrail.approved.1").is_empty());
+            assert!(durable(&harness, &root, "session.guardrail.approved.2").is_empty());
         }
     }
 }
@@ -276,7 +278,8 @@ async fn always_from_the_review_box_approves_the_rule_ids_for_the_whole_family()
         })
         .await
         .unwrap();
-    let approved = durable(&harness, &root, "session.guardrail.approved.1");
+    assert!(durable(&harness, &root, "session.guardrail.approved.1").is_empty());
+    let approved = durable(&harness, &root, "session.guardrail.approved.2");
     assert_eq!(approved.len(), 1);
     assert_eq!(
         field(&approved[0], "ruleIDs"),
@@ -288,7 +291,15 @@ async fn always_from_the_review_box_approves_the_rule_ids_for_the_whole_family()
             .unwrap();
         assert_eq!(admitted.effect, Effect::Allow);
         admitted.reservation.unwrap().release();
+        assert_eq!(
+            service
+                .evaluate(&input(session, "other && touch /outside/other"))
+                .unwrap()
+                .effect,
+            Effect::Ask
+        );
     }
+    assert!(!stringify_json(&approved[0]).contains("synthetic-secret"));
 }
 
 #[compio::test]
@@ -348,6 +359,7 @@ async fn auto_reconciles_a_pending_child_once_without_crossing_session_ownership
     assert!(service.for_session(&root).unwrap().is_empty());
     assert!(durable(&harness, &root, "session.guardrail.decided.1").is_empty());
     assert!(durable(&harness, &root, "session.guardrail.approved.1").is_empty());
+    assert!(durable(&harness, &root, "session.guardrail.approved.2").is_empty());
 }
 
 #[compio::test]
@@ -518,5 +530,6 @@ async fn auto_withdraws_deferred_guardrails_even_while_defer_stays_on_without_re
     ));
     assert!(service.for_session(&root).unwrap().is_empty());
     assert!(durable(&harness, &root, "session.guardrail.approved.1").is_empty());
+    assert!(durable(&harness, &root, "session.guardrail.approved.2").is_empty());
     assert!(durable(&harness, &root, "session.review.consumed.1").is_empty());
 }

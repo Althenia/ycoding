@@ -955,7 +955,7 @@ impl Permissions {
         }
     }
 
-    fn remembered_rules(&self, authority: &SessionAuthority) -> Result<permission::Ruleset, Error> {
+    fn family_grants(&self, authority: &SessionAuthority) -> Result<permission::Ruleset, Error> {
         if authority.unknown_rules {
             return Ok(self
                 .0
@@ -967,12 +967,45 @@ impl Permissions {
                 .map(|(_, rule)| rule.clone())
                 .collect());
         }
-        let mut rules = self.0.saved.rules(&self.0.project)?;
-        rules.extend(self.family_rules(
+        self.family_rules(
             &authority.root_session_id,
             authority.root_autonomy.execution,
-        )?);
-        Ok(rules)
+        )
+    }
+
+    fn remembered_decision(
+        &self,
+        authority: &SessionAuthority,
+        action: &LosslessString,
+        resources: &[LosslessString],
+    ) -> Result<Effect, Error> {
+        let mut saved = if authority.unknown_rules {
+            vec![]
+        } else {
+            self.0.saved.rules(&self.0.project)?
+        };
+        let family = self.family_grants(authority)?;
+        if !matches!(action.as_str(), Some("shell" | "sandbox_escalation")) {
+            saved.extend(family);
+            return Ok(decision(action, resources, &authority.configured, &saved));
+        }
+        let grants = family
+            .iter()
+            .filter(|rule| &rule.action == action)
+            .map(|rule| &rule.resource)
+            .collect::<BTreeSet<_>>();
+        let uncovered = resources
+            .iter()
+            .filter(|resource| {
+                !grants.contains(*resource)
+                    && !resource.as_str().is_some_and(|line| {
+                        let (_, keys) = super::shell_targets(line);
+                        !keys.is_empty() && keys.iter().all(|key| grants.contains(key))
+                    })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(decision(action, &uncovered, &authority.configured, &saved))
     }
 
     fn approve_family(
@@ -1058,12 +1091,7 @@ impl Permissions {
         {
             return Ok(Effect::Deny);
         }
-        Ok(decision(
-            action,
-            std::slice::from_ref(resource),
-            &authority.configured,
-            &self.remembered_rules(&authority)?,
-        ))
+        self.remembered_decision(&authority, action, std::slice::from_ref(resource))
     }
 
     pub fn ask(
@@ -1102,12 +1130,7 @@ impl Permissions {
         {
             return Ok(Effect::Deny);
         }
-        Ok(decision(
-            &request.action,
-            &request.resources,
-            &authority.configured,
-            &self.remembered_rules(authority)?,
-        ))
+        self.remembered_decision(authority, &request.action, &request.resources)
     }
 
     /// `blocking` settles store writes with `Receipt::wait` for the synchronous
@@ -1762,14 +1785,33 @@ impl Permissions {
             self.recheck_request(&item.request, item.agent.as_ref())
         };
         let _ = item.sender.send(result);
+        let approved = &item.request;
         let ids = pending
             .iter()
             .filter_map(|(id, item)| {
                 if reject {
                     return (item.request.session_id == session_id).then(|| id.clone());
                 }
-                if !saved_any {
+                if !saved_any
+                    || item.request.root_session_id != approved.root_session_id
+                    || item.request.action != approved.action
+                {
                     return None;
+                }
+                if matches!(
+                    approved.action.as_str(),
+                    Some("shell" | "sandbox_escalation")
+                ) {
+                    let saved = approved.save.as_ref()?;
+                    if !item
+                        .request
+                        .save
+                        .as_ref()?
+                        .iter()
+                        .any(|key| saved.contains(key))
+                    {
+                        return None;
+                    }
                 }
                 let authority = self.configured(&item.request, item.agent.as_ref()).ok()?;
                 (self.rule_effect(&item.request, &authority).ok() == Some(Effect::Allow))

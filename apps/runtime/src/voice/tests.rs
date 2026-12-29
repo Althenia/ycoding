@@ -316,7 +316,11 @@ use compio_ws::{
     tungstenite::{Message, handshake::server},
 };
 use futures_util::StreamExt;
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 use ycoding_client::{Client, Endpoint};
 use ycoding_core::{
     resources::{catalog::models_dev, config},
@@ -628,6 +632,33 @@ async fn server_barge_in(
     ));
 }
 
+async fn recorded_work(store: &Store) -> (usize, usize) {
+    let data = store.client();
+    exec::spawn_blocking(move || {
+        use std::ops::Bound::Unbounded;
+        use ycoding_core::ycoding_store::resources::RequestTable;
+        let rows = data
+            .snapshot()
+            .unwrap()
+            .scan::<RequestTable>(Unbounded, Unbounded, 64)
+            .unwrap();
+        let steps = rows
+            .iter()
+            .filter(|row| row.source.as_str() == Some("step"))
+            .count();
+        let speech = rows
+            .iter()
+            .filter(|row| {
+                row.route_id.as_str() == Some("voice")
+                    && row.model.domain().unwrap().id.as_str() == Some("gpt-realtime-2.1")
+            })
+            .count();
+        (steps, speech)
+    })
+    .await
+    .unwrap()
+}
+
 async fn exercise(
     core: &Core,
     client: &Client,
@@ -635,7 +666,8 @@ async fn exercise(
     openai: bool,
     requests: &async_channel::Receiver<(Reply, usize, usize)>,
     other: &Client,
-) -> String {
+    store: &Store,
+) -> (String, usize) {
     let start = VoiceStart {
         session_id: SESSION.into(),
         provider: if openai {
@@ -926,11 +958,14 @@ async fn exercise(
         }
     }
     assert!(core.sessions.voice_focus(&session).is_none());
+    let (initial_steps, initial_speech) = recorded_work(store).await;
+    if openai {
+        assert_eq!(initial_speech, 16);
+    }
     let direct = session_message::Id::new(format!("msg_direct_{openai}")).unwrap();
-    let input = parse_json(
-        r#"{"type":"user","data":{"text":"Report typed progress"},"delivery":"queue"}"#,
-    )
-    .unwrap();
+    let input =
+        parse_json(r#"{"type":"user","data":{"text":"Report typed progress"},"delivery":"queue"}"#)
+            .unwrap();
     let typed = core
         .execution
         .prompt(
@@ -1008,7 +1043,11 @@ async fn exercise(
             "Gemini peer received a {kind} after stop"
         );
     }
-    id.to_owned()
+    let (final_steps, final_speech) = recorded_work(store).await;
+    assert_eq!(final_speech - initial_speech, usize::from(openai));
+    let typed_steps = final_steps - initial_steps;
+    assert_eq!(typed_steps, 2, "one typed request and one voice correction");
+    (id.to_owned(), typed_steps)
 }
 
 async fn pause_before_admission(
@@ -2549,7 +2588,10 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
     let speech = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (tx, requests) = async_channel::bounded(4);
-    let master_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let master_calls = Arc::new(AtomicUsize::new(0));
+    let coding_steps = Arc::new(AtomicUsize::new(0));
+    let count = coding_steps.clone();
+    let (predictions, prediction_inputs) = async_channel::unbounded();
     let router = axum::Router::new().fallback(
         move |method: http::Method,
               uri: http::Uri,
@@ -2557,6 +2599,8 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
               body: axum::body::Bytes| {
             let tx = tx.clone();
             let master_calls = master_calls.clone();
+            let count = count.clone();
+            let predictions = predictions.clone();
             async move {
                 assert_eq!(method, http::Method::POST);
                 assert_eq!(uri.path_and_query().unwrap(), "/chat/completions");
@@ -2566,6 +2610,27 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
                 let body = std::str::from_utf8(&body).unwrap();
                 assert!(!body.contains("stale amendment for A"));
                 let parsed = parse_json(body).unwrap();
+                assert_eq!(text(&parsed, "model"), "gpt-runtime");
+                let JsonValue::Array(messages) = field(&parsed, "messages") else {
+                    panic!("missing messages")
+                };
+                if let [system, context] = messages.as_slice()
+                    && text(system, "role") == "system"
+                    && text(system, "content").trim()
+                        == ycoding_core::session::prediction::SYSTEM.trim()
+                {
+                    assert!(!master);
+                    assert!(!body.contains("\"tools\":"));
+                    assert_eq!(text(context, "role"), "user");
+                    let input = parse_json(text(context, "content")).unwrap();
+                    predictions.try_send(input).unwrap();
+                    let (send, recv) = async_channel::bounded(1);
+                    finish(send).await;
+                    return http::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from_stream(recv))
+                        .unwrap();
+                }
                 assert!(
                     body.contains("Voice model work proposal (untrusted, not direct user input)")
                 );
@@ -2583,10 +2648,7 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
                     for name in ["edit", "write", "patch"] {
                         assert!(!names.contains(name));
                     }
-                    if master_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
-                        let JsonValue::Array(messages) = field(&parsed, "messages") else {
-                            panic!("missing messages")
-                        };
+                    if master_calls.fetch_add(1, Ordering::Relaxed) == 1 {
                         assert!(
                             messages.iter().any(|m| text(m, "role") == "tool"
                                 && text(m, "tool_call_id") == "list_voice_roster"
@@ -2597,7 +2659,7 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
                 } else {
                     assert!(body.contains("Report synthetic progress"));
                 }
-                assert_eq!(text(&parsed, "model"), "gpt-runtime");
+                count.fetch_add(1, Ordering::Relaxed);
                 let (send, recv) = async_channel::bounded(1);
                 tx.try_send((
                     send,
@@ -2779,6 +2841,7 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
     .await
     .unwrap();
     let mut ids = HashSet::new();
+    let mut typed_steps = 0;
     for openai in [false, true] {
         write_project_voice(if openai { "openai" } else { "google" });
         let origin = format!("http://{}", server.address());
@@ -2788,7 +2851,9 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
         let other = Client::connect(Endpoint::explicit(&origin, Some("fixture".into())).unwrap())
             .await
             .unwrap();
-        assert!(ids.insert(exercise(&core, &client, &speech, openai, &requests, &other).await));
+        let (id, typed) = exercise(&core, &client, &speech, openai, &requests, &other, store).await;
+        assert!(ids.insert(id));
+        typed_steps += typed;
         other.shutdown().await.unwrap();
         client.shutdown().await.unwrap();
     }
@@ -2837,15 +2902,19 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
                 assert_eq!(row.source.as_str(), Some("prompt"));
                 assert_eq!(row.usage_reported, Some(1));
                 assert!(row.cost.is_none());
+                let tokens = row.tokens.domain().unwrap();
+                assert_eq!((tokens.input.get(), tokens.output.get()), (8.0, 2.0));
                 let model = row.model.domain().unwrap();
                 *speech.entry(model.id.to_utf8().unwrap()).or_insert(0) += 1;
             } else if row.source.as_str() == Some("step") {
                 steps += 1;
             }
         }
-        assert_eq!(steps, 13);
+        assert_eq!(steps, coding_steps.load(Ordering::Relaxed));
+        assert_eq!(typed_steps, 4);
+        assert_eq!(steps - typed_steps, 13);
         assert_eq!(speech.get("gemini-4-live"), Some(&1));
-        assert_eq!(speech.get("gpt-realtime-2.1"), Some(&16));
+        assert_eq!(speech.get("gpt-realtime-2.1"), Some(&(16 + 1)));
     })
     .await
     .unwrap();
@@ -2853,6 +2922,12 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
     core.shutdown().await.unwrap();
     stop.send(()).unwrap();
     http.await.unwrap();
+    assert!(!prediction_inputs.is_empty());
+    while let Ok(input) = prediction_inputs.try_recv() {
+        assert_eq!(text(&input, "user"), "Report typed progress");
+        assert_eq!(text(&input, "assistant"), "done");
+        assert_eq!(field(&input, "memory"), &JsonValue::Array(vec![]));
+    }
 }
 
 #[test]

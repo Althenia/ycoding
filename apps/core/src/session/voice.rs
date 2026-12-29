@@ -154,7 +154,8 @@ impl Turn {
             return Err(Error::Refused);
         }
         Ok(Receipt {
-            input_id: session_message::Id::new((*focus.input).clone()).map_err(|_| Error::Invalid)?,
+            input_id: session_message::Id::new((*focus.input).clone())
+                .map_err(|_| Error::Invalid)?,
             admitted_seq: self.admitted_seq,
             state: State::Promoted,
             wake_failed: false,
@@ -457,7 +458,9 @@ impl Service {
     }
 
     pub fn voice_focus(&self, session: &session::Id) -> Option<Focus> {
-        Execution::for_store(self)?.coordinator().voice_focus(session)
+        Execution::for_store(self)?
+            .coordinator()
+            .voice_focus(session)
     }
 
     pub async fn voice_steer(

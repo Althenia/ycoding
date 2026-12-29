@@ -43,7 +43,8 @@ def interaction_inventory(root, helper, target):
                 assert reply["id"] == number and reply["generation"].lower() == generation
                 return reply
 
-            assert call(1, "hello", version=3, ownerPID=os.getpid())["state"] == "ok"
+            hello = call(1, "hello", version=3, ownerPID=os.getpid())
+            assert hello["state"] == "ok" and hello["sessionGrants"] is False
             inventory = call(2, "inventory")
             assert inventory["state"] == "ok"
             matches = [item["target"] for item in inventory["targets"] if all(
@@ -51,6 +52,8 @@ def interaction_inventory(root, helper, target):
             assert len(matches) == 1 and matches[0]["started"]
             denied = call(3, "observe", target=matches[0], lease=str(uuid.uuid4()))
             assert denied["state"] == "refused" and denied["code"] == "stopped" and "observation" not in denied
+            refused = call(4, "attach", target=matches[0], sessionGrants=True)
+            assert refused["state"] == "refused" and refused["code"] == "notAuthorized" and "lease" not in refused
 
 
 def exercise(root, helper):

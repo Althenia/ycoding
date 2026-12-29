@@ -22,6 +22,42 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.5.0-alpha.3",
+    date: "2026-12-29",
+    title: "Pre-release: Voice Chat and fewer repeat prompts on Apple Silicon",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Say “Steer current turn” in GPT-Live Voice Chat to correct a running task without starting another one.",
+      },
+      {
+        tag: "Changed",
+        text: "Interaction connects to the requested Mac window without a second YCoding prompt for the window or each routine action.",
+      },
+      {
+        tag: "Changed",
+        text: "Approve all covers the same shell command with different arguments or flags in the same Session family.",
+      },
+      {
+        tag: "Fixed",
+        text: "Voice Chat reports when your selected Mac speaker is unavailable instead of playing through another device.",
+      },
+      {
+        tag: "Fixed",
+        text: "A late voice correction can’t change the next task.",
+      },
+      {
+        tag: "Fixed",
+        text: "Approve all now settles matching pending requests without approving a different command.",
+      },
+      {
+        tag: "Fixed",
+        text: "A new deny rule blocks a command even if you approved it earlier.",
+      },
+    ],
+  },
+  {
     version: "0.5.0-alpha.2",
     date: "2026-12-29",
     title: "Pre-release: Terminal navigation and long replies on Apple Silicon",

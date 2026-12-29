@@ -97,7 +97,8 @@ impl State {
             && !self.input_transcript.ends_with(char::is_whitespace)
             && !delta.starts_with(char::is_whitespace);
         self.invalid_input |= delta.contains('\0')
-            || self.input_transcript.len() + delta.len() + usize::from(separate) > MAX_TRANSCRIPT_BYTES
+            || self.input_transcript.len() + delta.len() + usize::from(separate)
+                > MAX_TRANSCRIPT_BYTES
             || matches!((start, end), (Some(a), Some(b)) if b < a)
             || matches!((self.input_end_ms, end), (Some(a), Some(b)) if b < a);
         self.input_end_ms = end;

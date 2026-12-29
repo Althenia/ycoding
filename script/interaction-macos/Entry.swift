@@ -29,6 +29,7 @@ struct InteractionService {
 
 #if YCODING_INTERACTION_TEST_APPROVAL
 final class TestOwnerApproval: OwnerAuthentication {
+    let runtime = true
     @MainActor func confirm(_ reason: String) async throws {}
     @MainActor func cancel() {}
 }

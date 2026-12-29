@@ -181,6 +181,7 @@ pub fn durable_definitions() -> Vec<crate::event::Definition> {
         durable("session.question.settled", 1),
         durable("session.profile.bound", 1),
         durable("session.guardrail.approved", 1),
+        durable("session.guardrail.approved", 2),
         durable("session.permission.approved", 1),
     ]);
     result
@@ -339,6 +340,7 @@ fn all_definitions() -> Vec<crate::event::Definition> {
         durable("session.question.settled", 1),
         durable("session.profile.bound", 1),
         durable("session.guardrail.approved", 1),
+        durable("session.guardrail.approved", 2),
         durable("session.permission.approved", 1),
     ]);
     result
@@ -693,6 +695,12 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("outcome", false),
         ],
         "session.profile.bound" => &[("sessionID", false), ("binding", true)],
+        "session.guardrail.approved" if version == Some(2) => &[
+            ("sessionID", false),
+            ("ruleIDs", false),
+            ("execution", false),
+            ("commandScope", true),
+        ],
         "session.guardrail.approved" => &[
             ("sessionID", false),
             ("ruleIDs", true),
@@ -1362,7 +1370,8 @@ fn validate_event_field(
         | ("session.dots.device-delegation.revoked", "revision") => {
             validate_as::<crate::schema::PositiveInt>(value, path)
         }
-        (
+        ("session.guardrail.approved", "commandScope")
+        | (
             "session.dots.device-delegation.created"
             | "session.dots.device-delegation.revoked"
             | "session.question.settled",

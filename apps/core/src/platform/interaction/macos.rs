@@ -87,7 +87,7 @@ pub struct Adapter {
     offers: Mutex<HashMap<String, Offer>>,
     claims: Mutex<HashMap<String, Arc<Claim>>>,
     prepared: Mutex<HashMap<String, (Arc<Claim>, Value)>>,
-    identities: Mutex<HashMap<String, String>>,
+    identities: Mutex<HashMap<WindowIdentity, String>>,
     approving: Mutex<HashSet<String>>,
     tasks: Mutex<Vec<TaskHandle<()>>>,
     cancel: watch::Sender<bool>,
@@ -705,6 +705,8 @@ impl Adapter {
             }
         };
         let capabilities = helper_capabilities(&hello);
+        link.session_grants
+            .store(hello["sessionGrants"] == true, Ordering::Release);
         link.live
             .store(hello["version"] == HELPER_LIVE_VERSION, Ordering::Release);
         *self.capabilities.lock().unwrap_or_else(|e| e.into_inner()) = Some(capabilities);
@@ -930,6 +932,17 @@ impl Adapter {
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<String>, Error> {
         let candidate = text(request, "candidateID");
+        if request["routineAllowed"] == true {
+            return Ok(match targets {
+                [target]
+                    if target["id"] == request["targetID"]
+                        && target["bundleID"] == request["bundleID"] =>
+                {
+                    Some(text(target, "id").to_owned())
+                }
+                _ => None,
+            });
+        }
         let (windows, cached) = {
             let mut offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
             let offer = offers.get_mut(candidate).ok_or(Error("stale"))?;
@@ -1200,6 +1213,13 @@ impl Adapter {
                 .get_mut(candidate)
                 .and_then(|o| o.link.take());
             let link = self.take_or_start(cached, cancel.clone()).await?;
+            if (request["routineAllowed"] == true || matches!(self.launcher, Launcher::Bundle))
+                && !link.session_grants.load(Ordering::Acquire)
+            {
+                link.close();
+                link.join().await?;
+                return Err(Error("permissionMissing").into());
+            }
             let control = request["control"].as_str().map(str::to_owned);
             let mut attach = json!({"target":window});
             if let Some(control) = &control {
@@ -1337,10 +1357,19 @@ impl Adapter {
                 };
                 for entry in targets {
                     let window = &entry["target"];
-                    if !exact_window(window) || !entry["label"].is_string() {
+                    let Some(key) = WindowIdentity::from_target(window) else {
+                        continue;
+                    };
+                    if !entry["label"].is_string()
+                        || input["selection"]
+                            .get("bundleID")
+                            .is_some_and(|id| id != &window["bundleID"])
+                        || input
+                            .get("bundleID")
+                            .is_some_and(|id| id != &window["bundleID"])
+                    {
                         continue;
                     }
-                    let key = window.to_string();
                     let id = {
                         let mut identities =
                             self.identities.lock().unwrap_or_else(|e| e.into_inner());
@@ -1363,7 +1392,8 @@ impl Adapter {
                     let target = json!({"kind":"macos-window","id":id,"bundleID":window["bundleID"],"label":label(&format!("{} · Window {}",text(entry,"label"),window["windowID"]))});
                     windows.insert(id, (target, window.clone()));
                 }
-                if windows.is_empty()
+                if input["purpose"] == "windows"
+                    || windows.is_empty()
                     || *cancel.borrow()
                     || *self.cancel.borrow()
                     || *link.cancel.borrow()
@@ -1375,6 +1405,9 @@ impl Adapter {
                 }
             }
             let result = windows.values().map(|(t, _)| t.clone()).collect::<Vec<_>>();
+            if input["purpose"] == "windows" {
+                return Ok(json!(result));
+            }
             let mut stale = Vec::new();
             let candidate = text(&input, "candidateID").to_owned();
             let current = now();
@@ -1572,18 +1605,46 @@ impl Adapter {
                             && a == action
                             && *expires > now()
                     });
-                if (matches!(text(action, "type"), "press" | "click" | "drag" | "key")
-                    || action["destructive"] == true)
-                    && !authorized
-                {
-                    return Ok(refused("confirmation_required"));
-                }
                 let mut fields = wire_action(action, &controls)?;
                 fields["target"] = claim.window.clone();
                 fields["lease"] = json!(id);
                 fields["revision"] = json!(stamp);
                 if authorized && let Some((_, _, _, receipt, _)) = confirmation {
                     fields["authorization"] = json!(receipt);
+                } else if input["permission"] == "session"
+                    || action["destructive"] == true
+                    || matches!(text(action, "type"), "press" | "click" | "drag" | "key")
+                {
+                    if !claim.link.session_grants.load(Ordering::Acquire)
+                        || input.get("consent").is_some()
+                        || (action["destructive"] == true && input["permission"] != "session")
+                    {
+                        return Ok(refused("confirmation_required"));
+                    }
+                    let reply = match claim
+                        .link
+                        .request("authorize", fields.clone(), cancel.clone())
+                        .await
+                    {
+                        Ok(reply) => reply,
+                        Err(error) if error.0 == "paused" => {
+                            let reason = claim
+                                .state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .paused
+                                .clone()
+                                .ok_or(Error("stale"))?;
+                            return Ok(json!({"outcome":"paused","reason":reason}));
+                        }
+                        Err(error) => return Ok(refused(refusal(&error.0))),
+                    };
+                    if !validation::id(&text(&reply, "authorization").to_ascii_lowercase())
+                        || !text(&reply, "lease").eq_ignore_ascii_case(id)
+                    {
+                        return Ok(refused("permission"));
+                    }
+                    fields["authorization"] = reply["authorization"].clone();
                 }
                 if claim.link.live.load(Ordering::Acquire) {
                     if let Some(intent) = input["intent"].as_u64() {
@@ -1595,6 +1656,15 @@ impl Adapter {
                 }
                 {
                     let mut state = claim.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if *cancel.borrow()
+                        || *claim.link.cancel.borrow()
+                        || state
+                            .revision
+                            .as_ref()
+                            .is_none_or(|(r, s, _)| *r != number || s != &stamp)
+                    {
+                        return Ok(refused("stale"));
+                    }
                     state.revision = None;
                     state.confirmation = None;
                 }
@@ -1944,6 +2014,7 @@ struct Link {
     generation: String,
     pid: u32,
     live: AtomicBool,
+    session_grants: AtomicBool,
     requests: async_channel::Sender<WireRequest>,
     notices: async_channel::Sender<(String, Value)>,
     cancel: watch::Sender<bool>,
@@ -2350,6 +2421,7 @@ impl Link {
             generation,
             pid,
             live: AtomicBool::new(false),
+            session_grants: AtomicBool::new(false),
             requests,
             notices,
             cancel,
@@ -2491,28 +2563,46 @@ fn helper_capabilities(hello: &Value) -> Capabilities {
             .collect(),
     }
 }
-fn exact_window(window: &Value) -> bool {
-    window["pid"]
-        .as_u64()
-        .is_some_and(|n| (2..=2147483647).contains(&n))
-        && window["windowID"]
-            .as_u64()
-            .is_some_and(|n| (1..=4294967295).contains(&n))
-        && text(window, "started")
-            .split_once(':')
-            .is_some_and(|(a, b)| {
-                !a.is_empty()
-                    && a.len() <= 18
-                    && !b.is_empty()
-                    && b.len() <= 6
-                    && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
-            })
-        && text(window, "bundleID").len() <= 256
-        && text(window, "bundleID").split('.').count() > 1
-        && text(window, "bundleID")
-            .split('.')
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+#[derive(PartialEq, Eq, Hash)]
+struct WindowIdentity {
+    pid: u64,
+    started: String,
+    bundle_id: String,
+    window_id: u64,
 }
+
+impl WindowIdentity {
+    fn from_target(window: &Value) -> Option<Self> {
+        let pid = window["pid"].as_u64()?;
+        let window_id = window["windowID"].as_u64()?;
+        let started = text(window, "started");
+        let (seconds, micros) = started.split_once(':')?;
+        let bundle_id = text(window, "bundleID");
+        if !(2..=2147483647).contains(&pid)
+            || !(1..=4294967295).contains(&window_id)
+            || !(1..=18).contains(&seconds.len())
+            || !(1..=6).contains(&micros.len())
+            || !seconds
+                .bytes()
+                .chain(micros.bytes())
+                .all(|c| c.is_ascii_digit())
+            || bundle_id.len() > 256
+            || !bundle_id.contains('.')
+            || !bundle_id.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            pid,
+            started: started.to_owned(),
+            bundle_id: bundle_id.to_owned(),
+            window_id,
+        })
+    }
+}
+
 fn label(value: &str) -> String {
     value
         .chars()
@@ -2972,6 +3062,111 @@ done"#,
         std::fs::remove_file(log).unwrap();
         std::fs::remove_file(executable).unwrap();
         (approved, operations)
+    }
+    #[compio::test]
+    async fn named_window_attaches_and_clicks_without_a_picker_or_an_external_confirmation() {
+        let log = std::env::temp_dir().join(format!("interaction-window-{}", uuid().unwrap()));
+        let program = executable(&format!(
+            r#"
+while IFS= read -r line; do
+id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+generation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"generation":"\([^"]*\)".*/\1/p')
+op=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"operation":"\([^"]*\)".*/\1/p')
+log='{}'
+printf '%s\n' "$op" >> "$log"
+fields=''
+case "$op" in
+hello) fields=',"version":3,"sessionGrants":true';;
+inventory)
+    if [ "$(/usr/bin/grep -c ^inventory "$log")" -gt 1 ]; then
+        fields=',"targets":[{{"target":{{"windowID":72,"bundleID":"local.synthetic.Example","started":"100:21","pid":4100}},"label":"Example"}},{{"target":{{"pid":4101,"started":"100:25","bundleID":"local.other.App","windowID":75}},"label":"Unrelated"}}]'
+    else
+        fields=',"targets":[{{"target":{{"pid":4100,"started":"100:21","bundleID":"local.synthetic.Example","windowID":72}},"label":"Example"}},{{"target":{{"pid":4101,"started":"100:25","bundleID":"local.other.App","windowID":75}},"label":"Unrelated"}}]'
+    fi;;
+attach) case "$line" in *'"windowID":72'*) fields=',"lease":"10000000-0000-4000-8000-000000000001"';; *) exit 1;; esac;;
+observe) fields=',"lease":"10000000-0000-4000-8000-000000000001","observation":{{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","controls":[{{"id":"0.1","role":"AXButton","label":"Increment","actions":["click"]}}]}}';;
+authorize) case "$line" in *'"action":"click"'*'"controlID":"0.1"'*) fields=',"lease":"10000000-0000-4000-8000-000000000001","authorization":"10000000-0000-4000-8000-000000000002"';; *) exit 1;; esac;;
+perform)
+for field in '"action":"click"' '"controlID":"0.1"' '"authorization":"10000000-0000-4000-8000-000000000002"' '"lease":"10000000-0000-4000-8000-000000000001"' '"windowID":72' '"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'; do
+    case "$line" in *"$field"*) ;; *) exit 1;; esac
+done;;
+detach) ;;
+*) exit 1;;
+esac
+printf '{{"id":%s,"generation":"%s","state":"ok"%s}}\n' "$id" "$generation" "$fields"
+done"#,
+            log.display()
+        ));
+        let adapter = Adapter::new(Options {
+            application: PathBuf::from("/synthetic/YCoding Interaction.app"),
+            executable: program.clone(),
+            verify: Arc::new(|_, _| Box::pin(async { true })),
+        });
+        let (changed, events) = async_channel::unbounded();
+        let authority = Authority::new(super::super::Options {
+            changed: Arc::new(move |_, _| {
+                let _ = changed.try_send(());
+            }),
+            ..Default::default()
+        });
+        let native = adapter.mount(&authority).unwrap();
+        let discovery = json!({"purpose":"windows","selection":{"platform":"macos","bundleID":"local.synthetic.Example"}});
+        let inventory = adapter
+            .operation(Operation::Inventory, discovery, super::super::signal())
+            .await
+            .unwrap();
+        let window = inventory
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["bundleID"] == "local.synthetic.Example")
+            .unwrap();
+        let pending = authority
+            .open(
+                "ses_window",
+                json!({"platform":"macos"}),
+                super::super::Control::Background,
+                Some(window),
+            )
+            .unwrap();
+        let id = text(&pending, "generation");
+        crate::exec::timeout(Duration::from_secs(8), async {
+            while authority.status("ses_window")["state"] == "pending" {
+                events.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let status = authority.status("ses_window");
+        let mut outcomes = vec![];
+        if status["state"] == "active" {
+            for revision in 1..=2 {
+                let observed = authority.observe("ses_window", id).await.unwrap();
+                let mut action = json!({"platform":"macos","type":"click","elementID":observed["elements"][0]["id"]});
+                if revision == 2 {
+                    action["destructive"] = json!(true);
+                    authority
+                        .confirm_by_permission("ses_window", id, revision, action.clone())
+                        .unwrap();
+                }
+                outcomes.push(
+                    authority
+                        .perform("ses_window", id, revision, &uuid().unwrap(), action)
+                        .await,
+                );
+            }
+        }
+        assert!(native.pending().is_empty());
+        authority.shutdown().await.unwrap();
+        adapter.shutdown().await.unwrap();
+        let operations = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(program).unwrap();
+        assert!(!operations.contains("choose"), "{operations}");
+        assert_eq!(status["state"], "active", "{status} {operations}");
+        assert_eq!(outcomes, vec![json!({"outcome":"applied"}); 2]);
+        assert_eq!(operations.lines().filter(|s| *s == "authorize").count(), 2);
+        assert_eq!(operations.lines().filter(|s| *s == "perform").count(), 2);
     }
     #[compio::test]
     async fn targeted_click_requires_exact_confirmation_before_dispatch() {

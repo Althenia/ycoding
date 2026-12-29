@@ -221,6 +221,168 @@ fn windows_shell_always_uses_exact_line_only() {
 }
 
 #[compio::test]
+async fn always_reuses_literal_command_words_without_granting_a_second_command() {
+    for action in ["shell", "sandbox_escalation"] {
+        let fixture = Fixture::default();
+        let root = fixture.session("ses_root", None, 0, false, None);
+        let child = fixture.session("ses_child", Some("ses_root"), 0, false, None);
+        fixture.rules.lock().unwrap().push(permission::Rule {
+            action: action.into(),
+            resource: "*".into(),
+            effect: permission::Effect("ask".into()),
+        });
+        let request = |session: &SessionId, id, command| permission::Request {
+            action: action.into(),
+            ..shell_request(session, id, command)
+        };
+        let service = fixture.permissions();
+        let first = service
+            .ask(request(&root, "per_a", "rg -n one src"), None)
+            .unwrap();
+        let sibling = service
+            .ask(request(&child, "per_b", "rg\t--hidden two docs"), None)
+            .unwrap();
+        assert_eq!(first.effect, Effect::Ask);
+        assert_eq!(sibling.effect, Effect::Ask);
+        service
+            .reply(&first.id, permission::Reply("always".into()), None)
+            .unwrap();
+        first.wait.unwrap().await.unwrap().unwrap();
+        assert!(
+            service.list().is_empty(),
+            "a pending flag variant prompted twice: {action}"
+        );
+        sibling.wait.unwrap().await.unwrap().unwrap();
+        let restarted = fixture.permissions();
+        for command in [
+            "rg",
+            "rg\t-l three",
+            "'rg' --files",
+            "env LANG=C \"rg\" -g '*.rs'",
+            "rg -n four && rg --files",
+        ] {
+            let result = restarted
+                .ask(request(&child, "per_reused", command), None)
+                .unwrap();
+            assert_eq!(result.effect, Effect::Allow, "{action}: {command}");
+        }
+        for command in [
+            "rg2 -n one",
+            "rg -n one && cat two",
+            "rg $(other)",
+            "rg --files\nother",
+            "rg file > changed",
+            "PATH=/different rg -l three",
+            "env LD_PRELOAD=lib rg -n one",
+            "rg --pre processor four",
+        ] {
+            let result = restarted
+                .ask(request(&root, "per_changed", command), None)
+                .unwrap();
+            assert_eq!(result.effect, Effect::Ask, "{action}: {command}");
+            restarted.cancel(&result.id);
+        }
+        fixture.rules.lock().unwrap().push(permission::Rule {
+            action: action.into(),
+            resource: "rg --forbidden *".into(),
+            effect: permission::Effect("deny".into()),
+        });
+        for command in [
+            "rg --forbidden x",
+            "'rg' --forbidden x",
+            "rg\t--forbidden x",
+        ] {
+            let result = restarted
+                .ask(request(&root, "per_denied", command), None)
+                .unwrap();
+            assert_eq!(result.effect, Effect::Deny, "{action}: {command}");
+        }
+    }
+}
+
+#[compio::test]
+async fn a_saved_command_never_answers_a_foreign_pending_permission_after_a_rule_change() {
+    let fixture = Fixture::default();
+    let root = fixture.session("ses_root", None, 0, false, None);
+    let other = fixture.session("ses_other", None, 0, false, None);
+    let rule = |resource: &str, effect: &str| permission::Rule {
+        action: "shell".into(),
+        resource: resource.into(),
+        effect: permission::Effect(effect.into()),
+    };
+    fixture.rules.lock().unwrap().push(rule("*", "ask"));
+    let service = fixture.permissions();
+    let first = service
+        .ask(shell_request(&root, "per_a", "rg alpha"), None)
+        .unwrap();
+    let foreign = service
+        .ask(shell_request(&other, "per_b", "rg --hidden bravo"), None)
+        .unwrap();
+    let denied = service
+        .ask(shell_request(&root, "per_c", "rg --blocked charlie"), None)
+        .unwrap();
+    let unrelated = service
+        .ask(shell_request(&root, "per_d", "cat other"), None)
+        .unwrap();
+    fixture.rules.lock().unwrap().extend([
+        rule("cat *", "allow"),
+        rule("rg --hidden *", "allow"),
+        rule("rg --blocked *", "deny"),
+    ]);
+    service
+        .reply(&first.id, permission::Reply("always".into()), None)
+        .unwrap();
+    first.wait.unwrap().await.unwrap().unwrap();
+    assert_eq!(service.list().len(), 3);
+    assert!(
+        service
+            .reply(&denied.id, permission::Reply("always".into()), None)
+            .is_err()
+    );
+    assert_eq!(permission_approved_events(&fixture, &root).len(), 1);
+    assert!(permission_approved_events(&fixture, &other).is_empty());
+    service.cancel(&denied.id);
+    service.cancel(&foreign.id);
+    service.cancel(&unrelated.id);
+    assert!(service.list().is_empty());
+}
+
+#[compio::test]
+async fn always_does_not_turn_exact_shell_text_into_a_wildcard_or_a_script_grant() {
+    for (line, changed) in [
+        ("cat '*.txt' > out*", "cat 'a.txt' > output"),
+        ("python -c 'print(1)'", "python -c 'print(2)'"),
+        ("sh -lc 'echo hello'", "sh -lc 'other'"),
+        ("find . -exec tool {} \\;", "find . -exec other {} \\;"),
+    ] {
+        let fixture = Fixture::default();
+        let root = fixture.session("ses_root", None, 0, false, None);
+        let service = fixture.permissions();
+        let first = service
+            .ask(shell_request(&root, "per_first", line), None)
+            .unwrap();
+        assert_eq!(first.effect, Effect::Ask);
+        service
+            .reply(&first.id, permission::Reply("always".into()), None)
+            .unwrap();
+        first.wait.unwrap().await.unwrap().unwrap();
+        let restarted = fixture.permissions();
+        assert_eq!(
+            restarted
+                .ask(shell_request(&root, "per_repeat", line), None)
+                .unwrap()
+                .effect,
+            Effect::Allow
+        );
+        let other = restarted
+            .ask(shell_request(&root, "per_other", changed), None)
+            .unwrap();
+        assert_eq!(other.effect, Effect::Ask, "{line} must not grant {changed}");
+        restarted.cancel(&other.id);
+    }
+}
+
+#[compio::test]
 async fn permission_always_is_durable_root_family_scoped_mode_tagged_and_never_writes_project_table()
  {
     let fixture = Fixture::default();

@@ -1079,6 +1079,7 @@ async fn guardrail_decisions_grant_once_and_record_family_rule_ids_with_executio
         )
     );
     assert!(events(&f.store, ROOT, "session.guardrail.approved.1").is_empty());
+    assert!(events(&f.store, ROOT, "session.guardrail.approved.2").is_empty());
 
     let scoped = f
         .reviews
@@ -1097,7 +1098,8 @@ async fn guardrail_decisions_grant_once_and_record_family_rule_ids_with_executio
         prompt_text(&f.store, &scoped.deferral.item_id)
             .ends_with(" Guardrail rules review are approved for this Session family.")
     );
-    let approved = events(&f.store, ROOT, "session.guardrail.approved.1");
+    assert!(events(&f.store, ROOT, "session.guardrail.approved.1").is_empty());
+    let approved = events(&f.store, ROOT, "session.guardrail.approved.2");
     assert_eq!(approved.len(), 1);
     assert_eq!(
         field(&approved[0].data, "ruleIDs"),
@@ -1108,6 +1110,7 @@ async fn guardrail_decisions_grant_once_and_record_family_rule_ids_with_executio
         Some(&json(r#""sandboxed""#))
     );
     assert!(events(&f.store, CHILD, "session.guardrail.approved.1").is_empty());
+    assert!(events(&f.store, CHILD, "session.guardrail.approved.2").is_empty());
 
     let rejected = f
         .reviews

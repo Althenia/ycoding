@@ -788,7 +788,9 @@ impl<'a> Work<'a> {
                 let receipt = if current {
                     let focus = focus.ok_or(Error::Refused)?;
                     if let Some(input) = focus.voice_work()
-                        && !input.as_str().is_some_and(|id| self.admitted.contains_key(id))
+                        && !input
+                            .as_str()
+                            .is_some_and(|id| self.admitted.contains_key(id))
                     {
                         return Err(Error::Refused);
                     }

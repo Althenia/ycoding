@@ -1524,6 +1524,36 @@ fn subagent_control_switch_model_round_trips_expected_and_target_models() {
 }
 
 #[test]
+fn command_approval_replays_privately_without_changing_the_v1_payload() {
+    let envelope = |data: &str| {
+        parse_json(&format!(
+        r#"{{"id":"evt_grant","created":1,"type":"session.guardrail.approved","durable":{{"aggregateID":"ses_1","seq":0,"version":2}},"data":{data}}}"#
+    )).unwrap()
+    };
+    for valid in [
+        r#"{"sessionID":"ses_1","ruleIDs":["r1"],"execution":"sandboxed","commandScope":"99cab55e1d91a9b4f883bc5d1d129fafc9ed08b9db34c72f3b27373e8ac8d165"}"#,
+        r#"{"sessionID":"ses_1","ruleIDs":["r1"],"execution":"full_access"}"#,
+    ] {
+        let parsed = envelope(valid);
+        assert_eq!(
+            session_event::DurableEvent::decode(&parsed)
+                .unwrap()
+                .encode(),
+            parsed
+        );
+        assert!(session_event::PublicDurableEvent::decode(&parsed).is_err());
+    }
+    for invalid in [
+        r#"{"sessionID":"ses_1","ruleIDs":["r1"],"execution":"sandboxed","commandScope":false}"#,
+        r#"{"sessionID":"ses_1","ruleIDs":["r1"],"execution":"sandboxed","commandScope":"rg *"}"#,
+        r#"{"sessionID":"ses_1","ruleIDs":["r1"]}"#,
+        r#"{"sessionID":"ses_1","execution":"full_access"}"#,
+    ] {
+        assert!(session_event::DurableEvent::decode(&envelope(invalid)).is_err());
+    }
+}
+
+#[test]
 fn approval_events_carry_optional_execution_mode_and_reject_invalid_values() {
     for valid in [
         r#"{"sessionID":"ses_1","ruleIDs":["r1"],"execution":"sandboxed"}"#,

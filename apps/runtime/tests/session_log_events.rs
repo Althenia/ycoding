@@ -319,6 +319,7 @@ fn unknown_future_variants_versions_and_inconsistent_positions_are_rejected() {
         "session.input.edited.1",
         "session.question.settled.1",
         "session.guardrail.approved.1",
+        "session.guardrail.approved.2",
         "session.usage.recorded.1",
         "session.provider.request.recorded.1",
         "session.provider.request.recorded.2",

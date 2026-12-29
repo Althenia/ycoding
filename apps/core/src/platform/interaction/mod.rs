@@ -822,7 +822,7 @@ impl Authority {
         selection: Value,
         control: Control,
     ) -> Result<Value, Error> {
-        self.open(session, selection, control)
+        self.open(session, selection, control, None)
     }
     pub fn steer(
         self: &Arc<Self>,
@@ -1118,13 +1118,14 @@ impl Authority {
         .flatten()
     }
     pub fn request(self: &Arc<Self>, session: &str, selection: Value) -> Result<Value, Error> {
-        self.open(session, selection, Control::Background)
+        self.open(session, selection, Control::Background, None)
     }
     fn open(
         self: &Arc<Self>,
         session: &str,
         mut selection: Value,
         control: Control,
+        window: Option<&Value>,
     ) -> Result<Value, Error> {
         if !valid("Request", &selection) {
             return Ok(json!({"state":"unavailable"}));
@@ -1143,6 +1144,22 @@ impl Authority {
         if let Some(prior) = state.entries.get(session)
             && (prior.status["state"] != "stopped" || prior.status["cleanup"] == "pending")
         {
+            if let Some(window) = window {
+                let matches = prior.target.as_ref().map_or_else(
+                    || {
+                        prior.candidate.as_ref().is_some_and(|c| {
+                            c.request["targetID"] == window["id"]
+                                && c.request["bundleID"] == window["bundleID"]
+                        })
+                    },
+                    |target| {
+                        target["id"] == window["id"] && target["bundleID"] == window["bundleID"]
+                    },
+                );
+                if !matches || prior.control != Control::Background {
+                    return Err(Error("busy"));
+                }
+            }
             return Ok(prior.view());
         }
         if state.closed || !state.drivers.contains_key(&key) {
@@ -1170,7 +1187,11 @@ impl Authority {
             json!({"state":"pending","platform":selection["platform"],"generation":generation});
         let label = (self.options.label)(session);
         let mut request = json!({"candidateID":uuid()?,"sessionID":session,"sessionLabel":label.as_ref().map(|s|bounded_label(s)).unwrap_or_default(),"purpose":"attach","selection":selection,"expiresAt":now()+60000});
-        if key == "chrome" {
+        if let Some(window) = window {
+            request["targetID"] = window["id"].clone();
+            request["bundleID"] = window["bundleID"].clone();
+        }
+        if key == "chrome" || window.is_some() {
             request["routineAllowed"] = json!(true);
         }
         if control != Control::Background {
@@ -1656,9 +1677,6 @@ impl Authority {
             return Err(Error("unavailable"));
         }
         require_confirmation(&mut entry.confirmation_targets, &action);
-        if permitted && target["kind"] == "macos-window" {
-            return Err(Error("unavailable"));
-        }
         let request = json!({"candidateID":uuid()?,"sessionID":session,"sessionLabel":entry.label,"purpose":"confirm","targetID":target["id"],"revision":revision,"action":action,"expiresAt":now()+60000});
         entry.candidate = Some(Candidate {
             request: request.clone(),
@@ -2763,6 +2781,10 @@ impl Native {
                     })
                 } else {
                     validation::matches_target(&request["selection"], &target)
+                        && (self.key != "macos"
+                            || request.get("targetID").is_none()
+                            || (request["targetID"] == target["id"]
+                                && request["bundleID"] == target["bundleID"]))
                 };
                 if !matches {
                     continue;

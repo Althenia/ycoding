@@ -41,7 +41,7 @@ sources:
   resource: repo:///specs/desktop.md#native-management-contracts
 generated:
   by: agent:ycoding
-  at: '2026-12-29T07:46:15+07:00'
+  at: '2026-12-29T17:49:45+07:00'
 verified: []
 ---
 
@@ -126,7 +126,7 @@ Desktop attention starts off. Its default **Status only** content omits Session 
 
 A new Form under assessment is absent from live lists. Automatic settlement can publish `form.replied` without a preceding `form.created`. A deferred question remains in Review without taking focus from the composer.[^runtime-forms][^spec-session]
 
-YCoding review-box state folds from durable `session.review.deferred.1`, `session.review.decided.1`, `session.review.withdrawn.1` and `session.review.consumed.1` events on the owning Session, with no projection table.[^spec-session]
+YCoding review-box state folds from durable `session.review.deferred.1`, `session.review.decided.1`, `session.review.withdrawn.1` and `session.review.consumed.1` events on the owning Session, with no projection table. An `always` decision also records a mode-bound permission or guardrail grant on the root, scoped to the reviewed command for shell requests.[^spec-session]
 
 With Defer on, the terminal, Web and Desktop keep ordinary items in Review without taking composer focus or delaying unrelated prompts. Web and Desktop wait for a current Defer-off policy before presenting ordinary reviews automatically. Restart recovery remains blocking.[^spec-session]
 

@@ -15,7 +15,9 @@ use crate::{
         autonomy::ExecutionMode,
         review::{self, FingerprintInput, GrantKind, OpenInput},
     },
-    tools::policy::{Authority, Effect, Publisher, Reviews, SessionAuthority, Wait, state},
+    tools::policy::{
+        Authority, Effect, Publisher, Reviews, SessionAuthority, Wait, shell_prefix, state,
+    },
 };
 use futures_channel::oneshot;
 use std::{
@@ -38,7 +40,7 @@ use ycoding_store::{
     tuple_key,
 };
 
-const APPROVED: &str = "session.guardrail.approved.1";
+const APPROVED: &str = "session.guardrail.approved.2";
 const HISTORY_CACHE_LIMIT: usize = 256;
 
 #[derive(Clone, Debug)]
@@ -732,11 +734,49 @@ impl Guardrails {
             .unwrap_or_else(|| self.0.settings.workdir.clone())
     }
 
-    pub fn evaluate(&self, input: &Input) -> Result<Evaluation, Error> {
+    fn classify(&self, action: &str, resources: &[LosslessString]) -> Evaluation {
         if !self.0.settings.enabled {
-            return Ok(Evaluation::allow());
+            return Evaluation::allow();
         }
-        let result = super::classify(&input.action, &input.resources, &(self.0.settings.custom)());
+        let layers = (self.0.settings.custom)();
+        let mut result = super::classify(action, resources, &layers);
+        if action != "shell" || result.effect == Effect::Deny || layers.is_empty() {
+            return result;
+        }
+        for resource in resources {
+            let Some(line) = resource.as_str() else {
+                continue;
+            };
+            for segment in shell_prefix::shell_targets(line).0 {
+                let canonical = segment
+                    .as_str()
+                    .and_then(shell_prefix::canonical_segment)
+                    .map(LosslessString::from);
+                for view in std::iter::once(segment).chain(canonical) {
+                    if &view == resource {
+                        continue;
+                    }
+                    let check = super::classify(action, &[view], &layers);
+                    match check.effect {
+                        Effect::Deny => return check,
+                        Effect::Allow => continue,
+                        Effect::Ask if result.effect == Effect::Allow => result = check,
+                        Effect::Ask => {
+                            for id in check.rule_ids {
+                                if !result.rule_ids.contains(&id) {
+                                    result.rule_ids.push(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    pub fn evaluate(&self, input: &Input) -> Result<Evaluation, Error> {
+        let result = self.classify(&input.action, &input.resources);
         if result.effect != Effect::Ask {
             return Ok(result);
         }
@@ -744,6 +784,7 @@ impl Guardrails {
         let approved = self.approved_rules(
             &authority.root_session_id,
             authority.root_autonomy.execution,
+            Some((&input.action, &input.resources)),
         )?;
         if result.rule_ids.iter().all(|rule| approved.contains(rule)) {
             return Ok(Evaluation {
@@ -758,53 +799,62 @@ impl Guardrails {
         &self,
         root: &SessionId,
         current_mode: ExecutionMode,
+        request: Option<(&str, &[LosslessString])>,
     ) -> Result<BTreeSet<LosslessString>, Error> {
+        let scope =
+            request.and_then(|(action, resources)| shell_prefix::command_scope(action, resources));
         let snapshot = self.0.authority.store.snapshot().map_err(Error::Store)?;
-        let prefix = tuple_key(&[
-            KeyPart::String(root.as_lossless()),
-            KeyPart::String(&APPROVED.into()),
-        ]);
-        let mut after = None;
         let mut rules = BTreeSet::new();
-        loop {
-            let rows = snapshot
-                .index_range::<EventTable>(
-                    "event_aggregate_type_seq_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&prefix),
-                        order: IndexOrder::Ascending,
-                        after: after.as_ref(),
-                        limit: 128,
-                    },
-                )
-                .map_err(Error::Store)?;
-            if rows.is_empty() {
-                return Ok(rules);
-            }
-            after = rows.last().map(|row| row.cursor.clone());
-            for row in rows {
-                let path = JsonPath::default();
-                let Ok(object) = ObjectDecoder::new(&row.record.data, &path) else {
-                    continue;
-                };
-                let granted_in = object
-                    .optional::<LosslessString>("execution")
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    .and_then(LosslessString::as_str)
-                    .and_then(ExecutionMode::parse)
-                    .unwrap_or(ExecutionMode::Sandboxed);
-                if !current_mode.accepts_grant(granted_in) {
-                    continue;
+        for kind in ["session.guardrail.approved.1", APPROVED] {
+            let prefix = tuple_key(&[
+                KeyPart::String(root.as_lossless()),
+                KeyPart::String(&kind.into()),
+            ]);
+            let mut after = None;
+            loop {
+                let rows = snapshot
+                    .index_range::<EventTable>(
+                        "event_aggregate_type_seq_idx",
+                        IndexQuery {
+                            lower: Bound::Unbounded,
+                            upper: Bound::Unbounded,
+                            prefix: Some(&prefix),
+                            order: IndexOrder::Ascending,
+                            after: after.as_ref(),
+                            limit: 128,
+                        },
+                    )
+                    .map_err(Error::Store)?;
+                if rows.is_empty() {
+                    break;
                 }
-                if let Ok(Some(approved)) = object.optional::<Vec<LosslessString>>("ruleIDs") {
-                    rules.extend(approved);
+                after = rows.last().map(|row| row.cursor.clone());
+                for row in rows {
+                    let path = JsonPath::default();
+                    let Ok(object) = ObjectDecoder::new(&row.record.data, &path) else {
+                        continue;
+                    };
+                    let granted_in = match object.optional::<LosslessString>("execution") {
+                        Ok(Some(mode)) => mode.as_str().and_then(ExecutionMode::parse),
+                        Ok(None) if kind != APPROVED => Some(ExecutionMode::Sandboxed),
+                        _ => None,
+                    };
+                    if !granted_in.is_some_and(|mode| current_mode.accepts_grant(mode)) {
+                        continue;
+                    }
+                    if request.is_some()
+                        && kind == APPROVED
+                        && !matches!(object.optional::<LosslessString>("commandScope"), Ok(grant) if grant == scope)
+                    {
+                        continue;
+                    }
+                    if let Ok(Some(approved)) = object.optional::<Vec<LosslessString>>("ruleIDs") {
+                        rules.extend(approved);
+                    }
                 }
             }
         }
+        Ok(rules)
     }
 
     fn reserve(
@@ -1859,6 +1909,32 @@ impl Guardrails {
             return Err(Error::NotFound);
         }
         let item = remove_pending(&mut state, id).expect("pending request held by lock");
+        if reply != guardrail::Reply::Reject {
+            let fresh = self.classify(
+                item.request.action.as_str().unwrap_or_default(),
+                &item.request.resources,
+            );
+            if fresh.effect == Effect::Deny {
+                *state.blocked.entry(root.clone()).or_default() += 1;
+                let _ = item.sender.send(Err(Error::Blocked(fresh.clone())));
+                state::emit::<guardrail::Decided>(
+                    &self.0.publish,
+                    &guardrail::DecidedData {
+                        root_session_id: root,
+                        session_id: item.request.session_id,
+                        action: item.request.action,
+                        rule_ids: fresh.rule_ids.clone(),
+                        decision: guardrail::Decision::Deny,
+                    },
+                )
+                .map_err(Error::Publish)?;
+                return Err(Error::Blocked(fresh));
+            }
+            if fresh.effect == Effect::Ask && fresh.rule_ids != item.request.rule_ids {
+                let _ = item.sender.send(Err(Error::Declined));
+                return Err(Error::Declined);
+            }
+        }
         if automatic
             && let Err(error) = state::emit::<guardrail::Decided>(
                 &self.0.publish,
@@ -1876,6 +1952,10 @@ impl Guardrails {
         }
         let grant_always =
             !automatic && reply == guardrail::Reply::Always && !item.request.rule_ids.is_empty();
+        let scope = shell_prefix::command_scope(
+            item.request.action.as_str().unwrap_or_default(),
+            &item.request.resources,
+        );
         if let Err(error) = state::emit::<guardrail::Replied>(
             &self.0.publish,
             &guardrail::RepliedData {
@@ -1926,6 +2006,7 @@ impl Guardrails {
                             .field("sessionID", &root)
                             .field("ruleIDs", &item.request.rule_ids)
                             .field("execution", current.root_autonomy.execution.as_str())
+                            .optional("commandScope", &scope)
                             .finish(),
                     })
                 } else {
@@ -1954,29 +2035,70 @@ impl Guardrails {
             let _ = item.sender.send(Err(Error::Declined));
             return recorded;
         }
-        if grant_always {
-            advance(&mut state, &root);
+        let mut covered = Vec::new();
+        if grant_always && scope.is_some() {
+            for (id, pending) in &state.pending {
+                let request = &pending.request;
+                if request.root_session_id == root
+                    && request.action == item.request.action
+                    && request.rule_ids == item.request.rule_ids
+                    && shell_prefix::command_scope("shell", &request.resources) == scope
+                {
+                    let fresh = self.classify("shell", &request.resources);
+                    if fresh.effect == Effect::Ask && fresh.rule_ids == request.rule_ids {
+                        covered.push((pending.order, id.clone()));
+                    }
+                }
+            }
+            covered.sort_by_key(|(order, _)| *order);
         }
+        self.grant_pending(&mut state, &root, item)?;
+        for (_, id) in covered {
+            let pending = state
+                .pending
+                .get(&id)
+                .expect("covered request held by lock");
+            state::emit::<guardrail::Replied>(
+                &self.0.publish,
+                &guardrail::RepliedData {
+                    root_session_id: root.clone(),
+                    session_id: pending.request.session_id.clone(),
+                    request_id: id.clone(),
+                    reply: guardrail::Reply::Always,
+                    decided_by: None,
+                    authority: None,
+                    choice: None,
+                    confidence: None,
+                    grades: None,
+                },
+            )
+            .map_err(Error::Publish)?;
+            let pending = remove_pending(&mut state, &id).expect("covered request held by lock");
+            self.grant_pending(&mut state, &root, pending)?;
+        }
+        Ok(())
+    }
+
+    fn grant_pending(
+        &self,
+        state: &mut State,
+        root: &SessionId,
+        item: Pending,
+    ) -> Result<(), Error> {
         *state.approvals.entry(root.clone()).or_default() += 1;
-        advance(&mut state, &root);
+        advance(state, root);
         let kind = match item.request.action.as_str() {
             Some("shell") => Some(Kind::Shell),
             Some("subagent") => Some(Kind::Subagent),
             _ => None,
         };
-        if kind == Some(Kind::Shell) && self.full(&state, &root, Kind::Shell) {
-            self.queue_shell(
-                &mut state,
-                &root,
-                item.holder,
-                Some(id.clone()),
-                item.sender,
-            );
+        if kind == Some(Kind::Shell) && self.full(state, root, Kind::Shell) {
+            self.queue_shell(state, root, item.holder, Some(item.request.id), item.sender);
             return Ok(());
         }
-        let reservation = self.reserve(&mut state, &root, kind, item.holder);
+        let reservation = self.reserve(state, root, kind, item.holder);
         if let Err(Ok(reservation)) = item.sender.send(reservation) {
-            reservation.release_unlocked(&mut state);
+            reservation.release_unlocked(state);
         }
         Ok(())
     }
@@ -2784,7 +2906,7 @@ impl Guardrails {
         let authority = self.0.authority.session(session, None)?;
         let root = authority.root_session_id;
         let approved = self
-            .approved_rules(&root, authority.root_autonomy.execution)?
+            .approved_rules(&root, authority.root_autonomy.execution, None)?
             .into_iter()
             .collect::<Vec<_>>();
         let state = self

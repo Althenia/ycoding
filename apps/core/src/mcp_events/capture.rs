@@ -24,6 +24,7 @@ pub const TYPES: &[&str] = &[
     "session.guardrail.escalated.1",
     "session.guardrail.decided.1",
     "session.guardrail.approved.1",
+    "session.guardrail.approved.2",
     "session.permission.approved.1",
     "session.guardrail.dismissed.1",
     "session.review.deferred.1",
@@ -199,6 +200,7 @@ pub fn map_event(input: &EventInput) -> Option<Notification> {
         "session.guardrail.escalated"
         | "session.guardrail.decided"
         | "session.guardrail.approved"
+        | "session.guardrail.approved.2"
         | "session.guardrail.dismissed" => {
             result.name = Name::GuardrailChanged;
             result.state = if kind == "session.guardrail.escalated" {
@@ -215,7 +217,9 @@ pub fn map_event(input: &EventInput) -> Option<Notification> {
                 result.session_id = sid;
             }
             result.reason = match kind {
-                "session.guardrail.approved" => Some("approved".into()),
+                "session.guardrail.approved" | "session.guardrail.approved.2" => {
+                    Some("approved".into())
+                }
                 "session.guardrail.dismissed" => Some("dismissed".into()),
                 _ => identifier(get(data, "reply"), true),
             };
@@ -546,6 +550,17 @@ mod tests {
             created: 1_700_000_000_000,
             data: parse_json(data).expect("valid json"),
         }
+    }
+
+    #[test]
+    fn scoped_approvals_notify_without_publishing_the_command_scope() {
+        let kind = "session.guardrail.approved.2";
+        assert!(TYPES.contains(&kind));
+        let approval = map_event(&event(kind, "evt_grant", r#"{"sessionID":"ses_root","ruleIDs":["review"],"execution":"sandboxed","commandScope":"99cab55e1d91a9b4f883bc5d1d129fafc9ed08b9db34c72f3b27373e8ac8d165"}"#)).unwrap();
+        assert_eq!(approval.name, Name::GuardrailChanged);
+        assert_eq!(approval.state, State::Resolved);
+        assert_eq!(approval.reason.unwrap().as_str(), Some("approved"));
+        assert!(approval.category.is_none() && approval.request_id.is_none());
     }
 
     #[test]
