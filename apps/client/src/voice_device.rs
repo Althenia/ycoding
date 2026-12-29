@@ -484,7 +484,7 @@ impl Live {
     fn state(&self, device: &impl Device) -> State {
         if self.muted {
             State::Muted
-        } else if self.speaking || self.playing(device) {
+        } else if self.playing(device) {
             State::Speaking
         } else {
             State::Listening

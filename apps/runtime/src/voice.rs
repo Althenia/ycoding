@@ -22,7 +22,7 @@ use ycoding_core::{
     session::{
         prompt_cache::{canonical_json, sha256},
         store::Service,
-        voice::{Binding, Error, Receipt},
+        voice::{Binding, Error, Focus, Receipt},
     },
     voice_usage,
     ycoding_ai::{
@@ -76,7 +76,7 @@ fn instructions(persona: VoicePersona, locale: &str) -> String {
     text
 }
 
-const INSTRUCTIONS: &str = "Discuss the user's request conversationally. Only propose work explicitly requested in the current utterance. A proposal is never approval, consent, a review answer or permission to change settings. Submit one complete request, or steer existing work using its returned work_id. You can continue talking during work. Check status for that work_id before reporting results. Accepted means admitted, not completed. Cancel only an explicitly named pending item or active voice turn on request. Never infer a cancellation from an interruption. Do not ask for credentials.";
+const INSTRUCTIONS: &str = "Discuss the user's request conversationally. Only propose work explicitly requested in the current utterance. A proposal is never approval, consent, a review answer or permission to change settings. Use submit for new work. For an explicit correction to the running chat turn, use steer with work_id 'current', even if the user started it by typing. For a specific earlier voice request use its returned work_id. If steering fails, explain that the target is unavailable. Never turn a failed correction into new work. Casual conversation stays in voice. You can continue talking during work. Check status for that work_id before reporting results. Accepted means admitted, not completed. Cancel only an explicitly named pending item or active voice turn on request. Never infer a cancellation from an interruption. Do not ask for credentials.";
 
 pub(crate) struct Coordinator {
     owners: Arc<Mutex<HashSet<session::Id>>>,
@@ -406,7 +406,11 @@ impl Coordinator {
                 .preview
                 .then(|| preview_sample(Some(persona), Some(locale)).into());
         } else {
-            config.instructions = Some(instructions(persona, locale));
+            let mut text = instructions(persona, locale);
+            if provider == live::Provider::OpenAILive {
+                text.push_str(" Delegate explicit requests beginning with 'Steer current turn' or 'ปรับงานนี้' to the client for the running chat turn. Only the client routes work. Never claim a change without a matching result.");
+            }
+            config.instructions = Some(text);
             config.gemini_async_tools = provider == live::Provider::GeminiLive;
         }
         #[cfg(test)]
@@ -634,12 +638,14 @@ struct Turns {
     completed: Option<u64>,
 }
 impl Turns {
-    fn started(&mut self) {
-        if self.audio && !self.speaking {
-            self.audio = false;
-            self.speaking = true;
-            self.completed = None;
+    fn started(&mut self) -> bool {
+        if !self.audio {
+            return false;
         }
+        self.audio = false;
+        self.speaking = true;
+        self.completed = None;
+        true
     }
     fn ended(&mut self) {
         if self.speaking {
@@ -659,7 +665,7 @@ struct Work<'a> {
     scope: String,
     admitted: HashMap<String, (String, Receipt)>,
     mutations: HashMap<u64, Proposal>,
-    calls: HashMap<String, Option<u64>>,
+    calls: HashMap<String, (Option<u64>, Option<Focus>)>,
 }
 
 fn rejected(reason: Rejection) -> Outcome {
@@ -700,16 +706,29 @@ impl<'a> Work<'a> {
         &mut self,
         call: VoiceToolCall,
         turn: Option<u64>,
+        focus: Option<Focus>,
     ) -> Result<VoiceToolResult, VoiceError> {
         if self.calls.len() >= 256 {
             return Err(VoiceError::Overloaded);
         }
         let VoiceToolCall { call_id, proposal } = call;
-        let original = *self.calls.entry(call_id.clone()).or_insert(turn);
-        let outcome = self.apply(proposal, original).await.unwrap_or_else(failed);
+        let (original, focus) = self
+            .calls
+            .entry(call_id.clone())
+            .or_insert((turn, focus))
+            .clone();
+        let outcome = self
+            .apply(proposal, original, focus.as_ref())
+            .await
+            .unwrap_or_else(failed);
         Ok(VoiceToolResult { call_id, outcome })
     }
-    async fn apply(&mut self, proposal: Proposal, turn: Option<u64>) -> Result<Outcome, Error> {
+    async fn apply(
+        &mut self,
+        proposal: Proposal,
+        turn: Option<u64>,
+        focus: Option<&Focus>,
+    ) -> Result<Outcome, Error> {
         if !matches!(proposal, Proposal::Status { .. }) {
             let Some(turn) = turn else {
                 return Err(Error::Refused);
@@ -722,8 +741,10 @@ impl<'a> Work<'a> {
                 return Err(Error::Refused);
             }
         }
+        let current = matches!(&proposal, Proposal::Steer { work_id, .. } if work_id == "current");
         let target = match &proposal {
             Proposal::Submit { .. } => None,
+            Proposal::Steer { .. } if current => None,
             Proposal::Steer { work_id, .. }
             | Proposal::Status { work_id }
             | Proposal::CancelSpecific { work_id } => {
@@ -764,15 +785,26 @@ impl<'a> Work<'a> {
             }
             Proposal::Submit { prompt } | Proposal::Steer { prompt, .. } => {
                 let logical = format!("{}:{}", self.scope, turn.ok_or(Error::Refused)?);
-                let receipt = self
-                    .sessions
-                    .voice_submit(
-                        &self.binding,
-                        &logical,
-                        &prompt,
-                        target.map(|(_, receipt)| receipt),
-                    )
-                    .await?;
+                let receipt = if current {
+                    let focus = focus.ok_or(Error::Refused)?;
+                    if let Some(input) = focus.voice_work()
+                        && !input.as_str().is_some_and(|id| self.admitted.contains_key(id))
+                    {
+                        return Err(Error::Refused);
+                    }
+                    self.sessions
+                        .voice_steer(&self.binding, &logical, &prompt, focus)
+                        .await?
+                } else {
+                    self.sessions
+                        .voice_submit(
+                            &self.binding,
+                            &logical,
+                            &prompt,
+                            target.map(|(_, receipt)| receipt),
+                        )
+                        .await?
+                };
                 let work_id = receipt
                     .input_id
                     .as_lossless()
@@ -794,7 +826,7 @@ impl<'a> Work<'a> {
 }
 
 enum Action {
-    Tool(VoiceToolCall, Option<u64>),
+    Tool(VoiceToolCall, Option<u64>, Option<Focus>),
     Usage(live::VoiceUsage),
 }
 
@@ -966,12 +998,14 @@ async fn conversation(
     model: &str,
 ) -> Result<(), VoiceError> {
     let (send, receive) = async_channel::bounded(16);
+    let sessions = work.sessions;
+    let session = work.session;
     let revoked = Mutex::new(HashSet::<String>::new());
     let actions = async {
         let mut response = 0u64;
         while let Ok(action) = receive.recv().await {
             match action {
-                Action::Tool(call, turn) => {
+                Action::Tool(call, turn, focus) => {
                     if receive.is_closed()
                         || revoked
                             .lock()
@@ -980,7 +1014,7 @@ async fn conversation(
                     {
                         continue;
                     }
-                    let result = work.propose(call, turn).await?;
+                    let result = work.propose(call, turn, focus).await?;
                     if receive.is_closed()
                         || revoked
                             .lock()
@@ -1025,6 +1059,7 @@ async fn conversation(
         };
         let enqueue = |action| send.try_send(action).map_err(|_| VoiceError::Overloaded);
         let mut turns = Turns::default();
+        let mut focus = None;
         let mut muted = false;
         let mut playback = ProviderPlayback::default();
         let mut frame = Vec::with_capacity(live::FRAME_BYTES);
@@ -1088,7 +1123,9 @@ async fn conversation(
                         playback.audio(output_id, pcm, &emit)?;
                     }
                     Some(Event::SpeechStarted) => {
-                        turns.started();
+                        if turns.started() {
+                            focus = sessions.voice_focus(session);
+                        }
                         if let Some(status) = playback.signal(None)? {
                             emit(VoiceEvent::Status(status))?;
                         }
@@ -1102,7 +1139,9 @@ async fn conversation(
                             emit(VoiceEvent::Status(status))?;
                         }
                     }
-                    Some(Event::ToolCall(call)) => enqueue(Action::Tool(call, turns.completed))?,
+                    Some(Event::ToolCall(call)) => {
+                        enqueue(Action::Tool(call, turns.completed, focus.clone()))?;
+                    }
                     Some(Event::ToolCancelled { call_id }) => {
                         let mut cancelled = revoked.lock().unwrap_or_else(PoisonError::into_inner);
                         if cancelled.len() >= 256 {

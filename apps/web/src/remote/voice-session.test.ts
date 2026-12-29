@@ -256,3 +256,36 @@ test("an interrupted reply cannot reclaim the meter or interrupt twice before th
   expect(f.voice.state()).toMatchObject({ kind: "live", playing: true })
   f.voice.stop()
 })
+
+test("speech during playback reaches the provider and cuts only the current reply", async () => {
+  const f = await fixture()
+  await f.voice.start("ses_1", "openaiRealtime")
+  const capture = f.audioOpens[0]![0]
+  const receive = f.wireOpens[0]![1]
+  const loud = new Uint8Array(960).fill(32)
+  receive({ kind: "thinking" })
+  capture.playback("out_1")
+  expect(f.voice.state()).toMatchObject({ kind: "live", playing: true, thinking: false })
+  capture.frame(loud)
+  capture.frame(loud)
+  capture.frame(loud)
+  receive({ kind: "speechStarted" })
+  receive({ kind: "audio", outputID: "out_1", pcm: loud })
+  receive({ kind: "audio", outputID: "out_2", pcm: loud })
+  expect(f.calls.filter(Array.isArray)).toEqual([
+    ["send", 960], ["send", 960], ["interrupt audio", "out_1", 713], ["send", 960], ["play", "out_2", 960],
+  ])
+  f.voice.stop()
+})
+
+test("an unavailable microphone and a failed audio processor give different recovery steps", async () => {
+  for (const [name, hint] of [["NotReadableError", "Sound"], ["AudioProcessorError", "Reload"]] as const) {
+    const f = await fixture()
+    f.audioOpen(() => Promise.reject(new DOMException("private detail", name)))
+    await f.voice.start("ses_1", "geminiLive")
+    const state = f.voice.state()
+    expect(state.kind === "error" && state.message.includes(hint)).toBe(true)
+    expect(JSON.stringify(state).includes("private detail")).toBe(false)
+    expect(f.wireOpens).toHaveLength(0)
+  }
+})

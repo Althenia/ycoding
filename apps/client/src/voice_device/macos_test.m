@@ -106,6 +106,12 @@ int main(void) {
         assert(!open_engine_with_fallback(live, 24000, 512, fakeAttempt));
         assert(calls == 2);
 
-        puts("7 native synthetic capture, conversion, cursor, oldest-first and fallback checks passed");
+        yc_voice_prefer_output("ycoding-test-no-such-device");
+        AudioObjectID device = kAudioObjectUnknown;
+        assert(!resolve_output(&device));
+        yc_voice_prefer_output(NULL);
+        assert(resolve_output(&device));
+        assert(device == kAudioObjectUnknown);
+        puts("8 native synthetic capture, conversion, cursor, oldest-first, fallback and output checks passed");
     }
 }

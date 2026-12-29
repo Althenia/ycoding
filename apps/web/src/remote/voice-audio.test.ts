@@ -446,7 +446,9 @@ test("mic loss tears down capture, queued playback and timers once without deliv
 test("failed setup releases the context and every acquired or late microphone track", async () => {
   const device = fakeDevice()
   device.options.moduleError = new Error("worklet unavailable")
-  expect(await open([]).catch((error: unknown) => error)).toHaveProperty("message", "worklet unavailable")
+  expect(await open([]).catch((error: unknown) => error)).toMatchObject({
+    name: "AudioProcessorError", message: "worklet unavailable",
+  })
   expect(device.track.stopCalls).toBe(1)
   expect(device.context.state).toBe("closed")
 
@@ -454,7 +456,9 @@ test("failed setup releases the context and every acquired or late microphone tr
   let allowMicrophone = () => {}
   late.options.resume = () => Promise.reject(new Error("cannot resume"))
   late.options.microphone = () => new Promise((resolve) => { allowMicrophone = () => resolve(late.stream) })
-  expect(await open([]).catch((error: unknown) => error)).toHaveProperty("message", "cannot resume")
+  expect(await open([]).catch((error: unknown) => error)).toMatchObject({
+    name: "AudioOutputError", message: "cannot resume",
+  })
   expect(late.context.state).toBe("closed")
   expect(late.track.stopCalls).toBe(0)
   allowMicrophone()
@@ -541,5 +545,26 @@ test("bounds future playback and never advances an interrupted cursor through re
   expect(receipt?.playedSamples).toBeGreaterThan(0)
   expect(receipt?.playedSamples).toBeLessThan(240)
   expect(device.outputs.every((output) => output.stops === 1 || output.destination === undefined)).toBe(true)
+  audio.close()
+})
+
+test("interrupt in a network gap retires the audible prefix and keeps the microphone live", async () => {
+  const device = fakeDevice()
+  const frames: Uint8Array[] = []
+  const transitions: (string | undefined)[] = []
+  const audio = await open(frames, undefined, id => transitions.push(id))
+  audio.play("first", pcm(480))
+  const end = (device.outputs[0]?.startTime ?? -1) + 0.02
+  device.advance(end + 0.04, end + 0.01)
+  device.outputs[0]?.onended?.()
+  expect(audio.activeOutputID).toBeUndefined()
+  expect(audio.interrupt()).toEqual({ outputID: "first", playedSamples: 480 })
+  expect(audio.interrupt()).toBeUndefined()
+  audio.play("first", pcm(480))
+  expect(device.outputs).toHaveLength(1)
+  audio.play("next", pcm(480))
+  device.input(new Float32Array(device.context.sampleRate / 50).fill(0.2))
+  expect(frames).toHaveLength(1)
+  expect(transitions).toEqual(["first", undefined, "next"])
   audio.close()
 })

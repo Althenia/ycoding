@@ -583,6 +583,18 @@ impl Coordinator {
         Ok(lock.lock_owned().await)
     }
 
+    pub(super) fn voice_focus(&self, id: &session::Id) -> Option<super::voice::Focus> {
+        let admission = {
+            let state = self.0.state.try_lock().ok()?;
+            let entry = state.entries.get(id)?;
+            if state.closed || entry.turn.is_some() || entry.stopping || entry.settling {
+                return None;
+            }
+            entry.admission.clone()
+        };
+        admission.lock_owned().now_or_never()?.as_ref()?.focus()
+    }
+
     pub(super) async fn voice_admission(
         &self,
         id: &session::Id,

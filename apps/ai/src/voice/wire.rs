@@ -53,7 +53,7 @@ pub(super) fn valid_id(id: &str) -> bool {
 pub(super) fn tool_definitions() -> Vec<Value> {
     [
         ("submit", "Propose new work in the current YCoding Session.", false, true),
-        ("steer", "Propose new direction for one existing work item.", true, true),
+        ("steer", "Propose an explicit correction to one active turn. Use 'current' for the running chat turn.", true, true),
         ("status", "Read the status of one existing work item.", true, false),
         ("cancel_specific", "Propose cancellation of exactly one existing work item.", true, false),
     ]
@@ -63,7 +63,12 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         let mut required = Vec::new();
         if work {
             required.push("work_id");
-            properties.insert("work_id".into(), json!({"type":"string", "description":"The exact work ID previously provided by YCoding."}));
+            let target = if name == "steer" {
+                "The returned work ID or 'current' for the running chat turn."
+            } else {
+                "The exact work ID previously provided by YCoding."
+            };
+            properties.insert("work_id".into(), json!({"type":"string", "description":target}));
         }
         if prompt {
             required.push("prompt");

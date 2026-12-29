@@ -2119,6 +2119,10 @@ impl Local {
             let mut promoted_skills = Vec::new();
             if promoting {
                 let voice_only = to_promote.iter().all(super::voice::owns_pending);
+                let direct = matches!(
+                    to_promote.as_slice(),
+                    [input] if super::pending::edit_revision(input).is_some()
+                );
                 if !voice_only {
                     *request.cancellation.voice_turn().await = None;
                 }
@@ -2212,7 +2216,7 @@ impl Local {
                         }
                         break (prepared, trace);
                     };
-                    if voice_only {
+                    if voice_only || direct {
                         super::voice::promoted(&request, &input).await;
                     }
                     work_promoted |= !react::is_notice(&input);

@@ -73,6 +73,9 @@ function audioSetupMessage(cause: unknown) {
   if (issue) return issue
   const name = cause instanceof Error || cause instanceof DOMException ? cause.name : undefined
   if (name === "NotAllowedError" || name === "SecurityError") return "Microphone permission was denied. Allow it in your browser, then try again."
+  if (name === "NotReadableError") return "The microphone could not start. Check Sound input settings and close other recording apps, then try again."
+  if (name === "AudioProcessorError") return "The browser could not load voice processing. Reload this page over HTTPS and try again."
+  if (name === "NotSupportedError") return outputUnavailable
   if (name === "NotFoundError") return "No microphone was found. Connect one, then try again."
   return "Cannot open the microphone. Check your device, then try again."
 }
@@ -138,7 +141,12 @@ export function createVoiceSession(options: Options) {
         lost: reason => failed(attempt, reason === "output" ? outputUnavailable : "Microphone access was lost. Check your device or permission, then start again."),
         playback: (id) => {
           if (id !== undefined && attempt.interrupted.has(id)) return
-          if (active === attempt && state.kind === "live" && state.playing !== (id !== undefined)) update({ ...state, playing: id !== undefined })
+          if (active !== attempt || state.kind !== "live") return
+          const playing = id !== undefined
+          if (state.playing !== playing || (playing && state.thinking)) {
+            attempt.speechFrames = 0
+            update({ ...state, playing, thinking: !playing && state.thinking })
+          }
         },
       }, signal).catch((cause: unknown) => { failed(attempt, audioSetupMessage(cause)); return undefined })
       if (!audio) return

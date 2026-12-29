@@ -33,8 +33,8 @@ unsafe extern "C" {
     fn yc_voice_permission() -> i32;
     fn yc_voice_output_name(buffer: *mut c_char, size: u32) -> bool;
     fn yc_voice_request_permission();
-    fn yc_voice_open() -> *mut c_void;
-    fn yc_voice_open_live() -> *mut c_void;
+    fn yc_voice_open(issue: *mut i32) -> *mut c_void;
+    fn yc_voice_open_live(issue: *mut i32) -> *mut c_void;
     fn yc_voice_open_output() -> *mut c_void;
     fn yc_voice_running(handle: *mut c_void) -> bool;
     fn yc_voice_mute(handle: *mut c_void, muted: bool);
@@ -49,7 +49,7 @@ pub(super) struct Audio(NonNull<c_void>);
 
 impl Audio {
     fn open() -> Result<Self, String> {
-        Self::from(unsafe { yc_voice_open() })
+        Self::from(yc_voice_open)
     }
 
     fn open_output() -> Result<Self, String> {
@@ -61,13 +61,22 @@ impl Audio {
     }
 
     pub(super) fn open_live() -> Result<Self, String> {
-        Self::from(unsafe { yc_voice_open_live() })
+        Self::from(yc_voice_open_live)
     }
 
-    fn from(handle: *mut c_void) -> Result<Self, String> {
-        NonNull::new(handle).map(Self).ok_or_else(|| {
-            "Could not open the macOS microphone and speaker for voice. Check the default audio devices, then start voice again.".into()
-        })
+    fn from(open: unsafe extern "C" fn(*mut i32) -> *mut c_void) -> Result<Self, String> {
+        let mut issue = 0;
+        if let Some(handle) = NonNull::new(unsafe { open(&mut issue) }) {
+            return Ok(Self(handle));
+        }
+        let message = match issue {
+            1 => "No usable microphone input. Select a working input in macOS Sound settings, then start voice again.",
+            2 => "The selected speaker is unavailable. Reconnect it or select an available output in Voice & audio.",
+            3 => "Cannot convert the microphone format. Try the built-in mic or select 48 kHz in Audio MIDI Setup.",
+            4 => "Cannot start microphone capture. Check the input in macOS Sound settings and restart voice.",
+            _ => "macOS could not start duplex audio. Try the built-in microphone and speakers in Sound settings, then restart voice.",
+        };
+        Err(message.into())
     }
 }
 
