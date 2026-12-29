@@ -41,7 +41,6 @@ pub mod presentation;
 pub mod project_home;
 pub mod project_notify;
 pub mod quota_interval;
-#[cfg(any(target_os = "macos", test))]
 mod reasoning_markdown;
 #[cfg(any(target_os = "macos", test))]
 mod reasoning_syntax;
@@ -67,7 +66,6 @@ mod unsent;
 mod updates;
 pub mod usage;
 mod view;
-#[cfg(target_os = "macos")]
 pub mod voice;
 pub mod voice_audio;
 pub mod workbench;
