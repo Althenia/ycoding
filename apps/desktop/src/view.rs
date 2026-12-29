@@ -237,17 +237,17 @@ impl DraftEditor {
         Ok(caret)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn images(&self) -> &[crate::ui::DraftImage] {
         &self.images
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn has_images(&self) -> bool {
         !self.images.is_empty()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn image_prompt_error(&self) -> Option<&'static str> {
         if self.has_images() && self.text.starts_with('/') {
             return Some("Send clipboard images in a message so their text markers are preserved.");
