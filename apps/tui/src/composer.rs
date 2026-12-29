@@ -1,6 +1,6 @@
 use crate::style::{Color, ContentStyle};
 use crate::{
-    chrome::{ACTIVE, ERROR, INFO, RAISED, SUCCESS, TEXT, WARNING},
+    chrome::{ACTIVE, ERROR, INFO, SELECTED, SUCCESS, TEXT, WARNING},
     dialog::{PANEL, SUBDUED, style},
     dock::{INSET, RIGHT},
     session::App,
@@ -19,7 +19,6 @@ use ycoding_client::{Client, Scope};
 const STATUS_WIDTH: usize = 16;
 const AGENT_WIDTH: usize = 16;
 const TITLE_MIN_WIDTH: usize = 8;
-const ROW_INSET: usize = 1;
 // `session.subagent.list` accepts at most 10 tasks per page.
 const PAGE_LIMIT: usize = 10;
 
@@ -134,6 +133,21 @@ pub(crate) struct State {
     steer: Option<(String, String, String)>,
     removed: Vec<(String, String)>,
     removed_shells: Vec<(String, crate::shell::Shell)>,
+}
+
+impl State {
+    pub(crate) fn session_parents(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.page
+            .iter()
+            .flat_map(|page| &page.tasks)
+            .filter_map(|task| Some((field(task, "sessionID")?, field(task, "parentID")?)))
+            .chain(
+                self.side
+                    .chats
+                    .iter()
+                    .filter_map(|chat| Some((field(chat, "id")?, field(chat, "parentID")?))),
+            )
+    }
 }
 
 #[derive(Clone)]
@@ -406,6 +420,7 @@ pub(crate) enum Next {
     DeleteReview(crate::decision::Identity),
     RefreshReviews,
     ProjectWrite(Box<crate::projects::Write>),
+    DeleteMember(String),
     ProjectSettings,
     SideChats,
 }
@@ -452,6 +467,18 @@ struct Entry<'a> {
     pinned: bool,
     question: Option<&'a str>,
     recovery: Option<&'a str>,
+}
+
+impl Entry<'_> {
+    fn status(&self) -> &str {
+        if self.recovery.is_some() {
+            "stopped"
+        } else if self.state == "waiting" {
+            "? awaiting"
+        } else {
+            self.state
+        }
+    }
 }
 
 pub(crate) fn blocked(app: &App) -> bool {
@@ -986,6 +1013,7 @@ fn project_key(app: &mut App, key: &Key) -> Next {
             Next::Switch(id)
         }
         crate::projects::Outcome::Write(write) => Next::ProjectWrite(Box::new(write)),
+        crate::projects::Outcome::DeleteSession(id) => Next::DeleteMember(id),
         _ => Next::None,
     }
 }
@@ -1015,13 +1043,17 @@ fn steer_key(app: &mut App, key: &Key) -> Next {
     Next::None
 }
 
-pub(crate) fn shell_undo(app: &App) -> Option<&Shell> {
+pub(crate) fn archived_shells(app: &App) -> impl Iterator<Item = &Shell> {
     app.composer
         .removed_shells
         .iter()
         .rev()
-        .find(|(session, _)| Some(session) == app.id.as_ref())
+        .filter(|(session, _)| Some(session) == app.id.as_ref())
         .map(|(_, shell)| shell)
+}
+
+pub(crate) fn shell_undo(app: &App) -> Option<&Shell> {
+    archived_shells(app).next()
 }
 
 fn record_key(app: &mut App, parent: String, child: &str) -> Next {
@@ -1992,29 +2024,6 @@ fn gap(width: usize) -> (ContentStyle, String) {
     text(" ".repeat(width), TEXT)
 }
 
-fn on(spans: Spans, bg: Color) -> Spans {
-    spans
-        .into_iter()
-        .map(|(mut style, text)| {
-            style.background_color = Some(bg);
-            (style, text)
-        })
-        .collect()
-}
-
-fn fill(mut spans: Spans, width: usize, bg: Color) -> Spans {
-    let used = spans
-        .iter()
-        .map(|(_, text)| terminal::cell_width(text))
-        .sum::<usize>();
-    spans.push((
-        style(TEXT, bg, false),
-        " ".repeat(width.saturating_sub(used)),
-    ));
-    spans
-}
-
-const MARK: &str = "▸ ";
 const SUMMARY_MIN_WIDTH: usize = 16;
 const OWNER_WIDTH: usize = 20;
 
@@ -2038,12 +2047,20 @@ impl Row {
     fn line(self, width: usize) -> Line {
         let mut spans = match self.mark {
             Some((fg, bg)) => vec![
-                gap(INSET - terminal::cell_width(MARK)),
-                (style(fg, bg, true), MARK.to_owned()),
+                (style(fg, bg, false), "▌".into()),
+                (style(fg, bg, true), "▸ ".into()),
             ],
             None => vec![gap(INSET)],
         };
         spans.extend(self.spans);
+        if let Some((_, bg)) = self.mark {
+            let mut remaining = width.saturating_sub(RIGHT);
+            for (ink, text) in &mut spans {
+                ink.background_color = Some(bg);
+                remaining = remaining.saturating_sub(terminal::cell_width(text));
+            }
+            spans.push((style(TEXT, bg, false), " ".repeat(remaining)));
+        }
         let line = crate::chrome::line(spans, width, PANEL);
         match self.hit {
             Some(hit) => line.action(hit),
@@ -2069,20 +2086,37 @@ pub(crate) fn column(value: &str, cells: usize) -> String {
 pub(crate) fn panel(
     app: &App,
     width: usize,
-    height: usize,
+    room: usize,
     now: u64,
 ) -> (Vec<Line>, Option<(u16, u16)>) {
-    let Some(tab) = visible(app) else {
+    let Some(tab) = visible(app).filter(|_| room > 0 && width > 0) else {
         return (Vec::new(), None);
     };
+    let layout = crate::dock::layout(room);
     let inner = width.saturating_sub(INSET + RIGHT);
-    let viewport = crate::dock::viewport(height);
-    let top = crate::dock::top(height);
-    let split = tab == Tab::Subagents && width >= 120 && viewport >= 9;
-    let list_width = if split { inner * 5 / 12 } else { inner };
+    let tasks = if tab == Tab::Subagents {
+        entries(app)
+    } else {
+        Vec::new()
+    };
+    let preview = selected(app, &tasks).filter(|_| layout.body.len() >= 4 && inner >= 16);
+    const MIN_ROSTER: usize = 69;
+    const MIN_PREVIEW: usize = 32;
+    let split = preview.is_some() && inner >= MIN_ROSTER + MIN_PREVIEW && layout.body.len() >= 5;
+    let list_width = if split {
+        (inner * 2 / 3).max(MIN_ROSTER)
+    } else {
+        inner
+    };
+    let stacked = if preview.is_some() && !split {
+        (layout.body.len() / 3).clamp(2, 4)
+    } else {
+        0
+    };
+    let viewport = layout.body.len() - stacked;
     let dock = match tab {
-        Tab::Projects => projects(app, inner, viewport.saturating_sub(top).max(1), now),
-        Tab::Subagents => Some(subagents(app, list_width, now)),
+        Tab::Projects => projects(app, inner, viewport, now),
+        Tab::Subagents => Some(subagents(app, &tasks, list_width, now)),
         Tab::Review => Some(reviews(app, inner)),
         Tab::Shell => Some(shells(app, inner, now)),
         Tab::SideChats => None,
@@ -2090,40 +2124,49 @@ pub(crate) fn panel(
     let Some(dock) = dock else {
         return (Vec::new(), None);
     };
-    let offset = scroll_offset(dock.body.len(), dock.focus, viewport, top);
+    let offset = dock
+        .focus
+        .saturating_sub(viewport / 2)
+        .min(dock.body.len().saturating_sub(viewport));
     let caret = dock.caret.and_then(|(column, row)| {
-        let row = (top + usize::from(row))
+        let row = usize::from(row)
             .checked_sub(offset)
             .filter(|row| *row < viewport)?;
-        Some((column + INSET as u16, (crate::dock::LEAD + 2 + row) as u16))
+        Some((column + INSET as u16, (layout.body.start + row) as u16))
     });
-    let mut rows = std::iter::repeat_with(Row::default)
-        .take(crate::dock::LEAD)
-        .collect::<Vec<_>>();
-    rows.push(tabs(app, tab).into());
-    rows.push(Row::default());
-    rows.extend(scrolled(dock.body, offset, viewport, top));
-    rows.extend([
-        Row::default(),
-        dock.note,
-        Row::default(),
-        dock.hints,
-        Row::default(),
-    ]);
-    let mut lines = rows
-        .into_iter()
-        .map(|row| row.line(width))
-        .collect::<Vec<_>>();
-    if split {
-        let entries = entries(app);
-        if let Some(entry) = selected(app, &entries) {
-            let start = crate::dock::LEAD + 2 + top.saturating_sub(offset);
-            let end = crate::dock::LEAD + 2 + viewport;
-            let left = INSET + list_width + 1;
-            let pane = child_preview(app, entry, width - left, end - start, now);
-            for (line, preview) in lines[start..end].iter_mut().zip(pane) {
-                *line = crate::rail::join(line.clone(), preview, left);
-            }
+    let mut lines = vec![Row::default().line(width); layout.height];
+    if layout.body.start > 0 {
+        lines[layout.tabs] = Row::from(tabs(app, tab)).line(width);
+    }
+    if layout.note >= layout.body.end {
+        lines[layout.note] = dock.note.line(width);
+    }
+    if layout.hints >= layout.body.end {
+        lines[layout.hints] = dock.hints.line(width);
+    }
+    for (line, row) in lines[layout.body.clone()]
+        .iter_mut()
+        .take(viewport)
+        .zip(dock.body.into_iter().skip(offset))
+    {
+        *line = row.line(list_width + INSET + RIGHT);
+    }
+    if let Some(entry) = preview {
+        let left = if split { INSET + list_width + 1 } else { 0 };
+        let start = if split {
+            layout.body.start
+        } else {
+            layout.body.end - stacked
+        };
+        let area = &mut lines[start..layout.body.end];
+        let pane = child_preview(app, entry, width - left, area.len(), now);
+        for (line, preview) in area.iter_mut().zip(pane) {
+            *line = if split {
+                let roster = std::mem::replace(line, Line::new("", terminal::Ink::Normal));
+                crate::rail::join(roster, preview, left)
+            } else {
+                preview
+            };
         }
     }
     (lines, caret)
@@ -2132,39 +2175,43 @@ pub(crate) fn panel(
 fn child_preview(app: &App, entry: &Entry, width: usize, height: usize, now: u64) -> Vec<Line> {
     let mut canvas = crate::projects::Canvas::filled((width, height), crate::chrome::BAND);
     let right = width - RIGHT;
-    let safe = |text: &str| terminal::trim_cells(&terminal::safe(text), right - 2);
+    let left = if height >= 5 { 2 } else { INSET };
+    let cells = right - left;
+    let safe = |text: &str| terminal::trim_cells(&terminal::safe(text), cells);
     let agent = field(entry.task, "agent").unwrap_or("subagent");
+    let title = field(entry.task, "description").unwrap_or(entry.id);
     canvas.band(0, 0, width, crate::chrome::CHROME);
     canvas.text(
-        2,
+        left,
         0,
         right,
-        &safe(&format!("OUTPUT PREVIEW   ·   {agent}")),
+        &safe(&format!(
+            "OUTPUT PREVIEW   ·   {}",
+            if height == 2 { title } else { agent }
+        )),
         INFO,
         true,
     );
-    canvas.text(
-        2,
-        1,
-        right,
-        &safe(field(entry.task, "description").unwrap_or(entry.id)),
-        TEXT,
-        true,
-    );
-    let meta = metadata(
-        app,
-        entry,
-        width + STATUS_WIDTH + AGENT_WIDTH + TITLE_MIN_WIDTH,
-        now,
-    );
-    canvas.text(
-        2,
-        2,
-        right,
-        &safe(&format!("{}   {meta}", entry.state)),
-        SUBDUED,
-        false,
-    );
+    if height >= 3 {
+        canvas.text(left, 1, right, &safe(title), TEXT, true);
+    }
+    if height >= 4 {
+        let status = terminal::safe(entry.status());
+        let meta = metadata(
+            app,
+            entry,
+            cells.saturating_sub(terminal::cell_width(&status) + 3),
+            now,
+        );
+        canvas.text(
+            left,
+            2,
+            right,
+            &safe(&format!("{status}   {meta}")),
+            SUBDUED,
+            false,
+        );
+    }
     let result = app
         .transcript
         .messages
@@ -2186,14 +2233,15 @@ fn child_preview(app: &App, entry: &Entry, width: usize, height: usize, now: u64
     } else {
         ("No output reported", SUBDUED)
     };
+    let start = (height - 1).min(4);
     for (row, text) in body
         .lines()
         .take(height)
-        .flat_map(|line| terminal::wrap(&terminal::safe(line), right - 2))
-        .take(height.saturating_sub(4))
+        .flat_map(|line| terminal::wrap(&terminal::safe(line), cells))
+        .take(height - start)
         .enumerate()
     {
-        canvas.text(2, row + 4, right, &text, ink, false);
+        canvas.text(left, row + start, right, &text, ink, false);
     }
     canvas.frame(None).lines
 }
@@ -2370,7 +2418,7 @@ fn reviews(app: &App, width: usize) -> Dock {
         }
         spans.push(text(terminal::trim_cells(&summary, summary_cells), TEXT));
         body.push(Row {
-            mark: active.then_some((SUCCESS, PANEL)),
+            mark: active.then_some((ACTIVE, SELECTED)),
             spans,
             hit: request
                 .review_key()
@@ -2393,36 +2441,26 @@ fn reviews(app: &App, width: usize) -> Dock {
             ("Esc", "close"),
         ]
     };
-    for key in ["↑↓", "r", "Enter", "del"] {
-        if hints_width(&hints) <= width {
+    for key in ["↑↓", "r", "del", "Enter"] {
+        if hints_width(&hints).saturating_sub(hints.len().saturating_sub(1)) <= width {
             break;
         }
         hints.retain(|(hint, _)| *hint != key);
+    }
+    let compact = hints_width(&hints) > width;
+    let mut hints = spaced(hints);
+    if compact {
+        for (_, _, after) in &mut hints {
+            *after = (*after).min(2);
+        }
     }
     Dock {
         body,
         focus: lead + selected,
         note,
-        hints: hint_row(spaced(hints)).into(),
+        hints: hint_row(hints).into(),
         caret: None,
     }
-}
-
-fn scrolled(body: Vec<Row>, offset: usize, viewport: usize, top: usize) -> Vec<Row> {
-    let mut shown = std::iter::repeat_with(Row::default)
-        .take(top)
-        .chain(body)
-        .skip(offset)
-        .take(viewport)
-        .collect::<Vec<_>>();
-    shown.resize_with(viewport, Row::default);
-    shown
-}
-
-fn scroll_offset(rows: usize, focus: usize, viewport: usize, top: usize) -> usize {
-    (top + focus)
-        .saturating_sub(viewport / 2)
-        .min((top + rows).saturating_sub(viewport))
 }
 
 pub(crate) fn active_agents(app: &App) -> usize {
@@ -2496,7 +2534,7 @@ fn tabs(app: &App, tab: Tab) -> Spans {
             Tab::SideChats => "Side chats",
         };
         spans.push(if *item == tab {
-            bold(label, INFO)
+            bold(label, ACTIVE)
         } else {
             text(label, SUBDUED)
         });
@@ -2523,10 +2561,9 @@ fn tabs(app: &App, tab: Tab) -> Spans {
 
 type Hints<'a> = Vec<(&'a str, &'static str, usize)>;
 
-fn subagents(app: &App, width: usize, now: u64) -> Dock {
+fn subagents(app: &App, entries: &[Entry], width: usize, now: u64) -> Dock {
     let answer = app.keymap.display(ANSWER);
     let pin = app.keymap.display("session_task_pin_toggle");
-    let entries = entries(app);
     let parent = parent(app);
     let page = app
         .composer
@@ -2536,7 +2573,7 @@ fn subagents(app: &App, width: usize, now: u64) -> Dock {
     let (older, newer) = page.map_or((false, false), |page| {
         (page.older.is_some(), page.newer.is_some())
     });
-    let index = selected_index(app, &entries);
+    let index = selected_index(app, entries);
     let mut rows = Vec::new();
     let mut focus = 0;
     let mut task_rows = Vec::new();
@@ -2727,7 +2764,7 @@ fn subagents(app: &App, width: usize, now: u64) -> Dock {
         .into_iter()
         .enumerate()
         .map(|(at, spans)| Row {
-            mark: (at == focus && tasks.contains_key(&at)).then_some((ACTIVE, RAISED)),
+            mark: (at == focus && tasks.contains_key(&at)).then_some((ACTIVE, SELECTED)),
             hit: tasks.remove(&at).map(|id| terminal::Hit::SubagentTask {
                 id,
                 right: INSET + width,
@@ -2756,14 +2793,7 @@ fn clip(value: &str, width: usize) -> String {
 }
 
 fn subagent_row(app: &App, entry: &Entry, chosen: bool, width: usize, now: u64) -> Spans {
-    let status = if entry.recovery.is_some() {
-        "stopped"
-    } else {
-        match entry.state {
-            "waiting" => "? awaiting",
-            state => state,
-        }
-    };
+    let status = terminal::safe(entry.status());
     let status_color = if entry.question.is_some() || entry.recovery.is_some() {
         WARNING
     } else if entry.state == "running" {
@@ -2774,17 +2804,24 @@ fn subagent_row(app: &App, entry: &Entry, chosen: bool, width: usize, now: u64) 
         SUBDUED
     };
     let current = app.id.as_deref() == Some(entry.id);
-    let agent = terminal::trim_cells(field(entry.task, "agent").unwrap_or_default(), AGENT_WIDTH);
-    let metadata = metadata(app, entry, width, now);
-    let room = width
-        .saturating_sub(ROW_INSET + STATUS_WIDTH)
-        .saturating_sub(terminal::cell_width(&agent) + terminal::cell_width(&metadata));
-    let title = format!("· {}", field(entry.task, "description").unwrap_or_default());
+    let agent = terminal::trim_cells(
+        &terminal::safe(field(entry.task, "agent").unwrap_or_default()),
+        AGENT_WIDTH,
+    );
+    let available = width.saturating_sub(STATUS_WIDTH + terminal::cell_width(&agent));
+    let metadata = metadata(
+        app,
+        entry,
+        available.saturating_sub(TITLE_MIN_WIDTH + 4),
+        now,
+    );
+    let room = available.saturating_sub(terminal::cell_width(&metadata));
+    let title = format!("· {}", field(entry.task, "description").unwrap_or(entry.id));
     let title = terminal::trim_cells(&terminal::safe(&title), room.saturating_sub(4));
     let agent_color = if chosen || current { INFO } else { TEXT };
     let mut spans = vec![
-        text(clip(status, STATUS_WIDTH), status_color),
-        gap(STATUS_WIDTH.saturating_sub(terminal::cell_width(status))),
+        text(clip(&status, STATUS_WIDTH), status_color),
+        gap(STATUS_WIDTH.saturating_sub(terminal::cell_width(&status))),
         (style(agent_color, PANEL, chosen), agent),
         gap(2),
     ];
@@ -2792,31 +2829,32 @@ fn subagent_row(app: &App, entry: &Entry, chosen: bool, width: usize, now: u64) 
     spans.push(text(title, SUBDUED));
     spans.push(gap(room.saturating_sub(2 + used)));
     spans.push(text(metadata, SUBDUED));
-    let bg = if chosen { RAISED } else { PANEL };
-    on(fill(spans, width, bg), bg)
+    spans
 }
 
-fn metadata(app: &App, entry: &Entry, width: usize, now: u64) -> String {
-    let budget = width.saturating_sub(ROW_INSET + STATUS_WIDTH + AGENT_WIDTH + TITLE_MIN_WIDTH + 4);
+fn metadata(app: &App, entry: &Entry, budget: usize, now: u64) -> String {
     let model = &entry.task["model"];
     let model = field(model, "providerID")
         .zip(field(model, "id"))
         .map(|(provider, id)| {
             let variant = field(model, "variant").map_or_else(String::new, |v| format!("#{v}"));
-            format!("{provider}/{id}{variant}")
+            terminal::safe(&format!("{provider}/{id}{variant}"))
         });
     let cache = app.composer.cache.get(entry.id).map_or_else(
         || "—".to_owned(),
         |ratio| format!("{}% step hit", (ratio * 100.0).round() as i64),
     );
     let created = entry.task["time"]["created"].as_u64();
-    let end = if active(entry.state) {
-        now
+    let end = if active(entry.state) && entry.recovery.is_none() {
+        Some(now)
     } else {
-        entry.task["time"]["updated"].as_u64().unwrap_or(now)
+        entry.task["time"]["updated"].as_u64()
     };
-    let elapsed = created.map(|created| duration(end.saturating_sub(created)));
-    let status = (entry.state == "running").then(|| "attached".to_owned());
+    let elapsed = created
+        .zip(end)
+        .map(|(start, end)| duration(end.saturating_sub(start)));
+    let status =
+        (entry.state == "running" && entry.recovery.is_none()).then(|| "attached".to_owned());
     let fields = [model, status, Some(cache), elapsed]
         .into_iter()
         .flatten()
@@ -2931,7 +2969,7 @@ fn shells(app: &App, width: usize, now: u64) -> Dock {
             .into_iter()
             .enumerate()
             .map(|(index, spans)| Row {
-                mark: (index == focus).then_some((ACTIVE, RAISED)),
+                mark: (index == focus).then_some((ACTIVE, SELECTED)),
                 spans,
                 hit: None,
             })
@@ -2962,7 +3000,7 @@ fn shell_row(shell: &Shell, chosen: bool, width: usize, now: u64) -> Spans {
         owner_width.saturating_sub(2),
     );
     let command_box = width.saturating_sub(STATUS_WIDTH + owner_width + elapsed.len());
-    let spans = vec![
+    vec![
         text(terminal::trim_cells(&status, STATUS_WIDTH), status_color),
         gap(STATUS_WIDTH.saturating_sub(terminal::cell_width(&status).min(STATUS_WIDTH))),
         (style(TEXT, PANEL, chosen), command.clone()),
@@ -2970,9 +3008,7 @@ fn shell_row(shell: &Shell, chosen: bool, width: usize, now: u64) -> Spans {
         text(owner.clone(), SUBDUED),
         gap(owner_width.saturating_sub(terminal::cell_width(&owner))),
         text(elapsed, SUBDUED),
-    ];
-    let bg = if chosen { RAISED } else { PANEL };
-    on(fill(spans, width, bg), bg)
+    ]
 }
 
 pub(crate) struct SideView {
@@ -3092,7 +3128,7 @@ mod tests {
     use super::*;
     use crate::{
         launch::Selection,
-        testing::{compare, encode, fixture},
+        testing::{self, compare, encode, fixture, rgb},
         view,
     };
     use ycoding_client::Location;
@@ -3261,11 +3297,17 @@ mod tests {
             .position(|line| line.text.contains("▸ worker"))
             .unwrap();
         assert_eq!(row_index, crate::atelier::session_header_rows(&app, 40) + 1);
-        assert!(rendered.lines[row_index - 1].text.trim().is_empty());
-        assert!(rendered.lines[row_index + 1].text.trim().is_empty());
         let buffer = &crate::testing::draw(&rendered, true);
+        let chat = 29..116;
+        assert!(buffer.rows()[1].contains("YCoding"));
         for y in [row_index - 1, row_index + 1] {
-            assert!((0..120).all(|x| buffer.cell((x, y as u16)).unwrap().symbol() == " "));
+            let cells = terminal::cells(&rendered.lines[y], 120);
+            assert!(cells[chat.clone()].iter().all(|(_, text)| text == " "));
+            assert!(
+                buffer.row(y)[chat.clone()]
+                    .iter()
+                    .all(|cell| cell.symbol() == " ")
+            );
         }
         let line = rendered
             .lines
@@ -3273,7 +3315,7 @@ mod tests {
             .find(|line| line.text.contains("▸ worker"))
             .unwrap();
         let cells = terminal::cells(line, 120);
-        assert_eq!(cells[3].1, "◦");
+        assert_eq!(cells[chat.start + 3].1, "◦");
         assert!(line.text.contains("↑ parent"));
     }
 
@@ -3521,8 +3563,15 @@ mod tests {
                     .lines
                     .iter()
                     .enumerate()
-                    .find_map(|(row, line)| line.text.find("Task ses_child").map(|col| (row, col)))
+                    .find_map(|(row, line)| {
+                        let at = line.text.find("Task ses_child")?;
+                        Some((row, terminal::cell_width(&line.text[..at])))
+                    })
                     .unwrap();
+                assert_eq!(
+                    app.react(Key::MouseDown { row, col }, SIZE),
+                    Some(Next::None)
+                );
                 Key::Click { row, col }
             } else {
                 Key::Enter
@@ -3981,7 +4030,7 @@ mod tests {
             ]),
         );
         assert_eq!(app.subagents, 2);
-        let lines = text(&app, SIZE);
+        let lines = dock(&app, SIZE);
         let row = |needle: &str| {
             lines
                 .iter()
@@ -4054,7 +4103,8 @@ mod tests {
         app.react(Key::Up, SIZE);
         assert_eq!(app.react(Key::Up, SIZE), Some(Next::None));
         assert!(app.composer.tab.is_none());
-        assert_eq!(app.react(Key::Ctrl('p'), SIZE), Some(Next::None));
+        assert_eq!(app.react(Key::Ctrl('x'), SIZE), Some(Next::None));
+        assert_eq!(app.react(Key::Char('/'), SIZE), Some(Next::None));
         assert!(matches!(app.modal, crate::session::Modal::Commands(_)));
     }
 
@@ -4092,11 +4142,16 @@ mod tests {
         let mut stopped = task("ses_a", "running", 1);
         stopped["stoppedRecovery"] = json!({"itemID": "rev_1"});
         settle(&mut app, json!([stopped]));
-        let lines = text(&app, SIZE);
+        let lines = dock(&app, SIZE);
         assert!(
             lines
                 .iter()
-                .any(|line| line.starts_with(" ▸ stopped         explore"))
+                .any(|line| line.starts_with("▌▸ stopped         explore"))
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("running") || line.contains("attached"))
         );
         assert!(
             lines
@@ -4304,9 +4359,9 @@ mod tests {
             shell("sh_b", "running", 2_000),
         ];
         app.composer.tab = Some(Tab::Shell);
-        let lines = text(&app, SIZE);
+        let lines = dock(&app, SIZE);
         let running = lines.iter().position(|line| line == "   Running").unwrap();
-        assert!(lines[running + 1].starts_with(" ▸ running         echo sh_b"));
+        assert!(lines[running + 1].starts_with("▌▸ running         echo sh_b"));
         assert_eq!(lines[running + 2], "");
         assert_eq!(lines[running + 3], "   Archived");
         assert!(lines[running + 4].starts_with("   exited          echo sh_a"));
@@ -4315,15 +4370,20 @@ mod tests {
         assert!(lines.iter().any(|line| {
             line.starts_with("   Enter view output   ↑↓ move    ⌃x k kill   Esc close")
         }));
-        let styles = render(&app, SIZE)
-            .lines()
-            .nth(2 * (running + 1) + 2)
-            .unwrap()
-            .to_owned();
+        let grid = testing::grid(&view::session_frame(&app, SIZE, "local", None, 0));
+        let (x, y, width, _) = dock_area(&grid);
+        let selected = &grid.row(y + running + 1)[x..x + width - 4];
         assert!(
-            styles.contains("4d8eff/272a32b") && styles.contains("e0e2ed/272a32b"),
-            "{styles}"
+            selected
+                .iter()
+                .all(|cell| cell.bg == rgb(crate::chrome::SELECTED))
         );
+        assert_eq!(selected[0].fg, rgb(ACTIVE));
+        assert_eq!(selected[1].fg, rgb(ACTIVE));
+        assert!(selected[1].bold);
+        assert_eq!(selected[3].fg, rgb(SUCCESS));
+        assert_eq!(selected[19].fg, rgb(TEXT));
+        assert!(selected[19].bold);
         app.react(Key::Down, SIZE);
         assert_eq!(
             app.react(Key::Enter, SIZE),
@@ -4332,7 +4392,10 @@ mod tests {
     }
 
     fn row_of(lines: &[String], needle: &str) -> usize {
-        lines.iter().position(|line| line.contains(needle)).unwrap()
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} missing from\n{}", lines.join("\n")))
     }
 
     #[test]
@@ -4385,35 +4448,61 @@ mod tests {
     }
 
     const WIDE: (usize, usize) = (160, 50);
+    const ROOMY: (usize, usize) = (144, 46);
     const NARROW: (usize, usize) = (80, 24);
     const SLIM: (usize, usize) = (60, 30);
-    const FOCUS_WIDTH: usize = 148;
+
+    fn dock_area(grid: &testing::Grid) -> (usize, usize, usize, usize) {
+        let editor = grid.height - 4 - 5;
+        let left = grid
+            .row(editor + 1)
+            .iter()
+            .position(|cell| cell.symbol() == "❯")
+            .unwrap()
+            - 3;
+        assert_eq!(grid.row(editor)[left].symbol(), "▌");
+        let width = grid.row(editor)[left..]
+            .iter()
+            .take_while(|cell| cell.bg == rgb(PANEL))
+            .count();
+        let height = (0..editor)
+            .rev()
+            .take_while(|&y| {
+                [
+                    rgb(PANEL),
+                    rgb(SELECTED),
+                    rgb(crate::chrome::CHROME),
+                    rgb(crate::chrome::BAND),
+                ]
+                .contains(&grid.row(y)[left].bg)
+            })
+            .count();
+        assert!(
+            height > 0,
+            "no dock above the composer:\n{}",
+            grid.rows().join("\n")
+        );
+        (left, editor - height, width, height)
+    }
 
     fn dock(app: &App, size: (usize, usize)) -> Vec<String> {
-        let width = size.0.min(FOCUS_WIDTH);
         let frame = view::session_frame(app, size, "local", None, 0);
-        let encoded = encode(&frame, ((size.0 - width) / 2, 0, width, size.1));
-        let mut rows = encoded.lines().skip(1);
-        let mut dock = Vec::new();
-        while let (Some(line), Some(runs)) = (rows.next(), rows.next()) {
-            let panel = runs
-                .trim_start_matches('~')
-                .split_whitespace()
-                .next()
-                .and_then(|run| run.rsplit_once('/'))
-                .is_some_and(|(_, bg)| bg.starts_with("1d2027") || bg.starts_with("adc6ff"));
-            if panel {
-                let line = line.trim_start_matches('|');
-                dock.push(line.split('│').next().unwrap_or(line).trim_end().to_owned());
-            } else if !dock.is_empty() {
-                break;
-            }
-        }
-        dock
+        let grid = testing::grid(&frame);
+        let (x, y, width, height) = dock_area(&grid);
+        (y..y + height)
+            .map(|row| {
+                grid.row(row)[x..x + width]
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
     }
 
     fn columns(line: &str) -> Vec<(usize, usize)> {
-        let cells = line.replace('▸', " ").chars().collect::<Vec<_>>();
+        let cells = line.replace(['▌', '▸'], " ").chars().collect::<Vec<_>>();
         let mut found: Vec<(usize, usize)> = Vec::new();
         let mut blanks = 2;
         for (at, cell) in cells.iter().enumerate() {
@@ -4689,23 +4778,39 @@ mod tests {
             task("ses_a", "completed", 1),
             task("ses_b", "running", 2)
         ]));
-        let size = (144, 46);
-        let pane = |app: &App| {
-            panel(app, size.0, size.1, 0)
-                .0
-                .into_iter()
-                .map(|line| line.text.chars().skip(60).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let before = pane(&app);
-        assert!(
-            before.contains("OUTPUT PREVIEW") && before.contains("Task ses_b"),
-            "{before}"
-        );
-        app.react(Key::Down, size);
-        assert!(pane(&app).contains("Task ses_a"));
-        assert!(!pane(&app).contains("Task ses_b"));
+        app.draft.insert("parent draft");
+        for size in [ROOMY, WIDE, NARROW, ROOMY] {
+            let pane = |app: &App| {
+                let lines = dock(app, size);
+                let top = row_of(&lines, "OUTPUT PREVIEW");
+                let at = lines[top].find("OUTPUT PREVIEW").unwrap();
+                let left = terminal::cell_width(&lines[top][..at]);
+                assert_eq!(left > 3, size == ROOMY, "{size:?}: {}", lines[top]);
+                lines[top..]
+                    .iter()
+                    .take_while(|line| !line.contains("Enter attach"))
+                    .map(|line| line.chars().skip(left).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let before = pane(&app);
+            assert!(
+                before.contains("OUTPUT PREVIEW") && before.contains("Task ses_b"),
+                "{before}"
+            );
+            assert!(
+                before.contains("No output reported") && !before.contains("Task ses_a"),
+                "{before}"
+            );
+            assert_eq!(app.react(Key::Down, size), Some(Next::None));
+            let after = pane(&app);
+            assert!(
+                after.contains("Task ses_a") && !after.contains("Task ses_b"),
+                "{after}"
+            );
+            assert_eq!(app.react(Key::Down, size), Some(Next::None));
+            assert_eq!(app.draft.text(), "parent draft");
+        }
     }
 
     #[test]
@@ -4714,30 +4819,43 @@ mod tests {
             task("ses_a", "completed", 1),
             task("ses_b", "running", 2)
         ]));
-        let size = (144, 46);
         app.transcript.messages = vec![
             json!({"type":"assistant","id":"a","content":[{"type":"tool","name":"subagent","state":{"status":"completed","structured":{"sessionID":"ses_a"},"content":[{"type":"text","text":"Reference output"}]}}]}),
         ];
-        let rows = view::frame(&app, size).lines;
-        let row = rows
-            .iter()
-            .position(|row| row.text.contains("Task ses_a"))
-            .unwrap();
-        assert!(!matches!(
-            app.react(Key::Click { row, col: 115 }, size),
-            Some(Next::Switch(_))
-        ));
-        app.react(Key::Down, size);
-        assert!(
-            view::frame(&app, size)
-                .lines
-                .iter()
-                .any(|row| row.text.contains("Reference output"))
-        );
-        assert_eq!(
-            app.react(Key::Click { row, col: 15 }, size),
-            Some(Next::Switch("ses_a".into()))
-        );
+        let tap = |app: &mut App, size, row, col| {
+            assert_eq!(
+                app.react(Key::MouseDown { row, col }, size),
+                Some(Next::None)
+            );
+            app.react(Key::Click { row, col }, size)
+        };
+        for size in [ROOMY, NARROW] {
+            let grid = testing::grid(&view::frame(&app, size));
+            let lines = grid.rows();
+            let row = row_of(&lines, "· Task ses_a");
+            let preview = row_of(&lines, "OUTPUT PREVIEW");
+            let col = |row: usize, label: &str| {
+                terminal::cell_width(&lines[row][..lines[row].find(label).unwrap()])
+            };
+            let preview_col = col(preview, "OUTPUT PREVIEW");
+            let task_col = col(row, "Task ses_a");
+            assert!(!lines.iter().any(|line| line.contains("Reference output")));
+            if size == ROOMY {
+                assert!(preview_col > task_col);
+                assert_eq!(tap(&mut app, size, row, preview_col), Some(Next::None));
+                assert_eq!(tap(&mut app, size, row, 115), Some(Next::None));
+            }
+            assert_eq!(tap(&mut app, size, preview, preview_col), Some(Next::None));
+            assert_eq!(app.react(Key::Down, size), Some(Next::None));
+            let shown = testing::grid(&view::frame(&app, size)).rows();
+            let output = row_of(&shown, "Reference output");
+            assert_eq!(tap(&mut app, size, output, preview_col), Some(Next::None));
+            assert_eq!(
+                tap(&mut app, size, row, task_col),
+                Some(Next::Switch("ses_a".into()))
+            );
+            assert_eq!(app.react(Key::Up, size), Some(Next::None));
+        }
     }
 
     fn dock_states() -> Vec<(&'static str, App)> {
@@ -4768,26 +4886,37 @@ mod tests {
 
     #[test]
     fn every_dock_tab_shares_the_subagents_layout() {
-        for size in [WIDE, NARROW] {
-            let (height, body) = if size.1 <= 24 { (17, 6) } else { (26, 7) };
+        for (size, x, width, height, strip, body) in [
+            (ROOMY, 32, 108, 26, 3, 7),
+            (WIDE, 36, 83, 26, 3, 7),
+            (NARROW, 2, 76, 11, 0, 2),
+        ] {
             for (name, app) in dock_states() {
+                let grid = testing::grid(&view::session_frame(&app, size, "local", None, 0));
+                assert_eq!(
+                    dock_area(&grid),
+                    (x, size.1 - 9 - height, width, height),
+                    "{name} at {size:?}"
+                );
                 let lines = dock(&app, size);
                 let screen = lines.join("\n");
                 let gutter = |line: &str| {
-                    let line = line.replace('▸', " ");
+                    let line = line.replace(['▌', '▸'], " ");
                     line.starts_with("   ") && !line.starts_with("    ")
                 };
                 assert_eq!(lines.len(), height, "{name} height at {size:?}\n{screen}");
                 assert!(
-                    lines[..3].iter().all(|line| line.trim().is_empty()),
+                    lines[..strip].iter().all(|line| line.trim().is_empty()),
                     "{name} top padding at {size:?}\n{screen}"
                 );
                 assert!(
-                    gutter(&lines[3]) && lines[3].contains("Side chats"),
+                    gutter(&lines[strip]) && lines[strip].contains("Side chats"),
                     "{name} strip gutter at {size:?}\n{screen}"
                 );
                 assert!(
-                    lines[4..body].iter().all(|line| line.trim().is_empty()),
+                    lines[strip + 1..body]
+                        .iter()
+                        .all(|line| line.trim().is_empty()),
                     "{name} strip-to-body spacing at {size:?}\n{screen}"
                 );
                 assert!(
@@ -4799,7 +4928,8 @@ mod tests {
                     "{name} bottom hint row at {size:?}\n{screen}"
                 );
                 assert!(
-                    lines[height - 1].trim().is_empty() && lines[height - 3].trim().is_empty(),
+                    lines[height - 1].trim().is_empty()
+                        && (size == NARROW || lines[height - 3].trim().is_empty()),
                     "{name} hint row spacing at {size:?}\n{screen}"
                 );
                 assert!(
@@ -4807,15 +4937,15 @@ mod tests {
                         .iter()
                         .filter(|line| !line.trim().is_empty())
                         .all(|line| {
-                            let start = if name == "subagents-populated" && size == WIDE {
-                                let preview = INSET + (FOCUS_WIDTH - INSET - RIGHT) * 5 / 12 + 3;
+                            let start = if name == "subagents-populated" && size == ROOMY {
+                                let preview = 75;
                                 gutter(line)
                                     || line.starts_with(&" ".repeat(preview))
                                         && !line.starts_with(&" ".repeat(preview + 1))
                             } else {
                                 gutter(line)
                             };
-                            start && terminal::cell_width(line) <= size.0.min(FOCUS_WIDTH) - RIGHT
+                            start && terminal::cell_width(line) <= width - 4
                         }),
                     "{name} rows leave the gutter at {size:?}\n{screen}"
                 );
@@ -4896,20 +5026,29 @@ mod tests {
             "   Enter open   ↑↓ move   a add   n new session   s settings   Esc close"
         );
         app.react(Key::Down, WIDE);
-        let lines = dock(&app, WIDE);
+        let lines = dock(&app, ROOMY);
         assert_eq!(
             lines[lines.len() - 2],
             "   Enter open   ↑↓ move   a add   n new session   x remove   D delete   s settings   Esc close"
         );
-        let lines = dock(&app, NARROW);
-        assert_eq!(
-            lines[lines.len() - 2],
-            "   a add   n new session   x remove   D delete   s settings   Esc close"
-        );
+        for size in [WIDE, NARROW] {
+            let lines = dock(&app, size);
+            assert_eq!(
+                lines[lines.len() - 2],
+                "   a add   n new session   x remove   D delete   s settings   Esc close"
+            );
+        }
         let screen = text(&app, WIDE);
         let row = row_of(&screen, "x remove");
         let offset = screen[row].find("x remove").unwrap();
         let col = terminal::cell_width(&screen[row][..offset]);
+        let grid = testing::grid(&view::frame(&app, WIDE));
+        assert!(grid.row(row)[col].bold);
+        assert!(!grid.row(row)[col + 2].bold);
+        assert_eq!(
+            app.react(Key::MouseDown { row, col }, WIDE),
+            Some(Next::None)
+        );
         assert_eq!(app.react(Key::Click { row, col }, WIDE), Some(Next::None));
         assert!(project_confirmation(&app).is_some());
     }
@@ -4930,7 +5069,7 @@ mod tests {
             (
                 SLIM,
                 2,
-                "   Enter inspect   del delete   r refresh   Esc close",
+                "   Enter inspect  del delete  r refresh  Esc close",
             ),
         ] {
             let app = review_app();
@@ -5041,8 +5180,13 @@ mod tests {
                 BTreeMap::from([("ses_child_1".into(), 0.75)]),
             ),
         );
-        let rendered = text(&app, WIDE).join("\n");
-        assert!(rendered.contains("75% step hit"), "{rendered}");
+        let rendered = dock(&app, WIDE);
+        let row = &rendered[row_of(&rendered, "▸ running")];
+        assert!(
+            row.ends_with("test/test-model · attached · 75% step hit"),
+            "{row}"
+        );
+        assert_eq!(terminal::cell_width(row), 83 - 4);
     }
 
     #[test]
@@ -5092,7 +5236,7 @@ mod tests {
             assert_eq!(name, "session.diagnostics");
             assert_eq!(payload, json!({"params":{"sessionID":"ses_child_1"}}));
             apply(&mut app, outcome);
-            let shown = text(&app, WIDE).join("\n");
+            let shown = dock(&app, WIDE).join("\n");
             assert!(shown.contains("Task ses_child_1"), "{shown}");
             match expected {
                 Some(hit) => assert!(shown.contains(hit), "{shown}"),

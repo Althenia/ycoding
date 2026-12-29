@@ -4940,6 +4940,12 @@ impl Local {
                                     "The requested file is still missing or could not be verified after correction.",
                                 ));
                             }
+                            Ok(Some(answer::AnswerAssessment::Placeholder)) => {
+                                failure = Some(error(
+                                    "provider.invalid-output",
+                                    "The model returned only punctuation instead of an answer after correction. Check the previous results before retrying.",
+                                ))
+                            }
                             Ok(Some(answer::AnswerAssessment::InvalidJson)) => {
                                 failure = Some(error(
                                     "provider.invalid-output",

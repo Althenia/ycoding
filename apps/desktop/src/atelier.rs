@@ -406,6 +406,7 @@ pub(crate) enum Recorded {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Step {
     pub message: usize,
+    pub shortened: bool,
     pub agent: Option<String>,
     pub completed: Option<u64>,
     pub parts: Vec<Recorded>,
@@ -586,6 +587,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
         unit.agent = Some(message.author.clone()).filter(|author| !author.trim().is_empty());
         let mut step = Step {
             message: unit.message_ids.len() - 1,
+            shortened: message.shortened(),
             agent: unit.agent.clone(),
             completed: None,
             parts: Vec::new(),
@@ -610,11 +612,10 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                     };
                     unit.record_reply(
                         &mut step,
-                        &message.id,
+                        message,
                         (ordinal, text_run_start(&message.parts, ordinal)),
                         text,
                         failed,
-                        message.streaming,
                     );
                 }
                 MessagePart::Tool {
@@ -707,12 +708,23 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
             step.completed = (!message.streaming).then_some(message.created);
             unit.record_reply(
                 &mut step,
-                &message.id,
+                message,
                 (message.parts.len(), message.parts.len()),
                 &message.text,
                 false,
-                message.streaming,
             );
+        }
+        if step.shortened && !has_text && message.text.trim().is_empty() && step.failure.is_none() {
+            unit.answer = None;
+            step.parts.push(Recorded::Reply {
+                ordinal: message.parts.len(),
+                title: "Read the whole message in Focus.".into(),
+                status: if message.streaming {
+                    Status::Running
+                } else {
+                    unit.status
+                },
+            });
         }
         unit.ended = step.completed.or(Some(message.created));
         unit.recorded.push(step);
@@ -730,31 +742,42 @@ impl Unit {
         self.recorded.last()?.failure.as_deref()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn preview_notice(&self) -> Option<&'static str> {
+        self.recorded
+            .last()?
+            .shortened
+            .then_some("Shortened reply. Read the whole message in Focus.")
+    }
+
     fn record_reply(
         &mut self,
         step: &mut Step,
-        message: &str,
+        message: &Message,
         (ordinal, part): (usize, usize),
         text: &str,
         failed: bool,
-        streaming: bool,
     ) {
-        self.source.push_str(text);
-        self.source.push_str("\n\n");
-        let text = &self.read_answer(message, part, text);
-        self.answer = Some(text.to_owned());
+        let text = if step.shortened {
+            message.display_text(text).into_owned()
+        } else {
+            self.source.push_str(text);
+            self.source.push_str("\n\n");
+            self.read_answer(&message.id, part, text)
+        };
         self.status = if failed {
             Status::Failed
-        } else if streaming {
+        } else if message.streaming {
             Status::Running
         } else {
             Status::Done
         };
         step.parts.push(Recorded::Reply {
             ordinal,
-            title: crate::timeline::first_line(text, 72),
+            title: crate::timeline::first_line(&text, 72),
             status: self.status,
         });
+        self.answer = Some(text);
     }
 }
 

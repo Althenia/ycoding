@@ -372,7 +372,7 @@ enum Item {
     Ask,
 }
 
-fn meet_link(input: &str) -> Option<String> {
+pub(crate) fn meet_link(input: &str) -> Option<String> {
     let input = input.trim();
     let code = input
         .strip_prefix("https://meet.google.com/")
@@ -433,8 +433,9 @@ pub(crate) struct State {
     screen: Screen,
     transcript_view: TranscriptView,
     selected: usize,
-    room: Value,
-    notes: Value,
+    pub(crate) room: Value,
+    pub(crate) notes: Value,
+    prompt: Option<PrivatePrompt>,
     speech: Editor,
     ask: Editor,
     question: String,
@@ -445,6 +446,7 @@ pub(crate) struct State {
     only_marks: bool,
     marks: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     export_path: Option<String>,
+    exporting: Option<String>,
     link: Editor,
     search: Editor,
     searching: bool,
@@ -457,8 +459,8 @@ pub(crate) struct State {
     scroll: Option<usize>,
     scroll_width: usize,
     review_size: (usize, usize),
-    read_error: Option<String>,
-    feedback: Option<String>,
+    pub(crate) read_error: Option<String>,
+    pub(crate) feedback: Option<String>,
     fresh: bool,
     serial: u64,
     pending: Option<Op>,
@@ -479,6 +481,7 @@ enum Op {
     Start,
     Join,
     Control,
+    Prompt,
     Speak,
     Leave,
 }
@@ -501,6 +504,7 @@ impl Op {
             Self::Start => "meeting.start",
             Self::Join => "meeting.join",
             Self::Control => "meeting.control",
+            Self::Prompt => "meeting.prompt",
             Self::Speak => "meeting.speak",
             Self::Leave => "meeting.leave",
         }
@@ -603,7 +607,7 @@ impl Job {
 }
 
 impl State {
-    fn phase(&self) -> &str {
+    pub(crate) fn phase(&self) -> &str {
         field(&self.room, "phase").unwrap_or("unknown")
     }
 
@@ -617,7 +621,7 @@ impl State {
         field(&self.room, "capture_state")
     }
 
-    fn capture_status(&self) -> Option<&'static str> {
+    pub(crate) fn capture_status(&self) -> Option<&'static str> {
         let state = self.capture_state()?;
         Some(match (self.phase(), state) {
             _ if !self.fresh => "Checking audio",
@@ -632,7 +636,7 @@ impl State {
         })
     }
 
-    fn retry_capture(&self) -> bool {
+    pub(crate) fn retry_capture(&self) -> bool {
         matches!(
             self.capture_state(),
             Some("denied" | "unavailable" | "lost")
@@ -749,7 +753,7 @@ impl State {
         self.phase() == "listening" && self.fresh
     }
 
-    fn can_speak(&self) -> bool {
+    pub(crate) fn can_speak(&self) -> bool {
         self.live()
             && self.capture_state().is_none()
             && !self.paused()
@@ -769,7 +773,7 @@ impl State {
         self.speech.clear();
     }
 
-    fn writing(&self) -> bool {
+    pub(crate) fn writing(&self) -> bool {
         self.pending.is_some_and(Op::writes)
     }
 
@@ -819,6 +823,23 @@ impl State {
         );
     }
 
+    fn start_capture(
+        &mut self,
+        location: &Location,
+        model: Option<Value>,
+        source: &str,
+        mic: bool,
+    ) {
+        if self.phase() == "ready" {
+            self.offer_audio(location, source, mic);
+            return;
+        }
+        let mut body = start_body(model);
+        body["capture_source"] = json!(source);
+        body["include_mic"] = json!(mic);
+        self.request(location, Op::Start, body);
+    }
+
     fn offer_audio(&mut self, location: &Location, source: &str, include_mic: bool) {
         self.request(
             location,
@@ -852,6 +873,7 @@ impl State {
         let feedback = self.feedback.take();
         self.reset_reader();
         self.feedback = feedback;
+        self.prompt = None;
         self.room = Value::Null;
         self.read_error = None;
         self.notes = Value::Null;
@@ -950,7 +972,9 @@ pub(crate) fn chat_label(app: &App) -> Option<String> {
 }
 
 pub(crate) fn refresh_at(app: &App) -> Option<Instant> {
-    if app.online && (matches!(app.modal, Modal::Meeting) || attached(app)) {
+    if app.online
+        && (matches!(app.modal, Modal::Meeting) || watching(app).is_some() || attached(app))
+    {
         app.meeting.refresh
     } else {
         None
@@ -999,11 +1023,38 @@ pub(crate) fn due(app: &mut App, now: Instant) -> Option<Job> {
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
     let visible = matches!(app.modal, Modal::Meeting);
+    let detail = watching(app);
     let state = &mut app.meeting;
     if state.serial != outcome.serial {
         return None;
     }
     let op = state.pending.take()?;
+    if op == Op::Prompt {
+        let Some(prompt) = &mut state.prompt else {
+            return None;
+        };
+        if prompt.serial != outcome.serial
+            || state.room["meeting_id"] != prompt.target.room
+            || state.room["session_id"] != prompt.target.session
+        {
+            return None;
+        }
+        match &outcome.result {
+            Ok(value)
+                if value["meeting_id"] == prompt.target.room
+                    && value["session_id"] == prompt.target.session =>
+            {
+                prompt.accepted = true;
+                state.feedback = Some("Question sent to the private Session.".into());
+            }
+            _ => {
+                state.feedback=Some("Question not confirmed. Check the private Session before composing another question.".into());
+                state.fresh = false;
+                state.request(&app.location, Op::Current, json!({}));
+                return None;
+            }
+        }
+    }
     if op == Op::Rename {
         match outcome.result {
             Ok(value)
@@ -1117,7 +1168,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         if app.capabilities.meeting_ready() {
             app.meeting.feedback = None;
         }
-        if visible && !app.meeting.fresh {
+        if (visible || detail.is_some()) && !app.meeting.fresh {
             app.meeting.request(&app.location, Op::Current, json!({}));
         }
         return None;
@@ -1242,7 +1293,13 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         state.refresh = Some(Instant::now() + Duration::from_secs(2));
     }
     state.watch = Some(Instant::now() + Duration::from_secs(3));
-    if visible && state.capture() && state.phase() == "left" && op != Op::Intelligence {
+    if detail.is_some_and(reads_evidence)
+        && state.past.is_none()
+        && state.id().is_some()
+        && matches!(op, Op::Current | Op::Snapshot | Op::Leave)
+    {
+        state.request(&app.location, Op::Intelligence, json!({}));
+    } else if visible && state.capture() && state.phase() == "left" && op != Op::Intelligence {
         state.screen = Screen::Notes;
         state.scroll = Some(0);
         state.request(&app.location, Op::Intelligence, json!({}));
@@ -1290,8 +1347,12 @@ fn start_body(model: Option<Value>) -> Value {
 }
 
 fn join_link(app: &mut App) {
-    let model = crate::target::model(app);
     let (source, include_mic) = audio_choice(app);
+    join_with(app, source, include_mic);
+}
+
+fn join_with(app: &mut App, source: &str, include_mic: bool) {
+    let model = crate::target::model(app);
     let state = &mut app.meeting;
     let Some(meet) = meet_link(&state.link.text()) else {
         state.feedback = Some("Expected a Google Meet code or canonical HTTPS URL".into());
@@ -1435,9 +1496,16 @@ impl State {
     }
 
     fn export(&self, transcript: bool) -> String {
-        let mut lines = vec![self.title().to_owned(), String::new()];
+        if self.id() != field(&self.notes, "meeting_id") {
+            return self.title().to_owned();
+        }
+        Self::export_record(self.title(), &self.notes, transcript)
+    }
+
+    pub(crate) fn export_record(title: &str, notes: &Value, transcript: bool) -> String {
+        let mut lines = vec![title.to_owned(), String::new()];
         if transcript {
-            for item in self.segments() {
+            for item in notes["segments"].as_array().into_iter().flatten() {
                 lines.push(presentation::segment_meta_parts(item).join(" · "));
                 if let Some(text) = field(item, "text") {
                     lines.push(text.to_owned());
@@ -1453,12 +1521,12 @@ impl State {
             }
         } else {
             for key in ["summary", "plan"] {
-                if let Some(text) = field(&self.notes, key) {
+                if let Some(text) = field(notes, key) {
                     lines.push(text.to_owned());
                 }
             }
             for (key, heading) in [("findings", "Findings"), ("proposals", "Next steps")] {
-                if let Some(items) = self.notes[key].as_array().filter(|items| !items.is_empty()) {
+                if let Some(items) = notes[key].as_array().filter(|items| !items.is_empty()) {
                     lines.push(format!("\n{heading}"));
                     for item in items {
                         if let Some(text) = field(item, "text") {
@@ -1523,8 +1591,19 @@ impl State {
         Next::None
     }
 
+    pub(crate) fn start_export(&mut self, id: &str) -> bool {
+        if self.exporting.is_some() {
+            return false;
+        }
+        self.exporting = Some(id.into());
+        self.feedback = None;
+        true
+    }
+
     pub(crate) fn export_done(&mut self, id: &str, result: std::io::Result<String>) {
-        if self.id() != Some(id) {
+        if self.exporting.as_deref() == Some(id) {
+            self.exporting = None;
+        } else if self.id() != Some(id) {
             return;
         }
         self.feedback = Some(match result {
@@ -1712,14 +1791,7 @@ fn activate(app: &mut App, item: Item) -> Next {
                 state.feedback = Some("Refresh Meetings before using this control".into());
                 return Next::None;
             }
-            if ready {
-                state.offer_audio(place, source, include_mic);
-                return Next::None;
-            }
-            let mut body = start_body(model);
-            body["capture_source"] = json!(source);
-            body["include_mic"] = json!(include_mic);
-            state.request(place, Op::Start, body);
+            state.start_capture(place, model, source, include_mic);
         }
         _ if !app.online || !state.fresh => {
             state.feedback = Some("Refresh Meetings before using this control".into())
@@ -1771,6 +1843,15 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             | Key::MouseMove { .. }
             | Key::MenuClick { .. }
     ) {
+        return Next::None;
+    }
+    if key == Key::Char(' ')
+        && app.meeting.screen == Screen::Room
+        && !app.meeting.searching
+        && app.meeting.editing.is_none()
+        && app.meeting.active()
+    {
+        toggle_pause(app);
         return Next::None;
     }
     if app.meeting.editing.is_some() {
@@ -2089,4 +2170,214 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         _ => {}
     }
     Next::None
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Target {
+    pub room: String,
+    pub session: String,
+    pub revision: u64,
+}
+
+struct PrivatePrompt {
+    target: Target,
+    serial: u64,
+    text: String,
+    accepted: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Control {
+    Pause,
+    Mute,
+    Enable,
+    Interrupt,
+    Speak,
+    Leave,
+}
+
+fn reads_evidence(id: &str) -> bool {
+    matches!(
+        id,
+        "live" | "activity" | "transcript" | "notes" | "ask" | "meetingactions" | "recap"
+    )
+}
+
+fn watching(app: &App) -> Option<&'static str> {
+    let Modal::Tool(page) = &app.modal else {
+        return None;
+    };
+    let detail = page.detail.as_deref()?;
+    detail.live_meeting(app)
+}
+
+impl State {
+    pub(crate) fn destination(&self) -> &'static str {
+        match self.screen {
+            Screen::Room if self.active() => "live",
+            Screen::Room => "meet",
+            Screen::Transcript => "transcript",
+            Screen::Notes if self.past.is_some() => "recap",
+            Screen::Notes => "notes",
+            Screen::Activity => "activity",
+            Screen::Speech | Screen::Review => "speech",
+            Screen::Link => "link",
+            Screen::Actions => "meetingactions",
+            Screen::Ask => "ask",
+        }
+    }
+
+    pub(crate) fn target(&self) -> Option<Target> {
+        if self.past.is_some() {
+            return None;
+        }
+        Some(Target {
+            room: field(&self.room, "meeting_id")?.to_owned(),
+            session: field(&self.room, "session_id")?.to_owned(),
+            revision: self.room["revision"].as_u64()?,
+        })
+    }
+
+    pub(crate) fn confirmed(&self) -> bool {
+        self.fresh && !self.writing() && self.past.is_none() && self.read_error.is_none()
+    }
+
+    pub(crate) fn question(&self, target: &Target, text: &str) -> Option<&'static str> {
+        let prompt = self.prompt.as_ref()?;
+        if prompt.target.room != target.room
+            || prompt.target.session != target.session
+            || text != prompt.text
+        {
+            return None;
+        }
+        Some(if prompt.accepted {
+            "Question sent to the private Session."
+        } else if self.pending == Some(Op::Prompt) {
+            "Sending privately…"
+        } else {
+            "Not confirmed. Check the private Session before asking again."
+        })
+    }
+}
+
+pub(crate) fn inspect(app: &mut App, id: &str) {
+    let state = &mut app.meeting;
+    if !app.online || state.writing() {
+        return;
+    }
+    if state.past.take().is_some() {
+        state.notes = Value::Null;
+        state.fresh = false;
+    }
+    if state.pending.is_some() {
+        return;
+    }
+    if !app.capabilities.loaded || app.capabilities.error.is_some() {
+        state.fresh = false;
+        state.request(&app.location, Op::Capabilities, json!({}));
+    } else if state.confirmed()
+        && state.id().is_some()
+        && reads_evidence(id)
+        && state.notes["meeting_id"] != state.room["meeting_id"]
+    {
+        state.request(&app.location, Op::Intelligence, json!({}));
+    } else {
+        state.request(&app.location, Op::Current, json!({}));
+    }
+}
+
+pub(crate) fn capture(
+    app: &mut App,
+    source: &str,
+    mic: bool,
+    link: Option<&str>,
+) -> Result<(), String> {
+    if !app.capabilities.meeting_ready() {
+        return Err(app.capabilities.meeting_issue());
+    }
+    if !app.online
+        || !app.meeting.confirmed()
+        || app.meeting.active()
+        || !matches!(source, "meet-tab" | "system-audio")
+    {
+        return Err("Check the current room and audio source before starting.".into());
+    }
+    if let Some(link) = link {
+        let Some(link) = meet_link(link) else {
+            return Err("Use a Google Meet code or canonical HTTPS link.".into());
+        };
+        app.meeting.link.replace(&link);
+        join_with(app, source, mic);
+    } else {
+        let model = crate::target::model(app);
+        app.meeting.joining = None;
+        app.meeting.start_capture(&app.location, model, source, mic);
+    }
+    if app.meeting.writing() {
+        Ok(())
+    } else {
+        Err(app
+            .meeting
+            .feedback
+            .clone()
+            .unwrap_or_else(|| "Could not prepare the meeting.".into()))
+    }
+}
+
+pub(crate) fn change(app: &mut App, target: &Target, action: Control) -> bool {
+    if !app.online || !app.meeting.confirmed() || app.meeting.target().as_ref() != Some(target) {
+        return false;
+    }
+    let item = match action {
+        Control::Pause => Item::Pause,
+        Control::Mute => Item::Mute,
+        Control::Enable => Item::Enable,
+        Control::Interrupt => Item::Interrupt,
+        Control::Speak => Item::Speak,
+        Control::Leave => Item::Leave,
+    };
+    if !presentation::items(&app.meeting).contains(&item) {
+        return false;
+    }
+    activate(app, item);
+    app.meeting.writing() || action == Control::Speak && app.meeting.screen == Screen::Speech
+}
+
+pub(crate) fn ask(app: &mut App, target: &Target, text: &str, include: bool) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty()
+        || text.encode_utf16().count() > 16384
+        || crate::terminal_text::needs_escape(&text.replace('\n', ""))
+    {
+        return Err("Enter a private question of 1–16,384 characters without controls.".into());
+    }
+    let state = &mut app.meeting;
+    if !app.online
+        || !state.confirmed()
+        || !state.active()
+        || state.phase() == "leaving"
+        || state.is_disconnected()
+        || state.target().as_ref() != Some(target)
+        || app.id.as_ref() != Some(&target.session)
+    {
+        return Err("Review the active meeting and private Session again.".into());
+    }
+    if let Some(reason) = state.question(target, text) {
+        return Err(reason.into());
+    }
+    state.request(
+        &app.location,
+        Op::Prompt,
+        json!({"text":text,"include_transcript":include}),
+    );
+    if state.pending != Some(Op::Prompt) {
+        return Err("Could not prepare the private question.".into());
+    }
+    state.prompt = Some(PrivatePrompt {
+        target: target.clone(),
+        text: text.to_owned(),
+        serial: state.serial,
+        accepted: false,
+    });
+    Ok(())
 }

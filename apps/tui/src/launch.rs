@@ -824,10 +824,17 @@ mod unix {
     }
 
     pub(super) async fn matching_registration(url: String) -> Option<Endpoint> {
-        let primary = Managed::resolve()
-            .await
-            .ok()
-            .map(|managed| managed.registration);
+        let primary = if std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .is_some()
+        {
+            Managed::resolve()
+                .await
+                .ok()
+                .map(|managed| managed.registration)
+        } else {
+            None
+        };
         let state_dir = primary
             .as_deref()
             .and_then(Path::parent)
@@ -1989,7 +1996,8 @@ mod unix {
                 format!(
                     "#!/bin/sh\n\
                      printf 'missing model config' > \"$YCODING_SERVICE_STARTUP_ERROR_FILE\"\n\
-                     printf '%s' '{payload}' > \"${{0%/*}}/service.json\"\n\
+                     printf '%s' '{payload}' > \"${{0%/*}}/next.json\"\n\
+                     {REGISTERS}\n\
                      exit 1\n"
                 ),
             )
@@ -2456,7 +2464,7 @@ mod unix {
             }
         }
 
-        const REGISTERS: &str = "cp \"${0%/*}/next.json\" \"${0%/*}/service.json\"";
+        const REGISTERS: &str = "mv \"${0%/*}/next.json\" \"${0%/*}/service.json\" || exit 2";
 
         #[compio::test]
         async fn a_failed_owner_of_any_version_is_replaced_once_its_cause_is_gone() {

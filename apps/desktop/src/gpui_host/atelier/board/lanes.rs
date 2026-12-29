@@ -911,7 +911,13 @@ fn render_result_lane(
         }
     }
 
-    if ordered.is_empty() && (unit.answer.is_some() || unit.failure().is_none()) {
+    let show_prose = if let Some(notice) = unit.preview_notice() {
+        lane = lane.child(div().text_color(rgb(palette.secondary_ink)).child(notice));
+        unit.answer.is_some()
+    } else {
+        ordered.is_empty() && (unit.answer.is_some() || unit.failure().is_none())
+    };
+    if show_prose {
         let prose = unit
             .answer
             .as_deref()

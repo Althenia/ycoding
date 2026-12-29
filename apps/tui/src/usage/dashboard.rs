@@ -457,7 +457,7 @@ impl Usage {
         }
         for (index, row) in rows.iter().enumerate() {
             let chosen = selected == Some(index);
-            let mut title = glyphs(&[span(if chosen { "▌ " } else { "  " }, INFO)]);
+            let mut title = glyphs(&[span(if chosen { "▌ " } else { "  " }, ACTIVE)]);
             title.extend(glyphs(&[styled(
                 &truncate(&report_label(row, group), inner.saturating_sub(4).max(1)),
                 TEXT,
@@ -561,7 +561,7 @@ impl Usage {
                     continue;
                 };
                 if selected == Some(index) {
-                    canvas.fill_span(3, width.saturating_sub(3), y, RAISED);
+                    canvas.fill_span(3, width.saturating_sub(3), y, crate::chrome::SELECTED);
                 }
                 if let Some(key) = wire::field(row, "key") {
                     self.hit(y, 3, width.saturating_sub(3), Click::Row(key.to_owned()));

@@ -199,6 +199,7 @@ struct Picker {
     view: crate::dialog::View,
     checked: Vec<usize>,
     viewport: usize,
+    list_size: (usize, usize),
     preview: Option<(String, String, String)>,
 }
 
@@ -206,7 +207,7 @@ fn picker_width(size: (usize, usize)) -> usize {
     crate::dialog::bounded_width(size.0, crate::dialog::PANEL_WIDTH)
 }
 
-fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picker> {
+fn dialog_state(app: &crate::session::App, screen: (usize, usize)) -> Option<Picker> {
     let crate::session::Modal::Models {
         selected,
         filter,
@@ -215,6 +216,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
     else {
         return None;
     };
+    let size = crate::atelier::page_body(screen, 0);
     let compact = size.1 < 16;
     let query = filter.text();
     let choices = list_options(
@@ -226,7 +228,20 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
     );
     let selected = (*selected).min(choices.len().saturating_sub(1));
     let grouped = !compact && query.trim().is_empty();
-    let width = picker_width(size);
+    let inspect = screen.0 >= 136
+        && !compact
+        && choices
+            .get(selected)
+            .is_some_and(|choice| matches!(choice.pick, Pick::Model(_)));
+    let list_width = if inspect { size.0 * 2 / 3 + 2 } else { size.0 };
+    let header = if compact {
+        2
+    } else {
+        crate::dialog::LIST_TOP + 1
+    };
+    let rows = crate::dialog::bounded_height(size.1, size.1).saturating_sub(header);
+    let list_size = (list_width, (rows + 6) * 2);
+    let width = picker_width(list_size);
     let first_catalog = choices.iter().position(|choice| choice.catalog);
     let mut checked = Vec::new();
     let mut preview = None;
@@ -266,7 +281,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                 }
             }
             if index == selected
-                && size.0 >= 136
+                && inspect
                 && let Pick::Model(model) = &choice.pick
             {
                 preview = Some((
@@ -321,12 +336,8 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
     }
     let viewport = if matches!(stage, Stage::Variant(..)) {
         crate::history::variant_viewport(size, &view)
-    } else if compact {
-        crate::dialog::bounded_height(size.1, size.1)
-            .saturating_sub(2)
-            .min(options.len().max(1))
     } else {
-        crate::dialog::dialog_viewport(size, &view)
+        crate::dialog::dialog_viewport(list_size, &view).min(rows)
     };
     let mut select = crate::dialog::Select {
         filter: filter.clone(),
@@ -341,6 +352,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
         checked,
         preview,
         viewport,
+        list_size,
     })
 }
 
@@ -348,15 +360,32 @@ pub(crate) fn panel(
     app: &crate::session::App,
     size: (usize, usize),
 ) -> Option<crate::dialog::Panel> {
-    if let crate::session::Modal::Models {
+    layout(app, size).map(|(panel, _)| panel)
+}
+
+fn layout(
+    app: &crate::session::App,
+    size: (usize, usize),
+) -> Option<(crate::dialog::Panel, Option<Picker>)> {
+    let (x, y, width, height) = crate::atelier::page_geometry(size);
+    let body = (width, height);
+    let (mut panel, picker) = if let crate::session::Modal::Models {
         stage: Stage::Custom(custom),
         ..
     } = &app.modal
     {
-        return Some(custom_panel(custom, &app.providers, size));
-    }
-    let picker = dialog_state(app, size)?;
-    render_picker(app, size, &picker)
+        (custom_panel(custom, &app.providers, body), None)
+    } else {
+        let picker = dialog_state(app, size)?;
+        (render_picker(app, body, &picker)?, Some(picker))
+    };
+    panel.lines.truncate(height);
+    panel.x += x;
+    panel.y += y;
+    panel.cursor = panel
+        .cursor
+        .and_then(|(col, row)| (col < width && row < height).then_some((x + col, y + row)));
+    Some((panel, picker))
 }
 
 fn custom_panel(
@@ -451,6 +480,7 @@ fn render_picker(
         checked,
         preview,
         viewport,
+        list_size,
     } = picker;
     let crate::session::Modal::Models { stage, .. } = &app.modal else {
         return None;
@@ -478,18 +508,23 @@ fn render_picker(
             (clear, has_variants),
         ));
     }
-    let title = title(stage, &app.models, &app.providers);
-    let height = if size.1 < 16 {
-        (viewport + 6) * 2
-    } else {
-        size.1
-    };
+    let mut heading = crate::terminal::safe(title(stage, &app.models, &app.providers));
+    let room = picker_width(*list_size).saturating_sub(11);
+    if let Some(id) = app.id.as_deref()
+        && field(&app.transcript.info, "id").is_none_or(|owner| owner == id)
+        && !crate::switcher::suppressed(app, id)
+        && let Some(session) = crate::atelier::title_of(app)
+        && crate::terminal::cell_width(&heading) + 5 < room
+    {
+        heading.push_str("  ·  ");
+        heading.push_str(&session);
+    }
     let mut panel = crate::dialog::select_panel(
-        title,
+        &crate::terminal::trim_cells(&heading, room),
         select,
         options,
         view,
-        (size.0, height),
+        *list_size,
         crate::dialog::Layout::Dialog,
     );
     if size.1 < 16 {
@@ -498,7 +533,11 @@ fn render_picker(
             .into_iter()
             .enumerate()
             .filter_map(|(index, line)| {
-                (index == 2 || index == 5 || (index >= 7 && index < 7 + viewport)).then_some(line)
+                (index == 2
+                    || index == 5
+                    || (crate::dialog::LIST_TOP..crate::dialog::LIST_TOP + viewport)
+                        .contains(&index))
+                .then_some(line)
             })
             .take(crate::dialog::bounded_height(size.1, size.1))
             .collect();
@@ -511,6 +550,7 @@ fn render_picker(
     if let Some((provider, id, context)) = preview
         && let Some(selected) = options.get(select.selected)
     {
+        panel = panel.centered(size);
         panel.inspect(
             size,
             "MODEL DETAILS",
@@ -522,16 +562,7 @@ fn render_picker(
             ],
         );
     }
-    let original = (panel.x, panel.y);
-    (panel.x, panel.y) = crate::dialog::centered_origin(size, panel.width, panel.lines.len());
-    if let Some((column, row)) = &mut panel.cursor {
-        *column = column.saturating_sub(original.0) + panel.x;
-        *row = row.saturating_sub(original.1) + panel.y;
-    }
-    panel.cursor = panel.cursor.filter(|(column, row)| {
-        *column < panel.x + panel.width && *column < size.0 && *row < size.1
-    });
-    Some(panel)
+    Some(panel.centered(size))
 }
 
 pub(crate) fn title<'a>(stage: &Stage, models: &[Value], providers: &'a [Value]) -> &'a str {
@@ -563,24 +594,16 @@ pub(crate) fn hit(
     row: usize,
     col: usize,
 ) -> Option<usize> {
-    if matches!(
-        &app.modal,
-        crate::session::Modal::Models {
-            stage: Stage::Custom(_),
-            ..
-        }
-    ) {
-        return None;
-    }
-    let picker = dialog_state(app, size)?;
-    let panel = render_picker(app, size, &picker)?;
-    if !(panel.x..panel.x + panel.width.min(crate::dialog::PANEL_WIDTH)).contains(&col) {
+    let (panel, picker) = layout(app, size)?;
+    let picker = picker?;
+    if !(panel.x..panel.x + picker_width(picker.list_size)).contains(&col) {
         return None;
     }
     let row = row.checked_sub(panel.y)?;
     if row >= panel.lines.len() {
         return None;
     }
+    let size = crate::atelier::page_body(size, 0);
     let list_top = if matches!(
         &app.modal,
         crate::session::Modal::Models {
@@ -1611,15 +1634,27 @@ mod tests {
     fn catalog_shows_one_model_across_recent_favorites_all_and_search() {
         let size = (120, 48);
         let mut app = routed_picker();
-        let rows = rendered_picker(&app, size);
-        let recent = rows
+        let buffer = picker_buffer(&app, size);
+        let rows = buffer.rows();
+        assert!(rows[14].contains("WORKSPACE"));
+        let content = (4..44)
+            .map(|y| {
+                buffer.row(y)[29..116]
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let recent = content
             .iter()
             .position(|row| row.trim() == crate::chrome::small_caps("Recent"))
-            .unwrap();
-        let all = rows
+            .expect("Recent heading in the model pane")
+            + 4;
+        let all = content
             .iter()
             .position(|row| row.trim() == "All Models")
-            .unwrap();
+            .expect("All Models heading in the model pane")
+            + 4;
         let canonical = rows
             .iter()
             .position(|row| row.contains("Canonical"))
@@ -1722,6 +1757,46 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+
+    #[test]
+    fn model_selection_keeps_the_workspace_and_inspector_outside_the_list() {
+        for width in [118, 119, 135, 136, 144, 168] {
+            let mut app = routed_picker();
+            let size = (width, 48);
+            app.press(Key::Down, size);
+            let buffer = picker_buffer(&app, size);
+            let rows = buffer.rows();
+            let at = rows
+                .iter()
+                .position(|row| row.contains("Canonical") && row.contains("123K"))
+                .expect("model and its context");
+            assert!((4..44).contains(&at));
+            let (prefix, _) = rows[at].split_once("Canonical").unwrap();
+            let col = crate::terminal::cell_width(prefix);
+            assert_eq!(hit(&app, size, at, col), Some(1));
+            assert_eq!(hit(&app, size, 1, col), None);
+            assert_eq!(hit(&app, size, at, 0), None);
+            let details = rows.iter().find_map(|row| row.split_once("MODEL DETAILS"));
+            assert_eq!(details.is_some(), width >= 136, "{size:?}");
+            if let Some((prefix, _)) = details {
+                let side = crate::terminal::cell_width(prefix);
+                assert_eq!(hit(&app, size, at, side), None);
+                app.press(Key::Click { col: side, row: at }, size);
+                assert!(
+                    rendered_picker(&app, size)
+                        .iter()
+                        .any(|row| row.contains("Select model"))
+                );
+                assert!(!app.preferred_models.contains_key(&app.id));
+            }
+            app.press(Key::Click { col, row: at }, size);
+            assert!(
+                rendered_picker(&app, size)
+                    .iter()
+                    .any(|row| row.contains("Select profile"))
+            );
         }
     }
 
@@ -1893,8 +1968,12 @@ mod tests {
             rows.iter()
                 .enumerate()
                 .find_map(|(row, text)| {
-                    (text.trim().trim_start_matches(['▌', ' ', '✓']) == name)
-                        .then(|| (row, text.find(name).unwrap()))
+                    (text.trim().trim_start_matches(['▌', ' ', '✓']) == name).then(|| {
+                        (
+                            row,
+                            crate::terminal::cell_width(&text[..text.find(name).unwrap()]),
+                        )
+                    })
                 })
                 .unwrap()
         };
@@ -1902,16 +1981,27 @@ mod tests {
         let (medium_row, medium_col) = locate("medium");
         let (high_row, high_col) = locate("high");
         let buffer = picker_buffer(&app, size);
-        let check_col = rows[low_row].find('✓').expect("checked variant visible");
+        let (prefix, _) = rows[low_row]
+            .split_once('✓')
+            .expect("checked variant visible");
+        let check_col = crate::terminal::cell_width(prefix);
         assert_eq!(
             buffer.cell((check_col as u16, low_row as u16)).unwrap().fg,
             iocraft::Color::Rgb {
-                r: 98,
-                g: 220,
-                b: 173
+                r: 115,
+                g: 227,
+                b: 189
             }
         );
         assert!(!rows[medium_row].contains('✓'));
+        assert_eq!(
+            buffer.row(medium_row)[medium_col].bg,
+            iocraft::Color::Rgb {
+                r: 42,
+                g: 43,
+                b: 56
+            }
+        );
         assert_eq!(
             buffer.cell((low_col as u16, low_row as u16)).unwrap().fg,
             buffer.cell((high_col as u16, high_row as u16)).unwrap().fg

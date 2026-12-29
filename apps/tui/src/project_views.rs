@@ -1,10 +1,11 @@
 use crate::{
+    chrome::ACTIVE,
     confirm::Confirm,
     project_form::{Edit, Row, Style},
     project_members::{self, Mode, Pane},
     projects::{
-        Canvas, DELEGATED_CATEGORIES, ERROR, INFO, Master, NOTIFICATION_KINDS, Outcome, Project,
-        Projects, QUIET, SELECTED, SELECTED_TEXT, TEXT, THUMB, TRACK, WARNING, Write,
+        Canvas, Confirmation, DELEGATED_CATEGORIES, ERROR, INFO, Master, NOTIFICATION_KINDS,
+        Outcome, Project, Projects, QUIET, SELECTED, SELECTED_TEXT, TEXT, Target, WARNING, Write,
         created_label, delegation_summary, middle, narrowing_error, parse_concurrency,
         parse_expiry, parse_list, parse_outcome, picker_rows, recent_directories, wrap,
     },
@@ -54,16 +55,6 @@ impl Projects {
         self.items.as_ref().map_or(0, Vec::len)
     }
 
-    fn selected_project(&self) -> Option<&Project> {
-        let items = self.items.as_ref()?;
-        let cursor = self.cursor_index();
-        if cursor >= items.len() {
-            None
-        } else {
-            items.get(cursor)
-        }
-    }
-
     fn pane_active(&self) -> bool {
         self.view == View::Members || (self.view == View::Settings && self.section == 1)
     }
@@ -87,8 +78,7 @@ impl Projects {
     }
 
     pub(crate) fn project_ref(&self) -> Option<&Project> {
-        let items = self.items.as_ref()?;
-        items.get(self.cursor_index().min(items.len().saturating_sub(1)))
+        self.items.as_ref()?.get(self.cursor_index())
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -342,7 +332,7 @@ impl Projects {
     }
 
     pub(crate) fn open_home(&mut self) {
-        if self.view != View::List || self.confirm.is_some() || self.selected_project().is_none() {
+        if self.view != View::List || self.confirm.is_some() || self.project_ref().is_none() {
             return;
         }
         self.select_index(self.cursor_index());
@@ -351,7 +341,7 @@ impl Projects {
     }
 
     pub(crate) fn open_members(&mut self, mode: Mode) {
-        if self.selected_project().is_none() {
+        if self.project_ref().is_none() {
             return;
         }
         self.entry = mode;
@@ -492,7 +482,7 @@ impl Projects {
     }
 
     fn remove_project(&mut self) {
-        let Some(project) = self.selected_project() else {
+        let Some(project) = self.project_ref() else {
             return;
         };
         self.confirm = Some((
@@ -501,9 +491,9 @@ impl Projects {
                 "Delete",
                 "The Sessions keep running and keep their histories.",
             ),
-            Write::DeleteProject {
+            Confirmation::Write(Write::DeleteProject {
                 project: project.id.clone(),
-            },
+            }),
         ));
     }
 
@@ -654,7 +644,9 @@ impl Projects {
                 self.set_delegation(value)
             }
             (View::Settings, key)
-                if matches!(key, "scope" | "machine" | "master") || key.starts_with("kind:") =>
+                if self.section == 3
+                    && (matches!(key, "scope" | "machine" | "master")
+                        || key.starts_with("kind:")) =>
             {
                 self.save_recipients(key)
             }
@@ -682,7 +674,7 @@ impl Projects {
                     recent[((index + direction + count) % count) as usize].clone()
                 };
             }
-            (View::Settings, "master") => {
+            (View::Settings, "master") if self.section == 0 => {
                 let Some(project) = self.project_ref() else {
                     return Outcome::None;
                 };
@@ -714,15 +706,129 @@ impl Projects {
         Outcome::None
     }
 
+    fn select_section(&mut self, index: usize) {
+        if self.section != index {
+            self.section = index;
+            let rows = self.rows();
+            self.form.move_to(&rows, 0);
+            self.sync_pane();
+        }
+    }
+
+    fn click(&mut self, target: Target) -> Outcome {
+        if matches!(&target, Target::Field(id, _) if id == "cancel") {
+            return self.key(&Key::Escape);
+        }
+        if self.form.editing.is_some()
+            || self
+                .pane
+                .as_ref()
+                .is_some_and(|pane| pane.form.editing.is_some())
+        {
+            return Outcome::None;
+        }
+        match target {
+            Target::Home => self.open_home(),
+            Target::Project(id, revision) => {
+                if let Some(index) = self
+                    .items
+                    .iter()
+                    .flatten()
+                    .position(|p| p.id == id && p.revision == revision)
+                {
+                    self.select_index(index);
+                }
+            }
+            Target::Open(id) => {
+                if self
+                    .project_ref()
+                    .is_some_and(|project| project.roster().any(|(_, m)| m.session == id))
+                {
+                    return Outcome::Open(id);
+                }
+            }
+            Target::Member(id) => {
+                let index = self
+                    .project_ref()
+                    .and_then(|project| project.roster().position(|(_, m)| m.session == id));
+                if let (Some(index), Some(pane)) = (index, self.pane.as_mut()) {
+                    pane.index = index;
+                }
+            }
+            Target::Section(index) => self.select_section(index),
+            Target::Field(id, key) => {
+                if self.pane_active() {
+                    let Some(project) = self.project_ref() else {
+                        return Outcome::None;
+                    };
+                    let Some(pane) = self.pane.as_ref() else {
+                        return Outcome::None;
+                    };
+                    let rows = pane.rows(&project_members::View {
+                        project,
+                        current: self.current.as_deref(),
+                        choices: &self.choices,
+                        busy: self.busy.is_some(),
+                    });
+                    if let Some(pane) = self.pane.as_mut()
+                        && pane.form.pick(&rows, &id)
+                    {
+                        return self.pane_key(&key);
+                    }
+                } else {
+                    let rows = self.rows();
+                    if self.form.pick(&rows, &id) {
+                        return self.key(&key);
+                    }
+                }
+            }
+            Target::Key(key) => return self.key(&key),
+        }
+        Outcome::None
+    }
+
     pub fn key(&mut self, key: &Key) -> Outcome {
+        let size = self.page_size();
         if let Some((confirm, _)) = &mut self.confirm {
-            return match confirm.key(key) {
+            return match confirm.key_at(key, size) {
                 Some(true) => {
-                    let (_, write) = self.confirm.take().unwrap_or_else(|| unreachable!());
-                    let pane = matches!(write, Write::Detach { .. } | Write::DeleteSession { .. });
+                    let (_, intent) = self.confirm.take().unwrap_or_else(|| unreachable!());
                     if self.busy.is_some() {
                         return Outcome::None;
                     }
+                    let write = match intent {
+                        Confirmation::Write(write) => write,
+                        Confirmation::DeleteSession {
+                            project,
+                            revision,
+                            session,
+                            title,
+                            directory,
+                        } => {
+                            if self.error.is_none()
+                                && self.project_ref().is_some_and(|group| {
+                                    group.id == project
+                                        && group.revision == revision
+                                        && group.members.iter().any(|member| {
+                                            member.session == session
+                                                && member.title == title
+                                                && member.directory == directory
+                                        })
+                                })
+                            {
+                                return Outcome::DeleteSession(session);
+                            }
+                            let message =
+                                "Project or Session changed. Choose the member again.".to_owned();
+                            if let Some(pane) = self.pane.as_mut() {
+                                pane.failure = Some(message);
+                            } else {
+                                self.failure = Some(message);
+                            }
+                            return Outcome::None;
+                        }
+                    };
+                    let pane = matches!(write, Write::Detach { .. });
                     self.busy = Some(if pane { Origin::Pane } else { Origin::Route });
                     if pane {
                         if let Some(pane) = &mut self.pane {
@@ -740,18 +846,35 @@ impl Projects {
                 None => Outcome::None,
             };
         }
-        if self.pane_active() {
-            let editing = self
+        if self.view != View::Home {
+            if let Key::Click { row, col } = *key {
+                let Some(target) = self.target(row, col) else {
+                    return Outcome::None;
+                };
+                self.clear_targets();
+                return self.click(target);
+            }
+            if let Key::Wheel { row, col, up } = *key {
+                return if self.scrollable(row, col) {
+                    self.key(if up { &Key::Up } else { &Key::Down })
+                } else {
+                    Outcome::None
+                };
+            }
+        }
+        self.clear_targets();
+        let editing = self.form.editing.is_some()
+            || self
                 .pane
                 .as_ref()
                 .is_some_and(|pane| pane.form.editing.is_some());
-            if self.view == View::Settings && !editing && matches!(key, Key::Tab | Key::BackTab) {
-                self.section = (self.section + if *key == Key::Tab { 1 } else { 3 }) % 4;
-                let rows = self.rows();
-                self.form.move_to(&rows, 0);
-                self.sync_pane();
-                return Outcome::None;
-            }
+        if self.view == View::Settings && !editing && matches!(key, Key::Tab | Key::BackTab) {
+            self.select_section(
+                (self.section + if *key == Key::Tab { 1 } else { 3 }) % SECTIONS.len(),
+            );
+            return Outcome::None;
+        }
+        if self.pane_active() {
             return self.pane_key(key);
         }
         if self.form.editing.is_some() {
@@ -763,13 +886,6 @@ impl Projects {
                 }
                 _ => {}
             }
-            return Outcome::None;
-        }
-        if self.view == View::Settings && matches!(key, Key::Tab | Key::BackTab) {
-            self.section = (self.section + if *key == Key::Tab { 1 } else { 3 }) % 4;
-            let rows = self.rows();
-            self.form.move_to(&rows, 0);
-            self.sync_pane();
             return Outcome::None;
         }
         if self.view == View::Home {
@@ -797,21 +913,19 @@ impl Projects {
         let rows = self.rows();
         let count = self.count();
         match key {
-            Key::Click { row, col }
-                if list
-                    && self
-                        .home_hit
-                        .get()
-                        .is_some_and(|(y, end)| y == *row && (5..end).contains(col)) =>
-            {
-                self.open_home()
-            }
             Key::Up if list => self.select_index(self.cursor_index().saturating_sub(1)),
             Key::Down if list => self.select_index((self.cursor_index() + 1).min(count)),
+            Key::PageUp if list => {
+                self.select_index(self.cursor_index().saturating_sub(self.page_step()))
+            }
+            Key::PageDown if list => {
+                self.select_index((self.cursor_index() + self.page_step()).min(count))
+            }
             Key::Home if list => self.select_index(0),
             Key::End if list => self.select_index(count),
             Key::Up => self.form.move_by(&rows, -1),
             Key::Down => self.form.move_by(&rows, 1),
+            Key::PageUp | Key::PageDown => self.form.page(&rows, *key == Key::PageUp),
             Key::Home => self.form.move_to(&rows, 0),
             Key::End => self.form.last(&rows),
             Key::Enter if list => {
@@ -849,7 +963,6 @@ impl Projects {
         let (Some(pane), Some(items)) = (self.pane.as_mut(), self.items.as_ref()) else {
             return self.back();
         };
-        let cursor = cursor.min(items.len().saturating_sub(1));
         let Some(project) = items.get(cursor) else {
             return self.back();
         };
@@ -883,6 +996,7 @@ impl Projects {
         write: &Write,
         result: Result<Option<String>, String>,
     ) -> Option<String> {
+        self.clear_targets();
         let origin = self.busy.take();
         if let Write::Create { master, .. } = write {
             self.recovery = match (&result, master) {
@@ -916,11 +1030,11 @@ impl Projects {
                     confirm.confirm = false;
                     self.confirm = Some((
                         confirm,
-                        Write::Detach {
+                        Confirmation::Write(Write::Detach {
                             project: project.clone(),
                             session: session.clone(),
                             stop: true,
-                        },
+                        }),
                     ));
                 }
                 let message = format!("Failed to {}: {error}", write.action());
@@ -982,9 +1096,8 @@ impl Projects {
     ) -> Option<(u16, u16)> {
         let (width, height) = size;
         let mut tail: Vec<Vec<(String, crate::style::Color)>> = Vec::new();
-        if self.view == View::Settings
-            && let Some(project) = self.project_ref()
-        {
+        let other = self.view == View::Settings && height >= 24 && self.project_ref().is_some();
+        if other && let Some(project) = self.project_ref() {
             let members = project
                 .members
                 .iter()
@@ -1046,11 +1159,10 @@ impl Projects {
         let fixed = tail
             .iter()
             .enumerate()
-            .map(|(index, lines)| if index == 0 && self.view == View::Settings && self.project_ref().is_some() { 8 } else { lines.len() } + 2)
+            .map(|(index, lines)| if index == 0 && other { 8 } else { lines.len() } + 2)
             .sum::<usize>();
         let main = content.saturating_sub(fixed);
         let mut row = 3 + main;
-        let other = self.view == View::Settings && self.project_ref().is_some();
         for (index, lines) in tail.iter().enumerate() {
             row += 2;
             if index == 0 && other {
@@ -1081,15 +1193,10 @@ impl Projects {
                     let selected = index == self.section;
                     if selected {
                         canvas.band(5, 4 + index, 28, SELECTED);
+                        canvas.text(5, 4 + index, 33, "▸", ACTIVE, false);
                     }
-                    canvas.text(
-                        5,
-                        4 + index,
-                        33,
-                        &format!("{}{label}", if selected { "▸ " } else { "  " }),
-                        TEXT,
-                        false,
-                    );
+                    canvas.text(7, 4 + index, 33, label, TEXT, false);
+                    canvas.hit(4 + index, 5..33, Target::Section(index));
                 }
                 canvas.text(5, 8, 33, "tab switch section", TEXT, false);
             }
@@ -1099,7 +1206,7 @@ impl Projects {
             View::Members => "MEMBERS".to_owned(),
             _ => SECTIONS[self.section].to_uppercase(),
         };
-        canvas.sheet((x, 3, w, main), (&format!("▸ {title}"), INFO));
+        canvas.sheet((x, 3, w, main), (&format!("▸ {title}"), ACTIVE));
         let inner = (x + 2, 4, w.saturating_sub(4), main.saturating_sub(2));
         if self.pane_active() {
             let (Some(pane), Some(project)) = (&self.pane, self.project_ref()) else {
@@ -1123,7 +1230,8 @@ impl Projects {
         } else {
             Vec::new()
         };
-        let rows_height = inner.3.saturating_sub(detail.len());
+        let details = detail.len().min(inner.3.saturating_sub(2));
+        let rows_height = inner.3 - details;
         let caret = self.form.render(
             canvas,
             (inner.0, inner.1, inner.2, rows_height),
@@ -1137,7 +1245,7 @@ impl Projects {
                     - 4,
             },
         );
-        for (offset, (text, color)) in detail.iter().enumerate() {
+        for (offset, (text, color)) in detail.iter().take(details).enumerate() {
             canvas.text(
                 inner.0 + 2,
                 inner.1 + rows_height + offset,
@@ -1158,7 +1266,6 @@ impl Projects {
         canvas.sheet(area, (&format!("PROJECTS {}", self.count()), QUIET));
         let inner = x + 2;
         let limit = x + w - 2;
-        let bottom = y + h - 1;
         canvas.text(
             inner,
             y + 1,
@@ -1168,64 +1275,33 @@ impl Projects {
             false,
         );
         let cursor = self.cursor_index();
-        let mut row = y + 2;
-        let track = self.track(bottom.saturating_sub(row));
-        track.draw(canvas, limit - 1, row, (THUMB, TRACK));
-        let limit = limit - usize::from(track.visible());
-        let line = |canvas: &mut Canvas, row: &mut usize, text: &str, fg| {
-            if *row < bottom {
-                canvas.text(inner, *row, limit, text, fg, false);
-            }
-            *row += 1;
-        };
-        if let Some(error) = &self.error {
-            line(canvas, &mut row, error, ERROR);
-            line(canvas, &mut row, "[r] Retry", TEXT);
-        }
-        if self.error.is_none() && self.items.is_none() {
-            line(canvas, &mut row, "Loading projects…", TEXT);
-        }
-        if self.items.as_ref().is_some_and(Vec::is_empty) {
-            line(canvas, &mut row, "No projects", TEXT);
-        }
-        for (index, project) in self.items.iter().flatten().enumerate() {
-            if row >= bottom {
-                break;
-            }
+        let window = self.list_rows(canvas, (x, y + 2, w, h - 3), false);
+        let limit = window.limit;
+        for (offset, index) in window.projects.enumerate() {
+            let project = &self.items.as_deref().unwrap_or_default()[index];
+            let row = window.first_row + offset;
             let selected = index == cursor;
             if selected {
                 canvas.band(inner, row, limit - inner, SELECTED);
+                canvas.text(inner, row, limit, "▸", ACTIVE, false);
             }
-            let text = format!(
-                "{}{} {}",
-                if selected { "▸ " } else { "  " },
-                cell17(&project.name),
-                project.members.len()
-            );
+            let text = format!("{} {}", cell17(&project.name), project.members.len());
             canvas.text(
-                inner,
+                inner + 2,
                 row,
                 limit,
-                &middle(&text, limit - inner),
+                &middle(&text, limit - inner - 2),
                 if selected { SELECTED_TEXT } else { TEXT },
                 false,
             );
-            row += 1;
         }
-        row += 1;
-        if row < bottom {
+        if let Some(row) = window.new_row {
             let selected = cursor == self.count();
             if selected {
                 canvas.band(inner, row, limit - inner, SELECTED);
+                canvas.text(inner, row, limit, "▸", ACTIVE, false);
             }
-            canvas.text(
-                inner,
-                row,
-                limit,
-                &format!("{}[n] + New project", if selected { "▸ " } else { "  " }),
-                INFO,
-                false,
-            );
+            canvas.text(inner + 2, row, limit, "[n] + New project", INFO, false);
         }
     }
 }

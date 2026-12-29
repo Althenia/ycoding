@@ -95,6 +95,10 @@ cargo test --locked --release -p ycoding-moq --test carrier -- --ignored mixed_b
 
 Use the [browser recovery driver](../../infra/cloudflare/AGENTS.md) for the other leg. Its loopback Worker uses a synthetic agent; it does not measure the Rust connector.
 
+## Long replies
+
+A [shortened reply](../../specs/session.md#durable-events-are-session-scoped) keeps the answer separate from tool summaries. Read the full public text in pages with `session.message`. Its offsets and search results exclude private reasoning. Use `record: true` only for the original structured record.
+
 ## Session file reads
 
 `session.file.read` resolves the Session's recorded Location and reads up to 4 MiB from a regular file. Under its directory, on Unix, it opens each path component relative to the directory with no symlink following. An absolute path outside the directory is resolved and read only after the Session's `external_directory` permission check on both its requested and its symlink-resolved parent directory, so the Session's permission mode settles it and configured denies win; non-Unix hosts return an unavailable-file error. The request cannot name a Location. See [Web transcript file previews](../../docs/runtime.md#transcript-history) for how the browser uses this fallback.

@@ -47,6 +47,8 @@ enum Phase {
 #[derive(Debug)]
 pub(crate) struct State {
     session: String,
+    staged: Option<String>,
+    epoch: String,
     message: String,
     text: String,
     turn: Option<usize>,
@@ -56,6 +58,22 @@ pub(crate) struct State {
     scroll: usize,
     phase: Phase,
     unchecked: Option<String>,
+}
+
+pub(crate) fn prompt<'a>(app: &App, message: &'a Value) -> Option<(&'a str, &'a str)> {
+    if message["type"] != "user"
+        || wire::field(message, "sessionID").is_some_and(|id| Some(id) != app.id.as_deref())
+    {
+        return None;
+    }
+    Some((wire::field(message, "id")?, wire::field(message, "text")?))
+}
+
+pub(crate) fn target<'a>(app: &'a App, id: &str) -> Option<&'a str> {
+    app.transcript.before_staged().iter().find_map(|row| {
+        let (message, text) = prompt(app, row)?;
+        (message == id).then_some(text)
+    })
 }
 
 fn affected(app: &App, message: &str) -> Vec<String> {
@@ -123,9 +141,18 @@ pub(crate) fn open(app: &mut App, message: String, text: String) -> actions::Nex
     let Some(session) = app.id.clone() else {
         return actions::Next::None;
     };
+    if target(app, &message) != Some(text.as_str()) || app.transcript.running {
+        app.status(
+            "This turn is not available to undo. Review the current conversation.",
+            true,
+        );
+        return actions::Next::None;
+    }
     let files = affected(app, &message);
     let mut state = State {
         session,
+        staged: app.transcript.staged_message().map(str::to_owned),
+        epoch: app.backend_epoch().to_owned(),
         turn: turn(app, &message),
         phase: Phase::Reading,
         files,
@@ -155,11 +182,18 @@ pub(crate) fn captures(key: &Key) -> bool {
     }
 }
 
-fn stage(app: &App, message: String, text: String) -> actions::Op {
-    let staged = wire::field(&app.transcript.info["revert"], "messageID")
-        .unwrap_or_default()
-        .to_owned();
-    actions::Op::Undo(message, text, staged)
+impl State {
+    fn current(&self, app: &App) -> bool {
+        self.epoch == app.backend_epoch()
+            && !app.transcript.running
+            && self.staged.as_deref() == app.transcript.staged_message()
+            && target(app, &self.message) == Some(self.text.as_str())
+            && affected(app, &self.message) == self.files
+    }
+
+    fn stage(self) -> actions::Op {
+        actions::Op::Undo(self.message, self.text, self.staged.unwrap_or_default())
+    }
 }
 
 pub(crate) fn key(app: &mut App, key: Key) -> actions::Next {
@@ -182,8 +216,8 @@ pub(crate) fn key(app: &mut App, key: Key) -> actions::Next {
             if state.unchecked.is_none() {
                 state.phase = Phase::Checking;
                 next = actions::Next::Review(read(app, &mut state));
-            } else if affected(app, &state.message) == state.files {
-                return actions::Next::Act(stage(app, state.message, state.text));
+            } else if state.current(app) {
+                return actions::Next::Act(state.stage());
             } else {
                 state.phase = Phase::Changed;
             }
@@ -211,6 +245,11 @@ pub(crate) fn settle(app: &mut App, serial: u64, result: io::Result<Value>) -> O
     }
     let checking = matches!(state.phase, Phase::Checking);
     if state.serial == serial && (checking || matches!(state.phase, Phase::Reading)) {
+        if !state.current(app) {
+            state.phase = Phase::Changed;
+            app.modal = Modal::Undo(state);
+            return None;
+        }
         let result = if state.files.is_empty() {
             Ok(Value::Null)
         } else {
@@ -226,8 +265,8 @@ pub(crate) fn settle(app: &mut App, serial: u64, result: io::Result<Value>) -> O
                 state.phase = Phase::Review;
             }
             Ok(tree) => {
-                if tree["data"] == state.tree && affected(app, &state.message) == state.files {
-                    return Some(stage(app, state.message, state.text));
+                if tree["data"] == state.tree {
+                    return Some(state.stage());
                 }
                 state.phase = Phase::Changed;
             }
@@ -462,6 +501,18 @@ mod tests {
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.draft.text(), "keep this draft");
         assert_eq!(settle(&mut app, &read, diff("one")), None);
+    }
+
+    #[test]
+    fn staged_boundary_cannot_change_after_the_undo_review() {
+        let mut app = app();
+        let read = undo(&mut app);
+        assert_eq!(settle(&mut app, &read, diff("one")), None);
+        let again = press(&mut app, Key::Enter).0;
+        app.transcript.info["revert"] = json!({"messageID":"msg_1"});
+        assert_eq!(settle(&mut app, &again, diff("one")), None);
+        both(&app, &["Nothing was restored"]);
+        assert_eq!(press(&mut app, Key::Enter), (None, None));
     }
 
     #[test]

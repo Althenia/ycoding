@@ -9,21 +9,36 @@ use crate::{
 
 pub(crate) const TRAY_LEFT: usize = 3;
 
-pub(crate) fn brand_mark() -> &'static Slice {
-    static MARK: std::sync::LazyLock<Slice> = std::sync::LazyLock::new(|| {
+pub(crate) fn brand_mark(frame: &mut Frame, left: usize, wide: bool) {
+    static MARKS: std::sync::LazyLock<[Vec<Slice>; 3]> = std::sync::LazyLock::new(|| {
         let bytes = include_bytes!("../../../assets/brand/ycoding-mark-256.png");
-        Slice {
-            picture: Picture::Ready(Image::new(bytes.as_slice().into())),
-            label: "Y".into(),
-            col: 0,
-            row: 0,
-            cols: 2,
-            rows: 1,
-            crop: None,
-            background: rgb(chrome::CHROME),
-        }
+        let picture = Picture::Ready(Image::new(bytes.as_slice().into()));
+        [
+            (2, 2, 1, chrome::BACKGROUND),
+            (4, 2, 1, chrome::BACKGROUND),
+            (2, 5, 3, chrome::CHROME),
+        ]
+        .map(|(col, cols, rows, bg)| {
+            Slice::rows(picture.clone(), "Y", col, cols, rows, rgb(bg)).collect()
+        })
     });
-    &MARK
+    let (top, index) = match (wide, left) {
+        (true, _) => (0, 2),
+        (false, 2) => (1, 0),
+        (false, 4) => (1, 1),
+        _ => return,
+    };
+    if !wide
+        && !frame
+            .lines
+            .get(top)
+            .is_some_and(|line| line.text.trim_start().starts_with("▚▞"))
+    {
+        return;
+    }
+    for (line, slice) in frame.lines.iter_mut().skip(top).zip(&MARKS[index]) {
+        line.mark = Some(slice);
+    }
 }
 
 fn rgb(color: Color) -> [u8; 3] {
@@ -555,7 +570,8 @@ mod tests {
             .iter()
             .position(|line| line.text.contains("look"))
             .unwrap()
-            - 2;
+            - 1;
+        assert!(frame.lines[rule].text.trim_start().starts_with('▌'));
         let rows = frame
             .lines
             .iter()
@@ -563,12 +579,11 @@ mod tests {
             .filter(|(_, line)| !line.images.is_empty())
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        assert!(!rows.is_empty());
-        assert!(
-            rows.iter()
-                .all(|row| (rule - 1 - pictures::THUMB_ROWS..rule - 1).contains(row)),
-            "{rows:?} rule {rule}"
-        );
+        assert_eq!(rows, [rule - 4, rule - 3]);
+        assert!(frame.lines[rule - 2].images.is_empty());
+        for row in rows {
+            assert_eq!(frame.lines[row].images.len(), 2);
+        }
         assert!(frame.lines[rule - 1].text.contains("2 blue.png"));
         assert!(
             crate::home::frame(&app, (80, 12), &[])

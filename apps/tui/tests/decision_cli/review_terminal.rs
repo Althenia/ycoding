@@ -282,7 +282,9 @@ pub(super) async fn interact(
     pending_seen.wake();
     pty.until_matching("settled form on the landing screen", |screen| {
         let text = screen.contents();
-        text.contains("What shall we build?")
+        text.contains("Start a conversation")
+            && text.contains("/ New session")
+            && !text.contains("Label is required")
             && !text.contains("Submitting decision")
             && !text.contains("Choose a label")
     })
@@ -326,6 +328,7 @@ pub(super) async fn saved_session(
             .await;
     } else {
         pty.until("Last reported").await;
+        pty.until("42,000").await;
         assert!(
             !pty.screen
                 .screen()

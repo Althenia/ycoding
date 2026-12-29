@@ -1962,6 +1962,9 @@ fn sheet_body(
                 unit.agent.as_deref().unwrap_or("Agent"),
                 pill(unit.status),
             ))
+            .when_some(unit.preview_notice(), |card, notice| {
+                card.child(text(notice))
+            })
             .when_some(
                 unit.answer
                     .as_deref()

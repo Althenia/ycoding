@@ -2,18 +2,27 @@ mod current;
 
 use crate::keymap::{Keymap, WorkspaceAction};
 use crate::{
-    projects::{
-        BACKGROUND, BORDER, Canvas, ERROR, INFO, PLAIN, QUIET, SELECTED, SELECTED_TEXT, SPINNER,
-        TEXT, Track, read, truncate, wrap,
-    },
-    terminal::{Frame, Key},
+    chrome::{ACTIVE, SELECTED},
+    projects::{BACKGROUND, Canvas, ERROR, INFO, QUIET, SPINNER, TEXT, read, truncate, wrap},
+    terminal::{self, Frame, Key},
     wire,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use ycoding_client::{Client, Scope};
+
+pub(crate) const INSPECTOR_MIN_WIDTH: usize = 94;
+
+pub(crate) fn list_width(width: usize) -> usize {
+    if width >= INSPECTOR_MIN_WIDTH {
+        width * 51 / 100
+    } else {
+        width
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
@@ -140,17 +149,37 @@ fn relative(then: u64, now: u64) -> String {
 }
 
 fn truncate_left(text: &str, width: usize) -> String {
-    let parts = text.graphemes(true).collect::<Vec<_>>();
-    if parts.len() <= width {
+    if terminal::cell_width(text) <= width {
         return text.to_owned();
     }
-    format!("…{}", parts[parts.len() + 1 - width..].concat())
+    if width == 0 {
+        return String::new();
+    }
+    let mut start = text.len();
+    let mut remaining = width - 1;
+    for (index, glyph) in text.grapheme_indices(true).rev() {
+        let Some(rest) = remaining.checked_sub(glyph.width()) else {
+            break;
+        };
+        start = index;
+        remaining = rest;
+    }
+    format!("…{}", &text[start..])
 }
 
-pub(crate) struct Recent {
-    pub directory: String,
-    pub sessions: Vec<String>,
-    pub loading: bool,
+struct Recent {
+    generation: u64,
+    directory: String,
+    result: Option<Result<Vec<String>, String>>,
+}
+
+enum ListRow<'a> {
+    Gap,
+    Folder(&'a str),
+    Project(&'a Entry),
+    Directory(usize),
+    Activity(usize),
+    Notice(&'a str, crate::style::Color, bool),
 }
 
 pub(crate) struct Page {
@@ -193,15 +222,13 @@ pub(crate) struct Workspaces {
     pub cursor: Option<String>,
     pub selected: usize,
     picked: bool,
-    pub recent: Option<Recent>,
+    recent: Option<Recent>,
     pub armed: Option<(String, String)>,
     pub forgetting: Option<(String, String)>,
     pending_delete: Option<(String, String, Write)>,
     dirty_copy: Option<DirtyCopy>,
     generation: u64,
-    recent_generation: u64,
     requested: BTreeSet<String>,
-    track: std::cell::Cell<Track>,
 }
 
 impl Workspaces {
@@ -222,9 +249,7 @@ impl Workspaces {
             pending_delete: None,
             dirty_copy: None,
             generation: 0,
-            recent_generation: 0,
             requested: BTreeSet::new(),
-            track: std::cell::Cell::new(Track::default()),
         };
         let load = state.reload();
         (state, load)
@@ -242,9 +267,12 @@ impl Workspaces {
         self.requested.clear();
         self.cursor = None;
         self.entries.clear();
+        self.recent = None;
         self.selected = 0;
         self.picked = false;
         self.loading = true;
+        self.loading_more = false;
+        self.armed = None;
         self.error = false;
         Load {
             page: Some(Page {
@@ -266,30 +294,45 @@ impl Workspaces {
         (path && !self.picked).then_some(text)
     }
 
-    fn load_recent(&mut self, entry: Option<String>) -> Option<(u64, String)> {
-        self.recent_generation += 1;
-        let Some(directory) = entry else {
-            self.recent = None;
+    pub(crate) fn preview(&mut self, width: usize) -> Option<(u64, String)> {
+        if width < INSPECTOR_MIN_WIDTH {
             return None;
-        };
-        self.recent = Some(Recent {
-            directory: directory.clone(),
-            sessions: Vec::new(),
-            loading: true,
-        });
-        Some((self.recent_generation, directory))
+        }
+        self.load_recent()
     }
 
-    fn select(&mut self, delta: isize, details: bool) -> Load {
+    fn load_recent(&mut self) -> Option<(u64, String)> {
+        let directory = &self.entries.get(self.selected)?.directory;
+        if self.typed_folder().is_some()
+            || self
+                .recent
+                .as_ref()
+                .is_some_and(|recent| &recent.directory == directory)
+        {
+            return None;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.recent = Some(Recent {
+            generation,
+            directory: directory.clone(),
+            result: None,
+        });
+        Some((generation, directory.clone()))
+    }
+
+    fn select(&mut self, delta: isize, width: usize) -> Load {
         let last = self.entries.len().saturating_sub(1) as isize;
         let next = (self.selected as isize + delta).clamp(0, last.max(0)) as usize;
+        if self.selected != next {
+            self.recent = None;
+        }
         self.selected = next;
         self.armed = None;
-        let mut load = Load::default();
-        if details {
-            load.recent =
-                self.load_recent(self.entries.get(next).map(|entry| entry.directory.clone()));
-        }
+        let mut load = Load {
+            page: None,
+            recent: self.preview(width),
+        };
         if let Some(cursor) = self.cursor.clone()
             && next + 10 >= self.entries.len()
             && self.requested.insert(cursor.clone())
@@ -314,26 +357,28 @@ impl Workspaces {
         if generation != self.generation {
             return None;
         }
-        if more {
-            self.loading_more = false;
+        let pending = if more {
+            &mut self.loading_more
         } else {
-            self.loading = false;
+            &mut self.loading
+        };
+        if !std::mem::take(pending) {
+            return None;
         }
         let Ok((items, cursor)) = result else {
             self.error = true;
             return None;
         };
-        let count = items.len();
         if more {
             self.entries.extend(items);
         } else {
             self.entries = items;
+            self.recent = None;
         }
         self.cursor = cursor;
-        let limit = if more { self.entries.len() } else { count };
-        self.selected = self.selected.min(limit.saturating_sub(1));
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
         if !more && details {
-            return self.load_recent(self.entries.first().map(|entry| entry.directory.clone()));
+            return self.load_recent();
         }
         None
     }
@@ -344,14 +389,13 @@ impl Workspaces {
         directory: String,
         result: Result<Vec<String>, String>,
     ) {
-        if generation != self.recent_generation {
-            return;
+        if let Some(recent) = &mut self.recent
+            && generation == recent.generation
+            && recent.directory == directory
+            && recent.result.is_none()
+        {
+            recent.result = Some(result);
         }
-        self.recent = Some(Recent {
-            directory,
-            sessions: result.unwrap_or_default(),
-            loading: false,
-        });
     }
 
     pub fn remove(&mut self, project: &str, directory: &str) {
@@ -363,8 +407,13 @@ impl Workspaces {
             return;
         };
         self.entries.remove(index);
-        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
-        self.recent = None;
+        if index < self.selected {
+            self.selected -= 1;
+        } else if index == self.selected {
+            self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+            self.recent = None;
+            self.armed = None;
+        }
     }
 
     #[cfg(test)]
@@ -399,7 +448,6 @@ impl Workspaces {
             }
             return Outcome::None;
         }
-        let details = width >= 120;
         if let Some((project, directory)) = self.forgetting.clone() {
             match key {
                 Key::Enter => {
@@ -471,8 +519,8 @@ impl Workspaces {
                     self.picked = false;
                     Outcome::None
                 }
-                Key::Up => Outcome::Load(self.select(-1, details)),
-                Key::Down => Outcome::Load(self.select(1, details)),
+                Key::Up => Outcome::Load(self.select(-1, width)),
+                Key::Down => Outcome::Load(self.select(1, width)),
                 Key::Char(ch) if !ch.is_control() => {
                     self.search.push(*ch);
                     Outcome::Load(self.reload())
@@ -503,6 +551,7 @@ impl Workspaces {
             &Keymap::default(),
             crate::ink::step(now),
         )
+        .0
     }
 
     pub fn render_with_keys(
@@ -513,11 +562,12 @@ impl Workspaces {
         home: Option<&str>,
         keymap: &Keymap,
         tick: usize,
-    ) -> Frame {
+    ) -> (Frame, Vec<crate::atelier::Hotspot>) {
         let (width, height) = size;
         let mut canvas = Canvas::new(size);
+        let mut targets = Vec::new();
         if width < 8 || height < 5 {
-            return canvas.frame(None);
+            return (canvas.frame(None), targets);
         }
         let key = |action| {
             keymap
@@ -556,7 +606,7 @@ impl Workspaces {
             false,
         );
         canvas.band(1, 1, width - 3, crate::chrome::BAND);
-        canvas.text(1, 1, right, "▌", crate::chrome::ACTIVE, false);
+        canvas.text(1, 1, right, "▌", ACTIVE, false);
         let caret = if self.search.is_empty() {
             canvas.text(
                 3,
@@ -568,117 +618,123 @@ impl Workspaces {
             );
             3
         } else {
-            let shown = truncate_left(&self.search, right - 4);
-            canvas.text(3, 1, right, &shown, PLAIN, false)
+            let shown = truncate_left(&terminal::safe(&self.search), right - 4);
+            canvas.text(3, 1, right, &shown, TEXT, false)
         };
-        let details = width >= 120;
-        let row_width = if details {
-            (width - 7) * 66 / 100
-        } else {
-            width
-        };
-        let clip = if details { row_width } else { width };
-        let bottom = height - 1;
-        current::draw(&mut canvas, size, current, home, &add);
+        let details = width >= INSPECTOR_MIN_WIDTH;
+        let row_width = list_width(width);
+        current::draw(&mut canvas, size, &terminal::safe(current), home, &add);
         let top = 3 + current::rows(height);
-        let track = self.track.get().update(self.rows(), bottom - top);
-        self.track.set(track);
-        track.draw(&mut canvas, clip - 1, top, (BORDER, BACKGROUND));
-        let clip = clip - usize::from(track.visible());
-        let mut row = top;
-        canvas.sheet((2, row, clip.saturating_sub(2), bottom - row), ("", TEXT));
-        let line = |canvas: &mut Canvas,
-                    row: &mut usize,
-                    x: usize,
-                    spans: &[(&str, crate::style::Color, bool)]| {
-            if *row < bottom {
-                let mut at = x;
-                for (text, color, bold) in spans {
-                    let start = at;
-                    at = canvas.text(at, *row, clip, text, *color, *bold);
-                    if text.is_empty() {
-                        at = start + 1;
+        let available = width - 6;
+        let mut hints = vec![truncate("↑↓ select", available)];
+        for (key, action) in [
+            (&open, "open"),
+            (&add, "add folder"),
+            (&delete, "delete copy"),
+            (&forget, "forget"),
+            (&refresh, "refresh"),
+            (&back, "back"),
+        ] {
+            if key.is_empty() {
+                continue;
+            }
+            let label = format!("{key} {action}");
+            let last = hints.last_mut().unwrap();
+            if last.width() + 3 + label.width() <= available {
+                last.push_str(" · ");
+                last.push_str(&label);
+            } else if label.width() <= available && hints.len() < 2.min(height - top - 1) {
+                hints.push(label);
+            }
+        }
+        let bottom = height - hints.len();
+        for (row, hint) in (bottom..height).zip(hints) {
+            canvas.text((width - hint.width()) / 2, row, right, &hint, QUIET, false);
+        }
+        let viewport = bottom - top;
+        let loading = format!("{} Loading workspaces…", SPINNER[tick % SPINNER.len()]);
+        let (rows, focus) = self.list_rows(&retry, &loading);
+        let through = match rows.get(focus) {
+            Some(ListRow::Directory(index)) if index + 1 == self.entries.len() => rows.len() - 1,
+            _ if matches!(rows.get(focus + 1), Some(ListRow::Activity(_))) => focus + 1,
+            _ => focus,
+        };
+        let first = crate::slash::window(rows.len(), through, viewport).min(focus);
+        let scrolled = rows.len() > viewport;
+        if scrolled {
+            crate::project_form::scrollbar(
+                &mut canvas,
+                (row_width - 1, top, viewport),
+                rows.len(),
+                first,
+            );
+        }
+        let clip = row_width - usize::from(scrolled);
+        canvas.sheet((2, top, clip - 2, viewport), ("", TEXT));
+        for (row, line) in (top..bottom).zip(rows.into_iter().skip(first)) {
+            if let ListRow::Directory(index) | ListRow::Activity(index) = line
+                && !self.overlay_open()
+                && clip > 4
+            {
+                let entry = &self.entries[index];
+                targets.push(crate::atelier::Hotspot {
+                    row,
+                    cols: 3..clip,
+                    intent: crate::atelier::Intent::Workspace(
+                        self.generation,
+                        entry.project.clone(),
+                        entry.directory.clone(),
+                    ),
+                });
+            }
+            match line {
+                ListRow::Gap => {}
+                ListRow::Notice(label, ink, bold) => {
+                    canvas.text(3, row, clip, label, ink, bold);
+                }
+                ListRow::Folder(folder) => {
+                    let mut label = format!("Open folder {}", terminal::safe(folder));
+                    if !open.is_empty() {
+                        label.push_str(" · ");
+                        label.push_str(&open);
+                    }
+                    canvas.band(3, row, clip - 3, SELECTED);
+                    canvas.text(3, row, clip, "▌", ACTIVE, false);
+                    canvas.text(5, row, clip, &label, TEXT, true);
+                }
+                ListRow::Project(entry) => {
+                    canvas.band(2, row, clip - 2, crate::chrome::BAND);
+                    let title = terminal::safe(&entry.title());
+                    let mut worktree = format!(" {}", abbreviate(&entry.worktree, home));
+                    if !self.owner.is_empty() {
+                        worktree = format!("{worktree} · {}", self.owner);
+                    }
+                    let end = canvas.text(6, row, clip, &title, INFO, true);
+                    canvas.text(end, row, clip, &terminal::safe(&worktree), QUIET, false);
+                }
+                ListRow::Activity(index) => {
+                    if index == self.selected && self.typed_folder().is_none() {
+                        canvas.band(3, row, clip - 3, SELECTED);
+                        canvas.text(3, row, clip, "▌", ACTIVE, false);
+                    }
+                    if let Some(running) = self.entries[index].running_line() {
+                        canvas.text(6, row, clip, &truncate(&running, clip - 6), INFO, false);
                     }
                 }
-            }
-            *row += 1;
-        };
-        if let Some(folder) = self.typed_folder() {
-            let label = format!("▌ Open folder {folder} · enter");
-            if row < bottom {
-                canvas.band(3, row, row_width.min(clip.saturating_sub(3)), SELECTED);
-            }
-            line(&mut canvas, &mut row, 3, &[(&label, SELECTED_TEXT, true)]);
-            line(&mut canvas, &mut row, 3, &[]);
-        }
-        if !self.loading || !self.entries.is_empty() {
-            if self.error && self.entries.is_empty() {
-                line(
-                    &mut canvas,
-                    &mut row,
-                    3,
-                    &[("Could not load workspaces", ERROR, false)],
-                );
-                line(&mut canvas, &mut row, 3, &[(&retry, QUIET, false)]);
-            } else if self.entries.is_empty() {
-                line(
-                    &mut canvas,
-                    &mut row,
-                    3,
-                    &[("No workspaces found", INFO, true)],
-                );
-                line(
-                    &mut canvas,
-                    &mut row,
-                    3,
-                    &[("Try another search or refresh the inventory.", QUIET, false)],
-                );
-            } else {
-                let mut previous: Option<(&str, &str)> = None;
-                let mut first = true;
-                for (index, entry) in self.entries.iter().enumerate() {
-                    let key = (entry.project.as_str(), entry.worktree.as_str());
-                    if previous != Some(key) {
-                        if !first {
-                            line(&mut canvas, &mut row, 3, &[]);
-                        }
-                        first = false;
-                        if row < bottom {
-                            canvas.band(2, row, clip - 2, crate::chrome::BAND);
-                        }
-                        let title = entry.title();
-                        let mut worktree = format!(" {}", abbreviate(&entry.worktree, home));
-                        if !self.owner.is_empty() {
-                            worktree = format!("{worktree} · {}", self.owner);
-                        }
-                        line(
-                            &mut canvas,
-                            &mut row,
-                            6,
-                            &[(&title, INFO, true), (&worktree, QUIET, false)],
-                        );
-                        previous = Some(key);
-                    }
-                    if row >= bottom {
-                        row += 1;
-                        continue;
-                    }
+                ListRow::Directory(index) => {
+                    let entry = &self.entries[index];
                     let active = index == self.selected && self.typed_folder().is_none();
                     let destructive = self.armed.as_ref().is_some_and(|(project, directory)| {
                         project == &entry.project && directory == &entry.directory
                     });
                     if destructive || active {
-                        canvas.band(3, row, row_width.min(clip - 3), SELECTED);
+                        canvas.band(3, row, clip - 3, SELECTED);
                         canvas.text(
                             3,
                             row,
                             clip,
                             "▌",
-                            if destructive {
-                                ERROR
-                            } else {
-                                crate::chrome::ACTIVE
-                            },
+                            if destructive { ERROR } else { ACTIVE },
                             false,
                         );
                     }
@@ -689,100 +745,52 @@ impl Workspaces {
                     } else {
                         "○"
                     };
-                    let directory = abbreviate(&entry.directory, home);
+                    let directory = terminal::safe(&abbreviate(&entry.directory, home));
                     let meta = format!("{} sess {}", entry.sessions, relative(entry.active, now));
-                    let path = row_width.saturating_sub(meta.len() + 30).max(4);
-                    let location = match entry.branch_label() {
-                        Some(branch) if path >= 12 => {
-                            let branch_budget = path.saturating_sub(6).min(18);
+                    let branch = entry.branch_label();
+                    let minimum = if branch.is_some() { 12 } else { 4 };
+                    let mut prefix = format!("{glyph} {:<8} ", entry.kind());
+                    let room = clip.saturating_sub(4 + 1 + meta.len());
+                    if room < prefix.width() + minimum {
+                        prefix = format!("{glyph} ");
+                    }
+                    let path = room.saturating_sub(prefix.width()).max(minimum);
+                    let location = match branch {
+                        Some(branch) => {
+                            let branch_budget = (path - 7).min(18);
                             let suffix = format!(" ({})", truncate(&branch, branch_budget));
                             let dir_budget = path.saturating_sub(suffix.width()).max(4);
                             format!("{}{suffix}", truncate_left(&directory, dir_budget))
                         }
-                        _ => truncate_left(&directory, path),
+                        None => truncate_left(&directory, path),
                     };
                     let label = if destructive {
                         format!("Press {delete} again to delete copy {directory}")
                     } else {
-                        format!("{glyph} {:<8} {:<path$} {meta}", entry.kind(), location)
+                        let gap = " ".repeat(path.saturating_sub(location.width()) + 1);
+                        format!("{prefix}{location}{gap}{meta}")
                     };
                     let fg = if destructive {
                         ERROR
-                    } else if active {
-                        SELECTED_TEXT
-                    } else if entry.available {
+                    } else if active || entry.available {
                         TEXT
                     } else {
                         QUIET
                     };
-                    let limit = (3 + row_width).saturating_sub(1).min(clip);
                     canvas.text(
                         4,
                         row,
-                        limit,
-                        &truncate(&label, limit - 4),
+                        clip,
+                        &truncate(&label, clip - 4),
                         fg,
                         active || destructive,
                     );
-                    row += 1;
-                    if let Some(running) = entry.running_line() {
-                        if row < bottom {
-                            canvas.text(6, row, limit, &truncate(&running, limit - 6), INFO, false);
-                        }
-                        row += 1;
-                    }
-                }
-                if self.loading_more {
-                    line(&mut canvas, &mut row, 3, &[("Loading more…", QUIET, false)]);
-                }
-                if self.error {
-                    line(
-                        &mut canvas,
-                        &mut row,
-                        3,
-                        &[("Could not load more workspaces", ERROR, false)],
-                    );
-                    line(&mut canvas, &mut row, 3, &[(&retry, QUIET, false)]);
                 }
             }
         }
-        if self.loading && self.entries.is_empty() {
-            let text = format!("{} Loading workspaces…", SPINNER[tick % SPINNER.len()]);
-            line(&mut canvas, &mut row, 3, &[(&text, QUIET, false)]);
-        }
         if details {
-            self.details(&mut canvas, row_width, width, bottom, now, home);
+            self.details(&mut canvas, (row_width, top, width, bottom), now, home);
         }
-        let available = width - 6;
-        let hint = [
-            (&open, "open"),
-            (&add, "add folder"),
-            (&delete, "delete copy"),
-            (&forget, "forget"),
-            (&refresh, "refresh"),
-            (&back, "back"),
-        ]
-        .into_iter()
-        .filter(|(key, _)| !key.is_empty())
-        .fold("↑↓ select".to_owned(), |hint, (key, action)| {
-            format!("{hint} · {key} {action}")
-        });
-        let hint = wrap(&hint, available);
-        let first = hint.first().cloned().unwrap_or_default();
-        let widest = hint
-            .iter()
-            .enumerate()
-            .map(|(index, line)| line.width() + usize::from(index + 1 < hint.len()))
-            .max()
-            .unwrap_or(0);
-        canvas.text(
-            3 + (available.saturating_sub(widest)) / 2,
-            height - 1,
-            width - 3,
-            &first,
-            QUIET,
-            false,
-        );
         let mut frame = canvas.frame(Some((caret as u16, 1)));
         if let Some((project, directory)) = &self.forgetting
             && let Some(entry) = self
@@ -795,7 +803,24 @@ impl Workspaces {
         if let Some(dirty) = &self.dirty_copy {
             dirty.confirmation.overlay(&mut frame, size);
         }
-        frame
+        (frame, targets)
+    }
+
+    pub(crate) fn pick(&mut self, generation: u64, project: &str, directory: &str) -> bool {
+        if self.overlay_open() || self.generation != generation {
+            return false;
+        }
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.project == project && entry.directory == directory)
+        else {
+            return false;
+        };
+        self.picked = true;
+        self.selected = index;
+        self.armed = None;
+        true
     }
 
     pub(crate) fn overlay_open(&self) -> bool {
@@ -830,47 +855,76 @@ impl Workspaces {
         });
     }
 
-    fn rows(&self) -> usize {
-        if self.entries.is_empty() {
-            return if self.loading { 1 } else { 2 };
+    fn list_rows<'a>(&'a self, retry: &'a str, loading: &'a str) -> (Vec<ListRow<'a>>, usize) {
+        use ListRow::*;
+        let mut rows = Vec::with_capacity(self.entries.len() + 2);
+        let folder = self.typed_folder();
+        if let Some(path) = folder {
+            rows.extend([Folder(path), Gap]);
         }
-        let groups = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(index, entry)| {
-                *index == 0
-                    || self.entries[index - 1].project != entry.project
-                    || self.entries[index - 1].worktree != entry.worktree
-            })
-            .count();
-        let running = self
-            .entries
-            .iter()
-            .filter(|entry| entry.running_line().is_some())
-            .count();
-        2 * groups - 1
-            + running
-            + self.entries.len()
-            + usize::from(self.loading_more)
-            + 2 * usize::from(self.error)
+        if self.entries.is_empty() {
+            if self.loading {
+                rows.push(Notice(loading, QUIET, false));
+            } else if self.error {
+                rows.extend([
+                    Notice("Could not load workspaces", ERROR, false),
+                    Notice(retry, QUIET, false),
+                ]);
+            } else {
+                rows.extend([
+                    Notice("No workspaces found", INFO, true),
+                    Notice("Try another search or refresh the inventory.", QUIET, false),
+                ]);
+            }
+            return (rows, 0);
+        }
+        let mut previous = None;
+        let mut focus = 0;
+        for (index, entry) in self.entries.iter().enumerate() {
+            let group = (&entry.project, &entry.worktree);
+            if previous != Some(group) {
+                if previous.is_some() {
+                    rows.push(Gap);
+                }
+                rows.push(Project(entry));
+                previous = Some(group);
+            }
+            if index == self.selected && folder.is_none() {
+                focus = rows.len();
+            }
+            rows.push(Directory(index));
+            if entry.working.iter().any(|(running, _)| *running) {
+                rows.push(Activity(index));
+            }
+        }
+        if self.loading_more {
+            rows.push(Notice("Loading more…", QUIET, false));
+        }
+        if self.error {
+            rows.extend([
+                Notice("Could not load more workspaces", ERROR, false),
+                Notice(retry, QUIET, false),
+            ]);
+        }
+        (rows, focus)
     }
 
     fn details(
         &self,
         canvas: &mut Canvas,
-        x: usize,
-        width: usize,
-        bottom: usize,
+        (x, top, width, bottom): (usize, usize, usize, usize),
         now: u64,
         home: Option<&str>,
     ) {
-        let top = 3 + current::rows(bottom + 1);
-        canvas.sheet((x + 1, top, width - x - 3, bottom - top), ("", TEXT));
-        let left = x + 3;
+        canvas.sheet((x + 3, top, width - x - 3, bottom - top), ("", TEXT));
+        let left = x + 5;
         let right = width - 3;
         let mut row = top;
-        let Some(entry) = self.entries.get(self.selected) else {
+        let Some(entry) = self
+            .entries
+            .get(self.selected)
+            .filter(|_| self.typed_folder().is_none())
+        else {
             canvas.text(left, row, right, "Select a workspace", QUIET, false);
             return;
         };
@@ -880,7 +934,8 @@ impl Workspaces {
             ("Folder not found on this computer", ERROR)
         };
         canvas.text(left, row, right, status, ink, true);
-        row += 2;
+        let spacing = if bottom - top >= 13 { 2 } else { 1 };
+        row += spacing;
         let value_x = left + 17;
         let mut fields = vec![("Directory", abbreviate(&entry.directory, home))];
         if let Some(branch) = entry.branch_label() {
@@ -900,41 +955,48 @@ impl Workspaces {
             let lines = if value.is_empty() {
                 vec![String::new()]
             } else {
-                wrap(&value, right.saturating_sub(value_x))
+                wrap(&terminal::safe(&value), right.saturating_sub(value_x))
             };
             for text in lines {
                 if row < bottom {
-                    canvas.text(value_x, row, right, &text, PLAIN, false);
+                    canvas.text(value_x, row, right, &text, TEXT, false);
                 }
                 row += 1;
             }
         }
-        row += 1;
-        if row < bottom {
-            canvas.band(x + 1, row - 1, width - x - 3, BACKGROUND);
-            canvas.text(left, row, right, "Recent sessions", INFO, true);
+        if spacing == 2 && row + 2 < bottom {
+            canvas.band(x + 3, row, width - x - 3, BACKGROUND);
+            row += 1;
         }
-        row += 2;
-        let lines: Vec<String> = match &self.recent {
-            Some(recent) if recent.directory == entry.directory && !recent.loading => {
-                if recent.sessions.is_empty() {
-                    vec!["No recent sessions".into()]
-                } else {
-                    recent.sessions.iter().take(3).cloned().collect()
-                }
-            }
-            _ => vec!["Loading sessions…".into()],
+        if row >= bottom {
+            return;
+        }
+        canvas.text(left, row, right, "Recent sessions", INFO, true);
+        row += if row + 2 < bottom { spacing } else { 1 };
+        let recent = self
+            .recent
+            .as_ref()
+            .filter(|recent| recent.directory == entry.directory);
+        let (lines, ink) = match recent.and_then(|recent| recent.result.as_ref()) {
+            Some(Ok(sessions)) if sessions.is_empty() => (vec!["No recent sessions".into()], QUIET),
+            Some(Ok(sessions)) => (
+                sessions
+                    .iter()
+                    .take(3)
+                    .map(|title| terminal::safe(title))
+                    .collect(),
+                QUIET,
+            ),
+            Some(Err(error)) => (
+                vec![format!("Refresh failed: {}", terminal::safe(error))],
+                ERROR,
+            ),
+            None if recent.is_some() => (vec!["Loading sessions…".into()], QUIET),
+            None => (vec!["Recent sessions not loaded".into()], QUIET),
         };
         for text in lines {
             if row < bottom {
-                canvas.text(
-                    left,
-                    row,
-                    right,
-                    &truncate(&text, right - left),
-                    QUIET,
-                    false,
-                );
+                canvas.text(left, row, right, &truncate(&text, right - left), ink, false);
             }
             row += 1;
         }
@@ -1257,12 +1319,10 @@ pub(crate) async fn recent(client: &Client, directory: &str) -> Result<Vec<Strin
         json!({"query":query}),
     )
     .await?;
-    Ok(recent_titles(
-        result["data"]["data"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default(),
-    ))
+    let sessions = result["data"]["data"]
+        .as_array()
+        .ok_or_else(|| "Missing session list".to_owned())?;
+    Ok(recent_titles(sessions))
 }
 
 fn recent_titles(sessions: &[Value]) -> Vec<String> {
@@ -1341,7 +1401,7 @@ mod tests {
                         page.generation,
                         page.cursor.is_some(),
                         filtered,
-                        width >= 120,
+                        width >= 94,
                     ) {
                         pending.push(Load {
                             page: None,
@@ -1363,20 +1423,205 @@ mod tests {
 
     #[test]
     fn workspace_overview_pairs_search_with_availability_and_recent_sessions() {
-        let frame = run(140, Some(Ok(inventory())), &[]).render((140, 40), NOW, "", None);
-        let text = frame
-            .lines
-            .iter()
-            .map(|row| row.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            text.contains("Search workspaces")
-                && text.contains("Available")
-                && text.contains("Recent sessions"),
-            "{text}"
+        for width in [94, 104, 140] {
+            let frame = run(width, Some(Ok(inventory())), &[]).render((width, 40), NOW, "", None);
+            let text = frame
+                .lines
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("Search workspaces")
+                    && text.contains("Available")
+                    && text.contains("Recent sessions"),
+                "{text}"
+            );
+            assert!(text.contains("▌") && !text.contains('┃'));
+            assert!(
+                text.contains("Fix flaky test") && text.contains("Investigate memory"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_inspector_tracks_the_selected_directory_at_the_split() {
+        let render = |state: &Workspaces, width| {
+            crate::testing::grid(&state.render((width, 32), NOW, "/srv/app", None)).rows()
+        };
+        let mut state = run(93, Some(Ok(inventory())), &[]);
+        let narrow = render(&state, 93).join("\n");
+        assert!(narrow.contains("/tmp/scratch"));
+        assert!(!narrow.contains("Recent sessions"));
+        assert!(matches!(
+            state.key(&Key::Down, 93, "/srv/app"),
+            Outcome::Load(Load { recent: None, .. })
+        ));
+
+        let (first, directory) = state
+            .preview(94)
+            .expect("widening reveals the selected workspace");
+        assert_eq!(directory, "/srv/app");
+        assert!(state.preview(104).is_none());
+        for (width, edge) in [(94, 52), (104, 58), (140, 76)] {
+            let rows = render(&state, width);
+            let line = rows.iter().find(|line| line.contains("Available")).unwrap();
+            assert_eq!(
+                crate::terminal::cell_width(&line[..line.find("Available").unwrap()]),
+                edge
+            );
+            let text = rows.join("\n");
+            assert!(
+                text.contains("Recent sessions") && text.contains("Loading sessions…"),
+                "{text}"
+            );
+        }
+        let Outcome::Load(Load {
+            recent: Some((second, next)),
+            ..
+        }) = state.key(&Key::Down, 94, "/srv/app")
+        else {
+            panic!("moving in the split list must read the newly selected directory");
+        };
+        assert_eq!(next, "/srv/copies/app-feature");
+        state.apply_recent(first, directory, Ok(vec!["Previous result".into()]));
+        state.apply_recent(
+            second,
+            "/srv/app".into(),
+            Ok(vec!["Wrong directory".into()]),
         );
-        assert!(text.contains("▌") && !text.contains('┃'));
+        let pending = render(&state, 94).join("\n");
+        assert!(pending.contains("Loading sessions…"));
+        assert!(!pending.contains("Previous result"));
+        assert!(!pending.contains("Wrong directory"));
+        state.apply_recent(second, next.clone(), Err("offline".into()));
+        state.apply_recent(second, next, Ok(vec!["Late duplicate".into()]));
+        let failed = render(&state, 94).join("\n");
+        assert!(failed.contains("offline"), "{failed}");
+        assert!(!failed.contains("Late duplicate"));
+        assert!(!failed.contains("No recent sessions"));
+        assert!(state.preview(94).is_none());
+
+        let Outcome::Load(Load {
+            page: Some(page), ..
+        }) = state.key(&Key::Ctrl('r'), 94, "/srv/app")
+        else {
+            panic!("refresh should request a fresh inventory");
+        };
+        let (generation, root) = state
+            .apply_page(page.generation, false, Ok((inventory(), None)), true)
+            .unwrap();
+        assert_eq!(root, "/tmp/scratch");
+        state.apply_recent(generation, root, Ok(vec!["Current result".into()]));
+        assert!(
+            state
+                .apply_page(page.generation, false, Ok((Vec::new(), None)), true)
+                .is_none()
+        );
+        assert!(render(&state, 104).join("\n").contains("Current result"));
+        assert!(!render(&state, 93).join("\n").contains("Current result"));
+        assert!(state.preview(104).is_none());
+        assert!(
+            matches!(state.key(&Key::Enter, 104, "/srv/app"), Outcome::Open(path) if path == "/tmp/scratch")
+        );
+    }
+
+    #[test]
+    fn workspace_shortcuts_stay_with_their_actions_on_both_sides_of_the_split() {
+        for (width, height) in [(76, 16), (93, 24), (94, 20), (104, 24)] {
+            let state = run(width, Some(Ok(inventory())), &[]);
+            let frame = state.render((width, height), NOW, "", None);
+            let rows = crate::testing::grid(&frame).rows();
+            let hints = rows[height - 2..].join("\n");
+            for key in [
+                "↑↓ select",
+                "enter open",
+                "ctrl+n add folder",
+                "ctrl+d delete copy",
+                "ctrl+x forget",
+                "ctrl+r refresh",
+                "esc back",
+            ] {
+                assert!(
+                    hints.contains(key),
+                    "{width}×{height}: missing {key}\n{hints}"
+                );
+            }
+            assert!(
+                rows.iter()
+                    .any(|line| line.contains("▌✓") && line.contains("/tmp/scratch"))
+            );
+            if width >= 94 {
+                assert!(
+                    rows.iter().any(|line| line.contains("Fix flaky test")),
+                    "{}",
+                    rows.join("\n")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reopening_the_same_workspace_does_not_adopt_a_previous_session_read() {
+        let mut earlier = run(80, Some(Ok(inventory())), &[]);
+        let (old, directory) = earlier.preview(94).unwrap();
+        assert!(matches!(
+            earlier.key(&Key::Escape, 94, "/srv/app"),
+            Outcome::Back
+        ));
+        let mut reopened = run(80, Some(Ok(inventory())), &[]);
+        let (current, selected) = reopened.preview(94).unwrap();
+        assert_eq!(directory, selected);
+        reopened.apply_recent(old, directory, Ok(vec!["Stale title".into()]));
+        reopened.apply_recent(current, selected, Ok(vec!["New\u{202e}title".into()]));
+        let text = crate::testing::grid(&reopened.render((94, 32), NOW, "", None))
+            .rows()
+            .join("\n");
+        assert!(text.contains("New\\u{202e}title"), "{text}");
+        assert!(!text.contains("Stale title") && !text.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn the_selected_workspace_stays_visible_and_aligned_when_the_inspector_opens() {
+        let mut entries = inventory();
+        entries.last_mut().unwrap().directory = "/srv/界面/guide".into();
+        let mut state = run(94, Some(Ok(entries)), &[const { Key::Down }; 5]);
+        for width in [93, 94, 104] {
+            let frame = state.render((width, 11), NOW, "", None);
+            let grid = crate::testing::grid(&frame);
+            let rows = grid.rows();
+            let y = rows
+                .iter()
+                .position(|line| line.contains("▌✓") && line.contains("guide"))
+                .expect("selected row visible");
+            assert_eq!(
+                grid[(3, y as u16)].bg,
+                crate::testing::rgb(crate::chrome::SELECTED)
+            );
+            assert_eq!(
+                grid[(3, y as u16)].fg,
+                crate::testing::rgb(crate::chrome::ACTIVE)
+            );
+            assert!(rows[y].contains("0 sess 59 min ago"), "{}", rows[y]);
+        }
+        assert!(matches!(
+            state.key(&Key::Down, 94, ""),
+            Outcome::Load(Load { recent: None, .. })
+        ));
+        state.remove("proj_app", "/srv/app");
+        assert!(state.preview(94).is_none());
+        assert!(
+            matches!(state.key(&Key::Enter, 94, ""), Outcome::Open(path) if path == "/srv/界面/guide")
+        );
+        state.remove("proj_docs", "/srv/界面/guide");
+        let (_, directory) = state
+            .preview(94)
+            .expect("removing the selection reveals the preceding checkout");
+        assert_eq!(
+            directory,
+            "/srv/elsewhere/app-old-checkout-with-a-really-long-directory-name"
+        );
     }
 
     #[test]
@@ -1847,6 +2092,16 @@ mod tests {
             "{narrow_branch}"
         );
         assert!(!narrow_branch.contains('\u{202e}'), "{narrow_branch}");
+
+        let mut older = inventory();
+        older[0].branch = Some("main".into());
+        older[0].active = 0;
+        let split = wide_text(run(94, Some(Ok(older)), &[]).render((94, 32), NOW, "", None));
+        let row = split.lines().find(|line| line.contains("▌✓")).unwrap();
+        assert!(
+            row.contains(" (main)") && row.contains("1 sess 1000 days ago"),
+            "{row}"
+        );
 
         let without_branch = Entry::parse(&json!({
             "projectID": "proj_app",

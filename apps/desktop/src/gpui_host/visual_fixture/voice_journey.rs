@@ -481,10 +481,29 @@ impl Journey {
         Ok(())
     }
 
+    fn reveal_source_note(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+        if probe("voice-lab-source-note").is_none() {
+            expand_more(
+                self.window,
+                cx,
+                "voice-lab-body",
+                "voice-lab-source-more",
+                "voice-lab-source-note",
+            )?;
+        }
+        Ok(())
+    }
+
     async fn offers(&self, cx: &mut gpui::AsyncApp, id: &str) -> Result<bool, String> {
         draw_scene(self.window.into(), cx)?;
         if probe("voice-lab-more").is_none() {
             return Ok(probe(id).is_some());
+        }
+        if id == "voice-lab-key" {
+            self.reveal_source_note(cx)?;
+            let offered = probe(id).is_some();
+            self.scroll_lab(cx, 4000.)?;
+            return Ok(offered);
         }
         self.toggle_options(cx, true).await?;
         check(probe("voice-lab-more-menu").is_some(), || {
@@ -512,6 +531,7 @@ impl Journey {
                     Self::lab_viewport()
                 )
             })?;
+            self.reveal_source_note(cx)?;
             for _ in 0..16 {
                 if Self::lab_shows("voice-lab-key")? {
                     return Ok(());
@@ -534,6 +554,7 @@ impl Journey {
     }
 
     async fn open_key_menu(&self, cx: &mut gpui::AsyncApp, name: &str) -> Result<(), String> {
+        self.close_options(cx).await?;
         self.reveal_key_controls(cx, name)?;
         check(
             probe("voice-lab-profile").is_some() && probe("voice-lab-profile-menu").is_none(),
@@ -839,10 +860,10 @@ impl Journey {
         )
         .await?;
         self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
-        if probe("voice-lab-source").is_some() {
-            self.click(cx, "voice-lab-source")?;
-        } else {
+        if probe("voice-lab-more").is_some() {
             self.click(cx, "voice-lab-more")?;
+        } else {
+            self.click(cx, "voice-lab-source")?;
         }
         self.until(cx, "source menu", |_, _| {
             probe("voice-lab-source-menu").is_some() || probe("voice-lab-more-menu").is_some()

@@ -6,7 +6,7 @@ const tags = ["Added", "Changed", "Fixed"] as const
 describe("release entries", () => {
   test("lists the current releases newest first", async () => {
     const versions = RELEASES.map((entry) => entry.version)
-    expect(versions).toEqual(["0.5.0-alpha.1", "0.4.3-alpha.3", "0.4.3-alpha.2", "0.4.3-alpha.1", "0.4.6", "0.4.5", "0.4.4", "0.4.3", "0.4.2", "0.4.1", "0.4.0", "0.3.9", "0.3.8", "0.3.7", "0.3.6", "0.3.5", "0.3.4", "0.3.3", "0.3.2", "0.3.1", "0.3.0", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"])
+    expect(versions).toEqual(["0.5.0-alpha.2", "0.5.0-alpha.1", "0.4.3-alpha.3", "0.4.3-alpha.2", "0.4.3-alpha.1", "0.4.6", "0.4.5", "0.4.4", "0.4.3", "0.4.2", "0.4.1", "0.4.0", "0.3.9", "0.3.8", "0.3.7", "0.3.6", "0.3.5", "0.3.4", "0.3.3", "0.3.2", "0.3.1", "0.3.0", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"])
     expect(releaseYears(RELEASES)).toEqual(["2026"])
     const directory = new URL("../../../../docs/releases/", import.meta.url)
     const notes = Array.from(new Bun.Glob("v*.md").scanSync(Bun.fileURLToPath(directory)))
@@ -33,11 +33,48 @@ describe("release entries", () => {
   })
 
   test("counts the changes by category", () => {
-    expect(changeTagCounts(RELEASES)).toEqual({ Added: 102, Changed: 234, Fixed: 247 })
+    const prior = RELEASES.filter((entry) => !["0.5.0-alpha.2"].includes(entry.version))
+    expect(changeTagCounts(prior)).toEqual({ Added: 102, Changed: 234, Fixed: 247 })
+    expect(changeTagCounts(RELEASES)).toEqual({ Added: 104, Changed: 238, Fixed: 259 })
+  })
+
+  test.each([
+    { version: "0.5.0-alpha.2", terms: ["F2", "Ctrl+X", "F3", "Board", "Timeline", "F6", "draft", "Escape", "Undo", "Copy last", "ellipsis", "previews", "tool output", "reasoning"] },
+  ])("Apple Silicon prerelease %p explains its controls and requires a pinned opt-in", async (item) => {
+    const entry = RELEASES.find((release) => release.version === item.version)
+    expect(entry?.title).toContain("Apple Silicon")
+    const note = await Bun.file(new URL(`../../../../docs/releases/v${item.version}.md`, import.meta.url)).text()
+    const intro = note.split("\n")[2]!
+    expect(intro).toMatch(/^Pre-release for macOS on Apple Silicon only\. No Linux build\..*ycoding service stop.*closed store.*programs.*together/)
+    expect(intro).toContain("curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.5.0-alpha.2/script/install.sh | YCODING_VERSION=0.5.0-alpha.2 sh")
+    expect(intro.indexOf("closed store")).toBeLessThan(intro.indexOf("curl -fsSL"))
+    expect(note).not.toMatch(/installed automatically|Linux x64|linux-x64|\/v0\.5\.0\/|YCODING_VERSION=0\.5\.0\s|\bLatest\b/)
+    expect(note.match(/^## .+$/gm)).toEqual(["## Added", "## Changed", "## Fixed"])
+    expect(entry!.version).toBe("0.5.0-alpha.2")
+    expect(entry!.title).toStartWith("Pre-release: ")
+    for (const term of item.terms) expect(note).toContain(term)
+    for (const change of entry!.changes) {
+      expect(change.text.split(/\s+/).length).toBeLessThanOrEqual(20)
+      expect(change.text).toEndWith(".")
+    }
+  })
+
+  test("0.5.0-alpha.2 keeps the reliability fixes and distinguishes the earlier local build", async () => {
+    const entry = RELEASES.find((release) => release.version === "0.5.0-alpha.2")!
+    expect(entry.title).toContain("Apple Silicon")
+    const note = await Bun.file(new URL("../../../../docs/releases/v0.5.0-alpha.2.md", import.meta.url)).text()
+    expect(note.split("\n")[2]).toMatch(/Apple Silicon.*ycoding service stop.*closed store.*programs.*together/i)
+    expect(note).not.toMatch(/installed automatically|Linux x64/)
+    expect(note).toContain("earlier local build")
+    expect(note).toContain("tagged installer")
+    expect(note).toContain("ycoding update --version 0.5.0-alpha.2")
+    expect(note).not.toContain("0.5.0-alpha.3")
+    for (const phrase of ["draft", "descendants", "confirmation", "Removed", "Archived", "backup"]) expect(note).toContain(phrase)
+    for (const change of entry.changes) expect(change.text.split(/\s+/).length).toBeLessThanOrEqual(20)
   })
 
   test("0.5.0-alpha.1 is an opt-in Apple Silicon release with a version-pinned installer", async () => {
-    const entry = RELEASES[0]!
+    const entry = RELEASES.find((release) => release.version === "0.5.0-alpha.1")!
     expect(entry.version).toBe("0.5.0-alpha.1")
     expect(entry.date).toBe("2026-12-28")
     expect(entry.title).toStartWith("Pre-release: ")
@@ -55,7 +92,7 @@ describe("release entries", () => {
     const note = await Bun.file(new URL("../../../../docs/releases/v0.5.0-alpha.1.md", import.meta.url)).text()
     const intro = note.split("\n")[2]!
     expect(intro).toMatch(/before upgrading.*ycoding service stop.*back up.*closed store.*old programs.*together.*curl -fsSL/i)
-    const changes = RELEASES[0]!.changes.map((change) => change.text).join("\n")
+    const changes = RELEASES.find((release) => release.version === "0.5.0-alpha.1")!.changes.map((change) => change.text).join("\n")
     expect(changes).toContain("first release to use the new Usage data format")
     expect(changes).toContain("`ycoding service stop`")
     expect(changes).toContain("closed store and the old programs together")
@@ -65,7 +102,7 @@ describe("release entries", () => {
   })
 
   test("the Mac alpha distinguishes reversible actions, partial reports and limits on the Changes list", () => {
-    const items = RELEASES[0]!.changes.map((change) => change.text)
+    const items = RELEASES.find((release) => release.version === "0.5.0-alpha.1")!.changes.map((change) => change.text)
     const listed = items.join("\n")
     expect(listed).toMatch(/Remove from workspace.*Removed/)
     expect(listed).toMatch(/Archive.*Archived.*Restore/)

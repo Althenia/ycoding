@@ -18,8 +18,8 @@ sources:
 - id: migration
   resource: repo:///docs/ycoding-migration.md
 generated:
-  at: '2026-12-28T07:21:12+07:00'
   by: agent:ycoding
+  at: '2026-12-29T07:46:14+07:00'
 verified: []
 ---
 
@@ -50,7 +50,7 @@ With `ycoding-runtime serve --meeting`, each Location reads its own optional `pa
 
 A blank Meet link asks for local capture with the microphone off by default. The host needs enabled Meeting, its provider profile and transcription setup, not the bot credential used for Join. For a pending remote offer, choose **Share on this computer** in the runtime machine’s `/meetings` view, then confirm locally.[^config-doc]
 
-In terminal Focus and Timeline, `panel_sessions` (F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
+In the terminal, F2 or Ctrl+P opens All screens, and F3 through F6 open Chat, Board, Timeline and Meetings. Ctrl+X then `/` opens Commands. F1 opens the keyboard guide. In Chat and Timeline, `panel_sessions` (Shift+F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
 Terminal shortcuts are edited from Help or from **Keyboard shortcuts** in Settings, and changes are written to `keybinds.<command>` in `cli.json` and apply at once. A conflicting or prompt-shadowing stroke is refused with its reason, and the Stop bindings cannot be left without a working key.[^config-doc]
 
 A configured slash name can include a colon. `/dev:xxxx build docs` passes `build docs` to `dev:xxxx`.[^config-doc]
@@ -72,7 +72,7 @@ Interrupting a Project Master pauses dispatch and tracked-work reviews across re
 Desktop starts new local runtimes with login shell exports (trying interactive login first, falling back to non-interactive login and standard user/Homebrew/mise tool directories) so local shells and MCP servers can resolve commands on the user’s PATH. Shared mode reuses a healthy compatible local service on the channel even when its version differs, and a running shared service keeps its original environment.[^config-doc]
 On Apple Silicon, the installer installs Desktop and the terminal together unless given `--cli-only`. An installed Desktop checks every four hours and applies a newer release when no Session is running. Linux x64 receives the terminal, runtime and Chrome host without Desktop.[^config-doc]
 
-Version 0.5.0-alpha.1 is an opt-in Apple Silicon release. Back up the closed store and previous programs together before upgrading. Repeat an interrupted installation with the same target. If the launcher is missing, use the tagged installer with the original `YCODING_DESKTOP_APP` setting for a combined Mac installation. Returning to an earlier release requires restoring its matching pre-upgrade data and programs together.[^config-doc]
+The Apple Silicon prereleases 0.5.0-alpha.1 and 0.5.0-alpha.2 require an explicit version. Use the tagged installer to replace the earlier local alpha.2 because the updater skips a matching version. Back up the closed store and previous programs together before upgrading. Repeat an interrupted installation with the same target. If the launcher is missing, use the tagged installer with the original `YCODING_DESKTOP_APP` setting for a combined Mac installation. Returning to an earlier release requires restoring its matching pre-upgrade data and programs together.[^config-doc]
 
 At launch, Desktop can fall back once to managed discovery if a saved Shared HTTP loopback endpoint is unavailable, refuses the connection or rejects authentication and no environment password is set. This does not rewrite the saved address or change how manual connections work.[^config-doc]
 

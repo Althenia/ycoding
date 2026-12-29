@@ -81,11 +81,15 @@ fn main() -> Result<(), String> {
                                 && focus.is_focused(window)
                                 && view.input.is_native_first_responder() =>
                         {
-                            Some(if view.input.text() == DRAFT {
-                                Ok(())
-                            } else {
+                            Some(if view.input.text() != DRAFT {
                                 Err("redrawing the focused native composer changed its draft"
                                     .into())
+                            } else if view.input.selection() != (7, 9) {
+                                Err("redrawing the focused native composer changed its selection"
+                                    .into())
+                            } else {
+                                println!("Hidden AppKit window focused the composer and retained the draft across redraw.");
+                                Ok(())
                             })
                         }
                         Some(_) => None,
@@ -111,11 +115,7 @@ fn main() -> Result<(), String> {
         })
         .detach();
     });
-    let outcome = outcome.replace(Ok(()));
-    if outcome.is_ok() {
-        println!("Hidden AppKit window focused the composer and retained the draft across redraw.");
-    }
-    outcome
+    outcome.replace(Ok(()))
 }
 
 #[cfg(not(target_os = "macos"))]

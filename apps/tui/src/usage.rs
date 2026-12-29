@@ -1,5 +1,5 @@
 use crate::chrome::{
-    BACKGROUND, BORDER, ERROR, INFO, LABEL, RAISED, SEPARATOR, SUBDUED, SUCCESS, TEXT, WARNING,
+    ACTIVE, BACKGROUND, BORDER, ERROR, INFO, LABEL, SEPARATOR, SUBDUED, SUCCESS, TEXT, WARNING,
 };
 use crate::style::{Attribute, Color, ContentStyle};
 use crate::{
@@ -1491,6 +1491,36 @@ impl Usage {
         }
     }
 
+    pub(crate) fn destination(&self) -> &'static str {
+        match VIEWS[self.view] {
+            "incidents"
+                if self
+                    .incidents
+                    .as_ref()
+                    .is_some_and(|page| page.selected_row().is_some()) =>
+            {
+                "incident"
+            }
+            "incidents" => "incidents",
+            "models" => "cost",
+            "usage" => "quota",
+            _ => "usage",
+        }
+    }
+
+    pub(crate) fn open_destination(&mut self, id: &str) -> Vec<Request> {
+        let view = match id {
+            "incidents" => "incidents",
+            "cost" => "models",
+            "quota" => "usage",
+            _ => return Vec::new(),
+        };
+        let Some(index) = VIEWS.iter().position(|entry| *entry == view) else {
+            return Vec::new();
+        };
+        self.select_view(index)
+    }
+
     pub(crate) fn on_quota(&self) -> bool {
         self.view == 1
     }
@@ -2135,7 +2165,7 @@ impl Usage {
         ]);
         let search = || {
             vec![
-                (3, span("▌", INFO), None),
+                (3, span("▌", ACTIVE), None),
                 (6, span("Search", SUBDUED), None),
             ]
         };
@@ -2151,6 +2181,7 @@ impl Usage {
             }
             if active {
                 row.push((0, span("", fg), Some(SELECTED)));
+                row.push((1, span("▌", ACTIVE), None));
             }
             rows.push(row);
         };
@@ -3635,7 +3666,7 @@ impl Usage {
             };
             let lines = match &table {
                 Some(table) => {
-                    let mut cells = glyphs(&[span(mark, INFO)]);
+                    let mut cells = glyphs(&[span(mark, ACTIVE)]);
                     for (position, (column, size)) in table.columns.iter().enumerate() {
                         let gap = if position > 0 { " " } else { "" };
                         match column {
@@ -3687,7 +3718,7 @@ impl Usage {
                         let ink = if incomplete_cost(row) { WARNING } else { TEXT };
                         second.push(span(&cost, ink));
                     }
-                    let mut first = glyphs(&[span(mark, INFO)]);
+                    let mut first = glyphs(&[span(mark, ACTIVE)]);
                     first.extend(glyphs(&[name(label, inner.saturating_sub(2).max(1))]));
                     vec![first, glyphs(&second)]
                 }
@@ -3701,7 +3732,7 @@ impl Usage {
                     continue;
                 };
                 if chosen {
-                    canvas.fill_span(3, width - 3, target, RAISED);
+                    canvas.fill_span(3, width - 3, target, crate::chrome::SELECTED);
                 }
                 if let Some(key) = wire::field(row, "key") {
                     self.hit(target, 3, width - 3, Click::Row(key.to_owned()));
@@ -4220,7 +4251,7 @@ impl Usage {
             for (index, row) in rows.iter().enumerate() {
                 let chosen = selected == Some(index);
                 let label = incident_label(row, group);
-                let mark = span(if chosen { "▌ " } else { "  " }, INFO);
+                let mark = span(if chosen { "▌ " } else { "  " }, ACTIVE);
                 let tally = |value: &Value, ink: Color| {
                     if number(value) > 0.0 { ink } else { SUBDUED }
                 };
@@ -4282,7 +4313,7 @@ impl Usage {
                         continue;
                     };
                     if chosen {
-                        canvas.fill_span(3, width - 3, target, RAISED);
+                        canvas.fill_span(3, width - 3, target, crate::chrome::SELECTED);
                     }
                     self.hit(target, 3, width - 3, Click::Incident(incident_key(row)));
                     let mut cells = vec![Glyph::blank(); 3];
@@ -6384,7 +6415,7 @@ fn recorded_lines(rate: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{compare, compare_relocated_dialog, encode, fixture, fixture_names};
+    use crate::testing::{compare, encode, fixture, fixture_names};
 
     fn key(name: &str) -> Key {
         match name {
@@ -6518,14 +6549,10 @@ mod tests {
 
     fn replay(name: &str) -> Option<String> {
         let (width, height) = size_of(name);
-        let (usage, frame) = rendered(name);
+        let (_, frame) = rendered(name);
         let actual = encode(&frame, (0, 0, width, height));
         let expected = fixture(&format!("{name}.panel"));
-        if usage.dialog.is_some() {
-            compare_relocated_dialog(name, &expected, &actual)
-        } else {
-            compare(name, &expected, &actual)
-        }
+        compare(name, &expected, &actual)
     }
 
     fn row_of<'a>(rows: &'a [String], text: &str) -> (usize, &'a str) {
@@ -6666,12 +6693,12 @@ mod tests {
             }
             let at = u16::try_from(y).unwrap();
             assert_eq!(grid[(3, at)].symbol(), "▌", "{name}");
-            assert_eq!(grid[(3, at)].fg, crate::testing::rgb(INFO));
+            assert_eq!(grid[(3, at)].fg, crate::testing::rgb(crate::chrome::ACTIVE));
             for x in 3..grid.width - 3 {
                 let cell = &grid[(u16::try_from(x).unwrap(), at)];
                 assert_eq!(
                     cell.bg,
-                    crate::testing::rgb(crate::chrome::RAISED),
+                    crate::testing::rgb(crate::chrome::SELECTED),
                     "{name} at {x}"
                 );
             }

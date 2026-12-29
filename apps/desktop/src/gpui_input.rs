@@ -886,7 +886,7 @@ impl Input {
         marked.as_bool()
     }
 
-    pub(crate) fn selection(&self) -> (usize, usize) {
+    pub fn selection(&self) -> (usize, usize) {
         let range: NativeRange = unsafe { msg_send![&*self.editor, selectedRange] };
         (range.location, range.length)
     }

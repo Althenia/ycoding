@@ -10,16 +10,10 @@ const BACKDROP_ALPHA: u16 = 150;
 pub(crate) const TEXT: Color = crate::chrome::TEXT;
 pub(crate) const SUBDUED: Color = crate::chrome::SUBDUED;
 pub(crate) const INFO: Color = crate::chrome::INFO;
-pub(crate) const PANEL: Color = rgb(29, 32, 39);
-pub(crate) const FOCUSED: Color = crate::chrome::INFO;
-pub(crate) const FOCUSED_TEXT: Color = rgb(0, 46, 106);
-/// A selected list row or focused control: the raised band under its own inks. Selection is a
-/// band and a cobalt `▌`, never a filled chip.
-pub(crate) const SELECTED: Color = crate::chrome::RAISED;
-
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color::Rgb { r, g, b }
-}
+pub(crate) const PANEL: Color = crate::chrome::SHEET;
+pub(crate) const FOCUSED: Color = crate::chrome::ACTIVE;
+pub(crate) const FOCUSED_TEXT: Color = crate::chrome::ON_ACCENT;
+pub(crate) const SELECTED: Color = crate::chrome::SELECTED;
 
 pub(crate) fn style(fg: Color, bg: Color, bold: bool) -> ContentStyle {
     let mut style = ContentStyle {
@@ -283,23 +277,21 @@ impl Panel {
     /// with the panel fill to the sheet's width and the rows extended to its height.
     pub(crate) fn paged(mut self, size: (usize, usize)) -> Self {
         let (x, y, width, height) = page_geometry(size);
-        self.cursor = self.cursor.map(|(column, row)| {
-            (
-                x + column.saturating_sub(self.x),
-                y + row.saturating_sub(self.y),
-            )
+        self.cursor = self.cursor.and_then(|(column, row)| {
+            let col = column.saturating_sub(self.x);
+            let row = row.saturating_sub(self.y);
+            (col < width && row < height).then_some((x + col, y + row))
         });
-        if width > self.width {
-            let from = self.width;
+        self.lines.truncate(height);
+        if width != self.width {
             for line in &mut self.lines {
-                let mut cells = terminal::cells(line, from);
+                let mut cells = terminal::cells(line, width.min(self.width));
                 cells.resize(width, (style(TEXT, PANEL, false), " ".into()));
                 *line = from_cells(line, cells);
             }
             self.width = width;
         }
-        let blank = || row(self.width, Vec::new());
-        self.lines.resize_with(height.max(1), blank);
+        self.lines.resize_with(height, || row(width, Vec::new()));
         self.x = x;
         self.y = y;
         self
@@ -312,11 +304,8 @@ impl Panel {
         subject: &str,
         fields: &[(&str, &str)],
     ) {
-        if size.0 < 136 || self.lines.len() < 9 {
-            return;
-        }
         let list = self.width;
-        if size.0 - 4 < list + 3 + INSET_RIGHT + PANE_MIN {
+        if self.lines.len() < 9 || size.0.saturating_sub(4) < list + 3 + INSET_RIGHT + PANE_MIN {
             return;
         }
         self.width = (size.0 - 4).min(list + 64);
@@ -364,21 +353,13 @@ impl Panel {
     }
 }
 
-/// A management page's sheet: from the row under the desk row to the padding row over the
-/// status footer, two cells in from each edge. A terminal too small for the page chrome gives
-/// the sheet the palette's near-full-screen frame instead.
 pub(crate) fn page_geometry(size: (usize, usize)) -> (usize, usize, usize, usize) {
-    if size.0 < 60 || size.1 < 20 {
-        return palette_geometry(size);
-    }
-    let bars = crate::atelier::bar_rows(size.1);
-    (2, bars, size.0 - 4, size.1 - 2 * bars)
+    crate::atelier::page_geometry(size)
 }
 
-/// The list pane's width on a page sheet `width` cells wide, when the sheet has room for a
-/// detail pane beside the list.
-pub(crate) fn pane(width: usize) -> Option<usize> {
-    (width >= 110).then(|| (width * 2 / 5).clamp(44, 64))
+pub(crate) fn pane(size: (usize, usize)) -> Option<usize> {
+    let width = crate::atelier::page_geometry(size).2;
+    (size.0 >= 114 && width >= 100).then(|| (width * 2 / 5).clamp(44, 64))
 }
 
 /// One row of a detail pane: cells at columns from the pane's text edge.
@@ -524,7 +505,7 @@ pub(crate) fn grouped_panel(
     let blank = || row(width, Vec::new());
     let mut lines = Vec::new();
     let mut hits = Vec::new();
-    let header_pad = 2.min(height.saturating_sub(2));
+    let header_pad = 2.min(height.saturating_sub(1 + options.len().clamp(1, 4) + footer.len()));
     lines.resize_with(header_pad, blank);
     if lines.len() < height {
         let esc = right.saturating_sub(3);
@@ -539,7 +520,7 @@ pub(crate) fn grouped_panel(
     }
 
     let room = height.saturating_sub(lines.len());
-    let minimum_options = usize::from(room > 0);
+    let minimum_options = options.len().clamp(1, 4).min(room);
     let footer_rows = footer.len().min(room.saturating_sub(minimum_options));
     let starts = |index: usize, first: usize| {
         groups
@@ -707,7 +688,7 @@ pub(crate) fn dialog_viewport(size: (usize, usize), view: &View) -> usize {
     let rows = view.rows().len();
     let budget = (height / 2).saturating_sub(6);
     let tallest = if view.categories.iter().any(|category| !category.is_empty()) {
-        4
+        5
     } else {
         1
     };
@@ -884,7 +865,7 @@ pub(crate) fn select_panel(
                 Some(Row::Option(index)) => {
                     let option = &options[view.order[*index]];
                     let (list_content, list_right) = if layout == Layout::Page {
-                        pane(width).map_or((content, content.saturating_sub(INSET_RIGHT)), |list| {
+                        pane(size).map_or((content, content.saturating_sub(INSET_RIGHT)), |list| {
                             (list, list.saturating_sub(1))
                         })
                     } else {
@@ -1082,21 +1063,17 @@ pub(crate) fn chrome_panel(scroll: usize, size: (usize, usize)) -> Panel {
     let (x, _, width, _) = palette_geometry(size);
     let body = chrome_body(width);
     let viewport = chrome_viewport(size, body.len());
-    let blank = || row(width, Vec::new());
-    let mut lines = vec![
-        blank(),
-        row(
-            width,
-            vec![
-                (3, "Chrome connection".into(), style(TEXT, PANEL, true)),
-                (
-                    width.saturating_sub(1 + INSET_RIGHT + 3),
-                    "esc".into(),
-                    style(SUBDUED, PANEL, false),
-                ),
-            ],
-        ),
-    ];
+    let mut lines = vec![row(
+        width,
+        vec![
+            (3, "Chrome connection".into(), style(TEXT, PANEL, true)),
+            (
+                width.saturating_sub(1 + INSET_RIGHT + 3),
+                "esc".into(),
+                style(SUBDUED, PANEL, false),
+            ),
+        ],
+    )];
     lines.extend(
         body.into_iter()
             .skip(scroll)
@@ -1111,7 +1088,6 @@ pub(crate) fn chrome_panel(scroll: usize, size: (usize, usize)) -> Panel {
             style(SUBDUED, PANEL, false),
         )],
     ));
-    lines.push(blank());
     lines.truncate(bounded_height(size.1, size.1));
     Panel {
         x,
@@ -1133,55 +1109,21 @@ pub(crate) fn chrome_scroll(scroll: usize, down: bool, size: (usize, usize)) -> 
 }
 
 fn chrome_body(width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for (at, paragraph) in CHROME_CONNECTION.iter().enumerate() {
-        if at > 0 {
-            lines.push(String::new());
-        }
-        lines.extend(crate::projects::wrap(paragraph, width.saturating_sub(8)));
-    }
-    lines.push(String::new());
-    lines
+    CHROME_CONNECTION
+        .iter()
+        .flat_map(|paragraph| crate::projects::wrap(paragraph, width.saturating_sub(8)))
+        .collect()
 }
 
 fn chrome_viewport(size: (usize, usize), rows: usize) -> usize {
-    rows.min(bounded_height(size.1, size.1).saturating_sub(4))
+    rows.min(bounded_height(size.1, size.1).saturating_sub(2))
 }
 
 pub(crate) fn overlay(frame: &mut Frame, panel: Panel) {
     lay(frame, panel, true);
 }
 
-/// A management page's sheet: the panel over the undimmed page, with half-block caps on the
-/// desk rows just above and below it when they are clear of the top bar and the status footer.
 pub(crate) fn sheet(frame: &mut Frame, panel: Panel) {
-    let height = frame.lines.len();
-    let bottom = panel.y + panel.lines.len();
-    let caps = [
-        (
-            panel
-                .y
-                .checked_sub(1)
-                .filter(|row| *row >= crate::atelier::bar_rows(height)),
-            false,
-        ),
-        (
-            Some(bottom).filter(|row| row + crate::atelier::bar_rows(height) < height),
-            true,
-        ),
-    ];
-    for (row, below) in caps {
-        let Some(row) = row else {
-            continue;
-        };
-        frame.lines[row] = crate::atelier::overlay(
-            &frame.lines[row],
-            frame.width,
-            panel.x,
-            &crate::atelier::edge(panel.width, below),
-            style(PANEL, crate::chrome::BACKGROUND, false),
-        );
-    }
     lay(frame, panel, false);
 }
 
@@ -1236,7 +1178,7 @@ fn dim(style: ContentStyle) -> ContentStyle {
 }
 
 pub(crate) fn dim_by(mut style: ContentStyle, alpha: u16) -> ContentStyle {
-    let scale = |color: Option<Color>| match color {
+    let scale = |color: Option<Color>| match color.map(Color::dark) {
         Some(Color::Rgb { r, g, b }) => {
             let f = |v: u8| ((u16::from(v) * (255 - alpha) + 127) / 255) as u8;
             Some(Color::Rgb {
@@ -1996,13 +1938,11 @@ mod tests {
                 .unwrap();
             let cells = terminal::cells(current, panel.width);
             assert!(cells[6].0.attributes.has(Attribute::Bold));
-            assert_eq!(
-                cells[1].0.foreground_color,
-                Some(Color::Rgb {
-                    r: 77,
-                    g: 142,
-                    b: 255
-                })
+            assert_eq!(cells[1].0.foreground_color, Some(crate::chrome::ACTIVE));
+            assert!(
+                cells
+                    .iter()
+                    .all(|(ink, _)| ink.background_color == Some(SELECTED))
             );
             let hints = panel.lines.last().unwrap();
             assert!(
@@ -2329,6 +2269,38 @@ mod tests {
         assert_eq!(cells[13].1, " ");
         let modal: String = cells[4..9].iter().map(|(_, text)| text.as_str()).collect();
         assert_eq!(modal, "Modal");
+    }
+
+    #[test]
+    fn inspector_fits_the_available_cells_without_taking_space_from_the_list() {
+        for (cols, height, shown) in [
+            (3, 9, false),
+            (131, 9, false),
+            (132, 8, false),
+            (132, 9, true),
+            (136, 9, true),
+        ] {
+            let mut panel = Panel {
+                x: 0,
+                y: 0,
+                width: 98,
+                lines: (0..height)
+                    .map(|_| row(98, vec![(3, "Models".into(), style(TEXT, PANEL, true))]))
+                    .collect(),
+                cursor: None,
+            };
+            panel.inspect((cols, 24), "MODEL DETAILS", "Scripted fixture", &[]);
+            assert_eq!(panel.width, if shown { cols - 4 } else { 98 });
+            assert!(panel.lines.iter().all(|line| line.text.contains("Models")));
+            assert_eq!(
+                panel
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("MODEL DETAILS")),
+                shown,
+                "{cols} columns / {height} rows"
+            );
+        }
     }
 
     #[test]

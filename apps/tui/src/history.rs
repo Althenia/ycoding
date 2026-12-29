@@ -64,8 +64,9 @@ pub(crate) enum Purpose {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Op {
+    Private(Box<crate::session::destinations::transfer::Job>),
     Transcript(Purpose),
     Daybreak(Value),
     Diff { mode: &'static str, request: u64 },
@@ -89,6 +90,18 @@ pub(crate) struct Done {
     op: Op,
     session: Option<String>,
     result: Result<Value, String>,
+}
+
+pub(crate) fn visible(app: &App) -> Option<&'static str> {
+    Some(match app.history.dialog.as_ref() {
+        Some(Dialog::Timeline(..)) => "timeline",
+        Some(Dialog::Message(..)) => "message",
+        Some(Dialog::Export(_) | Dialog::Result(..)) => "export",
+        Some(Dialog::Themes(..)) => "themes",
+        Some(Dialog::Variants(_)) => "variants",
+        None if app.history.diff.is_some() => "diff",
+        None => return None,
+    })
 }
 
 pub(crate) fn engaged(app: &App) -> bool {
@@ -197,21 +210,24 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
             Next::None
         }
         Command::Daybreak => daybreak(app, None),
-        Command::Diff => {
-            let (tree, single, view) = app.settings.diff_viewer();
-            let mut diff = crate::diff::Diff::configured(tree, single, view);
-            diff.marks = app
-                .history
-                .diff_marks
-                .get(&app.location.directory)
-                .cloned()
-                .unwrap_or_default();
-            (diff.turns, diff.turn) = turns(app);
-            app.history.diff = Some(diff);
-            app.history.load_diff("working")
-        }
+        Command::Diff => compare(app, "working"),
         _ => Next::None,
     }
+}
+
+pub(crate) fn compare(app: &mut App, mode: &'static str) -> Next {
+    let (tree, single, view) = app.settings.diff_viewer();
+    let mut diff = crate::diff::Diff::configured(tree, single, view);
+    diff.marks = app
+        .history
+        .diff_marks
+        .get(&app.location.directory)
+        .cloned()
+        .unwrap_or_default();
+    (diff.turns, diff.turn) = turns(app);
+    diff.mode = mode;
+    app.history.diff = Some(diff);
+    app.history.load_diff(mode)
 }
 
 fn turns(app: &App) -> (Vec<crate::diff::Turn>, usize) {
@@ -890,8 +906,20 @@ pub(crate) async fn perform(
     client: &Client,
     location: &Location,
     session: Option<String>,
-    op: Op,
+    mut op: Op,
 ) -> Done {
+    if let Op::Private(job) = &mut op {
+        let result = job
+            .prepare(client, location, session.as_deref())
+            .await
+            .map(|()| Value::Null)
+            .map_err(|e| e.to_string());
+        return Done {
+            op,
+            session,
+            result,
+        };
+    }
     let result = match (&op, session.as_deref()) {
         (
             Op::Diff {
@@ -943,6 +971,7 @@ pub(crate) async fn perform(
 pub(crate) fn settle(app: &mut App, done: Done) -> Option<Clip> {
     let current = done.session.is_none() || done.session == app.id;
     match (done.op, done.result) {
+        (Op::Private(job), result) => job.settle(app, result),
         (Op::Diff { mode, request }, result) => {
             if current
                 && app.history.diff_request == request
@@ -1130,10 +1159,6 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
         }
     };
     dialog::overlay(frame, panel);
-}
-
-pub(crate) fn timeline_open(app: &App) -> bool {
-    matches!(app.history.dialog, Some(Dialog::Timeline(..)))
 }
 
 pub(crate) fn panel(
@@ -1417,6 +1442,10 @@ mod tests {
         view,
     };
 
+    fn timeline_open(app: &App) -> bool {
+        matches!(app.history.dialog, Some(Dialog::Timeline(..)))
+    }
+
     fn app(variants: Value, extra: Value) -> App {
         let mut app = App::new(
             Location {
@@ -1427,6 +1456,7 @@ mod tests {
         );
         app.online = true;
         app.fresh = true;
+        app.transcript.zone = Some(0);
         app.transcript.info = json!({
             "id": "ses_palette_keyboard",
             "title": "Palette keyboard",
@@ -1463,16 +1493,16 @@ mod tests {
     }
 
     fn keys(app: &mut App, keys: &[Key], size: (usize, usize)) {
+        if keys.first() == Some(&Key::Char('/')) && !app.sheets.composing {
+            assert_eq!(app.press(Key::Char('i'), size), None);
+        }
         for key in keys {
             app.press(key.clone(), size);
         }
     }
 
     fn slash(app: &mut App, name: &str, size: (usize, usize)) {
-        for ch in format!("/{name}").chars() {
-            app.press(Key::Char(ch), size);
-        }
-        app.press(Key::Enter, size);
+        act(app, &format!("/{name}"), size);
     }
 
     fn render(app: &App, size: (usize, usize)) -> String {
@@ -1646,9 +1676,7 @@ mod tests {
     }
 
     fn act(app: &mut App, text: &str, size: (usize, usize)) {
-        for ch in text.chars() {
-            app.press(Key::Char(ch), size);
-        }
+        keys(app, &text.chars().map(Key::Char).collect::<Vec<_>>(), size);
         app.press(Key::Enter, size);
     }
 
@@ -2425,9 +2453,11 @@ mod tests {
         let size = (110, 50);
         let mut app = plain();
         let open = |app: &mut App, patch: &str| {
-            for ch in "/diff".chars() {
-                app.press(Key::Char(ch), size);
-            }
+            keys(
+                app,
+                &"/diff".chars().map(Key::Char).collect::<Vec<_>>(),
+                size,
+            );
             let Some(Op::Diff { mode, request }) = app.edit_history(Key::Enter, size) else {
                 panic!("the diff viewer loads");
             };
@@ -2463,9 +2493,11 @@ mod tests {
     fn diff_viewer_loads_switches_source_and_returns() {
         let size = (110, 50);
         let mut app = plain();
-        for ch in "/diff".chars() {
-            app.press(Key::Char(ch), size);
-        }
+        keys(
+            &mut app,
+            &"/diff".chars().map(Key::Char).collect::<Vec<_>>(),
+            size,
+        );
         assert!(matches!(
             app.edit_history(Key::Enter, size),
             Some(Op::Diff {

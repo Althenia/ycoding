@@ -177,6 +177,7 @@ impl Memory {
             format!("rss       {rss}"),
             "Estimated resident payload (approximate)".into(),
             format!("{:<30}{}", "Total", format_bytes(total)),
+            format!("Messages {} · Resident sessions 1", self.messages),
         ];
         rows.extend(
             LABELS
@@ -184,7 +185,6 @@ impl Memory {
                 .zip(self.bytes)
                 .map(|(label, bytes)| format!("{label:<30}{}", format_bytes(bytes))),
         );
-        rows.push(format!("Messages {} · Resident sessions 1", self.messages));
         rows.push(if self.truncated {
             "Estimate truncated at the traversal limit; object overhead is excluded.".into()
         } else {

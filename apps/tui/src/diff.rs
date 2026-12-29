@@ -1,5 +1,8 @@
 use crate::style::{Attribute, Color, ContentStyle};
 use crate::{
+    chrome::{
+        ACTIVE, BACKGROUND, BAD, BORDER, CHROME, CODE, ERROR, GOOD, LABEL, SUBDUED, SUCCESS, TEXT,
+    },
     dialog::{self, PANEL, Panel, SELECTED, style},
     highlight::Run,
     terminal::{self, Frame, Ink, Key, Line},
@@ -132,24 +135,6 @@ const HELP: [(&str, &str, &str); 18] = [
 ];
 
 const TREE: usize = 32;
-const BACKGROUND: Color = crate::chrome::BACKGROUND;
-const TEXT: Color = crate::chrome::TEXT;
-const SUBDUED: Color = crate::chrome::SUBDUED;
-const BORDER: Color = crate::chrome::BORDER;
-const GUIDE: Color = rgb(76, 79, 84);
-const NUMBER: Color = rgb(143, 155, 180);
-const ADDED: Color = crate::chrome::SUCCESS;
-const REMOVED: Color = crate::chrome::ERROR;
-const ADDED_SIGN: Color = rgb(184, 219, 135);
-const REMOVED_SIGN: Color = rgb(226, 106, 117);
-const ADDED_ROW: Color = rgb(29, 43, 43);
-const REMOVED_ROW: Color = rgb(43, 34, 40);
-const ADDED_GUTTER: Color = rgb(23, 51, 39);
-const REMOVED_GUTTER: Color = rgb(61, 32, 26);
-
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color::Rgb { r, g, b }
-}
 
 pub(crate) struct File {
     pub name: String,
@@ -514,43 +499,36 @@ impl Diff {
 
     fn source_panel(&self, size: (usize, usize), selected: usize) -> Panel {
         let (x, y, width, header, stride) = Self::picker_geometry(size);
-        let row = |text: String, active: bool, heading: bool| {
-            let background = if active { SELECTED } else { PANEL };
-            let foreground = if heading {
-                dialog::TEXT
-            } else {
-                dialog::SUBDUED
-            };
-            dialog::row(
-                width,
-                vec![(
-                    0,
-                    format!("{text:<width$}"),
-                    style(foreground, background, heading),
-                )],
-            )
-        };
-        let blank = || row(String::new(), false, false);
-        let title = row("   Switch source".to_owned(), false, true);
+        let blank = || dialog::row(width, Vec::new());
+        let title = dialog::row(
+            width,
+            vec![(3, "Switch source".into(), style(TEXT, PANEL, true))],
+        );
         let mut lines = if header == 3 {
             vec![blank(), title, blank()]
         } else {
             vec![title]
         };
         for (index, (mode, label, description)) in SOURCES.iter().enumerate() {
-            let current = if *mode == self.mode { "●" } else { " " };
-            let selected_marker = if index == selected { "›" } else { " " };
-            lines.push(row(
-                format!("   {selected_marker} {current} {label}"),
-                index == selected,
-                true,
-            ));
-            if stride == 2 {
-                lines.push(row(
-                    format!("       {description}"),
-                    index == selected,
-                    false,
-                ));
+            let active = index == selected;
+            let bg = if active { SELECTED } else { PANEL };
+            for (part, text) in [*label, *description].into_iter().take(stride).enumerate() {
+                let mut cells = Vec::new();
+                if active {
+                    cells.push((1, "▌".into(), style(ACTIVE, bg, false)));
+                }
+                if part == 0 && *mode == self.mode {
+                    cells.push((5, "●".into(), style(dialog::INFO, bg, false)));
+                }
+                let ink = if part == 0 { TEXT } else { SUBDUED };
+                cells.push((7, text.into(), style(ink, bg, active && part == 0)));
+                let mut line = dialog::row(width, cells);
+                if active {
+                    for (span, _) in &mut line.spans {
+                        span.background_color = Some(SELECTED);
+                    }
+                }
+                lines.push(line);
             }
         }
         if stride == 2 {
@@ -1192,7 +1170,7 @@ impl Diff {
             header.push((
                 TAB_START,
                 terminal::trim_cells(&label, width.saturating_sub(TAB_START + 10)),
-                style(SUBDUED, BACKGROUND, false),
+                style(LABEL, BACKGROUND, false),
             ));
         } else {
             let split = self.split(width);
@@ -1202,9 +1180,9 @@ impl Diff {
                     Tab::View(wanted) => wanted == split,
                 };
                 let ink = if selected {
-                    style(TEXT, BORDER, true)
+                    style(ACTIVE, SELECTED, true)
                 } else {
-                    style(SUBDUED, BACKGROUND, false)
+                    style(LABEL, BACKGROUND, false)
                 };
                 header.push((column, text, ink));
             }
@@ -1218,7 +1196,7 @@ impl Diff {
             header.push((
                 width.saturating_sub(terminal::cell_width(&count)),
                 count,
-                style(SUBDUED, BACKGROUND, false),
+                style(LABEL, BACKGROUND, false),
             ));
         }
         lines.push(row(width, header));
@@ -1248,7 +1226,7 @@ impl Diff {
                 vec![(
                     1,
                     "Could not load diff. Reopen the diff viewer to try again.".into(),
-                    style(REMOVED, BACKGROUND, false),
+                    style(ERROR, BACKGROUND, false),
                 )],
             )),
             Load::Ready(files) if files.is_empty() => lines.push(row(
@@ -1287,23 +1265,9 @@ impl Diff {
                 for at in 0..body {
                     let mut cells = Vec::new();
                     let tree_at = self.tree_offset + at;
-                    if let Some((parts, status)) = tree_rows.get(tree_at) {
+                    if let Some(entry) = tree_rows.get(tree_at) {
                         let selected = self.tree_focused && self.tree_index == tree_at;
-                        for (column, text, color) in parts {
-                            let label = if selected && *column == 0 {
-                                format!("›{}", text.chars().skip(1).collect::<String>())
-                            } else {
-                                text.clone()
-                            };
-                            cells.push((*column, label, style(*color, BACKGROUND, false)));
-                        }
-                        if !status.is_empty() {
-                            cells.push((
-                                TREE - 2,
-                                status.clone(),
-                                style(SUBDUED, BACKGROUND, false),
-                            ));
-                        }
+                        entry.paint(&mut cells, selected);
                     }
                     let place = visible.get(start + at);
                     let item = place.map(|(index, _)| &rows[*index]);
@@ -1335,9 +1299,9 @@ impl Diff {
                             let mut note = None;
                             if let Some(state) = self.mark_state(&file.name) {
                                 let (mut label, color) = match state {
-                                    Some(Verdict::Reviewed) => ("Reviewed", ADDED),
-                                    Some(Verdict::NeedsWork) => ("Needs work", REMOVED),
-                                    None => ("File changed since review · mark retired.", NUMBER),
+                                    Some(Verdict::Reviewed) => ("Reviewed", SUCCESS),
+                                    Some(Verdict::NeedsWork) => ("Needs work", ERROR),
+                                    None => ("File changed since review · mark retired.", LABEL),
                                 };
                                 if add_at < left + 19 + terminal::cell_width(label) {
                                     label = "Mark retired";
@@ -1347,13 +1311,13 @@ impl Diff {
                                 note =
                                     Some((at, label.to_owned(), style(color, BACKGROUND, false)));
                             }
-                            cells.push((left + 1, name, style(fg(TEXT), BACKGROUND, false)));
+                            cells.push((left + 1, name, style(fg(TEXT), BACKGROUND, !reviewed)));
                             cells.extend(note);
-                            cells.push((add_at, add, style(fg(ADDED), BACKGROUND, false)));
-                            cells.push((del_at, del, style(fg(REMOVED), BACKGROUND, false)));
+                            cells.push((add_at, add, style(fg(SUCCESS), BACKGROUND, false)));
+                            cells.push((del_at, del, style(fg(ERROR), BACKGROUND, false)));
                         }
                         Some(Row::Hunk) => {
-                            cells.push((left + 1, "⋯".into(), style(NUMBER, BACKGROUND, false)))
+                            cells.push((left + 1, "⋯".into(), style(LABEL, BACKGROUND, false)))
                         }
                         Some(Row::Empty) => cells.push((
                             left + 1,
@@ -1493,11 +1457,20 @@ fn key_row(width: usize, hints: &[(String, &str, &str)]) -> Line {
         if at + span > width {
             break;
         }
-        cells.push((at, key.clone(), style(TEXT, BACKGROUND, false)));
+        let review = match *full {
+            "mark reviewed" => Some(SUCCESS),
+            "needs work" => Some(ERROR),
+            _ => None,
+        };
+        cells.push((
+            at,
+            key.clone(),
+            style(review.unwrap_or(TEXT), BACKGROUND, true),
+        ));
         cells.push((
             at + key_width + 1,
             (*title).to_owned(),
-            style(SUBDUED, BACKGROUND, false),
+            style(review.unwrap_or(SUBDUED), BACKGROUND, review.is_some()),
         ));
         at += span + 2;
     }
@@ -1581,10 +1554,10 @@ fn patch_line(
     runs: Option<&[Run]>,
     continuation: usize,
 ) {
-    let (gutter, fill, mark) = match sign {
-        '+' => (ADDED_GUTTER, ADDED_ROW, ADDED_SIGN),
-        '-' => (REMOVED_GUTTER, REMOVED_ROW, REMOVED_SIGN),
-        _ => (BACKGROUND, BACKGROUND, NUMBER),
+    let (fill, mark) = match sign {
+        '+' => (GOOD, SUCCESS),
+        '-' => (BAD, ERROR),
+        _ => (CHROME, LABEL),
     };
     let room = patch_text_width(number, right - left);
     let wrapped = if let Some(runs) = runs {
@@ -1603,22 +1576,17 @@ fn patch_line(
             room,
         )
     } else {
-        wrap_runs([(text, style(TEXT, fill, false))], room)
+        wrap_runs([(text, style(CODE, fill, false))], room)
     };
     let Some(line) = wrapped.into_iter().nth(continuation) else {
         return;
     };
     let at = left + 2 + number.to_string().len();
     if continuation == 0 {
-        cells.push((left, format!(" {number} "), style(NUMBER, gutter, false)));
-        cells.push((at, sign.to_string(), style(mark, gutter, false)));
-        cells.push((at + 1, " ".into(), style(TEXT, gutter, false)));
+        cells.push((left, format!(" {number} "), style(LABEL, fill, false)));
+        cells.push((at, format!("{sign} "), style(mark, fill, false)));
     } else {
-        cells.push((
-            left,
-            " ".repeat(at + 2 - left),
-            style(NUMBER, gutter, false),
-        ));
+        cells.push((left, " ".repeat(at + 2 - left), style(LABEL, fill, false)));
     }
     let mut column = at + 2;
     for (text, style) in line {
@@ -1645,7 +1613,41 @@ fn hunk(rest: &str) -> (u64, u64) {
     (start('-'), start('+'))
 }
 
-type Cells = Vec<(usize, String, Color)>;
+struct TreeEntry {
+    prefix: String,
+    name: String,
+    ink: Color,
+    status: String,
+}
+
+impl TreeEntry {
+    fn paint(&self, cells: &mut Vec<(usize, String, ContentStyle)>, selected: bool) {
+        let bg = if selected { SELECTED } else { BACKGROUND };
+        let at = terminal::cell_width(&self.prefix);
+        if selected {
+            cells.push((0, "›".into(), style(ACTIVE, bg, true)));
+            cells.push((
+                1,
+                self.prefix.chars().skip(1).collect(),
+                style(LABEL, bg, false),
+            ));
+        } else {
+            cells.push((0, self.prefix.clone(), style(LABEL, bg, false)));
+        }
+        cells.push((at, self.name.clone(), style(self.ink, bg, selected)));
+        if selected {
+            let end = at + terminal::cell_width(&self.name);
+            let space = TREE.saturating_sub(end + terminal::cell_width(&self.status));
+            cells.push((
+                end,
+                format!("{}{}", " ".repeat(space), self.status),
+                style(SUBDUED, bg, false),
+            ));
+        } else if !self.status.is_empty() {
+            cells.push((TREE - 2, self.status.clone(), style(SUBDUED, bg, false)));
+        }
+    }
+}
 
 struct Node {
     name: String,
@@ -1754,7 +1756,7 @@ fn tree_rows(
     files: &[File],
     mark: &dyn Fn(&str) -> Option<Option<Verdict>>,
     collapsed: &BTreeSet<usize>,
-) -> Vec<(Cells, String)> {
+) -> Vec<TreeEntry> {
     let flat = visible_tree(files, collapsed);
     let later = |index: usize, depth: usize| {
         flat[index + 1..]
@@ -1791,8 +1793,8 @@ fn tree_rows(
             } else {
                 "▾ "
             };
-            let prefix = format!("{indentation}{branch}{marker}");
-            let at = prefix.chars().count();
+            let prefix = terminal::trim_cells(&format!("{indentation}{branch}{marker}"), TREE - 3);
+            let at = terminal::cell_width(&prefix);
             let file = file.map(|index| &files[index]);
             let state = file.and_then(|file| mark(&file.name));
             let faded = directory || state == Some(Some(Verdict::Reviewed));
@@ -1812,13 +1814,12 @@ fn tree_rows(
                 format!("{check}{marker}")
             });
             let name = terminal::trim_cells(&terminal::safe(name), (TREE - 2).saturating_sub(at));
-            (
-                vec![
-                    (0, prefix, GUIDE),
-                    (at, name, if faded { SUBDUED } else { TEXT }),
-                ],
+            TreeEntry {
+                prefix,
+                name,
+                ink: if faded { SUBDUED } else { TEXT },
                 status,
-            )
+            }
         })
         .collect()
 }
@@ -1890,6 +1891,138 @@ mod tests {
             {"path": "one.txt", "placementMessageID": "msg_a", "status": "created", "additions": 1, "deletions": 0, "files": [{"diff": "--- a/one.txt\n+++ b/one.txt\n@@ -0,0 +1 @@\n+one"}]},
             {"path": "two.txt", "placementMessageID": "msg_b", "status": "modified", "additions": 1, "deletions": 1, "files": [{"diff": "@@ -1 +1 @@\n-old\n+two"}]},
         ]})
+    }
+
+    #[test]
+    fn diff_marks_and_gutters_follow_the_theme_in_unified_and_split_views() {
+        use crate::testing::hex;
+
+        let mut diff = Diff::new();
+        diff.loaded(Ok(json!({"data": [{
+            "file": "src/app.ts", "patch": "@@ -7 +8 @@\n-old\n+new\n",
+            "additions": 1, "deletions": 1, "status": "modified"
+        }]})));
+        for (theme, light, number, added, good, removed, bad) in [
+            (
+                DEFAULT, false, "9899ac", "73e3bd", "17302a", "ffb4a1", "381e1b",
+            ),
+            (
+                DEFAULT, true, "5a5d72", "245c3e", "dff3ec", "943700", "fceae4",
+            ),
+            (
+                "high-contrast",
+                false,
+                "d8d9ed",
+                "70ffb0",
+                "003322",
+                "ffb4a1",
+                "400018",
+            ),
+            (
+                "monochrome",
+                false,
+                "bcbcbc",
+                "ffffff",
+                "282828",
+                "ffffff",
+                "252525",
+            ),
+        ] {
+            for (width, next, start) in [(80, 5, 33), (140, 4, 87)] {
+                let mut frame = diff.render((width, 24), theme);
+                if light {
+                    crate::theme::apply_light(&mut frame, theme);
+                } else {
+                    crate::theme::apply(&mut frame, theme);
+                }
+                for (y, x, end, sign, ink, fill) in [
+                    (
+                        4,
+                        33,
+                        if next == 4 { start } else { width },
+                        "-",
+                        removed,
+                        bad,
+                    ),
+                    (next, start, width, "+", added, good),
+                ] {
+                    let line = terminal::cells(&frame.lines[y], width);
+                    assert_eq!(hex(line[x + 1].0.foreground_color), number);
+                    assert_eq!(line[x + 3].1, sign);
+                    assert_eq!(hex(line[x + 3].0.foreground_color), ink);
+                    assert!(
+                        line[x..end]
+                            .iter()
+                            .all(|(style, _)| hex(style.background_color) == fill),
+                        "{theme} {light} {width} {sign}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diff_focus_follows_the_tree_and_both_lines_of_the_source_choice() {
+        use crate::testing::{grid, rgb};
+
+        let mut diff = Diff::new();
+        diff.loaded(Ok(json!({"data": [{
+            "file": "src/app.ts", "patch": "@@ -1 +1 @@\n-old\n+new\n",
+            "additions": 1, "deletions": 1, "status": "modified"
+        }]})));
+        for (size, left, top) in [((110, 50), 6, 19), ((80, 24), 1, 6)] {
+            let before = diff.render(size, DEFAULT);
+            diff.key(&Key::Tab, size);
+            let focused = diff.render(size, DEFAULT);
+            let tree = grid(&focused);
+            let file = tree.row(3);
+            assert_eq!(file[0].symbol(), "›");
+            assert_eq!(file[0].fg, rgb(crate::chrome::ACTIVE));
+            assert!(
+                file[..32]
+                    .iter()
+                    .all(|cell| cell.bg == rgb(crate::chrome::SELECTED))
+            );
+            assert_eq!(file[31].symbol(), "M");
+            assert_eq!(&file[32..], &grid(&before).row(3)[32..]);
+            diff.key(&Key::Char('d'), size);
+            diff.key(&Key::Down, size);
+            let chooser = grid(&diff.render(size, DEFAULT));
+            let current = chooser.row(top + 5);
+            assert_eq!(current[left + 5].symbol(), "●");
+            assert_eq!(current[left + 1].bg, rgb(crate::chrome::SHEET));
+            for y in [top + 7, top + 8] {
+                let row = chooser.row(y);
+                assert_eq!(row[left + 1].symbol(), "▌");
+                assert_eq!(row[left + 1].fg, rgb(crate::chrome::ACTIVE));
+                assert!(
+                    row[left..size.0 - left]
+                        .iter()
+                        .all(|cell| cell.bg == rgb(crate::chrome::SELECTED))
+                );
+                assert_eq!(row[left + 7].bold, y == top + 7);
+            }
+            diff.key(&Key::Escape, size);
+            assert_eq!(diff.render(size, DEFAULT).lines, focused.lines);
+            diff.key(&Key::Tab, size);
+            assert_eq!(diff.render(size, DEFAULT).lines, before.lines);
+        }
+    }
+
+    #[test]
+    fn diff_empty_and_failed_states_keep_the_complete_header_and_shortcuts() {
+        let mut diff = Diff::new();
+        for (state, response) in [
+            ("empty", Ok(json!({"data": []}))),
+            ("error", Err("boom".into())),
+        ] {
+            diff.loaded(response);
+            let name = format!("history-diff-{state}-110x50");
+            let expected = crate::testing::fixture(&format!("{name}.panel"));
+            let actual = crate::testing::encode(&diff.render((110, 50), DEFAULT), (0, 0, 110, 50));
+            let failure = crate::testing::compare(&name, &expected, &actual);
+            assert!(failure.is_none(), "{}", failure.unwrap_or_default());
+        }
     }
 
     #[test]

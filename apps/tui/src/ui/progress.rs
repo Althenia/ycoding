@@ -484,8 +484,8 @@ mod tests {
                 monochrome: false,
             },
         );
-        assert!(active.contains("\x1b[38;2;173;198;255m●\x1b[0m"));
-        assert!(active.contains("\x1b[38;2;66;71;84m"));
+        assert!(active.contains("\x1b[38;2;156;197;232m●\x1b[0m"));
+        assert!(active.contains("\x1b[38;2;42;43;54m"));
         assert_eq!(strip_ansi(&active), mono);
 
         let done = render_line(
@@ -498,7 +498,7 @@ mod tests {
                 monochrome: false,
             },
         );
-        assert!(done.contains("\x1b[38;2;98;220;173m✓\x1b[0m"));
+        assert!(done.contains("\x1b[38;2;115;227;189m✓\x1b[0m"));
 
         let failed = render_line(
             "Updating ycoding 0.15.2",

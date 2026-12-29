@@ -178,7 +178,7 @@ enum Dialog {
     },
 }
 
-enum Purpose {
+pub(crate) enum Purpose {
     Suggest(String, Option<String>),
     Generate(Option<String>, String),
 }
@@ -192,6 +192,7 @@ pub(crate) enum Op {
         hint: Option<String>,
     },
     Generate {
+        review: Option<u64>,
         session: Option<String>,
         location: Location,
         create: Value,
@@ -246,6 +247,7 @@ pub(crate) enum Op {
 pub(crate) enum Outcome {
     Skills(Result<Vec<Value>, String>),
     Prediction(String, Result<Value, String>),
+    Prepared(u64, Result<(String, Value), String>),
     Generated(bool, &'static str, Result<(String, Value), String>),
     Btw(Result<String, String>),
     Parent(String, String, Result<Value, String>),
@@ -276,6 +278,25 @@ pub(crate) enum Next {
 pub(crate) fn side_chat(app: &App) -> bool {
     field(&app.transcript.info, "agent") == Some("btw")
         && field(&app.transcript.info, "parentID").is_some()
+}
+
+pub(crate) fn visible(app: &App) -> Option<&'static str> {
+    Some(match app.drafting.dialog.as_ref() {
+        Some(Dialog::Skills { .. }) => "skills",
+        Some(Dialog::Move { .. }) => "move",
+        Some(Dialog::Cost { .. }) => "cost",
+        Some(Dialog::Memory {
+            purpose: Purpose::Suggest(..),
+            ..
+        }) => "suggest",
+        Some(Dialog::Memory {
+            purpose: Purpose::Generate(..),
+            ..
+        }) => "prompt",
+        Some(Dialog::Export { .. }) => "btw",
+        None if overlay_open(app) => "move",
+        None => return None,
+    })
 }
 
 pub(crate) fn dialog_open(app: &App) -> bool {
@@ -814,7 +835,12 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     }
 }
 
-fn confirm(app: &mut App, purpose: Purpose, mode: &'static str, memory: Vec<&'static str>) -> Next {
+pub(crate) fn confirm(
+    app: &mut App,
+    purpose: Purpose,
+    mode: &'static str,
+    memory: Vec<&'static str>,
+) -> Next {
     match purpose {
         Purpose::Suggest(session, hint) => {
             actions::toast(app, Variant::Info, None, "Generating suggestion…", 5000);
@@ -840,6 +866,7 @@ fn confirm(app: &mut App, purpose: Purpose, mode: &'static str, memory: Vec<&'st
                 create["agent"] = json!(agent);
             }
             Next::Op(Op::Generate {
+                review: None,
                 session,
                 location: app.location.clone(),
                 create,
@@ -873,6 +900,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 5000,
             ),
         },
+        Outcome::Prepared(serial, result) => app.generated_draft(serial, result),
         Outcome::Generated(opened, mode, result) => match result {
             Err(error) => actions::toast(app, Variant::Error, None, error, 5000),
             Ok((_, value)) if value["status"] != "generated" => actions::toast(
@@ -1736,6 +1764,7 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
             Outcome::Prediction(session, result)
         }
         Op::Generate {
+            review,
             session,
             location,
             create,
@@ -1760,7 +1789,11 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
                 Ok((id, value["data"].clone()))
             }
             .await;
-            Outcome::Generated(opened, mode, result)
+            if let Some(serial) = review {
+                Outcome::Prepared(serial, result)
+            } else {
+                Outcome::Generated(opened, mode, result)
+            }
         }
         Op::Btw {
             parent,
@@ -2962,6 +2995,9 @@ mod tests {
     }
 
     fn typed(app: &mut App, text: &str, size: (usize, usize)) -> Option<Op> {
+        if text.starts_with('/') && !app.sheets.composing {
+            assert_eq!(app.drafting_key(Key::Char('i'), size), None);
+        }
         text.chars()
             .find_map(|ch| app.drafting_key(Key::Char(ch), size))
     }
@@ -3726,6 +3762,7 @@ mod tests {
 
     fn cost_app() -> App {
         let mut app = app();
+        assert_eq!(app.drafting_key(Key::Char('i'), SIZE), None);
         app.drafting_key(Key::Down, SIZE);
         let Some(crate::composer::Op::Tasks {
             parent,
@@ -4042,6 +4079,7 @@ mod tests {
     #[test]
     fn side_chat_tab_creates_one_chat_at_a_time() {
         let mut app = app();
+        assert_eq!(app.drafting_key(Key::Char('i'), SIZE), None);
         app.drafting_key(Key::Down, SIZE);
         app.drafting_key(Key::Left, SIZE);
         let op = app.drafting_key(Key::Char('n'), SIZE);
@@ -4090,6 +4128,7 @@ mod tests {
     #[test]
     fn shell_tab_kills_the_selected_running_shell() {
         let mut app = app();
+        assert_eq!(app.drafting_key(Key::Char('i'), SIZE), None);
         app.drafting_key(Key::Down, SIZE);
         app.drafting_key(Key::Right, SIZE);
         app.drafting_key(Key::Right, SIZE);

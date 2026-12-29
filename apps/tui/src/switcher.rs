@@ -1,10 +1,8 @@
-use crate::style::{Attribute, Color, ContentStyle};
+use crate::style::{Color, ContentStyle};
 use crate::{
     actions::{self, Form, Variant, failure, toast},
-    chrome::{ERROR, WARNING},
-    dialog::{
-        self, Layout, PANEL, Panel, SELECTED, SUBDUED, Select, SelectOption, TEXT, View, style,
-    },
+    chrome::{ACTIVE, BACKGROUND, CHROME, ERROR, INFO, WARNING},
+    dialog::{self, PANEL, Panel, SELECTED, SUBDUED, Select, SelectOption, TEXT, View, style},
     session::{App, Modal},
     terminal::{self, Key, Line},
     wire::{self, field},
@@ -176,6 +174,17 @@ enum Lifecycle {
     Deleted,
 }
 
+impl Lifecycle {
+    fn pending_label(self) -> &'static str {
+        match self {
+            Self::Deleted => "Deleting Session…",
+            Self::Removed => "Removing Session from workspace…",
+            Self::Archived => "Archiving Session…",
+            Self::Active => "Restoring Session…",
+        }
+    }
+}
+
 impl Op {
     fn lifecycle(&self) -> Option<(&str, Lifecycle)> {
         match self {
@@ -189,6 +198,7 @@ impl Op {
 }
 
 struct Pending {
+    family: BTreeSet<String>,
     op: Op,
     command: String,
     collecting: bool,
@@ -199,15 +209,21 @@ struct Pending {
 #[derive(Default)]
 struct Changes {
     pending: BTreeMap<String, Pending>,
-    applied: VecDeque<(String, Lifecycle)>,
+    applied: VecDeque<Applied>,
+}
+
+struct Applied {
+    id: String,
+    lifecycle: Lifecycle,
+    sequence: Option<u64>,
 }
 
 impl Changes {
     fn prior(&self, id: &str) -> Option<Lifecycle> {
         self.applied
             .iter()
-            .find(|(key, _)| key == id)
-            .map(|(_, value)| *value)
+            .find(|row| row.id == id)
+            .map(|row| row.lifecycle)
     }
 
     fn state(&self, row: &Value) -> Lifecycle {
@@ -236,11 +252,20 @@ impl Changes {
             return;
         }
         self.pending.remove(id);
-        self.applied.retain(|(key, _)| key != id);
+        let sequence = self
+            .applied
+            .iter()
+            .position(|row| row.id == id)
+            .and_then(|i| self.applied.remove(i))
+            .and_then(|row| row.sequence);
         if self.applied.len() >= 512 {
             self.applied.pop_front();
         }
-        self.applied.push_back((id.to_owned(), change));
+        self.applied.push_back(Applied {
+            id: id.to_owned(),
+            lifecycle: change,
+            sequence,
+        });
     }
 }
 
@@ -248,12 +273,18 @@ fn submit(app: &mut App, op: Op) -> Next {
     let Some((id, desired)) = op.lifecycle() else {
         return Next::Op(op);
     };
-    if !app.online || app.session_list_error.is_some() {
-        app.status("Not sent: the Session list is unavailable", true);
+    if !app.online || (matches!(app.modal, Modal::Sessions(_)) && app.session_list_error.is_some())
+    {
+        app.status("Not sent: reconnect or refresh the Session list", true);
         return Next::None;
     }
-    if app.switcher.changes.pending.contains_key(id)
-        || app.switcher.changes.prior(id) == Some(Lifecycle::Deleted)
+    if app
+        .switcher
+        .changes
+        .pending
+        .values()
+        .any(|item| item.family.contains(id))
+        || deleted(app, id)
     {
         return Next::None;
     }
@@ -265,12 +296,29 @@ fn submit(app: &mut App, op: Op) -> Next {
         app.status("Not sent: could not create a Session command ID", true);
         return Next::None;
     };
+    let family = if desired == Lifecycle::Deleted {
+        deletion_family(app, id)
+    } else {
+        BTreeSet::from([id.to_owned()])
+    };
+    if desired == Lifecycle::Deleted {
+        hide_project_sessions(app, &family);
+    }
     if desired != Lifecycle::Active {
         begin_active_close(app, id);
+        if app
+            .id
+            .as_ref()
+            .is_some_and(|active| family.contains(active))
+        {
+            app.switcher.cancel_search();
+            app.modal = Modal::None;
+        }
     }
     app.switcher.changes.pending.insert(
         id.to_owned(),
         Pending {
+            family,
             op: op.clone(),
             command,
             collecting: true,
@@ -278,16 +326,12 @@ fn submit(app: &mut App, op: Op) -> Next {
             next: Instant::now(),
         },
     );
-    app.status(
-        match desired {
-            Lifecycle::Deleted => "Deleting Session…",
-            Lifecycle::Removed => "Removing Session from workspace…",
-            Lifecycle::Archived => "Archiving Session…",
-            Lifecycle::Active => "Restoring Session…",
-        },
-        false,
-    );
+    app.status(desired.pending_label(), false);
     Next::Op(op)
+}
+
+pub(crate) fn delete_member(app: &mut App, session: String) -> Next {
+    submit(app, Op::Delete(session))
 }
 
 pub(crate) fn manage_active(app: &mut App, op: Op) -> Next {
@@ -328,37 +372,148 @@ pub(crate) fn take_reconcile(app: &mut App, now: Instant) -> Option<(Op, String)
     Some((pending.op.clone(), pending.command.clone()))
 }
 
+fn deletion_family(app: &App, id: &str) -> BTreeSet<String> {
+    let mut children = BTreeMap::<String, Vec<String>>::new();
+    for (child, parent) in app.known_session_parents() {
+        children.entry(parent).or_default().push(child);
+    }
+    let mut waiting = vec![id.to_owned()];
+    if let Some(pending) = app.switcher.changes.pending.get(id) {
+        waiting.extend(pending.family.iter().cloned());
+    }
+    let mut family = BTreeSet::new();
+    while let Some(member) = waiting.pop() {
+        if let Some(more) = children.remove(&member) {
+            waiting.extend(more);
+        }
+        family.insert(member);
+    }
+    family
+}
+
+pub(crate) fn pending_status(app: &App) -> Option<&'static str> {
+    let pending = app
+        .switcher
+        .changes
+        .pending
+        .values()
+        .max_by_key(|item| (matches!(item.op, Op::Delete(_)), item.next))?;
+    if pending.attempts >= 5 && !pending.collecting {
+        return Some("Session change unconfirmed · reconnect to check");
+    }
+    if !pending.collecting || pending.attempts > 0 || !app.online {
+        return Some("Session change unconfirmed · checking the runtime");
+    }
+    Some(pending.op.lifecycle()?.1.pending_label())
+}
+
 pub(crate) fn retired(app: &App, id: &str) -> bool {
     matches!(
         app.switcher.changes.prior(id),
         Some(Lifecycle::Removed | Lifecycle::Deleted)
-    )
+    ) || app.switcher.changes.pending.values().any(|item| {
+        matches!(item.op, Op::RemoveWorkspace(_) | Op::Delete(_)) && item.family.contains(id)
+    })
+}
+
+pub(crate) fn suppressed(app: &App, id: &str) -> bool {
+    retired(app, id)
+        || app.switcher.changes.prior(id) == Some(Lifecycle::Archived)
+        || app
+            .switcher
+            .changes
+            .pending
+            .get(id)
+            .is_some_and(|item| matches!(item.op, Op::Archive(_)))
 }
 
 pub(crate) fn deleted(app: &App, id: &str) -> bool {
     app.switcher.changes.prior(id) == Some(Lifecycle::Deleted)
 }
 
+pub(crate) fn deleting(app: &App, id: &str) -> bool {
+    app.switcher.changes.deleting(id)
+}
+
+impl Changes {
+    fn deleting(&self, id: &str) -> bool {
+        self.prior(id) == Some(Lifecycle::Deleted)
+            || self
+                .pending
+                .values()
+                .any(|pending| matches!(pending.op, Op::Delete(_)) && pending.family.contains(id))
+    }
+}
+
+fn hide_project_sessions(app: &mut App, family: &BTreeSet<String>) {
+    if let Modal::Projects(projects) = &mut app.modal {
+        projects.exclude_deleted(|id| family.contains(id));
+    }
+    if let Some(projects) = &mut app.inline_projects {
+        projects.exclude_deleted(|id| family.contains(id));
+    }
+    if let Some(swarm) = &mut app.rail_swarm {
+        if family.contains(&swarm.master) || family.contains(&swarm.owner) {
+            app.rail_swarm = None;
+        } else if let Some(nodes) = swarm.data.get_mut("nodes").and_then(Value::as_array_mut) {
+            nodes.retain(|node| {
+                field(node, "sessionID").is_none_or(|id| !family.contains(id))
+                    && (node["state"] != "blocked"
+                        || field(node, "parentSessionID").is_none_or(|id| !family.contains(id)))
+            });
+        }
+    }
+}
+
 fn commit(app: &mut App, id: &str, change: Lifecycle) {
     if deleted(app, id) {
         return;
     }
-    app.switcher.changes.settle(id, change);
-    let remove = |rows: &mut Vec<Value>| {
-        rows.retain(|row| field(row, "id") != Some(id) && field(row, "parentID") != Some(id))
-    };
     if change == Lifecycle::Deleted {
+        let family = deletion_family(app, id);
+        hide_project_sessions(app, &family);
+        let remove = |rows: &mut Vec<Value>| {
+            rows.retain(|row| {
+                field(row, "id").is_none_or(|key| !family.contains(key))
+                    && field(row, "parentID").is_none_or(|parent| !family.contains(parent))
+            })
+        };
         remove(&mut app.list);
         remove(&mut app.switcher.pinned);
         remove(&mut app.switcher.roots);
         if let Some((_, Ok(rows))) = &mut app.switcher.search {
             remove(rows);
         }
-        app.switcher.waiting.remove(id);
-        app.switcher.running.remove(id);
-        app.switcher.live_running.remove(id);
-        app.forget_deleted(id);
-    } else if change == Lifecycle::Active {
+        for key in &family {
+            if key != id {
+                app.switcher.changes.settle(key, change);
+            }
+            app.switcher.waiting.remove(key);
+            app.switcher.running.remove(key);
+            app.switcher.live_running.remove(key);
+            app.forget_deleted(key);
+        }
+        if app
+            .switcher
+            .deleting
+            .as_ref()
+            .is_some_and(|key| family.contains(key))
+        {
+            app.switcher.deleting = None;
+            app.switcher.confirmation = None;
+        }
+        if app
+            .switcher
+            .archiving
+            .as_ref()
+            .is_some_and(|(key, ..)| family.contains(key))
+        {
+            app.switcher.archiving = None;
+            app.switcher.confirmation = None;
+        }
+    }
+    app.switcher.changes.settle(id, change);
+    if change == Lifecycle::Active {
         for row in app
             .list
             .iter_mut()
@@ -455,11 +610,38 @@ pub(crate) fn open(app: &mut App) {
     focus(app);
 }
 
+pub(crate) fn open_archive(app: &mut App) {
+    open(app);
+    app.switcher.tab = 1;
+    if let Modal::Sessions(select) = &mut app.modal {
+        select.selected = 0;
+        select.offset = 0;
+    }
+}
+
+pub(crate) fn heading(app: &App) -> &'static str {
+    match app.switcher.tab {
+        1 => "Archived sessions",
+        2 => "Removed sessions",
+        _ if app.choosing_session() && !app.choosing_primary() => "Choose a Session",
+        _ => TITLE,
+    }
+}
+
 pub(crate) fn disconnected(app: &mut App) {
+    if let Modal::Projects(projects) = &mut app.modal {
+        projects.confirm = None;
+    }
+    if let Some(projects) = &mut app.inline_projects {
+        projects.confirm = None;
+    }
     app.switcher.cancel_search();
     app.switcher.activity_changes = None;
     app.switcher.deleting = None;
     app.switcher.confirmation = None;
+    app.switcher.archiving = None;
+    app.switcher.managing = None;
+    app.switcher.from_side = false;
     for pending in app.switcher.changes.pending.values_mut() {
         pending.collecting = false;
         pending.attempts = 0;
@@ -472,21 +654,27 @@ pub(crate) fn disconnected(app: &mut App) {
 
 pub(crate) fn known_roots(app: &App) -> Vec<Value> {
     let mut roots = Vec::new();
+    let mut seen = BTreeSet::new();
     for session in app
         .list
         .iter()
         .chain(&app.switcher.pinned)
         .chain(&app.switcher.roots)
     {
-        if field(session, "id").is_some()
-            && app.switcher.changes.state(session) == Lifecycle::Active
+        if app.switcher.changes.state(session) == Lifecycle::Active
             && session["parentID"].is_null()
-            && !roots.iter().any(|item: &Value| item["id"] == session["id"])
+            && field(session, "id").is_some_and(|id| seen.insert(id))
         {
             roots.push(session.clone());
         }
     }
     roots
+}
+
+pub(crate) fn quick_slots(app: &App) -> Vec<String> {
+    let mut roots = known_roots(app);
+    roots.retain(|session| field(session, "id").is_some_and(|id| !suppressed(app, id)));
+    crate::navigate::slots(&roots)
 }
 
 pub(crate) fn observe(app: &mut App, event: &Value) -> bool {
@@ -500,17 +688,57 @@ pub(crate) fn observe(app: &mut App, event: &Value) -> bool {
         return false;
     }
     if let Some(id) = session_id {
-        match kind {
-            "session.unarchived" => commit(app, id, Lifecycle::Active),
-            "session.deleted" => commit(app, id, Lifecycle::Deleted),
-            "session.archived" if data["removed"] == true => commit(app, id, Lifecycle::Removed),
-            "session.archived" if !app.switcher.changes.pending.contains_key(id) => {
-                app.switcher
+        if kind != "session.deleted" && deleting(app, id) {
+            return false;
+        }
+        let changes = &app.switcher.changes;
+        let change = match kind {
+            "session.unarchived" => Some(Lifecycle::Active),
+            "session.deleted" => Some(Lifecycle::Deleted),
+            "session.archived" if data["removed"] == true => Some(Lifecycle::Removed),
+            "session.archived"
+                if changes.prior(id) != Some(Lifecycle::Removed)
+                    && changes
+                        .pending
+                        .get(id)
+                        .is_none_or(|pending| matches!(pending.op, Op::Archive(_))) =>
+            {
+                Some(Lifecycle::Archived)
+            }
+            _ => None,
+        };
+        if let Some(change) = change {
+            let durable = &event["durable"];
+            if field(durable, "aggregateID").is_some_and(|owner| owner != id) {
+                return false;
+            }
+            let seq = durable["seq"].as_u64();
+            if let Some(applied) = changes.applied.iter().find(|row| row.id == id)
+                && let Some(previous) = applied.sequence
+                && seq.is_none_or(|n| {
+                    n < previous
+                        || (n == previous
+                            && !(change == Lifecycle::Removed
+                                && applied.lifecycle == Lifecycle::Archived))
+                })
+            {
+                return false;
+            }
+            let pending = changes.pending.contains_key(id);
+            commit(app, id, change);
+            if let Some(value) = seq
+                && let Some(applied) = app
+                    .switcher
                     .changes
                     .applied
-                    .retain(|(key, value)| key != id || *value == Lifecycle::Deleted);
+                    .back_mut()
+                    .filter(|row| row.id == id)
+            {
+                applied.sequence = Some(value);
             }
-            _ => {}
+            if pending && change != Lifecycle::Active {
+                ack_active_close(app, id);
+            }
         }
     }
     enum Change {
@@ -603,6 +831,20 @@ pub(crate) fn observe(app: &mut App, event: &Value) -> bool {
 
 pub(crate) fn reload(app: &mut App, items: Vec<Value>) {
     let kept = selected(app);
+    for item in &items {
+        if is_removed(item)
+            && let Some(id) = field(item, "id")
+            && let Some(row) = app
+                .switcher
+                .changes
+                .applied
+                .iter_mut()
+                .find(|row| row.id == id)
+            && row.lifecycle == Lifecycle::Archived
+        {
+            row.lifecycle = Lifecycle::Removed;
+        }
+    }
     app.list = items
         .into_iter()
         .filter(|row| {
@@ -654,7 +896,10 @@ pub(crate) fn options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
     sessions(app, filter)
         .into_iter()
         .map(|(session, category)| {
-            let updated = relative(session["time"]["updated"].as_u64().unwrap_or(now), now);
+            let updated = session["time"]["updated"]
+                .as_u64()
+                .map(|at| relative(at, now))
+                .unwrap_or_default();
             let id = field(session, "id");
             let deleting = id.is_some() && app.switcher.deleting.as_deref() == id;
             let pending = id.is_some_and(|id| app.switcher.changes.pending.contains_key(id));
@@ -771,6 +1016,7 @@ fn grouped<'a>(app: &'a App, filter: &str, tab: u8) -> Vec<(&'a Value, &'static 
         .filter(|(text, _)| !filter.is_empty() && text == filter)
         .and_then(|(_, result)| result.as_ref().ok());
     let mut known = Vec::<&Value>::new();
+    let mut distinct = BTreeSet::new();
     for session in app
         .list
         .iter()
@@ -781,7 +1027,7 @@ fn grouped<'a>(app: &'a App, filter: &str, tab: u8) -> Vec<(&'a Value, &'static 
         if field(session, "id").is_some()
             && session["parentID"].is_null()
             && session["origin"] != "dots-unattributed"
-            && !known.iter().any(|item| item["id"] == session["id"])
+            && field(session, "id").is_some_and(|id| distinct.insert(id))
         {
             known.push(session);
         }
@@ -896,6 +1142,7 @@ pub(crate) fn workload(app: &App) -> Option<Workload> {
             .switcher
             .running
             .iter()
+            .filter(|id| !suppressed(app, id))
             .map(|id| match known(id) {
                 Some(session) => (
                     crate::terminal::safe(title(session)),
@@ -904,7 +1151,12 @@ pub(crate) fn workload(app: &App) -> Option<Workload> {
                 None => (crate::terminal::safe(id), "loading model".to_owned()),
             })
             .collect(),
-        waiting: app.switcher.waiting.len(),
+        waiting: app
+            .switcher
+            .waiting
+            .iter()
+            .filter(|id| !suppressed(app, id))
+            .count(),
     })
 }
 
@@ -993,6 +1245,11 @@ pub(crate) fn view(options: &[SelectOption]) -> View {
 }
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
+    let (_, _, width, height) = dialog::page_geometry(size);
+    if (width < 28 || height < 8) && key != Key::Escape {
+        app.status("Enlarge the terminal to manage Sessions", true);
+        return Next::None;
+    }
     if app.switcher.archiving.is_some() {
         return confirm(app, key);
     }
@@ -1042,6 +1299,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         {
             Next::None
         }
+        (None, _, _) if key == Key::Escape && deleting.is_some() => {
+            app.switcher.confirmation = None;
+            Next::None
+        }
         (Some("session_delete"), Some(session), Some(id)) => {
             let scope = Confirmation::for_row(app, &session);
             if let Some(original) = deleting {
@@ -1083,7 +1344,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         (None, ..) => {
             let options = options(app, &filter, crate::session::epoch_millis());
             let view = view(&options);
-            let viewport = dialog::viewport(Layout::Page, size, &view);
+            let viewport = Library::new(size, options.len(), select.selected).visible;
             let Modal::Sessions(select) = &mut app.modal else {
                 return Next::None;
             };
@@ -1107,6 +1368,11 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             }
         }
     }
+}
+
+pub(crate) fn confirming(app: &App) -> bool {
+    matches!(app.modal, Modal::Sessions(_))
+        && (app.switcher.archiving.is_some() || app.switcher.deleting.is_some())
 }
 
 pub(crate) fn cancel_confirmation(app: &mut App) -> bool {
@@ -1188,7 +1454,53 @@ pub(crate) fn click(
     let Modal::Sessions(select) = &app.modal else {
         return None;
     };
-    let index = hit(app, select, size, (row, col))?;
+    let filter = select.filter.text();
+    let list = sessions(app, &filter);
+    let layout = Library::new(size, list.len(), select.selected);
+    let x = col.checked_sub(layout.x)?;
+    let y = row.checked_sub(layout.y)?;
+    if x >= layout.width || y >= layout.height {
+        return None;
+    }
+    if y == layout.height.saturating_sub(2) && layout.height > 7 {
+        if x < 31 && filter.is_empty() {
+            let mut start = 0;
+            for (index, tab) in TABS.iter().enumerate() {
+                if (start..start + tab.len() + 1).contains(&x) {
+                    let current = usize::from(app.switcher.tab);
+                    return (current != index).then_some(if (current + 1) % TABS.len() == index {
+                        Key::Tab
+                    } else {
+                        Key::BackTab
+                    });
+                }
+                start += tab.len() + 3;
+            }
+        }
+        return (layout.width >= 47 && (32..47).contains(&x)).then_some(Key::Ctrl('t'));
+    }
+    if layout.height > 7
+        && (y + 1 == layout.height || y == layout.hint_row())
+        && list.get(select.selected).is_some()
+        && pending_status(app).is_none()
+    {
+        if y + 1 == layout.height {
+            if x < 13 {
+                return Some(Key::Ctrl('o'));
+            }
+            if (15..25).contains(&x) {
+                return Some(Key::Enter);
+            }
+        }
+        if y != layout.hint_row() {
+            return None;
+        }
+        return hint_actions(app, layout.width)
+            .into_iter()
+            .find(|(at, label, _)| (*at..*at + terminal::cell_width(label)).contains(&x))
+            .and_then(|(_, _, key)| key);
+    }
+    let index = layout.hit(row, col, list.len())?;
     if let Modal::Sessions(select) = &mut app.modal {
         select.selected = index;
     }
@@ -1196,6 +1508,47 @@ pub(crate) fn click(
 }
 
 impl State {
+    pub(crate) fn exclude_deleted_nodes(&self, board: &mut Value) {
+        if self.changes.pending.is_empty() && self.changes.applied.is_empty() {
+            return;
+        }
+        let Some(nodes) = board.get_mut("nodes").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut suppressed = BTreeSet::new();
+        let mut children = BTreeMap::<&str, Vec<&str>>::new();
+        for node in nodes.iter() {
+            let Some(id) = field(node, "sessionID") else {
+                continue;
+            };
+            if self.changes.deleting(id) {
+                suppressed.insert(id);
+            }
+            if (node["role"] == "subagent" || node["state"] == "blocked")
+                && let Some(parent) = field(node, "parentSessionID")
+            {
+                children.entry(parent).or_default().push(id);
+                if self.changes.deleting(parent) {
+                    suppressed.insert(parent);
+                }
+            }
+        }
+        if suppressed.is_empty() {
+            return;
+        }
+        let mut pending = suppressed.iter().copied().collect::<Vec<_>>();
+        while let Some(id) = pending.pop() {
+            if let Some(next) = children.remove(id) {
+                pending.extend(next.into_iter().filter(|child| suppressed.insert(child)));
+            }
+        }
+        let suppressed = suppressed
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        nodes.retain(|node| field(node, "sessionID").is_none_or(|id| !suppressed.contains(id)));
+    }
+
     fn cancel_search(&mut self) {
         self.search_at = None;
         if let Some(read) = self.searching.take() {
@@ -1339,6 +1692,11 @@ async fn send_change(client: &Client, op: &Op, command: &str, deadline: Duration
     .await
     {
         Ok(Ok(_)) => Delivery::Confirmed,
+        Ok(Err(Error::Server { type_name, .. }))
+            if desired == Lifecycle::Deleted && type_name == "ycoding.v5.SessionNotFoundError" =>
+        {
+            Delivery::Confirmed
+        }
         Ok(Err(Error::Unknown)) | Err(_) => check_change(client, id, desired).await,
         Ok(Err(error)) => Delivery::Rejected(failure(error)),
     }
@@ -1884,92 +2242,483 @@ pub(crate) fn apply_stale_activity(app: &mut App, mut activity: Activity) {
     apply(app, Outcome::Activity(activity));
 }
 
+struct Library {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    list: usize,
+    top: usize,
+    first: usize,
+    gap: usize,
+    visible: usize,
+}
+
+impl Library {
+    fn new(size: (usize, usize), count: usize, selected: usize) -> Self {
+        let (x, y, width, height) = dialog::page_geometry(size);
+        let list = if count > 0 && width >= 94 {
+            width * 51 / 100
+        } else {
+            width
+        };
+        let top = if height > 7 {
+            4
+        } else {
+            height.saturating_sub(1).min(2)
+        };
+        let gap = if height <= 10 {
+            1
+        } else if count <= 5 && height >= 26 {
+            4
+        } else if count < 7 && height > 20 {
+            3
+        } else {
+            2
+        };
+        let footer = if height > 7 {
+            2 + usize::from(width < 47)
+        } else {
+            0
+        };
+        let room = height.saturating_sub(top + footer);
+        let visible = (room / gap).max(1);
+        let first = selected
+            .saturating_sub(visible / 2)
+            .min(count.saturating_sub(visible));
+        Self {
+            x,
+            y,
+            width,
+            height,
+            list,
+            top,
+            first,
+            gap,
+            visible,
+        }
+    }
+
+    fn hint_row(&self) -> usize {
+        self.height
+            .saturating_sub(if self.width < 47 { 3 } else { 1 })
+    }
+
+    fn hit(&self, row: usize, col: usize, count: usize) -> Option<usize> {
+        if !(self.x..self.x + self.list).contains(&col) || row >= self.y + self.height {
+            return None;
+        }
+        let offset = row.checked_sub(self.y + self.top)?;
+        let slot = offset / self.gap;
+        let index = self.first + slot;
+        (slot < self.visible
+            && index < count
+            && offset % self.gap < if self.gap > 2 { 2 } else { 1 })
+        .then_some(index)
+    }
+}
+
+fn hint_actions(app: &App, width: usize) -> Vec<(usize, String, Option<Key>)> {
+    let mut at = if width < 47 { 0 } else { 28 };
+    let mut controls = Vec::new();
+    for (binding, name) in HINTS {
+        let Some(shortcut) = app.keymap.label(binding, false) else {
+            continue;
+        };
+        let label = format!("{} {name}", shortcut.replace('⌃', "ctrl+"));
+        let end = at + terminal::cell_width(&label);
+        if end > width {
+            continue;
+        }
+        let key = app
+            .keymap
+            .replay(binding, false)
+            .and_then(|keys| (keys.len() == 1).then(|| keys[0].clone()));
+        controls.push((at, label, key));
+        at = end + 2;
+    }
+    controls
+}
+
 pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
-    if let Some((_, title, choice)) = &app.switcher.archiving {
-        return archive_panel(title, *choice, size);
+    if let Some((id, title, choice)) = &app.switcher.archiving {
+        let panel = archive_panel(title, *choice, size);
+        let (x, y, width, height) = dialog::page_geometry(size);
+        if width >= 28 && height >= 8 {
+            let start = panel.y + panel.lines.len() - 3;
+            let hits = (0..3)
+                .map(|offset| crate::atelier::Hotspot {
+                    row: start + offset - y,
+                    cols: panel.x - x..panel.x - x + panel.width,
+                    intent: crate::atelier::Intent::Item(
+                        format!("archive:{id}:{offset}"),
+                        vec![Key::Click {
+                            row: start + offset,
+                            col: panel.x + 6,
+                        }],
+                    ),
+                })
+                .collect();
+            crate::atelier::page_hits(app, size, 0, hits);
+        }
+        return panel;
     }
     let now = app
         .transcript
         .clock
         .unwrap_or_else(crate::session::epoch_millis);
-    let machine = machine(app);
-    let mut options = options(app, &select.filter.text(), now);
-    let list_size = if size.0 >= PREVIEW_COLUMNS && !options.is_empty() {
-        (size.0 - PREVIEW_PANE, size.1)
-    } else {
-        size
-    };
-    for (option, (session, _)) in options.iter_mut().zip(sessions(app, &select.filter.text())) {
-        let id = field(session, "id");
-        if id.is_none_or(|id| app.switcher.deleting.as_deref() != Some(id)) {
-            name_machine(option, &machine, list_size);
+    let filter = select.filter.text();
+    let records = sessions(app, &filter);
+    let count = records.len();
+    let layout = Library::new(size, count, select.selected);
+    let Library {
+        x,
+        y,
+        width,
+        height,
+        list,
+        top,
+        first,
+        gap,
+        visible,
+    } = layout;
+    let preview = width > list;
+    let mut hits = Vec::new();
+    let mut hit = |at: usize, start: usize, end: usize, id: String, key: Key| {
+        if width >= 28 && height >= 8 && at < height && start < end && end <= width {
+            hits.push(crate::atelier::Hotspot {
+                row: at,
+                cols: start..end,
+                intent: crate::atelier::Intent::Item(id, vec![key]),
+            });
         }
-    }
-    let view = view(&options);
-    let mut panel = dialog::select_panel(TITLE, select, &options, &view, list_size, Layout::Page);
-    let room = dialog::page_geometry(size).3;
-    let width = panel.width;
-    let blank = || dialog::row(width, Vec::new());
-    let mut key_bar = false;
-    if options.is_empty() {
-        let (message, ink) = empty(app, &select.filter.text());
-        panel.lines.truncate(dialog::LIST_TOP);
-        panel.lines.extend([
-            blank(),
-            dialog::row(width, vec![(4, message, style(ink, PANEL, false))]),
-            blank(),
-        ]);
+    };
+    let machine = terminal::safe(&machine(app));
+    let shown = records.get(select.selected).copied();
+    let mut cursor = None;
+    let mut rows = vec![Vec::<(usize, String, ContentStyle)>::new(); height];
+    let mut put = |row: usize, col: usize, text: &str, ink: Color, bold: bool| {
+        let limit = if col < list && row + 2 < height {
+            list
+        } else {
+            width
+        };
+        if let Some(line) = rows.get_mut(row)
+            && col < limit
+        {
+            line.push((
+                col,
+                terminal::trim_cells(&terminal::safe(text), limit - col),
+                style(ink, BACKGROUND, bold),
+            ));
+        }
+    };
+    let heading_y = usize::from(top > 2);
+    let head = if app.choosing_session() {
+        "Choose a Session".to_owned()
     } else {
-        panel.lines.pop();
-        key_bar = !decorate(app, select, &options, &view, &mut panel, list_size, now);
-    }
-    panel
-        .lines
-        .extend([hints(app, width, !options.is_empty()), blank(), blank()]);
-    if key_bar {
-        let at = panel.lines.len() - 2;
-        panel.lines[at] = dialog::row(
-            width,
-            vec![
-                (6, "ctrl+o".into(), style(TEXT, PANEL, false)),
-                (13, "Manage".into(), style(SUBDUED, PANEL, false)),
-                (21, "enter".into(), style(TEXT, PANEL, false)),
-                (27, "Open".into(), style(SUBDUED, PANEL, false)),
-            ],
+        match app.switcher.tab {
+            1 => "Archiving keeps history recoverable.".to_owned(),
+            2 => "Restore a Session to this workspace.".to_owned(),
+            _ => format!("{machine} · {}", project(&app.location.directory)),
+        }
+    };
+    let amount = format!("{count:02}");
+    let right = list.saturating_sub(amount.len());
+    put(
+        heading_y,
+        0,
+        &terminal::trim_cells(&head, right.saturating_sub(1)),
+        TEXT,
+        true,
+    );
+    put(heading_y, right, &amount, SUBDUED, false);
+    if !filter.is_empty() && top >= 2 {
+        let query = terminal::safe(&filter);
+        let room = list.saturating_sub(4);
+        let text = terminal::trim_cells(&query, room);
+        put(top - 1, 0, "⌕", ACTIVE, true);
+        put(top - 1, 2, &text, TEXT, false);
+        if room > 0 {
+            cursor = Some((x + 2 + select.filter.cursor_cells().min(room), y + top - 1));
+        }
+    } else if top >= 4 && count > visible {
+        let position = format!("{}/{count}", select.selected.saturating_add(1).min(count));
+        put(
+            top - 1,
+            list.saturating_sub(position.len()),
+            &position,
+            SUBDUED,
+            false,
         );
     }
-    panel.lines.truncate(room);
-    if size.0 >= PREVIEW_COLUMNS
-        && let Some(&chosen) = view.order.get(select.selected)
-        && let Some((session, category)) = sessions(app, &select.filter.text()).get(chosen)
-        && let Some(id) = field(session, "id")
-    {
-        let directory = field(&session["location"], "directory").unwrap_or_default();
+    let slots = quick_slots(app);
+    let mut highlights = Vec::new();
+    if records.is_empty() {
+        let (message, ink) = empty(app, &filter);
+        for (i, line) in terminal::wrap_words(&message, list.max(1))
+            .into_iter()
+            .take(height.saturating_sub(top + 2).max(1))
+            .enumerate()
+        {
+            put(top + i, 0, &line, ink, false);
+        }
+    }
+    for (i, &(session, category)) in records.iter().enumerate().skip(first).take(visible) {
+        let at = top + (i - first) * gap;
+        if gap >= 2 && filter.is_empty() && (i == first || records[i - 1].1 != category) {
+            let room = if i == first && count > visible {
+                list.saturating_sub(format!("{count}/{count}").len() + 1)
+            } else {
+                list
+            };
+            let heading = terminal::trim_cells(&crate::chrome::small_caps(category), room);
+            put(at - 1, 0, &heading, SUBDUED, true);
+        }
+        let id = field(session, "id").unwrap_or_default();
+        for row in at..at + if gap > 2 { 2 } else { 1 } {
+            hit(
+                row,
+                0,
+                list,
+                format!("session:{id}"),
+                Key::Click {
+                    row: row + y,
+                    col: x,
+                },
+            );
+        }
+        let selected = i == select.selected;
+        let deleting = app.switcher.deleting.as_deref() == Some(id);
+        let pending = app.switcher.changes.pending.contains_key(id);
+        let marker = if waiting(app, session) {
+            Some(("?", WARNING))
+        } else if running(app, session) {
+            let frames = &crate::projects::SPINNER;
+            let frame = if app.settings.animations() {
+                crate::ink::step(now) % frames.len()
+            } else {
+                0
+            };
+            Some((frames[frame], SUBDUED))
+        } else {
+            slots
+                .iter()
+                .take(9)
+                .position(|slot| slot == id)
+                .map(|slot| (["1", "2", "3", "4", "5", "6", "7", "8", "9"][slot], SLOT))
+        };
+        if selected {
+            highlights.push(at);
+            put(at, 0, "▌", if deleting { ERROR } else { ACTIVE }, true);
+            if gap > 2 {
+                highlights.push(at + 1);
+                put(at + 1, 0, "▌", ACTIVE, true);
+            }
+        }
+        let start = if let Some((glyph, color)) = marker {
+            put(at, 3, glyph, color, false);
+            5
+        } else {
+            2
+        };
         let updated = session["time"]["updated"]
             .as_u64()
             .map(|time| relative(time, now))
             .unwrap_or_default();
-        panel.inspect(
-            size,
-            "SESSION PREVIEW",
-            title(session),
-            &[
-                ("STATE", state(app, id)),
-                ("PROJECT", &project(directory)),
-                ("MACHINE", &machine),
-                ("SESSION", &short_session_id(id)),
-                ("WORKSPACE", directory),
-                ("UPDATED", &updated),
-                ("GROUP", category),
-            ],
+        let status = session_description(session, &updated);
+        let directory = field(&session["location"], "directory").unwrap_or_default();
+        let folder = if directory.is_empty() || directory == app.location.directory {
+            String::new()
+        } else {
+            format!(" · {}", project(directory))
+        };
+        let description = if pending {
+            "Change pending…".to_owned()
+        } else if deleting {
+            format!("Press {} again to confirm", shortcut(app, "session_delete"))
+        } else if !preview {
+            format!("{status} · {machine}{folder}")
+        } else if matches!(category, "Running" | "Waiting for action")
+            && session["origin"] != "dots-executor"
+        {
+            format!("{category}{folder}")
+        } else {
+            format!("{status}{folder}")
+        };
+        let limit = list.saturating_sub(start + 8);
+        let detail = terminal::trim_cells(&terminal::safe(&description), limit);
+        let right = list.saturating_sub(4 + terminal::cell_width(&detail));
+        let name = terminal::trim_cells(
+            &terminal::safe(title(session)),
+            right.saturating_sub(start + 1),
         );
+        put(at, start, &name, TEXT, selected);
+        put(
+            at,
+            right,
+            &detail,
+            if deleting {
+                ERROR
+            } else if selected {
+                ACTIVE
+            } else {
+                SUBDUED
+            },
+            false,
+        );
+        if list >= 12 {
+            put(
+                at,
+                list - 2,
+                "›",
+                if selected { ACTIVE } else { SUBDUED },
+                false,
+            );
+        }
+        if gap > 2 {
+            let detail = if deleting {
+                "Deletes this Session and its descendants. Esc cancels.".to_owned()
+            } else {
+                format!("{} · {}", machine, short_session_id(id))
+            };
+            put(
+                at + 1,
+                2,
+                &detail,
+                if deleting { ERROR } else { SUBDUED },
+                false,
+            );
+        }
     }
-    tabs(app, &mut panel);
-    panel.paged(size)
+    if preview {
+        let z = list + 5;
+        let last = width.saturating_sub(1);
+        put(1, z, "SESSION PREVIEW", SUBDUED, true);
+        put(1, last, "◇", ACTIVE, false);
+        if let Some((row, group)) = shown {
+            let id = field(row, "id").unwrap_or_default();
+            let directory = field(&row["location"], "directory").unwrap_or_default();
+            let value = match app.switcher.changes.state(row) {
+                Lifecycle::Archived => "Archived",
+                Lifecycle::Removed => "Removed",
+                Lifecycle::Deleted => "Deleted",
+                Lifecycle::Active => state(app, id),
+            };
+            put(3, z, title(row), TEXT, true);
+            put(4, z, value, INFO, true);
+            if matches!(group, "Archived" | "Removed") {
+                put(5, z, "Restore", ACTIVE, true);
+            }
+            let fields = [
+                ("PROJECT", project(directory)),
+                ("MACHINE", machine.clone()),
+                ("SESSION", short_session_id(id)),
+                ("WORKSPACE", directory.to_owned()),
+                ("GROUP", group.to_owned()),
+            ];
+            let mut next = 6;
+            for (name, value) in fields.into_iter().filter(|(_, v)| !v.is_empty()) {
+                if next + 2 >= height {
+                    break;
+                }
+                put(next, z, name, SUBDUED, true);
+                put(next, z + 10, &value, TEXT, false);
+                next += 2;
+            }
+            if app.switcher.deleting.as_deref() == Some(id) {
+                for (n,line) in terminal::wrap_words("Delete this Session and its descendants permanently? Separate forks are kept. Esc cancels.",width.saturating_sub(z).max(1)).iter().enumerate() {
+                    if next+n+2<height {put(next+n,z,line,ERROR,true);}
+                }
+            }
+        }
+    }
+    if height > 7 {
+        let mut at = 0;
+        if filter.is_empty() {
+            for (idx, tab) in TABS.iter().enumerate() {
+                let active = usize::from(app.switcher.tab) == idx;
+                put(
+                    height - 2,
+                    at,
+                    &format!("{}{}", if active { "▌" } else { " " }, tab),
+                    if active { ACTIVE } else { SUBDUED },
+                    active,
+                );
+                if !active {
+                    hit(
+                        height - 2,
+                        at,
+                        at + tab.len() + 1,
+                        format!("library:{tab}"),
+                        if (usize::from(app.switcher.tab) + 1) % TABS.len() == idx {
+                            Key::Tab
+                        } else {
+                            Key::BackTab
+                        },
+                    );
+                }
+                at += tab.len() + 3;
+            }
+        } else {
+            put(height - 2, 0, "Search · all sessions", SUBDUED, false);
+        }
+        if width >= 47 {
+            put(height - 2, 32, "New chat ctrl+t", TEXT, true);
+            hit(height - 2, 32, 47, "library:new".into(), Key::Ctrl('t'));
+        }
+        if width >= 67 {
+            put(height - 2, 49, "this machine only", SUBDUED, false);
+        }
+        if let Some(message) = pending_status(app) {
+            put(height - 1, 0, message, WARNING, true);
+        } else if let Some(id) = shown.and_then(|(row, _)| field(row, "id")) {
+            put(height - 1, 0, "ctrl+o Manage  enter Open", TEXT, false);
+            hit(height - 1, 0, 13, format!("manage:{id}"), Key::Ctrl('o'));
+            hit(height - 1, 15, 25, format!("open:{id}"), Key::Enter);
+            let hints = layout.hint_row();
+            for (at, label, action) in hint_actions(app, width) {
+                put(hints, at, &label, SUBDUED, false);
+                if let Some(key) = action {
+                    hit(
+                        hints,
+                        at,
+                        at + terminal::cell_width(&label),
+                        format!("{label}:{id}"),
+                        key,
+                    );
+                }
+            }
+        }
+    }
+    crate::atelier::page_hits(app, size, 0, hits);
+    let lines = rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut spans)| {
+            spans.sort_by_key(|(at, _, _)| *at);
+            let mut line = dialog::row(width, spans);
+            let highlighted = highlights.contains(&index);
+            paint(&mut line, width, |column, (ink, _)| {
+                ink.background_color = Some(if highlighted && column < list {
+                    SELECTED
+                } else if preview && column >= list + 3 && index + 2 < height {
+                    CHROME
+                } else {
+                    BACKGROUND
+                });
+            });
+            line
+        })
+        .collect();
+    Panel {
+        x,
+        y,
+        width,
+        lines,
+        cursor,
+    }
 }
-
-const PREVIEW_COLUMNS: usize = 136;
-const PREVIEW_PANE: usize = 44;
 
 fn machine(app: &App) -> String {
     let host = crate::manage::host(app);
@@ -1990,58 +2739,6 @@ fn short_session_id(id: &str) -> String {
     }
     let tail: String = id.chars().skip(count - 8).collect();
     format!("…{tail}")
-}
-
-fn name_machine(option: &mut SelectOption, machine: &str, size: (usize, usize)) {
-    let sheet = dialog::page_geometry(size).2;
-    let (content, right) = dialog::pane(sheet).map_or_else(
-        || (sheet, sheet.saturating_sub(4)),
-        |list| (list, list.saturating_sub(1)),
-    );
-    let footer = terminal::cell_width(&option.footer);
-    let end = right.saturating_sub(footer);
-    let state = option.description.take().unwrap_or_default();
-    let named = if state.is_empty() {
-        machine.to_owned()
-    } else {
-        format!("{state} · {machine}")
-    };
-    let needed = terminal::cell_width(&named);
-    let start = (6 + terminal::cell_width(&option.title) + 2).max(content * 2 / 5);
-    if start + needed < end {
-        option.description = Some(named);
-    } else if size.0 >= PREVIEW_COLUMNS {
-        option.description = Some(state);
-    } else {
-        let room = end.saturating_sub(needed + 9).max(8);
-        option.title = terminal::trim_cells(&option.title, room);
-        option.description = Some(named);
-    }
-}
-
-fn tabs(app: &App, panel: &mut Panel) {
-    let mut cells = Vec::new();
-    let mut at = 3;
-    for (index, name) in TABS.iter().enumerate() {
-        let active = usize::from(app.switcher.tab) == index;
-        let ink = if active {
-            style(TEXT, SELECTED, true)
-        } else {
-            style(SUBDUED, PANEL, false)
-        };
-        cells.push((at, format!(" {name} "), ink));
-        at += name.len() + 3;
-    }
-    cells.push((at + 2, "New chat ctrl+t".into(), style(TEXT, PANEL, true)));
-    cells.push((
-        at + 20,
-        "tab switches · this machine only".into(),
-        style(SUBDUED, PANEL, false),
-    ));
-    let width = panel.width;
-    if let Some(line) = panel.lines.first_mut() {
-        *line = dialog::row(width, cells);
-    }
 }
 
 pub(crate) fn unloaded(app: &App) -> bool {
@@ -2073,134 +2770,6 @@ fn shortcut(app: &App, name: &str) -> String {
     app.keymap.display(name).replace('⌃', "ctrl+")
 }
 
-fn hints(app: &App, width: usize, enabled: bool) -> Line {
-    let key = if enabled { TEXT } else { SUBDUED };
-    let mut cells = Vec::new();
-    let mut at = 6;
-    for (binding, title) in HINTS {
-        let label = shortcut(app, binding);
-        if label.is_empty() {
-            continue;
-        }
-        let next = at + crate::terminal::cell_width(&label) + 1;
-        cells.push((at, label, style(key, PANEL, false)));
-        cells.push((next, title.into(), style(SUBDUED, PANEL, false)));
-        at = next + title.len() + 2;
-    }
-    dialog::row(width, cells)
-}
-
-fn decorate(
-    app: &App,
-    select: &Select,
-    options: &[SelectOption],
-    view: &View,
-    panel: &mut Panel,
-    size: (usize, usize),
-    now: u64,
-) -> bool {
-    let listed = sessions(app, &select.filter.text());
-    let slots = crate::navigate::slots(
-        &listed
-            .iter()
-            .filter(|(_, category)| *category == "Pinned")
-            .map(|(session, _)| (*session).clone())
-            .collect::<Vec<_>>(),
-    );
-    let mut rows = vec![None];
-    for (at, category) in view.categories.iter().enumerate() {
-        rows.extend(if at == 0 {
-            [None; 2].as_slice()
-        } else {
-            [None; 3].as_slice()
-        });
-        rows.extend(
-            view.order
-                .iter()
-                .copied()
-                .filter(|index| options[*index].category == *category)
-                .map(Some),
-        );
-    }
-    let viewport = dialog::viewport(Layout::Page, size, view);
-    let mut hinted = false;
-    for line in 0..viewport {
-        let Some(Some(index)) = rows.get(select.offset + line).copied() else {
-            continue;
-        };
-        let Some(target) = panel.lines.get_mut(dialog::LIST_TOP + line) else {
-            continue;
-        };
-        let Some((session, _)) = listed.get(index) else {
-            continue;
-        };
-        let width = panel.width;
-        let id = field(session, "id").unwrap_or_default();
-        if view.order.get(select.selected) == Some(&index) {
-            let cells = terminal::cells(target, width);
-            let actions = "  Manage ctrl+o  Open enter".chars().collect::<Vec<_>>();
-            let room = (4..width.saturating_sub(actions.len())).find(|&at| {
-                cells
-                    .iter()
-                    .skip(at)
-                    .take(actions.len() + 1)
-                    .all(|(_, text)| text.trim().is_empty())
-            });
-            if let Some(start) = room {
-                hinted = true;
-                paint(target, width, |column, cell| {
-                    if let Some(ch) = column.checked_sub(start).and_then(|at| actions.get(at)) {
-                        cell.1 = ch.to_string();
-                        cell.0.foreground_color = Some(TEXT);
-                    }
-                });
-            }
-        }
-        if app.switcher.deleting.as_deref() == Some(id) {
-            paint(target, width, |column, cell| {
-                cell.0.background_color = Some(SELECTED);
-                if column == 1 {
-                    cell.1 = "▌".into();
-                }
-                if cell.1.trim().is_empty() {
-                    return;
-                }
-                cell.0.foreground_color = Some(ERROR);
-                cell.0.attributes.set(Attribute::Bold);
-            });
-            continue;
-        }
-        let gutter = if waiting(app, session) {
-            Some(("?", WARNING))
-        } else if running(app, session) {
-            let frames = &crate::projects::SPINNER;
-            let glyph = if app.settings.animations() {
-                frames[crate::ink::step(now) % frames.len()]
-            } else {
-                frames[0]
-            };
-            Some((glyph, SUBDUED))
-        } else {
-            slots
-                .iter()
-                .position(|slot| slot == id)
-                .map(|slot| (["1", "2", "3", "4", "5", "6", "7", "8", "9"][slot], SLOT))
-        };
-        let Some((glyph, ink)) = gutter else {
-            continue;
-        };
-        paint(target, width, |column, cell| {
-            if column != 3 {
-                return;
-            }
-            cell.1 = glyph.into();
-            cell.0.foreground_color = Some(ink);
-            cell.0.attributes = ContentStyle::default().attributes;
-        });
-    }
-    hinted
-}
-
 pub(crate) fn paint(
     line: &mut Line,
     width: usize,
@@ -2222,8 +2791,9 @@ pub(crate) fn paint(
 }
 
 fn archive_panel(title: &str, choice: u8, size: (usize, usize)) -> Panel {
-    let (x, _, width, _) = dialog::palette_geometry(size);
-    let y = 0;
+    let (pane_x, pane_y, pane_width, pane_height) = dialog::page_geometry(size);
+    let width = pane_width.min(78);
+    let x = pane_x + pane_width.saturating_sub(width) / 2;
     let blank = || dialog::row(width, Vec::new());
     let mut lines = vec![
         blank(),
@@ -2241,27 +2811,30 @@ fn archive_panel(title: &str, choice: u8, size: (usize, usize)) -> Panel {
         blank(),
     ];
     let message = format!(
-        "Archive “{title}” or remove it from the workspace? Both are reversible: you can restore it later. Neither deletes its history or project files."
+        "Archive “{}” or remove it from the workspace? Both are reversible: you can restore it later. Neither deletes its history or project files.",
+        terminal::safe(title)
     );
     lines.extend(
-        crate::projects::wrap(&message, width.saturating_sub(7))
+        crate::projects::wrap(&message, width.saturating_sub(7).max(1))
             .into_iter()
             .map(|line| dialog::row(width, vec![(3, line, style(SUBDUED, PANEL, false))])),
     );
     lines.extend([blank(), blank()]);
-    let capacity = dialog::bounded_height(size.1, size.1);
+    let capacity = pane_height;
     lines.truncate(capacity.saturating_sub(3));
     for (index, label) in ["Cancel", "Archive", "Remove from workspace"]
         .into_iter()
         .enumerate()
     {
         let focused = usize::from(choice) == index;
-        let (fg, bg) = if focused {
-            (dialog::INFO, SELECTED)
-        } else {
-            (SUBDUED, PANEL)
-        };
-        let mut line = dialog::row(width, vec![(6, label.into(), style(fg, bg, false))]);
+        let bg = if focused { SELECTED } else { PANEL };
+        let mut cells = Vec::new();
+        if focused {
+            cells.push((1, "▌".into(), style(ACTIVE, bg, false)));
+        }
+        let fg = if focused { TEXT } else { SUBDUED };
+        cells.push((6, label.into(), style(fg, bg, focused)));
+        let mut line = dialog::row(width, cells);
         if focused {
             for (span, _) in &mut line.spans {
                 span.background_color = Some(SELECTED);
@@ -2272,28 +2845,11 @@ fn archive_panel(title: &str, choice: u8, size: (usize, usize)) -> Panel {
     lines.truncate(capacity);
     Panel {
         x,
-        y,
+        y: pane_y + pane_height.saturating_sub(lines.len()) / 2,
         width,
         lines,
         cursor: None,
     }
-    .centered(size)
-}
-
-pub(crate) fn hit(
-    app: &App,
-    select: &Select,
-    size: (usize, usize),
-    (row, col): (usize, usize),
-) -> Option<usize> {
-    let options = options(app, &select.filter.text(), crate::session::epoch_millis());
-    let view = view(&options);
-    let panel = panel(app, select, size);
-    let (x, y, width) = (panel.x, panel.y, panel.width.min(dialog::PANEL_WIDTH));
-    if !(x..x + width).contains(&col) || !(y..y + panel.lines.len()).contains(&row) {
-        return None;
-    }
-    select.hit(&view, row - y, dialog::viewport(Layout::Page, size, &view))
 }
 
 pub(crate) fn state(app: &App, id: &str) -> &'static str {
@@ -2699,7 +3255,7 @@ mod tests {
         let other_row = rendered
             .lines
             .iter()
-            .find(|line| line.text.contains("Other"))
+            .find(|line| line.text.starts_with("   ⠋ Other"))
             .unwrap();
         assert_eq!(
             terminal::cells(other_row, rendered.width)[3].1,
@@ -2768,7 +3324,13 @@ mod tests {
                 let row = panel
                     .lines
                     .iter()
-                    .find(|line| line.text.contains(title))
+                    .find(|line| {
+                        line.text
+                            .chars()
+                            .skip(5)
+                            .collect::<String>()
+                            .starts_with(title)
+                    })
                     .unwrap();
                 terminal::cells(row, panel.width)[3].clone()
             })
@@ -2954,7 +3516,11 @@ mod tests {
             rendered
                 .lines
                 .iter()
-                .find(|line| line.text.contains(needle))
+                .find(|line| {
+                    line.text
+                        .split_once(needle)
+                        .is_some_and(|(before, _)| terminal::cell_width(before) <= 5)
+                })
                 .unwrap_or_else(|| panic!("missing row containing {needle:?}"))
         };
         assert_eq!(
@@ -3222,6 +3788,38 @@ mod tests {
     }
 
     #[test]
+    fn session_library_tabs_change_the_visible_destination_without_opening_a_session() {
+        for size in [(80, 24), (168, 48)] {
+            let mut app = App::new(
+                Location {
+                    directory: std::env::temp_dir().to_string_lossy().into_owned(),
+                    workspace_id: None,
+                },
+                crate::launch::Selection::Home,
+            );
+            open(&mut app);
+            for (key, heading) in [
+                (Key::Tab, "Archived sessions"),
+                (Key::Tab, "Removed sessions"),
+                (Key::BackTab, "Archived sessions"),
+                (Key::BackTab, "Session library"),
+            ] {
+                assert!(matches!(super::key(&mut app, key, size), Next::None));
+                let rows = crate::testing::grid(&crate::view::frame(&app, size)).rows();
+                assert!(
+                    rows[1].contains(heading),
+                    "{size:?} {heading}: {:?}",
+                    rows[1]
+                );
+                assert!(rows.iter().any(|line| line.contains("No sessions")));
+                assert!(app.id.is_none());
+            }
+            assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
+            assert!(matches!(app.modal, Modal::None));
+        }
+    }
+
+    #[test]
     fn lifecycle_pending_delete_survives_reopening_and_hides_all_stale_copies() {
         let mut app = crate::browse::sample();
         let row = json!({"id":"ses_named","title":"Named","time":{"updated":1,"pinned":2}});
@@ -3243,6 +3841,41 @@ mod tests {
         app.switcher.search = Some(("Named".into(), Ok(vec![row])));
         assert!(sessions(&app, "Named").is_empty());
         assert!(side_sessions(&app).is_empty());
+    }
+
+    #[test]
+    fn lifecycle_notices_are_ordered_per_session_and_preserve_the_removal_subtype() {
+        let mut app = crate::browse::sample();
+        let size = (168, 48);
+        let rows = |removed| {
+            vec![
+                json!({"id":"ses_a","title":"RestoredTarget","time":{"updated":1}}),
+                json!({"id":"ses_b","title":"MovedTarget","time":{"updated":1,"archived":4,"removed":removed}}),
+            ]
+        };
+        reload(&mut app, rows(Value::Null));
+        open(&mut app);
+        let notice = |id: &str, kind: &str, seq: u64| json!({"type":kind,"data":{"sessionID":id},"durable":{"aggregateID":id,"seq":seq}});
+        observe(&mut app, &notice("ses_a", "session.unarchived", 21));
+        observe(&mut app, &notice("ses_b", "session.archived", 15));
+        reload(&mut app, rows(json!(4)));
+        observe(&mut app, &notice("ses_a", "session.archived", 19));
+        observe(&mut app, &notice("ses_b", "session.unarchived", 12));
+        let render = |app: &App| {
+            crate::testing::grid(&crate::view::frame(app, size))
+                .rows()
+                .join("\n")
+        };
+        assert!(render(&app).contains("RestoredTarget"));
+        assert!(!render(&app).contains("MovedTarget"));
+        assert!(matches!(key(&mut app, Key::Tab, size), Next::None));
+        assert!(!render(&app).contains("MovedTarget"));
+        assert!(matches!(key(&mut app, Key::Tab, size), Next::None));
+        assert!(render(&app).contains("MovedTarget"));
+        observe(&mut app, &notice("ses_b", "session.unarchived", 18));
+        assert!(!render(&app).contains("MovedTarget"));
+        assert!(matches!(key(&mut app, Key::Tab, size), Next::None));
+        assert!(render(&app).contains("MovedTarget"));
     }
 
     #[test]
@@ -3602,6 +4235,31 @@ mod identity_tests {
     }
 
     #[test]
+    fn filtering_keeps_the_global_pin_slot_and_does_not_select_the_preview() {
+        let mut app = library();
+        let size = (110, 50);
+        app.list[0]["time"]["pinned"] = json!(12);
+        app.list[1]["time"]["pinned"] = json!(20);
+        app.list[1]["title"] = json!("Shipping build");
+        for ch in "ship".chars() {
+            key(&mut app, Key::Char(ch), size);
+        }
+        let rows = shown(&app, size);
+        assert_eq!(rows[8].chars().nth(5), Some('2'), "{rows:#?}");
+        assert!(rows[8].contains("Shipping build"));
+        assert!(!rows.iter().any(|row| row.contains("Release planning")));
+        assert!(matches!(
+            key(&mut app, Key::Click { row: 8, col: 75 }, size),
+            Next::None
+        ));
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::Submit(0)));
+        assert_eq!(
+            chosen(&app, "ship", 0).as_deref(),
+            Some("ses_00000000bbbb2222")
+        );
+    }
+
+    #[test]
     fn a_wide_preview_tells_equal_titles_apart_by_session_project_and_machine() {
         let mut app = library();
         let first = shown(&app, (160, 42)).join("\n");
@@ -3624,6 +4282,43 @@ mod identity_tests {
         let row = rows(&archived, "Old spike");
         assert_eq!(row.len(), 1, "{archived:#?}");
         assert!(row[0].contains("Archived"), "{}", row[0]);
+    }
+
+    #[test]
+    fn pin_uses_the_visible_binding_and_the_selected_row_on_narrow_and_wide_screens() {
+        for size in [(32, 24), (80, 24), (160, 48)] {
+            for (letter, pinned) in [('f', false), ('g', true)] {
+                let mut app = library();
+                app.online = true;
+                app.fresh = true;
+                if pinned {
+                    app.apply_settings(crate::settings::Settings::with(
+                        json!({"keybinds":{"session_pin_toggle":"ctrl+g"}}),
+                    ));
+                    app.list[0]["time"]["pinned"] = json!(1);
+                }
+                let lines = shown(&app, size);
+                let label = format!("ctrl+{letter} pin/unpin");
+                let text = lines.join("\n");
+                assert_eq!(text.matches("pin/unpin").count(), 1, "{text}");
+                let (row, prefix) = lines
+                    .iter()
+                    .enumerate()
+                    .find_map(|(y, line)| line.split_once(&label).map(|(before, _)| (y, before)))
+                    .unwrap();
+                let col = terminal::cell_width(prefix);
+                for x in [col, col + label.len() - 1] {
+                    assert_eq!(click(&mut app, size, (row, x)), Some(Key::Ctrl(letter)));
+                }
+                let actual = key(&mut app, Key::Ctrl(letter), size);
+                let expected = "ses_00000000aaaa1111";
+                assert!(match actual {
+                    Next::Op(Op::Pin(id)) => !pinned && id == expected,
+                    Next::Op(Op::Unpin(id)) => pinned && id == expected,
+                    _ => false,
+                });
+            }
+        }
     }
 
     #[test]

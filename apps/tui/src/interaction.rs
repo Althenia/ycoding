@@ -391,7 +391,17 @@ pub(crate) fn can_resume(app: &App) -> bool {
     current(app).is_some_and(Status::resumable) && app.interaction.pending.is_none()
 }
 
-fn can_control(app: &App, action: &str) -> bool {
+pub(crate) fn verified_grant(app: &App) -> Option<(&str, String)> {
+    let state = &app.interaction;
+    if !app.online || !app.fresh || state.stale || state.pending.is_some() || state.notice.is_some()
+    {
+        return None;
+    }
+    let status = current(app).filter(|s| s.stoppable())?;
+    Some((&status.generation, status.headline()))
+}
+
+pub(crate) fn can_control(app: &App, action: &str) -> bool {
     app.interaction.pending.is_none()
         && current(app).is_some_and(|status| {
             status.steerable() && (action != "pause" || status.phase == Phase::Active)

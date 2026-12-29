@@ -257,7 +257,11 @@ pub fn live_activity(messages: &[ui::Message]) -> Option<String> {
     if !last.streaming {
         return None;
     }
-    match last.parts.last() {
+    match last
+        .parts
+        .iter()
+        .rfind(|part| !matches!(part, ui::MessagePart::Shortened))
+    {
         Some(ui::MessagePart::Reasoning(part)) if part.completed.is_none() => {
             Some("Thinking".into())
         }
@@ -273,15 +277,6 @@ pub(super) fn displayed_phase(state: &ui::State) -> bool {
     )
 }
 
-fn current_pages(state: &ui::State) -> Option<&ui::TranscriptPages> {
-    state.chat.transcript_pages.as_ref().filter(|history| {
-        state.connection.revision() == Some(history.revision)
-            && state.connection.generation == history.generation
-            && state.chat.selected_session.as_deref() == Some(&history.page.session)
-            && matches!(&state.chat.transcript, Read::Ready(transcript) if transcript.revision == history.revision)
-    })
-}
-
 pub(super) fn history_scroll(
     state: &ui::State,
     interaction: &TranscriptUi,
@@ -290,7 +285,7 @@ pub(super) fn history_scroll(
 ) -> Stateful<Div> {
     let scroll = interaction.scroll().clone();
     let keyboard = scroll.clone();
-    let history = current_pages(state);
+    let history = ui::current_pages(state);
     let older = history
         .filter(|history| !history.loading)
         .and_then(|history| {
@@ -350,7 +345,7 @@ pub(super) fn history_scroll(
 }
 
 pub(super) fn history_status(state: &ui::State, palette: ShellPalette) -> Option<AnyElement> {
-    let history = current_pages(state)?;
+    let history = ui::current_pages(state)?;
     let (role, text, ink) = if let Some(error) = &history.error {
         let mut text = crate::view::safe_text(error);
         if history.page.before.is_some() {
@@ -462,89 +457,117 @@ pub(super) fn large_message(
     interaction: &TranscriptUi,
     palette: ShellPalette,
 ) -> Option<AnyElement> {
-    let history = state
-        .chat
-        .transcript_pages
-        .as_ref()
-        .filter(|history| history.page.large.contains(message))?;
-    let read = |offset| Intent::ReadMessagePart {
-        revision: history.revision,
-        session_id: history.page.session.clone(),
-        message: message.to_owned(),
-        offset,
-    };
+    let history = state.chat.transcript_pages.as_ref().filter(|history| {
+        state.chat.selected_session.as_deref() == Some(&history.page.session)
+            && history.page.large.contains(message)
+    })?;
+    let actionable = ui::current_pages(state).is_some_and(|history| history.can_read_part(message));
     let button = |name: &str, label: &str, offset| {
+        let id = format!("message-part-{name}-{message}");
+        if !actionable {
+            return disabled_button(id, label, label.into());
+        }
         history_button(
-            &format!("message-part-{name}-{message}"),
+            &id,
             label,
-            read(offset),
+            Intent::ReadMessagePart {
+                revision: history.revision,
+                session_id: history.page.session.clone(),
+                message: message.to_owned(),
+                offset,
+            },
             submit,
         )
     };
-    let block = div()
+    let mut block = div()
         .id(format!("message-parts-{message}"))
         .scene_probe("message-parts")
+        .role(Role::Group)
+        .aria_label("Large message, shown in parts")
         .flex()
         .flex_col()
         .gap_2()
+        .w_full()
         .min_w_0();
-    let part = history
+    let Some(part) = history
         .reading
         .part
         .as_ref()
         .filter(|part| part.message == message)
-        .map(|part| &part.slice);
-    Some(
-        match part {
-            Some(Read::Ready(slice)) => {
-                let end = slice.next.unwrap_or(slice.total);
-                let (markdown, links) = crate::reasoning_markdown::plain_text_links(&slice.text);
-                let key = format!("part-{}", slice.offset);
-                block
-                    .child(div().text_color(rgb(palette.secondary_ink)).child(format!(
-                        "{} to {} of {}",
-                        crate::view::bytes(slice.offset),
-                        crate::view::bytes(end),
-                        crate::view::bytes(slice.total)
-                    )))
-                    .child(TranscriptText {
-                        id: format!("message-part-text-{message}-{}", slice.offset).into(),
-                        scope: Some(Scoper::new(interaction, message.to_owned()).scope(
-                            &key,
-                            &key,
-                            slice.text.clone(),
-                            None,
-                        )),
-                        text: slice.text.clone().into(),
-                        markdown,
-                        links,
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .when(slice.offset > 0, |row| {
-                                row.child(button(
-                                    "previous",
-                                    "Previous part",
-                                    slice.offset.saturating_sub(ui::SLICE_BYTES),
-                                ))
-                            })
-                            .children(slice.next.map(|next| button("next", "Next part", next))),
-                    )
-            }
-            Some(Read::Loading) => block.child("Reading this part…"),
-            Some(Read::Failed(error)) => block.child(crate::view::safe_text(error)).child(button(
-                "again",
-                "Read it again",
-                0,
-            )),
-            _ => block
+    else {
+        return Some(
+            block
                 .child("This message is shortened because it is very large.")
-                .child(button("first", "Read the whole message in parts", 0)),
+                .child(button("first", "Read the whole message in parts", 0))
+                .into_any_element(),
+        );
+    };
+    if let Some(slice) = &part.slice {
+        let end = slice.next.unwrap_or(slice.total);
+        let key = format!("part-{}-{}", slice.revision, slice.offset);
+        let place = format!(
+            "{} to {} of {}",
+            crate::view::bytes(slice.offset),
+            crate::view::bytes(end),
+            crate::view::bytes(slice.total)
+        );
+        block = block.child(super::says(
+            div().text_color(rgb(palette.secondary_ink)),
+            Role::Status,
+            place,
+        ));
+        if slice.text.is_empty() {
+            block = block.child("This message has no readable text.");
+        } else {
+            let text = SharedString::from(slice.text.clone());
+            block = block.child(TranscriptText {
+                id: format!("message-part-text-{message}-{}", slice.offset).into(),
+                scope: Some(Scoper::new(interaction, message.to_owned()).scope(
+                    &key,
+                    &key,
+                    text.clone(),
+                    None,
+                )),
+                text,
+                markdown: Vec::new(),
+                links: Vec::new(),
+            });
         }
-        .into_any_element(),
-    )
+    }
+    if let Some(error) = &part.error {
+        block = block
+            .child(super::says(
+                div().text_color(rgb(palette.danger_ink)),
+                Role::Alert,
+                crate::view::safe_text(error),
+            ))
+            .child(button("again", "Read it again", part.wanted));
+    } else {
+        if let Some(slice) = &part.slice
+            && (!part.previous.is_empty() || slice.next.is_some())
+        {
+            block = block.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(
+                        part.previous
+                            .last()
+                            .map(|previous| button("previous", "Previous part", *previous)),
+                    )
+                    .children(slice.next.map(|next| button("next", "Next part", next))),
+            );
+        }
+        if part.request.is_some() {
+            block = block.child(super::says(
+                div().text_color(rgb(palette.secondary_ink)),
+                Role::Status,
+                "Reading this part…",
+            ));
+        }
+    }
+    Some(block.into_any_element())
 }
 
 fn attachment_again(repeat: usize, control: AnyElement) -> AnyElement {
@@ -1576,6 +1599,7 @@ pub fn focus_sheet(
             Entry::Prompt(message)
             | Entry::Thought { message, .. }
             | Entry::Failure { message, .. }
+            | Entry::Captured(message)
             | Entry::Reply { message, .. } => message.id == id,
             Entry::Tool { message, tool, .. } => {
                 message.id == id || crate::atelier::attempt_key(&message.id, &tool.item.id) == id
@@ -1880,21 +1904,25 @@ pub fn focus_sheet(
                     }
                 });
                 let reply = format!("focus-reply-{}", message.id);
-                let native = interaction.studio.reply(
-                    super::composition::Reply {
-                        session: &session_key,
-                        message: &message.id,
-                        index: *index,
-                        text,
-                        running: message.streaming,
-                        stale: actionable.is_none()
-                            || state.chat.transcript_refresh_error.is_some(),
-                        palette,
-                        theme,
-                        scoper: scoper.nested(&index.to_string()),
-                    },
-                    &mut workspace,
-                );
+                let native = if message.shortened() {
+                    None
+                } else {
+                    interaction.studio.reply(
+                        super::composition::Reply {
+                            session: &session_key,
+                            message: &message.id,
+                            index: *index,
+                            text,
+                            running: message.streaming,
+                            stale: actionable.is_none()
+                                || state.chat.transcript_refresh_error.is_some(),
+                            palette,
+                            theme,
+                            scoper: scoper.nested(&index.to_string()),
+                        },
+                        &mut workspace,
+                    )
+                };
                 rows.push(
                     row(0.).child(
                         div()
@@ -1920,7 +1948,7 @@ pub fn focus_sheet(
                                     .child(native.unwrap_or_else(|| {
                                         scoped_markdown(
                                             &id,
-                                            text,
+                                            &message.display_text(text),
                                             theme,
                                             "Assistant table",
                                             Some(&scoper.nested(&index.to_string())),

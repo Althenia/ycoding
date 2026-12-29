@@ -1446,14 +1446,9 @@ impl Desktop {
         };
         layout.child(
             reading_region(
-                div()
+                scroll_viewport(div(), "settings-body")
                     .bg(rgb(palette.canvas))
-                    .id("settings-body")
-                    .scene_probe("settings-body")
-                    .flex_1()
-                    .min_h_0()
                     .min_w_0()
-                    .overflow_y_scroll()
                     .track_focus(&self.settings_body_focus),
                 &self.settings_scroll,
                 label,

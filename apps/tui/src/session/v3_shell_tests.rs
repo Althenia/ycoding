@@ -78,11 +78,16 @@ fn t01_f1_and_question_away_from_text_open_keys_pane_and_invoke_actions() {
         app.edit(Key::Function(1, false), size),
         Action::None
     ));
-    assert!(matches!(app.modal, Modal::Keys(_)));
+    assert_eq!(app.visible_destination(), Some("help"));
     let shown = render_text(&app, size);
-    assert!(shown.contains("Shortcuts"), "{shown}");
     assert!(
-        shown.contains("↑↓ move · ↵ select · key invoke · esc close"),
+        shown.contains("Keyboard guide") && shown.contains("Keyboard shortcuts"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Use arrows and Enter to choose an item.")
+            && shown.contains("Esc")
+            && shown.contains("Return"),
         "{shown}"
     );
     assert!(matches!(
@@ -95,7 +100,7 @@ fn t01_f1_and_question_away_from_text_open_keys_pane_and_invoke_actions() {
         app.edit(Key::Function(1, false), size),
         Action::None
     ));
-    assert!(matches!(app.modal, Modal::Keys(_)));
+    assert_eq!(app.visible_destination(), Some("help"));
 
     assert!(matches!(app.edit(Key::Down, size), Action::None));
     assert!(matches!(app.edit(Key::Enter, size), Action::None));
@@ -111,7 +116,7 @@ fn t01_f1_and_question_away_from_text_open_keys_pane_and_invoke_actions() {
     assert_eq!(app.sheets.view, View::Board);
 
     assert!(matches!(app.edit(Key::Char('?'), size), Action::None));
-    assert!(matches!(app.modal, Modal::Keys(_)));
+    assert_eq!(app.visible_destination(), Some("help"));
     let dot_action = app.edit(Key::Char('d'), size);
     assert!(matches!(dot_action, Action::DotThread(_)));
 
@@ -125,6 +130,7 @@ fn t01_f1_and_question_away_from_text_open_keys_pane_and_invoke_actions() {
     app.draft.clear();
 
     app.switch_view(View::Focus);
+    app.edit(Key::Char('i'), size);
     assert!(matches!(app.edit(Key::Char('?'), size), Action::None));
     assert!(matches!(app.modal, Modal::None));
     assert_eq!(app.draft.text(), "?");
@@ -152,7 +158,7 @@ fn t01_f1_and_question_away_from_text_open_keys_pane_and_invoke_actions() {
     app.modal = Modal::None;
     app.switch_view(View::Timeline);
     assert!(matches!(app.edit(Key::Char('?'), size), Action::None));
-    assert!(matches!(app.modal, Modal::Keys(_)));
+    assert_eq!(app.visible_destination(), Some("help"));
     app.modal = Modal::None;
     app.sheets.composing = true;
     assert!(matches!(app.edit(Key::Char('?'), size), Action::None));
@@ -194,7 +200,16 @@ fn t01_keys_pane_invokes_commands_and_graphics_toggle() {
         Action::None
     ));
     assert!(matches!(app.edit(Key::Char('/'), size), Action::None));
+    assert!(app.finder_open());
+    assert!(render_text(&app, size).contains("ALL SCREENS"));
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert_eq!(app.visible_destination(), Some("help"));
+    assert!(matches!(app.edit(Key::Ctrl('x'), size), Action::None));
+    assert!(matches!(app.edit(Key::Char('/'), size), Action::None));
     assert!(matches!(app.modal, Modal::Commands(_)));
+    assert!(render_text(&app, size).contains("Commands"));
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert_eq!(app.visible_destination(), Some("help"));
 
     app.modal = Modal::None;
     assert!(matches!(app.run(Command::Commands), Action::None));
@@ -586,6 +601,36 @@ fn saved_neon_session_app() -> App {
         }
     });
     app
+}
+
+#[test]
+fn restored_session_status_fits_beside_the_index_without_losing_safety_or_telemetry() {
+    let mut app = saved_neon_session_app();
+    app.diagnostics = Some(json!({
+        "model":{"providerID":"antigravity", "id":"gemini-4-neon", "variant":"low"},
+        "context":{"total":42000,"limit":1048576}
+    }));
+    for size in [(140, 40), (168, 48)] {
+        let rows = crate::testing::grid(&view::frame(&app, size)).rows();
+        let status = &rows[size.1 - 3];
+        for item in ["Gemini 4 Neon", "Approval: Auto", "Sandboxed", "defer off"] {
+            assert!(status.contains(item), "missing {item}: {status}");
+        }
+        assert!(rows[0].contains("● ready"), "{}", rows[0]);
+        assert!(
+            rows[0].contains("Last reported") && rows[0].contains("42,000"),
+            "{}",
+            rows[0]
+        );
+    }
+    for model in [
+        json!({"providerID":"antigravity", "id":"gemini-4-neon"}),
+        json!({"providerID":"antigravity", "id":"other", "variant":"low"}),
+    ] {
+        app.diagnostics.as_mut().unwrap()["model"] = model;
+        let rows = crate::testing::grid(&view::frame(&app, (140, 40))).rows();
+        assert!(!rows[0].contains("Last reported") && !rows[0].contains("42,000"));
+    }
 }
 
 #[test]

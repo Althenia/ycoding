@@ -653,6 +653,16 @@ pub(crate) fn settle(app: &mut App, skills: Vec<Value>, scopes: Vec<(String, Str
     apply(app, outcome);
 }
 
+pub(crate) fn visible(app: &App) -> Option<&'static str> {
+    app.skills.dialog.as_ref().map(|dialog| {
+        if dialog.detail.is_some() {
+            "skill"
+        } else {
+            "sessionSkills"
+        }
+    })
+}
+
 pub(crate) fn dialog_open(app: &App) -> bool {
     app.skills.dialog.is_some()
 }
@@ -717,7 +727,7 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
         return panel.paged(size);
     }
     let viewport = dialog::viewport(Layout::Page, size, &view);
-    let pane = dialog::pane(width);
+    let pane = dialog::pane(size);
     let list = pane.unwrap_or(width);
     let rows = layout(&view, &options);
     for offset in 0..viewport {
@@ -973,16 +983,18 @@ fn option_row(
     let title = dialog::truncate(&option.title, 61);
     let right = width.saturating_sub(1 + INSET_RIGHT);
     let footer_at = right.saturating_sub(terminal::cell_width(footer));
-    let mut cells: Vec<(usize, String, ContentStyle)> = vec![
-        (3, glyph.into(), style(glyph_fg, bg, false)),
-        (6, title.clone(), style(title_fg, bg, selected)),
-    ];
+    let mut cells = Vec::new();
+    if selected {
+        cells.push((1, "▌".into(), style(dialog::FOCUSED, bg, false)));
+    }
+    cells.push((3, glyph.into(), style(glyph_fg, bg, false)));
+    cells.push((6, title.clone(), style(title_fg, bg, selected)));
     if let Some(description) = &option.description {
         let start = 6 + terminal::cell_width(&title);
         cells.push((
             start,
             terminal::trim_cells(&format!(" {description}"), footer_at.saturating_sub(start)),
-            style(SUBDUED, bg, selected),
+            style(SUBDUED, bg, false),
         ));
     }
     cells.push((footer_at, footer.into(), style(footer_fg, bg, false)));

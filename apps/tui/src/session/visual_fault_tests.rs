@@ -109,7 +109,7 @@ fn an_ended_command_page_shows_project_and_machine_and_removes_on_a_second_x() {
 #[test]
 fn context_breakdown_paints_the_whole_terminal_width() {
     let mut app = app();
-    app.modal = Modal::Context(crate::context_page::Page::default());
+    app.modal = Modal::Context(Box::default());
     for size in [(60, 30), (80, 24), (140, 42)] {
         let frame = view::frame(&app, size);
         assert_eq!(frame.width, size.0);
@@ -187,7 +187,7 @@ fn a_pending_request_keeps_the_age_its_event_was_sent_with() {
 #[test]
 fn context_breakdown_stands_beside_the_conversation_when_wide_and_alone_when_narrow() {
     let mut app = app();
-    app.modal = Modal::Context(crate::context_page::Page::default());
+    app.modal = Modal::Context(Box::default());
     let column = |size: (usize, usize)| {
         screen(&app, size)
             .lines()

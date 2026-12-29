@@ -551,6 +551,14 @@ impl Voice {
         }
     }
 
+    pub(crate) fn current_status(&self) -> (&'static str, Option<&str>, u64) {
+        (
+            self.status().0,
+            self.error.as_deref().or(self.audition.error.as_deref()),
+            self.generation,
+        )
+    }
+
     fn status(&self) -> (&'static str, Color) {
         match (self.phase, self.pending_mute) {
             (Phase::Stopped, _) if self.error.is_some() => ("Failed", ERROR),

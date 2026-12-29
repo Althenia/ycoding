@@ -1420,7 +1420,12 @@ mod tests {
         }
         press(
             &mut app,
-            &[&[Key::Ctrl('p')][..], &typed("MCP servers"), &[Key::Enter]].concat(),
+            &[
+                &[Key::Ctrl('x'), Key::Char('/')][..],
+                &typed("MCP servers"),
+                &[Key::Enter],
+            ]
+            .concat(),
             SIZE,
         );
         app

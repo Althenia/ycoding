@@ -73,6 +73,7 @@ pub(crate) fn color(color: crate::style::Color) -> Color {
     match color {
         Source::Reset => Color::Reset,
         Source::DarkGrey => Color::DarkGrey,
+        Source::Accent | Source::Sun | Source::OnAccent => self::color(color.dark()),
         Source::Rgb { r, g, b } => Color::Rgb { r, g, b },
         Source::AnsiValue(value) => Color::AnsiValue(value),
     }

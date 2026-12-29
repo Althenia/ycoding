@@ -1258,9 +1258,11 @@ case "$target" in
   *) fail "Unsupported platform: $target" ;;
 esac
 
-if [ "$version" = "$mac_alpha" ] && [ "$target" != darwin-arm64 ]; then
-  fail "YCoding $version is available only for Apple Silicon."
-fi
+case "$version" in
+  "$mac_alpha" | 0.5.0-alpha.2)
+    [ "$target" = darwin-arm64 ] || fail "YCoding $version is available only for Apple Silicon."
+    ;;
+esac
 
 if [ "$target" = linux-x64 ]; then
   glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null) || glibc=

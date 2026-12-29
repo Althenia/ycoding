@@ -13,7 +13,7 @@ use serde_json::Value;
 pub(crate) struct State {
     failed: bool,
     owner: Option<Owner>,
-    focus: Option<(String, char)>,
+    focus: Option<(Owner, char, Option<u64>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,11 +45,7 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
             } else {
                 's'
             };
-            app.browse.focus = Some((owner.project, view));
-            let mut projects =
-                crate::projects::Projects::new(app.id.clone(), crate::session::epoch_millis());
-            projects.home_key = app.keymap.label("projects.home", false);
-            app.modal = Modal::Projects(Box::new(projects));
+            project_view(app, owner, view, None);
             Next::Projects
         }
         _ => Next::None,
@@ -129,13 +125,14 @@ pub(crate) fn align(app: &mut App, id: String, line: usize) {
 }
 
 fn copy_last(app: &mut App) -> Next {
-    let revert = field(&app.transcript.info["revert"], "messageID").map(str::to_owned);
-    let Some(message) = app.transcript.newest().iter().rev().find(|message| {
+    let Some(message) = app.transcript.before_staged().iter().rev().find(|message| {
         message["type"] == "assistant"
-            && revert
-                .as_deref()
-                .is_none_or(|revert| field(message, "id").is_some_and(|id| id < revert))
+            && field(message, "sessionID").is_none_or(|id| Some(id) == app.id.as_deref())
     }) else {
+        if app.transcript.older_than_newest() {
+            crate::actions::request_history(app, Command::CopyLast);
+            return Next::Older;
+        }
         toast(
             app,
             Variant::Error,
@@ -203,23 +200,50 @@ pub(crate) fn settle_owner(app: &mut App, owner: Option<Owner>) {
     app.browse.owner = owner;
 }
 
+pub(crate) fn project_view(app: &mut App, owner: Owner, view: char, revision: Option<u64>) {
+    app.browse.focus = Some((owner, view, revision));
+    let mut projects =
+        crate::projects::Projects::new(app.id.clone(), crate::session::epoch_millis());
+    projects.home_key = app.keymap.label("projects.home", false);
+    app.modal = Modal::Projects(Box::new(projects));
+}
+
 pub(crate) fn focus(app: &mut App) {
-    let Some((project, view)) = app.browse.focus.clone() else {
+    let Some((owner, view, revision)) = app.browse.focus.take() else {
         return;
     };
     let Modal::Projects(state) = &mut app.modal else {
-        app.browse.focus = None;
         return;
     };
-    let Some(items) = state.items.as_ref() else {
+    if app.id.as_ref() != Some(&owner.session)
+        || state.current.as_ref() != Some(&owner.session)
+        || state.error.is_some()
+        || state.busy.is_some()
+        || state.confirm.is_some()
+        || state.form.editing.is_some()
+    {
+        return;
+    }
+    let Some(items) = &state.items else {
+        app.browse.focus = Some((owner, view, revision));
         return;
     };
-    app.browse.focus = None;
-    let Some(index) = items.iter().position(|item| item.id == project) else {
+    state.view = crate::project_views::View::List;
+    state.pane = None;
+    let Some(index) = items.iter().position(|item| {
+        item.id == owner.project
+            && item.role(&owner.session).is_some()
+            && revision.is_none_or(|version| version == item.revision)
+    }) else {
+        state.failure = Some("The Project changed. Select it again.".into());
         return;
     };
     state.select_index(index);
-    state.key(&Key::Char(view));
+    if view == 'h' {
+        state.open_home();
+    } else {
+        state.key(&Key::Char(view));
+    }
 }
 
 #[cfg(test)]
@@ -265,12 +289,14 @@ pub(crate) fn sample() -> App {
             "inherited": {}, "deferred": false, "guardrailsEnabled": true},
     });
     app.transcript.still = true;
+    app.transcript.zone = Some(0);
     app
 }
 
 #[cfg(test)]
 pub(crate) fn palette(app: &mut App, title: &str, size: (usize, usize)) {
-    app.press(Key::Ctrl('p'), size);
+    app.press(Key::Ctrl('x'), size);
+    app.press(Key::Char('/'), size);
     for letter in title.chars() {
         app.press(Key::Char(letter), size);
     }
@@ -417,12 +443,21 @@ mod tests {
             },
             size,
         );
+        assert!(app.transcript.anchor.is_none());
+        app.press(
+            Key::Wheel {
+                up: true,
+                row: 10,
+                col: 2,
+            },
+            size,
+        );
         let up = app.transcript.anchor.clone().unwrap();
         app.press(
             Key::Wheel {
                 up: true,
                 row: 10,
-                col: 0,
+                col: 2,
             },
             size,
         );
@@ -432,7 +467,7 @@ mod tests {
                 Key::Wheel {
                     up: false,
                     row: 10,
-                    col: 0,
+                    col: 2,
                 },
                 size,
             );

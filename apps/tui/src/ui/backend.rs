@@ -1242,9 +1242,9 @@ mod tests {
         let (mut core, written) = core();
         core.images = Some(images.clone());
         let frame = crate::view::frame(&app, (110, 24));
-        let row = |canvas: &Canvas| crate::testing::Grid::from_canvas(canvas).rows().remove(0);
+        let row = |canvas: &Canvas| crate::testing::Grid::from_canvas(canvas).rows().remove(1);
         let fallback = row(&render_with(&frame, &images));
-        assert!(fallback.starts_with(" YCoding"), "{fallback}");
+        assert!(fallback.starts_with("  ▚▞ / New session"), "{fallback}");
         assert!(queue.is_empty());
         core.set_graphics(Capability::Kitty);
         assert_eq!(row(&render_with(&frame, &images)), fallback);
@@ -1264,12 +1264,33 @@ mod tests {
         let shown = row(&render_with(&frame, &images));
         assert_eq!(shown.matches(PLACEHOLDER).count(), 2, "{shown}");
         let tall = crate::view::frame(&app, (160, 48));
-        let rows = crate::testing::Grid::from_canvas(&render_with(&tall, &images)).rows();
-        assert_eq!(rows[1].matches(PLACEHOLDER).count(), 2);
-        assert_eq!(rows.join("").matches(PLACEHOLDER).count(), 2);
         assert_eq!(
-            shown.split_once("Coding").unwrap().1,
-            fallback.split_once("Coding").unwrap().1
+            shown.split_once(" / ").unwrap().1,
+            fallback.split_once(" / ").unwrap().1
+        );
+        let wide_text = crate::testing::grid(&tall).rows();
+        assert!(wide_text[1].starts_with("  ▀█ █▀  YCoding"));
+        for _ in 0..5 {
+            let canvas = render_with(&tall, &images);
+            while let Ok(job) = queue.try_recv() {
+                images.complete(job);
+            }
+            core.begin();
+            core.write_canvas(&canvas);
+            core.finish().unwrap();
+        }
+        let rows = crate::testing::Grid::from_canvas(&render_with(&tall, &images)).rows();
+        for text in &rows[..3] {
+            assert_eq!(text.matches(PLACEHOLDER).count(), 5, "{text}");
+        }
+        assert_eq!(rows.join("").matches(PLACEHOLDER).count(), 15);
+        assert_eq!(
+            rows[1].split_once("YCoding").unwrap().1,
+            wide_text[1].split_once("YCoding").unwrap().1
+        );
+        assert_eq!(
+            crate::terminal::cell_width(rows[1].split_once("YCoding").unwrap().0),
+            9
         );
         assert_eq!(
             commands
@@ -1280,6 +1301,10 @@ mod tests {
         );
         core.set_graphics(Capability::None);
         assert_eq!(row(&render_with(&frame, &images)), fallback);
+        assert_eq!(
+            crate::testing::Grid::from_canvas(&render_with(&tall, &images)).rows(),
+            wide_text
+        );
         let (mono, jobs, _) = Images::new(Passthrough::None, true);
         mono.set_capability(crate::graphics::store::Capability::Kitty { animation: false });
         assert_eq!(row(&render_with(&frame, &mono)), fallback);

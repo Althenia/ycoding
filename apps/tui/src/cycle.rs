@@ -557,9 +557,9 @@ mod tests {
     fn model_cycle_follows_recent_models_and_keys() {
         let size = (110, 50);
         let mut app = app(true);
-        app.press(Key::Function(2, false), size);
+        app.press(Key::Function(11, false), size);
         assert_eq!(chosen(&app), json!({"providerID": "test", "id": "b"}));
-        app.press(Key::Function(2, false), size);
+        app.press(Key::Function(11, false), size);
         assert_eq!(
             app.actions.toast.as_ref().unwrap().message,
             "Model gone/x is not valid"
@@ -574,8 +574,29 @@ mod tests {
         );
         let mut stranger = self::app(true);
         stranger.transcript.info["model"] = json!({"providerID": "elsewhere", "id": "z"});
-        stranger.press(Key::Function(2, false), (110, 50));
+        stranger.press(Key::Function(11, false), size);
         assert!(stranger.preferred_models.is_empty());
+    }
+
+    #[test]
+    fn f2_opens_all_screens_unless_rebound_to_cycle_recent_models() {
+        let size = (110, 50);
+        let mut app = app(true);
+        app.press(Key::Function(2, false), size);
+        assert!(app.finder_open());
+        app.press(Key::Function(11, false), size);
+        assert!(app.preferred_models.is_empty());
+        app.press(Key::Escape, size);
+        assert!(!app.finder_open());
+
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"keybinds": {"model_cycle_recent": "f2"}}),
+        ));
+        app.press(Key::Function(11, false), size);
+        assert!(app.preferred_models.is_empty());
+        app.press(Key::Function(2, false), size);
+        assert!(!app.finder_open());
+        assert_eq!(chosen(&app), json!({"providerID": "test", "id": "b"}));
     }
 
     #[test]
@@ -591,7 +612,8 @@ mod tests {
         assert_eq!(chosen(&app)["variant"], "high");
         app.press(Key::Ctrl('t'), size);
         assert_eq!(chosen(&app)["variant"], "low");
-        app.press(Key::Function(2, false), size);
+        app.press(Key::Function(11, false), size);
+        assert_eq!(chosen(&app), json!({"providerID": "test", "id": "b"}));
         app.press(Key::Function(2, true), size);
         assert_eq!(
             chosen(&app),

@@ -2,17 +2,10 @@ use super::{Act, Block, item};
 use crate::palette::Command;
 use crate::session::{App, Modal};
 
-pub(super) fn attach() -> Vec<Block> {
-    vec![
-        item("Attach a file", "", Act::Mention),
-        item("Artifacts", "", Act::Run(Command::Files)),
-        item("Projects", "", Act::Run(Command::Projects)),
-    ]
-}
-
 pub(crate) fn current_tool(app: &App) -> Option<Command> {
     Some(match &app.modal {
         Modal::Sessions(_) => Command::Sessions,
+        Modal::Tool(page) if page.kind.destination() == "settings" => Command::Settings,
         Modal::Projects(_) => Command::Projects,
         Modal::Operations(_) => Command::Running,
         Modal::Changes { .. } => Command::Changes,

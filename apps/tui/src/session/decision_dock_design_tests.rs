@@ -34,6 +34,34 @@ fn rows(buffer: &Buffer) -> Vec<String> {
     buffer.rows()
 }
 
+fn column(line: &str, text: &str) -> usize {
+    let at = line
+        .find(text)
+        .unwrap_or_else(|| panic!("missing {text:?} in {line:?}"));
+    terminal::cell_width(&line[..at])
+}
+
+fn region(buffer: &Buffer, (x, y, w, h): (usize, usize, usize, usize)) -> Vec<String> {
+    assert!(x + w <= buffer.width && y + h <= buffer.height);
+    (y..y + h)
+        .map(|row| {
+            let mut text = String::new();
+            let mut col = x;
+            while col < x + w {
+                let glyph = buffer.row(row)[col].symbol();
+                text.push_str(glyph);
+                col += terminal::cell_width(glyph).max(1);
+            }
+            assert_eq!(col, x + w, "crop bisects a wide glyph on row {row}");
+            text
+        })
+        .collect()
+}
+
+fn dock_rows(buffer: &Buffer, panel: &crate::dialog::Panel) -> Vec<String> {
+    region(buffer, (panel.x, panel.y, panel.width, panel.lines.len()))
+}
+
 fn session() -> App {
     let mut app = App::new(
         Location {
@@ -125,18 +153,19 @@ fn decision_buttons_pack_and_focus_independently() {
         let pair = format!("{}   {}", labels[0], labels[1]);
         let y = find(&pending, &pair);
         assert!(!pending[y].contains('▸'));
-        let column = |screen: &[String], text: &str| {
-            let at = screen[y]
-                .find(text)
-                .unwrap_or_else(|| panic!("{text} is not on row {y}:\n{}", screen.join("\n")));
-            screen[y][..at].chars().count()
-        };
-        let x = column(&pending, labels[0]);
-        let next = column(&pending, labels[1]);
-        assert_eq!(next, x + labels[0].chars().count() + 3);
-        assert_eq!(x, crate::dock::INSET);
+        let x = column(&pending[y], labels[0]);
+        let next = column(&pending[y], labels[1]);
+        assert_eq!(next, x + terminal::cell_width(labels[0]) + 3);
+        assert_eq!(x, 2 + crate::dock::INSET);
         let selected = |app: &App| app.decision_draft.as_ref().unwrap().selected;
         let panel_bg = draw(&app, size)[(x as u16, y as u16)].bg;
+        for col in [x - 1, next - 3, next - 2, next - 1] {
+            assert!(matches!(
+                app.edit(Key::Click { row: y, col }, size),
+                Action::None
+            ));
+            assert_eq!(selected(&app), None, "blank cell {col} selected a reply");
+        }
         app.edit(Key::Tab, size);
         assert_eq!(selected(&app), Some(0));
         let focused = draw(&app, size);
@@ -158,21 +187,17 @@ fn decision_buttons_pack_and_focus_independently() {
                 "actions are never filled"
             );
         }
-        assert!(matches!(
-            app.edit(
-                Key::Click {
-                    row: y,
-                    col: next - 2
-                },
-                size
-            ),
-            Action::None
-        ));
-        assert_eq!(
-            selected(&app),
-            Some(0),
-            "the spacing between labels is not a target"
-        );
+        for col in next - 3..next {
+            assert!(matches!(
+                app.edit(Key::Click { row: y, col }, size),
+                Action::None
+            ));
+            assert_eq!(
+                selected(&app),
+                Some(0),
+                "the spacing between labels is not a target"
+            );
+        }
         assert!(matches!(
             app.edit(Key::Click { row: y, col: next }, size),
             Action::None
@@ -195,6 +220,17 @@ fn narrow_decisions_preserve_wrapped_details_and_action_scope() {
         json!({"id":"per_narrow","action":"read","resources":["scope/first","scope/last"],"save":["scope/*"]}),
         size,
     );
+    let rendered = rows(&draw(&app, size));
+    let row = rendered
+        .iter()
+        .position(|line| line.trim() == "Session")
+        .unwrap();
+    let end = column(&rendered[row], "Session") + "Session".len();
+    assert!(matches!(
+        app.edit(Key::Click { row, col: end }, size),
+        Action::None
+    ));
+    assert!(app.decision_draft.as_ref().unwrap().selected.is_none());
     for _ in 0..3 {
         assert!(matches!(app.edit(Key::Tab, size), Action::None));
     }
@@ -246,9 +282,7 @@ fn live_permission_dock_separates_context_actions_and_shortcuts() {
             rows.join("\n")
         );
     }
-    let deny_x = rows[deny_y][..rows[deny_y].find("Deny").unwrap()]
-        .chars()
-        .count();
+    let deny_x = column(&rows[deny_y], "Deny");
     let deny = &buffer[(deny_x as u16, deny_y as u16)];
     assert_eq!(deny.fg, crate::testing::rgb(crate::chrome::ERROR));
     assert!(deny.bold);
@@ -270,11 +304,11 @@ fn compact_question_keeps_explicit_confirmation_visible() {
         );
         let rendered = rows(&frame).join("\n");
         let reply = find(&rows(&frame), "Reply");
-        let x = rows(&frame)[reply].find("Reply").unwrap();
+        let x = column(&rows(&frame)[reply], "Reply");
         assert_eq!(
             frame[(x as u16, reply as u16)].fg,
-            crate::testing::rgb(crate::dialog::INFO),
-            "the focused action is bold cobalt text: {rendered}"
+            crate::testing::rgb(crate::chrome::ACTIVE),
+            "the focused action uses active ink: {rendered}"
         );
         assert_eq!(
             frame[(x as u16, reply as u16)].bg,
@@ -321,9 +355,16 @@ fn open_question_and_free_form_render_plain_text_fields() {
             panel.lines[row].text.trim().trim_matches('│').trim(),
             "plain answer"
         );
+        assert_eq!(panel.x, 2);
+        let x = panel.x + crate::dock::INSET;
+        let y = panel.y + row;
+        let caret = x + terminal::cell_width("plain answer");
+        assert_eq!(panel.cursor, Some((caret, y)));
+        let frame = view::frame(&app, size);
+        assert_eq!(frame.cursor, Some((caret as u16, y as u16)));
         assert_eq!(
-            panel.cursor,
-            Some((crate::dock::INSET + "plain answer".len(), panel.y + row))
+            column(&rows(&crate::testing::grid(&frame))[y], "plain answer"),
+            x
         );
     }
 }
@@ -341,18 +382,14 @@ fn selected_reply_uses_readable_ink_in_the_default_light_theme() {
         .enumerate()
         .find_map(|(y, row)| {
             row.find("Reply   Reject")
-                .map(|x| (y as u16, row[..x].chars().count() as u16))
+                .map(|x| (y as u16, terminal::cell_width(&row[..x]) as u16))
         })
         .unwrap();
     assert!(frame[(x, y)].bold);
     assert_eq!(
         frame[(x, y)].fg,
-        Color::Rgb {
-            r: 0,
-            g: 74,
-            b: 198
-        },
-        "the selected reply reads in the light theme's cobalt"
+        Color::Rgb { r: 6, g: 97, b: 74 },
+        "the selected reply uses the light theme's active ink"
     );
     assert_eq!(
         frame[(x, y)].bg,
@@ -411,11 +448,7 @@ fn long_question_reads_in_sections_with_its_options_visible() {
     for size in [(160, 48), (80, 24)] {
         let app = open(decision::Kind::Form, long_form(), size);
         let panel = crate::review_dialog::layout(&app, size).dialog.panel;
-        let rendered = rows(&draw(&app, size));
-        let dock: Vec<String> = rendered[panel.y..panel.y + panel.lines.len()]
-            .iter()
-            .map(|row| row.chars().take(panel.width).collect())
-            .collect();
+        let dock = dock_rows(&draw(&app, size), &panel);
         let dock = &dock[..];
         let text = dock.join("\n");
         let description = find(dock, "The bug folder belongs");
@@ -627,6 +660,9 @@ fn clicking_a_choice_row_selects_it_without_confirming() {
         "a chosen option is marked, not filled"
     );
     assert_eq!(buffer[((col - 2) as u16, row as u16)].symbol(), "●");
+    let edge = &buffer[((col - 4) as u16, row as u16)];
+    assert_eq!(edge.symbol(), "▌");
+    assert_eq!(edge.fg, crate::testing::rgb(crate::chrome::ACTIVE));
     assert!(app.decision_draft.as_ref().unwrap().selected.is_none());
     assert!(matches!(app.edit(Key::Enter, size), Action::None));
     app.edit(Key::Tab, size);
@@ -654,14 +690,11 @@ fn moving_between_choices_keeps_the_description_position() {
     let after = draw(&app, size);
     let after_rows = rows(&after);
     let second_y = find(&after_rows, "Use file sizes only");
-    let second_x = after_rows[second_y]
-        [..after_rows[second_y].find("Use file sizes only").unwrap()]
-        .chars()
-        .count();
+    let second_x = column(&after_rows[second_y], "Use file sizes only");
     assert!(after[(second_x as u16, second_y as u16)].bold);
     assert!(
         after_rows[second_y].trim_start().starts_with('▌'),
-        "the focused choice carries the cobalt bar: {}",
+        "the focused choice carries the active bar: {}",
         after_rows[second_y]
     );
     assert!(!after_rows.join("\n").contains("▸ [ ]"));
@@ -678,10 +711,7 @@ fn decision_panel_stays_within_thirteen_rows_with_buttons_below_choices() {
             "{size:?} {} rows",
             panel.lines.len()
         );
-        let dock: Vec<String> = rows(&draw(&app, size))[panel.y..panel.y + panel.lines.len()]
-            .iter()
-            .map(|row| row.chars().take(panel.width).collect())
-            .collect();
+        let dock = dock_rows(&draw(&app, size), &panel);
         let input = find(&dock, "Type answer…");
         let reply = find(&dock, "Reply   Reject question");
         assert!(reply > input, "{}", dock.join("\n"));
@@ -792,9 +822,11 @@ fn short_guardrail_uses_compact_height_aligned_layout_and_deduplicates_shell_det
 
     let reason_y = panel.y + find(dock, "Deletes a direct child of the home directory");
     let command_y = panel.y + find(dock, "rm -rf ~/build-cache && echo done");
-    let reason_label_x = rendered[reason_y].find("Reason").unwrap();
-    let reason_val_x = rendered[reason_y].find("Deletes a direct child").unwrap();
-    let command_val_x = rendered[command_y].find("rm -rf ~/build-cache").unwrap();
+    let reason_label_x = column(&rendered[reason_y], "Reason");
+    let reason_val_x = column(&rendered[reason_y], "Deletes a direct child");
+    let command_val_x = column(&rendered[command_y], "rm -rf ~/build-cache");
+    assert_eq!(reason_label_x, panel.x + crate::dock::INSET);
+    assert_eq!(reason_val_x, reason_label_x + 11);
     assert_eq!(
         reason_val_x, command_val_x,
         "2-column detail values should align vertically:\n{text}"
@@ -913,13 +945,13 @@ fn recovery_editor_uses_warning_uncertainty_and_subdued_tools() {
     let buffer = draw(&app, size);
     let rendered = rows(&buffer);
     let uncertain_y = find(&rendered, "could not confirm");
-    let uncertain_x = rendered[uncertain_y].find("The backend").unwrap();
+    let uncertain_x = column(&rendered[uncertain_y], "The backend");
     assert_eq!(
         buffer[(uncertain_x as u16, uncertain_y as u16)].fg,
         crate::testing::rgb(crate::chrome::WARNING)
     );
     let tool_y = find(&rendered, "shell");
-    let tool_x = rendered[tool_y].find("shell").unwrap();
+    let tool_x = column(&rendered[tool_y], "shell");
     assert_eq!(
         buffer[(tool_x as u16, tool_y as u16)].fg,
         crate::testing::rgb(crate::dialog::SUBDUED)
@@ -1026,17 +1058,7 @@ fn uncertain_recovery_decision_returns_only_after_a_fresh_read_confirms_it_is_op
 fn decision_block_visual_matrix_captures_standard_narrow_and_restored_states() {
     let capture = |app: &App, size: (usize, usize)| -> String {
         let panel = crate::review_dialog::layout(app, size).dialog.panel;
-        let full = rows(&draw(app, size));
-        full[panel.y..panel.y + panel.lines.len()]
-            .iter()
-            .map(|row| {
-                row.chars()
-                    .skip(panel.x)
-                    .take(panel.width)
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        dock_rows(&draw(app, size), &panel).join("\n")
     };
 
     let mut guard = open(
@@ -1063,10 +1085,10 @@ fn decision_block_visual_matrix_captures_standard_narrow_and_restored_states() {
         focused.contains("[n] Deny   [y] Allow once   [a] Allow for this Session   Show again")
     );
     let allow_y = find(&rows(&focused_buf), "[n] Deny   [y] Allow once");
-    let allow_x = rows(&focused_buf)[allow_y].find("Allow once").unwrap();
+    let allow_x = column(&rows(&focused_buf)[allow_y], "Allow once");
     assert_eq!(
         focused_buf[(allow_x as u16, allow_y as u16)].fg,
-        crate::testing::rgb(crate::dialog::INFO)
+        crate::testing::rgb(crate::chrome::ACTIVE)
     );
     assert_eq!(
         focused_buf[(allow_x as u16, allow_y as u16)].bg,
@@ -1161,7 +1183,7 @@ fn decision_block_parity_hints_placeholders_and_monochrome() {
     let mono_buf = &crate::testing::monochrome(&view::frame(&guard, size));
     let mono_rows = rows(mono_buf);
     let deny_y = find(&mono_rows, "[n] Deny   [y] Allow once");
-    let deny_x = mono_rows[deny_y].find("Deny").unwrap();
+    let deny_x = column(&mono_rows[deny_y], "Deny");
     assert!(
         mono_buf[(deny_x as u16, deny_y as u16)].bold,
         "focused button must stay bold in monochrome mode"
@@ -1266,9 +1288,11 @@ fn decision_gallery_capture() {
             let mut spans: Vec<Value> = Vec::new();
             let mut cur_text = String::new();
             let mut cur_style: Option<(String, String, bool)> = None;
-            for x in cx..(cx + cw).min(buffer.width) {
+            let mut x = cx;
+            while x < cx + cw {
                 let cell = &buffer[(x as u16, y as u16)];
                 let sym = cell.symbol();
+                x += terminal::cell_width(sym).max(1);
                 let fg = if monochrome {
                     "#E0E2ED".to_owned()
                 } else {
@@ -1299,7 +1323,7 @@ fn decision_gallery_capture() {
         }
         let rel_cursor = cursor.and_then(|(x, y)| {
             let (x, y) = (usize::from(x), usize::from(y));
-            (x >= cx && x < cx + cw && y >= cy && y < cy + ch).then_some(json!([x - cx, y - cy]))
+            (x >= cx && x < cx + cw && y >= cy && y < cy + ch).then(|| json!([x - cx, y - cy]))
         });
         json!({"w": cw, "h": ch, "lines": lines, "cursor": rel_cursor})
     }
@@ -1320,13 +1344,7 @@ fn decision_gallery_capture() {
                       must_contain: &[&str]| {
         let (buf, cursor) = render_buf(app, size, monochrome);
         let crop = crop.unwrap_or((0, 0, size.0, size.1));
-        let visible = rows(&buf)
-            .into_iter()
-            .skip(crop.1)
-            .take(crop.3)
-            .map(|line| line.chars().skip(crop.0).take(crop.2).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let visible = region(&buf, crop).join("\n");
         for needle in must_contain {
             assert!(
                 visible.contains(needle),
@@ -1357,13 +1375,9 @@ fn decision_gallery_capture() {
     };
     let composer_crop = |app: &App, size: (usize, usize), heading: &str| {
         let (buf, _) = render_buf(app, size, false);
-        let top = rows(&buf)
-            .iter()
-            .position(|line| line.contains(heading))
-            .unwrap_or(4)
-            .saturating_sub(1);
-        let bottom = size.1.saturating_sub(3).max(top + 1);
-        (0, top, 88, bottom - top)
+        let pane = crate::atelier::page_geometry(size);
+        let top = find(&region(&buf, pane), heading).saturating_sub(1);
+        (pane.0, pane.1 + top, pane.2, pane.3 - top)
     };
 
     let mut a1 = open(
@@ -1412,7 +1426,7 @@ fn decision_gallery_capture() {
         "review_dialog.rs, decision.rs",
         "decision_dock_design_tests",
         "primary, on-primary, surface-overlay, warning",
-        "Explicit Tab focus highlights Allow once in primary fill; Enter confirms.",
+        "Tab puts Allow once in bold active ink on the sheet. Enter confirms.",
         &a1,
         (120, 36),
         Some(c),
@@ -1509,7 +1523,7 @@ fn decision_gallery_capture() {
         "review_dialog.rs, view.rs",
         "decision_block_visual_matrix_captures_standard_narrow_and_restored_states",
         "warning, destructive, on-destructive",
-        "7-row short dock cap, short LIVE badge, reflowed buttons, Enter confirm visible.",
+        "The clipped header continues in the body. The rule, selected action and Enter confirm stay visible.",
         &a1_narrow,
         (38, 14),
         Some(c),
@@ -1620,7 +1634,7 @@ fn decision_gallery_capture() {
         "review_dialog.rs, decision.rs",
         "live_permission_dock_separates_context_actions_and_shortcuts",
         "warning, destructive, on-destructive, border",
-        "Compact dock, destructive ERROR fill on focused Deny, Always scope visible.",
+        "Deny uses bold destructive ink on the sheet. The Always scope stays visible.",
         &a3,
         (120, 36),
         Some(c),
@@ -1685,7 +1699,7 @@ fn decision_gallery_capture() {
         "review_dialog.rs, view.rs",
         "narrow_decisions_preserve_wrapped_details_and_action_scope",
         "primary, on-primary, surface-offset",
-        "1ch narrow gutters, button label wraps cleanly across two bracketed rows.",
+        "One-cell gutters leave room for both lines of the selected permission label.",
         &a3_narrow,
         (24, 16),
         Some(c),
@@ -1754,7 +1768,7 @@ fn decision_gallery_capture() {
         "review_dialog.rs, theme.rs",
         "selected_reply_uses_readable_ink_in_the_default_light_theme",
         "theme::apply_light, readable_ink (T1)",
-        "Primary focused Reply button resolves high-contrast black ink on light primary fill.",
+        "The selected Reply label uses bold active ink on the white sheet.",
         &a4_light,
         (100, 28),
         Some(c),
@@ -2077,6 +2091,7 @@ fn decision_gallery_capture() {
 
     let mut b3 = session();
     b3.draft.replace("Verify parity across native dialogs");
+    let c = composer_crop(&b3, (120, 36), "Verify parity across native dialogs");
     record(
         "B3.1",
         "B",
@@ -2088,7 +2103,7 @@ fn decision_gallery_capture() {
         "Baseline Session composer layout replaced in-place by docked decision blocks.",
         &b3,
         (120, 36),
-        Some((0, 24, 88, 12)),
+        Some(c),
         false,
         &["Verify parity across native dialogs"],
     );
@@ -2158,13 +2173,19 @@ fn decision_gallery_capture() {
             "M notes.txt +2 -1".into(),
         ]))),
     );
+    let (x, y, width, height) = crate::atelier::page_geometry((120, 36));
     let b4_panel = crate::workspaces::copy_delete_confirmation(
         "/sample/worktrees/review",
         Some(vec!["M notes.txt +2 -1".into()]),
     )
-    .panel((120, 36))
+    .panel((width, height))
     .0;
-    let b4_panel = (b4_panel.x, b4_panel.y, b4_panel.width, b4_panel.lines.len());
+    let b4_panel = (
+        x + b4_panel.x,
+        y + b4_panel.y,
+        b4_panel.width,
+        b4_panel.lines.len(),
+    );
     record(
         "B4.1",
         "B",
@@ -2173,7 +2194,7 @@ fn decision_gallery_capture() {
         "confirm.rs",
         "confirm::tests::confirmation_keeps_actions_and_message_scrolling_inside_the_backdrop",
         "surface-offset, primary, on-primary, backdrop",
-        "Centered 98ch modal with Cancel focused first and scrollable dirty-copy details.",
+        "Centered in the workspace pane with Cancel focused first and scrollable dirty-copy details.",
         &b4,
         (120, 36),
         Some(b4_panel),
@@ -2708,12 +2729,18 @@ fn decision_gallery_capture() {
         "workspaces.rs",
         "workspaces::tests",
         "background, primary, info, border, text-subdued",
-        "Two-pane layout >=120 cols with right details pane and ● current glyph.",
+        "The 104-cell workspace pane shows the selected directory and its recent Sessions.",
         &c3,
         (140, 32),
         None,
         false,
-        &["Workspaces", "ycoding", "Design fixture"],
+        &[
+            "Workspaces",
+            "ycoding",
+            "Available",
+            "Recent sessions",
+            "Design fixture",
+        ],
     );
     record(
         "C3.6",
@@ -2723,7 +2750,7 @@ fn decision_gallery_capture() {
         "workspaces.rs",
         "workspaces::tests",
         "background, primary, info",
-        "Drops detail pane below 120 cols while preserving list and footer hints.",
+        "Below 94 interior columns the list keeps the full pane and its key hints.",
         &c3,
         (80, 24),
         None,
@@ -2742,7 +2769,7 @@ fn decision_gallery_capture() {
         "workspaces.rs",
         "workspaces::tests",
         "destructive, on-destructive",
-        "Two-step destructive confirmation band in error fill on selected copy row.",
+        "The selected copy shows the second press in destructive ink before deletion.",
         &c3,
         (120, 28),
         None,

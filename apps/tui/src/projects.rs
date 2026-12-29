@@ -1,40 +1,64 @@
 use crate::style::{Color, ContentStyle};
 use crate::{
+    chrome::{ACTIVE, LABEL},
     dialog::style,
-    terminal::{Frame, Line},
+    terminal::{Frame, Key, Line},
     wire,
 };
 use serde_json::{Value, json};
+use std::{cell::RefCell, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use ycoding_client::{Client, Scope};
-
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color::Rgb { r, g, b }
-}
 
 /// The leading rows the Projects page hides under the top bar: the blank row and the title row.
 pub(crate) const PAGE_SKIP: usize = 2;
 pub(crate) const BACKGROUND: Color = crate::chrome::BACKGROUND;
 pub(crate) const TEXT: Color = crate::chrome::TEXT;
-pub(crate) const PLAIN: Color = rgb(255, 255, 255);
 pub(crate) const QUIET: Color = crate::chrome::SUBDUED;
 pub(crate) const INFO: Color = crate::chrome::INFO;
 pub(crate) const BORDER: Color = crate::chrome::BORDER;
-/// A selected row or control: the raised band under ink, never a cobalt fill chip.
-pub(crate) const SELECTED: Color = crate::chrome::RAISED;
+pub(crate) const SELECTED: Color = crate::chrome::SELECTED;
 pub(crate) const SELECTED_TEXT: Color = crate::chrome::TEXT;
 pub(crate) const SUCCESS: Color = crate::chrome::SUCCESS;
 pub(crate) const WARNING: Color = crate::chrome::WARNING;
 pub(crate) const ERROR: Color = crate::chrome::ERROR;
-pub(crate) const TRACK: Color = rgb(37, 37, 39);
-pub(crate) const THUMB: Color = rgb(154, 158, 163);
 pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+#[derive(Debug, Clone)]
+pub(crate) enum Target {
+    Project(String, u64),
+    Member(String),
+    Open(String),
+    Section(usize),
+    Field(String, Key),
+    Home,
+    Key(Key),
+}
+
+#[derive(Default)]
+struct Layout {
+    size: (usize, usize),
+    hits: Vec<(usize, Range<usize>, Target)>,
+    rows: Range<usize>,
+    columns: Range<usize>,
+}
+
+impl Layout {
+    fn target(&self, row: usize, col: usize) -> Option<&Target> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(y, cols, _)| *y == row && cols.contains(&col))
+            .map(|(_, _, target)| target)
+    }
+}
 
 pub(crate) struct Canvas {
     rows: Vec<Vec<(ContentStyle, String)>>,
     images: Vec<(usize, crate::graphics::Slice)>,
     width: usize,
+    layout: Layout,
 }
 
 impl Canvas {
@@ -47,6 +71,7 @@ impl Canvas {
             rows: vec![vec![(style(TEXT, bg, false), " ".into()); width]; height],
             images: Vec::new(),
             width,
+            layout: Layout::default(),
         }
     }
 
@@ -99,6 +124,74 @@ impl Canvas {
                 cell.0.background_color = Some(bg);
             }
         }
+    }
+
+    pub(crate) fn hit(&mut self, row: usize, columns: Range<usize>, target: Target) {
+        if row < self.rows.len() && !columns.is_empty() && columns.end <= self.width {
+            self.layout.hits.push((row, columns, target));
+        }
+    }
+
+    pub(crate) fn button(
+        &mut self,
+        x: usize,
+        y: usize,
+        limit: usize,
+        text: &str,
+        target: Target,
+    ) -> usize {
+        let end = self.text(x, y, limit, text, INFO, false);
+        if end == x + text.width() {
+            self.hit(y, x..end, target);
+        }
+        end
+    }
+
+    pub(crate) fn viewport(
+        &mut self,
+        (x, y, width, height): (usize, usize, usize, usize),
+        total: usize,
+        first: usize,
+        active: bool,
+    ) -> usize {
+        if active {
+            self.layout.rows = y..y + height;
+            self.layout.columns = x..x + width;
+        }
+        if total <= height || height == 0 || width < 2 {
+            return width;
+        }
+        let column = x + width - 1;
+        let rail = height * 2;
+        let thumb = (rail * height / total).max(1);
+        let range = total - height;
+        let start = ((rail - thumb) * first.min(range) + range / 2) / range;
+        let end = start + thumb;
+        for row in 0..height {
+            self.band(column, y + row, 1, BORDER);
+            let lower = row * 2;
+            let upper = lower + 2;
+            if upper <= start || lower >= end {
+                if active {
+                    let key = if upper <= start {
+                        Key::PageUp
+                    } else {
+                        Key::PageDown
+                    };
+                    self.hit(y + row, column..column + 1, Target::Key(key));
+                }
+                continue;
+            }
+            let glyph = if lower < start {
+                "▄"
+            } else if upper > end {
+                "▀"
+            } else {
+                "█"
+            };
+            self.text(column, y + row, column + 1, glyph, LABEL, false);
+        }
+        width - 1
     }
 
     /// A section sheet: the area filled with the panel tone, no rule or frame, and its title on
@@ -160,58 +253,6 @@ impl Canvas {
             width,
             lines,
             cursor,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Track {
-    size: usize,
-    viewport: usize,
-    thumb: f64,
-}
-
-impl Default for Track {
-    fn default() -> Self {
-        Self {
-            size: 0,
-            viewport: 0,
-            thumb: 1.0,
-        }
-    }
-}
-
-impl Track {
-    pub fn update(mut self, size: usize, viewport: usize) -> Self {
-        if viewport != self.viewport {
-            let range = self.size.saturating_sub(self.viewport) as f64;
-            self.thumb = (viewport.max(1) as f64).min(range).max(0.01);
-            self.viewport = viewport;
-        }
-        self.size = size;
-        self
-    }
-
-    pub fn visible(&self) -> bool {
-        self.size > self.viewport
-    }
-
-    pub fn draw(&self, canvas: &mut Canvas, x: usize, top: usize, (thumb, track): (Color, Color)) {
-        if !self.visible() {
-            return;
-        }
-        let rail = self.viewport * 2;
-        let ratio =
-            self.thumb.max(1.0) / ((self.size - self.viewport) as f64 + self.thumb.max(1.0));
-        let length = ((rail as f64 * ratio).floor() as usize).clamp(1, rail);
-        for row in 0..self.viewport {
-            canvas.band(x, top + row, 1, track);
-            let glyph = match length.saturating_sub(row * 2) {
-                0 => continue,
-                1 => "▀",
-                _ => "█",
-            };
-            canvas.text(x, top + row, x + 1, glyph, thumb, false);
         }
     }
 }
@@ -530,6 +571,7 @@ pub(crate) enum Outcome {
     Back,
     Open(String),
     Refresh,
+    DeleteSession(String),
     Write(Write),
 }
 
@@ -551,16 +593,22 @@ pub(crate) struct Projects {
     pub form: crate::project_form::Form,
     pub pane: Option<crate::project_members::Pane>,
     pub entry: crate::project_members::Mode,
-    pub confirm: Option<(crate::confirm::Confirm, Write)>,
+    pub confirm: Option<(crate::confirm::Confirm, Confirmation)>,
     pub scheduled: bool,
     pub revalidating: bool,
     pub home: crate::project_home::Home,
     pub home_key: Option<String>,
-    pub home_hit: std::cell::Cell<Option<(usize, usize)>>,
     pub recovery: Option<crate::project_views::Recovery>,
     position: usize,
     selected: Option<String>,
-    track: std::cell::Cell<(crate::project_views::View, Track)>,
+    layout: RefCell<Layout>,
+}
+
+pub(crate) struct ProjectRows {
+    pub first_row: usize,
+    pub projects: Range<usize>,
+    pub new_row: Option<usize>,
+    pub limit: usize,
 }
 
 impl Projects {
@@ -569,14 +617,14 @@ impl Projects {
     }
 
     pub(crate) fn cursor_index(&self) -> usize {
+        let Some(selected) = &self.selected else {
+            return self.position.min(self.len());
+        };
         self.items
-            .as_ref()
-            .and_then(|items| {
-                items
-                    .iter()
-                    .position(|item| Some(&item.id) == self.selected.as_ref())
-            })
-            .unwrap_or_else(|| self.position.min(self.len()))
+            .iter()
+            .flatten()
+            .position(|item| item.id == *selected)
+            .unwrap_or_else(|| self.len())
     }
 
     pub(crate) fn select_index(&mut self, index: usize) {
@@ -592,21 +640,114 @@ impl Projects {
         self.project_ref()
     }
 
-    pub(crate) fn track(&self, viewport: usize) -> Track {
-        let size = 2 * usize::from(self.error.is_some())
-            + usize::from(self.error.is_none() && self.items.is_none())
-            + usize::from(self.items.as_ref().is_some_and(Vec::is_empty))
-            + self.len()
-            + 2;
-        let (view, track) = self.track.get();
-        let track = if view == self.view {
-            track
-        } else {
-            Track::default()
+    pub(crate) fn pointer_identity(&self, row: usize, col: usize) -> Option<String> {
+        let layout = self.layout.borrow();
+        let target = layout.target(row, col);
+        if target.is_none()
+            && self.confirm.is_none()
+            && self.view != crate::project_views::View::Home
+        {
+            return None;
         }
-        .update(size, viewport);
-        self.track.set((self.view, track));
-        track
+        let project = self.project_ref();
+        let member = self.pane.as_ref().map(|pane| {
+            (
+                pane.mode,
+                project
+                    .and_then(|p| p.roster().nth(pane.index))
+                    .map(|(_, m)| &m.session),
+            )
+        });
+        let subject = project.map(|p| (&p.id, p.revision, &p.master.session));
+        let identity = (
+            self.view,
+            self.section,
+            subject,
+            member,
+            self.confirm.is_some(),
+            target,
+        );
+        Some(crate::session::destinations::fingerprint(
+            format!("{identity:?}").as_bytes(),
+        ))
+    }
+
+    pub(crate) fn target(&self, row: usize, col: usize) -> Option<Target> {
+        self.layout.borrow().target(row, col).cloned()
+    }
+
+    pub(crate) fn page_size(&self) -> (usize, usize) {
+        self.layout.borrow().size
+    }
+
+    pub(crate) fn page_step(&self) -> usize {
+        self.layout.borrow().rows.len().max(1)
+    }
+
+    pub(crate) fn scrollable(&self, row: usize, col: usize) -> bool {
+        let layout = self.layout.borrow();
+        layout.rows.contains(&row) && layout.columns.contains(&col)
+    }
+
+    pub(crate) fn clear_targets(&mut self) {
+        self.layout.get_mut().hits.clear();
+    }
+
+    pub(crate) fn list_rows(
+        &self,
+        canvas: &mut Canvas,
+        (x, y, w, h): (usize, usize, usize, usize),
+        active: bool,
+    ) -> ProjectRows {
+        let inner = x + 2;
+        let left = if active { x } else { inner };
+        let right = x + w - 2;
+        let mut first_row = y;
+        if let Some(error) = &self.error {
+            if h > 0 {
+                canvas.text(inner, y, right, error, ERROR, false);
+            }
+            if h > 1 {
+                let end = canvas.text(inner, y + 1, right, "[r] Retry", TEXT, false);
+                if active && end == inner + "[r] Retry".len() {
+                    canvas.hit(y + 1, inner..end, Target::Key(Key::Char('r')));
+                }
+            }
+            first_row += 2;
+        } else if self.len() == 0 && h > 0 {
+            let message = if self.items.is_some() {
+                "No projects"
+            } else {
+                "Loading projects…"
+            };
+            canvas.text(inner, y, right, message, TEXT, false);
+            first_row += 1;
+        }
+        let height = (y + h).saturating_sub(first_row);
+        let gap = usize::from(height > 1);
+        let new = self.len() + gap;
+        let selected = self.cursor_index();
+        let focus = if selected == self.len() {
+            new
+        } else {
+            selected
+        };
+        let first = focus
+            .saturating_sub(height / 2)
+            .min((new + 1).saturating_sub(height));
+        let limit = left
+            + canvas.viewport(
+                (left, first_row, right - left, height),
+                new + 1,
+                first,
+                active,
+            );
+        ProjectRows {
+            first_row,
+            projects: first..(first + height).min(self.len()),
+            new_row: (new < first + height).then_some(first_row + new - first),
+            limit,
+        }
     }
 
     pub fn new(current: Option<String>, clock: u64) -> Self {
@@ -618,6 +759,48 @@ impl Projects {
         }
     }
 
+    pub(crate) fn exclude_deleted(&mut self, hidden: impl Fn(&str) -> bool) {
+        self.clear_targets();
+        self.choices.retain(|choice| !hidden(&choice.session));
+        let selected = self.pane.as_ref().and_then(|pane| {
+            self.project_ref()?
+                .roster()
+                .nth(pane.index)
+                .map(|(_, row)| row.session.clone())
+        });
+        let Some(projects) = &mut self.items else {
+            return;
+        };
+        retain_projects(projects, &hidden);
+        if let Some((
+            _,
+            Confirmation::DeleteSession { session, .. }
+            | Confirmation::Write(Write::Detach { session, .. }),
+        )) = &self.confirm
+            && hidden(session)
+        {
+            self.confirm = None;
+        }
+        if let Some(project) = self.project_ref() {
+            let found =
+                selected.and_then(|id| project.roster().position(|(_, row)| row.session == id));
+            if let Some(pane) = &mut self.pane {
+                pane.index = found.unwrap_or(0);
+                if found.is_none() {
+                    self.confirm = None;
+                }
+            }
+        } else {
+            self.confirm = None;
+            self.pane = None;
+            if self.view != crate::project_views::View::New {
+                self.form = Default::default();
+                self.view = crate::project_views::View::List;
+            }
+        }
+        self.invalidate_home();
+    }
+
     pub(crate) fn invalidate_home(&mut self) {
         self.home = Default::default();
         self.revalidating = true;
@@ -625,6 +808,7 @@ impl Projects {
 
     pub fn apply(&mut self, result: Result<Snapshot, String>, now: u64) {
         use crate::project_views::View;
+        self.clear_targets();
         let initial = self.view == View::List && self.items.is_none();
         self.scheduled = false;
         self.revalidating = false;
@@ -643,7 +827,35 @@ impl Projects {
                         member.last_activity = member.last_activity.max(*at);
                     }
                 }
+                let previous = self.project_ref();
+                let next = previous
+                    .and_then(|old| snapshot.projects.iter().find(|item| item.id == old.id));
+                let member = self.pane.as_ref().and_then(|pane| {
+                    let session = &previous?.roster().nth(pane.index)?.1.session;
+                    next?
+                        .roster()
+                        .position(|(_, candidate)| candidate.session == *session)
+                });
+                let invalidate = previous.zip(next).is_none_or(|(old, fresh)| {
+                    old.revision != fresh.revision
+                        || old.name != fresh.name
+                        || old
+                            .roster()
+                            .map(|(role, row)| (role, &row.session, &row.directory, &row.title))
+                            .ne(fresh.roster().map(|(role, row)| {
+                                (role, &row.session, &row.directory, &row.title)
+                            }))
+                });
+                if invalidate {
+                    self.confirm = None;
+                }
+                if let Some(pane) = &mut self.pane {
+                    pane.index = member.unwrap_or(0);
+                }
                 self.items = Some(snapshot.projects);
+                if initial && self.selected.is_none() {
+                    self.select_index(0);
+                }
                 self.global = snapshot.global;
                 self.choices = snapshot.roots;
                 self.error = None;
@@ -674,6 +886,7 @@ impl Projects {
             }
             Err(error) => {
                 self.home = Default::default();
+                self.confirm = None;
                 self.error = Some(error);
             }
         }
@@ -682,8 +895,11 @@ impl Projects {
             crate::project_views::View::List | crate::project_views::View::New
         ) && self.project_ref().is_none()
         {
-            self.view = crate::project_views::View::List;
+            self.view = View::List;
             self.pane = None;
+            self.confirm = None;
+            self.form = Default::default();
+            self.failure = Some("The selected Project is no longer available.".into());
         }
     }
 
@@ -714,7 +930,7 @@ impl Projects {
         let clock = self.at(now);
         let (width, height) = size;
         let mut canvas = Canvas::new(size);
-        self.home_hit.set(None);
+        self.layout.replace(Layout::default());
         if self.view == View::Home
             && let Some(project) = self.project_ref()
         {
@@ -765,11 +981,14 @@ impl Projects {
         let project = self.project();
         let preview = wide && project.is_some();
         let left = width - 6 - if preview { 44 } else { 0 };
-        let list = content.saturating_sub(8);
+        let summary = content >= 14;
+        let list = if summary {
+            content.saturating_sub(8).max(8)
+        } else {
+            content
+        };
         self.list(&mut canvas, (3, 3, left, list), width, wide);
-        if content >= 11
-            && let Some(projects) = &self.items
-        {
+        if summary && let Some(projects) = &self.items {
             let top = height - 7;
             let active = projects.iter().filter(|project| project.active).count();
             let sessions = |state| {
@@ -780,7 +999,7 @@ impl Projects {
                     .count()
             };
             for (index, (label, count, color)) in [
-                ("Active projects", active, INFO),
+                ("Active projects", active, SUCCESS),
                 ("Running", sessions(State::Running), SUCCESS),
                 ("Waiting on you", sessions(State::Waiting), WARNING),
                 ("Failed", sessions(State::Failed), ERROR),
@@ -812,7 +1031,12 @@ impl Projects {
         self.finish(canvas, size, None)
     }
 
-    fn finish(&self, canvas: Canvas, size: (usize, usize), caret: Option<(u16, u16)>) -> Frame {
+    fn finish(&self, mut canvas: Canvas, size: (usize, usize), caret: Option<(u16, u16)>) -> Frame {
+        canvas.layout.size = size;
+        if self.confirm.is_some() {
+            canvas.layout.hits.clear();
+        }
+        self.layout.replace(std::mem::take(&mut canvas.layout));
         let mut frame = canvas.frame(caret);
         if let Some((confirm, _)) = &self.confirm {
             confirm.overlay(&mut frame, size);
@@ -836,7 +1060,7 @@ impl Projects {
             || "Projects".to_owned(),
             |items| format!("Projects   {}", items.len()),
         );
-        canvas.sheet(area, (&title, INFO));
+        canvas.sheet(area, (&title, ACTIVE));
         let inner = x + 2;
         let limit = x + w - 2;
         let available = width.saturating_sub(11 + if wide { 44 } else { 0 });
@@ -860,41 +1084,22 @@ impl Projects {
         );
         let cursor = self.cursor_index();
         let len = self.len();
-        let footer = if cursor < len && self.project().is_some() {
-            2
-        } else {
-            0
-        };
+        let footer = if cursor < len && h >= 6 { 2 } else { 0 };
         let top = y + 2;
-        let bottom = y + h - 1 - footer;
-        let track = self.track(bottom.saturating_sub(top));
-        track.draw(canvas, limit - 1, top, (THUMB, TRACK));
-        let limit = limit - usize::from(track.visible());
-        let mut row = top;
-        let line = |canvas: &mut Canvas, row: &mut usize, text: &str, fg: Color| {
-            if *row < bottom {
-                canvas.text(inner, *row, limit, text, fg, false);
-            }
-            *row += 1;
-        };
-        if let Some(error) = &self.error {
-            line(canvas, &mut row, error, ERROR);
-            line(canvas, &mut row, "[r] Retry", TEXT);
-        }
-        if self.error.is_none() && self.items.is_none() {
-            line(canvas, &mut row, "Loading projects…", TEXT);
-        }
-        if self.items.as_ref().is_some_and(Vec::is_empty) {
-            line(canvas, &mut row, "No projects", TEXT);
-        }
-        for (index, project) in self.items.iter().flatten().enumerate() {
-            if row >= bottom {
-                break;
-            }
+        let window = self.list_rows(canvas, (x, top, w, h - 3 - footer), true);
+        let limit = window.limit;
+        for (offset, index) in window.projects.enumerate() {
+            let project = &self.items.as_deref().unwrap_or_default()[index];
+            let row = window.first_row + offset;
             let selected = cursor == index;
+            canvas.hit(
+                row,
+                x..limit,
+                Target::Project(project.id.clone(), project.revision),
+            );
             if selected {
                 canvas.band(x, row, limit - x, SELECTED);
-                canvas.text(x, row, limit, "▌", crate::chrome::ACTIVE, false);
+                canvas.text(x, row, limit, "▌", ACTIVE, false);
             }
             let plain = if selected { SELECTED_TEXT } else { TEXT };
             let mut at = canvas.text(inner, row, limit, "  ", plain, false);
@@ -950,44 +1155,60 @@ impl Projects {
                 if selected { plain } else { QUIET },
                 false,
             );
-            row += 1;
         }
-        row += 1;
-        if row < bottom {
+        if let Some(row) = window.new_row {
             if cursor == len {
                 canvas.band(x, row, limit - x, SELECTED);
-                canvas.text(x, row, limit, "▌", crate::chrome::ACTIVE, false);
+                canvas.text(x, row, limit, "▌", ACTIVE, false);
             }
-
-            canvas.text(inner, row, limit, "  [n] + New project", INFO, false);
+            canvas.button(
+                inner + 2,
+                row,
+                limit,
+                "[n] + New project",
+                Target::Key(Key::Char('n')),
+            );
         }
         if footer > 0 {
-            let home = self
-                .home_key
-                .as_ref()
-                .map(|key| format!("[{key}] Project home  "))
-                .unwrap_or_default();
-            if !home.is_empty() {
-                self.home_hit.set(Some((
-                    y + h - 3,
-                    (inner + home.trim_end().width()).min(limit),
-                )));
+            let row = y + h - 3;
+            let mut at = inner;
+            if let Some(key) = &self.home_key {
+                at = canvas.button(
+                    at,
+                    row,
+                    limit,
+                    &format!("[{key}] Project home"),
+                    Target::Home,
+                ) + 2;
             }
-            canvas.text(
-                inner,
-                y + h - 3,
+            at = canvas.button(
+                at,
+                row,
                 limit,
-                &format!("{home}[a] Add session  [m] Members"),
-                INFO,
-                false,
-            );
-            canvas.text(
+                "[a] Add session",
+                Target::Key(Key::Char('a')),
+            ) + 2;
+            canvas.button(at, row, limit, "[m] Members", Target::Key(Key::Char('m')));
+            at = canvas.button(
                 inner,
-                y + h - 2,
+                row + 1,
                 limit,
-                "[Enter] Open master  [D] Delete  [s] Settings",
-                INFO,
-                false,
+                "[Enter] Open master",
+                Target::Key(Key::Enter),
+            ) + 2;
+            at = canvas.button(
+                at,
+                row + 1,
+                limit,
+                "[D] Delete",
+                Target::Key(Key::Char('D')),
+            ) + 2;
+            canvas.button(
+                at,
+                row + 1,
+                limit,
+                "[s] Settings",
+                Target::Key(Key::Char('s')),
             );
         }
     }
@@ -1030,19 +1251,6 @@ fn preview_panel(
         format!("MEMBERS {} + MASTER", project.members.len()),
         TEXT,
     )]);
-    for (role, member) in project.roster() {
-        lines.push(Vec::new());
-        let color = member.state.color(false);
-        lines.push(vec![
-            (format!("{role} {}", member.title), TEXT),
-            (" ".into(), TEXT),
-            (member.state.glyph(Some(tick)).into(), color),
-            (format!(" {}", member.state.word()), color),
-        ]);
-        if let Some(driver) = &member.driven_by {
-            lines.push(vec![(format!("↳ driven by {driver}"), QUIET)]);
-        }
-    }
     for spans in lines {
         if row >= bottom.saturating_sub(1) {
             break;
@@ -1053,13 +1261,44 @@ fn preview_panel(
         }
         row += 1;
     }
-    canvas.text(
+    for (role, member) in project.roster() {
+        row += 1;
+        if row >= bottom - 1 {
+            break;
+        }
+        let status = format!(
+            " {} {}",
+            member.state.glyph(Some(tick)),
+            member.state.word()
+        );
+        let name = truncate(
+            &format!("{role} {}", member.title),
+            content.saturating_sub(status.width()),
+        );
+        let at = canvas.text(inner, row, limit, &name, TEXT, false);
+        let end = canvas.text(at, row, limit, &status, member.state.color(false), false);
+        canvas.hit(row, inner..end, Target::Open(member.session.clone()));
+        row += 1;
+        if let Some(driver) = &member.driven_by
+            && row < bottom - 1
+        {
+            canvas.text(
+                inner,
+                row,
+                limit,
+                &format!("↳ driven by {driver}"),
+                QUIET,
+                false,
+            );
+            row += 1;
+        }
+    }
+    canvas.button(
         inner,
         bottom - 1,
         limit,
         "[Enter] Open master chat",
-        INFO,
-        false,
+        Target::Key(Key::Enter),
     );
 }
 
@@ -1080,6 +1319,27 @@ pub(crate) struct Snapshot {
     pub roots: Vec<Choice>,
     pub recipients: std::collections::BTreeMap<String, Value>,
     pub adopted: bool,
+}
+
+fn retain_projects(projects: &mut Vec<Project>, hidden: impl Fn(&str) -> bool) {
+    projects.retain_mut(|project| {
+        if hidden(&project.master.session) {
+            return false;
+        }
+        project.members.retain(|member| !hidden(&member.session));
+        project
+            .inbox
+            .retain(|item| item.session_id.as_deref().is_none_or(|id| !hidden(id)));
+        true
+    });
+}
+
+impl Snapshot {
+    pub(crate) fn exclude_deleted(&mut self, app: &crate::session::App) {
+        let hidden = |id: &str| crate::switcher::deleting(app, id);
+        retain_projects(&mut self.projects, hidden);
+        self.roots.retain(|choice| !hidden(&choice.session));
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1141,6 +1401,17 @@ pub(crate) fn create_payload(name: &str, session: &str, outcome: Option<&str>) -
     json!({"payload": payload})
 }
 
+pub(crate) enum Confirmation {
+    Write(Write),
+    DeleteSession {
+        project: String,
+        revision: u64,
+        session: String,
+        title: String,
+        directory: String,
+    },
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Write {
     Create {
@@ -1168,11 +1439,6 @@ pub(crate) enum Write {
         session: String,
         stop: bool,
     },
-    DeleteSession {
-        command: Option<String>,
-        session: String,
-        reopen: Option<String>,
-    },
     DeleteProject {
         project: String,
     },
@@ -1190,7 +1456,6 @@ impl Write {
             Self::Attach { .. } => "add Session",
             Self::NewMember { .. } => "create Session",
             Self::Detach { .. } => "remove Session",
-            Self::DeleteSession { .. } => "delete Session",
             Self::DeleteProject { .. } => "delete project",
             Self::Recipients { .. } => "save notifications",
         }
@@ -1815,23 +2080,6 @@ pub(crate) async fn execute(client: &Client, write: &mut Write) -> Result<Option
             .await?;
             Ok(None)
         }
-        Write::DeleteSession {
-            session,
-            reopen,
-            command,
-        } => {
-            if command.is_none() {
-                *command = Some(crate::session::new_id("remove").map_err(|err| err.to_string())?);
-            }
-            read(
-                client,
-                "session.remove",
-                Scope::Session(session.clone()),
-                json!({"params":{"sessionID":session, "commandID":command}}),
-            )
-            .await?;
-            Ok(reopen.clone())
-        }
         Write::DeleteProject { project } => {
             read(
                 client,
@@ -2419,7 +2667,10 @@ mod tests {
         assert_eq!(confirm.label, "Stop and remove");
         assert_eq!(confirm.message, refusal);
         assert!(!confirm.confirm);
-        assert!(matches!(offered, Write::Detach { stop: true, .. }));
+        assert!(matches!(
+            offered,
+            Confirmation::Write(Write::Detach { stop: true, .. })
+        ));
         projects.confirm = None;
         projects.settle(&write, Err("Project not found".into()));
         assert!(projects.confirm.is_none());
@@ -2653,6 +2904,399 @@ mod tests {
         state
     }
 
+    fn click_label(frame: &Frame, text: &str) -> Key {
+        frame
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let offset = line.text.find(text)?;
+                Some(Key::Click {
+                    row,
+                    col: line.text[..offset].width(),
+                })
+            })
+            .unwrap_or_else(|| panic!("missing {text}: {:?}", crate::testing::grid(frame).rows()))
+    }
+
+    #[test]
+    fn project_focus_stays_visible_through_scroll_resize_and_return() {
+        let size = (80, 24);
+        let mut page = rendered(many(), &["down"; 10].join(" "), size);
+        for (width, height) in [size, (76, 18), (140, 40), size] {
+            let grid = crate::testing::grid(&page.render((width, height), NOW, "", 0));
+            let lines = grid.rows();
+            let selected = lines
+                .iter()
+                .position(|row| row.contains("▌   Project 11"))
+                .unwrap_or_else(|| panic!("{width}×{height}: {}", lines.join("\n")));
+            assert_eq!(lines.iter().filter(|row| row.contains('▌')).count(), 1);
+            let edge = &grid[(3, selected as u16)];
+            assert_eq!(edge.bg, crate::testing::rgb(crate::chrome::SELECTED));
+            assert_eq!(edge.fg, crate::testing::rgb(crate::chrome::ACTIVE));
+        }
+        let frame = page.render(size, NOW, "", 0);
+        assert!(matches!(
+            page.key(&click_label(&frame, "Project 09")),
+            Outcome::None
+        ));
+        let frame = page.render(size, NOW, "", 0);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▌   Project 09"))
+        );
+        assert!(matches!(page.key(&Key::Char('n')), Outcome::None));
+        let frame = page.render((110, 24), NOW, "", 0);
+        assert!(frame.lines.iter().any(|r| r.text.contains("▸ Project 09")));
+        page.key(&Key::Escape);
+        page.key(&Key::Escape);
+        page.key(&Key::End);
+        let frame = page.render(size, NOW, "", 0);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▌   [n] + New project"))
+        );
+        assert!(matches!(
+            page.key(&Key::Click { row: 13, col: 74 }),
+            Outcome::None
+        ));
+        assert!(
+            page.render(size, NOW, "", 0)
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▌   [n]"))
+        );
+        page.key(&Key::Click { row: 5, col: 74 });
+        let frame = page.render(size, NOW, "", 0);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▌   Project 04"))
+        );
+        let grid = crate::testing::grid(&frame);
+        assert_eq!(grid[(74, 5)].symbol(), "█");
+        assert_eq!(grid[(74, 5)].fg, crate::testing::rgb(crate::chrome::LABEL));
+        assert_eq!(
+            grid[(74, 11)].bg,
+            crate::testing::rgb(crate::chrome::BORDER)
+        );
+        page.key(&Key::PageDown);
+        let frame = page.render(size, NOW, "", 0);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▌   Project 11"))
+        );
+        assert_eq!(crate::testing::grid(&frame)[(74, 11)].symbol(), "█");
+        page.key(&Key::PageUp);
+        assert!(
+            page.render(size, NOW, "", 0)
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▌   Project 04"))
+        );
+    }
+
+    #[test]
+    fn project_clicks_follow_the_displayed_identity_and_leave_gaps_inert() {
+        let size = (140, 40);
+        let mut page = state(Some(Ok(ready())), "");
+        let frame = page.render(size, NOW, "", 0);
+        assert!(matches!(
+            page.key(&click_label(&frame, "Release train")),
+            Outcome::None
+        ));
+        let frame = page.render(size, NOW, "", 0);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▌   Release train"))
+        );
+        assert!(
+            matches!(page.key(&click_label(&frame, "MEMBER Api worker")), Outcome::Open(id) if id == "ses_apiworker0001")
+        );
+        let frame = page.render(size, NOW, "", 0);
+        assert!(
+            matches!(page.key(&click_label(&frame, "[Enter] Open master")), Outcome::Open(id) if id == "ses_lead00000001")
+        );
+        let frame = page.render(size, NOW, "", 0);
+        let Key::Click { row, col } = click_label(&frame, "[D] Delete") else {
+            unreachable!()
+        };
+        assert!(matches!(
+            page.key(&Key::Click { row, col: col - 1 }),
+            Outcome::None
+        ));
+        assert!(matches!(page.key(&Key::Enter), Outcome::Open(id) if id == "ses_lead00000001"));
+        let frame = page.render(size, NOW, "", 0);
+        assert!(matches!(
+            page.key(&click_label(&frame, "[D] Delete")),
+            Outcome::None
+        ));
+        let frame = page.render(size, NOW, "", 0);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|r| r.text.contains("Delete Release train?"))
+        );
+        assert!(matches!(
+            page.key(&click_label(&frame, "Cancel")),
+            Outcome::None
+        ));
+        assert!(matches!(page.key(&Key::Enter), Outcome::None));
+        assert!(matches!(page.key(&Key::Enter), Outcome::Open(id) if id == "ses_lead00000001"));
+        let frame = page.render(size, NOW, "", 0);
+        page.key(&click_label(&frame, "[tab] Project home"));
+        assert!(
+            page.render(size, NOW, "", 0)
+                .lines
+                .iter()
+                .any(|r| r.text.contains("Project home · active · Release train"))
+        );
+    }
+
+    #[test]
+    fn project_pointer_uses_body_coordinates_and_rejects_a_replaced_subject() {
+        use crate::{
+            composer::Next,
+            launch::Selection,
+            session::{App, Modal},
+        };
+        let mut projects = ready();
+        let mut duplicate = projects[1].clone();
+        duplicate.id = "cgrp_other000001".into();
+        duplicate.master.session = "ses_other0000001".into();
+        projects[2] = duplicate;
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.modal = Modal::Projects(Box::new(state(Some(Ok(projects.clone())), "")));
+        let size = (80, 24);
+        let frame = crate::view::frame(&app, size);
+        let Key::Click { row, col } = click_label(&frame, "Release train") else {
+            unreachable!()
+        };
+        assert!(matches!(
+            app.react(Key::MouseDown { row, col }, size),
+            Some(Next::None)
+        ));
+        projects.swap(1, 2);
+        let Modal::Projects(page) = &mut app.modal else {
+            unreachable!()
+        };
+        page.apply(Ok(snapshot(projects)), NOW + 1);
+        assert!(matches!(
+            app.react(Key::Click { row, col }, size),
+            Some(Next::None)
+        ));
+        assert!(matches!(
+            app.react(
+                Key::Wheel {
+                    up: false,
+                    row,
+                    col: 0
+                },
+                size
+            ),
+            Some(Next::None)
+        ));
+        assert!(
+            crate::view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▌   Docs sweep"))
+        );
+        assert!(matches!(
+            app.react(
+                Key::Wheel {
+                    up: false,
+                    row,
+                    col
+                },
+                size
+            ),
+            Some(Next::None)
+        ));
+        assert!(
+            matches!(app.react(Key::Enter,size),Some(Next::Switch(id)) if id=="ses_other0000001")
+        );
+    }
+
+    #[test]
+    fn project_roster_scroll_and_detail_clicks_keep_the_member_target() {
+        let size = (76, 17);
+        let mut page = state(Some(Ok(ready())), "down");
+        let frame = page.render(size, NOW, "", 0);
+        page.key(&click_label(&frame, "[m] Members"));
+        page.key(&Key::End);
+        let frame = page.render(size, NOW, "", 0);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▸ Design review") && r.text.contains("[o] Open"))
+        );
+        page.key(&click_label(&frame, "↳ driven by Migration agent"));
+        let frame = page.render(size, NOW, "", 0);
+        let row = frame
+            .lines
+            .iter()
+            .position(|r| r.text.contains("▸ Api worker"))
+            .unwrap();
+        let grid = crate::testing::grid(&frame);
+        assert_eq!(
+            grid[(6, row as u16)].bg,
+            crate::testing::rgb(crate::chrome::SELECTED)
+        );
+        assert_eq!(
+            grid[(6, row as u16 + 1)].bg,
+            crate::testing::rgb(crate::chrome::SELECTED)
+        );
+        assert!(
+            matches!(page.key(&click_label(&frame,"[o] Open")),Outcome::Open(id) if id=="ses_apiworker0001")
+        );
+        page.key(&Key::Home);
+        let frame = page.render(size, NOW, "", 0);
+        assert!(matches!(
+            page.key(&click_label(&frame, "(D) Delete")),
+            Outcome::None
+        ));
+        assert!(matches!(page.key(&Key::Enter),Outcome::Open(id) if id=="ses_lead00000001"));
+    }
+
+    #[test]
+    fn project_forms_bind_two_line_choices_and_only_the_active_settings_section() {
+        let size = (110, 30);
+        let mut page = state(Some(Ok(ready())), "n type:Example enter");
+        let frame = page.render(size, NOW, "", 0);
+        assert!(matches!(
+            page.key(&click_label(&frame, "/home/dev/Workspace/api")),
+            Outcome::None
+        ));
+        let frame = page.render(size, NOW, "", 0);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|r| r.text.contains("Already in Release train; unavailable"))
+        );
+        assert!(written(&mut page, "c").is_none());
+        let mut page = state(Some(Ok(ready())), "a");
+        let frame = page.render(size, NOW, "", 0);
+        let Key::Click { row, col } = click_label(&frame, "/home/dev/Workspace/plan") else {
+            unreachable!()
+        };
+        assert!(matches!(
+            page.key(&Key::Click { row, col: col + 30 }),
+            Outcome::None
+        ));
+        assert!(
+            matches!(page.key(&click_label(&frame,"/home/dev/Workspace/plan")),Outcome::Write(Write::Attach {project,session}) if project=="cgrp_docssweep001" && session=="ses_planning00001")
+        );
+        assert!(matches!(
+            page.key(&click_label(&frame, "/home/dev/Workspace/plan")),
+            Outcome::None
+        ));
+        let mut page = state(Some(Ok(ready())), "s");
+        let frame = page.render(size, NOW, "", 0);
+        assert!(matches!(
+            page.key(&click_label(&frame, "Scribe › MASTER")),
+            Outcome::None
+        ));
+        assert!(matches!(page.key(&Key::Enter), Outcome::None));
+        let frame = page.render(size, NOW, "", 0);
+        page.key(&click_label(&frame, "Notifications"));
+        let frame = page.render(size, NOW, "", 0);
+        assert!(
+            matches!(page.key(&click_label(&frame,"Master")),Outcome::Write(Write::Recipients{value,..}) if value["master"]==false)
+        );
+    }
+
+    #[test]
+    fn project_settings_track_reveals_help_and_keeps_the_focused_field_visible() {
+        let mut page = state(Some(Ok(ready())), "s");
+        let size = (80, 24);
+        let frame = page.render(size, NOW, "", 0);
+        assert_eq!(crate::testing::grid(&frame)[(74, 11)].symbol(), " ");
+        assert!(matches!(
+            page.key(&Key::Click { row: 11, col: 74 }),
+            Outcome::None
+        ));
+        let grid = crate::testing::grid(&page.render(size, NOW, "", 0));
+        assert_eq!(grid[(74, 4)].symbol(), " ");
+        assert_eq!(grid[(74, 11)].symbol(), "█");
+        assert!(grid.rows()[11].contains("Edits save on Enter"));
+        assert!(
+            grid.rows()
+                .iter()
+                .any(|line| line.contains("▸ Concurrent members"))
+        );
+        assert!(matches!(
+            page.key(&Key::Click { row: 4, col: 74 }),
+            Outcome::None
+        ));
+        let frame = page.render(size, NOW, "", 0);
+        assert!(frame.lines[4].text.contains("▸ Name"));
+        let mut page = state(Some(Ok(ready())), "n type:Draft");
+        let frame = page.render((110, 30), NOW, "", 0);
+        assert!(matches!(
+            page.key(&click_label(&frame, "[esc] Cancel")),
+            Outcome::None
+        ));
+        assert!(
+            page.render(size, NOW, "", 0)
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▸ NEW PROJECT"))
+        );
+        assert!(matches!(page.key(&Key::Escape), Outcome::None));
+        assert!(
+            page.render(size, NOW, "", 0)
+                .lines
+                .iter()
+                .any(|r| r.text.contains("▌   Docs sweep"))
+        );
+    }
+
+    #[test]
+    fn project_roster_keeps_the_selected_session_when_an_earlier_member_disappears() {
+        let mut page = state(Some(Ok(ready())), "down m down down");
+        let size = (110, 30);
+        let frame = page.render(size, NOW, "", 0);
+        assert!(frame.lines.iter().any(|r| r.text.contains("▸ Api worker")));
+        page.exclude_deleted(|id| id == "ses_docsworker001");
+        assert!(matches!(
+            page.key(&click_label(&frame, "[o] Open")),
+            Outcome::None
+        ));
+        let frame = page.render(size, NOW, "", 0);
+        assert!(frame.lines.iter().any(|r| r.text.contains("▸ Api worker")));
+        assert!(matches!(page.key(&Key::Enter), Outcome::Open(id) if id == "ses_apiworker0001"));
+        page.key(&Key::Char('x'));
+        page.exclude_deleted(|id| id == "ses_apiworker0001");
+        let frame = page.render(size, NOW, "", 0);
+        assert!(frame.lines.iter().any(|r| r.text.contains("▸ Lead")));
+        assert!(
+            !frame
+                .lines
+                .iter()
+                .any(|r| r.text.contains("Remove Api worker"))
+        );
+        assert!(matches!(page.key(&Key::Enter), Outcome::Open(id) if id == "ses_lead00000001"));
+    }
+
     #[test]
     fn project_lists_scroll_like_the_bun_oracle() {
         let size = (80, 24);
@@ -2753,6 +3397,57 @@ mod tests {
             plain.failure.as_deref(),
             Some("Failed to create project: Choose an absolute directory")
         );
+    }
+
+    #[test]
+    fn project_reload_never_redirects_a_member_or_an_edit_to_the_next_project() {
+        use crate::project_views::View;
+        for route in [
+            "m",
+            "s enter",
+            "s tab",
+            "down m down D down",
+            "down s enter",
+        ] {
+            let mut page = state(Some(Ok(ready())), route);
+            let mut next = ready();
+            next.remove(usize::from(route.starts_with("down")));
+            page.apply(Ok(snapshot(next)), NOW + 1);
+            assert_eq!(page.view, View::List, "{route}");
+            assert!(page.confirm.is_none());
+            assert!(page.pane.is_none());
+            assert!(matches!(page.key(&Key::Char('D')), Outcome::None));
+            assert!(page.confirm.is_none(), "{route}");
+        }
+    }
+
+    #[test]
+    fn project_reload_keeps_the_chosen_member_but_invalidates_old_confirmations() {
+        for action in ["x", "D"] {
+            let mut page = state(Some(Ok(ready())), &format!("down m down {action} down"));
+            assert!(page.confirm.is_some());
+            let mut newer = ready();
+            newer[1].revision += 1;
+            newer[1].members.swap(0, 1);
+            page.apply(Ok(snapshot(newer)), NOW + 1);
+            assert!(page.confirm.is_none());
+            assert!(
+                matches!(page.key(&Key::Enter), Outcome::Open(id) if id == "ses_docsworker001")
+            );
+        }
+        let mut page = state(Some(Ok(ready())), "D down");
+        let mut next = ready();
+        next[0].revision += 1;
+        page.apply(Ok(snapshot(next)), NOW + 1);
+        assert!(page.confirm.is_none());
+        assert!(!matches!(page.key(&Key::Enter), Outcome::Write(_)));
+    }
+
+    #[test]
+    fn project_creation_row_is_not_a_settings_route_for_the_last_project() {
+        let page = state(Some(Ok(ready())), "end s");
+        assert_eq!(page.view, crate::project_views::View::List);
+        assert!(page.project_ref().is_none());
     }
 
     #[test]

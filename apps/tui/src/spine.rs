@@ -36,6 +36,9 @@ pub(crate) fn put(
     width: usize,
     marks: &[(usize, &str, crate::style::ContentStyle)],
 ) {
+    if !line.text.starts_with(' ') && !line.text.is_empty() {
+        return;
+    }
     let mut cells = crate::terminal::cells(line, width);
     if cells.len() < 3 || marks.iter().any(|(column, ..)| cells[*column].1 != " ") {
         return;

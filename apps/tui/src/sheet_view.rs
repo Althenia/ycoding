@@ -70,14 +70,49 @@ pub(crate) fn model(app: &App) -> Board {
         running: app.transcript.running && !app.transcript.away(),
         older: app.transcript.before.is_some(),
     };
-    match app.sheets.view {
+    let mut board = match app.sheets.view {
         View::Timeline => sheet::timeline(input),
         _ => {
             let mut board = sheet::board(input);
             board.saved = saved(app, &board);
             board
         }
+    };
+    for unit in &mut board.units {
+        for event in &mut unit.events {
+            if let Some(id) = event.shell.as_deref()
+                && let Some(shell) = app
+                    .shells
+                    .iter()
+                    .find(|shell| shell.id == id && app.id.as_ref() == Some(&shell.owner))
+            {
+                event.status = match (shell.status(), shell.info["exit"].as_i64()) {
+                    ("exited", Some(0)) => "completed",
+                    ("exited", Some(_)) => "error",
+                    ("exited", None) => "unknown",
+                    (status, _) => status,
+                }
+                .to_owned();
+                event.end = shell.info["time"]["completed"].as_u64();
+            }
+        }
+        if !app.online || !app.fresh {
+            let state = if app.online { "stale" } else { "offline" };
+            for value in unit
+                .events
+                .iter_mut()
+                .map(|event| &mut event.status)
+                .chain(unit.children.iter_mut().map(|child| &mut child.state))
+                .chain(unit.shells.iter_mut().map(|shell| &mut shell.status))
+                .chain(unit.outcomes.iter_mut().map(|step| &mut step.status))
+            {
+                if sheet::task_active(value) {
+                    *value = state.into();
+                }
+            }
+        }
     }
+    board
 }
 
 fn with_unsent(app: &App) -> Cow<'_, [Value]> {
@@ -257,7 +292,8 @@ impl Body {
     fn height(&self) -> usize {
         self.rows.len()
             + self.photo.as_ref().map_or(0, |photo| photo.rows)
-            + 2
+            + 1
+            + usize::from(!self.gate)
             + usize::from(self.footer.is_some())
             + usize::from(self.stacked)
     }
@@ -389,7 +425,7 @@ fn gate_rows(
         .decision_draft
         .as_ref()
         .filter(|draft| &draft.request.identity == id)
-        .map_or(Some("Allow once"), |draft| {
+        .and_then(|draft| {
             draft
                 .selected
                 .and_then(|index| draft.request.actions.get(index).copied())
@@ -404,22 +440,24 @@ fn gate_rows(
             };
             let bold = selected == Some(label.as_str());
             let lead = if bold { "▌ " } else { "" };
-            let ink = if bold {
-                INFO
-            } else if label == "Deny" {
+            let ink = if label == "Deny" {
                 ERROR
+            } else if bold {
+                chrome::ACTIVE
             } else {
                 TEXT
             };
+            let text = format!("{lead}[{key}] {name}");
+            let complete = terminal::cell_width(&text) <= width;
             Some(Row {
                 spans: vec![(
-                    terminal::trim_cells(&format!("{lead}[{key}] {name}"), width),
+                    terminal::trim_cells(if complete { &text } else { name }, width),
                     ink,
                     bold,
                 )],
                 fill: None,
                 chips: Vec::new(),
-                act: Some(Intent::Gate(id.to_owned(), label)),
+                act: complete.then(|| Intent::Gate(id.to_owned(), label)),
             })
         })
         .collect()
@@ -804,8 +842,19 @@ fn body(
         Key::Gate(id) => {
             let gate = board.gate(id)?;
             let input = &gate.input;
-            let mut rows = wrapped(&input.title, width, 2, TEXT, true);
-            for (label, value) in input.detail.iter().take(3) {
+            let mut details = input.detail.iter().take(3).peekable();
+            let mut title = input.title.clone();
+            if let Some((label, value)) = details.peek().copied()
+                && label == "Operation"
+                && !value.contains('\n')
+                && terminal::cell_width(&title) + 3 + terminal::cell_width(value) <= width
+            {
+                title.push_str(" · ");
+                title.push_str(value);
+                details.next();
+            }
+            let mut rows = wrapped(&title, width, 2, TEXT, true);
+            for (label, value) in details {
                 if matches!(label.as_str(), "Command" | "Resources") {
                     for line in terminal::wrap(value, well).into_iter().take(2) {
                         rows.push(Row::text(line, TEXT).filled(CHROME));
@@ -820,26 +869,23 @@ fn body(
                     ));
                 }
             }
-            rows.push(Row::text(
-                match &gate.raised_by {
-                    Key::Child(unit, session) => board
-                        .unit_index(unit)
-                        .and_then(|index| {
-                            board.units[index]
-                                .children
-                                .iter()
-                                .find(|child| &child.session == session)
-                        })
-                        .map_or_else(
-                            || format!("raised by subagent {session}"),
-                            |child| format!("raised by subagent {} · {session}", child.agent),
-                        ),
-                    _ => "raised by the agent".to_owned(),
-                },
-                SUBDUED,
-            ));
+            let owner = match &gate.raised_by {
+                Key::Child(unit, session) => board
+                    .unit_index(unit)
+                    .and_then(|index| {
+                        board.units[index]
+                            .children
+                            .iter()
+                            .find(|child| &child.session == session)
+                    })
+                    .map_or_else(
+                        || format!("subagent {}", terminal::safe(session)),
+                        |child| format!("subagent {} · {}", child.agent, terminal::safe(session)),
+                    ),
+                _ => "raised by the agent".to_owned(),
+            };
+            rows.extend(wrapped(&owner, width, 2, SUBDUED, false));
             let keyed = sheet::gate_keys(&input.actions);
-            rows.push(Row::text("", TEXT));
             rows.extend(gate_rows(app, id, &input.actions, width));
             let other = input
                 .actions
@@ -849,10 +895,17 @@ fn body(
                 .collect::<Vec<_>>();
             let review = key_label(app, "board_open")
                 .map_or_else(String::new, |key| format!("{key} to review"));
+            let other = other.join(" · ");
             let text = if other.is_empty() {
                 review
+            } else if review.is_empty() {
+                other
+            } else if terminal::cell_width(&other) + 3 + terminal::cell_width(&review) <= width + 1
+            {
+                format!("{other} · {review}")
             } else {
-                format!("{} · {review}", other.join(" · "))
+                rows.extend(wrapped(&other, width, 2, SUBDUED, false));
+                review
             };
             Body {
                 title: "◆ APPROVAL GATE".into(),
@@ -992,7 +1045,10 @@ impl Pulse {
         Self {
             step: crate::ink::step(time),
             time,
-            motion: app.settings.animations() && !app.transcript.still,
+            motion: app.online
+                && app.settings.animations()
+                && !app.transcript.still
+                && !app.terminal_hidden(),
             braille: app.settings.braille_wires(),
         }
     }
@@ -1077,6 +1133,14 @@ fn draw_body(
     let end = x + width;
     if let Some(act) = &act {
         for offset in 0..body.height() as isize - isize::from(body.stacked) {
+            if offset > 0
+                && body
+                    .rows
+                    .get(offset as usize - 1)
+                    .is_some_and(|row| row.act.is_some())
+            {
+                continue;
+            }
             if let Ok(row) = usize::try_from(y + isize::from(body.stacked) + offset)
                 && clip.contains(&row)
             {
@@ -1153,11 +1217,19 @@ fn draw_body(
             && let Ok(at) = usize::try_from(top + 1 + index as isize)
             && clip.contains(&at)
         {
-            spots.push(Hotspot {
-                row: at,
-                cols: x..end,
-                intent: act.clone(),
-            });
+            let cells = item
+                .spans
+                .iter()
+                .map(|(text, ..)| terminal::cell_width(text))
+                .sum::<usize>();
+            let right = (x + 2 + cells).min(end.saturating_sub(2));
+            if x + 2 < right {
+                spots.push(Hotspot {
+                    row: at,
+                    cols: x + 2..right,
+                    intent: act.clone(),
+                });
+            }
         }
         row(canvas, top + 1 + index as isize, &|canvas, at| {
             edges(canvas, at);
@@ -1223,18 +1295,28 @@ fn draw_body(
         }
     }
     if let Some(footer) = &body.footer {
-        row(canvas, top + height - 2, &|canvas, at| {
+        let bottom = top + height - 1 - isize::from(!body.gate);
+        row(canvas, bottom, &|canvas, at| {
             edges(canvas, at);
             let right = footer
                 .right
                 .as_ref()
                 .map(|(text, ink)| (terminal::trim_cells(text, width / 2), *ink));
-            let room = end.saturating_sub(3).saturating_sub(
-                right
-                    .as_ref()
-                    .map_or(0, |(text, _)| terminal::cell_width(text) + 1),
+            let room = end
+                .saturating_sub(if body.gate { 0 } else { 3 })
+                .saturating_sub(
+                    right
+                        .as_ref()
+                        .map_or(0, |(text, _)| terminal::cell_width(text) + 1),
+                );
+            let at_text = canvas.text(
+                x + if body.gate { 1 } else { 2 },
+                at,
+                room,
+                "└ ",
+                SEPARATOR,
+                false,
             );
-            let at_text = canvas.text(x + 2, at, room, "└ ", SEPARATOR, false);
             let text = terminal::trim_cells(&footer.text, room.saturating_sub(at_text));
             canvas.text(at_text, at, room, &text, footer.ink, false);
             if let Some((text, ink)) = right {
@@ -1825,7 +1907,7 @@ pub(crate) fn region(
         return (Vec::new(), Vec::new());
     }
     let board = model(app);
-    if !app.sheets.classic {
+    if !app.sheets.classic && app.sheets.view == View::Board {
         return pages::region(app, &board, width, height);
     }
     let focus = focus(app, &board);
@@ -1835,6 +1917,9 @@ pub(crate) fn region(
         desk(&mut canvas, width, height);
     }
     if app.sheets.view == View::Timeline {
+        if !app.sheets.classic {
+            return crate::river::timeline(app, &board, (width, height));
+        }
         crate::river::draw(
             &mut canvas,
             &mut spots,
@@ -2238,37 +2323,47 @@ mod tests {
         app.sheets.focus = Some(Key::Child("u1".into(), "ses_worker_42".into()));
         app.sheets.pinned = true;
 
-        let (lines, spots) = region(&app, 72, 24, 0);
-        let text = lines
-            .iter()
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let banner = &lines[1].text;
-        assert!(
-            banner.contains("← builder"),
-            "banner missing return cue and actor:\n{banner}"
-        );
-        assert!(
-            banner.contains("RUNNING"),
-            "banner missing actor state:\n{banner}"
-        );
-        assert!(
-            spots.iter().any(|spot| spot.row == 1
-                && spot.intent == Intent::Sheet(Key::Prompt("u1".into()))),
-            "banner must keep parent prompt return hotspot"
-        );
-        assert!(
-            text.contains("▸ "),
-            "focused child sheet missing monochrome focus marker:\n{text}"
-        );
-        assert!(
-            text.contains("agent builder"),
-            "child sheet missing actor role:\n{text}"
-        );
-        assert!(
-            text.contains("ses_worker_42"),
-            "child sheet missing unique actor session id:\n{text}"
-        );
+        for (online, fresh, expected) in [
+            (false, false, "OFFLINE"),
+            (true, false, "STALE"),
+            (true, true, "RUNNING"),
+        ] {
+            app.online = online;
+            app.fresh = fresh;
+            let (lines, spots) = region(&app, 72, 24, 0);
+            let text = lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let banner = &lines[1].text;
+            assert!(
+                banner.contains("← builder"),
+                "banner missing return cue and actor:\n{banner}"
+            );
+            assert!(
+                banner.contains(expected),
+                "banner missing actor state:\n{banner}"
+            );
+            assert!(
+                spots
+                    .iter()
+                    .any(|spot| spot.row == 1
+                        && spot.intent == Intent::Sheet(Key::Prompt("u1".into()))),
+                "banner must keep parent prompt return hotspot"
+            );
+            assert!(
+                text.contains("▸ "),
+                "focused child sheet missing monochrome focus marker:\n{text}"
+            );
+            assert!(
+                text.contains("agent builder"),
+                "child sheet missing actor role:\n{text}"
+            );
+            assert!(
+                text.contains("ses_worker_42"),
+                "child sheet missing unique actor session id:\n{text}"
+            );
+        }
     }
 }

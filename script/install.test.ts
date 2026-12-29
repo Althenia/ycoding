@@ -680,6 +680,48 @@ exit 0
     }
   })
 
+  const preview = "0.5.0-alpha.2"
+  const previousBuilds = [macAlpha, preview]
+
+  test.each(previousBuilds.flatMap((previous) => ["Linux", "Darwin"].map((system) => ({ previous, system }))))("Mac-only preview refuses %p without a download", async (item) => {
+    const f = await setup({ system: item.system, machine: "x86_64", version: preview })
+    const install = path.join(f.home, ".ycoding/bin")
+    await installedAs(install, item.previous)
+    const kept = await protectedFiles(f.home)
+    const result = await runInstaller(f)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain(`YCoding ${preview} is available only for Apple Silicon`)
+    expect(await releaseRequests(f)).toEqual([])
+    expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
+    await kept()
+  })
+
+  test.each(previousBuilds)("Mac-only preview replaces %s only when named and keeps the matching data", async (previous) => {
+    const f = await desktopFixture(preview)
+    const localRuntime = runtimeScript(previous).replace("exit 14", "exit 15")
+    expect(localRuntime).not.toBe(runtimeScript(preview))
+    const seed = await desktopFixture(previous, "", localRuntime)
+    const first = await runInstaller({ ...seed, home: f.home }, {}, [], path.join(seed.fixture, "install.sh"))
+    expect(first.exitCode, first.stderr).toBe(0)
+    const kept = await protectedFiles(f.home)
+    await writeFile(path.join(f.fixture, "releases"), JSON.stringify([
+      { tag_name: `v${preview}`, draft: false, prerelease: true },
+      { tag_name: "v0.4.6", draft: false, prerelease: false },
+    ]))
+    const check = await f.invoke(["--check"], { YCODING_VERSION: "" })
+    expect(check.stdout, check.stderr).toBe(`${previous} 0.4.6\n`)
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(localRuntime)
+    expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(localRuntime)
+    const result = await f.invoke([])
+    expect(result.exitCode, result.stderr).toBe(0)
+    const base = `https://github.com/Althenia/ycoding/releases/download/v${preview}`
+    expect(await releaseRequests(f)).toEqual([releaseListURL, `${base}/ycoding-${preview}-checksums.txt`, `${base}/${f.asset}`, `${base}/${f.zip}`])
+    expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toBe(`${preview} ${digest(nativeExecutable)} ${digest(runtimeScript(preview))}\n`)
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(preview))
+    expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript(preview))
+    await kept()
+  })
+
   test.each(["Linux", "Darwin"])("0.5.0-alpha.1 refuses %s x64 before requesting assets", async (system) => {
     const f = await setup({ system, machine: "x86_64", version: macAlpha })
     const install = path.join(f.home, ".ycoding/bin")
@@ -692,7 +734,7 @@ exit 0
   })
 
   test.each([
-    ...["0.4.2", ...retired, macAlpha].filter((version) => version !== "0.4.3-alpha.2").map((installed) => ({ installed, linux: false })),
+    ...["0.4.2", ...retired, ...previousBuilds].filter((version) => version !== "0.4.3-alpha.2").map((installed) => ({ installed, linux: false })),
     ...["0.4.3-alpha.2", "0.4.3-alpha.3"].map((installed) => ({ installed, linux: true })),
   ])("a verified install %p selects the stable v0.5.0 pair and keeps the prior binaries and data", async (item) => {
     const installed = item.installed
@@ -730,7 +772,7 @@ exit 0
     await kept()
   })
 
-  test.each(["0.4.2", ...retired, "0.4.6+local", "0.4.7", macAlpha, "0.5.0-rc.1"])("a stable store refuses %s before requesting any assets, even after an interruption", async (version) => {
+  test.each(["0.4.2", ...retired, "0.4.6+local", "0.4.7", ...previousBuilds, "0.5.0-rc.1"])("a stable store refuses %s before requesting any assets, even after an interruption", async (version) => {
     const f = await setup({ version })
     const install = path.join(f.home, ".ycoding/bin")
     await installedAs(install, stable)
@@ -2528,7 +2570,7 @@ const digest = (value: string) => new Bun.CryptoHasher("sha256").update(value).d
 const splitReceipt = `0.14.0 ${digest(nativeExecutable)} ${digest(runtimeExecutable)}\n`
 const chromeHostExecutable = "#!/bin/sh\nexit 17\n"
 
-async function splitInstallFixture(kind = "valid", version = "0.14.0") {
+async function splitInstallFixture(kind = "valid", version = "0.14.0", runtimeBytes = runtimeScript(version)) {
   const f = await setup({ version })
   const app = "YCoding Interaction.app"
   const contents = path.join(f.fixture, app, "Contents")
@@ -2543,7 +2585,7 @@ async function splitInstallFixture(kind = "valid", version = "0.14.0") {
   await writeExecutable(path.join(f.fixture, "ycoding-native"), nativeExecutable)
   const runtime = path.join(f.fixture, "ycoding-runtime")
   if (kind === "linked") await symlink("ycoding-native", runtime)
-  else await writeExecutable(runtime, kind === "empty" ? "" : kind === "wrong signature" ? nativeExecutable : kind === "wrong version" ? runtimeScript("0.1.0") : runtimeScript(version))
+  else await writeExecutable(runtime, kind === "empty" ? "" : kind === "wrong signature" ? nativeExecutable : kind === "wrong version" ? runtimeScript("0.1.0") : runtimeBytes)
   if (kind === "nonexecutable") await chmod(runtime, 0o644)
   if (kind === "writable") await chmod(runtime, 0o777)
   const host = path.join(f.fixture, interactionChromeHostExecutable)
@@ -2573,8 +2615,8 @@ printf '%s\\n' "$id" >> "$FIXTURE/signatures"
   return { ...f, run: () => runInstaller(f, { YCODING_VERSION: version }, [], script) }
 }
 
-async function desktopFixture(version = "0.1.2", fault = "") {
-  const f = await splitInstallFixture(fault.endsWith(" agent") ? fault : "valid", version)
+async function desktopFixture(version = "0.1.2", fault = "", runtimeBytes = runtimeScript(version)) {
+  const f = await splitInstallFixture(fault.endsWith(" agent") ? fault : "valid", version, runtimeBytes)
   const script = path.join(f.fixture, "install.sh")
   if (process.platform !== "darwin") {
     await writeFile(script, (await readFile(script, "utf8")).replaceAll("/usr/bin/plutil", "fixture-plutil"))
@@ -2605,7 +2647,7 @@ print(len(value) if isinstance(value, list) else value)
   const launcher = path.join(contents, "MacOS/ycoding-desktop")
   await Bun.write(launcher, "desktop launcher")
   if (fault !== "bad mode") await chmod(launcher, 0o755)
-  const runtime = runtimeScript(version) + (fault === "other runtime" ? "# synthetic runtime signature\n" : "")
+  const runtime = runtimeBytes + (fault === "other runtime" ? "# synthetic runtime signature\n" : "")
   const backend = path.join(contents, "Resources/backend/ycoding-runtime")
   await Bun.write(backend, runtime)
   await chmod(backend, 0o755)
@@ -2626,7 +2668,7 @@ print(len(value) if isinstance(value, list) else value)
   const zipDigest = await checksum(zip)
   const line = `${fault === "bad checksum" ? "0".repeat(64) : zipDigest}  ${zip}\n`
   await writeFile(path.join(f.fixture, "checksums"), `${cliDigest}  ${f.asset}\n${line.repeat(fault === "missing checksum" ? 0 : fault === "duplicate checksum" ? 2 : 1)}`)
-  const pins = { YCODING_EXPECTED_CLI_SHA256: cliDigest, YCODING_EXPECTED_RUNTIME_SHA256: digest(runtimeScript(version)) }
+  const pins = { YCODING_EXPECTED_CLI_SHA256: cliDigest, YCODING_EXPECTED_RUNTIME_SHA256: digest(runtimeBytes) }
   const invoke = (args: string[], env: Record<string, string> = {}) => runInstaller(f, env, args, script)
   return { ...f, pins, invoke, zip, install: path.join(f.home, ".ycoding/bin"), desktop: path.join(f.home, "Applications", name) }
 }

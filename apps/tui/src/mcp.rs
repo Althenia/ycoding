@@ -348,7 +348,7 @@ pub(crate) fn panel(servers: &[Value], state: &Dialog, size: (usize, usize)) -> 
     );
     let viewport = dialog::viewport(Layout::Page, size, &view);
     let width = panel.width;
-    let pane = dialog::pane(width);
+    let pane = dialog::pane(size);
     let list = pane.unwrap_or(width);
     for (at, &index) in view
         .order
@@ -463,6 +463,9 @@ fn detail_rows(server: &Value, loading: bool, room: usize) -> Vec<dialog::PaneRo
 fn option_row(width: usize, server: &Value, active: bool, loading: bool) -> Line {
     let bg = if active { SELECTED } else { PANEL };
     let mut cells = Vec::new();
+    if active {
+        cells.push((1, "▌".into(), style(dialog::FOCUSED, bg, false)));
+    }
     match glyph(status(server)) {
         Some((symbol, color)) => cells.push((3, symbol.to_owned(), style(color, bg, false))),
         None if active => cells.push((3, "●".into(), style(INFO, bg, false))),
@@ -736,7 +739,12 @@ mod tests {
 
     #[test]
     fn mcp_dialog_cells_match_the_bun_oracle() {
-        let open = [&[Key::Ctrl('p')][..], &typed("MCP servers"), &[Key::Enter]].concat();
+        let open = [
+            &[Key::Ctrl('x'), Key::Char('/')][..],
+            &typed("MCP servers"),
+            &[Key::Enter],
+        ]
+        .concat();
         let then = |keys: &[Key]| [&open[..], keys].concat();
         type Case<'a> = (&'a str, (usize, usize), Vec<Key>, Vec<Value>);
         let cases: Vec<Case> = vec![
@@ -788,7 +796,7 @@ mod tests {
             (
                 "mcp-slash-110x50",
                 (110, 50),
-                [&typed("/mcps")[..], &[Key::Enter]].concat(),
+                [&[Key::Char('i')][..], &typed("/mcps"), &[Key::Enter]].concat(),
                 servers(),
             ),
         ];

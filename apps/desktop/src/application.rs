@@ -1110,7 +1110,7 @@ enum Job {
         revision: u64,
         session_id: String,
         message: String,
-        offset: u64,
+        claim: TranscriptClaim,
         outcome: Result<AtRevision<workspace::SessionData<ui::MessageSlice>>, WorkspaceError>,
     },
     Stop {
@@ -2458,24 +2458,26 @@ async fn window_loop(
                             continue;
                         }
                         let mut state = lock(&snapshot);
-                        if !claim_message_part(
+                        let Some(claim) = claim_message_part(
                             snapshot.edit(&mut state),
                             revision,
                             &session_id,
                             &message,
-                        ) {
+                            offset,
+                        ) else {
                             continue;
-                        }
+                        };
                         drop(state);
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
-                            let outcome =
-                                workspace.message_part(&session_id, &message, offset).await;
+                            let outcome = workspace
+                                .message_part(revision, &session_id, &message, offset)
+                                .await;
                             Job::MessagePart {
                                 revision,
                                 session_id,
                                 message,
-                                offset,
+                                claim,
                                 outcome,
                             }
                         });
@@ -6403,18 +6405,11 @@ async fn window_loop(
                     revision,
                     session_id,
                     message,
-                    offset,
+                    claim,
                     outcome,
                 })) => {
                     publish(&workspace, &snapshot, revision, |state| {
-                        settle_message_part(
-                            state,
-                            revision,
-                            &session_id,
-                            &message,
-                            offset,
-                            outcome,
-                        );
+                        settle_message_part(state, revision, &session_id, &message, claim, outcome);
                     });
                 }
                 Some(Ok(Job::MoreTranscript {
@@ -9979,6 +9974,15 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
             state.chat.files = previous.files;
             state.chat.pending_inputs = previous.pending_inputs;
             state.chat.transcript_pages = previous.transcript_pages;
+            if let Some(part) = state
+                .chat
+                .transcript_pages
+                .as_mut()
+                .and_then(|history| history.reading.part.as_mut())
+                && part.request.take().is_some()
+            {
+                part.error = Some("The connection changed before this part loaded.".into());
+            }
             state.chat.transcript_history = previous.transcript_history;
             state.chat.captured_origins = previous.captured_origins;
             state.chat.directories = previous.directories;
@@ -10806,9 +10810,11 @@ async fn refresh_with_overlay(
                     .and_then(|history| history.error.clone());
                 reading.failed_before = error.is_some();
                 reading.pending = None;
-                reading
-                    .part
-                    .take_if(|part| !page.large.contains(&part.message));
+                if let Some(history) = resident {
+                    reading
+                        .part
+                        .take_if(|part| !page.keeps_part(&history.page, &part.message));
+                }
                 if let Some(history) = resident
                     && (history.page.first() != page.first() || history.page.gap != page.gap)
                 {
@@ -11474,15 +11480,24 @@ struct TranscriptClaim {
     request: u64,
 }
 
+impl TranscriptClaim {
+    fn new(generation: u64) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+        Self {
+            generation,
+            request: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
 fn claim_transcript_page(
     state: &mut ui::State,
     revision: u64,
     session_id: &str,
     place: &Place,
 ) -> Option<TranscriptClaim> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
     let generation = state.connection.generation;
     if state.connection.revision() != Some(revision)
         || state.chat.selected_session.as_deref() != Some(session_id)
@@ -11528,11 +11543,9 @@ fn claim_transcript_page(
     history.error = None;
     history.reading.failed_before = false;
     history.reading.pending = Some(place.clone());
-    history.reading.request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
-    Some(TranscriptClaim {
-        generation,
-        request: history.reading.request,
-    })
+    let claim = TranscriptClaim::new(generation);
+    history.reading.request = claim.request;
+    Some(claim)
 }
 
 fn resident_head<'a>(state: &'a ui::State, id: &str) -> Option<&'a ui::TranscriptPages> {
@@ -11682,7 +11695,7 @@ fn show_transcript_page(state: &mut ui::State, revision: u64, transcript: worksp
         history
             .reading
             .part
-            .take_if(|part| !transcript.page.large.contains(&part.message));
+            .take_if(|part| !transcript.page.keeps_part(&history.page, &part.message));
         history.page = transcript.page;
         history.reading.failed_before = false;
         history.error = None;
@@ -11743,22 +11756,45 @@ fn claim_message_part(
     revision: u64,
     session_id: &str,
     message: &str,
-) -> bool {
-    let current = state.connection.revision() == Some(revision)
-        && state.chat.selected_session.as_deref() == Some(session_id);
-    let Some(history) = state.chat.transcript_pages.as_mut().filter(|history| {
-        current
-            && history.revision == revision
-            && history.page.large.contains(message)
-            && !matches!(&history.reading.part, Some(part) if part.slice == ui::Read::Loading)
-    }) else {
-        return false;
+    offset: u64,
+) -> Option<TranscriptClaim> {
+    let history = ui::current_pages(state)?;
+    if history.revision != revision
+        || history.page.session != session_id
+        || !history.can_read_part(message)
+    {
+        return None;
+    }
+    let part = history
+        .reading
+        .part
+        .as_ref()
+        .filter(|part| part.message == message);
+    let allowed = match part {
+        Some(part) if part.error.is_some() => offset == part.wanted,
+        Some(part) => {
+            part.previous.last() == Some(&offset)
+                || part
+                    .slice
+                    .as_ref()
+                    .is_some_and(|slice| slice.next == Some(offset))
+        }
+        None => offset == 0,
     };
-    history.reading.part = Some(ui::LargePart {
+    if !allowed {
+        return None;
+    }
+    let claim = TranscriptClaim::new(history.generation);
+    let slot = &mut state.chat.transcript_pages.as_mut()?.reading.part;
+    slot.take_if(|part| part.message != message);
+    let part = slot.get_or_insert_with(|| ui::LargePart {
         message: message.into(),
-        slice: ui::Read::Loading,
+        ..Default::default()
     });
-    true
+    part.request = Some(claim.request);
+    part.wanted = offset;
+    part.error = None;
+    Some(claim)
 }
 
 fn settle_message_part(
@@ -11766,10 +11802,14 @@ fn settle_message_part(
     revision: u64,
     session_id: &str,
     message: &str,
-    offset: u64,
+    claim: TranscriptClaim,
     outcome: Result<AtRevision<workspace::SessionData<ui::MessageSlice>>, WorkspaceError>,
 ) {
-    if state.chat.selected_session.as_deref() != Some(session_id) {
+    if ui::current_pages(state).is_none_or(|history| {
+        history.revision != revision
+            || history.generation != claim.generation
+            || history.page.session != session_id
+    }) {
         return;
     }
     let Some(part) = state
@@ -11777,21 +11817,49 @@ fn settle_message_part(
         .transcript_pages
         .as_mut()
         .and_then(|history| history.reading.part.as_mut())
-        .filter(|part| part.message == message && part.slice == ui::Read::Loading)
+        .filter(|part| part.message == message && part.request == Some(claim.request))
     else {
         return;
     };
-    part.slice = match outcome {
-        Ok(read)
-            if read.revision == revision
-                && read.value.session_id == session_id
-                && read.value.data.offset <= offset =>
-        {
-            ui::Read::Ready(read.value.data)
+    part.request = None;
+    let slice = match outcome {
+        Ok(read) if read.revision == revision && read.value.session_id == session_id => {
+            read.value.data
         }
-        Ok(_) => ui::Read::Failed(INVALID_DATA.to_string()),
-        Err(error) => ui::Read::Failed(error.to_string()),
+        Ok(_) => {
+            part.error = Some(INVALID_DATA.to_string());
+            return;
+        }
+        Err(error) => {
+            part.error = Some(error.to_string());
+            return;
+        }
     };
+    if let Some(current) = &part.slice
+        && (slice.revision != current.revision || slice.total != current.total)
+    {
+        part.slice = None;
+        part.previous.clear();
+        part.wanted = 0;
+        part.error = Some("This message changed. Read it again from the beginning.".into());
+        return;
+    }
+    if slice.offset != part.wanted {
+        part.error = Some(INVALID_DATA.to_string());
+        return;
+    }
+    if let Some(current) = &part.slice {
+        if slice.offset < current.offset {
+            if slice.next != Some(current.offset) {
+                part.error = Some(INVALID_DATA.to_string());
+                return;
+            }
+            part.previous.pop();
+        } else {
+            part.previous.push(current.offset);
+        }
+    }
+    part.slice = Some(Arc::new(slice));
 }
 
 fn invalidate_project_home(snapshot: &Snapshot) {
@@ -22197,6 +22265,203 @@ mod workspace_page_tests {
     }
 
     #[test]
+    fn shortened_assistant_interrupted_read_can_reopen_after_reconnect() {
+        let snapshot = Snapshot::default();
+        let session = "ses_example";
+        let mut view = View {
+            selected: Some(session.into()),
+            ..View::default()
+        };
+        let origin = url::Url::parse("http://127.0.0.1/").unwrap();
+        let source = Some((&origin, "epoch"));
+        connection_ready(
+            &mut view,
+            &snapshot,
+            1,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            source,
+        );
+        let page = |rows: Value, unchanged: bool| {
+            let mut data = transcript_snapshot(rows, None);
+            data["data"]["headToken"] = json!("tail-only");
+            data["data"]["headUnchanged"] = json!(unchanged);
+            let mut page =
+                workspace::transcript_paging::Page::parse(&data["data"], session).unwrap();
+            page.origin = Some(origin.clone());
+            page.paged = true;
+            page
+        };
+        let mut tail = page(
+            json!([{"id":"msg_latest","type":"user","text":"Latest","time":{"created":4}}]),
+            false,
+        );
+        tail.before = Some("prior".into());
+        let prior = page(
+            json!([{"id":"msg_a","type":"assistant","agent":"build","time":{"created":1,"completed":2},
+            "metadata":{"ycoding.shortened":true},"content":[{"type":"text","text":"Preview"}]}]),
+            false,
+        );
+        let page_with_history = tail.older(prior).unwrap();
+        let transcript = Workspace::project_transcript(page_with_history).unwrap();
+        let mut interrupted = None;
+        update(&snapshot, |state| {
+            state.chat.selected_session = Some(session.into());
+            state.chat.transcript_pages = Some(ui::TranscriptPages {
+                revision: 1,
+                generation: state.connection.generation,
+                page: transcript.page,
+                loading: false,
+                error: None,
+                prepend: 1,
+                reading: Default::default(),
+            });
+            state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: transcript
+                    .messages
+                    .into_iter()
+                    .map(ui_transcript_message)
+                    .collect(),
+            });
+            interrupted = claim_message_part(state, 1, session, "msg_a", 0);
+            assert!(interrupted.is_some());
+            assert!(claim_message_part(state, 1, session, "msg_a", 0).is_none());
+        });
+        mark_connection(
+            &snapshot,
+            connection::State::Reconnecting {
+                mode: Mode::Shared,
+                cause: connection::LifecycleError::Stream,
+            },
+        );
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            2,
+            ui::Mode::Shared,
+            source,
+        );
+        update(&snapshot, |state| {
+            assert!(revalidate_transcript(
+                state,
+                session,
+                2,
+                &page(json!([]), true)
+            ));
+            assert_eq!(
+                crate::view::visible(&state.chat.transcript, Some(2)).unwrap()[0].text,
+                "Preview"
+            );
+            let claim = |state: &mut ui::State, revision, offset| {
+                claim_message_part(state, revision, session, "msg_a", offset)
+            };
+            assert!(claim(state, 1, 0).is_none());
+            let request = claim(state, 2, 0)
+                .expect("the interrupted read must not leave this row loading forever");
+            settle_message_part(
+                state,
+                1,
+                session,
+                "msg_a",
+                interrupted.unwrap(),
+                Err(INVALID_DATA),
+            );
+            assert!(claim(state, 2, 0).is_none());
+            settle_message_part(state, 2, session, "msg_a", request, Err(INVALID_DATA));
+            let retry = claim(state, 2, 0).expect("a failed read must offer retry");
+            let read = |offset, text: &str, next, revision: &str| {
+                Ok(AtRevision {
+                    revision: 2,
+                    value: workspace::SessionData {
+                        session_id: session.into(),
+                        data: ui::MessageSlice {
+                            revision: revision.into(),
+                            offset,
+                            next,
+                            total: 12,
+                            text: text.into(),
+                        },
+                    },
+                })
+            };
+            let shown = |state: &ui::State| {
+                state
+                    .chat
+                    .transcript_pages
+                    .as_ref()
+                    .unwrap()
+                    .reading
+                    .part
+                    .as_ref()
+                    .unwrap()
+                    .clone()
+            };
+            settle_message_part(
+                state,
+                2,
+                session,
+                "msg_a",
+                request,
+                read(0, "stale", Some(5), "old"),
+            );
+            assert!(claim(state, 2, 0).is_none());
+            settle_message_part(
+                state,
+                2,
+                session,
+                "msg_a",
+                retry,
+                read(0, "🌱", Some(4), "a"),
+            );
+            assert!(claim(state, 2, 3).is_none());
+            let second = claim(state, 2, 4).unwrap();
+            assert_eq!(shown(state).slice.unwrap().text, "🌱");
+            settle_message_part(state, 2, session, "msg_a", second, Err(INVALID_DATA));
+            assert_eq!(shown(state).slice.unwrap().text, "🌱");
+            assert_eq!(shown(state).wanted, 4);
+            let second = claim(state, 2, 4).unwrap();
+            settle_message_part(
+                state,
+                2,
+                session,
+                "msg_a",
+                second,
+                read(4, "ก", Some(7), "a"),
+            );
+            let last = claim(state, 2, 7).unwrap();
+            settle_message_part(
+                state,
+                2,
+                session,
+                "msg_a",
+                last,
+                read(7, "world", None, "a"),
+            );
+            assert_eq!(shown(state).previous.last(), Some(&4));
+            let back = claim(state, 2, 4).unwrap();
+            settle_message_part(state, 2, session, "msg_a", back, read(4, "ก", Some(7), "a"));
+            assert_eq!(shown(state).previous.last(), Some(&0));
+            let next = claim(state, 2, 7).unwrap();
+            settle_message_part(
+                state,
+                2,
+                session,
+                "msg_a",
+                next,
+                read(7, "other", None, "b"),
+            );
+            assert!(shown(state).slice.is_none());
+            assert_eq!(shown(state).wanted, 0);
+            assert!(claim(state, 2, 7).is_none());
+            assert!(claim(state, 2, 0).is_some());
+        });
+    }
+
+    #[test]
     fn transcript_paging_rejects_duplicate_and_stale_results_and_allows_retry() {
         let page = workspace::transcript_paging::Page::parse(
             &transcript_snapshot(json!([]), Some("cursor"))["data"],
@@ -22339,6 +22604,65 @@ mod workspace_page_tests {
         assert!(!history.loading);
         assert!(history.page.before.is_none());
         assert_eq!(history.prepend, 1);
+    }
+
+    #[compio::test]
+    async fn shortened_assistant_parts_are_readable_text_from_the_exact_message_and_byte_range() {
+        use workspace_support::{assert_request_data, operation, success};
+
+        let cases = [
+            json!({"revision":"a","offset":0,"text":"🌱","next":4,"total":7}),
+            json!({"revision":"a","offset":4,"text":"ก","total":7}),
+            json!({"revision":"a","offset":0,"text":"","total":0}),
+            json!({"revision":"a","offset":0,"text":"🌱","next":1,"total":7}),
+            json!({"revision":"a","offset":0,"text":"🌱","total":7}),
+            json!({"revision":"a","offset":0,"text":"🌱","total":3}),
+            json!({"revision":"a","offset":0,"text":"","next":0,"total":7}),
+            json!({"revision":"a","offset":0,"text":"🌱","total":4}),
+            json!({"revision":"a","offset":4,"text":"ก","total":7}),
+        ];
+        for (index, slice) in cases.into_iter().enumerate() {
+            let offset = if index == 1 { 4 } else { 0 };
+            let peer = workspace_support::Script::new(move |request| {
+                assert_eq!(operation(&request).diagnostic_name, "session.message");
+                assert_eq!(request.scope.target, Some(session_scope("ses_example")));
+                assert_request_data(
+                    &request,
+                    json!({
+                        "params":{"sessionID":"ses_example","messageID":"msg_answer"},
+                        "query":{"offset":offset,"limit":65536}
+                    }),
+                );
+                let id = if index == 7 {
+                    "msg_other"
+                } else {
+                    "msg_answer"
+                };
+                let data = json!({"id":id,"type":"assistant","agent":"build","model":{"id":"m","providerID":"fixture"},"time":{"created":2,"completed":3},"content":[{"type":"text","text":"Preview"}]});
+                let result = success(request, json!({"data":data,"slice":slice}));
+                Box::pin(async move { Ok(result) })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(4, peer.clone()).unwrap();
+            assert!(
+                workspace
+                    .message_part(3, "ses_example", "msg_answer", offset)
+                    .await
+                    .is_err()
+            );
+            let result = workspace
+                .message_part(4, "ses_example", "msg_answer", offset)
+                .await;
+            if let Some(expected) = ["🌱", "ก", ""].get(index) {
+                let part = result.unwrap().value.data;
+                assert_eq!(part.text, *expected);
+                assert_eq!(part.revision, "a");
+                assert_eq!(part.offset, offset);
+            } else {
+                assert!(result.is_err(), "accepted part {index}");
+            }
+            assert_eq!(peer.calls().len(), 1);
+        }
     }
 
     #[compio::test]

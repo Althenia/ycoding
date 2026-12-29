@@ -155,6 +155,17 @@ describe("remote workspace documentation", () => {
     }
   })
 
+  test("explains the terminal finder, defaults and the scope of Escape", () => {
+    const text = JSON.stringify(findDocPage("usage/tui")?.sections)
+    for (const term of ["F2", "All screens", "F3", "F4", "F5", "F6", "Meetings", "Shift+F6", "F11", "ctrl+x, then /", "/commands", "foreground run"]) expect(text).toContain(term)
+    expect(text).toContain('"ctrl+x, then Shift+Q","Manage queued prompts."')
+    expect(text).toContain('"ctrl+x, then q","Exit the application."')
+    expect(text).not.toContain("Leader+q")
+    expect(text).not.toContain("b / c / q")
+    expect(text).not.toContain("press F6 to search Sessions")
+    expect(text).not.toContain("compaction notices")
+  })
+
   test("documents Focus navigation, distinguishes creation from detail, and keeps Session links device-scoped", () => {
     const remote = findDocPage("usage/remote")
     const text = JSON.stringify(remote?.sections)

@@ -29,12 +29,12 @@ pub(crate) enum Kind {
     SideChats,
     VoiceMenu,
     MeetingMenu,
+    Destination(&'static str),
 }
 
 #[derive(Default)]
 pub(crate) struct Cursor {
     pub(crate) selected: usize,
-    pub(crate) tab: usize,
     pub(crate) expanded: Option<usize>,
     pub(crate) target: Option<String>,
     pub(crate) writing: Option<String>,
@@ -43,6 +43,7 @@ pub(crate) struct Cursor {
 }
 
 pub(crate) struct Page {
+    pub(crate) detail: Option<Box<crate::session::destinations::Detail>>,
     pub(crate) kind: Kind,
     pub(crate) cursor: Cursor,
     offset: Cell<usize>,
@@ -52,12 +53,12 @@ pub(crate) struct Page {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Act {
     Run(Command),
-    Manage(crate::switcher::Op),
     Copy(String),
-    Tab(usize),
+    Tab(String),
+    Shell(String, String),
+    Source(String),
     Expand(usize),
     Turn(crate::recall::Turn),
-    Mention,
     EditGoal,
     VoiceSettings,
     Switch(String),
@@ -66,6 +67,16 @@ pub(crate) enum Act {
     Type(String, Key),
     Send(String),
     Close,
+}
+
+impl Act {
+    fn identity(&self) -> String {
+        match self {
+            Self::Switch(id) | Self::Focus(id) | Self::Send(id) | Self::Type(id, _) => id.clone(),
+            Self::Copy(text) => crate::session::destinations::fingerprint(text.as_bytes()),
+            _ => format!("{self:?}"),
+        }
+    }
 }
 
 enum Block {
@@ -113,21 +124,36 @@ impl Page {
     pub(crate) fn open(kind: Kind) -> Self {
         Self {
             kind,
+            detail: None,
             cursor: Cursor::default(),
             offset: Cell::new(0),
             hits: RefCell::default(),
         }
     }
 
+    pub(crate) fn pin_latest_tool(&mut self, app: &App) {
+        self.cursor.target = turn::latest_tool(app);
+    }
+
+    pub(crate) fn editing(&self) -> bool {
+        self.cursor.writing.is_some()
+            || self
+                .detail
+                .as_deref()
+                .is_some_and(crate::session::destinations::Detail::editing)
+    }
+
     pub(crate) fn popup(&self) -> bool {
-        matches!(
-            self.kind,
-            Kind::Attach | Kind::More | Kind::VoiceMenu | Kind::MeetingMenu
-        )
+        self.detail.is_none()
+            && matches!(self.kind, Kind::More | Kind::VoiceMenu | Kind::MeetingMenu)
     }
 
     pub(crate) fn heading(&self) -> &'static str {
+        if let Some(detail) = self.detail.as_deref() {
+            return detail.title();
+        }
         match self.kind {
+            Kind::Destination(id) => crate::session::destinations::title(id),
             Kind::Attach => "Attach",
             Kind::More => "More tools",
             Kind::Location => "New chat location",
@@ -144,10 +170,8 @@ impl Page {
 
     fn blocks(&self, app: &App) -> Vec<Block> {
         match self.kind {
-            Kind::Attach => menus::attach(),
+            Kind::Destination(_) | Kind::Attach | Kind::Location | Kind::Manage => Vec::new(),
             Kind::More => menus::more(app),
-            Kind::Location => sessions::location(app),
-            Kind::Manage => sessions::manage(app),
             Kind::Goal => turn::goal(app),
             Kind::Profile => turn::profile(app),
             Kind::ToolDetails => turn::tool_details(app, &self.cursor),
@@ -238,7 +262,14 @@ impl Page {
                     .hits
                     .borrow()
                     .iter()
-                    .find(|(at, cols, _)| Some(*at) == line && cols.contains(col))
+                    .find(|(at, cols, _)| {
+                        Some(*at) == line
+                            && if self.popup() {
+                                cols.contains(col)
+                            } else {
+                                atelier::page_col(*col, size).is_some_and(|x| cols.contains(&x))
+                            }
+                    })
                     .map(|(_, _, index)| *index);
                 let index = hit?;
                 self.cursor.selected = index;
@@ -381,6 +412,9 @@ struct Laid {
 
 pub(crate) fn frame(app: &App, page: &Page, size: (usize, usize), tick: usize) -> Frame {
     let (width, height) = atelier::page_body(size, 0);
+    if let Some(detail) = page.detail.as_deref() {
+        return detail.frame(app, size, tick);
+    }
     let mut laid = page.layout(app, width, PAD, BACKGROUND);
     laid.lines.insert(0, chrome::empty(width));
     let view = height.saturating_sub(1);
@@ -410,7 +444,32 @@ pub(crate) fn frame(app: &App, page: &Page, size: (usize, usize), tick: usize) -
         lines,
         cursor: None,
     };
-    atelier::page_frame(app, size, page.heading(), tick, body, 0)
+    let frame = atelier::page_frame(app, size, page.heading(), tick, body, 0);
+    let actions = page.actions(app);
+    let (x, y, _, _) = atelier::page_geometry(size);
+    let hits = page
+        .hits
+        .borrow()
+        .iter()
+        .filter_map(|(line, cols, index)| {
+            let row = line.checked_sub(offset).filter(|r| *r < view)?;
+            let action = actions.get(*index)?;
+            let click = Key::Click {
+                col: x + cols.start,
+                row: y + row,
+            };
+            Some(atelier::Hotspot {
+                row,
+                cols: cols.clone(),
+                intent: atelier::Intent::Item(
+                    format!("{}:{index}:{}", page.heading(), action.identity()),
+                    vec![click],
+                ),
+            })
+        })
+        .collect();
+    atelier::page_hits(app, size, 0, hits);
+    frame
 }
 
 fn hint_line(
@@ -420,7 +479,20 @@ fn hint_line(
     bg: crate::style::Color,
     (above, below): (usize, usize),
 ) -> Line {
-    let mut hint = if page.cursor.writing.is_some() {
+    let hint = page_hint(page.cursor.writing.is_some(), above, below);
+    let hint = terminal::trim_cells(&hint, width.saturating_sub(pad * 2));
+    chrome::line(
+        vec![
+            (style(TEXT, bg, false), " ".repeat(pad)),
+            (style(SUBDUED, bg, false), hint),
+        ],
+        width,
+        bg,
+    )
+}
+
+pub(crate) fn page_hint(writing: bool, above: usize, below: usize) -> String {
+    let mut hint = if writing {
         "esc leaves the box".to_owned()
     } else {
         "esc close".to_owned()
@@ -433,15 +505,7 @@ fn hint_line(
         };
         hint.push_str(&format!(" · {arrows} · PgUp PgDn scroll"));
     }
-    let hint = terminal::trim_cells(&hint, width.saturating_sub(pad * 2));
-    chrome::line(
-        vec![
-            (style(TEXT, bg, false), " ".repeat(pad)),
-            (style(SUBDUED, bg, false), hint),
-        ],
-        width,
-        bg,
-    )
+    hint
 }
 
 pub(crate) fn popup(app: &App, page: &Page, frame: &mut Frame) {
@@ -495,6 +559,31 @@ pub(crate) fn popup(app: &App, page: &Page, frame: &mut Frame) {
         .hits
         .into_iter()
         .map(|(line, cols, index)| (top + line + 1, cols.start + left..cols.end + left, index))
+        .collect();
+    let actions = page.actions(app);
+    *app.page_spots.borrow_mut() = page
+        .hits
+        .borrow()
+        .iter()
+        .filter_map(|(row, cols, index)| {
+            let action = actions.get(*index)?;
+            let cols = cols.start..cols.end.min(frame.width);
+            if *row >= frame.lines.len() || cols.is_empty() {
+                return None;
+            }
+            let click = Key::Click {
+                row: *row,
+                col: cols.start,
+            };
+            Some(atelier::Hotspot {
+                row: *row,
+                cols,
+                intent: atelier::Intent::Item(
+                    format!("{}:{index}:{}", page.heading(), action.identity()),
+                    vec![click],
+                ),
+            })
+        })
         .collect();
     frame.cursor = None;
 }

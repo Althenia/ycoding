@@ -54,7 +54,7 @@ impl Key {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct State {
     pub view: View,
     pub focus: Option<Key>,
@@ -62,8 +62,11 @@ pub(crate) struct State {
     pub pinned: bool,
     pub from_board: bool,
     pub composing: bool,
-    pub event: Option<(String, usize)>,
-    pub top: Option<(String, usize)>,
+    pub parked: bool,
+    pub event: Option<crate::river::Point>,
+    pub top: Option<crate::river::Point>,
+    pub card: Option<Box<crate::atelier::Intent>>,
+    pub saved: Option<Box<Saved>>,
     pub collapsed: [bool; LANES],
     pub classic: bool,
     pub column: usize,
@@ -110,8 +113,9 @@ pub(crate) fn spans(messages: &[&Value]) -> Vec<Span> {
         let rows = &messages[span.start..span.end];
         span.prompt
             || rows.iter().any(|message| {
-                !matches!(field(message, "type"), Some("system" | "synthetic"))
-                    || !crate::message::internal(message)
+                message["type"] != "compaction"
+                    && (!matches!(field(message, "type"), Some("system" | "synthetic"))
+                        || !crate::message::internal(message))
             })
     });
     result
@@ -125,6 +129,7 @@ fn final_text(messages: &[&Value], span: &Span) -> Option<(usize, usize)> {
                 message["content"].as_array().and_then(|parts| {
                     parts.iter().rposition(|part| {
                         part["type"] == "text"
+                            && part["hidden"] != true
                             && !field(part, "text").unwrap_or_default().trim().is_empty()
                     })
                 })
@@ -269,6 +274,8 @@ pub(crate) struct Child {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FileChange {
+    pub message: String,
+    final_placement: bool,
     pub path: String,
     pub additions: u64,
     pub deletions: u64,
@@ -321,6 +328,19 @@ pub(crate) struct Unit {
 }
 
 impl Unit {
+    pub(crate) fn event_change(&self, event: &Event) -> Option<&FileChange> {
+        if event.kind != EventKind::Artifact || event.status != "completed" {
+            return None;
+        }
+        self.changes
+            .iter()
+            .filter(|change| {
+                change.path == event.label
+                    && (change.message == event.message || change.final_placement)
+            })
+            .min_by_key(|change| change.message != event.message)
+    }
+
     pub(crate) fn preview(&self) -> &str {
         self.reason
             .as_deref()
@@ -408,6 +428,9 @@ pub(crate) enum EventKind {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Event {
     pub message: String,
+    pub call: Option<String>,
+    pub part: usize,
+    pub shell: Option<String>,
     pub kind: EventKind,
     pub label: String,
     pub status: String,
@@ -416,22 +439,98 @@ pub(crate) struct Event {
     pub child: Option<usize>,
 }
 
-fn event(message: &str, created: Option<u64>, part: &Value, children: &[Child]) -> Option<Event> {
+pub(crate) fn tool_state(part: &Value) -> &str {
+    let state = &part["state"];
+    let details = &state["structured"];
+    if state["error"]["type"] == "aborted" {
+        return "cancelled";
+    }
+    if !state["error"].is_null() {
+        return "error";
+    }
+    if field(part, "name").map(display) == Some("shell") {
+        if details["timeout"] == true {
+            return "timeout";
+        }
+        if details["memoryLimit"] == true {
+            return "memory limit";
+        }
+        if details["exit"].as_f64().is_some_and(|exit| exit != 0.) {
+            return "error";
+        }
+        if field(details, "shellID").is_some()
+            && details["exit"].is_null()
+            && state["status"] == "completed"
+        {
+            return "background";
+        }
+    }
+    match field(state, "status") {
+        Some("failed" | "lost") => "error",
+        Some("completed")
+            if state["content"].is_null()
+                && state["output"].is_null()
+                && state["structured"].is_null() =>
+        {
+            "unknown"
+        }
+        Some(status) => status,
+        None => "unknown",
+    }
+}
+
+fn interval(part: &Value) -> (Option<u64>, Option<u64>) {
+    let time = &part["time"];
+    let reported = &part["state"]["time"];
+    let start = time["ran"]
+        .as_u64()
+        .or_else(|| time["start"].as_u64())
+        .or_else(|| reported["start"].as_u64())
+        .or_else(|| time["created"].as_u64());
+    let end = time["completed"]
+        .as_u64()
+        .or_else(|| time["end"].as_u64())
+        .or_else(|| reported["end"].as_u64());
+    (
+        start,
+        end.filter(|end| start.is_none_or(|start| *end >= start)),
+    )
+}
+
+fn event(message: &Value, ordinal: usize, part: &Value, children: &[Child]) -> Option<Event> {
+    let id = field(message, "id")?;
+    if part["hidden"] == true {
+        return None;
+    }
+    let (start, end) = interval(part);
     match field(part, "type")? {
         "text" => Some(Event {
-            message: message.into(),
+            message: id.into(),
+            part: ordinal,
+            call: None,
+            shell: None,
             kind: EventKind::Reply,
-            label: first_line(field(part, "text")?)?,
-            status: "completed".into(),
-            start: part["time"]["start"].as_u64().or(created),
-            end: None,
+            label: first_line(&crate::answer::prose(message, field(part, "text")?))?,
+            status: if !message["error"].is_null() {
+                "error"
+            } else if end.is_some() || message["time"]["completed"].is_number() {
+                "completed"
+            } else {
+                "unknown"
+            }
+            .into(),
+            start: start
+                .or(end)
+                .or_else(|| message["time"]["completed"].as_u64()),
+            end,
             child: None,
         }),
-        "tool"
-            if field(part, "name").map(display) == Some("subagent")
-                || crate::message::tool_visible(part, true) =>
-        {
-            let name = display(field(part, "name").unwrap_or_default());
+        "tool" => {
+            let name = field(part, "name").unwrap_or("tool");
+            let name = match display(name) {
+                "generic" => name,
+                kind => kind,
+            };
             let state = &part["state"];
             let input = &state["input"];
             let child = (name == "subagent")
@@ -455,16 +554,20 @@ fn event(message: &str, created: Option<u64>, part: &Value, children: &[Child]) 
                 (EventKind::Artifact, Some(target)) => target,
                 (_, Some(target)) if name == "shell" => target,
                 (_, Some(target)) => format!("{name} {target}"),
-                (_, None) => name.into(),
+                (_, None) => terminal::safe(name),
             };
-            let time = &state["time"];
             Some(Event {
-                message: message.into(),
+                message: id.into(),
+                part: ordinal,
+                call: field(part, "id").map(str::to_owned),
+                shell: field(&state["structured"], "shellID")
+                    .filter(|_| name == "shell")
+                    .map(str::to_owned),
                 kind,
-                label,
-                status: field(state, "status").unwrap_or("completed").into(),
-                start: time["start"].as_u64().or(created),
-                end: time["end"].as_u64(),
+                label: terminal::safe(&label),
+                status: terminal::safe(tool_state(part)),
+                start,
+                end,
                 child,
             })
         }
@@ -472,7 +575,7 @@ fn event(message: &str, created: Option<u64>, part: &Value, children: &[Child]) 
     }
 }
 
-fn task_active(state: &str) -> bool {
+pub(crate) fn task_active(state: &str) -> bool {
     matches!(
         state,
         "running"
@@ -554,11 +657,28 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                         .iter()
                         .find(|task| field(task, "sessionID") == Some(session));
                     let tool_input = &part["state"]["input"];
-                    let time = &part["state"]["time"];
+                    let (start, end) = interval(part);
+                    let state = task
+                        .and_then(|task| field(task, "state"))
+                        .unwrap_or_else(|| match tool_state(part) {
+                            "error" => "failed",
+                            "completed" if part["state"]["structured"]["background"] == true => {
+                                "unknown"
+                            }
+                            other => other,
+                        });
+                    let started = task
+                        .and_then(|task| task["time"]["created"].as_u64())
+                        .or(start);
+                    let ended = if task_active(state) {
+                        None
+                    } else {
+                        task.map_or(end, |task| task["time"]["updated"].as_u64())
+                    };
                     Some(Child {
                         message: (*message).into(),
-                        started: time["start"].as_u64(),
-                        ended: time["end"].as_u64(),
+                        started,
+                        ended,
                         session: session.into(),
                         agent: task
                             .and_then(|task| field(task, "agent"))
@@ -571,15 +691,8 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                             .map(terminal::safe)
                             .unwrap_or_default(),
                         model: task.and_then(|task| model_label(&task["model"])),
-                        state: task.and_then(|task| field(task, "state")).map_or_else(
-                            || match field(&part["state"], "status") {
-                                Some("completed") => "completed".into(),
-                                Some("error") => "failed".into(),
-                                _ => "running".into(),
-                            },
-                            str::to_owned,
-                        ),
-                        result: (part["state"]["status"] == "completed")
+                        state: terminal::safe(state),
+                        result: (state == "completed" && part["state"]["status"] == "completed")
                             .then(|| crate::message::output_of(part))
                             .flatten()
                             .and_then(|text| first_line(&text)),
@@ -596,7 +709,7 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                 {
                     continue;
                 }
-                let state = field(task, "state").unwrap_or("running");
+                let state = field(task, "state").unwrap_or("unknown");
                 let created = task["time"]["created"].as_u64();
                 let updated = task["time"]["updated"].as_u64();
                 let belongs = match started {
@@ -626,14 +739,18 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                     result: None,
                 });
             }
+            let placement = last.and_then(|message| field(message, "id"));
             let changes = input
                 .changes
                 .iter()
-                .filter(|group| {
-                    field(group, "placementMessageID").is_some_and(|id| ids.contains(id))
-                })
                 .filter_map(|group| {
+                    let message = field(group, "placementMessageID")?;
+                    if !ids.contains(message) {
+                        return None;
+                    }
                     Some(FileChange {
+                        message: message.into(),
+                        final_placement: placement == Some(message),
                         path: terminal::safe(field(group, "path")?),
                         additions: group["additions"].as_u64().unwrap_or(0),
                         deletions: group["deletions"].as_u64().unwrap_or(0),
@@ -648,9 +765,7 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                     command: field(&part["state"]["input"], "command")
                         .and_then(first_line)
                         .unwrap_or_else(|| "shell".into()),
-                    status: field(&part["state"], "status")
-                        .unwrap_or("completed")
-                        .into(),
+                    status: terminal::safe(tool_state(part)),
                 })
                 .collect();
             let outcomes = tools
@@ -658,17 +773,14 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                 .filter_map(|(message, part)| {
                     let name = display(field(part, "name").unwrap_or_default());
                     matches!(name, "edit" | "write" | "patch" | "shell" | "question").then(|| {
-                        let time = &part["state"]["time"];
+                        let (start, end) = interval(part);
                         Step {
                             message: (*message).into(),
                             name: name.into(),
                             target: target(&part["state"]["input"]),
-                            status: field(&part["state"], "status")
-                                .unwrap_or("completed")
-                                .into(),
-                            duration: time["end"]
-                                .as_u64()
-                                .zip(time["start"].as_u64())
+                            status: terminal::safe(tool_state(part)),
+                            duration: end
+                                .zip(start)
                                 .and_then(|(end, start)| end.checked_sub(start)),
                         }
                     })
@@ -680,6 +792,9 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                 .skip(tool_children_len)
                 .map(|(child_index, child)| Event {
                     message: span.id.clone(),
+                    part: 0,
+                    call: None,
+                    shell: None,
                     kind: EventKind::Subagent,
                     label: if child.description.is_empty() {
                         child.agent.clone()
@@ -687,21 +802,21 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                         format!("{} · {}", child.agent, child.description)
                     },
                     status: child.state.clone(),
-                    start: child.started.or(started),
+                    start: child.started,
                     end: child.ended,
                     child: Some(child_index),
                 })
                 .collect();
             events.extend(assistants.iter().flat_map(|message| {
-                let id = field(message, "id").unwrap_or_default();
-                let created = message["time"]["created"].as_u64();
                 message["content"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|part| event(id, created, part, &children))
+                    .enumerate()
+                    .filter_map(|(ordinal, part)| event(message, ordinal, part, &children))
                     .collect::<Vec<_>>()
             }));
+            events.sort_by_key(|row| row.start.unwrap_or(u64::MAX));
             let current = active
                 .then(|| {
                     last.and_then(|message| message["content"].as_array())
@@ -715,6 +830,21 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
             });
             let outcome = if range[0]["unsent"] == true {
                 Outcome::Unsent
+            } else if !active
+                && error.is_some_and(Value::is_null)
+                && last.is_some_and(|message| {
+                    message["time"]["completed"].is_null()
+                        || message["finish"] == "error"
+                        || answer.is_none()
+                })
+            {
+                if last.is_some_and(|message| message["finish"] == "error")
+                    || events.iter().any(|event| event.status == "error")
+                {
+                    Outcome::Failed
+                } else {
+                    Outcome::NoReply
+                }
             } else {
                 settle(error, active, waiting)
             };
@@ -831,22 +961,36 @@ pub(crate) fn gate_keys(actions: &[String]) -> Vec<(&'static str, String)> {
         .collect()
 }
 
+fn gates(input: &Input, units: &[Unit]) -> Vec<Gate> {
+    let latest = units.iter().rfind(|unit| unit.outcome != Outcome::Unsent);
+    input
+        .gates
+        .iter()
+        .filter_map(|gate| {
+            let raised_by = if gate.session == input.session {
+                Key::Agent(latest?.id.clone())
+            } else {
+                let owner = units.iter().rev().find(|unit| {
+                    unit.children
+                        .iter()
+                        .any(|child| child.session == gate.session)
+                })?;
+                Key::Child(owner.id.clone(), gate.session.clone())
+            };
+            Some(Gate {
+                input: gate.clone(),
+                raised_by,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn timeline(input: Input) -> Board {
     #[cfg(test)]
     probe::built("timeline");
     let units = units(&input);
-    let latest = units.last().map(|unit| Key::Agent(unit.id.clone()));
     Board {
-        gates: input
-            .gates
-            .iter()
-            .filter_map(|gate| {
-                Some(Gate {
-                    input: gate.clone(),
-                    raised_by: latest.clone()?,
-                })
-            })
-            .collect(),
+        gates: gates(&input, &units),
         units,
         columns: Vec::new(),
         wires: Vec::new(),
@@ -880,29 +1024,7 @@ pub(crate) fn board(input: Input) -> Board {
     #[cfg(test)]
     probe::built("board");
     let units = units(&input);
-    let latest = units
-        .iter()
-        .rfind(|unit| unit.outcome != Outcome::Unsent)
-        .map(|unit| unit.id.clone());
-    let gates = input
-        .gates
-        .iter()
-        .filter_map(|gate| {
-            let raised_by = units
-                .iter()
-                .find_map(|unit| {
-                    unit.children
-                        .iter()
-                        .any(|child| child.session == gate.session)
-                        .then(|| Key::Child(unit.id.clone(), gate.session.clone()))
-                })
-                .or_else(|| latest.clone().map(Key::Agent))?;
-            Some(Gate {
-                input: gate.clone(),
-                raised_by,
-            })
-        })
-        .collect::<Vec<_>>();
+    let gates = gates(&input, &units);
     let mut wires = Vec::new();
     let columns = units
         .iter()

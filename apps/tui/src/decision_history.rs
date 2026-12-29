@@ -259,8 +259,13 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 pub(crate) const TITLE: &str = "Decision history";
-pub(crate) const FOOTER: &str =
-    "↑↓ select · PgUp/PgDn page · Home/End jump · r refresh · Esc close";
+const CONTROLS: [&str; 5] = [
+    "↑↓ select",
+    "PgUp/PgDn page",
+    "Home/End jump",
+    "r refresh",
+    "Esc close",
+];
 
 pub(crate) fn empty_message(state: &HistoryState) -> &str {
     if state.loading {
@@ -297,62 +302,42 @@ fn format_entry(entry: &Entry) -> (String, String, String) {
     )
 }
 
-pub(crate) fn frame_lines(
-    state: &HistoryState,
-    selected: usize,
-    room: usize,
-) -> Vec<(String, bool)> {
-    if room == 0 {
-        return Vec::new();
-    }
-    let mut rows = vec![(TITLE.to_owned(), true)];
-    if let Some(root) = &state.root_session_id {
-        rows.push((format!("Scope family: {root}"), false));
-    }
-    if state.error.is_some() && !state.entries.is_empty() {
-        rows.push((
-            format!(
-                "Refresh failed: {}",
-                state.error.as_deref().unwrap_or_default()
-            ),
-            false,
-        ));
-    }
-    if state.entries.is_empty() {
-        rows.push((empty_message(state).to_owned(), false));
-        rows.truncate(room);
-        return rows;
-    }
-    let available = room.saturating_sub(rows.len());
-    if available == 0 {
-        rows.truncate(room);
-        return rows;
-    }
-    let current = selected.min(state.entries.len() - 1);
-    let start = current.saturating_sub(available.saturating_sub(1));
-    for (index, entry) in state.entries.iter().enumerate().skip(start).take(available) {
-        let (title, timestamp, detail) = format_entry(entry);
-        let prefix = if index == current { "› " } else { "  " };
-        rows.push((
-            format!("{prefix}{title} · {timestamp} · {detail}"),
-            index == current,
-        ));
-    }
-    rows.truncate(room);
-    rows
-}
-
 pub(crate) fn panel(state: &HistoryState, selected: usize, size: (usize, usize)) -> CompactPanel {
-    let room = dialog::compact_geometry(size)
-        .2
-        .saturating_sub(dialog::INSET_RIGHT + 7);
+    let (_, _, width, height) = dialog::compact_geometry(size);
+    let room = width.saturating_sub(dialog::INSET_RIGHT + 7);
+    let mut footer = Vec::new();
+    if let Some(root) = &state.root_session_id {
+        footer.push(format!("Scope family: {root}"));
+    }
+    if let Some(error) = &state.error
+        && !state.entries.is_empty()
+    {
+        footer.push(format!("Refresh failed: {error}"));
+    }
+    let mut hints = String::new();
+    for control in CONTROLS {
+        if !hints.is_empty() {
+            if terminal::cell_width(&hints) + 3 + terminal::cell_width(control) > room {
+                footer.push(std::mem::take(&mut hints));
+            } else {
+                hints.push_str(" · ");
+            }
+        }
+        hints.push_str(control);
+    }
+    footer.push(hints);
+    let selected = selected.min(state.entries.len().saturating_sub(1));
+    let visible = height.saturating_sub(1 + footer.len()).max(1);
+    let first = (selected + 1).saturating_sub(visible);
     let options = state
         .entries
         .iter()
         .enumerate()
+        .skip(first)
+        .take(visible)
         .map(|(index, entry)| {
             let (title, timestamp, reference) = format_entry(entry);
-            let detail = if index == selected.min(state.entries.len() - 1) {
+            let detail = if index == selected {
                 Some(reference)
             } else {
                 summary(entry)
@@ -383,30 +368,21 @@ pub(crate) fn panel(state: &HistoryState, selected: usize, size: (usize, usize))
             }
         })
         .collect::<Vec<_>>();
-    let empty = empty_message(state);
-    let mut footer = Vec::new();
-    if let Some(root) = &state.root_session_id {
-        footer.push(format!("Scope family: {root}"));
-    }
-    if state.error.is_some() && !state.entries.is_empty() {
-        footer.push(format!(
-            "Refresh failed: {}",
-            state.error.as_deref().unwrap_or_default()
-        ));
-    }
-    footer.push(FOOTER.into());
     let mut panel = dialog::compact_panel(
         TITLE,
         &options,
         if options.is_empty() {
             usize::MAX
         } else {
-            selected.min(options.len() - 1)
+            selected - first
         },
-        empty,
+        empty_message(state),
         &footer,
         size,
     );
+    for (_, index) in &mut panel.options {
+        *index += first;
+    }
     for line in &mut panel.panel.lines {
         for (span, _) in &mut line.spans {
             if span.foreground_color == Some(crate::chrome::WARNING) {

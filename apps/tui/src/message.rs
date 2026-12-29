@@ -17,7 +17,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 
 const BACKGROUND: Color = crate::chrome::BACKGROUND;
 const SURFACE: Color = crate::dialog::PANEL;
-pub(crate) const PROMPT: Color = rgb(23, 36, 59);
+pub(crate) const PROMPT: Color = chrome::SHEET;
 const TEXT: Color = chrome::BACKGROUND_TEXT;
 const SUBDUED: Color = crate::chrome::SUBDUED;
 const INFO: Color = crate::chrome::INFO;
@@ -69,6 +69,7 @@ pub(crate) struct MarkdownRow {
     pub image: Option<ImageTarget>,
     pub table: Option<usize>,
     pub block: Option<Arc<str>>,
+    explore: bool,
     pub copy: terminal::CopyMeta,
     pub decoration: bool,
 }
@@ -81,6 +82,7 @@ impl MarkdownRow {
             image: None,
             table: None,
             block: None,
+            explore: false,
             copy: terminal::CopyMeta::Normal,
             decoration: false,
         }
@@ -182,12 +184,12 @@ const ORIGIN: usize = 3;
 const SPINNER: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
 const WHITE: Color = rgb(255, 255, 255);
 const ADDED: Color = crate::chrome::SUCCESS;
-const HINT: Color = rgb(143, 155, 180);
+const HINT: Color = chrome::LABEL;
 const GUTTER: Color = crate::chrome::CHROME;
-const ADDED_ROW: Color = rgb(29, 43, 43);
-pub(crate) const ADDED_GUTTER: Color = rgb(23, 51, 39);
-const REMOVED_ROW: Color = rgb(43, 34, 40);
-pub(crate) const REMOVED_GUTTER: Color = rgb(61, 32, 26);
+const ADDED_ROW: Color = chrome::GOOD;
+pub(crate) const ADDED_GUTTER: Color = chrome::GOOD;
+const REMOVED_ROW: Color = chrome::BAD;
+pub(crate) const REMOVED_GUTTER: Color = chrome::BAD;
 
 struct Canvas {
     cells: Vec<(Cow<'static, str>, Color, Color, bool)>,
@@ -511,6 +513,7 @@ fn wrap_linked(glyphs: &[LinkedGlyph], width: usize) -> Vec<MarkdownRow> {
                 image: None,
                 table: None,
                 block: None,
+                explore: false,
                 copy,
                 decoration: false,
             }
@@ -1776,14 +1779,19 @@ fn layout_markdown(
                     continue;
                 };
                 let id: Arc<str> = Arc::from(id.as_str());
-                for spans in
-                    crate::answer::summary(block, crate::answer::rejected(&compiled, block))
+                for (index, spans) in
+                    crate::answer::summary(block, crate::answer::rejected(&compiled, block), width)
+                        .into_iter()
+                        .enumerate()
                 {
-                    for line in wrap(&answer_row(&spans), width) {
-                        rows.push(MarkdownRow {
-                            block: Some(id.clone()),
-                            ..MarkdownRow::plain(line)
-                        });
+                    for mut row in wrap_linked(&plain_linked(answer_row(&spans)), width) {
+                        row.block = Some(id.clone());
+                        rows.push(row);
+                    }
+                    if index == 0
+                        && let Some(title) = rows.last_mut()
+                    {
+                        title.explore = true;
                     }
                 }
                 continue;
@@ -2042,6 +2050,78 @@ fn concealed(text: &str, width: usize) -> Vec<MarkdownRow> {
         .collect()
 }
 
+pub(crate) fn highlight_find(lines: &mut [Line], query: &str, mut nth: usize) {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return;
+    }
+    let mut text = String::new();
+    for group in
+        lines.chunk_by_mut(|_, line| matches!(line.copy, terminal::CopyMeta::SoftWrap { .. }))
+    {
+        text.clear();
+        for line in group.iter() {
+            if matches!(line.selectable, terminal::SelectionArea::None) {
+                continue;
+            }
+            if matches!(line.copy, terminal::CopyMeta::SoftWrap { space: true }) {
+                text.push(' ');
+            }
+            text.push_str(line.text.trim());
+        }
+        let lower = text.to_lowercase();
+        for (at, _) in lower.match_indices(&query) {
+            if nth != 0 {
+                nth -= 1;
+                continue;
+            }
+            let end = at + query.len();
+            let mut offset = 0;
+            for line in group {
+                if matches!(line.selectable, terminal::SelectionArea::None) {
+                    continue;
+                }
+                offset += usize::from(matches!(
+                    line.copy,
+                    terminal::CopyMeta::SoftWrap { space: true }
+                ));
+                let body = line.text.trim();
+                let mut col = terminal::cell_width(
+                    &line.text[..line.text.len() - line.text.trim_start().len()],
+                );
+                let mut start = None;
+                for glyph in body.graphemes(true) {
+                    offset += glyph
+                        .chars()
+                        .flat_map(char::to_lowercase)
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    if offset > at {
+                        start.get_or_insert(col);
+                    }
+                    col += glyph.width();
+                    if offset >= end {
+                        break;
+                    }
+                }
+                if let Some(start) = start {
+                    let mut cells = terminal::cells(line, terminal::cell_width(&line.text));
+                    for (ink, _) in cells.iter_mut().take(col).skip(start) {
+                        ink.foreground_color = Some(chrome::ON_ACCENT);
+                        ink.background_color = Some(chrome::ACTIVE);
+                        ink.underline_color = None;
+                    }
+                    line.spans = cells;
+                }
+                if offset >= end {
+                    break;
+                }
+            }
+            return;
+        }
+    }
+}
+
 struct Frame<'a> {
     width: usize,
     lines: Vec<Line>,
@@ -2050,7 +2130,7 @@ struct Frame<'a> {
     message: &'a str,
     toggled: &'a BTreeSet<Hit>,
     shells: &'a [crate::shell::Shell],
-    fill: Option<Color>,
+    find: Option<(&'a crate::find::Match, &'a App)>,
     clipped: bool,
     diff_preference: Option<bool>,
     compact: bool,
@@ -2076,11 +2156,20 @@ impl Frame<'_> {
     }
 
     fn canvas(&self) -> Canvas {
-        let mut canvas = Canvas::new(self.width + 4);
-        if let Some(fill) = self.fill {
-            canvas.paint(ORIGIN - 1, self.width + 2, fill);
+        Canvas::new(self.width + 4)
+    }
+
+    fn highlight(&mut self, start: usize, part: &str) {
+        if let Some((found, app)) = self.find
+            && found.message == self.message
+            && found.part == part
+        {
+            highlight_find(
+                &mut self.lines[start..],
+                &crate::find::query(app),
+                found.nth,
+            );
         }
-        canvas
     }
 
     fn span(&self) -> usize {
@@ -2092,7 +2181,7 @@ impl Frame<'_> {
             .lines
             .last()
             .is_some_and(|line| line.text.trim().is_empty());
-        if self.compact && (self.fill.is_some() || doubled) {
+        if self.compact && doubled {
             return;
         }
         let canvas = self.canvas();
@@ -2107,7 +2196,7 @@ impl Frame<'_> {
 
     fn picture(&mut self, x: usize, picture: crate::graphics::Picture, label: &str) {
         let (cols, rows) = picture_box(&picture, self.span().saturating_sub(x));
-        let background = rgb_of(self.fill.unwrap_or(BACKGROUND));
+        let background = rgb_of(BACKGROUND);
         for slice in crate::graphics::Slice::rows(
             picture,
             label,
@@ -2296,7 +2385,7 @@ pub(crate) fn dot_assistant(
         message: "",
         toggled: &none,
         shells: &[],
-        fill: None,
+        find: None,
         clipped: false,
         diff_preference: None,
         compact: false,
@@ -2335,7 +2424,7 @@ pub(crate) fn dot_activity(
         message: "",
         toggled: &none,
         shells: &[],
-        fill: None,
+        find: None,
         clipped: false,
         diff_preference: None,
         compact: false,
@@ -2389,7 +2478,7 @@ pub(crate) fn user_as(
         message: "",
         toggled: &none,
         shells: &[],
-        fill: None,
+        find: None,
         clipped: false,
         diff_preference: None,
         compact: false,
@@ -2401,7 +2490,7 @@ pub(crate) fn user_as(
         frame.blank();
     }
     let cap = if focus {
-        (frame.span() * 5 / 6).saturating_sub(4).max(1)
+        frame.span().clamp(1, 140)
     } else {
         ((width * 6 / 10).saturating_sub(4)).max(20)
     };
@@ -2542,24 +2631,14 @@ pub(crate) fn user_as(
         })
         .collect::<Vec<_>>();
     let right = frame.span().saturating_sub(1);
-    let left = frame.span().saturating_sub(if focus {
-        inner.max(42.min(cap)) + 4
+    let left = if focus {
+        0
     } else {
-        inner + 4
-    });
+        frame.span().saturating_sub(inner + 4)
+    };
+    let inset = if focus { 0 } else { left + 2 };
     let edge = |canvas: &mut Canvas, open: &str, close: &str| {
         if focus {
-            canvas.fill(left, right + 1, PROMPT);
-            canvas.put(
-                right,
-                match close {
-                    "╮" => "┐",
-                    "╯" => "┘",
-                    _ => "│",
-                },
-                INFO,
-                false,
-            );
             return;
         }
         canvas.fill(left, right + 1, SURFACE);
@@ -2568,12 +2647,18 @@ pub(crate) fn user_as(
     };
     let mut top = frame.canvas();
     edge(&mut top, "╭", "╮");
-    if !focus {
+    if focus {
+        top.at(0, &glyphs("▰", chrome::LABEL, false));
+        top.put(0, "You", TEXT, true);
+    } else {
         top.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
     }
     let mut top = top.line();
     top.selectable = terminal::SelectionArea::None;
     frame.lines.push(top);
+    if focus && width >= 80 {
+        frame.blank();
+    }
     let action = if receipt.retry { " · Retry send" } else { "" };
     let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
     let label = terminal::trim_cells(&terminal::safe(&receipt.label), action_start);
@@ -2585,10 +2670,10 @@ pub(crate) fn user_as(
         }
     };
     let mut in_skill = false;
-    for (index, row) in rows.into_iter().enumerate() {
+    for row in rows {
         let mut canvas = frame.canvas();
         edge(&mut canvas, "│", "│");
-        let mut x = left + 2 + ORIGIN;
+        let mut x = inset + ORIGIN;
         let mut ranges = Vec::new();
         let mut visible = Vec::new();
         for (text, color, bold) in row.glyphs {
@@ -2602,26 +2687,18 @@ pub(crate) fn user_as(
             }
             let end = x + terminal::cell_width(&text);
             if in_skill {
-                canvas.paint(
-                    x,
-                    end,
-                    if focus {
-                        crate::chrome::BAND
-                    } else {
-                        BACKGROUND
-                    },
-                );
+                canvas.paint(x, end, if focus { PROMPT } else { BACKGROUND });
                 if text == "$" {
                     ranges.push((x..end, true));
                 }
             }
             x = end;
-            visible.push((text, color, bold || (focus && index == 0)));
+            visible.push((text, color, bold));
         }
-        canvas.glyphs(left + 2, &visible);
-        canvas.add_links(left + 2, &row.links);
+        canvas.glyphs(inset, &visible);
+        canvas.add_links(inset, &row.links);
         let mut line = canvas.line();
-        let start = left + 2 + ORIGIN;
+        let start = inset + ORIGIN;
         line.selectable = if row.decoration {
             terminal::SelectionArea::None
         } else {
@@ -2649,7 +2726,7 @@ pub(crate) fn user_as(
                 .map(|(index, (picture, name))| crate::graphics::Slice {
                     picture: picture.clone(),
                     label: Arc::from(terminal::safe(name).as_str()),
-                    col: (left + 2 + ORIGIN + index * step) as u16,
+                    col: (inset + ORIGIN + index * step) as u16,
                     row: row as u16,
                     cols: crate::pictures::THUMB_COLS as u16,
                     rows: crate::pictures::THUMB_ROWS as u16,
@@ -2686,7 +2763,7 @@ pub(crate) fn user_as(
             }
             let kind_width =
                 terminal::cell_width(&terminal::safe(&kind)).min(inner.saturating_sub(x));
-            canvas.put(left + 2 + x, &kind, INFO, true);
+            canvas.put(inset + x, &kind, INFO, true);
             x += kind_width;
             let name_width =
                 terminal::cell_width(&terminal::safe(&name)).min(inner.saturating_sub(x));
@@ -2702,21 +2779,21 @@ pub(crate) fn user_as(
                     Some(glyph)
                 })
                 .collect::<String>();
-            canvas.put(left + 2 + x, &name, SUBDUED, false);
+            canvas.put(inset + x, &name, SUBDUED, false);
             x += name_width;
         }
         let mut chip = canvas.line();
         chip.selectable = terminal::SelectionArea::None;
         frame.lines.push(chip);
     }
-    let mut bottom = frame.canvas();
-    edge(&mut bottom, "╰", "╯");
     if !focus {
+        let mut bottom = frame.canvas();
+        edge(&mut bottom, "╰", "╯");
         bottom.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
+        let mut bottom = bottom.line();
+        bottom.selectable = terminal::SelectionArea::None;
+        frame.lines.push(bottom);
     }
-    let mut bottom = bottom.line();
-    bottom.selectable = terminal::SelectionArea::None;
-    frame.lines.push(bottom);
     let mut canvas = frame.canvas();
     status(&mut canvas);
     let mut line = canvas.line();
@@ -3781,8 +3858,8 @@ fn split_side(
     word_wrap: bool,
 ) -> Vec<StyledCells> {
     let (fill, gutter, sign) = match line.kind {
-        '+' => (ADDED_ROW, ADDED_GUTTER, rgb(184, 219, 135)),
-        '-' => (REMOVED_ROW, REMOVED_GUTTER, rgb(226, 106, 117)),
+        '+' => (ADDED_ROW, ADDED_GUTTER, chrome::SUCCESS),
+        '-' => (REMOVED_ROW, REMOVED_GUTTER, chrome::ERROR),
         _ => (BACKGROUND, BACKGROUND, HINT),
     };
     let source = terminal::safe(&line.text);
@@ -4409,6 +4486,9 @@ fn tool(frame: &mut Frame, part: &Value, base: &str) {
 }
 
 fn tool_details(frame: &mut Frame, part: &Value, start: usize) {
+    if let Some(id) = field(part, "id") {
+        frame.highlight(start, id);
+    }
     let Some(output) = output_of(part).filter(|output| !output.trim().is_empty()) else {
         return;
     };
@@ -4624,7 +4704,7 @@ fn explored(frame: &mut Frame, parts: &[&Value], completed: bool, ungrouped: Opt
         }
     );
     let (marker, color, fg) = match lifecycle.label {
-        "failed" => ("!!", ERROR, WHITE),
+        "failed" => ("!!", ERROR, TEXT),
         "cancelled" => ("!!", WARNING, SUBDUED),
         "pending" | "running" => ("..", INFO, SUBDUED),
         _ => ("ok", SUCCESS, SUBDUED),
@@ -4843,26 +4923,42 @@ fn footer(frame: &mut Frame, app: &App, message: &Value, headed: bool) {
     if failed {
         frame.blank();
     }
-    let mut row = Vec::new();
-    if failed {
-        row.extend(glyphs(&model, SUBDUED, false));
+    let agent_color = if interrupted {
+        SUBDUED
     } else {
-        let color = if error.is_null() {
-            chrome::agent_color(&app.agents, field(message, "agent").unwrap_or_default())
-        } else {
-            SUBDUED
+        chrome::agent_color(&app.agents, field(message, "agent").unwrap_or_default())
+    };
+    let width = frame.span().saturating_sub(2).max(1);
+    let mut row = Vec::new();
+    for (value, ink) in [
+        ((!failed).then_some(agent.as_str()), agent_color),
+        (Some(model.as_str()), SUBDUED),
+        (elapsed.as_deref(), SUBDUED),
+        (interrupted.then_some("interrupted"), SUBDUED),
+    ] {
+        let Some(text) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
         };
-        row.extend(glyphs(&agent, color, false));
-        row.extend(glyphs(&format!(" · {model}"), SUBDUED, false));
+        let part = glyphs(text, ink, false);
+        let cells = glyph_width(&part);
+        if !row.is_empty() {
+            if glyph_width(&row) + 3 + cells <= width {
+                row.extend(glyphs(" · ", SUBDUED, false));
+            } else {
+                frame.row(2, &row);
+                row.clear();
+            }
+        }
+        if cells > width {
+            for line in wrap(&part, width) {
+                frame.row(2, &line);
+            }
+        } else {
+            row.extend(part);
+        }
     }
-    if let Some(elapsed) = elapsed {
-        row.extend(glyphs(&format!(" · {elapsed}"), SUBDUED, false));
-    }
-    if interrupted {
-        row.extend(glyphs(" · interrupted", SUBDUED, false));
-    }
-    for line in wrap(&row, frame.span().saturating_sub(2)) {
-        frame.row(2, &line);
+    if !row.is_empty() {
+        frame.row(2, &row);
     }
 }
 
@@ -4995,7 +5091,7 @@ pub(crate) fn clock_sample(
 }
 
 enum Row<'a> {
-    Text(&'a Value, usize),
+    Text(Cow<'a, str>, usize),
     Reasoning(Vec<&'a Value>),
     Explore(Vec<&'a Value>, bool),
     Tool(&'a Value),
@@ -5011,7 +5107,7 @@ const NO_ANSWER: &str = "The model finished without writing an answer.";
 
 fn answer_heading(frame: &mut Frame, app: &App, root: bool, message: &Value) {
     let (label, color) = if root {
-        ("╰─ YCoding".to_owned(), SUCCESS)
+        ("✦  YCoding".to_owned(), chrome::ACTIVE)
     } else {
         (
             format!(
@@ -5024,19 +5120,19 @@ fn answer_heading(frame: &mut Frame, app: &App, root: bool, message: &Value) {
         )
     };
     let mut heading = frame.canvas();
-    let end = heading.put(0, &label, color, true);
+    let end = heading.at(0, &glyphs(&label, color, true));
     if root && let Some(agent) = field(message, "agent").filter(|agent| !agent.is_empty()) {
-        heading.put(
+        heading.at(
             end,
-            &format!("  /  {}", terminal::safe(agent)),
-            SUBDUED,
-            false,
+            &glyphs(
+                &format!("   {}", terminal::safe(agent)),
+                chrome::LABEL,
+                false,
+            ),
         );
     }
     let mut line = heading.line();
-    line.selectable = terminal::SelectionArea::Text(
-        ORIGIN..ORIGIN + terminal::cell_width(&label).min(frame.span()),
-    );
+    line.selectable = terminal::SelectionArea::None;
     frame.lines.push(line);
 }
 
@@ -5070,7 +5166,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
         message: field(message, "id").unwrap_or_default(),
         toggled: &context.app.expanded_changes,
         shells: &context.app.shells,
-        fill: None,
+        find: context.active_find.map(|found| (found, context.app)),
         clipped: !context.app.settings.diff_wrap(),
         diff_preference: context.app.settings.diff_viewer().2,
         compact: context.app.settings.compact(),
@@ -5082,17 +5178,20 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
             "text" => {
                 let index = texts;
                 texts += 1;
-                if field(part, "text").unwrap_or_default().trim().is_empty() {
+                let text = crate::answer::prose(message, field(part, "text").unwrap_or_default());
+                if text.trim().is_empty() {
                     if let Some(entry) = context.markdown_cache.parts.get_mut(index) {
                         *entry = None;
                     }
                     continue;
                 }
                 complete(&mut rows);
-                rows.push(Row::Text(part, index));
+                rows.push(Row::Text(text, index));
             }
             "reasoning" => {
-                if field(part, "text").unwrap_or_default().trim().is_empty() {
+                if part["hidden"] == true
+                    || field(part, "text").unwrap_or_default().trim().is_empty()
+                {
                     continue;
                 }
                 if let Some(Row::Reasoning(parts)) = rows.last_mut() {
@@ -5140,45 +5239,42 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
             Row::Tool(part) => Some(tool_node(part)),
         };
         match row {
-            Row::Text(part, index) => {
+            Row::Text(text, index) => {
                 frame.blank();
-                frame.fill = context
-                    .active_find
-                    .filter(|found| {
-                        found.message == frame.message && found.part == format!("text:{index}")
-                    })
-                    .map(|_| crate::find::ACTIVE);
                 if !headed {
                     headed = true;
                     answer_heading(&mut frame, context.app, context.root, message);
-                    frame.blank();
+                    if width >= 80 {
+                        frame.blank();
+                    }
                 }
-                let hint = answer_row(&crate::answer::hint(context.app));
-                let mut previous: Option<Arc<str>> = None;
+                let start = frame.lines.len();
+                let room = frame.width.saturating_sub(2).max(1);
                 for row in context.markdown_cache.rows(
                     index,
-                    field(part, "text").unwrap_or_default(),
+                    &text,
                     crate::answer::live(message),
-                    frame.width.saturating_sub(2).max(1),
+                    room,
                     crate::history::theme(context.app),
                 ) {
+                    let first = frame.lines.len();
                     frame.linked_row(0, row);
-                    let opens = row.block.is_some() && row.block != previous;
-                    previous.clone_from(&row.block);
-                    if opens {
-                        frame.linked_row(
-                            0,
-                            &MarkdownRow {
-                                block: row.block.clone(),
-                                decoration: true,
-                                ..MarkdownRow::plain(hint.clone())
-                            },
-                        );
-                    }
                     if let Some(block) = &row.block {
-                        let rows = if opens { 2 } else { 1 };
-                        let count = frame.lines.len();
-                        for line in &mut frame.lines[count - rows..] {
+                        if row.explore {
+                            for line in wrap(
+                                &answer_row(&crate::answer::hint(context.app)),
+                                room.min(140),
+                            ) {
+                                frame.linked_row(
+                                    0,
+                                    &MarkdownRow {
+                                        decoration: true,
+                                        ..MarkdownRow::plain(line)
+                                    },
+                                );
+                            }
+                        }
+                        for line in &mut frame.lines[first..] {
                             line.hit = Some(Hit::Toggle {
                                 message: frame.message.to_owned(),
                                 part: format!("text:{index}"),
@@ -5196,7 +5292,9 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                         });
                     }
                 }
-                frame.fill = None;
+                if frame.find.is_some() {
+                    frame.highlight(start, &format!("text:{index}"));
+                }
             }
             Row::Reasoning(parts) => {
                 frame.blank();
@@ -5248,6 +5346,22 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
             terminal::mark(&mut frame.lines, before, node);
         }
     }
+    let preview = crate::answer::shortened(message);
+    if preview
+        && message["content"].as_array().is_some_and(Vec::is_empty)
+        && message["error"].is_null()
+        && message["retry"].is_null()
+        && field(message, "finish") != Some("error")
+    {
+        return frame.lines;
+    }
+    if preview {
+        let start = frame.lines.len();
+        frame.text(0, "Preview · Export for the full message", SUBDUED);
+        for line in &mut frame.lines[start..] {
+            line.selectable = terminal::SelectionArea::None;
+        }
+    }
     if frame.lines.is_empty()
         && field(message, "finish") == Some("stop")
         && message["error"].is_null()
@@ -5262,14 +5376,18 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
         return frame.lines;
     }
     if footer_row {
-        let answered = !headed && finished_without_text(context, message);
+        let answered = !preview && !headed && finished_without_text(context, message);
         if answered {
             frame.blank();
             answer_heading(&mut frame, context.app, context.root, message);
-            frame.blank();
+            if width >= 80 {
+                frame.blank();
+            }
             if message["error"].is_null() {
                 frame.text(0, NO_ANSWER, SUBDUED);
-                frame.blank();
+                if width >= 80 {
+                    frame.blank();
+                }
             }
         } else {
             frame.blank();
@@ -5358,7 +5476,7 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
         message: field(message, "id").unwrap_or_default(),
         toggled: &context.app.expanded_changes,
         shells: &context.app.shells,
-        fill: None,
+        find: context.active_find.map(|found| (found, context.app)),
         clipped: !context.app.settings.diff_wrap(),
         diff_preference: context.app.settings.diff_viewer().2,
         compact: context.app.settings.compact(),
@@ -5611,6 +5729,7 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
                 matches!(status, "timeout" | "memory-limit") || failed,
                 field(message, "id").unwrap_or_default(),
             );
+            frame.highlight(0, "message");
         }
         _ => {}
     }
@@ -5762,6 +5881,97 @@ fn project_notification_row(frame: &mut Frame, source: &str, metadata: &Value, w
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wrapped_answer_title_keeps_its_hint_and_disclosures_intact() {
+        let lens = include_str!("../../schema/tests/fixtures/ui-v2/lens.md").replace(
+            "50 mm ƒ/1.8 lens and aperture",
+            "50 mm ƒ/1.8 lens and aperture with adjustable focus and a detailed optical cross-section",
+        );
+        let mut app = app(json!([{
+            "id":"msg_lens", "type":"assistant", "finish":"stop",
+            "content":[{"type":"text", "text":lens}]
+        }]));
+        app.sheets.view = crate::sheet::View::Focus;
+        for width in [80, 120, 210] {
+            let frame = view::session_frame(&app, (width, 160), "local", None, 0);
+            let rows = &frame.lines;
+            let at = |text: &str| {
+                rows.iter()
+                    .position(|line| line.text.contains(text))
+                    .unwrap_or_else(|| panic!("missing {text} at {width}"))
+            };
+            let title = at("◇ 50 mm");
+            let hint = at("explore · values");
+            let source = at("Generated by the assistant · illustrative");
+            let disclaimer = at("Illustration, not a photograph.");
+            assert_eq!(hint, at("cross-section") + 1);
+            assert!(source >= title && source < at("Preset Everyday"));
+            assert!(disclaimer >= at("62%"));
+            for line in [&rows[title], &rows[hint], &rows[source], &rows[disclaimer]] {
+                assert!(
+                    matches!(&line.hit, Some(super::Hit::Toggle { message, part, target }) if message == "msg_lens" && part == "text:0" && target == "block:lens")
+                );
+            }
+            assert!(!rows.iter().any(|line| line.text.contains("ycoding-ui")));
+        }
+    }
+
+    #[test]
+    fn find_follows_a_styled_wide_phrase_across_a_wrap_and_between_parts() {
+        let mut app = app(json!([{
+            "id":"msg_find", "type":"assistant", "agent":"build", "finish":"stop",
+            "content":[
+                {"type":"text", "text":""},
+                {"type":"text", "text":format!("{} **Mix界 edge** here\n\nmiX界 edge again", "x".repeat(64))},
+                {"type":"text", "text":"İ next MIX界 edge"}
+            ]
+        }]));
+        app.sheets.view = crate::sheet::View::Focus;
+        app.draft.insert("unsent");
+        crate::find::open(&mut app);
+        let size = (80, 40);
+        let selected = |app: &App| {
+            let frame = view::session_frame(app, size, "local", None, 0);
+            let mut marked = Vec::new();
+            for line in &frame.lines {
+                if ![
+                    "YCoding   build",
+                    "Mix界",
+                    "edge here",
+                    "edge again",
+                    "İ next",
+                ]
+                .iter()
+                .any(|text| line.text.contains(text))
+                {
+                    continue;
+                }
+                let mut run = String::new();
+                super::terminal::visit_cells(line, frame.width, |_, ink, glyph| {
+                    if ink.background_color == Some(crate::chrome::ACTIVE) {
+                        assert_eq!(ink.foreground_color, Some(crate::chrome::ON_ACCENT));
+                        run.push_str(glyph);
+                    }
+                });
+                if !run.is_empty() {
+                    marked.push(run);
+                }
+            }
+            marked
+        };
+        app.press(Key::Paste("mix界 edge".into()), size);
+        assert_eq!(selected(&app), ["Mix界", "edge"]);
+        app.press(Key::Down, size);
+        assert_eq!(selected(&app), ["miX界 edge"]);
+        app.press(Key::Down, size);
+        assert_eq!(selected(&app), ["MIX界 edge"]);
+        app.press(Key::Up, size);
+        assert_eq!(selected(&app), ["miX界 edge"]);
+        app.press(Key::Char('!'), size);
+        assert!(selected(&app).is_empty());
+        assert_eq!(app.draft.text(), "unsent");
+    }
+
     #[test]
     fn user_skill_styling_requires_metadata_and_preserves_literal_copy() {
         let text = "$review $reviewer $20 $HOME";
@@ -6042,7 +6252,7 @@ mod tests {
                 message: "msg",
                 toggled: &toggled,
                 shells: &[],
-                fill: None,
+                find: None,
                 clipped: false,
                 diff_preference: None,
                 compact: false,
@@ -6095,7 +6305,7 @@ mod tests {
             message: "msg",
             toggled: &toggled,
             shells: &[],
-            fill: None,
+            find: None,
             clipped: false,
             diff_preference: None,
             compact: false,
@@ -6156,7 +6366,7 @@ mod tests {
             message: "msg",
             toggled: &toggled,
             shells: &[],
-            fill: None,
+            find: None,
             clipped: false,
             diff_preference: None,
             compact: false,
@@ -6207,7 +6417,7 @@ mod tests {
             message: "msg",
             toggled: &expanded,
             shells: &[],
-            fill: None,
+            find: None,
             clipped: false,
             diff_preference: None,
             compact: false,
@@ -6691,44 +6901,48 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let line = &lines[0];
         let cells = crate::terminal::cells(line, 144);
-        let assert_cell = |text: &str, foreground, background, italic| {
-            assert!(
-                line.text.match_indices(text).any(|(at, _)| {
-                    let start = crate::terminal::cell_width(&line.text[..at]);
-                    let end = start + crate::terminal::cell_width(text);
-                    cells[start..end].iter().all(|(style, _)| {
-                        style.foreground_color == Some(foreground)
-                            && style.background_color == Some(background)
-                            && style.attributes.has(Attribute::Italic) == italic
-                    })
-                }),
-                "missing pinned Bun cells for {text:?}"
-            );
-        };
         let palette = super::rgb;
-        for (sign, sign_ink, gutter, body, string) in [
+        for (start, sign, sign_ink, fill, string) in [
             (
+                6,
                 " -",
-                palette(226, 106, 117),
-                super::REMOVED_GUTTER,
-                palette(43, 34, 40),
+                palette(255, 180, 161),
+                palette(56, 30, 27),
                 "'old'",
             ),
             (
+                69,
                 " +",
-                palette(184, 219, 135),
-                super::ADDED_GUTTER,
-                palette(29, 43, 43),
+                palette(115, 227, 189),
+                palette(23, 48, 42),
                 "'new'",
             ),
         ] {
-            assert_cell("1", super::HINT, gutter, false);
-            assert_cell(sign, sign_ink, gutter, false);
-            assert_cell("export", palette(157, 124, 216), body, false);
-            assert_cell("const", palette(157, 124, 216), body, true);
-            assert_cell("value", palette(245, 167, 66), body, false);
-            assert_cell("=", palette(86, 182, 194), body, false);
-            assert_cell(string, palette(127, 216, 143), body, false);
+            let assert_cell = |offset: usize, text: &str, foreground, italic| {
+                let at = start + offset;
+                let run = &cells[at..at + crate::terminal::cell_width(text)];
+                assert_eq!(
+                    run.iter().map(|(_, ch)| ch.as_str()).collect::<String>(),
+                    text,
+                    "column {at}"
+                );
+                for (style, _) in run {
+                    assert_eq!(style.foreground_color, Some(foreground), "{text} at {at}");
+                    assert_eq!(style.background_color, Some(fill), "{text} at {at}");
+                    assert_eq!(
+                        style.attributes.has(Attribute::Italic),
+                        italic,
+                        "{text} at {at}"
+                    );
+                }
+            };
+            assert_cell(1, "1", palette(152, 153, 172), false);
+            assert_cell(2, sign, sign_ink, false);
+            assert_cell(5, "export", palette(205, 181, 244), false);
+            assert_cell(12, "const", palette(205, 181, 244), true);
+            assert_cell(18, "value", palette(246, 195, 107), false);
+            assert_cell(24, "=", palette(138, 218, 208), false);
+            assert_cell(26, string, palette(115, 227, 189), false);
         }
     }
 
@@ -7276,6 +7490,7 @@ width boundary|t14
             "model": {"providerID": "test", "id": "test-model"},
         });
         app.transcript.messages = messages.as_array().cloned().unwrap_or_default();
+        app.transcript.zone = Some(0);
         app.models = vec![json!({"providerID": "test", "id": "test-model", "name": "Test Model"})];
         app.agents =
             vec![json!({"id": "build", "name": "Build", "mode": "primary", "hidden": false})];
@@ -7591,6 +7806,41 @@ width boundary|t14
     }
 
     #[test]
+    fn a_shortened_reply_keeps_markdown_and_distinguishes_a_preview_from_an_empty_answer() {
+        for text in ["**Done** with `report.rs`.", ""] {
+            let messages = json!([{
+                "id": "msg_preview", "type": "assistant", "finish": "stop",
+                "time": {"created":1,"completed":3}, "metadata":{"ycoding.shortened":true},
+                "content":[{"type":"tool","name":"shell","id":"call_1","time":{"created":1,"completed":2},"state":{"status":"completed","input":{},"content":[],"structured":{}}},
+                {"type":"text","phase":"final_answer","text":text}]
+            }]);
+            let app = snapshot(messages);
+            for size in [(80, 24), (168, 48)] {
+                let rows = crate::testing::grid(&view::frame(&app, size))
+                    .rows()
+                    .join("\n");
+                assert_eq!(
+                    rows.matches("Preview · Export for the full message")
+                        .count(),
+                    1,
+                    "{rows}"
+                );
+                assert!(!rows.contains(super::NO_ANSWER), "{rows}");
+                assert!(!rows.contains("**Done**"), "{rows}");
+                assert_eq!(
+                    rows.matches("Done with report.rs.").count(),
+                    usize::from(!text.is_empty()),
+                    "{rows}"
+                );
+                assert_eq!(
+                    crate::message_menu::content(&app, "msg_preview").as_deref(),
+                    (!text.is_empty()).then_some(text)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn snapshot_omission_notice_is_visible_in_the_transcript() {
         let text = "[assistant message omitted from snapshot: exceeds wire limits]";
         let app = app(json!([{
@@ -7660,12 +7910,12 @@ width boundary|t14
     #[test]
     fn settled_reasoning_and_tools_only_response_ends_with_the_answer_header() {
         let rows = transcript_rows(thought_and_tools(json!("stop")), false);
-        let header = row(&rows, "╰─ YCoding  /  build").unwrap_or_else(|| panic!("{rows:#?}"));
+        let header = row(&rows, "✦  YCoding   build").unwrap_or_else(|| panic!("{rows:#?}"));
         let body = row(&rows, super::NO_ANSWER).unwrap_or_else(|| panic!("{rows:#?}"));
         let footer = row(&rows, "Test Model").unwrap_or_else(|| panic!("{rows:#?}"));
         assert!(header < body && body < footer, "{rows:#?}");
         assert_eq!(
-            rows.iter().filter(|row| row.contains("╰─ YCoding")).count(),
+            rows.iter().filter(|row| row.contains("✦  YCoding")).count(),
             1
         );
         assert_eq!(
@@ -7683,13 +7933,18 @@ width boundary|t14
         messages[1]["error"] = json!({"type": "provider.invalid-output", "message": cause});
         for running in [false, true] {
             let rows = transcript_rows(messages.clone(), running);
-            let header = row(&rows, "╰─ YCoding  /  build").unwrap_or_else(|| panic!("{rows:#?}"));
+            let header = row(&rows, "✦  YCoding   build").unwrap_or_else(|| panic!("{rows:#?}"));
+            assert_eq!(
+                rows.iter().filter(|row| row.contains("▰  You")).count(),
+                1,
+                "{rows:#?}"
+            );
             let body = row(&rows, cause).unwrap_or_else(|| panic!("{rows:#?}"));
             let footer = row(&rows, "Test Model").unwrap_or_else(|| panic!("{rows:#?}"));
             assert!(header < body && body < footer, "{rows:#?}");
             assert_eq!(rows.iter().filter(|row| row.contains(cause)).count(), 1);
             assert_eq!(
-                rows.iter().filter(|row| row.contains("╰─ YCoding")).count(),
+                rows.iter().filter(|row| row.contains("✦  YCoding")).count(),
                 1
             );
             assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
@@ -7700,10 +7955,55 @@ width boundary|t14
     fn answers_with_text_keep_one_header_and_no_placeholder() {
         let rows = transcript_rows(reasoning(), false);
         assert_eq!(
-            rows.iter().filter(|row| row.contains("╰─ YCoding")).count(),
+            rows.iter().filter(|row| row.contains("✦  YCoding")).count(),
             1
         );
         assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
+    }
+
+    #[test]
+    fn live_replies_only_separate_reported_footer_fields() {
+        for (agent, model, time, expected) in [
+            (Value::Null, Value::Null, json!({"completed": 2000}), None),
+            (
+                json!("build"),
+                Value::Null,
+                json!({"completed": 2000}),
+                Some("Build"),
+            ),
+            (
+                Value::Null,
+                model(),
+                json!({"completed": 2000}),
+                Some("test/Test Model"),
+            ),
+            (
+                json!(""),
+                Value::Null,
+                json!({"created": 1000, "completed": 3000}),
+                Some("2s"),
+            ),
+            (
+                json!("build"),
+                model(),
+                json!({"created": 1000, "completed": 3000}),
+                Some("Build · test/Test Model · 2s"),
+            ),
+        ] {
+            let messages = json!([{"type":"assistant","id":"msg_live","agent":agent,"model":model,
+                "time":time,"content":[{"type":"text","text":"Literal punctuation follows.\n\n."}]}]);
+            let rows = transcript_rows(messages, false);
+            assert!(rows.iter().any(|row| row.trim() == "."), "{rows:#?}");
+            assert!(
+                !rows
+                    .iter()
+                    .any(|line| line.trim().starts_with('·') || line.trim().ends_with('·')),
+                "{rows:#?}"
+            );
+            if let Some(expected) = expected {
+                assert!(rows.iter().any(|line| line.trim() == expected), "{rows:#?}");
+            }
+        }
     }
 
     #[test]
@@ -7723,13 +8023,13 @@ width boundary|t14
         let mut quiet = app(thought_and_tools(json!("stop")));
         quiet.subagents = 2;
         let rows = rows_of(&quiet);
-        assert!(row(&rows, "╰─ YCoding").is_none(), "{rows:#?}");
+        assert!(row(&rows, "✦  YCoding").is_none(), "{rows:#?}");
         assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
         assert!(row(&rows, "Test Model").is_some(), "{rows:#?}");
         quiet.subagents = 0;
         quiet.shells = vec![shell("running")];
         let rows = rows_of(&quiet);
-        assert!(row(&rows, "╰─ YCoding").is_none(), "{rows:#?}");
+        assert!(row(&rows, "✦  YCoding").is_none(), "{rows:#?}");
         assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
         quiet.shells = vec![shell("exited")];
         let rows = rows_of(&quiet);
@@ -7740,7 +8040,7 @@ width boundary|t14
         waiting.subagents = 1;
         let rows = rows_of(&waiting);
         assert!(
-            row(&rows, "╰─ YCoding").is_some() && row(&rows, cause).is_some(),
+            row(&rows, "✦  YCoding").is_some() && row(&rows, cause).is_some(),
             "{rows:#?}"
         );
     }
@@ -7752,7 +8052,7 @@ width boundary|t14
         let mut quiet = app(messages);
         quiet.subagents = 1;
         let rows = rows_of(&quiet);
-        assert!(row(&rows, "╰─ YCoding").is_none(), "{rows:#?}");
+        assert!(row(&rows, "✦  YCoding").is_none(), "{rows:#?}");
         assert!(row(&rows, "Build · test/Test Model").is_none(), "{rows:#?}");
         assert!(row(&rows, super::NO_ANSWER).is_none(), "{rows:#?}");
     }
@@ -7760,22 +8060,22 @@ width boundary|t14
     #[test]
     fn waiting_and_interrupted_responses_stay_quiet() {
         let live = transcript_rows(thought_and_tools(json!("stop")), true);
-        assert!(row(&live, "╰─ YCoding").is_none(), "{live:#?}");
+        assert!(row(&live, "✦  YCoding").is_none(), "{live:#?}");
         assert!(row(&live, super::NO_ANSWER).is_none(), "{live:#?}");
 
         let calling = transcript_rows(thought_and_tools(json!("tool-calls")), false);
-        assert!(row(&calling, "╰─ YCoding").is_none(), "{calling:#?}");
+        assert!(row(&calling, "✦  YCoding").is_none(), "{calling:#?}");
 
         let mut pending = thought_and_tools(json!("stop"));
         pending[1]["content"][1]["state"]["status"] = json!("running");
         let pending = transcript_rows(pending, false);
-        assert!(row(&pending, "╰─ YCoding").is_none(), "{pending:#?}");
+        assert!(row(&pending, "✦  YCoding").is_none(), "{pending:#?}");
 
         let mut interrupted = thought_and_tools(json!("error"));
         interrupted[1]["error"] = json!({"type": "aborted", "message": "Step interrupted"});
         let interrupted = transcript_rows(interrupted, false);
         assert!(
-            row(&interrupted, "╰─ YCoding").is_none(),
+            row(&interrupted, "✦  YCoding").is_none(),
             "{interrupted:#?}"
         );
         assert!(
@@ -7791,7 +8091,7 @@ width boundary|t14
         assert_eq!(
             earlier
                 .iter()
-                .filter(|row| row.contains("╰─ YCoding"))
+                .filter(|row| row.contains("✦  YCoding"))
                 .count(),
             1,
             "{earlier:#?}"
@@ -7955,6 +8255,27 @@ width boundary|t14
                         wheeled += 1;
                     };
                     app.press(Key::Click { row, col: 12 }, size);
+                    if *label == "+ src/usage.ts" {
+                        let rendered = crate::testing::grid(&view::frame(&app, size))
+                            .rows()
+                            .join("\n");
+                        for fragment in ["const stale", "const fresh", "+ const total"] {
+                            assert!(
+                                rendered.contains(fragment),
+                                "{size:?} {fragment}: {rendered}"
+                            );
+                        }
+                    }
+                    if *label == "+ Fetched first" {
+                        let rows = crate::testing::grid(&view::frame(&app, size)).rows();
+                        for output in ["- Fetched first", "second", "third", "fourth", "fifth"] {
+                            assert!(
+                                rows.iter().any(|row| row.trim() == output),
+                                "{size:?} {output}:\n{}",
+                                rows.join("\n")
+                            );
+                        }
+                    }
                 }
                 let frame = view::session_frame(&app, size, "local", None, 0);
                 let label = format!("transcript-{name}-{}x{}", size.0, size.1);
@@ -7981,12 +8302,19 @@ width boundary|t14
             )
         };
         app.apply_settings(settings("auto"));
-        let row = view::frame(&app, wide)
+        let frame = view::frame(&app, wide);
+        let (row, col) = frame
             .lines
             .iter()
-            .position(|line| line.text.contains("+ src/usage.ts"))
+            .enumerate()
+            .find_map(|(row, line)| {
+                let (prefix, _) = line.text.split_once("+ src/usage.ts")?;
+                Some((row, crate::terminal::cell_width(prefix)))
+            })
             .expect("completed tool file stays independently expandable");
-        app.press(Key::Click { row, col: 12 }, wide);
+        assert!(col >= 40);
+        app.press(Key::MouseDown { row, col }, wide);
+        app.press(Key::Click { row, col }, wide);
 
         let paired = |app: &App, size| {
             let frame = view::frame(app, size);
@@ -8045,7 +8373,13 @@ width boundary|t14
                 .iter()
                 .position(|line| line.text.contains("project_audit"))
                 .unwrap();
-            let symbol = cell_symbol(&frame, row, 5).chars().next().unwrap();
+            let symbol = cell_symbol(&frame, row, 7).chars().next().unwrap();
+            assert_eq!(
+                crate::terminal::cells(&frame.lines[row], 110)[7]
+                    .0
+                    .foreground_color,
+                Some(super::rgb(156, 197, 232))
+            );
             assert_eq!(((symbol as u32).saturating_sub(0x2800)).count_ones(), 3);
             symbols.push(symbol);
         }
@@ -8057,7 +8391,7 @@ width boundary|t14
             .iter()
             .position(|line| line.text.contains("project_audit"))
             .unwrap();
-        assert_eq!(cell_symbol(&frame, row, 5), "⋯");
+        assert_eq!(cell_symbol(&frame, row, 7), "⋯");
         app.transcript.still = false;
         app.settings
             .update(&["animations"], serde_json::json!(false))
@@ -8069,7 +8403,7 @@ width boundary|t14
             .iter()
             .position(|line| line.text.contains("project_audit"))
             .unwrap();
-        assert_eq!(cell_symbol(&frame, row, 5), "⋯");
+        assert_eq!(cell_symbol(&frame, row, 7), "⋯");
     }
 
     #[test]
@@ -8085,7 +8419,7 @@ width boundary|t14
                 .unwrap()
                 .text
                 .clone();
-            line.chars().nth(5).unwrap()
+            line.chars().nth(7).unwrap()
         };
         let first = spinner(&app);
         std::thread::sleep(std::time::Duration::from_millis(crate::ink::STEP_MS));
@@ -8140,7 +8474,7 @@ width boundary|t14
             .iter()
             .find(|line| line.text.contains("project_audit"))
             .unwrap();
-        assert!(row.text.starts_with(" ◦ ..⠇ project_audit"));
+        assert!(row.text.starts_with("   ◦ ..⠇ project_audit"));
         assert!(row.text.trim_end().ends_with("running · 2h 30m"));
     }
 

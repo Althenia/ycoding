@@ -336,6 +336,57 @@ fn decision_history_fallback_frame_renders_title_content_and_all_control_footer(
         );
     }
 
+    for size in [(80, 24), (80, 12), (110, 12)] {
+        assert!(matches!(app.edit(Key::End, size), Action::None));
+        let end = screen(&app, size);
+        for label in controls
+            .into_iter()
+            .chain(["Scope family: ses_root", "Cancelled did not run"])
+        {
+            assert!(end.contains(label), "{size:?} missing {label} in:\n{end}");
+        }
+        let (row, col) = end
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let at = line.find("Expired did not run")?;
+                Some((row, terminal::cell_width(&line[..at])))
+            })
+            .expect("the preceding decision is visible");
+        assert!(matches!(
+            app.edit(Key::MouseDown { row, col }, size),
+            Action::None
+        ));
+        assert!(matches!(
+            app.edit(Key::Click { row, col }, size),
+            Action::None
+        ));
+        assert!(matches!(app.modal, Modal::DecisionHistory(4)));
+        let expanded = screen(&app, (110, 44));
+        assert!(
+            expanded.contains("grq_exp · scope ses_expired"),
+            "{expanded}"
+        );
+        assert!(
+            !expanded.contains("grq_can · scope ses_cancelled"),
+            "{expanded}"
+        );
+    }
+
+    assert!(matches!(
+        app.edit(Key::Ctrl('r'), (80, 12)),
+        Action::DecisionHistory
+    ));
+    assert!(app.settle_decision_history(1, 1, "ses_root", Err("offline".to_owned())));
+    let failed = screen(&app, (80, 12));
+    for label in controls.into_iter().chain([
+        "Scope family: ses_root",
+        "Refresh failed: offline",
+        "Expired did not run",
+    ]) {
+        assert!(failed.contains(label), "missing {label} in:\n{failed}");
+    }
+
     let mut empty = session_app("ses_root");
     empty.modal = Modal::DecisionHistory(0);
     let empty_fallback = screen(&empty, (110, 12));

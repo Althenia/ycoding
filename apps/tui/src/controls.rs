@@ -131,6 +131,17 @@ pub(crate) struct Controls {
     switches: Read,
 }
 
+impl Controls {
+    pub(crate) fn destination(&self) -> &'static str {
+        match self.view {
+            View::Recaps => "recaps",
+            View::Recap => "recap",
+            View::Source => "start",
+            other => crate::session::destinations::preference_id(page_id(other)),
+        }
+    }
+}
+
 struct Meeting {
     source: &'static str,
     include_mic: bool,
@@ -262,7 +273,12 @@ fn show(app: &mut App, view: View, frame: pages::Frame) -> Next {
     Next::Requests(requests)
 }
 
-fn job(topic: Topic, operation: &'static str, scope: Scope, input: Value) -> (u64, Request) {
+pub(crate) fn job(
+    topic: Topic,
+    operation: &'static str,
+    scope: Scope,
+    input: Value,
+) -> (u64, Request) {
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
     let request = Request::Controls(Job {
         serial,
@@ -390,6 +406,10 @@ pub(crate) fn settle(
                 })
                 .collect()
         }));
+        return None;
+    }
+    if matches!(app.modal, Modal::Tool(_)) && matches!(topic, Topic::Recaps | Topic::Recap) {
+        app.recorded_meetings(serial, result);
         return None;
     }
     if !matches!(app.modal, Modal::Service(_)) {
@@ -776,7 +796,7 @@ fn privacy_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
         page.body.push(Body::Gap);
         if app.remote_runtime {
             page.body.push(note(format!(
-                "Grant missing access in System Settings › Privacy & Security on {}.",
+                "Open System Settings › Privacy & Security on {} to grant access.",
                 machine.as_deref().unwrap_or("that machine")
             )));
         } else {

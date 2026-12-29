@@ -17,13 +17,14 @@ pub(crate) const INTERACTION_STOP_ACTION: char = 'a';
 pub(crate) const INTERACTION_CORRECT: char = 'c';
 
 const DEFAULTS: &[(&str, &str)] = &[
-    ("command_list", "ctrl+p"),
-    ("help_show", "<leader>?,f1"),
+    ("command_list", "f2,ctrl+p"),
+    ("command_search", "<leader>/"),
+    ("help_show", "f1,<leader>?"),
     ("sidebar_toggle", "<leader>b"),
     ("sidebar_tab", "f9"),
-    ("board_column", "f3"),
-    ("board_classic", "f4"),
-    ("panel_sessions", "f6"),
+    ("board_column", "shift+f3"),
+    ("board_classic", "shift+f4"),
+    ("panel_sessions", "shift+f6"),
     ("panel_evidence", "f7"),
     ("panel_menu", "f8"),
     ("more_tools", "f10"),
@@ -130,7 +131,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("model_list", "<leader>m"),
     ("model_provider_list", "ctrl+a"),
     ("model_favorite_toggle", "ctrl+f"),
-    ("model_cycle_recent", "f2"),
+    ("model_cycle_recent", "f11"),
     ("model_cycle_recent_reverse", "shift+f2"),
     ("model_cycle_favorite", "none"),
     ("model_cycle_favorite_reverse", "none"),
@@ -238,9 +239,10 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("diff_switch_source", "d"),
     ("diff_toggle_view", "v"),
     ("diff_help", "?"),
-    ("view_board", "1,<leader>1,alt+1"),
-    ("view_focus", "2,<leader>2,alt+2"),
-    ("view_timeline", "3,<leader>3,alt+3"),
+    ("view_board", "f4,1,<leader>1,alt+1"),
+    ("view_focus", "f3,2,<leader>2,alt+2"),
+    ("view_timeline", "f5,3,<leader>3,alt+3"),
+    ("view_meetings", "f6"),
     ("view_next", "<leader>tab"),
     ("view_previous", "<leader>shift+tab"),
     ("view_toggle", "<leader>f"),
@@ -403,7 +405,7 @@ fn platform_stroke(stroke: &Stroke, macos: bool) -> String {
 }
 
 const COMMANDS: &[(&str, Command)] = &[
-    ("command_list", Command::Commands),
+    ("command_search", Command::Commands),
     ("more_tools", Command::Tool(crate::tool_page::Kind::More)),
     ("help_show", Command::Help),
     ("sidebar_toggle", Command::Sidebar),
@@ -420,6 +422,11 @@ const COMMANDS: &[(&str, Command)] = &[
     ("interaction_stop", Command::InteractionStop),
     ("interaction_resume", Command::InteractionResume),
     ("interaction_panel", Command::Interaction),
+    ("view_focus", Command::FocusSheet),
+    ("view_board", Command::Board),
+    ("view_timeline", Command::UnitTimeline),
+    ("view_meetings", Command::Meetings),
+    ("board_classic", Command::BoardMore),
     ("view_toggle", Command::BoardToggle),
     ("project_members", Command::ProjectMembers),
     ("app_exit", Command::Exit),
@@ -568,7 +575,7 @@ impl Keymap {
             .find_map(|item| item.single());
         let mut custom = std::collections::BTreeSet::new();
         let mut invalid = std::collections::BTreeSet::new();
-        let bindings = DEFAULTS
+        let mut bindings: Vec<_> = DEFAULTS
             .iter()
             .map(|(name, _)| {
                 let value = &overrides[*name];
@@ -602,6 +609,30 @@ impl Keymap {
                 (*name, sequences)
             })
             .collect();
+        if !custom.is_empty() {
+            let assigned = bindings
+                .iter()
+                .filter(|(name, _)| custom.contains(name))
+                .flat_map(|(name, keys)| {
+                    keys.iter()
+                        .filter(|key| {
+                            !key.leader
+                                && key.stroke.name.starts_with('f')
+                                && key.stroke.name[1..].parse::<u8>().is_ok()
+                        })
+                        .map(|key| (*name, key.clone()))
+                })
+                .collect::<Vec<_>>();
+            for (name, sequences) in &mut bindings {
+                if !custom.contains(name) {
+                    sequences.retain(|key| {
+                        !assigned
+                            .iter()
+                            .any(|(owner, taken)| taken == key && overlaps(name, owner))
+                    });
+                }
+            }
+        }
         Self {
             leader,
             bindings,
@@ -733,11 +764,16 @@ impl Keymap {
             return Vec::new();
         };
         let sequence = Sequence { leader, stroke };
-        self.bindings
+        let mut commands: Vec<_> = self
+            .bindings
             .iter()
             .filter(|(_, sequences)| sequences.contains(&sequence))
             .map(|(name, _)| *name)
-            .collect()
+            .collect();
+        if leader && commands.len() > 1 {
+            commands.sort_by_key(|name| !self.custom.contains(name));
+        }
+        commands
     }
 
     /// Whether the user's own settings give this key to a command.
@@ -939,6 +975,23 @@ impl Keymap {
             })
     }
 
+    pub(crate) fn after_leader(&self, name: &str) -> Option<String> {
+        self.leader.as_ref()?;
+        self.sequences(name)
+            .iter()
+            .filter(|seq| seq.leader)
+            .find_map(|seq| {
+                let pressed = key(&seq.stroke)?;
+                if self.commands(true, &pressed).first().copied() != Some(name) {
+                    return None;
+                }
+                Some(match pressed {
+                    Key::Char(ch) if !ch.is_whitespace() => ch.to_string(),
+                    _ => show(&seq.stroke).replace("ctrl+", "⌃"),
+                })
+            })
+    }
+
     pub(crate) fn leader_key(&self) -> Option<Key> {
         key(self.leader.as_ref()?)
     }
@@ -964,7 +1017,6 @@ impl Keymap {
             .collect()
     }
 
-    #[cfg(test)]
     pub(crate) fn keys_pane_action(&self, key: &Key) -> Option<KeysAction> {
         let Key::Char(ch) = key else {
             return None;
@@ -1517,7 +1569,7 @@ mod tests {
         assert_eq!(keys.commands(true, &Key::Char('k')), ["dot_thread_list"]);
         assert_eq!(
             keys.commands(false, &Key::Function(2, false)),
-            ["model_list", "model_cycle_recent"]
+            ["model_list"]
         );
         assert_eq!(
             keys.commands(true, &Key::Char('o')),
@@ -1664,7 +1716,18 @@ mod tests {
     }
 
     #[test]
-    fn command_list_is_registered_for_commands_modal() {
-        assert_eq!(command("command_list"), Some(Command::Commands));
+    fn screens_and_command_search_have_separate_bindings() {
+        assert_eq!(command("command_search"), Some(Command::Commands));
+        assert_eq!(command("command_list"), None);
+        let keys = Keymap::default();
+        assert_eq!(
+            keys.commands(false, &Key::Function(2, false)),
+            ["command_list"]
+        );
+        assert_eq!(keys.commands(true, &Key::Char('/')), ["command_search"]);
+        assert_eq!(
+            keys.commands(false, &Key::Function(11, false)),
+            ["model_cycle_recent"]
+        );
     }
 }

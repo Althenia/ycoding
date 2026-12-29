@@ -317,10 +317,15 @@ pub fn timeline(canvas: &Canvas) -> Timeline {
                         title,
                         status,
                     } => {
+                        let kind = if step.shortened {
+                            "Shortened reply"
+                        } else {
+                            "Reply"
+                        };
                         let kicker = step
                             .agent
                             .as_ref()
-                            .map_or_else(|| "Reply".into(), |agent| format!("Reply · {agent}"));
+                            .map_or_else(|| kind.into(), |agent| format!("{kind} · {agent}"));
                         (
                             if index + 1 == step.parts.len() {
                                 end

@@ -853,9 +853,9 @@ pub(crate) fn answer_target_state(
     }
     let Some(message) =
         visible(&state.chat.transcript, state.connection.revision()).and_then(|messages| {
-            messages
-                .iter()
-                .find(|message| !message.from_user && message.id == target.key.message)
+            messages.iter().find(|message| {
+                !message.from_user && message.id == target.key.message && !message.shortened()
+            })
         })
     else {
         return AnswerTargetState::Unavailable;
@@ -2163,7 +2163,10 @@ fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<Stri
     Some(match part {
         MessagePart::Text(text) | MessagePart::Reply { text, .. } => text.clone(),
         MessagePart::Reasoning(part) if thinking => format!("Thinking:\n{}", part.text),
-        MessagePart::Reasoning(_) | MessagePart::Failure { .. } | MessagePart::Unanswered => {
+        MessagePart::Reasoning(_)
+        | MessagePart::Failure { .. }
+        | MessagePart::Shortened
+        | MessagePart::Unanswered => {
             return None;
         }
         MessagePart::Tool { .. } => build_tool_item(part)?.copy_text,
@@ -2275,7 +2278,7 @@ pub(crate) fn transcript_blocks(
         .filter(|(_, part)| match part {
             MessagePart::Text(text) | MessagePart::Reply { text, .. } => !text.trim().is_empty(),
             MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
-            MessagePart::Unanswered => false,
+            MessagePart::Shortened | MessagePart::Unanswered => false,
             _ => true,
         })
         .collect::<Vec<_>>();

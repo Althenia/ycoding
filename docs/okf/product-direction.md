@@ -18,8 +18,8 @@ sources:
 - id: migration
   resource: repo:///docs/ycoding-migration.md
 generated:
-  at: '2026-12-28T07:21:13+07:00'
   by: agent:ycoding
+  at: '2026-12-29T07:46:15+07:00'
 verified: []
 ---
 
@@ -27,7 +27,7 @@ verified: []
 
 YCoding is a standalone coding agent, and the terminal application is its primary supported surface.[^product-dir]
 
-The responsive remote web client controls the same local runtime.[^product-dir]
+The terminal opens All screens with F2 or Ctrl+P. Chat, Board and Timeline share one Session. The responsive remote web client controls the same local runtime.[^product-dir]
 
 One local YCoding runtime owns Sessions, repository access, tools, and every model request, and the terminal, the macOS app, and the browser are clients of that runtime.[^readme]
 
@@ -53,7 +53,7 @@ The four records are Session history, OKF memory, Recall, and Harness² guidance
 
 The macOS Desktop app is a Rust GPUI application published as an Apple silicon release asset.[^product-dir]
 
-The two Apple Silicon archives share one signed runtime. The local 0.5.0-alpha.1 pre-release is for Apple Silicon only. The web client shares the version without a site deployment.[^product-dir]
+The two Apple Silicon archives share one signed runtime. The opt-in prereleases 0.5.0-alpha.1 and 0.5.0-alpha.2 are for Apple Silicon only. The second includes terminal navigation and fixes for reading long replies. The web client shares the version without a site deployment.[^product-dir]
 
 A change that affects Sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.[^product-dir]
 

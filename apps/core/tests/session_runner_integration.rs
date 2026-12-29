@@ -4377,6 +4377,95 @@ async fn an_answer_in_the_wrong_format_is_corrected_once_without_tools() {
 }
 
 #[compio::test]
+async fn placeholder_reply_needs_one_correction_not_a_second_action() {
+    for (draft, replacement, valid) in [
+        (".", "The build finished locally.", true),
+        (" \u{200b}.\n", "…", false),
+        ("...", ".", false),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit_input(
+            &service,
+            "check",
+            "Build the project. Report the result.",
+            "steer",
+        )
+        .await;
+        let (tools, runs, _registration) =
+            scripted_shell(vec![(r#"{"exit":0}"#, "Build finished")]);
+        let (endpoint, requests, server) = server(vec![
+            shell_call(1, "cargo build"),
+            reply(draft),
+            reply(replacement),
+        ])
+        .await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let sent: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        assert_eq!(sent.len(), 3, "a dot is not a report");
+        let correction = ycoding_schema::stringify_json(&sent[2]);
+        assert!(correction.contains(r#""tool_choice":"none""#));
+        assert!(correction.contains("Build finished"));
+        let reopened = Service::new(store.client());
+        assert_eq!(texts(&reopened), [draft, replacement]);
+        let rows = assistants(&reopened);
+        assert_eq!(rows.len(), 3);
+        assert_ne!(
+            rows[1].finish.as_ref().and_then(|f| f.0.as_str()),
+            Some("stop")
+        );
+        assert_eq!(
+            rows[2].finish.as_ref().and_then(|f| f.0.as_str()),
+            Some(if valid { "stop" } else { "error" })
+        );
+        assert_eq!(rows[2].error.is_none(), valid);
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn placeholder_reply_check_preserves_requested_punctuation_and_concise_answers() {
+    for (task, result) in [
+        ("Respond with a single period.", "."),
+        ("Print only `.`", "."),
+        ("Reply exactly: ...", "..."),
+        ("Give the ellipsis character.", "…"),
+        ("Return only JSON.", r#"".""#),
+        ("Write a short example", "Literal punctuation follows.\n\n."),
+        ("One digit only", "0"),
+        ("Give me an emoji", "✅"),
+        ("ตอบสั้น ๆ", "ได้"),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        admit_input(&service, "literal", task, "steer").await;
+        let (endpoint, requests, server) = server(vec![reply(result)]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(requests.len(), 1, "{task}");
+        assert_eq!(texts(&service), [result]);
+        assert_eq!(
+            last_assistant(&service)
+                .finish
+                .as_ref()
+                .and_then(|f| f.0.as_str()),
+            Some("stop")
+        );
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
 async fn a_valid_json_answer_is_sent_once() {
     let store = support::store();
     let service = Service::new(store.client());

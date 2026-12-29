@@ -823,6 +823,74 @@ async fn correcting_an_invalid_json_draft_preserves_the_prefix_without_replaying
 }
 
 #[compio::test]
+async fn placeholder_reply_correction_keeps_the_prefix_through_reopen() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit_input(
+        &service,
+        "summary",
+        "Run the action and summarize its result.",
+        "steer",
+    )
+    .await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls.clone());
+    let dot = Box::leak(RESPONSES_TEXT.replace("Answer", ".").into_boxed_str());
+    let (endpoint, requests, server) =
+        server(vec![RESPONSES_TOOL, dot, RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let run = || {
+        Coordinator::new(Arc::new(responses_local_with_registry(
+            &store,
+            &endpoint,
+            tools.clone(),
+        )))
+    };
+    let id = session::Id::new("ses_one").unwrap();
+    let coordinator = run();
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(requests.len(), 3, "a single dot cannot settle a summary");
+    let first = requests.try_recv().unwrap();
+    let tool = requests.try_recv().unwrap();
+    let repair = requests.try_recv().unwrap();
+    assert_prefix(&first, &tool, "tool before placeholder");
+    assert_prefix(&tool, &repair, "placeholder correction");
+    assert_eq!(to_serde(&repair)["tool_choice"], "none");
+    coordinator.shutdown().await.unwrap();
+    let reopened = run();
+    admit_input(&service, "next", "What happens next?", "steer").await;
+    reopened.run(&id).await.unwrap();
+    let next = requests.try_recv().unwrap();
+    assert_prefix(&repair, &next, "reopened after placeholder correction");
+    let next = to_serde(&next);
+    assert!(next.get("tool_choice").is_none());
+    let input = next["input"].as_array().unwrap();
+    assert_eq!(
+        input
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .count(),
+        1
+    );
+    assert_eq!(
+        input
+            .iter()
+            .filter(|item| item["role"] == "assistant" && item["type"] != "function_call")
+            .count(),
+        1
+    );
+    assert_order(
+        input,
+        &["summarize its result", "Answer", "What happens next?"],
+        "reopened",
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(requests.try_recv().is_err());
+    server.await.unwrap();
+    reopened.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn responses_tool_round_and_empty_recovery_keep_prefix() {
     let store = support::store();
     initial_context(&store);

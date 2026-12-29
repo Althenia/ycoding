@@ -167,6 +167,7 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
             .clone()
             .map_or(Next::None, |id| Next::Op(Op::Background(id))),
         Command::Parent => field(&app.transcript.info, "parentID")
+            .filter(|id| !crate::switcher::suppressed(app, id))
             .map_or(Next::None, |parent| Next::Switch(parent.to_owned())),
         Command::NextChild | Command::PreviousChild => {
             match (field(&app.transcript.info, "parentID"), app.id.clone()) {
@@ -178,7 +179,13 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
                 _ => Next::None,
             }
         }
-        Command::QuickSwitch(slot) => Next::Op(Op::QuickSwitch(slot)),
+        Command::QuickSwitch(slot) => {
+            let slots = crate::switcher::quick_slots(app);
+            slot.checked_sub(1)
+                .and_then(|at| slots.get(at))
+                .cloned()
+                .map_or(Next::Op(Op::QuickSwitch(slot)), Next::Switch)
+        }
         Command::Stash => {
             let text = app.draft.text().clone();
             if text.is_empty() {
@@ -335,7 +342,9 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
 pub(crate) fn apply(app: &App, outcome: Outcome) -> Option<String> {
     match outcome {
         Outcome::Done => None,
-        Outcome::Switch(target) => target.filter(|id| app.id.as_ref() != Some(id)),
+        Outcome::Switch(target) => {
+            target.filter(|id| app.id.as_ref() != Some(id) && !crate::switcher::suppressed(app, id))
+        }
     }
 }
 
@@ -396,10 +405,17 @@ async fn quick(client: &Client, slot: usize) -> Option<String> {
 pub(crate) fn slots(sessions: &[Value]) -> Vec<String> {
     let mut pinned = sessions
         .iter()
-        .filter(|item| item["parentID"].is_null() && item["origin"] != "dots-unattributed")
+        .filter(|item| {
+            item["parentID"].is_null()
+                && item["origin"] != "dots-unattributed"
+                && !item["time"]["archived"].is_number()
+                && !crate::switcher::is_removed(item)
+        })
         .filter_map(|item| Some((item["time"]["pinned"].as_f64()?, field(item, "id")?)))
         .collect::<Vec<_>>();
     pinned.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let mut seen = std::collections::BTreeSet::new();
+    pinned.retain(|(_, id)| seen.insert(*id));
     pinned
         .into_iter()
         .take(9)
@@ -790,13 +806,12 @@ mod tests {
                 "inherited": {}, "deferred": false, "guardrailsEnabled": true},
         });
         app.transcript.still = true;
+        app.transcript.zone = Some(0);
         app
     }
 
     fn render(app: &App, size: (usize, usize)) -> String {
-        let mut frame = view::session_frame(app, size, "local", None, 0);
-        overlay(app, &mut frame, size);
-        encode(&frame, (0, 0, size.0, size.1))
+        encode(&view::frame(app, size), (0, 0, size.0, size.1))
     }
 
     fn check(name: &str, app: &App, size: (usize, usize)) -> Option<String> {
@@ -809,7 +824,8 @@ mod tests {
     }
 
     fn palette(app: &mut App, title: &str, size: (usize, usize)) {
-        app.press(Key::Ctrl('p'), size);
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('/'), size);
         for letter in title.chars() {
             app.press(Key::Char(letter), size);
         }
@@ -873,6 +889,35 @@ mod tests {
         assert_eq!(run(&mut app, Command::FirstMessage), Next::Older);
         assert!(!paged(&mut app, false));
         assert!(!paged(&mut app, true));
+    }
+
+    #[test]
+    fn scrolling_does_not_paint_over_the_time_or_hide_the_thumb() {
+        for size in [(110, 50), (80, 24)] {
+            let mut app = app();
+            app.apply_settings(crate::settings::Settings::with(
+                json!({"session": {"scrollbar": true}}),
+            ));
+            for title in ["First message", "Last message"] {
+                palette(&mut app, title, size);
+                let grid = crate::testing::grid(&view::frame(&app, size));
+                let rows = grid.rows();
+                let mut times = 0;
+                let mut thumbs = 0;
+                for (y, row) in rows.iter().enumerate() {
+                    if row.contains("▰  You") || row.contains("✦  YCoding") {
+                        assert!(row.contains("00:00"), "{size:?} {title}: {row}");
+                        times += 1;
+                    }
+                    let cell = &grid.row(y)[size.0 - 4];
+                    if matches!(cell.symbol(), "▀" | "▄" | "█") {
+                        assert_eq!(cell.fg, crate::testing::rgb(crate::chrome::LABEL));
+                        thumbs += 1;
+                    }
+                }
+                assert!(times > 0 && thumbs > 0, "{size:?} {title}: {rows:?}");
+            }
+        }
     }
 
     #[test]

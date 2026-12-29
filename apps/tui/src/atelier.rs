@@ -1,10 +1,11 @@
 use crate::{
     chrome::{
-        self, BACKGROUND, CHROME, ERROR, INFO, LABEL, RAISED, SEPARATOR, SUBDUED, SUCCESS, TEXT,
-        WARNING,
+        self, ACTIVE, BACKGROUND, BORDER, CHROME, ERROR, INFO, LABEL, SELECTED, SHEET, SUBDUED,
+        SUCCESS, TEXT, WARNING,
     },
-    dialog::{PANEL, style},
+    dialog::style,
     palette::Command,
+    projects::Canvas,
     session::App,
     sheet::{self, View},
     style::{Color, ContentStyle},
@@ -12,16 +13,14 @@ use crate::{
 };
 use std::ops::Range;
 
-pub(crate) const VIEWS: [(&str, &str, View); 3] = [
-    ("view_board", "BOARD", View::Board),
-    ("view_focus", "FOCUS", View::Focus),
-    ("view_timeline", "TIMELINE", View::Timeline),
-];
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Intent {
+    Destination(&'static str),
+    Finder,
+    Compose,
+    Prediction(String, String),
+    Item(String, Vec<Key>),
     Panel(crate::rail::Panel),
-    View(View),
     Sheet(sheet::Key),
     Scenario(usize, Box<crate::answer::SavedScenario>),
     Document(usize, Box<crate::files::FileRef>),
@@ -29,19 +28,21 @@ pub(crate) enum Intent {
     Unit(String),
     Gate(crate::decision::Identity, String),
     Run(Command),
-    Tasks(usize),
+    Tool(String, String),
+    Shell(String, Option<String>, String),
     Classic,
     Column(usize),
     Keys(Vec<Key>),
     KeysPane,
     ToggleGraphics,
     Send,
-    Reviews,
     Older,
     Switch(String),
+    Workspace(u64, String, String),
+    Moment(Box<crate::river::Point>),
     Tick(String),
+    Change(String, String),
     Event(String),
-    Prefill(String),
     Office,
     RemoveSession(String),
 }
@@ -51,13 +52,6 @@ pub(crate) struct Hotspot {
     pub row: usize,
     pub cols: Range<usize>,
     pub intent: Intent,
-}
-
-impl Hotspot {
-    pub(crate) fn shifted(mut self, rows: usize) -> Self {
-        self.row += rows;
-        self
-    }
 }
 
 pub(crate) fn at(spots: &[Hotspot], row: usize, col: usize) -> Option<&Intent> {
@@ -169,564 +163,905 @@ pub(crate) fn title_of(app: &App) -> Option<String> {
     (!title.trim().is_empty()).then_some(title)
 }
 
-pub(crate) fn repo(app: &App) -> String {
-    let name = std::path::Path::new(&app.location.directory)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(terminal::safe)
-        .unwrap_or_default();
-    match app.branch.as_deref() {
-        Some(branch) => format!("{name}/{}", terminal::safe(branch)),
-        None => name,
-    }
-}
-
 const GAP: &str = "   ";
+type Size = (usize, usize);
 
-fn brand(app: &App, word: bool) -> Vec<Seg> {
-    let from = crate::ink::token(app, ERROR);
-    let to = crate::ink::token(
-        app,
-        if crate::ink::light(app) {
-            INFO
-        } else {
-            WARNING
-        },
-    );
-    let mut segs = vec![seg("Y", style(SUCCESS, CHROME, true), None)];
-    if word {
-        let text = "Coding";
-        let inks = crate::ink::gradient(from, to, text.chars().count());
-        segs.extend(
-            text.chars()
-                .zip(inks)
-                .map(|(glyph, ink)| seg(glyph.to_string(), style(ink, CHROME, true), None)),
-        );
+pub(crate) fn index_width((width, height): Size) -> usize {
+    if width >= 119 && height >= 32 {
+        (width / 5).clamp(25, 39)
+    } else {
+        0
     }
-    segs
 }
 
 pub(crate) fn bar_rows(height: usize) -> usize {
-    2 + usize::from(height >= 32)
-}
-
-pub(crate) fn session_header_rows(app: &App, height: usize) -> usize {
-    let rows = bar_rows(height);
-    rows + usize::from(app.id.is_some() && rows == 3)
-}
-
-fn inner_padding(height: usize) -> Color {
-    if bar_rows(height) == 3 {
-        CHROME
-    } else {
-        BACKGROUND
+    match height {
+        0..=5 => 0,
+        6..=11 => 1,
+        12..=17 => 2,
+        18..=21 => 3,
+        _ => 4,
     }
 }
 
-pub(crate) fn top_bar(
-    app: &App,
-    (width, height): (usize, usize),
-    tick: usize,
-    page: Option<&str>,
-) -> (Vec<Line>, Vec<Hotspot>) {
-    let bar = |fg: Color, bold: bool| style(fg, CHROME, bold);
-    let switcher = Some(Intent::Run(Command::Sessions));
-    let session = app.id.is_some();
-    let tabbed = session && page.is_none();
-    let strip = page.is_none() && session_header_rows(app, height) > bar_rows(height);
-    let mut tabs: Vec<Seg> = Vec::new();
-    let mut active: Option<Range<usize>> = None;
-    if session {
-        for (index, (_, label, view)) in VIEWS.into_iter().enumerate() {
-            if index > 0 {
-                tabs.push(seg(GAP, bar(TEXT, false), None));
-            }
-            let on = tabbed && app.sheets.view == view;
-            if on {
-                let at = measure(&tabs);
-                active = Some(at..at + label.len());
-            }
-            tabs.push(seg(
-                label,
-                bar(if on { INFO } else { LABEL }, on),
-                Some(Intent::View(view)),
-            ));
-        }
-    }
-    let status = crate::view::top_status(app, tick);
-    let reviews = (app.online && session && crate::composer::review_count(app) > 0)
-        .then_some(Intent::Reviews);
-    let execution = chrome::execution_label(app.approval());
-    let mode_ink = match execution {
-        "Full Access" => WARNING,
-        "Sandboxed" => SUCCESS,
-        _ => SUBDUED,
+pub(crate) fn session_header_rows(_app: &App, height: usize) -> usize {
+    bar_rows(height)
+}
+
+pub(crate) fn page_geometry(size: Size) -> (usize, usize, usize, usize) {
+    let index = index_width(size);
+    let padding = match size.0 {
+        0..=20 => 0,
+        21..=48 => 1,
+        49..=110 => 2,
+        _ => 4,
     };
-    let (cost, cost_ink) = cost(app);
-    let title = match page {
-        Some(name) => Some(name.to_owned()),
-        None => session.then(|| title_of(app)).flatten(),
+    let top = bar_rows(size.1);
+    (
+        index + padding,
+        top,
+        size.0.saturating_sub(index + padding * 2),
+        size.1.saturating_sub(top * 2),
+    )
+}
+
+pub(crate) fn page_body(size: Size, skip: usize) -> Size {
+    let (_, _, w, h) = page_geometry(size);
+    (w, h + skip)
+}
+
+pub(crate) fn page_col(col: usize, size: Size) -> Option<usize> {
+    let (x, _, w, _) = page_geometry(size);
+    col.checked_sub(x).filter(|c| *c < w)
+}
+
+pub(crate) fn page_row(row: usize, size: Size, skip: usize) -> Option<usize> {
+    let (_, y, _, h) = page_geometry(size);
+    row.checked_sub(y).filter(|r| *r < h).map(|r| r + skip)
+}
+
+pub(crate) fn page_key(key: Key, size: Size, skip: usize) -> Option<Key> {
+    Some(match key {
+        Key::Click { col, row } => Key::Click {
+            col: page_col(col, size)?,
+            row: page_row(row, size, skip)?,
+        },
+        Key::Wheel { up, col, row } => Key::Wheel {
+            up,
+            col: page_col(col, size)?,
+            row: page_row(row, size, skip)?,
+        },
+        other => other,
+    })
+}
+
+pub(crate) fn page_hits(app: &App, size: Size, skip: usize, hits: Vec<Hotspot>) {
+    let (x, y, w, h) = page_geometry(size);
+    app.page_spots
+        .borrow_mut()
+        .extend(hits.into_iter().filter_map(|mut spot| {
+            let row = spot.row.checked_sub(skip)?;
+            if row >= h || spot.cols.is_empty() || spot.cols.start >= w {
+                return None;
+            }
+            spot.row = y + row;
+            spot.cols = x + spot.cols.start..x + spot.cols.end.min(w);
+            Some(spot)
+        }));
+}
+
+pub(crate) fn actions(hits: Vec<Hotspot>, size: Size) -> Vec<Hotspot> {
+    let (x, y, w, h) = page_geometry(size);
+    let mut ordered = Vec::<Hotspot>::new();
+    for spot in hits {
+        if (y..y + h).contains(&spot.row)
+            && spot.cols.start >= x
+            && spot.cols.end <= x + w
+            && !ordered.iter().any(|old| old.intent == spot.intent)
+        {
+            ordered.push(spot);
+        }
+    }
+    ordered
+}
+
+pub(crate) fn highlight(app: &App, frame: &mut Frame, size: Size) {
+    let Some(intent) = app.action_focus() else {
+        return;
     };
-    let place = format!("{} ▾", repo(app));
-    let mut show_word = true;
-    let mut show_place = page.is_none() && !strip;
-    let mut show_cost = true;
-    let mut show_mode_label = true;
-    let mut show_status_label = true;
-    let mut status_room = terminal::cell_width(&status.label);
-    let mut show_title = title.is_some() && !strip;
-    let mut title_room = title
-        .as_ref()
-        .map_or(0, |title| terminal::cell_width(title));
-    let build = |show_word: bool,
-                 show_place: bool,
-                 show_title: bool,
-                 title_room: usize,
-                 show_cost: bool,
-                 show_mode_label: bool,
-                 show_status_label: bool,
-                 status_room: usize| {
-        let mut left = vec![seg(" ", bar(TEXT, false), None)];
-        left.extend(brand(app, show_word));
-        if show_title && let Some(title) = &title {
-            left.push(match page {
-                Some(_) => seg(" / ", bar(LABEL, false), None),
-                None => seg(GAP, bar(TEXT, false), None),
-            });
-            left.push(seg(
-                terminal::trim_cells(title, title_room.max(1)),
-                bar(TEXT, true),
-                None,
-            ));
+    let hits = app.page_spots.borrow();
+    let mut first = true;
+    let (x, y, w, h) = page_geometry(size);
+    for hit in hits.iter().filter(|hit| {
+        &hit.intent == intent
+            && (y..y + h).contains(&hit.row)
+            && hit.cols.start >= x
+            && hit.cols.end <= x + w
+    }) {
+        let Some(line) = frame.lines.get_mut(hit.row) else {
+            continue;
+        };
+        let mut cells = terminal::cells(line, size.0);
+        for (ink, _) in &mut cells[hit.cols.clone()] {
+            ink.background_color = Some(SELECTED);
         }
-        if show_place {
-            left.push(seg(GAP, bar(TEXT, false), None));
-            left.push(seg(
-                place.clone(),
-                bar(if session { LABEL } else { SUBDUED }, false),
-                switcher.clone(),
-            ));
+        if first && hit.cols.start > 0 {
+            let start = hit.cols.start - 1;
+            cells[start] = (style(ACTIVE, SELECTED, true), "▸".into());
         }
-        let mut right: Vec<Seg> = Vec::new();
-        if session || !status.label.is_empty() {
-            let dot = status.spinner.unwrap_or("●");
-            right.push(seg(dot, bar(status.color, false), reviews.clone()));
-            if show_status_label && !status.label.is_empty() {
-                right.push(seg(
-                    format!(
-                        " {}",
-                        terminal::trim_cells(&status.label, status_room.max(1))
-                    ),
-                    bar(status.color, false),
-                    reviews.clone(),
-                ));
-            }
-        }
-        if show_cost {
-            if !right.is_empty() {
-                right.push(seg(GAP, bar(TEXT, false), None));
-            }
-            right.push(seg(cost.clone(), bar(cost_ink, false), usage_intent(app)));
-        }
-        if !right.is_empty() {
-            right.push(seg(GAP, bar(TEXT, false), None));
-        }
-        right.push(seg("●", bar(mode_ink, false), None));
-        if show_mode_label {
-            right.push(seg(
-                format!(" {}", execution.to_uppercase()),
-                bar(mode_ink, false),
-                None,
-            ));
-        }
-        if tabbed && app.sheets.view != View::Board && width >= 56 {
-            use crate::rail::{Panel, evidence};
-            let mut control = |panel: Panel, label: &str, on: bool| {
-                right.push(seg(GAP, bar(TEXT, false), None));
-                let arrow = match panel {
-                    Panel::Menu => {
-                        if on {
-                            "▴"
-                        } else {
-                            "▾"
-                        }
-                    }
-                    Panel::Sessions if on => "‹",
-                    Panel::Evidence if !on => "‹",
-                    _ => "›",
-                };
-                let ink = if on { INFO } else { SUBDUED };
-                let mut paint = bar(ink, on);
-                if let Some((target, start)) = app.rail.transition
-                    && panel == target
-                    && app.settings.animations()
-                    && !app.transcript.still
-                {
-                    let t = app.presentation_time().saturating_sub(start) as f64 / 150.;
-                    if t < 1.0 {
-                        paint.foreground_color = Some(crate::ink::mix(
-                            crate::ink::token(app, TEXT),
-                            crate::ink::token(app, ink),
-                            1. - (1. - t).powi(3),
-                        ));
-                    }
-                }
-                right.push(seg(
-                    format!("{label} {arrow}"),
-                    paint,
-                    Some(Intent::Panel(panel)),
-                ));
-            };
-            if width >= 100 {
-                control(Panel::Sessions, "Sessions", app.rail.sessions.is_some());
-                control(
-                    Panel::Evidence,
-                    if app.sheets.view == View::Timeline {
-                        "Inspector"
-                    } else {
-                        "Changes"
-                    },
-                    evidence(app),
-                );
-            } else {
-                control(Panel::Menu, "Panels", app.rail.menu.is_some());
-            }
-        }
-        right.push(seg(" ", bar(TEXT, false), None));
-        (left, right)
-    };
-    let fits = |left: &[Seg], right: &[Seg]| {
-        let gaps = if tabs.is_empty() { 3 } else { 6 };
-        measure(left) + measure(&tabs) + measure(right) + gaps <= width
-    };
-    let (mut left, mut right) = build(
-        show_word,
-        show_place,
-        show_title,
-        title_room,
-        show_cost,
-        show_mode_label,
-        show_status_label,
-        status_room,
-    );
-    for stage in 0..9 {
-        if fits(&left, &right) {
-            break;
-        }
-        match stage {
-            0 if session => show_place = false,
-            1 if cost_ink == SUBDUED => show_cost = false,
-            2 => {
-                let over =
-                    (measure(&left) + measure(&tabs) + measure(&right) + 6).saturating_sub(width);
-                title_room = title_room.saturating_sub(over).max(1);
-            }
-            3 => show_cost = false,
-            4 => {
-                show_word = false;
-                show_place = false;
-            }
-            5 => show_title = false,
-            6 => {
-                let over =
-                    (measure(&left) + measure(&tabs) + measure(&right) + 6).saturating_sub(width);
-                status_room = status_room.saturating_sub(over).max(12);
-            }
-            7 => show_status_label = false,
-            8 if execution != "Full Access" => show_mode_label = false,
-            _ => {}
-        }
-        (left, right) = build(
-            show_word,
-            show_place,
-            show_title,
-            title_room,
-            show_cost,
-            show_mode_label,
-            show_status_label,
-            status_room,
-        );
+        first = false;
+        line.text = cells.iter().map(|(_, text)| text.as_str()).collect();
+        line.spans = cells;
     }
-    let (left_width, right_width, tabs_width) = (measure(&left), measure(&right), measure(&tabs));
-    let start = (left_width + GAP.len())
-        .min(width.saturating_sub(tabs_width + right_width))
-        .max(left_width);
-    let mut spans = left;
-    spans.push(seg(
-        " ".repeat(start.saturating_sub(left_width)),
-        bar(TEXT, false),
-        None,
-    ));
-    spans.extend(tabs);
-    let used = start + tabs_width;
-    spans.push(seg(
-        " ".repeat(width.saturating_sub(used + right_width)),
-        bar(TEXT, false),
-        None,
-    ));
-    spans.extend(right);
-    let mut spots = Vec::new();
-    let pad = bar_rows(height) - 2;
-    let cells = lay(spans, 0, pad, &mut spots);
-    let background = inner_padding(height);
-    let mut rule = Vec::new();
-    if let Some(cols) = active.filter(|cols| start + cols.end <= width) {
-        rule.push((
-            style(TEXT, background, false),
-            " ".repeat(start + cols.start),
-        ));
-        let running =
-            status.spinner.is_some() && app.settings.animations() && !app.transcript.still;
-        let head = tick % (cols.len() + 2);
-        for offset in 0..cols.len() {
-            let ink = match (running, head.checked_sub(offset)) {
-                (true, Some(0)) => TEXT,
-                (true, Some(1)) => INFO,
-                _ => chrome::ACTIVE,
-            };
-            rule.push((style(ink, background, false), "▔".into()));
-        }
-    }
-    let mut lines = Vec::with_capacity(bar_rows(height) + usize::from(strip));
-    if pad > 0 {
-        lines.push(chrome::line(Vec::new(), width, CHROME));
-    }
-    let mut header = chrome::line(cells, width, CHROME);
-    if width >= 2 {
-        header.mark = Some(crate::image_view::brand_mark());
-    }
-    lines.push(header);
-    lines.push(chrome::line(rule, width, background));
-    if tabbed && app.sheets.view != View::Board && (8..56).contains(&width) {
-        let row = lines.len() - 1;
-        let col = width - 8;
-        lines[row] = overlay(
-            &lines[row],
-            width,
-            col,
-            if app.rail.menu.is_some() {
-                "Panels ▴"
-            } else {
-                "Panels ▾"
-            },
-            style(INFO, background, true),
-        );
-        spots.push(Hotspot {
-            row,
-            cols: col..width,
-            intent: Intent::Panel(crate::rail::Panel::Menu),
+}
+
+fn shortcut(app: &App, binding: &str) -> Option<String> {
+    let label = app.keymap.platform(binding, false);
+    let key = label.split(", ").next()?;
+    (!key.is_empty()).then(|| key.replace("Ctrl+", "^"))
+}
+
+fn action(
+    canvas: &mut Canvas,
+    hits: &mut Vec<Hotspot>,
+    (x, y, right): (usize, usize, usize),
+    text: &str,
+    ink: Color,
+    bold: bool,
+    intent: Intent,
+) -> usize {
+    let end = canvas.text(x, y, right, text, ink, bold);
+    if end > x {
+        hits.push(Hotspot {
+            row: y,
+            cols: x..end,
+            intent,
         });
     }
-    if strip {
-        let bg = chrome::BAND;
-        let dimensions = format!("{width}×{height}  ");
-        let room = width.saturating_sub(2 + terminal::cell_width(&dimensions));
-        let label = terminal::trim_cells("  Session: ", room);
-        let rest = room.saturating_sub(terminal::cell_width(&label));
-        let name = terminal::trim_cells(title.as_deref().unwrap_or_default(), rest * 2 / 3);
-        let location = terminal::trim_cells(
-            &format!("   {place}"),
-            rest.saturating_sub(terminal::cell_width(&name)),
-        );
-        let mut context = vec![
-            seg(label, style(LABEL, bg, false), None),
-            seg(name, style(TEXT, bg, true), switcher.clone()),
-            seg(location, style(INFO, bg, false), switcher),
-        ];
-        if width >= measure(&context) + terminal::cell_width(&dimensions) {
-            context.push(seg(
-                " ".repeat(width - measure(&context) - terminal::cell_width(&dimensions)),
-                style(TEXT, bg, false),
-                None,
-            ));
-            context.push(seg(dimensions, style(LABEL, bg, false), None));
-        }
-        lines.push(chrome::line(
-            lay(context, 0, lines.len(), &mut spots),
+    end
+}
+
+fn index(
+    app: &App,
+    paper: &mut Canvas,
+    hits: &mut Vec<Hotspot>,
+    width: usize,
+    height: usize,
+    id: &str,
+) {
+    for row in 0..height {
+        paper.band(
+            0,
+            row,
             width,
-            bg,
-        ));
+            if row + 4 >= height { SHEET } else { CHROME },
+        );
     }
-    (lines, spots)
-}
-
-/// The second header row of a management page: the pages beside the conversation on the left
-/// with their running counts, context, usage and the command list on the right.
-fn nav(app: &App, width: usize, row: usize, name: &str, background: Color) -> (Line, Vec<Hotspot>) {
-    let link = |label: String, current: bool, intent: Intent| {
-        seg(
-            label,
-            style(if current { SUCCESS } else { SUBDUED }, background, current),
-            Some(intent),
-        )
+    for (y, text) in ["▄   ▄", "▀█ █▀", "  ▀"].into_iter().enumerate() {
+        paper.text(2, y, 7, text, chrome::TRACE, true);
+    }
+    paper.text(9, 1, 16, "YCoding", TEXT, true);
+    paper.text(width - 8, 1, width - 3, "+ New", ACTIVE, true);
+    hits.push(Hotspot {
+        row: 1,
+        cols: width - 9..width - 2,
+        intent: Intent::Destination("home"),
+    });
+    let art = match height {
+        44.. => 10,
+        36.. => 7,
+        _ => 0,
     };
-    let gap = || seg(GAP, style(TEXT, background, false), None);
-    let counted = |word: &str, count: usize| match count {
-        0 => word.to_owned(),
-        count => format!("{word} {count}"),
-    };
-    let shells = app
-        .shells
-        .iter()
-        .filter(|shell| shell.status() == "running")
-        .count();
-    let mut left = vec![
-        seg(" ", style(TEXT, background, false), None),
-        link(
-            "Projects".into(),
-            name == "Projects",
-            Intent::Run(Command::Projects),
-        ),
-        gap(),
-        link("Team".into(), name == "Team", Intent::Run(Command::Swarm)),
-        gap(),
-        link(
-            counted("Subagents", app.subagents),
-            name == "Subagents",
-            Intent::Tasks(1),
-        ),
-        gap(),
-        link(
-            match app.shell_coverage {
-                crate::shell::Coverage::History | crate::shell::Coverage::Complete
-                    if shells == 0 =>
-                {
-                    "Shells".to_owned()
-                }
-                _ if !crate::composer::shell_count_reported(app) => "Shells".to_owned(),
-                _ => format!("Shells {}", crate::composer::running_label(app)),
-            },
-            name == "Shells",
-            Intent::Tasks(2),
-        ),
-    ];
-    let mut right = Vec::new();
-    if app.id.is_some()
-        && let Some((percent, prefix)) = crate::rail::context_percent(app)
-    {
-        right.push(link(
-            format!("Context {prefix}{}%", percent.round()),
-            name == "Context",
-            Intent::Run(Command::Context),
-        ));
-        right.push(gap());
+    if art > 0 && app.settings.braille_wires() {
+        crate::intro::draw(paper, 0, 3, width, art);
+    } else {
+        paper.text(3, 3, width - 3, &"─".repeat(width - 6), BORDER, false);
     }
-    if let Some(intent) = usage_intent(app) {
-        right.push(link("Usage".into(), name == "Usage", intent));
-        right.push(gap());
-    }
-    right.push(link(
-        "Commands".into(),
+    let mut row = if art > 0 { art + 4 } else { 5 };
+    paper.text(3, row, width - 3, "WORKSPACE", LABEL, true);
+    let branch = app
+        .branch
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(terminal::safe)
+        .unwrap_or_else(|| repository(app));
+    let branch = terminal::trim_cells(&branch, width - 16);
+    paper.text(
+        width - 3 - terminal::cell_width(&branch),
+        row,
+        width - 3,
+        &branch,
+        INFO,
         false,
-        Intent::Run(Command::Commands),
-    ));
-    right.push(seg(" ", style(TEXT, background, false), None));
-    if measure(&left) + measure(&right) > width {
-        right.clear();
+    );
+    hits.push(Hotspot {
+        row,
+        cols: 2..width - 2,
+        intent: Intent::Destination("spaces"),
+    });
+    row += 2;
+    for (i, (target, label, mark, binding)) in [
+        ("focus", "Chat", "◆", Some("view_focus")),
+        ("board", "Board", "▦", Some("view_board")),
+        ("timeline", "Timeline", "┊", Some("view_timeline")),
+        ("meet", "Meetings", "◉", Some("view_meetings")),
+        ("sessions", "Sessions", "≡", None),
+        ("team", "Team & shells", "⌘", None),
+        (
+            "files",
+            if width < 26 {
+                "Files & outputs"
+            } else {
+                "Files & artifacts"
+            },
+            "◇",
+            None,
+        ),
+        ("usage", "Usage", "▥", None),
+        ("settings", "Settings", "⚙", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if matches!(i, 4 | 8) && height >= 39 {
+            row += 1;
+        }
+        let on = id == target;
+        if on {
+            paper.band(1, row, width - 2, SELECTED);
+            paper.text(1, row, width, "▌", ACTIVE, false);
+        }
+        paper.text(3, row, 6, mark, if on { ACTIVE } else { LABEL }, false);
+        let key = if target == "team" {
+            app.subagents
+                .checked_add(crate::composer::running(app))
+                .filter(|n| *n > 0)
+                .map(|n| n.to_string())
+        } else {
+            binding.and_then(|binding| shortcut(app, binding))
+        };
+        let limit = width - 3;
+        let mut end = limit;
+        if let Some(key) = key
+            && terminal::cell_width(&key) + terminal::cell_width(label) + 7 <= limit
+        {
+            let start = limit - terminal::cell_width(&key);
+            paper.text(
+                start,
+                row,
+                limit,
+                &key,
+                if on {
+                    ACTIVE
+                } else if target == "team" {
+                    INFO
+                } else {
+                    LABEL
+                },
+                false,
+            );
+            end = start - 1;
+        }
+        paper.text(
+            6,
+            row,
+            end,
+            &terminal::trim_cells(label, end - 6),
+            if on { TEXT } else { SUBDUED },
+            on,
+        );
+        hits.push(Hotspot {
+            row,
+            cols: 1..width - 1,
+            intent: Intent::Destination(target),
+        });
+        row += if height >= 36 { 2 } else { 1 };
     }
-    let filler = width.saturating_sub(measure(&left) + measure(&right));
-    left.push(seg(
-        " ".repeat(filler),
-        style(TEXT, background, false),
-        None,
-    ));
-    left.extend(right);
-    let mut spots = Vec::new();
-    let cells = lay(left, 0, row, &mut spots);
-    (chrome::line(cells, width, background), spots)
-}
-
-/// The page behind a management sheet: the top bar naming the page with the view tabs, the
-/// page links, and the status footer.
-pub(crate) fn page(app: &App, (width, height): (usize, usize), name: &str, tick: usize) -> Frame {
-    let (mut lines, mut spots) = top_bar(app, (width, height), tick, Some(name));
-    if width >= 60 && height >= 20 {
-        let row = bar_rows(height) - 1;
-        let (line, links) = nav(app, width, row, name, inner_padding(height));
-        lines[row] = line;
-        spots.extend(links);
+    if height >= row + 11 {
+        paper.text(3, row, width - 3, &"─".repeat(width - 6), BORDER, false);
+        paper.text(3, row + 2, width - 3, "PINNED", LABEL, true);
+        let roots = crate::switcher::known_roots(app);
+        for (at, session) in crate::navigate::slots(&roots)
+            .into_iter()
+            .filter(|s| !crate::switcher::suppressed(app, s))
+            .take((height - 6 - row) / 2 - 1)
+            .enumerate()
+        {
+            let Some(record) = roots.iter().find(|r| r["id"] == session) else {
+                continue;
+            };
+            let name = terminal::safe(crate::switcher::title(record));
+            let line = row + 4 + at * 2;
+            paper.text(
+                3,
+                line,
+                width - 3,
+                &terminal::trim_cells(&format!("╰ {name}"), width - 6),
+                LABEL,
+                false,
+            );
+            hits.push(Hotspot {
+                row: line,
+                cols: 2..width - 2,
+                intent: Intent::Switch(session),
+            });
+        }
     }
-    *app.page_spots.borrow_mut() = spots;
-    let (footer, _) = footer(app, (width, height), None);
-    lines.truncate(height.saturating_sub(footer.len()));
-    lines.resize_with(height.saturating_sub(footer.len()), || chrome::empty(width));
-    lines.extend(footer);
-    lines.truncate(height);
-    Frame {
-        width,
-        lines,
-        cursor: None,
+    let local = !app.remote_runtime();
+    let machine = if !local {
+        "Runtime"
+    } else if cfg!(target_os = "macos") {
+        "This Mac"
+    } else {
+        "This device"
+    };
+    let scope = if !app.online {
+        "Offline"
+    } else if local {
+        "Local"
+    } else {
+        "Remote"
+    };
+    let at = width - 3 - scope.len();
+    paper.text(
+        3,
+        height - 3,
+        width - 3,
+        if app.online { "●" } else { "○" },
+        if app.online { SUCCESS } else { WARNING },
+        false,
+    );
+    paper.text(
+        5,
+        height - 3,
+        at - 1,
+        &terminal::trim_cells(machine, at - 6),
+        TEXT,
+        true,
+    );
+    paper.text(at, height - 3, width - 3, scope, LABEL, false);
+    paper.text(
+        5,
+        height - 2,
+        width - 3,
+        &terminal::trim_cells(&repo(app), width - 8),
+        LABEL,
+        false,
+    );
+    for row in height - 4..height {
+        hits.push(Hotspot {
+            row,
+            cols: 1..width - 1,
+            intent: Intent::Destination("system"),
+        });
     }
 }
 
-/// The size a full-frame management page draws its body at: the rows between the page chrome
-/// above and below it, plus the leading rows the page hides because the top bar already names
-/// the page.
-pub(crate) fn page_body(size: (usize, usize), skip: usize) -> (usize, usize) {
-    let (top, bottom, skip) = page_rows(size, skip);
-    (size.0, size.1.saturating_sub(top + bottom) + skip)
+fn repository(app: &App) -> String {
+    std::path::Path::new(app.session_directory())
+        .file_name()
+        .and_then(|v| v.to_str())
+        .map(terminal::safe)
+        .unwrap_or_default()
 }
 
-/// The body row under a page row, or None on the page chrome.
-pub(crate) fn page_row(row: usize, size: (usize, usize), skip: usize) -> Option<usize> {
-    let (top, bottom, skip) = page_rows(size, skip);
-    (top..size.1.saturating_sub(bottom))
-        .contains(&row)
-        .then(|| row - top + skip)
+pub(crate) fn repo(app: &App) -> String {
+    let name = repository(app);
+    match &app.branch {
+        Some(branch) if !branch.is_empty() => format!("{name}  /  {}", terminal::safe(branch)),
+        _ => name,
+    }
 }
 
-/// A full-frame management page: the page-mode top bar, the desk row, the body drawn at
-/// [`page_body`] without its hidden leading rows, the padding row and the status footer.
+fn current(app: &App) -> &'static str {
+    if app.finder_open() {
+        app.visible_destination().unwrap_or_else(|| primary(app))
+    } else {
+        app.workbench_id()
+    }
+}
+
+fn primary(app: &App) -> &'static str {
+    if app.id.is_none() && !app.has_local_submissions() {
+        "home"
+    } else {
+        match app.sheets.view {
+            View::Focus => "focus",
+            View::Board => "board",
+            View::Timeline => "timeline",
+        }
+    }
+}
+
+fn header(
+    app: &App,
+    paper: &mut Canvas,
+    hits: &mut Vec<Hotspot>,
+    size: Size,
+    id: &str,
+    fallback: &str,
+    tick: usize,
+) {
+    let (x, top, w, _) = page_geometry(size);
+    if top == 0 || w == 0 {
+        return;
+    }
+    let y = usize::from(top > 1);
+    let mut right = x + w;
+    let name = if size.0 >= 110 { "All screens" } else { "Menu" };
+    let key = shortcut(app, "command_list");
+    let mut menu = key.map_or_else(|| name.to_owned(), |key| format!("{key}  {name}"));
+    if terminal::cell_width(&menu) + 10 > w {
+        menu = "Menu".to_owned();
+    }
+    if terminal::cell_width(&menu) < w {
+        right -= terminal::cell_width(&menu);
+        action(
+            paper,
+            hits,
+            (right, y, x + w),
+            &menu,
+            SUBDUED,
+            true,
+            Intent::Finder,
+        );
+    }
+    if w >= 95
+        && let Some(help) = shortcut(app, "help_show").map(|key| format!("{key}  Keys"))
+        && terminal::cell_width(&help) + 48 < w
+    {
+        right -= terminal::cell_width(&help) + 4;
+        action(
+            paper,
+            hits,
+            (right, y, x + w),
+            &help,
+            LABEL,
+            false,
+            Intent::Destination("help"),
+        );
+    }
+    if matches!(id, "focus" | "timeline")
+        && app.id.is_some()
+        && matches!(app.modal, crate::session::Modal::None)
+    {
+        use crate::rail::Panel;
+        let mut control = |panel, label: &str, open| {
+            let cells = terminal::cell_width(label);
+            if right < x + cells + 14 {
+                return;
+            }
+            right -= cells + 4;
+            let mut ink = if open { ACTIVE } else { INFO };
+            if app.online
+                && app.settings.animations()
+                && !app.transcript.still
+                && !app.terminal_hidden()
+                && let Some((changed, start)) = app.rail.transition
+                && changed == panel
+            {
+                ink = match app.presentation_time().saturating_sub(start) {
+                    0..50 => TEXT,
+                    50..100 => SUBDUED,
+                    _ => ink,
+                };
+            }
+            action(
+                paper,
+                hits,
+                (right, y, right + cells),
+                label,
+                ink,
+                open,
+                Intent::Panel(panel),
+            );
+        };
+        let sessions = app.rail.sessions.is_some();
+        let timeline = id == "timeline";
+        let evidence = if timeline {
+            app.rail.inspector
+        } else {
+            crate::rail::details(app)
+        };
+        if size.0 < 120 {
+            control(Panel::Menu, "Panels ▾", sessions || evidence);
+        } else {
+            let label = match (timeline, evidence) {
+                (true, true) => "Inspector ›",
+                (true, false) => "Inspector ‹",
+                (false, true) => "Changes ›",
+                (false, false) => "Changes ‹",
+            };
+            control(Panel::Evidence, label, evidence);
+            control(
+                Panel::Sessions,
+                if sessions {
+                    "Sessions ‹"
+                } else {
+                    "Sessions ›"
+                },
+                sessions,
+            );
+        }
+    }
+    let (_, mut title, group) =
+        crate::session::workbench::screen(id).unwrap_or(("", "", "Workspace"));
+    if matches!(app.modal, crate::session::Modal::Sessions(_)) {
+        title = crate::switcher::heading(app);
+    }
+    let focus = if id == "focus" { title_of(app) } else { None };
+    let name = focus
+        .as_deref()
+        .unwrap_or(if title.is_empty() { fallback } else { title });
+    let category = if index_width(size) == 0 {
+        "▚▞".into()
+    } else if id == "focus" {
+        repository(app)
+    } else {
+        group.to_owned()
+    };
+    let category = terminal::trim_cells(
+        &category,
+        (w / 3).min(
+            right
+                .saturating_sub(x + terminal::cell_width(name) + 5)
+                .max(2),
+        ),
+    );
+    let limit = right.saturating_sub(2);
+    let next = action(
+        paper,
+        hits,
+        (x, y, limit),
+        &category,
+        if index_width(size) == 0 {
+            ACTIVE
+        } else {
+            LABEL
+        },
+        true,
+        Intent::Finder,
+    );
+    paper.text(next + 1, y, limit, "/", BORDER, false);
+    paper.text(
+        next + 3,
+        y,
+        limit,
+        &terminal::trim_cells(name, limit.saturating_sub(next + 3)),
+        TEXT,
+        true,
+    );
+    if top >= 3 {
+        paper.text(x, 2, x + w, &"─".repeat(w), BORDER, false);
+    }
+    if top > 1 {
+        let report = crate::view::top_status(app, tick);
+        let mut status = report.label;
+        if let Some(spinner) = report.spinner {
+            status = format!("{spinner}  {status}");
+        }
+        if let Some(meeting) = crate::meeting::chat_label(app) {
+            status = if matches!(status.as_str(), "" | "ready") {
+                meeting
+            } else {
+                format!("{status}  ·  {meeting}")
+            };
+        }
+        if app.id.is_some() && w >= 95 && matches!(status.as_str(), "" | "ready") {
+            let context = crate::rail::last_reported(app);
+            if status == "ready" && (!app.epoch.is_empty() || context.is_some()) {
+                paper.text(x - 2, 0, x, "●", report.color, false);
+            }
+            if let Some(context) = context {
+                if !status.is_empty() {
+                    status.push_str("  ·  ");
+                }
+                status.push_str(&context);
+            }
+        }
+        if !matches!(status.as_str(), "" | "Connecting…") {
+            paper.text(
+                x,
+                0,
+                x + w,
+                &terminal::trim_cells(&status, w),
+                report.color,
+                false,
+            );
+        }
+    }
+}
+
+fn hints(app: &App, paper: &mut Canvas, hits: &mut Vec<Hotspot>, size: Size, id: &str) {
+    let (left, top, w, _) = page_geometry(size);
+    if top == 0 || w == 0 {
+        return;
+    }
+    let y = size.1 - if top == 3 { 1 } else { top.min(2) };
+    let mut end = left + w;
+    if app.message_menu.is_some() && app.notice.starts_with(crate::message_menu::NOTICE) {
+        paper.text(
+            left,
+            y,
+            end,
+            &terminal::trim_cells(&terminal::safe(&app.notice), w),
+            INFO,
+            false,
+        );
+        return;
+    }
+    if top >= 4
+        && let Some(label) = app.updates.label()
+    {
+        let label = terminal::trim_cells(&label, w);
+        let start = end - terminal::cell_width(&label);
+        action(
+            paper,
+            hits,
+            (start, y, end),
+            &label,
+            SUCCESS,
+            true,
+            Intent::Run(Command::Update),
+        );
+        end = start.saturating_sub(3).max(left);
+    }
+    let w = end - left;
+    let input = matches!(id, "home" | "focus" | "board" | "timeline")
+        && app.editing_draft()
+        && matches!(app.modal, crate::session::Modal::None);
+    if let Some(pending) = crate::switcher::pending_status(app) {
+        paper.text(
+            left,
+            y,
+            end,
+            &terminal::trim_cells(pending, w),
+            WARNING,
+            true,
+        );
+        return;
+    }
+    if input {
+        let send = shortcut(app, "input_submit").map_or_else(
+            || "Send".to_owned(),
+            |key| {
+                format!(
+                    "{key}  {}",
+                    if app.transcript.running {
+                        "Steer"
+                    } else {
+                        "Send"
+                    }
+                )
+            },
+        );
+        let keep = "Esc  Keep draft";
+        if w >= keep.len() + 3 {
+            action(
+                paper,
+                hits,
+                (end - keep.len(), y, end),
+                keep,
+                LABEL,
+                false,
+                Intent::Keys(vec![Key::Escape]),
+            );
+        }
+        if w >= keep.len() + terminal::cell_width(&send) + 3 || w < keep.len() + 3 {
+            action(
+                paper,
+                hits,
+                (left, y, end),
+                &terminal::trim_cells(&send, w),
+                ACTIVE,
+                true,
+                Intent::Send,
+            );
+        }
+        return;
+    }
+    let mut right = end;
+    if id == "focus" {
+        let (money, _) = cost(app);
+        let context = crate::rail::context_percent(app);
+        let value = match context {
+            Some((used, estimate)) => format!("{estimate}{}% ctx  ·  {money}", used.round()),
+            None => money,
+        };
+        let text = terminal::trim_cells(&value, w.saturating_sub(15));
+        right -= terminal::cell_width(&text);
+        if context.is_some() {
+            action(
+                paper,
+                hits,
+                (right, y, end),
+                &text,
+                INFO,
+                true,
+                Intent::Destination("context"),
+            );
+        } else {
+            paper.text(right, y, end, &text, LABEL, false);
+        }
+    } else if let Some(text) = shortcut(app, "view_focus").map(|key| format!("{key}  Chat"))
+        && terminal::cell_width(&text) + 10 <= w
+    {
+        right -= terminal::cell_width(&text);
+        action(
+            paper,
+            hits,
+            (right, y, end),
+            &text,
+            INFO,
+            true,
+            Intent::Destination("focus"),
+        );
+    }
+    let mut x = left;
+    let mut item = |label: &str, intent| {
+        if x + terminal::cell_width(label) + usize::from(right < end) * 2 <= right {
+            x = action(paper, hits, (x, y, right), label, SUBDUED, false, intent) + 3;
+        }
+    };
+    if id == "focus" && !crate::composer::worker(app) {
+        if !app.keymap.user_bound(&Key::Char('i')) {
+            item("i  Write", Intent::Compose);
+        }
+        item("Tab  Actions", Intent::Keys(vec![Key::Tab]));
+        item("↵  Compose", Intent::Compose);
+        let keys = app.keymap.platform("command_list", false);
+        if let Some(key) = keys
+            .split(", ")
+            .find(|key| key.starts_with("Ctrl+"))
+            .or_else(|| keys.split(", ").find(|key| !key.is_empty()))
+        {
+            item(
+                &format!("{}  Commands", key.replace("Ctrl+", "^")),
+                Intent::Finder,
+            );
+        }
+    } else {
+        item("↑↓  Move", Intent::Keys(vec![Key::Down]));
+        item("↵  Open", Intent::Keys(vec![Key::Enter]));
+        item("Tab  Actions", Intent::Keys(vec![Key::Tab]));
+        item("Esc  Back", Intent::Keys(vec![Key::Escape]));
+    }
+}
+
+pub(crate) fn page(app: &App, size: Size, name: &str, tick: usize) -> Frame {
+    let (width, height) = size;
+    let id = current(app);
+    let rail = index_width(size);
+    let mut canvas = Canvas::filled(size, BACKGROUND);
+    let mut hits = Vec::new();
+    if rail > 0 {
+        index(app, &mut canvas, &mut hits, rail, height, id);
+    }
+    header(app, &mut canvas, &mut hits, size, id, name, tick);
+    for y in height.saturating_sub(bar_rows(height).min(3))..height {
+        canvas.band(rail, y, width - rail, CHROME);
+    }
+    hints(app, &mut canvas, &mut hits, size, id);
+    let (x, top, w, _) = page_geometry(size);
+    let interaction = crate::interaction::footer(app);
+    let interactive = matches!(app.modal, crate::session::Modal::None) && !app.finder_open();
+    if top >= 3
+        && let Some((label, fg)) = &interaction
+    {
+        let text = terminal::trim_cells(label, w);
+        let row = if top == 3 { height - top } else { height - 1 };
+        let end = canvas.text(x, row, x + w, &text, *fg, true);
+        if end > x && interactive {
+            hits.push(Hotspot {
+                row,
+                cols: x..end,
+                intent: Intent::Run(Command::Interaction),
+            });
+        }
+    }
+    let mut frame = canvas.frame(None);
+    crate::image_view::brand_mark(&mut frame, x, rail > 0);
+    if top >= 3 && w > 0 {
+        let show_status = app.id.is_some()
+            || app.online
+            || app.has_local_submissions()
+            || app.repair_notice.is_some()
+            || crate::switcher::pending_status(app).is_some()
+            || chrome::execution_mode(app.approval()) == "full_access"
+            || app.updates.label().is_some()
+            || app.voice.footer(&app.capabilities).is_some()
+            || crate::meeting::live_audio(app)
+            || crate::target::model_ref(app).is_some()
+            || crate::target::agent(app).is_some();
+        if show_status {
+            let (lines, controls) = footer(app, (w, height), crate::view::footer_identity(app, w));
+            if let Some(line) = lines.into_iter().nth(1) {
+                let status_row = height - top + 1;
+                put(&mut frame, x, status_row, w, line);
+                if interactive {
+                    hits.extend(controls.into_iter().map(|spot| Hotspot {
+                        row: status_row,
+                        cols: x + spot.cols.start..x + spot.cols.end,
+                        intent: spot.intent,
+                    }));
+                }
+            }
+        }
+        if top >= 4
+            && interaction.is_none()
+            && matches!(app.modal, crate::session::Modal::None)
+            && !crate::actions::engaged(app)
+            && app.slash.is_none()
+        {
+            let mut bottom = [chrome::empty(w)];
+            crate::view::fill_frontend_app_bottom(app, &mut bottom, w);
+            let [line] = bottom;
+            if !line.blank() {
+                put(&mut frame, x, height - 1, w, line);
+            }
+        }
+    }
+    if !crate::switcher::confirming(app) {
+        app.page_spots.borrow_mut().extend(hits);
+    }
+    frame
+}
+
+pub(crate) fn put(frame: &mut Frame, x: usize, y: usize, width: usize, mut line: Line) {
+    let Some(target) = frame.lines.get_mut(y) else {
+        return;
+    };
+    let width = width.min(frame.width.saturating_sub(x));
+    if width == 0 {
+        return;
+    }
+    let mut spans = Vec::<(ContentStyle, String)>::new();
+    let mut append = |ink: ContentStyle, text: &str| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some((prev, group)) = spans.last_mut()
+            && *prev == ink
+        {
+            group.push_str(text);
+        } else {
+            spans.push((ink, text.to_owned()));
+        }
+    };
+    terminal::visit_cells(target, x, |_, ink, text| append(ink, text));
+    terminal::visit_cells(&line, width, |_, ink, text| append(ink, text));
+    if x + width < frame.width {
+        terminal::visit_cells(target, frame.width, |col, ink, text| {
+            if col >= x + width {
+                append(ink, text)
+            }
+        });
+    }
+    crate::view::shift(&mut line, x);
+    line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
+    line.spans = spans;
+    *target = line;
+}
+
 pub(crate) fn page_frame(
     app: &App,
-    size: (usize, usize),
+    size: Size,
     name: &str,
     tick: usize,
     body: Frame,
     skip: usize,
 ) -> Frame {
-    let (top, bottom, skip) = page_rows(size, skip);
+    let (x, y, w, h) = page_geometry(size);
     let mut frame = page(app, size, name, tick);
-    let rows = size.1.saturating_sub(top + bottom);
-    for (at, line) in body.lines.into_iter().skip(skip).take(rows).enumerate() {
-        frame.lines[top + at] = line;
-    }
-    if app.id.is_some() && rows > 0 && size.0 >= 60 && size.1 >= 20 {
-        const BACK: &str = "← Focus";
-        let col = size.0.saturating_sub(terminal::cell_width(BACK) + 3);
-        let clear = terminal::cells(&frame.lines[top], size.0)
-            .iter()
-            .skip(col.saturating_sub(1))
-            .all(|(_, text)| text.trim().is_empty());
-        if clear {
-            let ink = style(SUBDUED, BACKGROUND, false);
-            frame.lines[top] = overlay(&frame.lines[top], size.0, col, BACK, ink);
-            app.page_spots.borrow_mut().push(Hotspot {
-                row: top,
-                cols: col..col + terminal::cell_width(BACK),
-                intent: Intent::View(View::Focus),
-            });
-        }
+    for (at, line) in body.lines.into_iter().skip(skip).take(h).enumerate() {
+        put(&mut frame, x, y + at, w, line);
     }
     frame.cursor = body.cursor.and_then(|(col, row)| {
-        let row = usize::from(row);
-        (skip..skip + rows)
-            .contains(&row)
-            .then(|| (col, u16::try_from(row + top - skip).unwrap_or(u16::MAX)))
+        let col = usize::from(col);
+        let row = usize::from(row).checked_sub(skip)?;
+        (col < w && row < h).then_some(((x + col) as u16, (y + row) as u16))
     });
     frame
-}
-
-/// The rows a full-frame page's chrome takes above and below its body, and the body rows it
-/// hides under the top bar. A page has the top bar and desk row above the body and the padding
-/// row and status footer below it; a terminal too small for that keeps only the top bar, which
-/// hides at most the body's blank first row.
-fn page_rows(size: (usize, usize), skip: usize) -> (usize, usize, usize) {
-    if size.0 < 60 || size.1 < 20 {
-        (1, 0, skip.min(1))
-    } else {
-        (bar_rows(size.1), bar_rows(size.1), skip)
-    }
 }
 
 fn goal(app: &App) -> (&'static str, Color) {
@@ -778,7 +1113,7 @@ fn status_items(app: &App) -> Vec<Vec<Seg>> {
     let pending = identity
         .pending
         .as_ref()
-        .map_or_else(String::new, |next| format!(" → {next}"));
+        .map_or_else(String::new, |next| format!(" {next}"));
     items.push(vec![seg(
         format!("{agent}{pending}"),
         ink(if known { TEXT } else { SUBDUED }, known),
@@ -858,7 +1193,7 @@ fn status_items(app: &App) -> Vec<Vec<Seg>> {
 
 /// The status footer's right items: the context share, the step cache hit (each only when
 /// reported), and the usage and command keys.
-fn status_keys(app: &App) -> Vec<Vec<Seg>> {
+fn status_keys(app: &App, height: usize) -> Vec<Vec<Seg>> {
     let ink = |fg: Color, bold: bool| style(fg, CHROME, bold);
     let mut items = Vec::new();
     if app.id.is_some()
@@ -888,18 +1223,22 @@ fn status_keys(app: &App) -> Vec<Vec<Seg>> {
             seg(" usage", ink(LABEL, false), intent),
         ]);
     }
-    if let Some(key) = key_label(app, "command_list") {
-        let intent = keys(app, "command_list");
+    if let Some(key) = key_label(app, "command_search") {
+        let intent = keys(app, "command_search");
         items.push(vec![
             seg(key, ink(TEXT, true), intent.clone()),
             seg(" commands", ink(LABEL, false), intent),
         ]);
     }
-    items.push(vec![
-        seg("F1", ink(TEXT, true), Some(Intent::KeysPane)),
-        seg(" keys", ink(LABEL, false), Some(Intent::KeysPane)),
-    ]);
-    if let Some(label) = app.updates.label() {
+    if let Some(key) = shortcut(app, "help_show") {
+        items.push(vec![
+            seg(key, ink(TEXT, true), Some(Intent::KeysPane)),
+            seg(" keys", ink(LABEL, false), Some(Intent::KeysPane)),
+        ]);
+    }
+    if bar_rows(height) < 4
+        && let Some(label) = app.updates.label()
+    {
         items.push(vec![seg(
             label,
             ink(SUCCESS, true),
@@ -949,21 +1288,15 @@ pub(crate) fn footer(
     back: Option<(String, Option<Intent>)>,
 ) -> (Vec<Line>, Vec<Hotspot>) {
     let ink = |fg: Color| style(fg, CHROME, false);
-    let menu = app.message_menu.is_some() && app.notice.starts_with(crate::message_menu::NOTICE);
-    let mut left: Vec<Vec<Seg>> = if menu {
-        vec![vec![seg(
-            terminal::trim_cells(&terminal::safe(&app.notice), width.saturating_sub(2)),
-            ink(INFO),
-            None,
-        )]]
-    } else {
-        let mut items = Vec::new();
-        if let Some((label, intent)) = back {
-            items.push(vec![seg(label, ink(INFO), intent)]);
+    let mut left = Vec::new();
+    if let Some((label, intent)) = back {
+        let mut identity = vec![seg(label, ink(INFO), intent)];
+        if matches!(identity[0].intent, Some(Intent::Switch(_))) {
+            identity.push(seg(" ", ink(TEXT), None));
         }
-        items.extend(status_items(app));
-        items
-    };
+        left.push(identity);
+    }
+    left.extend(status_items(app));
     if crate::meeting::live_audio(app) {
         left.insert(
             0,
@@ -980,20 +1313,20 @@ pub(crate) fn footer(
             vec![seg(label, ink(fg), Some(Intent::Run(Command::Voice)))],
         );
     }
-    if let Some((label, fg)) = crate::interaction::footer(app) {
-        left.insert(
-            0,
-            vec![seg(
-                terminal::trim_cells(&label, (width / 2).max(16)),
-                ink(fg),
-                Some(Intent::Run(Command::Interaction)),
-            )],
-        );
-    }
     if app.repair_notice.is_some() {
         left.insert(0, vec![seg(REPAIR_MARK, ink(WARNING), None)]);
     }
-    let mut right = status_keys(app);
+    if let Some(pending) = crate::switcher::pending_status(app) {
+        left.insert(
+            0,
+            vec![seg(
+                terminal::trim_cells(pending, width.saturating_sub(2)),
+                ink(WARNING),
+                None,
+            )],
+        );
+    }
+    let mut right = status_keys(app, height);
     let span = |items: &[Vec<Seg>], gap: usize| {
         items.iter().map(|item| measure(item)).sum::<usize>() + items.len().saturating_sub(1) * gap
     };
@@ -1003,24 +1336,26 @@ pub(crate) fn footer(
             + usize::from(!left.is_empty() && !right.is_empty()) * gap
     };
     let full_access = chrome::execution_mode(app.approval()) == "full_access";
+    let keep_deferral = width >= 95
+        && app.autonomy["revision"].is_u64()
+        && app.autonomy["effective"]["deferred"].is_boolean();
     let idle = |item: &Vec<Seg>| {
         item.first().is_some_and(|seg| {
             matches!(
                 seg.text.as_str(),
-                "Goal off" | "Goal ?" | "defer off" | "Approval: Always Ask" | "Approval: ?"
-            ) || (!full_access && seg.intent == Some(Intent::Run(Command::Sandbox)))
+                "Goal off" | "Goal ?" | "Approval: Always Ask" | "Approval: ?"
+            ) || (!keep_deferral && seg.text == "defer off")
         })
     };
     let mandatory_safety = |item: &Vec<Seg>| {
         item.first().is_some_and(|seg| {
             seg.text == REPAIR_MARK
-                || (full_access && seg.intent == Some(Intent::Run(Command::Sandbox)))
+                || crate::switcher::pending_status(app).is_some_and(|message| message == seg.text)
+                || seg.intent == Some(Intent::Run(Command::Sandbox))
                 || (seg.intent == Some(Intent::Run(Command::Approval)) && !idle(item))
                 || matches!(
                     seg.intent,
-                    Some(Intent::Run(
-                        Command::Meetings | Command::Voice | Command::Interaction
-                    ))
+                    Some(Intent::Run(Command::Meetings | Command::Voice))
                 )
         })
     };
@@ -1029,8 +1364,10 @@ pub(crate) fn footer(
             .is_some_and(|seg| seg.intent == Some(Intent::Run(Command::Update)))
     };
     let mut gap = GAP.len();
-    if width >= 140 && !menu && total(&left, &right, gap) > width {
+    if (width >= 140 || keep_deferral) && total(&left, &right, gap) > width {
         gap = 1;
+    }
+    if width >= 140 {
         loop {
             let used = total(&left, &right, gap);
             if used <= width || !compact_model(&mut left, used - width) {
@@ -1045,39 +1382,26 @@ pub(crate) fn footer(
         }
         let over = used - width;
         if left.len() > 1
-            && !menu
             && let Some(at) = left.iter().rposition(idle)
         {
             left.remove(at);
             continue;
         }
-        if !menu
-            && width < 100
-            && let Some(at) = right.iter().position(|item| {
-                item.first()
-                    .is_some_and(|seg| seg.intent == Some(Intent::ToggleGraphics))
-            })
-        {
-            right.remove(at);
-            continue;
-        }
-        if !menu && gap > 1 && left.len() + right.len() > 1 {
+        if gap > 1 && left.len() + right.len() > 1 {
             gap = 1;
             continue;
         }
-        if !menu && compact_model(&mut left, over) {
-            continue;
-        }
-        if !menu
-            && let Some(at) = right
-                .iter()
-                .position(|item| item.get(1).is_some_and(|seg| seg.text == " usage"))
+        if let Some(at) = right
+            .iter()
+            .position(|item| item.get(1).is_some_and(|seg| seg.text == " usage"))
         {
             right.remove(at);
             continue;
         }
+        if compact_model(&mut left, over) {
+            continue;
+        }
         if left.len() > 1
-            && !menu
             && let Some(at) = left.iter().rposition(|item| {
                 item.first()
                     .is_some_and(|seg| seg.intent == Some(Intent::Run(Command::Agents)))
@@ -1087,53 +1411,67 @@ pub(crate) fn footer(
             continue;
         }
         if left.len() > 1
-            && !menu
-            && let Some(at) = left.iter().rposition(|item| !mandatory_safety(item))
+            && let Some(at) = left.iter().rposition(|item| {
+                !mandatory_safety(item)
+                    && item
+                        .first()
+                        .is_none_or(|seg| seg.intent != Some(Intent::Run(Command::Models)))
+            })
         {
             left.remove(at);
             continue;
         }
-        if !menu
-            && let Some(at) = right.iter().position(|item| {
-                item.first()
-                    .is_some_and(|seg| seg.intent == Some(Intent::ToggleGraphics))
-            })
-        {
+        if let Some(at) = right.iter().position(|item| {
+            item.first()
+                .is_some_and(|seg| seg.intent == Some(Intent::ToggleGraphics))
+        }) {
             right.remove(at);
             continue;
         }
-        if !menu
-            && let Some(at) = right.iter().rposition(|item| {
+        if let Some(at) = right.iter().rposition(|item| {
+            item.first()
+                .is_some_and(|seg| seg.text.starts_with("cache ") || seg.text.starts_with("ctx "))
+        }) {
+            right.remove(at);
+            continue;
+        }
+        if let Some(at) = left.iter().rposition(|item| !mandatory_safety(item)) {
+            left.remove(at);
+            continue;
+        }
+        if let Some(at) = right.iter().position(|item| {
+            !is_update(item)
+                && !item
+                    .first()
+                    .is_some_and(|seg| seg.intent == Some(Intent::KeysPane))
+        }) {
+            right.remove(at);
+            continue;
+        }
+        if let Some(at) = right.iter().position(|item| {
+            item.first()
+                .is_some_and(|seg| seg.intent == Some(Intent::KeysPane))
+        }) {
+            right.remove(at);
+            continue;
+        }
+        if right.iter().any(is_update)
+            && let Some(at) = left.iter().position(|item| {
+                item.first()
+                    .is_some_and(|seg| seg.intent == Some(Intent::Run(Command::Approval)))
+            })
+        {
+            left.remove(at);
+            continue;
+        }
+        if !right.is_empty()
+            && let Some(at) = left.iter().rposition(|item| {
                 item.first().is_some_and(|seg| {
-                    seg.text.starts_with("cache ") || seg.text.starts_with("ctx ")
+                    seg.intent == Some(Intent::Run(Command::Sandbox)) && !full_access
                 })
             })
         {
-            right.remove(at);
-            continue;
-        }
-        if !menu && !left.is_empty() && matches!(right.as_slice(), [item] if is_update(item)) {
-            left.pop();
-            continue;
-        }
-        if !menu
-            && let Some(at) = right.iter().position(|item| {
-                !is_update(item)
-                    && !item
-                        .first()
-                        .is_some_and(|seg| seg.intent == Some(Intent::KeysPane))
-            })
-        {
-            right.remove(at);
-            continue;
-        }
-        if !menu
-            && let Some(at) = right.iter().position(|item| {
-                item.first()
-                    .is_some_and(|seg| seg.intent == Some(Intent::KeysPane))
-            })
-        {
-            right.remove(at);
+            left.remove(at);
             continue;
         }
         if !right.is_empty() {
@@ -1155,7 +1493,7 @@ pub(crate) fn footer(
         }
         break;
     }
-    if width >= 120 && !menu {
+    if width >= 120 {
         let controls = left
             .iter()
             .position(|item| {
@@ -1198,64 +1536,11 @@ pub(crate) fn footer(
     let mut spots = Vec::new();
     let cells = lay(segs, 0, 1, &mut spots);
     let mut lines = vec![
-        chrome::line(Vec::new(), width, inner_padding(height)),
+        chrome::line(Vec::new(), width, BACKGROUND),
         chrome::line(cells, width, CHROME),
     ];
     lines.resize_with(bar_rows(height), || chrome::line(Vec::new(), width, CHROME));
     (lines, spots)
-}
-
-/// The send affordance on the composer's last text row: dim `enter send` (or `steer` while the
-/// Session runs), cobalt text once there is a draft. Never a filled chip.
-fn send_label(app: &App) -> Vec<Seg> {
-    let key = key_label(app, "input_submit").unwrap_or_else(|| "enter".into());
-    let empty = app.draft.text().trim().is_empty();
-    let label = if app.transcript.running && !empty {
-        "steer"
-    } else {
-        "send"
-    };
-    vec![seg(
-        format!("{key} {label}"),
-        style(if empty { LABEL } else { INFO }, RAISED, !empty),
-        Some(Intent::Send),
-    )]
-}
-
-fn stop_label(app: &App) -> Option<Vec<Seg>> {
-    (app.transcript.running && app.draft.text().trim().is_empty()).then(|| {
-        let key = key_label(app, "session_interrupt").unwrap_or_else(|| "Esc".into());
-        vec![seg(
-            format!("{key} stop"),
-            style(ERROR, RAISED, true),
-            Some(Intent::Run(Command::Interrupt)),
-        )]
-    })
-}
-
-/// A row of the raised card: desk margins, the accent bar in column 1 and the raised fill.
-fn raised(line: &Line, width: usize, accent: Color) -> Line {
-    let mut cells = terminal::cells(line, width);
-    cells.resize(width, (style(TEXT, BACKGROUND, false), " ".into()));
-    for (index, (cell, text)) in cells.iter_mut().enumerate() {
-        if index == 0 || index + 1 == width {
-            *cell = style(TEXT, BACKGROUND, false);
-            *text = " ".into();
-        } else if index == 1 {
-            *cell = style(accent, RAISED, false);
-            *text = "▌".into();
-        } else if matches!(cell.background_color, None | Some(BACKGROUND) | Some(PANEL)) {
-            cell.background_color = Some(RAISED);
-        }
-    }
-    Line {
-        text: cells
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .collect::<String>(),
-        spans: cells,
-        ..line.clone()
-    }
 }
 
 /// A line with `text` written over its cells from column `at`.
@@ -1302,144 +1587,320 @@ pub(crate) fn edge(cells: usize, below: bool) -> String {
     }
 }
 
-/// A card cap row in the card colour over the desk, spanning the card's columns `1..width - 1`.
-pub(crate) fn cap(width: usize, card: Color, below: bool) -> Line {
-    chrome::line(
-        vec![
-            (style(TEXT, BACKGROUND, false), " ".into()),
-            (
-                style(card, BACKGROUND, false),
-                edge(width.saturating_sub(2), below),
-            ),
-        ],
-        width,
-        BACKGROUND,
-    )
+pub(crate) fn prediction(app: &App, width: usize, rows: usize) -> Vec<Line> {
+    let Some(text) = app.prediction_text() else {
+        return Vec::new();
+    };
+    if width == 0 || rows == 0 {
+        return Vec::new();
+    }
+    let inset = text_column(width);
+    let room = width - inset;
+    let shortcut = app.prediction_shortcut();
+    let mut lines = crate::prediction::lines(&terminal::safe(text), &shortcut, room, rows + 1);
+    if lines.len() > rows {
+        lines.truncate(rows);
+        let hint = crate::prediction::lines("", &shortcut, room, 2);
+        if rows > 1 && hint.len() == 1 {
+            lines[rows - 1] = hint[0].trim_start().to_owned();
+        }
+    }
+    lines
+        .into_iter()
+        .map(|line| chrome::body(&line, SUBDUED, inset, width))
+        .collect()
 }
 
-/// The composer: a raised card with half-block caps, a cobalt accent bar while it has the keys,
-/// a padding row (it carries landing notices), the text rows, the send row with only the dim
-/// send affordance at its right, and a padding row: `body.len() + 4` rows, where `body[0]` is
-/// the padding row. Text only: no chips. Hotspot rows are relative to the card's top row.
-pub(crate) fn composer(
-    app: &App,
-    width: usize,
-    body: Vec<Line>,
-    focused: bool,
-    send: bool,
-    compact: bool,
-) -> (Vec<Line>, Vec<Hotspot>) {
-    let accent = if focused { chrome::ACTIVE } else { SEPARATOR };
-    let landing = app.id.is_none();
-    let notice = if landing && let Some((label, error)) = &app.clipboard_notice {
-        Some((terminal::safe(label), if *error { ERROR } else { LABEL }))
-    } else if landing && let Some(name) = crate::drafting::home_copy_name(app) {
-        Some((format!("New copy: {name}"), INFO))
-    } else {
-        None
-    };
-    let mut lines = vec![cap(width, RAISED, false)];
-    for (index, line) in body.iter().enumerate() {
-        let mut row = raised(line, width, accent);
-        if index == 0
-            && let Some((note, ink)) = &notice
+pub(crate) const TEXT_COLUMN: usize = 6;
+pub(crate) const MIN_TEXT_ROWS: usize = 2;
+pub(crate) const CARD_ROWS: usize = 3;
+
+pub(crate) fn text_width(width: usize) -> usize {
+    width
+        .saturating_sub(text_column(width) + if width >= 24 { 7 } else { 1 })
+        .max(1)
+}
+
+pub(crate) fn text_column(width: usize) -> usize {
+    match width {
+        0..=5 => 0,
+        6..=18 => 2,
+        _ => TEXT_COLUMN,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ComposerBox {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl ComposerBox {
+    pub(crate) fn new(x: usize, y: usize, width: usize, rows: usize) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height: rows.min(CARD_ROWS + MIN_TEXT_ROWS),
+        }
+    }
+
+    pub(crate) fn text_width(&self) -> usize {
+        text_width(self.width)
+    }
+
+    pub(crate) fn first(&self) -> usize {
+        self.y + usize::from(self.height >= 4)
+    }
+
+    pub(crate) fn viewport(&self) -> usize {
+        if self.height == 5 { MIN_TEXT_ROWS } else { 1 }
+    }
+
+    pub(crate) fn area(&self, app: &App) -> Option<crate::view::ComposerArea> {
+        if self.height == 0 || self.width == 0 {
+            return None;
+        }
+        let width = self.text_width();
+        let viewport = self.viewport();
+        let rows = app.draft.view(width, viewport).0.len().max(1);
+        Some(crate::view::ComposerArea {
+            top: self.first(),
+            left: self.x + text_column(self.width),
+            rows,
+            columns: width,
+            width,
+            viewport,
+        })
+    }
+
+    pub(crate) fn paint(&self, app: &App, frame: &mut Frame, active: bool) {
+        if self.height == 0 || self.width == 0 {
+            return;
+        }
+        let mut hits = Vec::new();
+        let mut paper = Canvas::filled((self.width, self.height), SHEET);
+        let w = self.width;
+        let x = text_column(w);
+        let y = self.first() - self.y;
+        let answering = app.answer_question().is_some();
+        let worker = crate::composer::worker(app);
+        let read_only = worker && !answering;
+        let controls = !read_only && !answering && active;
+        let editing = active && (app.editing_draft() || answering);
+        let input = if answering {
+            &app.child_answer
+        } else {
+            &app.draft
+        };
+        let viewport = self.viewport();
+        let inner = self.text_width();
+        let (mut draft, caret) = input.view(inner, viewport);
+        let mut hint = read_only;
+        if read_only {
+            draft.clear();
+        } else if input.text().is_empty() {
+            hint = true;
+            if answering {
+                draft = vec![
+                    if app.child_answer_submitted() {
+                        "Answer accepted"
+                    } else {
+                        "Enter answer"
+                    }
+                    .to_owned(),
+                ];
+            } else if !editing && app.prediction_text().is_none() {
+                draft = vec!["Message YCoding…".into()];
+            }
+        }
+        if x > 0 {
+            for row in 0..self.height {
+                paper.text(0, row, w, "▌", if editing { ACTIVE } else { BORDER }, false);
+            }
+        }
+        if x >= 6 && !read_only {
+            paper.text(3, y, w, "❯", ACTIVE, true);
+        }
+        for (i, line) in draft.iter().take(viewport).enumerate() {
+            paper.text(
+                x,
+                y + i,
+                x + inner,
+                &terminal::trim_cells(&terminal::safe(line), inner),
+                if hint { LABEL } else { TEXT },
+                false,
+            );
+        }
+        if controls {
+            let end = if w >= 24 { w - 5 } else { w };
+            for row in 0..(y + viewport).min(self.height) {
+                hits.push(Hotspot {
+                    row,
+                    cols: 0..end,
+                    intent: Intent::Compose,
+                });
+            }
+            if w >= 24 {
+                action(
+                    &mut paper,
+                    &mut hits,
+                    (w - 4, y, w),
+                    "↵",
+                    ACTIVE,
+                    true,
+                    Intent::Send,
+                );
+            }
+        }
+        if self.height >= 4 && !read_only && !answering {
+            let row = self.height - 2;
+            let mut col = if w > 18 { 3 } else { 1 };
+            use crate::tool_page::Kind;
+            for (label, intent) in [
+                ("+ Attach", Intent::Destination("attach")),
+                ("◉ Voice", Intent::Run(Command::Tool(Kind::VoiceMenu))),
+                ("⋯ Tools", Intent::Destination("more")),
+                ("Meetings", Intent::Run(Command::Tool(Kind::MeetingMenu))),
+            ] {
+                if label == "⋯ Tools" && w <= 62 {
+                    continue;
+                }
+                if col + terminal::cell_width(label) + 10 > w {
+                    break;
+                }
+                col = action(
+                    &mut paper,
+                    &mut hits,
+                    (col, row, w),
+                    label,
+                    SUBDUED,
+                    false,
+                    intent,
+                ) + 3;
+            }
+            let room = w.saturating_sub(col + 3);
+            if room >= 3 {
+                let chosen = crate::view::chosen(app);
+                let mut label = chosen.model.map_or_else(
+                    || "Model".to_owned(),
+                    |name| {
+                        terminal::safe(
+                            name.split_once('/')
+                                .map_or(name.as_str(), |(_, model)| model),
+                        )
+                    },
+                );
+                if w > 84
+                    && let Some(variant) = chosen.variant.filter(|s| !s.is_empty())
+                {
+                    label.push_str("  ·  ");
+                    label.push_str(&terminal::safe(&variant));
+                }
+                let label = format!("{} ▾", terminal::trim_cells(&label, room - 2));
+                let start = w - 3 - terminal::cell_width(&label);
+                action(
+                    &mut paper,
+                    &mut hits,
+                    (start, row, w),
+                    &label,
+                    SUBDUED,
+                    true,
+                    Intent::Run(Command::Models),
+                );
+            }
+        }
+        let mut lines = paper.frame(None).lines;
+        if read_only {
+            let economics = crate::composer::economics(app, inner);
+            let top = self.height.saturating_sub(economics.len()) / 2;
+            for (target, value) in lines.iter_mut().skip(top).zip(economics) {
+                let ink = match value.ink {
+                    terminal::Ink::Primary => INFO,
+                    terminal::Ink::Subdued => LABEL,
+                    _ => TEXT,
+                };
+                *target = overlay(
+                    target,
+                    w,
+                    x,
+                    &terminal::trim_cells(&value.text, inner),
+                    style(ink, SHEET, false),
+                );
+            }
+        }
+        if !hint && !answering {
+            for (i, text) in draft.iter().take(viewport).enumerate() {
+                let Some(line) = lines.get_mut(y + i) else {
+                    break;
+                };
+                crate::view::highlight_clipboard(
+                    line,
+                    input.clipboard_columns(i, inner, viewport),
+                    x,
+                    w,
+                );
+                terminal::highlight_skills(
+                    line,
+                    input.skill_columns(i, inner, viewport, &app.skill_catalog),
+                    x,
+                    w,
+                );
+                crate::view::highlight_draft_selection(
+                    line,
+                    input.selected_columns(i, inner, viewport),
+                    text,
+                    x,
+                    w,
+                );
+            }
+        }
+        for (row, line) in lines.into_iter().enumerate() {
+            put(frame, self.x, self.y + row, w, line);
+        }
+        if controls {
+            app.page_spots
+                .borrow_mut()
+                .extend(hits.into_iter().map(|hit| Hotspot {
+                    row: self.y + hit.row,
+                    cols: self.x + hit.cols.start..self.x + hit.cols.end,
+                    intent: hit.intent,
+                }));
+        }
+        if editing
+            && !read_only
+            && (!answering || !app.child_answer_submitted() || !app.child_answer.text().is_empty())
         {
-            let note = terminal::trim_cells(note, width.saturating_sub(2 * TEXT_COLUMN));
-            let at = width.saturating_sub(TEXT_COLUMN + terminal::cell_width(&note));
-            row = overlay(&row, width, at, &note, style(*ink, RAISED, false));
+            let col = self.x + (x + caret.0.min(inner)).min(w - 1);
+            let row = self.first() + caret.1.min(viewport - 1);
+            if col < frame.width && row < frame.lines.len() {
+                frame.cursor = Some((col as u16, row as u16));
+            }
         }
-        lines.push(row);
     }
-    let mut spots = Vec::new();
-    let row = lines.len();
-    let fill = style(TEXT, RAISED, false);
-    let stop = stop_label(app);
-    let right = if send {
-        stop.unwrap_or_else(|| send_label(app))
-    } else {
-        let write = key_label(app, "board_compose")
-            .map(|key| seg(format!("{key} to write"), style(LABEL, RAISED, false), None));
-        let mut right = stop.unwrap_or_default();
-        if !right.is_empty() && write.is_some() {
-            right.push(seg("  ", fill, None));
+
+    pub(crate) fn completions(
+        &self,
+        app: &App,
+        frame: &mut Frame,
+        entries: &[crate::slash::Entry],
+    ) {
+        let cols = self.x..self.x + self.width;
+        if let Some(selected) = app.slash {
+            crate::view::overlay_slash(
+                &mut frame.lines,
+                app,
+                frame.width,
+                cols.clone(),
+                self.y,
+                entries,
+                selected,
+            );
         }
-        right.extend(write);
-        right
-    };
-    let available = width.saturating_sub(TEXT_COLUMN + 1 + measure(&right));
-    let mut segs = Vec::new();
-    if let Some(label) = crate::meeting::chat_label(app) {
-        segs.push(seg(
-            terminal::trim_cells(&format!("  {label}"), available),
-            style(INFO, RAISED, true),
-            Some(Intent::Run(Command::Meetings)),
-        ));
+        crate::view::overlay_completion(&mut frame.lines, app, frame.width, cols, self.y);
     }
-    let controls = [
-        ("model", Command::Models),
-        ("sessions", Command::Sessions),
-        (
-            "meeting",
-            Command::Tool(crate::tool_page::Kind::MeetingMenu),
-        ),
-        ("voice", Command::Tool(crate::tool_page::Kind::VoiceMenu)),
-        ("attach", Command::Tool(crate::tool_page::Kind::Attach)),
-        ("more", Command::Tool(crate::tool_page::Kind::More)),
-    ]
-    .into_iter()
-    .flat_map(|(label, command)| {
-        [
-            seg("  ", fill, None),
-            seg(
-                label,
-                style(LABEL, RAISED, false),
-                Some(Intent::Run(command)),
-            ),
-        ]
-    })
-    .collect::<Vec<_>>();
-    if measure(&segs) + measure(&controls) < available {
-        segs.extend(controls);
-    }
-    segs.push(seg(
-        " ".repeat(available.saturating_sub(measure(&segs))),
-        fill,
-        None,
-    ));
-    segs.extend(right);
-    let cells = lay(segs, 2, row, &mut spots);
-    let mut line = vec![
-        (style(TEXT, BACKGROUND, false), " ".into()),
-        (style(accent, RAISED, false), "▌".into()),
-    ];
-    line.extend(cells);
-    lines.push(raised(
-        &chrome::line(line, width, BACKGROUND),
-        width,
-        accent,
-    ));
-    if !compact {
-        lines.push(raised(&chrome::empty(width), width, accent));
-    }
-    lines.push(cap(width, RAISED, true));
-    (lines, spots)
-}
-
-/// The column where the card's text starts: the frame, one border cell and two padding cells.
-pub(crate) const TEXT_COLUMN: usize = 4;
-pub(crate) const MIN_TEXT_ROWS: usize = 3;
-/// The card rows besides its text rows: top edge, padding, send row, padding, bottom edge.
-pub(crate) const CARD_ROWS: usize = 5;
-
-pub(crate) fn text_width(card: usize) -> usize {
-    card.saturating_sub(2 * TEXT_COLUMN).max(1)
-}
-
-/// The most text rows the card grows to: about two fifths of the terminal.
-pub(crate) fn max_text_rows(height: usize) -> usize {
-    (height * 2 / 5)
-        .saturating_sub(CARD_ROWS)
-        .max(MIN_TEXT_ROWS)
 }
 
 #[cfg(test)]
@@ -1464,26 +1925,16 @@ mod tests {
     }
 
     #[test]
-    fn narrow_header_shortens_the_title_before_the_wordmark_and_keeps_tabs_and_mode() {
-        let ready = app_with_title("FixtureRenameCheck", true);
-        let (lines_80, _) = top_bar(&ready, (80, 24), 0, None);
-        let row_80 = lines_80[0].text.as_str();
-        assert!(row_80.contains("BOARD"), "{row_80:?}");
-        assert!(row_80.contains("FOCUS"), "{row_80:?}");
-        assert!(row_80.contains("TIMELINE"), "{row_80:?}");
-        assert!(row_80.contains("SANDBOXED"), "{row_80:?}");
-        assert!(row_80.starts_with(" YCoding   Fixtu…"), "{row_80:?}");
-
-        let syncing = app_with_title("FixtureRenameCheck", false);
-        let (lines_100, _) = top_bar(&syncing, (100, 30), 0, None);
-        let row_100 = lines_100[0].text.as_str();
-        assert!(row_100.contains("BOARD"), "{row_100:?}");
-        assert!(row_100.contains("FOCUS"), "{row_100:?}");
-        assert!(row_100.contains("TIMELINE"), "{row_100:?}");
-        assert!(row_100.contains("SANDBOXED"), "{row_100:?}");
-        assert!(
-            !row_100.contains("Synchronizing session…") && !row_100.contains("ready"),
-            "{row_100:?}"
-        );
+    fn narrow_header_keeps_the_title_mode_and_finder_when_syncing() {
+        for (size, fresh) in [((80, 24), true), ((100, 30), false)] {
+            let app = app_with_title("FixtureRenameCheck", fresh);
+            let frame = page(&app, size, "Chat", 0);
+            let row = &frame.lines[1].text;
+            assert!(row.starts_with("  ▚▞ / FixtureRenameCheck"), "{row:?}");
+            assert!(row.trim_end().ends_with("F2  Menu"), "{row:?}");
+            assert_eq!(frame.lines[2].text.trim(), "─".repeat(size.0 - 4));
+            assert!(frame.lines[size.1 - 3].text.contains("Sandboxed"));
+            assert!(!row.contains("Synchronizing session…") && !row.contains("ready"));
+        }
     }
 }

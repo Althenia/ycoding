@@ -313,7 +313,8 @@ mod tests {
 
     fn palette(app: &mut App, title: &str) {
         let size = (110, 50);
-        app.press(crate::terminal::Key::Ctrl('p'), size);
+        app.press(crate::terminal::Key::Ctrl('x'), size);
+        app.press(crate::terminal::Key::Char('/'), size);
         for letter in title.chars() {
             app.press(crate::terminal::Key::Char(letter), size);
         }

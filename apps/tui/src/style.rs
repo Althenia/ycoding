@@ -3,12 +3,26 @@ pub(crate) enum Color {
     #[default]
     Reset,
     DarkGrey,
+    Accent,
+    Sun,
+    OnAccent,
     Rgb {
         r: u8,
         g: u8,
         b: u8,
     },
     AnsiValue(u8),
+}
+
+impl Color {
+    pub(crate) const fn dark(self) -> Self {
+        match self {
+            Self::Accent => crate::chrome::SUCCESS,
+            Self::Sun => crate::chrome::ERROR,
+            Self::OnAccent => crate::chrome::BACKGROUND,
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

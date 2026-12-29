@@ -1,82 +1,5 @@
 use super::{Act, Block, Cursor, buttons, item, safe};
-use crate::{
-    palette::Command,
-    session::App,
-    switcher::{self, Op},
-    terminal::Key,
-    wire::field,
-};
-use serde_json::Value;
-
-fn folder(session: &Value) -> String {
-    field(&session["location"], "directory").map_or_else(|| "folder not reported".into(), safe)
-}
-
-pub(super) fn location(app: &App) -> Vec<Block> {
-    let current = safe(&app.location.directory);
-    let mut folders = vec![app.location.directory.clone()];
-    for session in switcher::known_roots(app) {
-        if let Some(directory) = field(&session["location"], "directory")
-            && !folders.iter().any(|known| known.as_str() == directory)
-        {
-            folders.push(directory.to_owned());
-        }
-    }
-    let mut blocks = vec![
-        Block::Head("CURRENT WORKSPACE".into()),
-        Block::Text(current),
-        Block::Gap,
-    ];
-    for (index, directory) in folders.iter().enumerate() {
-        blocks.push(Block::Item {
-            title: safe(directory),
-            detail: "This machine".into(),
-            mark: index == 0,
-            act: Act::Run(Command::Cd),
-        });
-    }
-    blocks.push(Block::Gap);
-    blocks.push(buttons([
-        ("Add folder", Act::Run(Command::Workspaces)),
-        ("New chat", Act::Run(Command::New)),
-        ("New project", Act::Run(Command::Projects)),
-    ]));
-    blocks
-}
-
-pub(super) fn manage(app: &App) -> Vec<Block> {
-    let Some(id) = app.id.clone() else {
-        return vec![
-            Block::Soft("No session is open.".into()),
-            buttons([("Session library", Act::Run(Command::Sessions))]),
-        ];
-    };
-    vec![
-        Block::Soft("Title".into()),
-        Block::Text(safe(switcher::title(&app.transcript.info))),
-        Block::Gap,
-        item(
-            "Move to",
-            folder(&app.transcript.info),
-            Act::Run(Command::Move),
-        ),
-        Block::Gap,
-        buttons([
-            ("Save changes", Act::Run(Command::Rename)),
-            ("Fork", Act::Run(Command::Fork)),
-            ("Archive", Act::Manage(Op::Archive(id.clone()))),
-            (
-                "Remove from workspace",
-                Act::Manage(Op::RemoveWorkspace(id)),
-            ),
-        ]),
-        buttons([
-            ("Session library", Act::Run(Command::Sessions)),
-            ("Restore changes", Act::Run(Command::Undo)),
-            ("Open conversation", Act::Close),
-        ]),
-    ]
-}
+use crate::{palette::Command, session::App, terminal::Key};
 
 pub(super) fn side_chats(app: &App, cursor: &Cursor) -> Vec<Block> {
     let side = crate::composer::side_view(app);
@@ -121,7 +44,7 @@ pub(super) fn side_chats(app: &App, cursor: &Cursor) -> Vec<Block> {
         .or(cursor.target.as_ref())
         .or(side.current.as_ref());
     let listed = |id: Option<&String>| side.chats.iter().find(|(chat, _)| Some(chat) == id);
-    if let Some((id, title)) = listed(chosen).or_else(|| listed(side.current.as_ref())) {
+    if let Some((id, title)) = listed(chosen) {
         let reply = crate::composer::reply(app, id);
         let focused = cursor.writing.as_ref() == Some(id);
         blocks.push(Block::Gap);

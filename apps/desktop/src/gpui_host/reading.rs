@@ -1041,17 +1041,19 @@ impl Desktop {
                         match message.parts.get(ordinal.parse::<usize>().ok()?) {
                             Some(
                                 ui::MessagePart::Text(text) | ui::MessagePart::Reply { text, .. },
-                            ) => Some(text),
-                            None => Some(&message.text),
+                            ) => Some(message.display_text(text)),
+                            None if !message.text.is_empty() => {
+                                Some(message.display_text(&message.text))
+                            }
                             _ => None,
                         }
                     }),
-                    Event::Prompt => unit.and_then(|unit| unit.prompt.as_ref()),
+                    Event::Prompt => unit.and_then(|unit| unit.prompt.as_deref()).map(Into::into),
                     _ => None,
                 }
-                .unwrap_or(&row.title);
+                .unwrap_or_else(|| row.title.as_str().into());
                 body = body
-                    .child(div().text_size(px(16.)).child(view::safe_text(text)))
+                    .child(div().text_size(px(16.)).child(view::safe_text(&text)))
                     .children(row.summary.as_ref().map(|summary| {
                         shell::mono()
                             .text_color(rgb(palette.secondary_ink))

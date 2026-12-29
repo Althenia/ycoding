@@ -14,8 +14,12 @@ pub(super) fn goal(app: &App) -> Vec<Block> {
         _ => "NO GOAL",
     };
     let mut blocks = vec![
-        Block::Head(state.into()),
-        Block::Text(text.map_or_else(|| "No goal set.".into(), safe)),
+        Block::Head(format!("Session goal · {state}")),
+        Block::Text(match text {
+            Some(text) => safe(text),
+            None if app.autonomy.is_null() => "Waiting for goal status.".into(),
+            None => "No goal set.".into(),
+        }),
         Block::Gap,
     ];
     let primary = match field(goal, "status") {
@@ -75,31 +79,31 @@ pub(super) fn profile(app: &App) -> Vec<Block> {
     blocks
 }
 
-fn output(part: &Value) -> String {
-    let state = &part["state"];
-    let content = state["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| field(item, "text"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if content.is_empty() {
-        field(state, "output")
-            .or_else(|| field(&state["error"], "message"))
-            .unwrap_or_default()
-            .to_owned()
-    } else {
-        content
+struct Call<'a> {
+    message: &'a str,
+    id: &'a str,
+    part: &'a Value,
+}
+
+impl Call<'_> {
+    fn target(&self) -> Option<String> {
+        serde_json::to_string(&(self.message, self.id)).ok()
     }
 }
 
-pub(super) fn tool_details(app: &App, cursor: &Cursor) -> Vec<Block> {
-    let tools: Vec<(&Value, &Value)> = app
-        .transcript
-        .messages
-        .iter()
+fn calls(app: &App) -> impl Iterator<Item = Call<'_>> {
+    let history = &app.transcript;
+    history
+        .away()
+        .then(|| history.newest())
+        .into_iter()
+        .flatten()
         .rev()
+        .chain(history.messages.iter().rev())
+        .filter(|message| {
+            message["type"] == "assistant"
+                && field(message, "sessionID").is_none_or(|id| Some(id) == app.id.as_deref())
+        })
         .flat_map(|message| {
             message["content"]
                 .as_array()
@@ -107,52 +111,128 @@ pub(super) fn tool_details(app: &App, cursor: &Cursor) -> Vec<Block> {
                 .flatten()
                 .rev()
                 .filter(|part| part["type"] == "tool")
-                .map(move |part| (message, part))
+                .filter_map(move |part| {
+                    Some(Call {
+                        message: field(message, "id")?,
+                        id: field(part, "id")?,
+                        part,
+                    })
+                })
         })
-        .collect();
-    let at = cursor.tab.min(tools.len().saturating_sub(1));
-    let Some(&(message, part)) = tools.get(at) else {
-        return vec![Block::Soft("No tool calls in the loaded history.".into())];
+}
+
+pub(super) fn latest_tool(app: &App) -> Option<String> {
+    calls(app).next()?.target()
+}
+
+pub(super) fn tool_details(app: &App, cursor: &Cursor) -> Vec<Block> {
+    let mut tools = calls(app);
+    let mut newer = None;
+    let call = if let Some(target) = cursor.target.as_deref() {
+        let pair = serde_json::from_str::<(String, String)>(target).ok();
+        let found = tools.find(|call| {
+            if pair
+                .as_ref()
+                .is_some_and(|(message, part)| call.message == message && call.id == part)
+            {
+                return true;
+            }
+            newer = call.target();
+            false
+        });
+        let Some(call) = found else {
+            return vec![Block::Soft(
+                "The selected tool call is no longer loaded. Return to its message to review it."
+                    .into(),
+            )];
+        };
+        call
+    } else {
+        let Some(call) = tools.next() else {
+            return vec![Block::Soft("No tool calls in the loaded history.".into())];
+        };
+        call
     };
+    let older = tools.next().and_then(|call| call.target());
+    let part = call.part;
     let state = &part["state"];
-    let duration = part["time"]["completed"]
-        .as_u64()
-        .or_else(|| message["time"]["completed"].as_u64())
-        .zip(part["time"]["created"].as_u64())
-        .map_or_else(
-            || "duration not reported".into(),
-            |(end, start)| format!("{} ms", end.saturating_sub(start)),
-        );
-    let text = output(part);
+    let time = |key: &str| {
+        part["time"][key]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .map(|v| v as u64)
+    };
+    let duration = time("completed")
+        .zip(time("ran").or_else(|| time("created")))
+        .and_then(|(end, start)| end.checked_sub(start))
+        .map_or_else(|| "duration not reported".into(), |ms| format!("{ms} ms"));
     let mut blocks = vec![
         Block::Head(safe(field(part, "name").unwrap_or("tool"))),
         Block::Soft(format!(
             "{} · {duration}",
             safe(field(state, "status").unwrap_or("status not reported"))
         )),
+        Block::Soft(format!("{} · {}", safe(call.message), safe(call.id))),
         Block::Gap,
     ];
-    if let Some(command) = field(&state["input"], "command") {
+    let input = &state["input"];
+    let path = field(input, "filePath")
+        .or_else(|| field(input, "path"))
+        .filter(|path| !path.is_empty());
+    blocks.push(Block::Head("Input".into()));
+    if let Some(command) = field(input, "command") {
         blocks.push(Block::Text(format!("$ {}", safe(command))));
-    } else if !state["input"].is_null() {
-        blocks.push(Block::Text(safe(&state["input"].to_string())));
+    } else if let Some(path) = path {
+        blocks.push(Block::Text(safe(path)));
+    } else if input.is_object() {
+        blocks.push(Block::Text(safe(&input.to_string())));
+    } else {
+        blocks.push(Block::Soft("Input not reported".into()));
     }
-    blocks.extend(
-        text.lines()
-            .map(|line| Block::Text(crate::terminal::safe(line))),
-    );
-    blocks.push(Block::Gap);
-    let mut entries = vec![
-        ("Copy output".to_owned(), Act::Copy(text)),
-        ("Open shell output".to_owned(), Act::Run(Command::Shells)),
-    ];
-    if at + 1 < tools.len() {
-        entries.push(("Older call".to_owned(), Act::Tab(at + 1)));
+    blocks.push(Block::Head("Output".into()));
+    let mut entries = Vec::new();
+    let text = crate::message::output_of(part)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            field(state, "output")
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+    if let Some(text) = text {
+        blocks.extend(
+            text.lines()
+                .map(|line| Block::Text(crate::terminal::safe(line))),
+        );
+        entries.push(("Copy output".into(), Act::Copy(text)));
+    } else {
+        blocks.push(Block::Soft("No text output reported".into()));
     }
-    if at > 0 {
-        entries.push(("Newer call".to_owned(), Act::Tab(at - 1)));
+    if let (Some(owner), Some(id)) = (&app.id, field(&state["structured"], "shellID"))
+        && app
+            .shells
+            .iter()
+            .any(|shell| shell.id == id && &shell.owner == owner)
+    {
+        entries.push((
+            "Open shell output".into(),
+            Act::Shell(owner.clone(), id.to_owned()),
+        ));
     }
-    blocks.push(Block::Buttons(entries));
+    if let Some(path) = path
+        && matches!(field(part, "name"), Some("read" | "edit" | "write"))
+    {
+        entries.push(("Source file".into(), Act::Source(path.to_owned())));
+    }
+    if let Some(target) = older {
+        entries.push(("Older call".into(), Act::Tab(target)));
+    }
+    if let Some(target) = newer {
+        entries.push(("Newer call".into(), Act::Tab(target)));
+    }
+    if !entries.is_empty() {
+        blocks.push(Block::Gap);
+        blocks.push(Block::Buttons(entries));
+    }
     blocks
 }
 

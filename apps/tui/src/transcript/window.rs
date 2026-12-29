@@ -137,7 +137,7 @@ impl Rows {
                 .messages
                 .iter()
                 .filter(|message| field(message, "id").is_none_or(|id| !deleted.contains(id)))
-                .map(|message| Value::clone(message))
+                .map(|message| page.resident(message))
                 .collect(),
             before: page.before.map(str::to_owned),
             after: page.after.map(str::to_owned),

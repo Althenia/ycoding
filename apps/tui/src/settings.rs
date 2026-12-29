@@ -141,14 +141,31 @@ impl Settings {
     }
 
     pub(crate) fn update(&mut self, path: &[&str], value: Value) -> Result<(), String> {
+        self.update_fields(&[(path, value)])
+    }
+
+    pub(crate) fn update_theme(&mut self, name: &str, mode: &str) -> Result<(), String> {
+        self.update_fields(&[
+            (&["theme", "name"], name.into()),
+            (&["theme", "mode"], mode.into()),
+        ])
+    }
+
+    fn update_fields(&mut self, edits: &[(&[&str], Value)]) -> Result<(), String> {
         let Some(file) = &self.file else {
-            set(&mut self.value, path, value);
+            for (path, value) in edits {
+                set(&mut self.value, path, value.clone());
+            }
             return Ok(());
         };
-        let edit =
-            ycoding_schema::parse_json(&value.to_string()).map_err(|error| error.to_string())?;
-        let path = path.iter().map(|segment| (*segment).to_owned()).collect();
-        let saved = ycoding_jsonc::edit_file(file, &[(path, edit)])?;
+        let mut changes = Vec::with_capacity(edits.len());
+        for (path, value) in edits {
+            let value = ycoding_schema::parse_json(&value.to_string())
+                .map_err(|error| error.to_string())?;
+            let path = path.iter().map(|segment| (*segment).to_owned()).collect();
+            changes.push((path, value));
+        }
+        let saved = ycoding_jsonc::edit_file(file, &changes)?;
         self.value = serde_json::from_str(&ycoding_schema::stringify_json(&saved))
             .map_err(|error| error.to_string())?;
         Ok(())
@@ -474,7 +491,8 @@ mod tests {
                 visible,
                 "{name}"
             );
-            app.probe(Key::Ctrl('p'), size);
+            app.probe(Key::Ctrl('x'), size);
+            app.probe(Key::Char('/'), size);
             for ch in "Open scrap screen".chars() {
                 app.probe(Key::Char(ch), size);
             }
@@ -548,6 +566,7 @@ mod tests {
     fn the_configured_leader_timeout_expires_a_pending_leader() {
         let fixture = Fixture::new("leader", Some("{\"leader\":{\"timeout\":1}}"));
         let mut app = session(Settings::read(Some(fixture.file())));
+        app.press(Key::Char('i'), (130, 40));
         app.press(Key::Ctrl('x'), (130, 40));
         std::thread::sleep(Duration::from_millis(5));
         app.press(Key::Char('?'), (130, 40));
@@ -619,14 +638,23 @@ mod tests {
         let fixture = Fixture::new(
             "keybinds",
             Some(
-                "{\n  // native keymap\n  \"keybinds\": {\n    \"leader\": \"ctrl+o\",\n    \"command_list\": \"ctrl+k\",\n    \"help_show\": \"<leader>h\",\n    \"sidebar_toggle\": \"none\",\n    \"app_exit\": \"<leader>e\",\n    \"not_a_command\": \"ctrl+y\",\n  },\n}\n",
+                "{\n  // native keymap\n  \"keybinds\": {\n    \"leader\": \"ctrl+o\",\n    \"command_list\": \"ctrl+k\",\n    \"command_search\": \"f12\",\n    \"help_show\": \"<leader>h\",\n    \"sidebar_toggle\": \"none\",\n    \"app_exit\": \"<leader>e\",\n    \"not_a_command\": \"ctrl+y\",\n  },\n}\n",
             ),
         );
         let size = (130, 40);
         let mut app = session(Settings::read(Some(fixture.file())));
         app.press(Key::Ctrl('p'), size);
         assert!(matches!(app.modal, Modal::None));
+        assert!(!app.finder_open());
+        app.press(Key::Function(2, false), size);
+        assert!(!app.finder_open());
         app.press(Key::Ctrl('k'), size);
+        assert!(app.finder_open());
+        app.press(Key::Escape, size);
+        app.press(Key::Ctrl('o'), size);
+        app.press(Key::Char('/'), size);
+        assert!(matches!(app.modal, Modal::None));
+        app.press(Key::Function(12, false), size);
         assert!(matches!(app.modal, Modal::Commands(_)));
         let (options, _) = crate::palette::options(&app);
         let footer = |title: &str| {
@@ -656,11 +684,12 @@ mod tests {
         );
         app.press(Key::Ctrl('o'), size);
         app.press(Key::Char('h'), size);
-        assert!(matches!(app.modal, Modal::Help));
+        assert_eq!(app.visible_destination(), Some("help"));
         let frame = crate::view::frame(&app, size);
         let shown = |text: &str| frame.lines.iter().any(|line| line.text.contains(text));
         assert!(shown("⌃o l Sessions  ·  ⌃o n new Session"));
-        assert!(shown("⌃k commands"));
+        assert!(shown("⌃k All screens"));
+        assert!(shown("f12 Commands"));
         assert!(shown("⌃o e quit"));
         app.modal = Modal::None;
 
@@ -677,7 +706,7 @@ mod tests {
         let mut app = session(Settings::default());
         app.press(Key::Ctrl('x'), size);
         app.press(Key::Char('?'), size);
-        assert!(matches!(app.modal, Modal::Help));
+        assert_eq!(app.visible_destination(), Some("help"));
         let frame = crate::view::frame(&app, size);
         assert!(
             frame
@@ -686,7 +715,21 @@ mod tests {
                 .any(|line| line.text.contains("⌃x l Sessions  ·  ⌃x n new Session"))
         );
         app.modal = Modal::None;
-        app.press(Key::Ctrl('p'), size);
+        for key in [Key::Function(2, false), Key::Ctrl('p')] {
+            app.press(key, size);
+            assert!(app.finder_open());
+            assert!(
+                crate::view::frame(&app, size)
+                    .lines
+                    .iter()
+                    .any(|row| row.text.contains("ALL SCREENS"))
+            );
+            app.press(Key::Escape, size);
+            assert!(!app.finder_open());
+        }
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('/'), size);
+        assert!(matches!(app.modal, Modal::Commands(_)));
         let (options, _) = crate::palette::options(&app);
         let footers = options
             .iter()
@@ -694,6 +737,7 @@ mod tests {
             .collect::<Vec<_>>();
         for expected in [
             ("Switch session", "⌃x l"),
+            ("Commands", "⌃x /"),
             ("Exit the app", "⌃c, ⌃d, ⌃x q"),
             ("Toggle subagent picker", "↓, ⌃x ↓"),
             ("Model cycle reverse", "shift+f2"),

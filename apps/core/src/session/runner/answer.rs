@@ -29,6 +29,7 @@ pub struct AnswerPlan {
     pub format: Format,
     pub checks: Checks,
     pub files: Vec<String>,
+    punctuation_requested: bool,
     counts: Option<TestCounts>,
     deliveries: Vec<delivery::Receipt>,
 }
@@ -36,6 +37,7 @@ pub struct AnswerPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnswerAssessment {
     Accepted,
+    Placeholder,
     InvalidJson,
     MissingFile(String),
     UnsupportedTestClaim(Checks),
@@ -168,6 +170,7 @@ impl AnswerPlan {
             counts,
             deliveries,
             files: requested_files(&original),
+            punctuation_requested: punctuation_requested(&request),
         })
     }
 
@@ -180,6 +183,9 @@ impl AnswerPlan {
             return AnswerAssessment::InvalidJson;
         }
         if self.format == Format::Free {
+            if !self.punctuation_requested && placeholder(answer) {
+                return AnswerAssessment::Placeholder;
+            }
             for line in prose(answer) {
                 if delivery::unsupported(line, &self.deliveries) {
                     return AnswerAssessment::UnsupportedDelivery;
@@ -247,6 +253,82 @@ impl AnswerPlan {
         }
         AnswerAssessment::Accepted
     }
+}
+
+fn placeholder(text: &str) -> bool {
+    let mut dot = false;
+    for ch in text.chars() {
+        match ch {
+            '.' | '…' | '。' => dot = true,
+            '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}' => {}
+            _ if ch.is_whitespace() || ch.is_control() => {}
+            _ => return false,
+        }
+    }
+    dot
+}
+
+fn punctuation_requested(request: &str) -> bool {
+    if placeholder(request) {
+        return true;
+    }
+    let mut words = request.split_whitespace().peekable();
+    let mut literal = false;
+    let mut negated = false;
+    while let Some(word) = words.next() {
+        let token = word.trim_matches(['`', '"', '\'', '“', '”', '‘', '’', ':', ',', '!', '?']);
+        let cue = token.trim_end_matches('.');
+        if literal
+            && (placeholder(token)
+                || matches!(cue, "dot" | "dots" | "period" | "ellipsis")
+                || cue == "full"
+                    && words
+                        .peek()
+                        .is_some_and(|next| next.trim_end_matches(['.', '!', ',']) == "stop"))
+        {
+            return true;
+        }
+        negated |= NEGATIONS.contains(&cue) || cue == "don’t";
+        literal = !negated
+            && (matches!(
+                cue,
+                "reply"
+                    | "respond"
+                    | "answer"
+                    | "return"
+                    | "print"
+                    | "say"
+                    | "write"
+                    | "output"
+                    | "repeat"
+                    | "give"
+                    | "only"
+                    | "exactly"
+                    | "just"
+            ) || literal
+                && matches!(
+                    cue,
+                    "a" | "the"
+                        | "an"
+                        | "with"
+                        | "using"
+                        | "one"
+                        | "me"
+                        | "three"
+                        | "single"
+                        | "literal"
+                        | "character"
+                        | "symbol"
+                ));
+        if word.ends_with(['.', '!', '?', ';']) {
+            negated = false;
+            literal = false;
+        }
+    }
+    false
 }
 
 fn prose(text: &str) -> impl Iterator<Item = &str> {
@@ -671,6 +753,9 @@ impl AnswerAssessment {
                     tools: false,
                 });
             }
+            Self::Placeholder => {
+                "The previous reply contained only a punctuation placeholder. Give the answer to the latest request, using the results already recorded. State what remains unknown or unfinished. Do not call tools or repeat actions."
+            }
             Self::InvalidJson => {
                 "Your previous answer is not valid JSON, but the user asked for JSON only. Give the complete answer again as one valid JSON value, without code fences or any other text. Do not call tools."
             }
@@ -721,6 +806,45 @@ mod tests {
                 serde_json::to_string(command).unwrap()
             ),
         )
+    }
+
+    #[test]
+    fn only_an_explicit_request_for_punctuation_allows_a_placeholder_answer() {
+        for request in [
+            "Explain what a full stop means.",
+            "Build the app and don't reply with just a period.",
+            "Please do not output ... again. Report the results.",
+            "A single dot is not a report. What happened?",
+            "The response was `.`. Fix it.",
+            "Write a progress report with full stops.",
+        ] {
+            for draft in [".", " ... ", "…", "。"] {
+                assert!(
+                    matches!(
+                        turn(request, "").assess(draft, |_| true),
+                        AnswerAssessment::Placeholder
+                    ),
+                    "{request}"
+                );
+            }
+        }
+        for (request, answer) in [
+            ("Reply with one full stop.", "."),
+            ("Return only a dot.", "."),
+            ("Just `.`", "."),
+            ("Respond: …", "…"),
+            ("Print three dots.", "..."),
+            ("Please answer with a single period.", "."),
+            ("Don't call tools. Respond with a period.", "."),
+        ] {
+            assert!(
+                matches!(
+                    turn(request, "").assess(answer, |_| true),
+                    AnswerAssessment::Accepted
+                ),
+                "{request}"
+            );
+        }
     }
 
     #[test]

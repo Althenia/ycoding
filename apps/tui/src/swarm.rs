@@ -34,6 +34,7 @@ pub(crate) enum Outcome {
     Output(String),
     Stop(crate::operations::Kind, String, String),
     Processes,
+    Destination(&'static str),
     Retry,
 }
 
@@ -1173,6 +1174,135 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("cargo test --workspace"), "{text}");
+    }
+
+    #[test]
+    fn compact_team_keeps_the_first_branch_and_opens_the_visible_selection_after_scroll() {
+        use crate::session::Modal;
+
+        let mut app = app_with_board();
+        app.fresh = true;
+        app.transcript.info = json!({"id":"ses-master","title":"Lead"});
+        app.draft.insert("keep this");
+        let swarm = app.rail_swarm.as_mut().unwrap();
+        swarm.dirty = false;
+        swarm.settle(Ok(json!({"groupID":"proj-1","nodes":[
+            {"sessionID":"ses-master","title":"Lead","role":"master","state":"running"},
+            {"sessionID":"scout","parentSessionID":"ses-master","title":"Scout","role":"subagent","state":"running"},
+            {"sessionID":"sup","parentSessionID":"ses-master","title":"Supervisor","role":"supervisor","state":"supervising"},
+            {"sessionID":"api","parentSessionID":"sup","title":"API member","role":"member","state":"running","model":{"providerID":"local","id":"api-model"}},
+            {"sessionID":"tests","parentSessionID":"api","title":"Test runner","role":"subagent","state":"completed","model":{"providerID":"local","id":"test-model"}},
+            {"sessionID":"lint","parentSessionID":"api","title":"Lint","role":"subagent","state":"failed"},
+            {"sessionID":"ui","parentSessionID":"sup","title":"UI member","role":"member","state":"waiting","detail":"Which layout?"},
+            {"sessionID":"docs","parentSessionID":"ui","title":"Docs","role":"subagent","state":"idle"}
+        ]})));
+        app.modal = Modal::Swarm(Page::board(app.id.clone()));
+        let small = (48, 24);
+        let wide = (200, 52);
+        let draw = |app: &App, size| crate::testing::grid(&crate::view::frame(app, size));
+        let selected = |app: &App, size| {
+            let grid = draw(app, size);
+            let edge = if size == small { 3 } else { 63 };
+            grid.rows()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(y, line)| (grid.row(y)[edge].symbol() == "▌").then_some(line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(app.probe(Key::Char('t'), small), "none");
+        let rows = draw(&app, small).rows();
+        let mut previous = 6;
+        for (name, col, status) in [
+            ("Lead", 7, "running"),
+            ("Scout", 10, "running"),
+            ("Supervisor", 10, "supervising"),
+            ("API member", 13, "running"),
+            ("Test runner", 16, "completed"),
+        ] {
+            let row = rows
+                .iter()
+                .position(|line| line.contains(name))
+                .unwrap_or_else(|| panic!("{name}: {}", rows.join("\n")));
+            assert!(
+                row > previous && row < 19 && rows[row].contains(status),
+                "{}",
+                rows[row]
+            );
+            assert_eq!(
+                crate::terminal::cell_width(rows[row].split_once(name).unwrap().0),
+                col
+            );
+            previous = row;
+        }
+        for key in [
+            Key::MouseDown {
+                row: previous,
+                col: 16,
+            },
+            Key::Click {
+                row: previous,
+                col: 16,
+            },
+        ] {
+            assert_eq!(app.probe(key, small), "none");
+        }
+        for size in [small, wide, small] {
+            let shown = selected(&app, size);
+            for detail in [
+                "Test runner",
+                "completed",
+                "subagent",
+                "This machine",
+                "local/test-model",
+            ] {
+                assert!(shown.contains(detail), "{size:?} {detail}: {shown}");
+            }
+            assert!(
+                !shown.contains("Stop") && !shown.contains("api-model"),
+                "{shown}"
+            );
+        }
+        for (key, name) in [
+            (Key::End, "Docs"),
+            (
+                Key::Wheel {
+                    up: true,
+                    row: 12,
+                    col: 14,
+                },
+                "Which layout?",
+            ),
+            (
+                Key::Wheel {
+                    up: false,
+                    row: 12,
+                    col: 14,
+                },
+                "Docs",
+            ),
+            (Key::Home, "Lead"),
+            (Key::Down, "Scout"),
+            (Key::Down, "Supervisor"),
+            (Key::Down, "API member"),
+        ] {
+            assert_eq!(app.probe(key, small), "none");
+            let shown = selected(&app, small);
+            assert!(shown.contains(name), "{name}: {shown}");
+        }
+        let shown = selected(&app, wide);
+        assert!(
+            shown.contains("API member") && shown.contains("local/api-model"),
+            "{shown}"
+        );
+        let Modal::Swarm(mut page) = std::mem::replace(&mut app.modal, Modal::None) else {
+            panic!("lost Team")
+        };
+        assert!(
+            matches!(page.key(&app, &Key::Enter, crate::atelier::page_body(wide, 0)), Outcome::Open(id) if id == "api")
+        );
+        assert_eq!(app.draft.text(), "keep this");
+        assert!(!app.has_local_submissions());
     }
 
     #[test]

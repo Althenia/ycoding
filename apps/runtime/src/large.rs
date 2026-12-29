@@ -2,8 +2,8 @@ use crate::{convert, message};
 use ycoding_core::{
     session::readable::{self, Needle, Part},
     ycoding_schema::{
-        DomainDecode, JsonObject, JsonValue, LosslessString, llm::ToolContent,
-        prompt::FileAttachment, session_message,
+        DomainDecode, JsonObject, JsonValue, LosslessString, llm::ToolContent, model,
+        prompt::FileAttachment, session_error, session_message,
     },
 };
 use ycoding_protocol::v5;
@@ -17,6 +17,7 @@ const HEAD: u64 = 4 * 1024;
 const BEFORE_MATCH: u64 = 1024;
 const METADATA_BYTES: usize = 16 * 1024;
 const ATTACHMENTS: usize = 64;
+const PREVIEW_PARTS: usize = 64;
 /// Metadata that tells a client how, or whether, to show a message.
 const MARKS: [&str; 10] = [
     "contextSource",
@@ -117,11 +118,22 @@ pub fn shortened(
     limit: u64,
 ) -> Result<v5::SessionMessageInfo, message::Unrepresentable> {
     use prost::Message as _;
-    let short = message::message(&preview(info, false))?;
-    if short.encoded_len() as u64 <= limit.min(ycoding_protocol::limits::INLINE_BODY_BYTES) {
-        return Ok(short);
+    let budget = limit.min(ycoding_protocol::limits::INLINE_BODY_BYTES);
+    if let Info::Assistant(message) = info {
+        let mut identity = Room(budget);
+        identity.texts([message.id.as_lossless(), &message.agent]);
+        identity.model(&message.model);
+        if identity.0 == 0 {
+            return Err(message::Unrepresentable("assistant identity byte limit"));
+        }
     }
-    message::message(&preview(info, true))
+    for bare in [false, true] {
+        let short = message::message(&preview(info, bare))?;
+        if short.encoded_len() as u64 <= budget {
+            return Ok(short);
+        }
+    }
+    Err(message::Unrepresentable("shortened message byte limit"))
 }
 
 /// Whether a client shows this message and may offer to read it in parts.
@@ -164,7 +176,7 @@ impl Room {
     }
 
     fn text(&mut self, text: &LosslessString) {
-        self.take(text.as_str().map_or_else(|| text.len(), str::len));
+        self.take(text_bytes(text));
     }
 
     fn texts<'a>(&mut self, texts: impl IntoIterator<Item = &'a LosslessString>) {
@@ -215,6 +227,12 @@ impl Room {
         }
     }
 
+    fn model(&mut self, model: &model::Ref) {
+        self.texts([&model.id, &model.provider_id.0]);
+        self.texts(&model.variant);
+        self.texts(model.profile.iter().map(|profile| &profile.0));
+    }
+
     fn tool(&mut self, tool: &AssistantTool) {
         self.texts([&tool.id, &tool.name]);
         self.objects(
@@ -232,7 +250,7 @@ impl Room {
                 &state.result,
             ),
             ToolState::Error(state) => {
-                self.text(&state.error.message);
+                self.texts([&state.error.r#type, &state.error.message]);
                 (
                     &state.input,
                     &state.structured,
@@ -242,7 +260,11 @@ impl Room {
             }
         };
         self.objects([input, structured]);
+        self.take(content.len().saturating_mul(8));
         for item in content {
+            if self.0 == 0 {
+                return;
+            }
             match item {
                 ToolContent::Text(item) => self.text(&item.text),
                 ToolContent::File(item) => {
@@ -288,10 +310,60 @@ impl Room {
             }
             Info::Assistant(message) => {
                 self.objects(&message.metadata);
-                self.texts(message.error.iter().map(|error| &error.message));
+                self.text(&message.agent);
+                self.model(&message.model);
+                for error in message
+                    .error
+                    .iter()
+                    .chain(message.retry.iter().map(|retry| &retry.error))
+                {
+                    self.texts([&error.r#type, &error.message]);
+                }
+                for reroute in message.reroutes.iter().flatten() {
+                    self.take(8);
+                    self.model(&reroute.from);
+                    self.model(&reroute.model);
+                    self.texts([&reroute.error.r#type, &reroute.error.message]);
+                    if self.0 == 0 {
+                        return;
+                    }
+                }
+                if let Some(snapshot) = &message.snapshot {
+                    self.texts(
+                        snapshot
+                            .start
+                            .iter()
+                            .chain(&snapshot.end)
+                            .map(|id| id.as_lossless()),
+                    );
+                    self.texts(&snapshot.unavailable);
+                    for path in snapshot.files.iter().flatten() {
+                        self.take(2);
+                        self.text(path.as_lossless());
+                        if self.0 == 0 {
+                            return;
+                        }
+                    }
+                }
+                for item in message.skill_deactivations.iter().flatten() {
+                    self.texts([&item.skill, &item.reason]);
+                    if self.0 == 0 {
+                        return;
+                    }
+                }
+                self.take(message.content.len().saturating_mul(8));
                 for part in &message.content {
                     match part {
-                        AssistantContent::Text(part) => self.text(&part.text),
+                        AssistantContent::Text(part) => {
+                            self.text(&part.text);
+                            for item in part.breaks.iter().flatten() {
+                                self.take(4);
+                                self.text(item.after.as_lossless());
+                                if self.0 == 0 {
+                                    return;
+                                }
+                            }
+                        }
                         AssistantContent::Reasoning(part) => {
                             self.text(&part.text);
                             self.objects(&part.state);
@@ -414,6 +486,227 @@ fn first<T: Clone>(
     })
 }
 
+fn text_bytes(text: &LosslessString) -> usize {
+    text.as_str().map_or_else(|| text.len() * 2, str::len)
+}
+
+fn prefix(text: &LosslessString, left: &mut usize) -> LosslessString {
+    if let Some(value) = text.as_str() {
+        let end = value.floor_char_boundary(*left);
+        *left = if end < value.len() { 0 } else { *left - end };
+        return value[..end].into();
+    }
+    let mut units = 0;
+    for ch in char::decode_utf16(text.code_units()) {
+        let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if ch.len_utf8() > *left {
+            *left = 0;
+            break;
+        }
+        *left -= ch.len_utf8();
+        units += ch.len_utf16();
+    }
+    LosslessString::from_utf16(text.code_units().take(units).collect())
+}
+
+fn tool_preview(tool: &AssistantTool, left: &mut usize) -> Option<AssistantContent> {
+    if tool.name.as_str() == Some("goal")
+        || (tool.name.as_str() == Some("skill")
+            && matches!(&tool.state, ToolState::Completed(state)
+                if state.structured.get(&"alreadyActive".into()) == Some(&JsonValue::Bool(true))))
+    {
+        return None;
+    }
+    *left = left.checked_sub(text_bytes(&tool.name) + text_bytes(&tool.id))?;
+    let status = |details: &JsonObject| {
+        let mut kept = JsonObject::new();
+        for (key, value) in details.iter() {
+            let show = match (tool.name.as_str(), key.as_str(), value) {
+                (Some("shell" | "bash"), Some("exit"), JsonValue::Number(_))
+                | (Some("shell" | "bash"), Some("timeout" | "memoryLimit"), JsonValue::Bool(_)) => {
+                    true
+                }
+                (Some("shell" | "bash"), Some("shellID"), JsonValue::String(id)) => id
+                    .as_str()
+                    .and_then(|id| id.strip_prefix("sh_"))
+                    .is_some_and(|id| {
+                        !id.is_empty()
+                            && id.len() <= 125
+                            && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    }),
+                (Some("subagent" | "task"), Some("status"), JsonValue::String(status)) => matches!(
+                    status.as_str(),
+                    Some("running" | "completed" | "failed" | "cancelled")
+                ),
+                _ => false,
+            };
+            if show {
+                kept.insert(key.clone(), value.clone());
+            }
+        }
+        kept
+    };
+    let state = match &tool.state {
+        ToolState::Streaming(_) => ToolState::Streaming(session_message::ToolStateStreaming {
+            input: LosslessString::default(),
+        }),
+        ToolState::Running(state) => ToolState::Running(session_message::ToolStateRunning {
+            input: JsonObject::new(),
+            structured: status(&state.structured),
+            content: Vec::new(),
+        }),
+        ToolState::Completed(state) => ToolState::Completed(session_message::ToolStateCompleted {
+            input: JsonObject::new(),
+            structured: status(&state.structured),
+            content: Vec::new(),
+            result: None,
+        }),
+        ToolState::Error(state) => ToolState::Error(session_message::ToolStateError {
+            input: JsonObject::new(),
+            structured: status(&state.structured),
+            content: Vec::new(),
+            error: session_error::Error {
+                r#type: prefix(&state.error.r#type, &mut 128),
+                message: LosslessString::default(),
+            },
+            result: None,
+        }),
+    };
+    Some(AssistantContent::Tool(Box::new(AssistantTool {
+        id: tool.id.clone(),
+        name: tool.name.clone(),
+        executed: tool.executed,
+        provider_state: None,
+        provider_result_state: None,
+        state,
+        time: tool.time.clone(),
+    })))
+}
+
+fn assistant_preview(
+    message: &session_message::Assistant,
+    bare: bool,
+) -> session_message::Assistant {
+    let mut marks = metadata(&message.metadata, bare).unwrap_or_default();
+    marks.insert("ycoding.shortened".into(), JsonValue::Bool(true));
+    let open = message.time.completed.is_none();
+    let live = "ycoding.live".into();
+    marks.remove(&live);
+    let live_text = if open
+        && let Some(JsonValue::Object(parts)) =
+            message.metadata.as_ref().and_then(|data| data.get(&live))
+        && let Some(JsonValue::Object(text)) = parts.get(&"text".into())
+    {
+        Some(text)
+    } else {
+        None
+    };
+    let mut content = Vec::new();
+    let mut details = if bare { HEAD as usize } else { METADATA_BYTES };
+    for (index, part) in message.content.iter().enumerate().rev() {
+        if content.len() == PREVIEW_PARTS {
+            break;
+        }
+        if let AssistantContent::Tool(tool) = part
+            && let Some(summary) = tool_preview(tool, &mut details)
+        {
+            content.push((index, summary));
+        }
+    }
+    let texts = message
+        .content
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            AssistantContent::Text(text) => Some((index, text)),
+            _ => None,
+        });
+    let after_tool = message
+        .content
+        .iter()
+        .rposition(|part| matches!(part, AssistantContent::Tool(_)))
+        .map_or(0, |index| index + 1);
+    let mut parts = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut count = texts.clone().count();
+    for (index, text) in texts.rev() {
+        count -= 1;
+        if (open && count >= PREVIEW_PARTS) || (!open && text.text.is_empty()) {
+            continue;
+        }
+        let priority = match text.phase.as_ref().and_then(LosslessString::as_str) {
+            Some("commentary") => 3,
+            _ if index < after_tool => 2,
+            Some("final_answer") => 0,
+            _ => 1,
+        };
+        if parts[priority].len() < PREVIEW_PARTS {
+            parts[priority].push((index, count, text));
+        }
+    }
+    let mut left = HEAD as usize;
+    let mut breaks_left = PREVIEW_PARTS;
+    let mut fragments = JsonObject::new();
+    for (index, ordinal, part) in parts.into_iter().flatten().take(PREVIEW_PARTS) {
+        if let Some(live_text) = live_text {
+            let key = ordinal.to_string().into();
+            if let Some(JsonValue::String(delta)) = live_text.get(&key) {
+                fragments.insert(key, JsonValue::String(prefix(delta, &mut left)));
+            }
+        }
+        let text = prefix(&part.text, &mut left);
+        if !open && text.is_empty() {
+            continue;
+        }
+        let breaks = part.breaks.as_ref().filter(|_| !bare).map(|breaks| {
+            let end = text.len() as i64;
+            let kept: Vec<_> = breaks
+                .iter()
+                .take(breaks_left)
+                .filter(|item| item.offset.get() <= end && item.after.as_lossless().len() <= 128)
+                .cloned()
+                .collect();
+            breaks_left -= kept.len();
+            kept
+        });
+        content.push((
+            index,
+            AssistantContent::Text(session_message::AssistantText {
+                text,
+                phase: part.phase.clone(),
+                breaks,
+                time: part.time.clone(),
+            }),
+        ));
+    }
+    if !fragments.is_empty() {
+        let mut kept = JsonObject::new();
+        kept.insert("text".into(), JsonValue::Object(fragments));
+        marks.insert(live, JsonValue::Object(kept));
+    }
+    content.sort_unstable_by_key(|(index, _)| *index);
+    session_message::Assistant {
+        id: message.id.clone(),
+        metadata: Some(marks),
+        time: message.time.clone(),
+        agent: message.agent.clone(),
+        model: message.model.clone(),
+        content: content.into_iter().map(|(_, part)| part).collect(),
+        skill_deactivations: None,
+        snapshot: None,
+        finish: message.finish.clone(),
+        cost: message.cost,
+        tokens: message.tokens.clone(),
+        diagnostics: message.diagnostics.as_ref().filter(|_| !bare).cloned(),
+        error: message.error.as_ref().map(|error| session_error::Error {
+            r#type: prefix(&error.r#type, &mut 128),
+            message: head(&error.message),
+        }),
+        retry: None,
+        reroutes: None,
+        rating: message.rating,
+    }
+}
+
 fn preview(info: &Info, bare: bool) -> Info {
     let marks = |data| metadata(data, bare);
     match info {
@@ -468,37 +761,7 @@ fn preview(info: &Info, bare: bool) -> Info {
                 }
             }),
         }),
-        Info::Assistant(message) => Info::Assistant(Box::new(session_message::Assistant {
-            id: message.id.clone(),
-            metadata: marks(&message.metadata),
-            time: message.time.clone(),
-            agent: message.agent.clone(),
-            model: message.model.clone(),
-            content: vec![AssistantContent::Text(session_message::AssistantText {
-                text: {
-                    let mut read = Part::new(0, HEAD);
-                    readable::read(info, &mut read);
-                    noted(read)
-                },
-                phase: None,
-                breaks: None,
-                time: None,
-            })],
-            skill_deactivations: None,
-            snapshot: None,
-            finish: message.finish.clone(),
-            cost: message.cost,
-            tokens: message.tokens.clone(),
-            diagnostics: message.diagnostics.clone().filter(|_| !bare),
-            error: message.error.as_ref().map(|error| {
-                let mut error = error.clone();
-                error.message = head(&error.message);
-                error
-            }),
-            retry: None,
-            reroutes: None,
-            rating: message.rating,
-        })),
+        Info::Assistant(message) => Info::Assistant(Box::new(assistant_preview(message, bare))),
         Info::AgentSelected(message) => Info::AgentSelected(session_message::AgentSelected {
             metadata: marks(&message.metadata),
             id: message.id.clone(),
@@ -634,6 +897,381 @@ mod tests {
         (text, total)
     }
 
+    fn assistant(parts: &str) -> Info {
+        info(&format!(
+            r#"{{"id":"msg_mixed","type":"assistant","time":{{"created":1,"completed":10}},"agent":"build","model":{{"id":"m","providerID":"p"}},"finish":"stop","content":[{parts}]}}"#
+        ))
+    }
+
+    fn assistant_wire(message: &Info) -> v5::SessionMessageAssistant {
+        use prost::Message as _;
+        let (short, cut) = row(message, 65_536).unwrap();
+        assert!(cut);
+        let bytes = short.encode_to_vec();
+        assert!(bytes.len() <= 65_536);
+        ycoding_protocol::validate_binary("ycoding.v5.Session_Message_Info", &bytes).unwrap();
+        let decoded = v5::SessionMessageInfo::decode(bytes.as_slice()).unwrap();
+        let Some(v5::session_message_info::Kind::Value8(assistant)) = decoded.kind else {
+            panic!("a preview must still be an assistant")
+        };
+        assert_eq!(assistant.id, convert::text("msg_mixed"));
+        assert_eq!(assistant.time.completed, Some(10.0));
+        assert_eq!(assistant.finish, Some(1));
+        assistant
+    }
+
+    #[test]
+    fn assistant_preview_keeps_only_authored_prose_with_its_original_phase_and_breaks() {
+        use v5::session_message_assistant_content_item::Kind;
+        let filler = "x".repeat(80_000);
+        let message = assistant(&format!(
+            r#"
+                {{"type":"text","phase":"commentary","text":"Checking."}},
+                {{"type":"reasoning","text":"PRIVATE_THOUGHT","state":{{"signature":"PRIVATE_STATE"}}}},
+                {{"type":"tool","id":"call_shell","name":"shell","executed":true,"time":{{"created":2,"ran":3,"completed":5}},
+                 "providerState":{{"private":"PROVIDER_INPUT"}},"providerResultState":{{"private":"PROVIDER_RESULT"}},
+                 "state":{{"status":"completed","input":{{"command":"echo __file__ TOOL_ARGUMENT"}},"structured":{{"note":"TOOL_STRUCTURE"}},
+                    "content":[{{"type":"text","text":"```ycoding-ui\nTOOL_OUTPUT\n```{filler}"}}],"result":"TOOL_RESULT"}}}},
+                {{"type":"text","phase":"final_answer","text":"Done 🌍.","breaks":[{{"offset":4,"after":"msg_note"}}],"time":{{"created":6,"completed":8}}}},
+                {{"type":"text","text":"More detail."}}"#
+        ));
+        let short = assistant_wire(&message);
+        let items = &short.content.items;
+        let visible: Vec<_> = items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                Some(Kind::Value1(part)) => {
+                    Some((part.phase, convert::domain(&part.text).unwrap()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                (Some(1), "Checking.".into()),
+                (Some(2), "Done 🌍.".into()),
+                (None, "More detail.".into())
+            ]
+        );
+        assert_eq!(items.len(), 4);
+        let (Some(Kind::Value3(tool)), Some(Kind::Value1(answer))) =
+            (&items[1].kind, &items[2].kind)
+        else {
+            panic!("preview changed the order or kind of visible parts")
+        };
+        assert_eq!(tool.name, convert::text("shell"));
+        assert_eq!(tool.id, convert::text("call_shell"));
+        assert_eq!(tool.executed, Some(true));
+        assert_eq!(
+            (tool.time.created, tool.time.ran, tool.time.completed),
+            (2.0, Some(3.0), Some(5.0))
+        );
+        assert!(matches!(
+            tool.state.kind,
+            Some(v5::session_message_assistant_tool_state::Kind::Value3(_))
+        ));
+        let time = answer.time.as_ref().unwrap();
+        assert_eq!((time.created, time.completed), (6.0, Some(8.0)));
+        let breaks = &answer.breaks.as_ref().unwrap().items;
+        assert_eq!(breaks.len(), 1);
+        assert_eq!(
+            (breaks[0].offset, &breaks[0].after),
+            (4, &convert::text("msg_note"))
+        );
+        assert!(
+            short
+                .metadata
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|entry| entry.key == convert::text("ycoding.shortened")
+                    && entry.value.kind == Some(v5::value::Kind::Boolean(true)))
+        );
+        let shown = format!("{short:?}");
+        for forbidden in [
+            "TOOL_",
+            "PRIVATE_",
+            "PROVIDER_",
+            "__file__",
+            "ycoding-ui",
+            "Shortened:",
+        ] {
+            assert!(!shown.contains(forbidden), "preview contained {forbidden}");
+        }
+        let (readable, _) = joined(&message, 4096);
+        assert!(!readable.contains("PRIVATE_"));
+        assert!(
+            readable.contains("echo __file__ TOOL_ARGUMENT") && readable.contains("TOOL_OUTPUT")
+        );
+        let hit = super::part(
+            &message,
+            "rev_mixed",
+            0,
+            4096,
+            Some(&Needle::new("done 🌍").unwrap()),
+        );
+        assert_eq!(hit.revision, "rev_mixed");
+        assert_eq!(hit.found, Some(readable.find("Done 🌍").unwrap() as u64));
+        assert_eq!(
+            hit.found_end,
+            Some(hit.found.unwrap() + "Done 🌍".len() as u64)
+        );
+        let raw = record(&stored(&message), "rev_mixed", 0, 1 << 20);
+        assert_eq!(raw.revision, "rev_mixed");
+        assert_eq!(info(utf8(&raw)), message);
+    }
+
+    #[test]
+    fn readable_slices_count_only_public_paragraphs_and_keep_the_complete_record() {
+        let message = assistant(
+            r#"{"type":"reasoning","text":"PRIVATE BEFORE"},
+               {"type":"text","phase":"commentary","text":"ก🌍"},
+               {"type":"reasoning","text":"PRIVATE BETWEEN"},
+               {"type":"text","phase":"final_answer","text":"Done."},
+               {"type":"reasoning","text":"PRIVATE AFTER"}"#,
+        );
+        for limit in [1, 2, 3, 5, 48 * 1024] {
+            assert_eq!(joined(&message, limit), ("ก🌍\n\nDone.".into(), 14));
+        }
+        let visible = Needle::new("done").unwrap();
+        let hit = super::part(&message, "rev", 0, 1, Some(&visible));
+        assert_eq!((hit.found, hit.found_end), (Some(9), Some(13)));
+        assert_eq!(utf8(&hit), "ก🌍\n\nDone");
+        assert_eq!(visible.find(&message, 10), None);
+        assert_eq!(Needle::new("private").unwrap().find(&message, 0), None);
+        let only = assistant(r#"{"type":"reasoning","text":"PRIVATE ONLY"}"#);
+        let empty = part(&only, 0, 1);
+        assert_eq!((utf8(&empty), empty.total, empty.next), ("", 0, None));
+        for original in [message, only] {
+            let raw = record(&stored(&original), "rev", 0, 1 << 20);
+            assert_eq!(info(utf8(&raw)), original);
+        }
+    }
+
+    #[test]
+    fn assistant_preview_has_no_reply_for_tool_only_steps_and_preserves_each_status() {
+        use v5::{
+            session_message_assistant_content_item::Kind,
+            session_message_assistant_tool_state::Kind as State,
+        };
+        let filler = "q".repeat(80_000);
+        let message = assistant(&format!(
+            r#"
+                {{"type":"tool","id":"call_secret","name":"goal","time":{{"created":1}},"state":{{"status":"streaming","input":"HIDDEN"}}}},
+                {{"type":"tool","id":"call_again","name":"skill","time":{{"created":2}},"state":{{"status":"completed","input":{{"id":"HIDDEN"}},"structured":{{"alreadyActive":true}},"content":[]}}}},
+                {{"type":"tool","id":"call_a","name":"shell","time":{{"created":3}},"state":{{"status":"streaming","input":"ARGUMENT{filler}"}}}},
+                {{"type":"tool","id":"call_b","name":"shell","time":{{"created":4}},"state":{{"status":"running","input":{{}},"structured":{{}},"content":[{{"type":"text","text":"RAW_OUTPUT"}}]}}}},
+                {{"type":"tool","id":"call_c","name":"read","time":{{"created":5}},"state":{{"status":"completed","input":{{}},"structured":{{}},"content":[],"result":"RAW_RESULT"}}}},
+                {{"type":"tool","id":"call_d","name":"write","time":{{"created":6}},"state":{{"status":"error","input":{{}},"structured":{{}},"content":[],"error":{{"type":"WriteError","message":"RAW_ERROR{filler}"}}}}}}"#
+        ));
+        let short = assistant_wire(&message);
+        let calls = short
+            .content
+            .items
+            .iter()
+            .map(|item| {
+                let Some(Kind::Value3(tool)) = &item.kind else {
+                    panic!("tool-only Step became assistant prose")
+                };
+                let status = match &tool.state.kind {
+                    Some(State::Value1(_)) => "streaming",
+                    Some(State::Value2(_)) => "running",
+                    Some(State::Value3(_)) => "completed",
+                    Some(State::Value4(_)) => "error",
+                    None => panic!("missing tool status"),
+                };
+                (
+                    convert::domain(&tool.id).unwrap(),
+                    convert::domain(&tool.name).unwrap(),
+                    status,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls,
+            [
+                ("call_a".into(), "shell".into(), "streaming"),
+                ("call_b".into(), "shell".into(), "running"),
+                ("call_c".into(), "read".into(), "completed"),
+                ("call_d".into(), "write".into(), "error")
+            ]
+        );
+        assert!(!format!("{short:?}").contains("HIDDEN"));
+        let (text, _) = joined(&message, 8192);
+        assert!(!text.contains("HIDDEN"));
+        for token in ["ARGUMENT", "RAW_OUTPUT", "RAW_RESULT", "RAW_ERROR"] {
+            assert!(text.contains(token));
+        }
+    }
+
+    #[test]
+    fn assistant_preview_reserves_the_byte_budget_for_the_answer_after_heavy_parts() {
+        use v5::session_message_assistant_content_item::Kind;
+        let filler = "b".repeat(2 << 20);
+        let answer = "ก".repeat(2048);
+        ycoding_protocol::validate_binary(
+            "ycoding.v5.LosslessString",
+            &prost::Message::encode_to_vec(&convert::text("ready")),
+        )
+        .unwrap();
+        for phase in ["", r#""phase":"final_answer","#] {
+            let message = assistant(&format!(
+                r#"
+                    {{"type":"text","phase":"commentary","text":"{filler}"}},
+                    {{"type":"tool","id":"call_shell","name":"shell","time":{{"created":2}},"state":{{"status":"completed","input":{{"command":"{filler}"}},"structured":{{}},"content":[]}}}},
+                    {{"type":"text",{phase}"text":"{answer}","breaks":[{{"offset":2000,"after":"msg_later"}}]}}"#
+            ));
+            let mut preview = None;
+            let peak = heap::peak(|| preview = Some(assistant_wire(&message)));
+            assert!(peak < 1 << 20, "assistant preview allocated {peak} bytes");
+            let short = preview.unwrap();
+            let parts = short
+                .content
+                .items
+                .iter()
+                .filter_map(|part| match &part.kind {
+                    Some(Kind::Value1(text)) => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let texts = parts
+                .iter()
+                .map(|part| convert::domain(&part.text).unwrap().to_utf8().unwrap())
+                .collect::<String>();
+            assert!(
+                texts.len() <= 4096 && texts.ends_with(&"ก".repeat(1365)),
+                "final text must use the 4096-byte budget without splitting UTF-8"
+            );
+            let last = parts.last().unwrap();
+            assert_eq!(last.phase, (!phase.is_empty()).then_some(2));
+            assert!(
+                last.breaks
+                    .as_ref()
+                    .is_none_or(|breaks| breaks.items.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_preview_keeps_small_messages_exact_and_does_not_copy_private_payloads() {
+        use prost::Message as _;
+        let original =
+            assistant(r#"{"type":"text","phase":"final_answer","text":"**Read** `__file__`"}"#);
+        let (whole, cut) = row(&original, 65_536).unwrap();
+        assert!(!cut);
+        assert_eq!(whole, message::message(&original).unwrap());
+        let filler = "r".repeat(2 << 20);
+        let message = assistant(&format!(
+            r#"{{"type":"reasoning","text":"PRIVATE{filler}","state":{{"signature":"PRIVATE"}}}}"#
+        ));
+        let short = shortened(&message, 65_536).unwrap();
+        assert!(short.encoded_len() <= 65_536);
+        let Some(v5::session_message_info::Kind::Value8(part)) = short.kind else {
+            panic!("wrong kind")
+        };
+        assert!(
+            part.content.items.is_empty(),
+            "private-only Step must have no visible reply"
+        );
+        assert!(!format!("{part:?}").contains("PRIVATE"));
+    }
+
+    #[test]
+    fn assistant_preview_bounds_wide_steps_while_retaining_explicit_final_text() {
+        use v5::session_message_assistant_content_item::Kind;
+        let many = r#"{"type":"tool","id":"old","name":"read","time":{"created":1},"state":{"status":"running","input":{},"structured":{},"content":[]}},"#.repeat(10_000);
+        let stale = "b".repeat(8_192);
+        let message = assistant(&format!(
+            r#"{many}
+            {{"type":"tool","id":"last","name":"shell","time":{{"created":1}},"state":{{"status":"completed","input":{{}},"structured":{{"exit":7,"timeout":false,"note":"RAW_OUTPUT"}},"content":[]}}}},
+            {{"type":"text","text":"Read `__file__` \ud800🌍","phase":"final_answer"}},
+            {{"type":"text","text":"{stale}"}},
+            {{"type":"text","text":"{stale}","phase":"commentary"}}"#
+        ));
+        let mut output = None;
+        let peak = heap::peak(|| output = Some(row(&message, 65_536).unwrap()));
+        assert!(
+            peak < 1 << 20,
+            "preview of many calls allocated {peak} bytes"
+        );
+        let (wire, cut) = output.unwrap();
+        assert!(cut);
+        use prost::Message as _;
+        assert!(wire.encoded_len() <= 65_536);
+        let Some(v5::session_message_info::Kind::Value8(projected)) = &wire.kind else {
+            panic!("expected assistant")
+        };
+        let items = &projected.content.items;
+        let tool = items
+            .iter()
+            .find_map(|item| match &item.kind {
+                Some(Kind::Value3(tool)) if tool.id == convert::text("last") => Some(tool),
+                _ => None,
+            })
+            .expect("the newest shell call");
+        let Some(v5::session_message_assistant_tool_state::Kind::Value3(completed)) =
+            &tool.state.kind
+        else {
+            panic!("expected completed shell")
+        };
+        assert!(
+            completed
+                .structured
+                .entries
+                .iter()
+                .any(|entry| entry.key == convert::text("exit")
+                    && entry.value.kind == Some(v5::value::Kind::Number(7.0)))
+        );
+        assert!(!format!("{tool:?}").contains("RAW_OUTPUT"));
+        let original = parse_json(r#""Read `__file__` \ud800🌍""#).unwrap();
+        assert!(items.iter().any(|item| matches!(&item.kind, Some(Kind::Value1(answer)) if answer.phase == Some(2) && JsonValue::String(convert::domain(&answer.text).unwrap()) == original)));
+    }
+
+    #[test]
+    fn assistant_preview_preserves_live_text_ordinals_without_exposing_private_deltas() {
+        use v5::session_message_assistant_content_item::Kind;
+        let output = "t".repeat(80_000);
+        let message = info(&format!(
+            r#"{{"id":"msg_live","type":"assistant","time":{{"created":1}},"agent":"build","model":{{"id":"m","providerID":"p"}},
+            "metadata":{{"ycoding.live":{{"text":{{"1":"Partial"}},"tool":{{"t":{{"input":"RAW_TOOL"}}}},"reasoning":{{"0":"PRIVATE_THOUGHT"}}}}}},
+            "content":[{{"type":"text","phase":"commentary","text":"{output}"}},
+            {{"type":"reasoning","text":"PRIVATE"}},
+            {{"type":"tool","id":"t","name":"read","state":{{"status":"streaming","input":"RAW_TOOL"}},"time":{{"created":1}}}},
+            {{"type":"text","phase":"final_answer","text":""}}]}}"#
+        ));
+        let (projected, cut) = row(&message, 65_536).unwrap();
+        assert!(cut);
+        let Some(v5::session_message_info::Kind::Value8(assistant)) = &projected.kind else {
+            panic!("expected assistant")
+        };
+        assert_eq!(assistant.time.completed, None);
+        let texts = assistant
+            .content
+            .items
+            .iter()
+            .filter_map(|part| match &part.kind {
+                Some(Kind::Value1(text)) => Some(text.phase),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts, [Some(1), Some(2)]);
+        let shown = format!("{assistant:?}");
+        assert!(!shown.contains("PRIVATE") && !shown.contains("RAW_TOOL"));
+        let live = &assistant
+            .metadata
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|entry| entry.key == convert::text("ycoding.live"))
+            .unwrap()
+            .value;
+        let expected = parse_json(r#"{"text":{"1":"Partial"}}"#).unwrap();
+        assert_eq!(live, &convert::json_to_value(&expected));
+    }
+
     #[test]
     fn parts_of_an_assistant_message_join_to_its_whole_text_in_reading_order() {
         let message = info(
@@ -748,17 +1386,30 @@ mod tests {
         ));
         let (short, cut) = row(&message, 65_536).unwrap();
         assert!(cut);
-        let Some(v5::session_message_info::Kind::Value8(_)) = &short.kind else {
+        let Some(v5::session_message_info::Kind::Value8(assistant)) = &short.kind else {
             panic!("the row stays an assistant message: {:?}", short.kind)
         };
-        let Info::Assistant(preview) = preview(&message, false) else {
-            panic!("the preview stays an assistant message")
+        use v5::session_message_assistant_content_item::Kind;
+        assert_eq!(assistant.content.items.len(), 2);
+        let (Some(Kind::Value3(tool)), Some(Kind::Value1(answer))) = (
+            &assistant.content.items[0].kind,
+            &assistant.content.items[1].kind,
+        ) else {
+            panic!("a visible skill followed by assistant text")
         };
-        let AssistantContent::Text(preview) = &preview.content[0] else {
-            panic!("the preview is one text")
-        };
-        let preview = preview.text.to_utf8().unwrap();
-        assert!(preview.starts_with("a thought\n\nskill {\"id\":\"fresh\"}\n\nneedle xxx"));
+        assert_eq!(tool.id, convert::text("d"));
+        assert_eq!(tool.name, convert::text("skill"));
+        assert!(
+            convert::domain(&answer.text)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .starts_with("needle xxx")
+        );
+        assert!(!format!("{assistant:?}").contains("HIDDEN"));
+        let first = part(&message, 0, 4096);
+        let preview = utf8(&first);
+        assert!(preview.starts_with("skill {\"id\":\"fresh\"}\n\nneedle xxx"));
         let (text, total) = joined(&message, 4096);
         assert_eq!(text.len() as u64, total);
         assert!(!text.contains("HIDDEN") && !text.contains("goal"));
@@ -770,9 +1421,11 @@ mod tests {
             Some(&Needle::new("needle").unwrap()),
         );
         let around = convert::readable(&convert::domain(&hit.text).unwrap());
-        assert!(around.starts_with("a thought") && !around.contains("HIDDEN"));
+        assert!(around.starts_with("skill {\"id\":\"fresh\"}\n\nneedle xxx"));
+        assert!(!around.contains("a thought") && !around.contains("HIDDEN"));
         let record = record(&stored(&message), "one", 0, 1 << 20);
         assert_eq!(utf8(&record).matches("HIDDEN").count(), 4);
+        assert_eq!(utf8(&record).matches("a thought").count(), 1);
     }
 
     /// Reads a whole record in parts and returns it with the most memory one part took.

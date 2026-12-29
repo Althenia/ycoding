@@ -6,10 +6,11 @@ use crate::{
 };
 use serde_json::Value;
 
-const FIRST: [&str; 9] = [
+const FIRST: [&str; 10] = [
     "session_interrupt",
     "interaction_stop",
     "command_list",
+    "command_search",
     "session_new",
     "session_list",
     "help_show",
@@ -45,7 +46,8 @@ fn title(name: &str) -> String {
     let fixed = match name {
         "session_interrupt" => "Stop running turn",
         "interaction_stop" => "Stop Live Control",
-        "command_list" => "Commands",
+        "command_list" => "All screens",
+        "command_search" => "Search commands",
         "session_new" => "New session",
         "session_list" => "Sessions",
         "help_show" => "Help",
@@ -446,12 +448,16 @@ mod tests {
         press(&mut app, [Key::Escape]);
         open(&mut app, "");
         let text = shown(&app, SIZE);
+        let (header, text) = text
+            .split_once("Keyboard shortcuts")
+            .expect("shortcut editor");
+        assert!(header.contains("All screens"));
         let at = |needle: &str| {
             text.find(needle)
                 .unwrap_or_else(|| panic!("{needle}\n{text}"))
         };
         assert!(at("Stop running turn") < at("Stop Live Control"));
-        assert!(at("Stop Live Control") < at("Commands"));
+        assert!(at("Stop Live Control") < at("All screens"));
         assert!(text.contains("Ctrl+P"), "{text}");
         assert!(text.contains("Ctrl+X H"), "{text}");
         if let Modal::Shortcuts(state) = &mut app.modal {
@@ -469,7 +475,7 @@ mod tests {
         press(&mut app, [Key::Enter]);
         assert!(shown(&app, SIZE).contains("Press the new keys · Esc cancel"));
         press(&mut app, [Key::Ctrl('y')]);
-        assert!(shown(&app, SIZE).contains("Commands saved: Ctrl+Y"));
+        assert!(shown(&app, SIZE).contains("All screens saved: Ctrl+Y"));
         assert!(fixture.text().contains("// mine"));
         assert!(fixture.text().contains("\"ctrl+y\""));
         for mut app in [app, fixture.app()] {
@@ -477,7 +483,7 @@ mod tests {
             press(&mut app, [Key::Ctrl('p')]);
             assert!(matches!(app.modal, Modal::None));
             press(&mut app, [Key::Ctrl('y')]);
-            assert!(matches!(app.modal, Modal::Commands(_)));
+            assert!(app.finder_open());
         }
     }
 
@@ -491,7 +497,7 @@ mod tests {
         press(&mut app, [Key::Char('z'), Key::Escape]);
         assert!(fixture.text().contains("\"<leader>z\""));
         press(&mut app, [Key::Ctrl('x'), Key::Char('z')]);
-        assert!(matches!(app.modal, Modal::Commands(_)));
+        assert!(app.finder_open());
     }
 
     #[test]
@@ -506,7 +512,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(fixture.text(), "{}");
-        assert_eq!(app.keymap.display("command_list"), "⌃p");
+        assert_eq!(app.keymap.display("command_list"), "f2, ⌃p");
     }
 
     #[test]
@@ -534,7 +540,7 @@ mod tests {
         press(&mut app, [Key::Ctrl('o'), Key::Char('?'), Key::Enter]);
         press(&mut app, "command_list".chars().map(Key::Char));
         press(&mut app, [Key::Ctrl('r')]);
-        assert_eq!(app.keymap.display("command_list"), "⌃p");
+        assert_eq!(app.keymap.display("command_list"), "f2, ⌃p");
         assert_eq!(app.keymap.display("session_new"), "alt+n");
         press(&mut app, [Key::Ctrl('a')]);
         assert!(shown(&app, SIZE).contains("Press ^A again"));
@@ -589,7 +595,7 @@ mod tests {
         let mut app = fixture.app();
         open(&mut app, "command_list");
         press(&mut app, [Key::Delete]);
-        assert!(shown(&app, SIZE).contains("Commands unbound: no key"));
+        assert!(shown(&app, SIZE).contains("All screens unbound: no key"));
         assert!(fixture.text().contains("\"none\""));
     }
 
@@ -601,13 +607,13 @@ mod tests {
         press(&mut app, [Key::Enter, Key::Ctrl('y')]);
         let text = shown(&app, SIZE);
         assert!(
-            text.contains("Could not save. Commands stays Ctrl+P."),
+            text.contains("Could not save. All screens stays F2, Ctrl+P."),
             "{text}"
         );
         assert_eq!(fixture.text(), "{ \"keybinds\": ");
         app.modal = Modal::None;
         press(&mut app, [Key::Ctrl('p')]);
-        assert!(matches!(app.modal, Modal::Commands(_)));
+        assert!(app.finder_open());
     }
 
     #[test]
@@ -645,7 +651,7 @@ mod tests {
         press(&mut app, [Key::Enter, key.clone()]);
         let mut app = fixture.app();
         press(&mut app, [key]);
-        assert!(matches!(app.modal, Modal::Commands(_)));
+        assert!(app.finder_open());
     }
 
     #[test]
@@ -653,10 +659,10 @@ mod tests {
         let fixture = Fixture::new("settings", "{}");
         let mut app = fixture.app();
         press(&mut app, [Key::Ctrl('p')]);
-        press(&mut app, "Open settings".chars().map(Key::Char));
-        press(&mut app, [Key::Enter]);
+        press(&mut app, "settings".chars().map(Key::Char));
+        press(&mut app, [Key::Enter, Key::Char('/')]);
         press(&mut app, "shortcut".chars().map(Key::Char));
-        press(&mut app, [Key::Enter]);
+        press(&mut app, [Key::Enter, Key::End, Key::Enter]);
         assert!(matches!(app.modal, Modal::Shortcuts(_)));
     }
 }

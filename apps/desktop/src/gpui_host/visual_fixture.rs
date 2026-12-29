@@ -1759,6 +1759,66 @@ pub(super) fn draw_scene(
     .map_err(|error| error.to_string())
 }
 
+fn expand_more(
+    window: gpui::WindowHandle<Root>,
+    cx: &mut gpui::AsyncApp,
+    body: &str,
+    trigger: &str,
+    details: &str,
+) -> Result<(), String> {
+    draw_scene(window.into(), cx)?;
+    let bounds = |id: &str| {
+        probe(id)
+            .filter(|[_, _, w, h]| *w > 0. && *h > 0.)
+            .ok_or_else(|| format!("Missing {id}"))
+    };
+    let [left, top, width, height] = bounds(body)?;
+    let [_, y, _, h] = bounds(trigger)?;
+    if y < top || y + h > top + height {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    position: gpui::point(px(left + 8.), px(top + height / 2.)),
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(
+                        px(0.),
+                        px(top + height / 4. - y),
+                    )),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .map_err(|error| error.to_string())?;
+        draw_scene(window.into(), cx)?;
+    }
+    let [x, y, w, h] = bounds(trigger)?;
+    if x < left || x + w > left + width || y < top || y + h > top + height {
+        return Err(format!("{trigger} is outside {body} after scrolling"));
+    }
+    cx.update_window(window.into(), |_, window, cx| {
+        click_at(window, cx, x + w / 2., y + h / 2.);
+    })
+    .map_err(|error| error.to_string())?;
+    draw_scene(window.into(), cx)?;
+    bounds(details).map(|_| ())
+}
+
+fn open_diagnostics(
+    window: gpui::WindowHandle<Root>,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(), String> {
+    if probe("toggle-latency-log").is_some() || probe("toggle-monitoring").is_some() {
+        return Err("Application diagnostics appeared before opening More".into());
+    }
+    expand_more(
+        window,
+        cx,
+        "settings-body",
+        "settings-app-diagnostics-more",
+        "toggle-latency-log",
+    )
+}
+
 /// Writes `frame-NNN.png` for each of `frames` advancing animation clock values spaced `frame_ms`
 /// apart (the pulse clock is driven directly, never by wall time) before the normal capture.
 pub fn capture_frames(
@@ -2020,6 +2080,23 @@ pub fn capture_frames(
             cx.background_executor()
                 .timer(Duration::from_millis(750))
                 .await;
+            if scene == Scene::SettingsDiagnostics
+                && let Err(error) = open_diagnostics(window, cx)
+            {
+                *result.borrow_mut() = Err(error);
+                cx.update(|cx| cx.quit());
+                return;
+            }
+            if scene == Scene::AtelierModel {
+                MIRROR_COMPOSER.set(false);
+                let checked = focus::setup_continuity(cx, &output).await;
+                MIRROR_COMPOSER.set(true);
+                if let Err(error) = checked {
+                    *result.borrow_mut() = Err(error);
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+            }
             if scene == Scene::MeetingJourney
                 && let Err(error) = meeting_journey::run(cx, window, source, &output).await
             {

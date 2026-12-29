@@ -23,10 +23,9 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-28T01:43:44+07:00'
+  at: '2026-12-29T07:46:15+07:00'
 verified: []
 ---
-
 
 ## Durable Admission
 
@@ -44,7 +43,7 @@ With less than 256 MiB free on the Store's volume, admission is refused with `In
 
 `Execution::wake` hands a YCoding Session to the run coordinator, which keeps one drain entry per Session ID and pins that Session deterministically onto one `compio` core in `CorePool` by FNV-1a Session-ID hash (`apps/core/src/exec.rs`), so that a second wake for a running Session sets a pending-wake flag while different Sessions drain concurrently across cores.[^arch-doc] YCoding Session execution ownership is process-local, and every runtime that opens a store file takes its lock file so a second runtime cannot open the same store.[^arch-doc]
 
-Deleting a Session does not require a live worktree. A deletion command ID identifies the committed root deletion event for retries. Cancellation is signalled before the receipt, but retiring the runner can finish later.[^spec-v2] Committing the deletion also retires that Session's saved interactive scenarios and records a tombstone, so a later event for that Session is rejected rather than recreating it.[^runtime-doc] Web keeps the latest pending settings in separate wire-compatible groups while a request is in flight.[^runtime-doc]
+The terminal hides the selected Session and its known descendants from navigation and Project lists once deletion is confirmed. A refusal restores the row. Deleting a Session does not require a live worktree. A deletion command ID identifies the committed root deletion event for retries. Cancellation is signalled before the receipt, but retiring the runner can finish later.[^spec-v2] Committing the deletion also retires that Session's saved interactive scenarios and records a tombstone, so a later event for that Session is rejected rather than recreating it.[^runtime-doc] Web keeps the latest pending settings in separate wire-compatible groups while a request is in flight.[^runtime-doc]
 
 ## Saved Scenarios
 
@@ -62,7 +61,7 @@ One YCoding Step is one logical model call with one provider stream call per phy
 
 `session.switchModel` records the requested model and validates availability before activation. Activation waits for the current logical Step, including fallbacks and tool settlement, without interrupting the request or waking an idle Session. Pending decisions can settle on the same connection during a switch or its capacity check without reordering ordinary Session writes. The next Step reads the saved model after selection and context-fit checks settle.[^runtime-doc][^spec-v2]
 
-Every YCoding run ends with visible text after its last tool result, in root and child Sessions, including runs woken by handbacks, progress, TeamView updates or completions while other work is still running. Reasoning, whitespace, commentary and text before a tool call or provider tool result do not count.[^runtime-doc] A runtime notice such as a finished shell job is admitted first and follows the same wake gates when still pending and un-reverted: it wakes a root Session or a `running` task, and reactivates a `completed` or `supervising` task when no open review blocks resume; a waiting, held, terminal, reverted or review-blocked task is not resumed, and an admit-only notice wakes nothing.[^runtime-doc][^spec-v2]
+Every YCoding run ends with visible text after its last tool result, in root and child Sessions, including runs woken by handbacks, progress, TeamView updates or completions while other work is still running. Reasoning, whitespace, commentary and text before a tool call or provider tool result do not count. Unless the request asks for literal punctuation, dots or an ellipsis alone trigger one tool-free correction. Another placeholder fails the Step.[^runtime-doc] A runtime notice such as a finished shell job is admitted first and follows the same wake gates when still pending and un-reverted: it wakes a root Session or a `running` task, and reactivates a `completed` or `supervising` task when no open review blocks resume; a waiting, held, terminal, reverted or review-blocked task is not resumed, and an admit-only notice wakes nothing.[^runtime-doc][^spec-v2]
 
 A silent response, a truncated response, a Responses answer left open with `end_turn: false`, a tool call rejected at the Step limit, a tool finish without a call, repeated malformed tool-call JSON (`tool.input-json`), or a safely recoverable malformed response can start up to three recovery Steps (four attempts total) for the same promoted input, waiting 1 s, 2 s, and 4 s. The first two keep tools with a volatile problem-specific instruction; the third is text-only and asks for an answer based on the available evidence without repeating tool calls. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool. If recovery ends with `provider.invalid-output` while an active Goal waits on a child or shell, the failure remains visible and the Goal waits without another steer or a change to its counters.[^runtime-doc][^spec-v2]
 
@@ -108,7 +107,7 @@ Unmerged branches, working-tree changes, plans and backlog files are not current
 
 When a commit becomes visible before skill cache invalidation, YCoding reads committed skill status without caching the result.[^runtime-doc]
 
-Focus shows the delivery mark below the user bubble. Web and Desktop show recorded steps inline and let users toggle Project context in place. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
+The terminal keeps its composer in place and reserves one row for live activity. Escape closes Find and returns the caret to the composer without moving the transcript or clearing the highlighted match. Focus shows the delivery mark below the user bubble. Web and Desktop show recorded steps inline and let users toggle Project context in place. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
 
 YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] It changes what the model reads and deletes no message: requests start at the summary, while the transcript, search, copy and export keep every original on both sides of its boundary, and no client shows a compaction row.[^runtime-doc][^spec-v2] Messages that a version up to 0.4.6 removed stay removed, and the context page says that earlier ones are gone.[^runtime-doc][^spec-v2]
 

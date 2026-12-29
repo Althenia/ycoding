@@ -50,6 +50,7 @@ pub(crate) struct Editor {
     history: Option<EditHistory>,
     selection: Option<DraftSelection>,
     selection_column: Option<(usize, usize)>,
+    pointer_window: Option<(usize, usize)>,
 }
 
 impl Clone for Editor {
@@ -62,6 +63,7 @@ impl Clone for Editor {
             history: self.history.as_ref().map(|_| EditHistory::default()),
             selection: None,
             selection_column: None,
+            pointer_window: self.pointer_window,
         }
     }
 }
@@ -92,6 +94,7 @@ enum DraftSelection {
 }
 
 pub(crate) struct PointerSelection {
+    window: (usize, usize),
     text: String,
     rows: Vec<VisualRow>,
     anchor: Range<usize>,
@@ -345,6 +348,7 @@ impl Editor {
     }
 
     fn shift_pasted_spans(&mut self, start: usize, end: usize, inserted: usize, pasted: bool) {
+        self.pointer_window = None;
         let removed = end.saturating_sub(start);
         let mut next = Vec::with_capacity(self.pasted_spans.len() + usize::from(pasted));
         for span in self.pasted_spans.drain(..) {
@@ -418,6 +422,16 @@ impl Editor {
             <= 65_536
     }
 
+    fn first_row(&self, cursor: usize, width: usize, height: usize) -> usize {
+        if let Some((columns, first)) = self.pointer_window
+            && columns == width
+            && (first..first + height).contains(&cursor)
+        {
+            return first;
+        }
+        cursor.saturating_sub(height.saturating_sub(1))
+    }
+
     pub fn selected_columns(
         &self,
         row: usize,
@@ -428,7 +442,7 @@ impl Editor {
         let text = self.buffer.visible();
         let rows = visual_rows(&text, width.max(1));
         let caret_row = visual_row_at(&rows, self.buffer.visible_cursor());
-        let row = rows.get(caret_row.saturating_sub(height.saturating_sub(1)) + row)?;
+        let row = rows.get(self.first_row(caret_row, width, height) + row)?;
         let start = row.column(&text, selection.start);
         let end = row.column(&text, selection.end);
         (start < end).then_some(start..end)
@@ -443,7 +457,7 @@ impl Editor {
         let text = self.buffer.visible();
         let rows = visual_rows(&text, width.max(1));
         let caret_row = visual_row_at(&rows, self.buffer.visible_cursor());
-        let Some(row) = rows.get(caret_row.saturating_sub(height.saturating_sub(1)) + row) else {
+        let Some(row) = rows.get(self.first_row(caret_row, width, height) + row) else {
             return Vec::new();
         };
         self.buffer
@@ -470,7 +484,7 @@ impl Editor {
         let text = self.buffer.visible();
         let rows = visual_rows(&text, width.max(1));
         let caret_row = visual_row_at(&rows, self.buffer.visible_cursor());
-        let Some(row) = rows.get(caret_row.saturating_sub(height.saturating_sub(1)) + row) else {
+        let Some(row) = rows.get(self.first_row(caret_row, width, height) + row) else {
             return Vec::new();
         };
         let mut ranges = crate::completion::skill_ranges(&text, skills);
@@ -494,6 +508,10 @@ impl Editor {
                 ))
             })
             .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buffer.area.lines().len() == 1 && self.buffer.area.lines()[0].is_empty()
     }
 
     pub fn text(&self) -> String {
@@ -844,7 +862,7 @@ impl Editor {
         let text = self.buffer.visible();
         let rows = visual_rows(&text, width.max(1));
         let absolute = visual_row_at(&rows, self.buffer.visible_cursor());
-        let target = absolute.saturating_sub(height.saturating_sub(1)) + row;
+        let target = self.first_row(absolute, width, height) + row;
         if let Some(row) = rows.get(target) {
             let at = row.offset(&text, col);
             let snapped = self
@@ -872,11 +890,15 @@ impl Editor {
     ) -> Option<PointerSelection> {
         let text = self.buffer.visible();
         let rows = visual_rows(&text, width);
-        let first = visual_row_at(&rows, self.buffer.visible_cursor())
-            .saturating_sub(height.saturating_sub(1));
+        let first = self.first_row(
+            visual_row_at(&rows, self.buffer.visible_cursor()),
+            width,
+            height,
+        );
         let rows = &rows[first..];
         let anchor = self.pointer_cell(&text, *rows.get(row)?, col);
         Some(PointerSelection {
+            window: (width, first),
             text,
             rows: rows.iter().take(height).copied().collect(),
             anchor,
@@ -900,6 +922,7 @@ impl Editor {
         let range = pointer.anchor.start.min(target.start)..pointer.anchor.end.max(target.end);
         self.selection_column = None;
         if released {
+            self.pointer_window = Some(pointer.window);
             self.buffer.place(if target.start < pointer.anchor.start {
                 range.start
             } else {
@@ -1122,7 +1145,7 @@ impl Editor {
         let rows = visual_rows(&display, width.max(1));
         let row = visual_row_at(&rows, cursor);
         let column = rows[row].column(&display, cursor);
-        let first = row.saturating_sub(height.saturating_sub(1));
+        let first = self.first_row(row, width, height);
         (
             rows[first..]
                 .iter()

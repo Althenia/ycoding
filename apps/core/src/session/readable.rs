@@ -15,18 +15,8 @@ pub trait Reader {
     /// A new paragraph begins, and whether a search may stop in it.
     fn paragraph(&mut self, _searchable: bool) {}
 
-    /// Leaves a part of a reply out, so positions are counted without it.
-    fn skips(&self, _part: &AssistantContent) -> bool {
+    fn for_model(&self) -> bool {
         false
-    }
-}
-
-/// What a model may read again of its own replies: neither its reasoning nor earlier look-ups.
-fn kept_from_model(part: &AssistantContent) -> bool {
-    match part {
-        AssistantContent::Text(_) => false,
-        AssistantContent::Reasoning(_) => true,
-        AssistantContent::Tool(tool) => tool.name.as_str() == Some("session_control"),
     }
 }
 
@@ -95,8 +85,8 @@ impl Reader for Part {
         self.text.push_str(&piece[low..high]);
     }
 
-    fn skips(&self, part: &AssistantContent) -> bool {
-        self.for_model && kept_from_model(part)
+    fn for_model(&self) -> bool {
+        self.for_model
     }
 }
 
@@ -298,14 +288,16 @@ pub fn read(info: &Info, out: &mut impl Reader) {
         }
         Info::Assistant(message) => {
             for part in &message.content {
-                if walk.out.skips(part) {
-                    continue;
-                }
                 match part {
                     AssistantContent::Text(part) => walk.text(&part.text, true),
-                    AssistantContent::Reasoning(part) => walk.text(&part.text, false),
-                    AssistantContent::Tool(tool) if shown(tool) => walk.tool(tool),
-                    AssistantContent::Tool(_) => {}
+                    AssistantContent::Tool(tool)
+                        if shown(tool)
+                            && !(walk.out.for_model()
+                                && tool.name.as_str() == Some("session_control")) =>
+                    {
+                        walk.tool(tool);
+                    }
+                    AssistantContent::Reasoning(_) | AssistantContent::Tool(_) => {}
                 }
             }
         }
@@ -420,8 +412,8 @@ impl Reader for Search<'_> {
         self.starts.clear();
     }
 
-    fn skips(&self, part: &AssistantContent) -> bool {
-        self.needle.for_model && kept_from_model(part)
+    fn for_model(&self) -> bool {
+        self.needle.for_model
     }
 }
 
@@ -491,9 +483,10 @@ mod tests {
         );
         let mut text = Whole(String::new());
         read(&message, &mut text);
+        assert_eq!(text.0, "query {}\n\n{\"rows\":[\"shown\"]}\n\nend");
         assert_eq!(
-            text.0,
-            "secret one\n\nquery {}\n\n{\"rows\":[\"shown\"]}\n\nend"
+            Needle::new("query").unwrap().find(&message, 0),
+            Some((0, 5))
         );
         assert_eq!(hit(&message, "SHOWN", 0).unwrap(), "shown");
         assert_eq!(hit(&message, "secret", 0), None);

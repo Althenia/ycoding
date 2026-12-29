@@ -62,7 +62,7 @@ Install JavaScript dependencies with `bun install` in each new worktree before r
 | Operation handlers, listeners, startup, the remote connector | `apps/runtime` | [Architecture: executables](./docs/architecture.md#executables) |
 | Memory, Recall, Harness² | `apps/core/src/resources/memory`, `apps/core/src/resources/recall`, `apps/core/src/session/recall.rs`, `apps/core/src/harness` | [Memory](./docs/memory.md), [Cue & Recall](./docs/cue-retrieval.md), [Harness](./docs/harness.md) |
 | Runtime discovery, the client connection, event streams | `apps/client`, `apps/moq` | [MoQ transport](./specs/moq-transport.md) |
-| The terminal interface | `apps/tui` | [`apps/tui/DESIGN.md`](./apps/tui/DESIGN.md) |
+| The terminal interface and screen finder | `apps/tui` | [`apps/tui/AGENTS.md`](./apps/tui/AGENTS.md), [`apps/tui/DESIGN.md`](./apps/tui/DESIGN.md) |
 | The macOS app | `apps/desktop` | [`apps/desktop/DESIGN.md`](./apps/desktop/DESIGN.md) |
 | The browser workspace and public site | `apps/web`, `apps/shared` | [`apps/web/AGENTS.md`](./apps/web/AGENTS.md), [`apps/web/DESIGN.md`](./apps/web/DESIGN.md) |
 | The relay | `infra/cloudflare` | [Remote deployment](./docs/remote-deployment.md) |

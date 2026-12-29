@@ -24,11 +24,28 @@ pub(crate) struct State {
     pub toast: Option<Toast>,
     pub fork: Option<crate::fork::Picker>,
     pub carry: Option<(String, Option<String>)>,
-    pub undo_paging: bool,
+    history_read: Option<HistoryRead>,
+    fork_title: Option<ForkTitle>,
     landing_goal: Option<String>,
     submitted_goal: Option<SubmittedGoal>,
     goal_after: Option<(Option<String>, String)>,
     pub models: Option<crate::cycle::Preference>,
+}
+
+struct HistoryRead {
+    command: Command,
+    session: Option<String>,
+    epoch: String,
+    staged: Option<String>,
+}
+
+struct ForkTitle {
+    child: String,
+    source: String,
+    boundary: Option<String>,
+    automatic: String,
+    title: String,
+    epoch: String,
 }
 
 struct SubmittedGoal {
@@ -47,6 +64,7 @@ pub(crate) enum Form {
 pub(crate) struct Prompt {
     pub form: Form,
     pub input: Editor,
+    failure: Option<String>,
     leader: Option<Instant>,
 }
 
@@ -76,6 +94,7 @@ pub(crate) enum Op {
     GoalCommand(Value, &'static str, String),
     Defer(bool),
     Fork(Option<String>, Option<String>),
+    NamedFork(Option<String>, Option<String>, String),
 }
 
 pub(crate) enum Next {
@@ -85,6 +104,7 @@ pub(crate) enum Next {
     Older,
     Create,
     Review(crate::undo::Op),
+    Clip(crate::history::Clip),
 }
 
 impl Variant {
@@ -174,12 +194,13 @@ pub(crate) fn open(app: &mut App, form: Form, value: &str) {
     app.actions.prompt = Some(Prompt {
         form,
         input,
+        failure: None,
         leader: None,
     });
 }
 
 pub(crate) fn reverted(app: &App) -> bool {
-    wire::field(&app.transcript.info["revert"], "messageID").is_some()
+    app.transcript.staged_message().is_some()
 }
 
 fn goal_active(autonomy: &Value) -> bool {
@@ -274,29 +295,28 @@ pub(crate) fn mode_label(view: &Value) -> String {
 }
 
 fn previous_user(app: &App) -> Option<(String, String)> {
-    let boundary = wire::field(&app.transcript.info["revert"], "messageID");
-    app.transcript.newest().iter().rev().find_map(|message| {
-        let id = wire::field(message, "id")?;
-        let text = message["text"].as_str()?;
-        (wire::field(message, "type") == Some("user")
-            && !text.trim().is_empty()
-            && boundary.is_none_or(|boundary| id < boundary))
-        .then(|| (id.to_owned(), text.to_owned()))
-    })
+    app.transcript
+        .before_staged()
+        .iter()
+        .rev()
+        .find_map(|message| {
+            let (id, text) = crate::undo::prompt(app, message)?;
+            (!text.trim().is_empty()).then(|| (id.to_owned(), text.to_owned()))
+        })
+}
+
+pub(crate) fn request_history(app: &mut App, command: Command) {
+    app.transcript.return_to_latest();
+    app.actions.history_read = Some(HistoryRead {
+        command,
+        session: app.id.clone(),
+        epoch: app.backend_epoch().to_owned(),
+        staged: app.transcript.staged_message().map(str::to_owned),
+    });
 }
 
 pub(crate) fn run(app: &mut App, command: Command) -> Next {
     match command {
-        Command::Share => {
-            toast(
-                app,
-                Variant::Error,
-                None,
-                "Sharing is not implemented for sessions yet",
-                5000,
-            );
-            Next::None
-        }
         Command::Rename => {
             let title = wire::field(&app.transcript.info, "title")
                 .unwrap_or_default()
@@ -367,8 +387,7 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
         Command::Undo => match previous_user(app) {
             Some((id, text)) => crate::undo::open(app, id, text),
             None if app.transcript.older_than_newest() => {
-                app.transcript.return_to_latest();
-                app.actions.undo_paging = true;
+                request_history(app, command);
                 Next::Older
             }
             None => {
@@ -377,7 +396,8 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
             }
         },
         Command::Redo => Next::Act(Op::Redo(
-            wire::field(&app.transcript.info["revert"], "messageID")
+            app.transcript
+                .staged_message()
                 .unwrap_or_default()
                 .to_owned(),
         )),
@@ -411,10 +431,42 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
 }
 
 pub(crate) fn paged(app: &mut App, loaded: bool) -> Next {
-    if !std::mem::take(&mut app.actions.undo_paging) || !loaded {
+    let Some(request) = app.actions.history_read.take() else {
+        return Next::None;
+    };
+    if !loaded
+        || request.session != app.id
+        || request.epoch != app.backend_epoch()
+        || request.staged.as_deref() != app.transcript.staged_message()
+        || !matches!(app.modal, crate::session::Modal::None)
+    {
         return Next::None;
     }
-    run(app, Command::Undo)
+    if request.command == Command::CopyLast {
+        return match crate::browse::run(app, request.command) {
+            crate::browse::Next::Clip(clip) => Next::Clip(clip),
+            crate::browse::Next::Older => Next::Older,
+            _ => Next::None,
+        };
+    }
+    run(app, request.command)
+}
+
+pub(crate) fn start_landing_goal(app: &mut App, objective: String) -> Next {
+    if app.id.is_some() || app.has_local_submissions() {
+        toast(
+            app,
+            Variant::Warning,
+            None,
+            "Finish the current submission before setting a goal",
+            3000,
+        );
+        return Next::None;
+    }
+    let draft = std::mem::take(&mut app.draft);
+    let next = landing_goal(app, Some(objective));
+    app.draft = draft;
+    next
 }
 
 fn landing_goal(app: &mut App, candidate: Option<String>) -> Next {
@@ -477,6 +529,28 @@ pub(crate) fn created(app: &mut App, id: &str) {
 }
 
 pub(crate) fn due(app: &mut App) -> Option<Op> {
+    if let Some(rename) = app.actions.fork_title.take() {
+        let info = &app.transcript.info;
+        if app.id.as_ref() == Some(&rename.child)
+            && app.backend_epoch() == rename.epoch
+            && !crate::switcher::suppressed(app, &rename.child)
+            && wire::field(info, "id") == Some(rename.child.as_str())
+            && wire::field(&info["fork"], "sessionID") == Some(rename.source.as_str())
+            && wire::field(&info["fork"], "messageID") == rename.boundary.as_deref()
+            && wire::field(info, "title") == Some(rename.automatic.as_str())
+            && !info["time"]["archived"].is_number()
+            && !crate::switcher::is_removed(info)
+        {
+            return Some(Op::Rename(rename.title));
+        }
+        toast(
+            app,
+            Variant::Warning,
+            None,
+            "Fork created. Its record changed before the title could be applied.",
+            6000,
+        );
+    }
     let (Some(owner), _) = app.actions.goal_after.as_ref()? else {
         return None;
     };
@@ -600,7 +674,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         _ if prefixed => {}
         Key::Enter | Key::Newline | Key::Tab | Key::Wheel { .. } | Key::Click { .. } => {}
-        key => prompt.input.edit(key),
+        key => {
+            prompt.input.edit(key);
+            prompt.failure = None;
+        }
     }
     Next::None
 }
@@ -753,7 +830,7 @@ pub(crate) fn request(id: &str, op: &Op, version: GoalVersion) -> Call {
             ("session.autonomy.set", Some(payload))
         }
         Op::Defer(defer) => ("session.autonomy.set", Some(json!({"defer":defer}))),
-        Op::Fork(message, _) => {
+        Op::Fork(message, _) | Op::NamedFork(message, _, _) => {
             let payload = message
                 .as_ref()
                 .map_or_else(|| json!({}), |message| json!({"messageID":message}));
@@ -790,6 +867,7 @@ fn report_revert(app: &mut App, undone: bool, revert: &Value) {
 
 pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, String>) -> bool {
     let current = app.id.as_deref() == Some(id);
+    app.detail_action_settled(id, &op, &result);
     if result.is_err()
         && let Some(pending) = &app.actions.submitted_goal
         && pending.owner == id
@@ -804,19 +882,26 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
                 app.actions.prompt = None;
             }
         }
-        (Op::Rename(_), Err(error)) => {
-            toast(
-                app,
-                Variant::Error,
-                None,
-                format!("Failed to rename session: {error}"),
-                5000,
-            );
+        (Op::Rename(title), Err(error)) => {
+            let message = format!("Failed to rename session: {error}");
+            if current
+                && let Some(prompt) = &mut app.actions.prompt
+                && prompt.form == Form::Rename
+                && prompt.input.text().trim() == title
+            {
+                prompt.failure = Some(message);
+            } else {
+                toast(app, Variant::Error, None, message, 5000);
+            }
         }
         (Op::Undo(_, text, _), Ok(result)) => {
             if current {
-                app.draft.clear();
-                app.draft.insert(&text);
+                if app.draft.text().is_empty()
+                    && !app.draft.has_attachments()
+                    && app.draft.references().is_empty()
+                {
+                    app.draft.insert(&text);
+                }
                 report_revert(app, true, &result["data"]);
             }
         }
@@ -903,6 +988,35 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
             };
             toast(app, Variant::Success, None, message, 3000);
         }
+        (Op::NamedFork(boundary, text, title), Ok(result)) => {
+            let info = &result["data"];
+            if current
+                && let Some(child) =
+                    wire::field(info, "id").filter(|child| *child != id && !child.is_empty())
+                && wire::field(&info["fork"], "sessionID") == Some(id)
+                && wire::field(&info["fork"], "messageID") == boundary.as_deref()
+                && let Some(automatic) = wire::field(info, "title")
+            {
+                app.actions.carry = Some((child.to_owned(), text));
+                app.actions.fork_title = Some(ForkTitle {
+                    child: child.to_owned(),
+                    source: id.to_owned(),
+                    boundary,
+                    automatic: automatic.to_owned(),
+                    title,
+                    epoch: app.backend_epoch().to_owned(),
+                });
+                toast(app, Variant::Success, None, "Forked session", 4000);
+            } else {
+                toast(
+                    app,
+                    Variant::Warning,
+                    None,
+                    "Fork identity not confirmed. Check the Session library before trying again.",
+                    6000,
+                );
+            }
+        }
         (Op::Fork(_, text), Ok(result)) => {
             app.actions.fork = None;
             match wire::field(&result["data"], "id") {
@@ -919,7 +1033,7 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
                 ),
             }
         }
-        (Op::Fork(..), Err(error)) => {
+        (Op::Fork(..) | Op::NamedFork(..), Err(error)) => {
             app.actions.fork = None;
             toast(app, Variant::Error, None, error, 5000);
         }
@@ -970,7 +1084,16 @@ fn prompt_panel(prompt: &Prompt, submit: String, size: (usize, usize)) -> Panel 
         blank(),
         blank(),
         dialog::row(panel, vec![input]),
-        blank(),
+        prompt.failure.as_deref().map_or_else(blank, |error| {
+            dialog::row(
+                panel,
+                vec![(
+                    6,
+                    terminal::trim_cells(&terminal::safe(error), room),
+                    style(crate::chrome::ERROR, PANEL, false),
+                )],
+            )
+        }),
         blank(),
         dialog::row(
             panel,
@@ -1178,10 +1301,7 @@ mod tests {
     }
 
     fn render(app: &App, size: (usize, usize)) -> String {
-        let mut frame = view::session_frame(app, size, "local", None, 0);
-        overlay(app, &mut frame, size);
-        crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
-        encode(&frame, (0, 0, size.0, size.1))
+        encode(&view::frame(app, size), (0, 0, size.0, size.1))
     }
 
     fn check(name: &str, app: &App, size: (usize, usize)) -> Option<String> {
@@ -1194,6 +1314,9 @@ mod tests {
     }
 
     fn typed(app: &mut App, text: &str, size: (usize, usize)) -> Option<Op> {
+        if text.starts_with('/') && !app.sheets.composing {
+            assert_eq!(app.press(Key::Char('i'), size), None);
+        }
         for ch in text.chars() {
             app.press(Key::Char(ch), size);
         }
@@ -1407,6 +1530,16 @@ mod tests {
         let size = (110, 50);
         let mut app = self::app(manual(false));
         assert_eq!(typed(&mut app, "/share", size), None);
+        let shown = render(&app, size);
+        for item in [
+            "Share session",
+            "Visibility",
+            "Private (local)",
+            "Include artifacts",
+            "Create preview",
+        ] {
+            assert!(shown.contains(item), "{shown}");
+        }
         failures.extend(check("share", &app, size));
         let mut app = self::app(manual(false));
         let op = typed(&mut app, "/defer", size);
@@ -1844,7 +1977,7 @@ mod tests {
         let lines = render.lines().collect::<Vec<_>>();
         lines
             .windows(2)
-            .find(|pair| pair[1].contains("4d8eff/272a32"))
+            .find(|pair| pair[1].contains("73e3bd/2a2b38"))
             .map(|pair| {
                 pair[0]
                     .trim_start_matches(['|', ' ', '▌'])
@@ -1959,15 +2092,21 @@ mod tests {
         app.transcript.before = Some("cursor".into());
         app.press(Key::Ctrl('x'), size);
         assert_eq!(app.press(Key::Char('u'), size), None);
-        assert!(app.actions.undo_paging);
+        assert_eq!(
+            app.actions.history_read.as_ref().map(|read| read.command),
+            Some(Command::Undo)
+        );
         assert!(app.actions.toast.is_none());
         assert!(matches!(paged(&mut app, true), Next::Older));
-        assert!(app.actions.undo_paging);
+        assert_eq!(
+            app.actions.history_read.as_ref().map(|read| read.command),
+            Some(Command::Undo)
+        );
         app.transcript.messages = vec![json!({"id": "msg_0", "type": "user", "text": "older"})];
         assert!(matches!(paged(&mut app, true), Next::Review(_)));
         assert!(matches!(app.modal, crate::session::Modal::Undo(_)));
         app.modal = crate::session::Modal::None;
-        assert!(!app.actions.undo_paging);
+        assert!(app.actions.history_read.is_none());
         assert!(matches!(paged(&mut app, true), Next::None));
         app.transcript.messages.clear();
         app.transcript.before = None;
@@ -1992,6 +2131,7 @@ mod tests {
         app.id = None;
         app.online = true;
         app.fresh = true;
+        assert_eq!(app.press(Key::Char('i'), size), None);
         for ch in "/goal ship the rail".chars() {
             app.press(Key::Char(ch), size);
         }

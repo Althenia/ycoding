@@ -3,7 +3,7 @@ use crate::style::{Color, ContentStyle};
 use crate::{
     chrome,
     decision::Choice,
-    dialog::{self, CompactPanel, INFO, PANEL, Panel, SUBDUED, TEXT, style},
+    dialog::{self, CompactPanel, PANEL, Panel, SUBDUED, TEXT, style},
     dock,
     session::{App, DecisionDraft, DecisionState},
     terminal::{self, Editor, Line},
@@ -35,6 +35,9 @@ fn buttons(
     width: usize,
 ) -> Vec<Vec<Button>> {
     let mut rows = Vec::<Vec<Button>>::new();
+    if width == 0 {
+        return rows;
+    }
     let mut end = 0;
     for (index, action) in actions.iter().enumerate() {
         let label = match keys.get(index).cloned().flatten() {
@@ -46,28 +49,24 @@ fn buttons(
         } else if matches!(*action, "Deny" | "Reject question" | "Stop") {
             style(chrome::ERROR, PANEL, true)
         } else {
-            style(INFO, PANEL, true)
+            style(chrome::ACTIVE, PANEL, true)
         };
-        let lines = wrap(&label, width.max(1));
-        let inner = lines
-            .iter()
-            .map(|line| terminal::cell_width(line))
-            .max()
-            .unwrap_or(0);
-        let packed = lines.len() == 1 && end > 0 && end + ACTION_GAP + inner <= width;
-        for line in &lines {
+        let lines = wrap(&label, width);
+        let single = lines.len() == 1;
+        for line in lines {
+            let inner = terminal::cell_width(&line);
+            let packed = single && end > 0 && end + ACTION_GAP + inner <= width;
             let start = if packed { end + ACTION_GAP } else { 0 };
             if !packed {
                 rows.push(Vec::new());
             }
-            let pad = " ".repeat(inner - terminal::cell_width(line));
             rows.last_mut().unwrap().push(Button {
                 columns: start..start + inner,
                 index,
-                text: format!(" {line}{pad} "),
+                text: line,
                 ink,
             });
-            end = if lines.len() == 1 { start + inner } else { 0 };
+            end = if single { start + inner } else { 0 };
         }
     }
     rows
@@ -257,6 +256,10 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    pub fn shows_action(&self, index: usize) -> bool {
+        self.buttons.iter().any(|(_, _, action)| *action == index)
+    }
+
     pub fn action_at(&self, row: usize, col: usize) -> Option<usize> {
         let panel = &self.dialog.panel;
         let row = row.checked_sub(panel.y)?;
@@ -390,7 +393,7 @@ fn options(choices: &[Choice], focused: Option<usize>, width: usize) -> (Vec<Hit
             let mut cells = Vec::new();
             if line == 0 {
                 if here {
-                    cells.push((0, "▌".to_owned(), style(INFO, PANEL, false)));
+                    cells.push((0, "▌".to_owned(), style(chrome::ACTIVE, PANEL, false)));
                 }
                 cells.push((
                     2,
@@ -795,21 +798,17 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             .min(first_row);
         let shown_buttons = if read_only.is_some() { 0 } else { shown };
         for buttons in button_rows.into_iter().skip(skip).take(shown_buttons) {
-            let at = |column: usize| (left + column).saturating_sub(1);
             for button in &buttons {
                 targets.push((
                     lines.len(),
-                    at(button.columns.start)..at(button.columns.end) + 2,
+                    left + button.columns.start..left + button.columns.end,
                     button.index,
                 ));
             }
-            lines.push(dialog::row(
-                width,
-                buttons
-                    .into_iter()
-                    .map(|button| (at(button.columns.start), button.text, button.ink))
-                    .collect(),
-            ));
+            lines.push(row(buttons
+                .into_iter()
+                .map(|button| (button.columns.start, button.text, button.ink))
+                .collect()));
         }
         lines.resize_with(lines.len() + gap_hint, blank);
         if let Some((rows, ink)) = &feedback {

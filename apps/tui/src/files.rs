@@ -114,10 +114,10 @@ enum Place {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FileRef {
-    session: String,
-    path: String,
+    pub(crate) session: String,
+    pub(crate) path: String,
     pub name: String,
-    digest: Option<String>,
+    pub(crate) digest: Option<String>,
 }
 
 impl FileRef {
@@ -419,18 +419,21 @@ fn parts(messages: &[Value]) -> impl Iterator<Item = (&Value, &Value)> {
 }
 
 pub(crate) fn documents(app: &App) -> Vec<FileRef> {
-    let session = session_id(app);
-    let mut entries = crate::attachment::list(&app.transcript.messages)
+    linked(&session_id(app), &app.transcript.messages)
+}
+
+pub(crate) fn linked(session: &str, messages: &[Value]) -> Vec<FileRef> {
+    let mut entries = crate::attachment::list(messages)
         .into_iter()
         .map(|(name, digest)| FileRef {
-            session: session.clone(),
+            session: session.to_owned(),
             path: name.clone(),
             name,
             digest: Some(digest),
         })
         .collect::<Vec<_>>();
     let mut paths = std::collections::BTreeSet::new();
-    for (_, part) in parts(&app.transcript.messages) {
+    for (_, part) in parts(messages) {
         if !matches!(
             part["name"].as_str(),
             Some("write" | "edit" | "patch" | "apply_patch")
@@ -447,7 +450,7 @@ pub(crate) fn documents(app: &App) -> Vec<FileRef> {
             continue;
         };
         entries.push(FileRef {
-            session: session.clone(),
+            session: session.to_owned(),
             name: base_name(path),
             path: path.to_owned(),
             digest: None,
@@ -501,6 +504,21 @@ fn result_entries(app: &App) -> Vec<Entry> {
 }
 
 impl State {
+    pub(crate) fn destination(&self) -> &'static str {
+        match &self.viewer {
+            Some(viewer) if matches!(viewer.body, Body::Image(_)) => "image",
+            Some(_) => "artifact",
+            None if self
+                .stack
+                .last()
+                .is_some_and(|level| level.place == Place::Artifacts) =>
+            {
+                "artifacts"
+            }
+            None => "files",
+        }
+    }
+
     fn level(&mut self) -> &mut Level {
         self.stack.last_mut().expect("the root level stays")
     }
@@ -563,7 +581,12 @@ impl State {
                 });
             }
             Pending::App { title, output } => {
-                self.show_app(title, output, format!("App view unavailable: {message}"));
+                self.show_app(
+                    title,
+                    output,
+                    format!("App view unavailable: {message}"),
+                    None,
+                );
             }
             Pending::Resolve { .. }
             | Pending::Attachment { .. }
@@ -572,8 +595,8 @@ impl State {
         }
     }
 
-    fn show_app(&mut self, title: String, output: String, status: String) {
-        let body = format!(
+    fn show_app(&mut self, title: String, output: String, status: String, data: Option<&Value>) {
+        let mut body = format!(
             "{status}\n\nTool output\n{}",
             if output.is_empty() {
                 "No text output"
@@ -581,6 +604,13 @@ impl State {
                 &output
             }
         );
+        if let Some(data) = data {
+            for (label, key) in [("Input", "input"), ("Result", "output")] {
+                if let Some(value) = data.get(key) {
+                    body.push_str(&format!("\n\n{label}\n{value}"));
+                }
+            }
+        }
         self.viewer = Some(Viewer {
             meta: Meta {
                 kind: "app result".into(),
@@ -1047,16 +1077,15 @@ impl State {
             }
             Pending::App { title, output } => {
                 let data = &value["data"];
-                let status = match text(data, "resourceUri") {
+                let uri = text(data, "resourceUri");
+                let status = match &uri {
                     Some(uri) => format!(
-                        "MCP app {uri}\nTool {}\nIts page is not run in the terminal.\n\nInput\n{}\n\nResult\n{}",
+                        "MCP app {uri}\nTool {}\nIts page is not run in the terminal.",
                         text(data, "tool").unwrap_or_else(|| "unknown".into()),
-                        serde_json::to_string_pretty(&data["input"]).unwrap_or_default(),
-                        serde_json::to_string_pretty(&data["output"]).unwrap_or_default(),
                     ),
                     None => "This tool result has no app view.".into(),
                 };
-                self.show_app(title, output, status);
+                self.show_app(title, output, status, uri.map(|_| data));
                 None
             }
             Pending::HostOpen => {
@@ -1396,7 +1425,7 @@ impl Meta {
     }
 }
 
-fn bytes_field(value: Domain) -> Option<Vec<u8>> {
+pub(crate) fn bytes_field(value: Domain) -> Option<Vec<u8>> {
     let Domain::Object(fields) = value else {
         return None;
     };
@@ -1469,7 +1498,25 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
     }
 }
 
+pub(crate) fn list_directory(path: &str) -> (u64, Op) {
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+    (
+        serial,
+        Op::Call {
+            serial,
+            operation: "fs.list",
+            session: None,
+            location: path.to_owned(),
+            request: json!({"query":{"location":{"directory":path}}}),
+        },
+    )
+}
+
 pub(crate) fn settle(app: &mut App, serial: u64, result: io::Result<Domain>) -> Option<Op> {
+    if matches!(app.modal, Modal::Tool(_)) {
+        app.settle_folder(serial, result);
+        return None;
+    }
     match std::mem::take(&mut app.modal) {
         Modal::Files(mut state) => {
             let op = match state.pending.take() {
@@ -1983,7 +2030,8 @@ mod tests {
     }
 
     fn open(app: &mut App) {
-        press(app, Key::Ctrl('p'));
+        press(app, Key::Ctrl('x'));
+        press(app, Key::Char('/'));
         for letter in "Files and artifacts".chars() {
             press(app, Key::Char(letter));
         }

@@ -48,6 +48,9 @@ fn rows(panel: &str, size: (usize, usize), range: std::ops::Range<usize>) -> Str
 }
 
 fn typed(app: &mut App, text: &str, size: (usize, usize)) {
+    if text.starts_with('/') && !app.sheets.composing {
+        assert!(matches!(app.edit(Key::Char('i'), size), Action::None));
+    }
     for c in text.chars() {
         app.edit(Key::Char(c), size);
     }
@@ -80,22 +83,22 @@ fn autocomplete_edges(app: impl Fn() -> App) {
             typed(&mut app, trigger, size);
             let frame = view::frame(&app, size);
             let grid = crate::testing::grid(&frame);
-            let (_, caret) = frame.cursor.unwrap();
+            let (col, caret) = frame.cursor.expect("typing focuses the visible editor");
             let card = grid.row(usize::from(caret));
-            let left = card.iter().position(|cell| cell.symbol() == "▌").unwrap();
-            let cap = if app.id.is_some()
-                && app.sheets.view == crate::sheet::View::Focus
-                && size.0 >= 148
-            {
-                1
-            } else {
-                2
-            };
-            let right = grid
-                .row(usize::from(caret) - cap)
+            let center = usize::from(col);
+            let sheet = crate::testing::rgb(crate::chrome::SHEET);
+            assert_eq!(card[center].bg, sheet, "{size:?} {trigger}");
+            let left = card[..center]
                 .iter()
-                .rposition(|cell| cell.symbol() == "▖")
-                .unwrap();
+                .rposition(|cell| cell.bg != sheet)
+                .map_or(0, |at| at + 1);
+            let right = center
+                + card[center..]
+                    .iter()
+                    .take_while(|cell| cell.bg == sheet)
+                    .count()
+                - 1;
+            assert_eq!(card[left].symbol(), "▌", "{size:?} {trigger}");
             let mut count = 0;
             for row in 0..usize::from(caret) {
                 let cells = grid.row(row);
@@ -116,12 +119,25 @@ fn landing_top_bar_and_footer_hints_frame_the_slash_popup() {
         let mut app = oracle_app(Selection::Home);
         typed(&mut app, "/", size);
         let frame = view::frame(&app, size);
-        let top = &frame.lines[crate::atelier::bar_rows(frame.lines.len()) - 2].text;
-        assert!(top.starts_with(" YCoding"), "{size:?}: {top}");
-        assert!(top.contains("palette-keyboard"), "{size:?}: {top}");
-        assert!(top.contains("ready"), "{size:?}: {top}");
-        let footer = &frame.lines[size.1 - crate::atelier::bar_rows(size.1) + 1].text;
-        assert!(footer.contains("commands"), "{size:?}: {footer}");
+        let top = &frame.lines[1].text;
+        let title = if size.0 < 119 {
+            "▚▞ / New session"
+        } else {
+            "Workspace / New session"
+        };
+        assert!(top.contains(title), "{size:?}: {top}");
+        let finder = if size.0 < 110 {
+            "F2  Menu"
+        } else {
+            "F2  All screens"
+        };
+        assert!(top.trim_end().ends_with(finder), "{size:?}: {top}");
+        assert!(!frame.lines[0].text.contains("Connecting"));
+        let footer = &frame.lines[size.1 - 2].text;
+        assert!(
+            footer.contains("Send") && footer.contains("Esc  Keep draft"),
+            "{size:?}: {footer}"
+        );
         assert!(
             frame
                 .lines
@@ -411,6 +427,7 @@ fn listed(app: &mut App) {
     // Match the historical fixture clock for both relative dates and activity frames.
     let now = 1_800_000_000_000;
     app.transcript.clock = Some(now);
+    app.presentation_time = Some(now);
     let minute = 60_000;
     app.list = [
         (SESSION, "Palette keyboard", 5 * minute),
@@ -631,23 +648,20 @@ fn switch_session_search_uses_server_results() {
     }));
 }
 
-/// The dialog opens as the Providers page: its heading sits on the page sheet, which starts
-/// two cells in from the left edge under the top bar.
 fn assert_page_heading(frame: &crate::terminal::Frame, size: (usize, usize), title: &str) {
     assert!(
-        frame.lines[crate::atelier::bar_rows(frame.lines.len()) - 2]
-            .text
-            .contains("Providers"),
+        frame.lines[1].text.contains("▚▞ / Connect integration"),
         "{}",
-        frame.lines[crate::atelier::bar_rows(frame.lines.len()) - 2].text
+        frame.lines[1].text
     );
     let (row, heading) = frame
         .lines
         .iter()
         .enumerate()
+        .skip(4)
         .find(|(_, line)| line.text.contains(title))
         .expect("dialog heading is visible");
-    assert!((2..size.1 - 2).contains(&row));
+    assert!((4..size.1 - 4).contains(&row));
     let cells = crate::terminal::cells(heading, size.0);
     let left = cells
         .iter()
@@ -768,16 +782,19 @@ fn landing_header_keeps_failed_operation_notices_visible() {
     app.status("Session creation is uncertain", true);
     let frame = view::frame(&app, (110, 50));
     assert!(
-        frame.lines[crate::atelier::bar_rows(frame.lines.len()) - 2]
+        frame.lines[0]
             .text
             .trim_end()
             .contains("Session creation is uncertain")
     );
     app.status("Model selected for next prompt", false);
     let frame = view::frame(&app, (110, 50));
+    assert!(frame.lines[1].text.contains("New session"));
     assert!(
-        frame.lines[crate::atelier::bar_rows(frame.lines.len()) - 2]
-            .text
-            .contains("ready")
+        !frame
+            .lines
+            .iter()
+            .any(|line| line.text.contains("Session creation is uncertain"))
     );
+    assert_eq!(view::top_status(&app, 0).label, "ready");
 }

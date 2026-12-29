@@ -8,6 +8,7 @@ const GAP_COMPACT: f32 = 12.;
 const CHAR: f32 = 7.3;
 const COMPACT_AGENT_MAX: f32 = 64.;
 const COMPACT_MODEL_MAX: f32 = 96.;
+const MODEL_SLOT: f32 = 196.;
 const INSET: f32 = 20.;
 const INSET_COMPACT: f32 = 12.;
 
@@ -15,13 +16,25 @@ fn compact_footer(width: f32) -> bool {
     width < 1100.
 }
 
-fn compact_item_max(id: &str, compact: bool) -> Option<f32> {
-    if !compact {
-        return None;
+fn model_slot(compact: bool) -> f32 {
+    if compact {
+        COMPACT_MODEL_MAX
+    } else {
+        MODEL_SLOT
     }
+}
+
+fn empty_model_slot(items: &[Item]) -> bool {
+    items.iter().any(|item| item.id == "composer-approval")
+        && !items
+            .iter()
+            .any(|item| matches!(item.id, "composer-model" | RETRY_MODELS))
+}
+
+fn item_limit(id: &str, compact: bool) -> Option<f32> {
     match id {
-        "composer-agent" => Some(COMPACT_AGENT_MAX),
-        "composer-model" => Some(COMPACT_MODEL_MAX),
+        "composer-agent" if compact => Some(COMPACT_AGENT_MAX),
+        "composer-model" | RETRY_MODELS => Some(model_slot(compact)),
         _ => None,
     }
 }
@@ -87,8 +100,15 @@ fn offer_model_retry(left: &mut Vec<Item>) {
         .iter()
         .all(|item| item.id != "retry-catalog" && item.id != RETRY_MODELS)
     {
+        let index = if left.iter().any(|item| item.id == "composer-model") {
+            0
+        } else {
+            left.iter()
+                .position(|item| item.id == "composer-agent")
+                .map_or(0, |index| index + 1)
+        };
         left.insert(
-            0,
+            index,
             Item::new(RETRY_MODELS, None, "Retry models", Tone::Caution),
         );
     }
@@ -369,11 +389,21 @@ fn fit_with_compact(
     inset: f32,
     compact: bool,
 ) -> Vec<Item> {
-    let item_width = |item: &Item| {
-        compact_item_max(item.id, compact).map_or_else(|| item.width(), |max| item.width().min(max))
-    };
     let span = |items: &[Item]| {
-        items.iter().map(item_width).sum::<f32>() + gap * items.len().saturating_sub(1) as f32
+        let anchored = items.iter().any(|item| item.id == "composer-approval");
+        let item_width = |item: &Item| match item.id {
+            "composer-model" | RETRY_MODELS if anchored => model_slot(compact),
+            _ => item_limit(item.id, compact)
+                .map_or_else(|| item.width(), |limit| item.width().min(limit)),
+        };
+        let reserved = if empty_model_slot(items) {
+            model_slot(compact) + gap
+        } else {
+            0.
+        };
+        items.iter().map(item_width).sum::<f32>()
+            + gap * items.len().saturating_sub(1) as f32
+            + reserved
     };
     let budget = width - 2. * inset - span(right) - gap;
     while left.len() > 1 && span(&left) > budget {
@@ -713,7 +743,7 @@ impl Desktop {
                 )
             })
             .map(|row| {
-                let max = compact_item_max(item.id, compact)
+                let max = item_limit(item.id, compact)
                     .map(|max| if item.bolt.is_some() { max - 18. } else { max });
                 let auto = item.bolt.and_then(|_| auto_model_suffix(&item.value));
                 let row = row.when(auto.is_some(), |row| {
@@ -771,7 +801,12 @@ impl Desktop {
         } else {
             label
         };
+        let model_hint = (item.id == "composer-model").then(|| icons::hint(&label, palette));
         let button = footer_press(self.sender.clone(), item.id, body, label, action)
+            .when_some(model_hint, |button, hint| button.tooltip(hint))
+            .when(item.id == "composer-approval", |button| {
+                button.track_focus(&self.approval_focus)
+            })
             .flex()
             .items_center()
             .h(px(crate::presentation::tokens::STATUS_STRIP))
@@ -974,6 +1009,8 @@ impl Desktop {
             metrics.inset,
             compact,
         );
+        let anchored = left.iter().any(|item| item.id == "composer-approval");
+        let reserve_model = empty_model_slot(&left);
         div()
             .id("status-footer")
             .scene_probe("status-footer")
@@ -1012,10 +1049,27 @@ impl Desktop {
                         show_connection
                             .then(|| self.footer_connection(&conn_item, connected, palette)),
                     )
-                    .children(
-                        left.iter()
-                            .map(|item| self.footer_item(item, palette, compact)),
-                    ),
+                    .children(left.iter().flat_map(|item| {
+                        let slot = (reserve_model && item.id == "composer-approval").then(|| {
+                            div()
+                                .flex_none()
+                                .w(px(model_slot(compact)))
+                                .into_any_element()
+                        });
+                        let control = self.footer_item(item, palette, compact);
+                        let control =
+                            if anchored && matches!(item.id, "composer-model" | RETRY_MODELS) {
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .w(px(model_slot(compact)))
+                                    .child(control)
+                                    .into_any_element()
+                            } else {
+                                control
+                            };
+                        slot.into_iter().chain(std::iter::once(control))
+                    })),
             )
             .child(
                 div()

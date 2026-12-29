@@ -138,7 +138,7 @@ fn from_oklab([l, a, b]: [f64; 3]) -> Color {
 }
 
 fn lab(color: Color) -> Option<[f64; 3]> {
-    match color {
+    match color.dark() {
         Color::Rgb { r, g, b } => Some(oklab(r, g, b)),
         _ => None,
     }
@@ -175,19 +175,6 @@ pub(crate) fn mix_at(depth: Depth, from: Color, to: Color, t: f64) -> Color {
 
 pub(crate) fn mix(from: Color, to: Color, t: f64) -> Color {
     mix_at(depth(), from, to, t)
-}
-
-/// One colour per cell, blending from the first to the last cell.
-pub(crate) fn gradient(from: Color, to: Color, cells: usize) -> Vec<Color> {
-    (0..cells)
-        .map(|cell| {
-            mix(
-                from,
-                to,
-                cell as f64 / cells.saturating_sub(1).max(1) as f64,
-            )
-        })
-        .collect()
 }
 
 /// A colour moved along OKLCH lightness: toward white for positive amounts, black for negative.

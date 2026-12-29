@@ -718,6 +718,7 @@ pub(crate) struct IsolatedBrowser {
     origin: BrowserOrigin,
     status: BrowserStatus,
     notice: Option<&'static str>,
+    scroll: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -797,7 +798,7 @@ impl BrowserStatus {
                 state: isolated_browser::State::Paused,
                 ..
             } => Some((
-                "Pause blocks new actions. In-flight work and page scripts may continue. Stop to end the browser.",
+                "Paused: no new actions. In-flight work and page scripts may continue. Stop to end the browser.",
                 WARNING,
             )),
             Self::Reported {
@@ -805,11 +806,11 @@ impl BrowserStatus {
                 control: None,
                 ..
             } => Some((
-                "The current tab is out of date or was not reported by the browser. Stop and start fresh before browser actions.",
+                "The tab is out of date or was not reported. Stop and start again.",
                 WARNING,
             )),
             _ if self.has_mode_conflict() => Some((
-                "Selected extension mode conflicts with isolated mode. Stop before switching modes in this Session.",
+                "Selected tab in use. Stop before switching browser modes.",
                 ERROR,
             )),
             _ => None,
@@ -906,14 +907,13 @@ impl IsolatedBrowser {
         {
             return isolated_browser_start_panel(app, input, *invalid, size);
         }
-        let width = dialog::page_geometry(size).2;
-        let height = dialog::page_geometry(size).3;
-        let ink = |role, bold| style(role, PANEL, bold);
-        let visible =
-            |text: &str| -> String { text.chars().filter(|ch| !ch.is_control()).collect() };
-        let line = |text, role, bold| row(width, vec![(3, text, ink(role, bold))]);
+        self.status_panel(app, size).0
+    }
+
+    fn status_panel(&self, app: &App, size: (usize, usize)) -> (Panel, usize, usize) {
+        let (_, _, width, height) = dialog::page_geometry(size);
+        let line = |text, role, bold| row(width, vec![(3, text, style(role, PANEL, bold))]);
         let blank = || row(width, Vec::new());
-        let padding = usize::from(height >= 10);
         let (state, reason, target) = if !self.origin.current(app) {
             (
                 "Status unknown",
@@ -947,8 +947,7 @@ impl IsolatedBrowser {
                 ),
             }
         };
-        let wrap =
-            |text: &str| crate::projects::wrap(&visible(text), width.saturating_sub(6).max(1));
+        let wrap = |text: &str| terminal::wrap_words(text, width.saturating_sub(6));
         let reason = reason
             .into_iter()
             .flat_map(wrap)
@@ -958,9 +957,6 @@ impl IsolatedBrowser {
             .flat_map(|text| wrap(&format!("Target {text}")))
             .map(|text| line(text, SUBDUED, false));
         let mut lines = Vec::new();
-        if padding > 0 {
-            lines.push(blank());
-        }
         if height >= 30 {
             lines.push(line("Browser targets".into(), INFO, true));
             lines.push(blank());
@@ -975,9 +971,6 @@ impl IsolatedBrowser {
             lines.push(blank());
         }
         lines.push(line("Isolated browser".into(), TEXT, true));
-        if padding > 0 {
-            lines.push(blank());
-        }
         lines.push(line(state.into(), TEXT, false));
         let notices = self
             .notice
@@ -996,8 +989,8 @@ impl IsolatedBrowser {
                     .map(move |text| line(text, role, false))
             });
         let boundaries = [
-            ("Temporary disposable Chrome profile. Do not sign in to personal accounts. Closing this dialog does not stop it.", WARNING),
-            ("Isolated mode only. It never uses or changes selected-extension pairing. Stop before switching browser modes in this Session.", SUBDUED),
+            ("Temporary disposable Chrome profile. Avoid personal sign-ins. Closing this dialog does not stop it.", WARNING),
+            ("Does not use or change selected-extension pairing.", SUBDUED),
         ].into_iter().flat_map(|(message, role)| {
             wrap(message).into_iter().map(move |text| line(text, role, false))
         });
@@ -1034,32 +1027,43 @@ impl IsolatedBrowser {
             hints.push_str(shortcut);
         }
         footer.push(line(hints, SUBDUED, false));
-        let body_rows = height.saturating_sub(lines.len() + footer.len() + 2 * padding);
-        lines.extend(
-            notices
-                .chain(reason)
-                .chain(guidance)
-                .chain(target)
-                .chain(boundaries)
-                .take(body_rows),
-        );
-        if padding > 0 {
+        let body = notices
+            .chain(reason)
+            .chain(guidance)
+            .chain(target)
+            .chain(boundaries)
+            .collect::<Vec<_>>();
+        let available = height.saturating_sub(lines.len() + footer.len());
+        let padded = available >= body.len() + 4;
+        let scrollable = body.len() > available && available > 1;
+        let room = available.saturating_sub(if padded { 4 } else { usize::from(scrollable) });
+        let overflow = body.len().saturating_sub(room);
+        let start = self.scroll.min(overflow);
+        if padded {
+            lines.insert(0, blank());
+            lines.insert(lines.len() - 1, blank());
+        }
+        lines.extend(body.into_iter().skip(start).take(room));
+        if scrollable {
+            lines.push(line(
+                format!("↑↓ scroll · {}/{}", start + 1, overflow + 1),
+                SUBDUED,
+                false,
+            ));
+        }
+        if padded {
             lines.push(blank());
         }
         lines.extend(footer);
-        if padding > 0 {
-            lines.push(blank());
-        }
-        lines.truncate(height);
-        let (x, y) = dialog::centered_origin(size, width, lines.len());
-        Panel {
-            x,
-            y,
+        let panel = Panel {
+            x: 0,
+            y: 0,
             width,
             lines,
             cursor: None,
         }
-        .paged(size)
+        .paged(size);
+        (panel, overflow, room.max(1))
     }
 }
 
@@ -1079,27 +1083,27 @@ fn isolated_browser_start_panel(
             .into_iter()
             .map(move |text| line(text, role, false))
     };
-    let padding = usize::from(height >= 10);
+    let padding = usize::from(height >= 6);
     let blank = || row(width, Vec::new());
     let mut lines = Vec::new();
     if padding > 0 {
         lines.push(blank());
     }
     lines.push(line("Start isolated browser".into(), TEXT, true));
-    if padding > 0 {
+    if height >= 10 {
         lines.push(blank());
     }
-    let mut description: Vec<_> = wrap(
-        "Uses a fresh temporary Chrome profile. Do not sign in to personal accounts.",
-        WARNING,
-    )
-    .collect();
+    let mut description = Vec::new();
     if invalid {
         description.extend(wrap(
             "Enter an http:// or https:// URL without embedded credentials.",
             ERROR,
         ));
     }
+    description.extend(wrap(
+        "Uses a fresh temporary Chrome profile. Do not sign in to personal accounts.",
+        WARNING,
+    ));
     let body_rows = height.saturating_sub(lines.len() + 2 + padding);
     lines.extend(description.into_iter().take(body_rows));
     let field_row = lines.len();
@@ -1401,6 +1405,7 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
                     origin: origin.clone(),
                     status: BrowserStatus::CancelStarting,
                     notice: None,
+                    scroll: 0,
                 })));
                 return Next::None;
             }
@@ -1413,6 +1418,7 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
                     origin: origin.clone(),
                     status: BrowserStatus::Loading,
                     notice: None,
+                    scroll: 0,
                 }),
                 vec![Request::IsolatedBrowser(origin)],
             )
@@ -2609,6 +2615,59 @@ fn monitoring_item(line: &str) -> Item {
     }
 }
 
+fn plugin_status(plugins: &PluginsState) -> Item {
+    match plugins {
+        PluginsState::Unavailable => item("Plugins")
+            .describe("Read-only · configuration only")
+            .footer("Not loaded")
+            .category("Services"),
+        PluginsState::Loading => item("Plugins")
+            .describe("Loading plugin inventory…")
+            .footer("Loading")
+            .category("Services")
+            .state(Some(Glyph::Connecting)),
+        PluginsState::Failed(error) => item("Plugins")
+            .describe("Could not load plugins")
+            .details(vec![error.clone()])
+            .footer("Failed")
+            .category("Services")
+            .state(Some(Glyph::Error)),
+        PluginsState::Ready(plugins) => {
+            let unreported = plugins.iter().any(|plugin| plugin.tools.is_none());
+            let tool_count: usize = plugins
+                .iter()
+                .filter_map(|plugin| plugin.tools.as_deref())
+                .map(<[String]>::len)
+                .sum();
+            let summary = if plugins.is_empty() {
+                "0 loaded".to_owned()
+            } else if unreported {
+                if tool_count > 0 {
+                    format!(
+                        "{} loaded · {}+ tools (some not listed)",
+                        plugins.len(),
+                        tool_count
+                    )
+                } else {
+                    format!("{} loaded · tools not listed", plugins.len())
+                }
+            } else {
+                format!(
+                    "{} loaded · {} {}",
+                    plugins.len(),
+                    tool_count,
+                    if tool_count == 1 { "tool" } else { "tools" }
+                )
+            };
+            item("Plugins")
+                .describe(summary)
+                .footer("↵ Inspect")
+                .category("Services")
+                .state(Some(Glyph::Connected))
+        }
+    }
+}
+
 fn status_items(app: &App) -> Vec<Item> {
     let info = &app.services.info;
     let awake = app.services.keep_awake.as_ref();
@@ -2630,6 +2689,7 @@ fn status_items(app: &App) -> Vec<Item> {
             .describe(info.version.clone())
             .footer("Connected")
             .category("Runtime"),
+        plugin_status(&app.services.plugins),
         Item {
             description: wire::field(&remote.status, "message").map(str::to_owned),
             ..item("Remote")
@@ -2767,57 +2827,6 @@ fn status_items(app: &App) -> Vec<Item> {
             .category("Configuration")
             .state(Some(Glyph::Error))
     }));
-    let plugins_item = match &app.services.plugins {
-        PluginsState::Unavailable => item("Plugins")
-            .describe("Read-only · configuration only")
-            .footer("Not loaded")
-            .category("Services"),
-        PluginsState::Loading => item("Plugins")
-            .describe("Loading plugin inventory…")
-            .footer("Loading")
-            .category("Services")
-            .state(Some(Glyph::Connecting)),
-        PluginsState::Failed(error) => item("Plugins")
-            .describe("Could not load plugins")
-            .details(vec![error.clone()])
-            .footer("Failed")
-            .category("Services")
-            .state(Some(Glyph::Error)),
-        PluginsState::Ready(plugins) => {
-            let unreported = plugins.iter().any(|plugin| plugin.tools.is_none());
-            let tool_count: usize = plugins
-                .iter()
-                .filter_map(|plugin| plugin.tools.as_deref())
-                .map(<[String]>::len)
-                .sum();
-            let summary = if plugins.is_empty() {
-                "0 loaded".to_owned()
-            } else if unreported {
-                if tool_count > 0 {
-                    format!(
-                        "{} loaded · {}+ tools (some not listed)",
-                        plugins.len(),
-                        tool_count
-                    )
-                } else {
-                    format!("{} loaded · tools not listed", plugins.len())
-                }
-            } else {
-                format!(
-                    "{} loaded · {} {}",
-                    plugins.len(),
-                    tool_count,
-                    if tool_count == 1 { "tool" } else { "tools" }
-                )
-            };
-            item("Plugins")
-                .describe(summary)
-                .footer("↵ Inspect")
-                .category("Services")
-                .state(Some(Glyph::Connected))
-        }
-    };
-    items.push(plugins_item);
     items.push(
         item("Durable store")
             .footer("Healthy")
@@ -3168,9 +3177,29 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
         }
         Dialog::IsolatedBrowser(browser) => match key {
             Key::Escape => (false, Next::None),
+            Key::Up
+            | Key::Down
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Wheel { .. } => {
+                let (_, overflow, page) = browser.status_panel(app, size);
+                let current = browser.scroll.min(overflow);
+                browser.scroll = match key {
+                    Key::Home => 0,
+                    Key::End => overflow,
+                    Key::PageUp => current.saturating_sub(page),
+                    Key::PageDown => (current + page).min(overflow),
+                    Key::Up | Key::Wheel { up: true, .. } => current.saturating_sub(1),
+                    _ => (current + 1).min(overflow),
+                };
+                (true, Next::None)
+            }
             Key::Char('r') if !browser.pending() => match BrowserOrigin::capture(app) {
                 Some(origin) => {
                     browser.origin = origin.clone();
+                    browser.scroll = 0;
                     browser.status = BrowserStatus::Loading;
                     browser.notice = None;
                     (true, Next::Requests(vec![Request::IsolatedBrowser(origin)]))
@@ -3185,6 +3214,7 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                     return (true, Next::None);
                 };
                 browser.origin = origin.clone();
+                browser.scroll = 0;
                 browser.status = BrowserStatus::Controlling(control);
                 browser.notice = None;
                 (
@@ -3197,6 +3227,7 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                     return (true, Next::None);
                 };
                 browser.origin = origin;
+                browser.scroll = 0;
                 browser.status = BrowserStatus::StartPrompt {
                     input: Editor::default(),
                     invalid: false,
@@ -3223,6 +3254,7 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                     return (true, Next::None);
                 };
                 browser.origin = origin.clone();
+                browser.scroll = 0;
                 browser.status = BrowserStatus::Stopping;
                 browser.notice = None;
                 (
@@ -3731,7 +3763,7 @@ fn plugins_panel(app: &App, state: &PluginsDialog, size: (usize, usize)) -> Pane
     };
     let ordered = plugins_ordered(plugins);
     let mut options = plugin_options(&ordered);
-    if dialog::pane(dialog::page_geometry(size).2).is_some() {
+    if dialog::pane(size).is_some() {
         for option in &mut options {
             option.footer.clear();
         }
@@ -3785,7 +3817,7 @@ fn plugins_panel(app: &App, state: &PluginsDialog, size: (usize, usize)) -> Pane
     panel.lines.extend([blank(width), blank(width)]);
     panel.lines.truncate(dialog::page_geometry(size).3);
     let mut panel = panel.paged(size);
-    if let (Some(left), Some(&index)) = (dialog::pane(width), view.order.get(state.select.selected))
+    if let (Some(left), Some(&index)) = (dialog::pane(size), view.order.get(state.select.selected))
     {
         let room = width.saturating_sub(left + 6 + dialog::INSET_RIGHT).max(1);
         let rows = plugin_detail_rows(&ordered[index], room);
@@ -4854,6 +4886,31 @@ mod tests {
     }
 
     #[test]
+    fn invalid_browser_input_keeps_the_problem_and_confirmation_in_the_short_pane() {
+        let app = app();
+        let size = (32, 12);
+        let mut input = crate::terminal::Editor::default();
+        input.insert("file:///tmp/example");
+        let panel = super::isolated_browser_start_panel(&app, &input, true, size);
+        let shown = panel
+            .lines
+            .iter()
+            .map(|line| line.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(shown.contains("http:// or https://"), "{shown}");
+        assert!(shown.contains("file:///tmp/example"), "{shown}");
+        assert!(shown.contains("confirm"), "{shown}");
+        assert!(panel.lines[0].text.trim().is_empty());
+        assert!(panel.lines.last().unwrap().text.trim().is_empty());
+        assert!(
+            panel
+                .cursor
+                .is_some_and(|(x, y)| (1..31).contains(&x) && (2..10).contains(&y))
+        );
+    }
+
+    #[test]
     fn remote_palette_row_uses_the_shared_status_and_one_command() {
         let mut app = app();
         let (options, commands) = crate::palette::options(&app);
@@ -4998,7 +5055,8 @@ mod tests {
     fn isolated_browser_palette_reads_and_refreshes_status_without_mutations() {
         let mut app = app();
         let size = (48, 16);
-        app.press(Key::Ctrl('p'), size);
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('/'), size);
         for ch in "isolated browser".chars() {
             app.press(Key::Char(ch), size);
         }
@@ -5665,6 +5723,9 @@ mod tests {
             .find(|(entry, ..)| *entry == command)
             .map(|(_, _, names)| names[0])
             .unwrap();
+        if !app.sheets.composing {
+            assert_eq!(app.press(Key::Char('i'), size), None);
+        }
         for ch in format!("/{name}").chars() {
             app.press(Key::Char(ch), size);
         }

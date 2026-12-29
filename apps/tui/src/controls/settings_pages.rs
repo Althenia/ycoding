@@ -232,7 +232,8 @@ pub(super) fn build(app: &App, controls: &Controls, id: PageId, page: &mut Page<
                 (
                     "Workspace",
                     &[
-                        ("Commands", "command_list"),
+                        ("All screens", "command_list"),
+                        ("Commands", "command_search"),
                         ("New session", "session_new"),
                         ("Focus view", "view_focus"),
                     ][..],

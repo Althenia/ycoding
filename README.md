@@ -33,7 +33,7 @@ YCoding is for developers who want an agent that works in their own checkout wit
 
 ## Quick start
 
-**Apple Silicon:** [0.5.0-alpha.1](./docs/releases/v0.5.0-alpha.1.md) is an opt-in pre-release of the terminal, runtime and Mac app. The stable installer below does not select it.
+**Apple Silicon:** [0.5.0-alpha.2](./docs/releases/v0.5.0-alpha.2.md) is an opt-in pre-release of the terminal, runtime and Mac app. The stable installer below does not select it.
 
 **Apple Silicon:** the stable installer needs `curl`, `tar`, and `shasum` or `sha256sum`.
 
@@ -60,10 +60,10 @@ Type `/connect` in the composer to add a provider profile, then describe your ta
 
 `ycoding --help` lists every option. See [installation](https://ycoding.althenia.app/docs/installation) for version selection and signature checks.
 
-To try the Mac alpha, quit YCoding, run `ycoding service stop` and [back up the closed store](./docs/configuration.md#core-store-downgrade) with your current programs. Older versions cannot read the upgraded store. Run `ycoding update --version 0.5.0-alpha.1` for a managed installation, or use the tagged installer:
+To try the Mac alpha, quit YCoding, run `ycoding service stop` and [back up the closed store](./docs/configuration.md#core-store-downgrade) with your current programs. Older versions cannot read the upgraded store. Run `ycoding update --version 0.5.0-alpha.2` from alpha.1, or use the tagged installer below for a new installation or to replace the earlier local alpha.2:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.5.0-alpha.1/script/install.sh | YCODING_VERSION=0.5.0-alpha.1 sh
+curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.5.0-alpha.2/script/install.sh | YCODING_VERSION=0.5.0-alpha.2 sh
 ```
 
 **Linux x64:** use [0.4.3-alpha.3](./docs/releases/v0.4.3-alpha.3.md) and the [Ubuntu guide](./docs/ubuntu.md). Neither the stable installer nor the Mac alpha above provides a Linux download.
@@ -78,6 +78,10 @@ Desktop starts its own private runtime or attaches to the shared one. Use **Sett
 
 > [!WARNING]
 > While a machine's remote connection is on, the signed-in owner can reach every existing and future Session on that machine. Connect only machines and accounts you trust.
+
+### Find a conversation or a tool
+
+In the terminal, press F2 or Ctrl+P to find a screen. F3 opens Chat, F4 Board, F5 Timeline and F6 Meetings. Choosing a meeting source does not start a recording.
 
 ### Compare two test runs
 

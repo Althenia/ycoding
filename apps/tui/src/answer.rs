@@ -1222,7 +1222,7 @@ fn presets(spec: &Spec, scenarios: &[String]) -> String {
         .join(" · ")
 }
 
-fn view_rows(spec: &Spec, state: &State, evaluation: &Evaluation) -> Vec<Vec<Span>> {
+fn view_rows(spec: &Spec, state: &State, evaluation: &Evaluation, width: usize) -> Vec<Vec<Span>> {
     let mut rows = Vec::new();
     for view in &spec.views {
         match &view.body {
@@ -1300,7 +1300,15 @@ fn view_rows(spec: &Spec, state: &State, evaluation: &Evaluation) -> Vec<Vec<Spa
             }
             ViewBody::Blur { .. } => {
                 if let Some(blur) = eval::blur(spec, evaluation, &view.id) {
-                    rows.push(vec![(blur.alt, SUBDUED, false)]);
+                    if blur.level.is_some()
+                        && terminal::cell_width(&blur.alt) > width
+                        && let Some((value, disclaimer)) = blur.alt.rsplit_once(". ")
+                    {
+                        rows.push(vec![(format!("{value}."), SUBDUED, false)]);
+                        rows.push(vec![(disclaimer.to_owned(), SUBDUED, false)]);
+                    } else {
+                        rows.push(vec![(blur.alt, SUBDUED, false)]);
+                    }
                 }
             }
         }
@@ -1316,17 +1324,24 @@ fn failed_checks(spec: &Spec, state: &State, evaluation: &Evaluation) -> Vec<(St
         .collect()
 }
 
-pub(crate) fn summary(block: &Block, rejected: Option<&str>) -> Vec<Vec<Span>> {
+pub(crate) fn summary(block: &Block, rejected: Option<&str>, width: usize) -> Vec<Vec<Span>> {
     let spec = &block.spec;
-    let mut rows = vec![vec![
-        ("◇ ".into(), INFO, true),
-        (spec.title.clone(), TEXT, true),
-        (
-            format!("  {} · {PROVENANCE}", kind(spec.kind)),
-            LABEL,
-            false,
-        ),
-    ]];
+    let mut title = vec![("◇ ".into(), INFO, true), (spec.title.clone(), TEXT, true)];
+    let kind = kind(spec.kind);
+    let used = terminal::cell_width(&spec.title) + 4 + terminal::cell_width(kind);
+    let mut rows = if used + 3 + terminal::cell_width(PROVENANCE) <= width {
+        title.push((format!("  {kind} · {PROVENANCE}"), LABEL, false));
+        vec![title]
+    } else if used <= width {
+        title.push((format!("  {kind}"), LABEL, false));
+        vec![title, vec![(PROVENANCE.to_owned(), LABEL, false)]]
+    } else {
+        vec![
+            title,
+            vec![(kind.to_owned(), LABEL, false)],
+            vec![(PROVENANCE.to_owned(), LABEL, false)],
+        ]
+    };
     if let BlockState::Invalid(reason) = &block.state {
         rows.push(vec![(format!("Withdrawn: {reason}"), ERROR, false)]);
         rows.push(vec![(spec.fallback.clone(), TEXT, false)]);
@@ -1352,7 +1367,7 @@ pub(crate) fn summary(block: &Block, rejected: Option<&str>) -> Vec<Vec<Span>> {
         }
         rows.push(row);
     }
-    rows.extend(view_rows(spec, &state, &evaluation));
+    rows.extend(view_rows(spec, &state, &evaluation, width));
     if let Some(plan) = rollout_plan(spec, &state) {
         for (text, ink, bold) in rollout_rows(&plan) {
             rows.push(vec![(text, ink, bold)]);
@@ -2095,9 +2110,32 @@ pub(crate) enum Outcome {
     Companion(Link),
 }
 
+pub(crate) fn shortened(message: &Json) -> bool {
+    message["metadata"]["ycoding.shortened"] == true
+}
+
+pub(crate) fn prose<'a>(message: &Json, text: &'a str) -> std::borrow::Cow<'a, str> {
+    if shortened(message)
+        && let Some(view) = compiled(text, false)
+    {
+        return view
+            .segments
+            .into_iter()
+            .filter_map(|part| match part {
+                ui::Segment::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .into();
+    }
+    text.into()
+}
+
 fn text_parts(message: &Json) -> impl Iterator<Item = &str> {
     message["content"]
         .as_array()
+        .filter(|_| !shortened(message))
         .into_iter()
         .flatten()
         .filter(|part| field(part, "type") == Some("text"))
@@ -2197,6 +2235,9 @@ pub(crate) fn open_at(app: &mut App, message: &str, part: &str, block: &str) {
 }
 
 fn open_resolved(app: &mut App, message: String, part: usize, block: String) {
+    if app.transcript.find(&message).is_some_and(shortened) {
+        return;
+    }
     let mut explore = Explore::new(message, part, block);
     if let Some((found_block, _)) = found(
         &app.transcript.messages,
@@ -4262,6 +4303,43 @@ mod tests {
             "{}",
             app.draft.text()
         );
+    }
+
+    #[test]
+    fn a_shortened_reply_cannot_open_a_view_or_present_partial_records_as_prose() {
+        for live in [true, false] {
+            let text = format!("**Overview**\n\n{ROLLOUT}\n\nEnd of report.");
+            let mut app = test_app("ses_preview", "msg_preview", &text, live);
+            let render = |app: &App| {
+                crate::testing::grid(&crate::view::frame(app, (110, 50)))
+                    .rows()
+                    .join("\n")
+            };
+            assert!(render(&app).contains("Team rollout"));
+            app.transcript.messages[0]["metadata"] = json!({"ycoding.shortened": true});
+            assert!(!open(&mut app));
+            assert!(matches!(app.modal, Modal::None));
+            let view = render(&app);
+            for keep in [
+                "Overview",
+                "End of report.",
+                "Preview · Export for the full message",
+            ] {
+                assert!(view.contains(keep), "{view}");
+            }
+            for hidden in [
+                "**Overview**",
+                "Team rollout",
+                "ycoding-ui",
+                "\"op\"",
+                "Explore answer",
+            ] {
+                assert!(!view.contains(hidden), "{view}");
+            }
+            app.transcript.messages[0]["metadata"] = json!({});
+            assert!(render(&app).contains("Team rollout"));
+            assert!(open(&mut app));
+        }
     }
 
     #[test]

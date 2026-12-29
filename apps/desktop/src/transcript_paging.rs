@@ -163,6 +163,28 @@ impl Page {
         if unchanged && (head.is_none() || before.is_some() || !messages.is_empty()) {
             return Err(INVALID_DATA);
         }
+        let mut large: HashSet<_> = value["oversized"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| seen.contains_key(*id))
+            .map(str::to_owned)
+            .collect();
+        for message in &mut messages {
+            if message["type"] != "assistant" {
+                continue;
+            }
+            let id = text(message, "id")?;
+            if message["metadata"]["ycoding.shortened"] == true {
+                large.insert(id.to_owned());
+            } else if large.contains(id) {
+                message["content"] = Value::Array(Vec::new());
+                if let Some(metadata) = message.get_mut("metadata").and_then(Value::as_object_mut) {
+                    metadata.remove("ycoding.live");
+                }
+            }
+        }
         Ok(Self {
             session: session.into(),
             epoch: epoch.into(),
@@ -178,17 +200,24 @@ impl Page {
             head,
             paged: false,
             unverified: false,
-            large: value["oversized"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|id| id.as_str().map(str::to_owned))
-                .collect(),
+            large,
         })
     }
 
     pub fn holds(&self, id: &str) -> bool {
         self.index(id).is_some()
+    }
+
+    pub fn keeps_part(&self, previous: &Self, message: &str) -> bool {
+        self.session == previous.session
+            && self.origin == previous.origin
+            && self.epoch == previous.epoch
+            && self.revert == previous.revert
+            && self.large.contains(message)
+            && self
+                .index(message)
+                .zip(previous.index(message))
+                .is_some_and(|(new, old)| self.messages[new] == previous.messages[old])
     }
 
     /// The messages above the gap.
@@ -317,6 +346,13 @@ impl Page {
         self.large.retain(|id| resident.contains(id.as_str()));
     }
 
+    fn inherit_large(&mut self, source: &Self, rows: &[Value]) {
+        self.large.extend(
+            rows.iter()
+                .filter_map(|row| source.large.get(row["id"].as_str()?).cloned()),
+        );
+    }
+
     /// Shows the page read at another place in the history, above the newest rows.
     pub fn place(&self, mut page: Self) -> Result<Self, WorkspaceError> {
         if self.session != page.session
@@ -350,14 +386,14 @@ impl Page {
             .filter(|_| meets.is_none())
             .and_then(|message| message["id"].as_str())
             .map(str::to_owned);
+        page.forget_large();
+        page.inherit_large(self, kept);
         Arc::make_mut(&mut page.messages).extend(kept.iter().cloned());
-        page.large.extend(self.large.iter().cloned());
         page.head = (page.watermark == self.watermark && page.revert == self.revert)
             .then(|| self.head.clone())
             .flatten();
         page.watermark = self.watermark;
         page.paged = self.paged;
-        page.forget_large();
         Ok(page)
     }
 
@@ -407,7 +443,7 @@ impl Page {
             ));
         }
         let mut next = self.clone();
-        next.large.extend(newer.large);
+        next.inherit_large(&newer, &added);
         Arc::make_mut(&mut next.messages).splice(live..live, added);
         next.gap = if meets { None } else { last };
         Ok(next)
@@ -508,6 +544,7 @@ impl Page {
                     .filter(|message| message["id"].as_str().is_some_and(|id| !ids.contains(id)))
                     .cloned()
                     .collect();
+                next.inherit_large(current, &prefix);
                 prefix.append(Arc::make_mut(&mut next.messages));
                 next.messages = Arc::new(prefix);
                 next.before = current.before.clone();
@@ -567,11 +604,10 @@ impl Page {
                 .map(str::to_owned)
         };
         self.gap = gap;
-        self.large.extend(current.large.iter().cloned());
+        self.inherit_large(current, &current.messages[kept.clone()]);
         let mut messages = current.messages[kept].to_vec();
         messages.append(Arc::make_mut(&mut self.messages));
         self.messages = Arc::new(messages);
-        self.forget_large();
     }
 
     pub fn older(&self, mut older: Self) -> Result<Self, WorkspaceError> {
@@ -616,6 +652,7 @@ impl Page {
         older.gap = self.gap.clone();
         older.paged = self.paged;
         older.unverified = self.unverified;
+        older.large.retain(|id| !current.contains_key(id.as_str()));
         older.large.extend(self.large.iter().cloned());
         older.head = (older.watermark == self.watermark)
             .then(|| self.head.clone())

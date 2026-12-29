@@ -103,11 +103,17 @@ impl<'a> Conditional<'a> {
         let mut total = 0;
         for (original, revision) in snapshot.messages.iter().zip(&snapshot.revisions) {
             let id = original.id().as_lossless();
-            let shortened = segment_revision(format!("{revision}:{}", bounds.row).as_bytes());
-            let known = self.rows.get(id);
+            let preview = if matches!(original.as_ref(), Info::Assistant(_)) {
+                ":typed-assistant"
+            } else {
+                ""
+            };
+            let shortened =
+                segment_revision(format!("{revision}:{}{preview}", bounds.row).as_bytes());
+            let known = self.rows.get(id).filter(|(_, bytes)| *bytes <= bounds.row);
             let mut revision = revision.clone();
             let (references, encoded_bytes) = if let Some((_, bytes)) =
-                known.filter(|(known, bytes)| *known == revision && *bytes <= bounds.row)
+                known.filter(|(known, _)| *known == revision)
             {
                 (None, *bytes)
             } else if let Some((_, bytes)) = known.filter(|(known, _)| *known == shortened) {

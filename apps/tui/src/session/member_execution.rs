@@ -163,6 +163,7 @@ mod tests {
         app.modal = Modal::Help;
         assert!(screen(&app).contains("/sandbox members full_access|sandboxed"));
         app.edit(Key::Escape, SIZE);
+        app.edit(Key::Char('i'), SIZE);
         for ch in "/sandbox".chars() {
             app.edit(Key::Char(ch), SIZE);
         }
@@ -175,6 +176,7 @@ mod tests {
 
         for mode in ["full_access", "sandboxed"] {
             let mut app = browse::sample();
+            app.edit(Key::Char('i'), SIZE);
             for ch in format!("/sandbox members {mode}").chars() {
                 app.edit(Key::Char(ch), SIZE);
             }
@@ -199,6 +201,7 @@ mod tests {
         ] {
             let mut app = browse::sample();
             app.commands = vec![json!({"name":"sandbox"})];
+            app.edit(Key::Char('i'), SIZE);
             app.draft.insert(input);
             assert!(
                 matches!(app.edit(Key::Enter, SIZE), Action::None),
@@ -240,6 +243,7 @@ mod tests {
     async fn member_execution_shows_effective_results_and_failures() {
         let mut app = browse::sample();
         let before = app.autonomy.clone();
+        app.edit(Key::Char('i'), SIZE);
         app.draft.insert("/sandbox members full_access");
         let Action::MemberExecution(master, mode) = app.edit(Key::Enter, SIZE) else {
             panic!("expected member execution")
@@ -315,6 +319,9 @@ mod tests {
     #[test]
     fn member_execution_scrolls_to_the_last_member_and_wraps_its_error() {
         let mut app = browse::sample();
+        if !app.sheets.composing {
+            app.edit(Key::Char('i'), SIZE);
+        }
         app.draft.insert("/sandbox members sandboxed");
         let Action::MemberExecution(master, _) = app.edit(Key::Enter, SIZE) else {
             panic!("expected member execution")
@@ -346,6 +353,9 @@ mod tests {
         );
         let mut app = browse::sample();
         let run = |app: &mut App| {
+            if !app.sheets.composing {
+                app.edit(Key::Char('i'), SIZE);
+            }
             app.draft.insert("/sandbox members sandboxed");
             let Action::MemberExecution(owner, _) = app.edit(Key::Enter, SIZE) else {
                 panic!("expected member execution")

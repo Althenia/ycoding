@@ -56,7 +56,7 @@ fn events(messages: &[ui::Message]) -> Vec<Event> {
                 } else if message.text.trim().is_empty() {
                     "Prompt".into()
                 } else {
-                    preview(&message.text)
+                    preview(&message.display_text(&message.text))
                 },
                 detail: if message.from_user {
                     "Prompt sent".into()

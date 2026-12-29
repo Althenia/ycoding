@@ -26,60 +26,6 @@ pub(crate) fn links() -> [(&'static str, Intent); 3] {
     ]
 }
 
-fn actions<const N: usize>(
-    items: [(&str, Intent); N],
-    width: usize,
-    row: usize,
-    spots: &mut Vec<Hotspot>,
-) -> Line {
-    let mut x = 3;
-    let mut spans = vec![(style(TEXT, BACKGROUND, false), "   ".to_owned())];
-    for (text, intent) in items {
-        let end = x + terminal::cell_width(text);
-        if end > width {
-            break;
-        }
-        spans.push((style(INFO, BACKGROUND, false), text.to_owned()));
-        spots.push(Hotspot {
-            row,
-            cols: x..end,
-            intent,
-        });
-        if end + 2 > width {
-            break;
-        }
-        spans.push((style(TEXT, BACKGROUND, false), "  ".into()));
-        x = end + 2;
-    }
-    chrome::line(spans, width, BACKGROUND)
-}
-
-pub(crate) fn starters(
-    app: &App,
-    width: usize,
-    height: usize,
-    row: usize,
-    spots: &mut Vec<Hotspot>,
-) -> Option<Line> {
-    if height < 30
-        || width < 96
-        || app.id.is_none()
-        || !app.draft.text().is_empty()
-        || !app.draft.images().is_empty()
-        || !crate::rail::side::has_running_work(app)
-    {
-        return None;
-    }
-    let prompts = [
-        ("› Start a meeting", Intent::Run(Command::Meetings)),
-        ("› Explore a bicycle", Intent::Prefill("Show an interactive 3D bicycle assembly with selectable parts.".into())),
-        ("› Test VS Code", Intent::Prefill("Help me test VS Code integration in this workspace.".into())),
-        ("› Rollout scenarios", Intent::Prefill("Compare interactive rollout scenarios by audience size and days without sending invitations.".into())),
-        ("› Open artifacts", Intent::Run(Command::Files)),
-    ];
-    Some(actions(prompts, width, row, spots))
-}
-
 pub(crate) fn draw_summary(
     canvas: &mut crate::projects::Canvas,
     spots: &mut Vec<Hotspot>,
@@ -113,16 +59,6 @@ pub(crate) fn draw_summary(
     canvas.text(start + sun, y, end, "☀", WARNING, true);
     if y + 1 < bottom {
         canvas.text(start, y + 1, end, &landscape(art), INFO, false);
-        if !stacked && y + 2 < bottom {
-            canvas.text(
-                start,
-                y + 2,
-                end,
-                &"▁▂▁▃▂▂▁▂▄▂▃▂▁▁▃▂▁".repeat(art.div_ceil(16)),
-                SUCCESS,
-                false,
-            );
-        }
     }
     for (at, row) in (banner..bottom).zip(rows) {
         let header = at < banner + 3;
@@ -170,7 +106,7 @@ pub(crate) fn draw_summary(
     }
 }
 
-pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
+pub(crate) fn rows(app: &App, width: usize, hits: &mut Vec<Hotspot>) -> Vec<Line> {
     if !shown(app) {
         return Vec::new();
     }
@@ -203,6 +139,13 @@ pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
             .map(|(glyph, ink)| (style(ink, BACKGROUND, true), glyph.to_string())),
     );
     let mut room = width.saturating_sub(5 + label.len());
+    let interrupt = crate::atelier::key_label(app, "session_interrupt")
+        .filter(|_| app.live_interrupt())
+        .map(|key| format!("{key} to interrupt"))
+        .filter(|text| terminal::cell_width(text) + 3 <= room);
+    if let Some(text) = &interrupt {
+        room -= terminal::cell_width(text) + 3;
+    }
     let mut append = |text: String| {
         let needed = terminal::cell_width(&text) + 3;
         if needed <= room {
@@ -237,12 +180,18 @@ pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
             "shell",
         ));
     }
-    if running && let Some(key) = crate::atelier::key_label(app, "session_interrupt") {
-        append(format!("{key} to interrupt"));
-    }
     let (cost, color) = crate::atelier::cost(app);
     if color != SUBDUED {
         append(cost);
+    }
+    if let Some(text) = interrupt {
+        let end = width - room;
+        hits.push(Hotspot {
+            row: 0,
+            cols: end - terminal::cell_width(&text)..end,
+            intent: Intent::Run(Command::Interrupt),
+        });
+        spans.push((style(LABEL, BACKGROUND, false), format!(" · {text}")));
     }
     vec![chrome::line(spans, width, BACKGROUND)]
 }

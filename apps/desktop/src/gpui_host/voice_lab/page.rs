@@ -1043,12 +1043,7 @@ impl Desktop {
             .text_color(rgb(palette.ink))
             .child(header)
             .child(
-                div()
-                    .id("voice-lab-body")
-                    .scene_probe("voice-lab-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                scroll_viewport(div(), "voice-lab-body")
                     .px(px(40.))
                     .py(px(56.))
                     .child(

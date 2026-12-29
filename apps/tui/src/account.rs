@@ -134,6 +134,18 @@ enum Page {
     Invitation(Stage),
 }
 
+impl Account {
+    pub(crate) fn destination(&self) -> &'static str {
+        match &self.page {
+            Page::Devices => "account",
+            Page::Pairing => "pair",
+            Page::Invitation(_) => "invite",
+            Page::SignIn(form) if matches!(form.step, Step::Code | Step::Enrolling(_)) => "code",
+            Page::SignIn(_) => "signin",
+        }
+    }
+}
+
 struct SignIn {
     relay: Editor,
     enrollment: Editor,
@@ -316,10 +328,24 @@ fn list_key(
     size: (usize, usize),
 ) -> Next {
     match key {
-        Key::Up => account.scroll = account.scroll.saturating_sub(1),
-        Key::Down => {
-            let (_, overflow) = paint(app, account, size);
-            account.scroll = (account.scroll + 1).min(overflow);
+        Key::Up
+        | Key::Down
+        | Key::Home
+        | Key::End
+        | Key::PageUp
+        | Key::PageDown
+        | Key::Wheel { .. } => {
+            let (panel, overflow) = paint(app, account, size);
+            let page = panel.lines.len().saturating_sub(6).max(1);
+            let current = account.scroll.min(overflow);
+            account.scroll = match key {
+                Key::Home => 0,
+                Key::End => overflow,
+                Key::PageUp => current.saturating_sub(page),
+                Key::PageDown => (current + page).min(overflow),
+                Key::Up | Key::Wheel { up: true, .. } => current.saturating_sub(1),
+                _ => (current + 1).min(overflow),
+            };
         }
         Key::Char('o') => {
             let screen = if from == Start::Pairing { 67 } else { 63 };
@@ -537,7 +563,7 @@ fn credential(state: &str) -> &'static str {
     match state {
         "valid" => "Valid",
         "expired" => "Expired; it renews when the machine next connects",
-        "revoked" => "Revoked; this machine can no longer connect. Press s to sign in again",
+        "revoked" => "Revoked. Sign in again to reconnect this machine.",
         _ => "Not authenticated yet; connect to authenticate",
     }
 }
@@ -606,13 +632,13 @@ fn content<'a>(app: &App, account: &'a Account) -> (&'static str, Vec<Body<'a>>,
             }
             body.push(Body::Gap);
             body.push(Body::Heading("Account and registered devices"));
+            body.push(note(
+                "View all devices, including offline and revoked devices, on the Web:",
+            ));
+            body.push(say(web(&relay(app), 63), style(TEXT, PANEL, false)));
             if app.online {
                 crate::manage::device_rows(&account.devices, &mut body);
             }
-            body.push(note(
-                "Your profile and devices, offline and revoked included, are on the Web:",
-            ));
-            body.push(say(web(&relay(app), 63), style(TEXT, PANEL, false)));
             ("Account & devices", body, hint)
         }
         Page::Pairing => {
@@ -800,6 +826,11 @@ pub(crate) fn sheet_within(
     let mut cursor = None;
     let mut focus = None;
     for item in body {
+        let selected = matches!(
+            &item,
+            Body::Choice(_, _, true) | Body::Setting(_, _, _, true)
+        );
+        let start = lines.len();
         match item {
             Body::HeaderReset(selected) => {
                 let column = reset_columns(width).start;
@@ -845,9 +876,6 @@ pub(crate) fn sheet_within(
                 let column = CHOICE_VALUE.max(terminal::cell_width(&label) + 4);
                 let ink = style(TEXT, PANEL, selected);
                 let value = terminal::safe(&value);
-                if selected {
-                    focus = Some(lines.len());
-                }
                 let wrapped = crate::rail::words(&value, width.saturating_sub(column + 2));
                 if value.is_empty() {
                     lines.push(row(width, vec![(2, label, ink)]));
@@ -874,9 +902,6 @@ pub(crate) fn sheet_within(
                     if selected { "› " } else { "  " },
                     terminal::safe(&label)
                 );
-                if selected {
-                    focus = Some(lines.len());
-                }
                 let value = terminal::safe(&value);
                 let ink = style(TEXT, PANEL, selected);
                 let right = width.saturating_sub(terminal::cell_width(&value) + 2);
@@ -910,15 +935,14 @@ pub(crate) fn sheet_within(
             }
             Body::Input(label, input, mask) => {
                 let room = width.saturating_sub(VALUE + 3);
-                let typed = input.text();
-                let shown = if mask {
-                    "•".repeat(typed.chars().count().min(room))
+                let (shown, col) = if mask {
+                    let count = input.text().chars().count().min(room);
+                    ("•".repeat(count), count)
                 } else {
-                    let safe = terminal::safe(&typed);
-                    let skip = safe.chars().count().saturating_sub(room);
-                    safe.chars().skip(skip).collect()
+                    let (view, (col, _)) = input.view(room.max(1), 1);
+                    (view.into_iter().next().unwrap_or_default(), col.min(room))
                 };
-                cursor = Some((VALUE + terminal::cell_width(&shown), lines.len()));
+                cursor = Some((VALUE + col, lines.len()));
                 lines.push(row(
                     width,
                     vec![
@@ -928,22 +952,28 @@ pub(crate) fn sheet_within(
                 ));
             }
         }
+        if selected {
+            focus = Some((start, lines.len()));
+        }
     }
-    let room = height.saturating_sub(6).max(1);
+    let spacious = lines.len() <= height.saturating_sub(6);
+    let top = if spacious { 3 } else { 2 };
+    let room = height.saturating_sub(if spacious { 6 } else { 3 }).max(1);
     let overflow = lines.len().saturating_sub(room);
     let skip = cursor
-        .map(|(_, at): (usize, usize)| at)
+        .map(|(_, at)| (at, at + 1))
         .or(focus)
-        .map_or(scroll, |at| at.saturating_sub(room - 1));
-    let skip = skip.min(overflow);
+        .map_or(scroll, |(start, end)| end.saturating_sub(room).min(start))
+        .min(overflow);
     header.push((
         width.saturating_sub(5),
         "esc".into(),
         style(SUBDUED, PANEL, false),
     ));
-    let mut painted = vec![blank(), row(width, header), blank()];
+    let mut painted = vec![blank(), row(width, header)];
+    painted.resize_with(top, blank);
     painted.extend(lines.into_iter().skip(skip).take(room));
-    painted.resize_with(height.saturating_sub(2).max(painted.len()), blank);
+    painted.resize_with(height.saturating_sub(if spacious { 2 } else { 1 }), blank);
     painted.push(row(
         width,
         vec![(
@@ -957,7 +987,7 @@ pub(crate) fn sheet_within(
         y: 0,
         width,
         lines: painted,
-        cursor: cursor.map(|(column, at)| (column, at - skip + 3)),
+        cursor: cursor.map(|(column, at)| (column, at - skip + top)),
     };
     (panel, overflow)
 }

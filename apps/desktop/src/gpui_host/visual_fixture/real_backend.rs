@@ -1662,7 +1662,11 @@ fn find_settled_patched_block(
         })
 }
 
-async fn settle_frames(window: gpui::WindowHandle<Root>, cx: &mut gpui::AsyncApp, frames: usize) {
+pub(super) async fn settle_frames(
+    window: gpui::WindowHandle<Root>,
+    cx: &mut gpui::AsyncApp,
+    frames: usize,
+) {
     for _ in 0..frames {
         let _ = window.update(cx, |root, window, cx| {
             if let Some(desktop) = root.0.as_mut() {
@@ -1757,7 +1761,7 @@ where
     }
 }
 
-async fn wait_for_probes(
+pub(super) async fn wait_for_probes(
     window: gpui::WindowHandle<Root>,
     cx: &mut gpui::AsyncApp,
     deadline: Instant,

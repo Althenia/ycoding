@@ -547,7 +547,7 @@ impl Desktop {
             .unwrap_or_else(|| "Model".to_owned());
         let model_tx = self.sender.clone();
         let model_button = gpui_view::action_button_with_body(
-            "composer-model".into(),
+            "composer-model-menu".into(),
             div()
                 .flex()
                 .items_center()
@@ -643,10 +643,16 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) {
+        let previous = self.composer_menu;
         self.composer_menu = match id {
             34..=38 | 44 if self.composer_menu != Some(id) => Some(id),
             _ => None,
         };
+        if matches!(self.composer_menu, Some(36 | 37)) {
+            window.focus(&self.composer_menu_focus, cx);
+        } else if self.composer_menu.is_none() && matches!(previous, Some(36 | 37)) {
+            window.focus(&self.composer.focus_handle(cx), cx);
+        }
         if id == PICK_FILES && !self.dialog && !self.draft.locked() {
             let revision = self.state.connection.revision();
             let source = self.model_source();
@@ -835,7 +841,7 @@ impl Desktop {
         }
         let inspector_open = self.inspector_open();
         let sessions_open = self.workbench.state.layout.sessions.open;
-        for item in destinations {
+        for (index, item) in destinations.into_iter().enumerate() {
             if item.divider_before {
                 menu = menu.child(popup_divider(palette));
             }
@@ -851,14 +857,23 @@ impl Desktop {
                 )
             });
             let live = id == 37 && item.screen == 31;
-            let row = self.popup_item(
-                format!("composer-destination-{}", item.screen),
-                item.icon,
-                item.label,
-                chosen,
-                destination_action(id, item.screen),
-                palette,
-            );
+            let row = self
+                .popup_item(
+                    format!("composer-destination-{}", item.screen),
+                    item.icon,
+                    item.label,
+                    chosen,
+                    destination_action(id, item.screen),
+                    palette,
+                )
+                .when(matches!(id, 36 | 37) && index == 0, |row| {
+                    row.track_focus(&self.composer_menu_focus)
+                })
+                .capture_key_down(|event, _, cx| {
+                    if event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                    }
+                });
             menu = menu.child(match self.live_entry_hint().filter(|_| live) {
                 Some(hint) => row
                     .scene_probe("live-control-entry")

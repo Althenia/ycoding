@@ -112,14 +112,6 @@ pub(crate) fn sessions_width(app: &App, width: usize) -> usize {
     (width / 5).clamp(28, 36).min(width)
 }
 
-pub(crate) fn inset(app: &App, width: usize) -> usize {
-    if width >= 120 {
-        sessions_width(app, width)
-    } else {
-        0
-    }
-}
-
 pub(crate) fn visible(app: &App) -> bool {
     if app.id.is_none() || !app.transcript.info.is_object() {
         return false;
@@ -131,16 +123,17 @@ pub(crate) fn visible(app: &App) -> bool {
     )
 }
 
+pub(crate) fn details(app: &App) -> bool {
+    visible(app)
+        && (app.rail.changes == Some(true) || app.rail.open || app.rail.tab != Tab::Changes)
+}
+
 pub(crate) fn placement(app: &App, total: usize) -> Option<Placement> {
     (app.sheets.view == crate::sheet::View::Focus && visible(app)).then_some(if total >= 120 {
         Placement::Docked
     } else {
         Placement::Overlay
     })
-}
-
-pub(crate) fn docked_left(app: &App, total: usize) -> bool {
-    app.settings.panel_left() && placement(app, total) == Some(Placement::Docked)
 }
 
 pub(crate) fn join_left(base: &Line, rail: Line, width: usize, cols: usize) -> Line {
@@ -157,7 +150,7 @@ pub(crate) fn toggle_panel(app: &mut App) {
     if app.sheets.view == crate::sheet::View::Timeline {
         app.rail.inspector = !app.rail.inspector;
     } else {
-        let shown = visible(app);
+        let shown = details(app);
         app.rail.changes = Some(!shown);
         app.rail.scroll = 0;
         if app.rail.wide {
@@ -808,12 +801,11 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     let mut lines = canvases.into_iter().map(Canvas::line).collect::<Vec<_>>();
     let mut header = Canvas::band(cols);
     header.put(2, app.rail.tab.title(), INFO, true);
-    if app.rail.tab == Tab::Changes {
-        header.put(cols.saturating_sub(11), "Diff   ›", INFO, true);
-    } else {
-        for (col, text, _) in side::header_controls(cols) {
-            header.put(col, text, INFO, true);
-        }
+    if app.rail.tab == Tab::Changes && cols >= 29 {
+        header.put(cols - 18, "Diff ›", INFO, true);
+    }
+    for (col, text, _) in side::header_controls(cols) {
+        header.put(col, text, INFO, true);
     }
     lines.insert(0, header.line());
     lines.insert(1, side::tab_row(app.rail.tab, cols).line());
@@ -1099,6 +1091,15 @@ fn context_window(app: &App) -> Option<&Value> {
                 .as_ref()
                 .is_none_or(|selected| !antigravity_context_conflicts(value, selected))
         })
+}
+
+pub(crate) fn last_reported(app: &App) -> Option<String> {
+    let window = context_window(app)?;
+    if window["model"]["providerID"] != "antigravity" {
+        return None;
+    }
+    let total = window["context"]["total"].as_f64()?;
+    Some(format!("Last reported: {} tokens", grouped(total)))
 }
 
 /// The context window's used percent the runtime reported for the selected model, with its
@@ -2088,11 +2089,7 @@ mod tests {
         for expanded in [true, false] {
             let rail = render(&app, 42, 42.0, 24);
             let edge = if expanded {
-                Color::Rgb {
-                    r: 77,
-                    g: 142,
-                    b: 255,
-                }
+                crate::chrome::ACTIVE
             } else {
                 BORDER
             };

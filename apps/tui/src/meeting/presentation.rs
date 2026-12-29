@@ -559,6 +559,7 @@ fn notice(app: &App, item: Item) -> String {
             Op::Start => "Preparing meeting…",
             Op::Control if state.capture_state().is_some() => "Updating audio…",
             Op::Join => "Joining the Meet…",
+            Op::Prompt => "Sending a private question…",
             Op::Speak => "Submitting reviewed speech…",
             Op::Leave => "Leaving meeting…",
             _ => "Updating voice controls…",

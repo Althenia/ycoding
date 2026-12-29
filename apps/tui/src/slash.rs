@@ -1,16 +1,15 @@
 use crate::style::{Color, ContentStyle};
 use crate::{
-    chrome::{LABEL, SUBDUED, SUCCESS, TEXT},
+    chrome::{LABEL, SELECTED, SUBDUED, SUCCESS, TEXT},
     dialog::style,
     palette::Command,
-    terminal::{Ink, Line},
+    terminal::{Ink, Line, safe, trim_cells},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const BORDER: Color = crate::chrome::BORDER;
 const OFFSET: Color = crate::dialog::PANEL;
-const SELECTED: Color = crate::chrome::RAISED;
 const FOOTER: &str = "↑↓ move Enter accept Tab complete Esc close";
 
 #[derive(Clone, Debug)]
@@ -265,22 +264,23 @@ pub(crate) fn popup(
         );
         lines.push(row.line());
     }
-    let pad = entries
+    let longest = entries
         .iter()
         .map(|entry| entry.name.width() + 1)
         .max()
-        .unwrap_or(0)
-        + 2;
-    let column = (((width.saturating_sub(2)) as f64 * 244.0 / 992.0).round() as usize)
+        .unwrap_or(0);
+    let room = end.saturating_sub(4);
+    let column = (width / 4)
         .saturating_sub(5)
-        .max(1);
+        .max(longest.min(room / 2))
+        .min(room);
     let start = window(shown.len(), selected, height);
     let prefix = format!("/{}", search.to_lowercase());
     for (offset, index) in shown.iter().skip(start).take(height).enumerate() {
         let entry = &entries[*index];
         let active = start + offset == selected;
         let mut row = Row::new(width, if active { SELECTED } else { OFFSET });
-        let display = format!("{:<pad$}", format!("/{}", entry.name));
+        let display = trim_cells(&format!("/{}", safe(&entry.name)), column);
         let matched = if display.to_lowercase().starts_with(&prefix) {
             prefix.chars().count()
         } else {
@@ -292,8 +292,11 @@ pub(crate) fn popup(
         let tail = display.chars().skip(matched).collect::<String>();
         row.put(4, &head, accent, true, limit);
         row.put(4 + head.width(), &tail, TEXT, active, limit);
-        let description = format!(" {}", entry.description.trim_start());
-        row.put(4 + column, &description, SUBDUED, false, end);
+        let description = trim_cells(
+            &safe(entry.description.trim_start()),
+            end.saturating_sub(limit + 1),
+        );
+        row.put(limit + 1, &description, SUBDUED, false, end);
         lines.push(row.line());
     }
     lines.push(separator(width));
@@ -377,6 +380,54 @@ pub(crate) fn hidden_text(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compact_command_keeps_its_name_selection_and_editor_edges() {
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_commands".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.transcript.info = serde_json::json!({"id":"ses_commands", "title":"Editor"});
+        app.commands =
+            vec![serde_json::json!({"name":"format-document", "description":"Format this file"})];
+        app.draft.insert("/format-doc");
+        app.slash = Some(0);
+        for (size, left, right) in [((80, 24), 2, 77), ((140, 40), 32, 96)] {
+            app.rail.open = size.0 == 140;
+            let frame = crate::view::frame(&app, size);
+            let grid = crate::testing::grid(&frame);
+            let lines = grid.rows();
+            let choice = lines
+                .iter()
+                .position(|line| line.contains("Format this file"))
+                .unwrap_or_else(|| panic!("{size:?}: {}", lines.join("\n")));
+            assert!(lines[choice].contains("/format-document "));
+            let cells = grid.row(choice);
+            assert_eq!(cells[left].symbol(), "┃");
+            assert_eq!(cells[right].symbol(), "┃");
+            assert_eq!(cells[left].fg, crate::testing::rgb(crate::chrome::ACTIVE));
+            assert!(
+                cells[left + 1..right]
+                    .iter()
+                    .all(|cell| cell.bg == crate::testing::rgb(crate::chrome::SELECTED))
+            );
+            assert!(lines[size.1 - 8].contains("❯  /format-doc"));
+            assert_eq!(app.draft.text(), "/format-doc");
+            if size.0 == 140 {
+                assert!(lines.iter().any(|line| line.contains("Files & artifacts")));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains("No changes reported"))
+                );
+            }
+        }
+    }
 
     #[test]
     fn window_keeps_the_selection_resident() {

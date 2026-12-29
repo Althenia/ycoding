@@ -182,14 +182,14 @@ fn lines(value: &JsonValue, depth: usize, out: &mut String) {
     }
 }
 
-struct Partial {
-    open: std::fs::File,
+pub(crate) struct Partial {
+    pub(crate) open: std::fs::File,
     part: PathBuf,
     path: PathBuf,
 }
 
 impl Partial {
-    fn new(prefix: &str, extension: &str) -> io::Result<Self> {
+    pub(crate) fn new(prefix: &str, extension: &str) -> io::Result<Self> {
         let random = crate::launch::random_hex()?;
         let name = format!(
             "{prefix}-{}-{}-{}-{}-{}.{extension}",
@@ -215,8 +215,9 @@ impl Partial {
         })
     }
 
-    fn finish(self) -> io::Result<String> {
-        std::fs::rename(&self.part, &self.path)?;
+    pub(crate) fn finish(self) -> io::Result<String> {
+        self.open.sync_all()?;
+        std::fs::hard_link(&self.part, &self.path)?;
         Ok(self.path.to_string_lossy().into_owned())
     }
 }

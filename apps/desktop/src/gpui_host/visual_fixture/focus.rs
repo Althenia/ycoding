@@ -592,6 +592,257 @@ fn keyboard_focus(id: &str, window: &mut Window, cx: &mut App) -> Result<FocusHa
     Ok(target)
 }
 
+fn open_main(
+    cx: &mut gpui::AsyncApp,
+    app: Rc<Fixture>,
+    layout: PathBuf,
+    bounds: Bounds<gpui::Pixels>,
+) -> Result<gpui::WindowHandle<Root>, String> {
+    let mut failure = None;
+    let main = cx
+        .open_window(scene_window(bounds), |window, cx| {
+            cx.new(|cx| match Desktop::new(app, layout, window, cx) {
+                Ok(desktop) => Root(Some(desktop)),
+                Err(error) => {
+                    failure = Some(error);
+                    Root(None)
+                }
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    if let Some(error) = failure {
+        let _ = main.update(cx, |_, window, _| window.remove_window());
+        return Err(error);
+    }
+    Ok(main)
+}
+
+async fn check_find_menu(
+    main: gpui::WindowHandle<Root>,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(), String> {
+    use objc2::{
+        class, msg_send,
+        runtime::{AnyObject, Bool, Sel},
+    };
+
+    draw_scene(main.into(), cx)?;
+    if probe("close-find").is_some() {
+        return Err("Find opened before the Edit menu action".into());
+    }
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let menu: *mut AnyObject = msg_send![app, mainMenu];
+        let edit: *mut AnyObject =
+            msg_send![class!(NSString), stringWithUTF8String: c"Edit".as_ptr()];
+        let find: *mut AnyObject =
+            msg_send![class!(NSString), stringWithUTF8String: c"Find in Conversation…".as_ptr()];
+        let menu = menu.as_ref().ok_or("Missing Desktop menu")?;
+        let edit: *mut AnyObject = msg_send![menu, itemWithTitle: edit];
+        let edit = edit.as_ref().ok_or("Missing Edit menu")?;
+        let submenu: *mut AnyObject = msg_send![edit, submenu];
+        let submenu = submenu.as_ref().ok_or("Missing Edit actions")?;
+        let item: *mut AnyObject = msg_send![submenu, itemWithTitle: find];
+        let item = item.as_ref().ok_or("Missing Find in Conversation")?;
+        let action: Option<Sel> = msg_send![item, action];
+        let target: *mut AnyObject = msg_send![item, target];
+        let enabled: Bool = msg_send![item, isEnabled];
+        let action = action.ok_or("Missing Find action")?;
+        if target.is_null() || !enabled.as_bool() {
+            return Err("No active Find target".into());
+        }
+        let sent: Bool = msg_send![app, sendAction: action, to: target, from: item];
+        if !sent.as_bool() {
+            return Err("AppKit refused the Find action".into());
+        }
+    }
+    let controls: &[&str] = if MIRROR_COMPOSER.get() {
+        &["close-find", "app-field-find"]
+    } else {
+        &["close-find"]
+    };
+    real_backend::wait_for_probes(
+        main,
+        cx,
+        std::time::Instant::now() + Duration::from_secs(3),
+        "Edit > Find in Conversation…",
+        controls,
+    )
+    .await?;
+    let active = main
+        .update(cx, |_, window, _| window.is_window_active())
+        .map_err(|error| error.to_string())?;
+    if active || activation_requests() != 0 {
+        return Err("Find in Conversation activated the offscreen window".into());
+    }
+    Ok(())
+}
+
+async fn press(
+    handle: gpui::WindowHandle<Root>,
+    id: &str,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(), String> {
+    draw_scene(handle.into(), cx)?;
+    let [x, y, w, h] = probe(id).ok_or_else(|| format!("Missing {id}"))?;
+    cx.update_window(handle.into(), |_, window, cx| {
+        if w < 24.
+            || h < 24.
+            || x < 0.
+            || y < 0.
+            || px(x + w) > window.viewport_size().width
+            || px(y + h) > window.viewport_size().height
+        {
+            return Err(format!("{id} outside the window: {x},{y} {w}x{h}"));
+        }
+        click_at(window, cx, x + w / 2., y + h / 2.);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())??;
+    real_backend::settle_frames(handle, cx, 3).await;
+    draw_scene(handle.into(), cx)
+}
+
+fn bounds<const N: usize>(controls: [&str; N]) -> Result<[[f32; 4]; N], String> {
+    let mut rects = [[0.; 4]; N];
+    for (id, rect) in controls.into_iter().zip(&mut rects) {
+        *rect = probe(id)
+            .filter(|[_, _, w, h]| *w >= 24. && *h >= 24.)
+            .ok_or_else(|| format!("Missing or undersized {id}"))?;
+    }
+    Ok(rects)
+}
+
+pub(super) async fn setup_continuity(
+    cx: &mut gpui::AsyncApp,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    use real_backend::settle_frames;
+    const DRAFT: &str = "Keep this private · ร่างงาน";
+    const POLICY: [&str; 2] = ["composer-approval", "composer-execution"];
+    let mut chat = Scene::Streaming.state();
+    chat.chat.session.as_mut().unwrap().running = false;
+    chat.chat.tool_session = Some(crate::session_tools::Session {
+        id: SESSION_ID.into(),
+        directory: DIRECTORY.into(),
+        workspace_id: None,
+        parent_id: None,
+        btw: false,
+        standalone: false,
+    });
+    chat.models = pages::models(ui::ModelSource::Session(SESSION_ID.into()));
+    let app = Rc::new(Fixture::new(chat.clone()));
+    let layout = output.join("continuity/layout.json");
+    let surface = cx.update(|cx| Bounds::centered(None, size(px(1440.), px(1000.)), cx));
+    let main = open_main(cx, app.clone(), layout, surface)?;
+    for (width, theme) in [(950., "light"), (1440., "dark")] {
+        main.update(cx, |root, window, cx| {
+            root.0.as_mut().unwrap().appearance.theme = theme;
+            window.resize(size(px(width), px(900.)));
+            cx.notify();
+        })
+        .map_err(|e| e.to_string())?;
+        settle_frames(main, cx, 3).await;
+        draw_scene(main.into(), cx)?;
+        let controls = bounds(POLICY)?;
+        let [footer] = bounds(["status-footer"])?;
+        if footer[2] != width
+            || controls[0][0] + controls[0][2] > controls[1][0]
+            || controls[1][0] + controls[1][2] > width
+        {
+            return Err(format!(
+                "Overlapping or clipped security controls at {width}: {controls:?}, {footer:?}"
+            ));
+        }
+        let [model, chooser] = bounds(["composer-model", "composer-model-menu"])?;
+        if model[1] < footer[1]
+            || model[1] + model[3] > footer[1] + footer[3]
+            || model[0] + model[2] > controls[0][0]
+            || chooser[1] + chooser[3] > footer[1]
+        {
+            return Err(format!(
+                "Expected separate model report in the footer and chooser above it at {width}: {model:?}, {chooser:?}, {footer:?}"
+            ));
+        }
+        let approval = cx
+            .update_window(main.into(), |_, window, cx| {
+                keyboard_focus(POLICY[0], window, cx)
+            })
+            .map_err(|e| e.to_string())??;
+        for (stage, models, expected) in [
+            ("loading", Read::Loading, None),
+            ("unavailable", Read::Unavailable, None),
+            ("failed", Read::Failed("Catalog unavailable".into()), None),
+            ("restored", chat.models.clone(), Some(model)),
+        ] {
+            let mut next = chat.clone();
+            next.models = models;
+            app.state.replace(Arc::new(next));
+            settle_frames(main, cx, 2).await;
+            draw_scene(main.into(), cx)?;
+            let policy = bounds(POLICY)?;
+            let reported = probe("composer-model");
+            let [chooser] = bounds(["composer-model-menu"])?;
+            let focused = main
+                .update(cx, |_, window, _| approval.is_focused(window))
+                .map_err(|e| e.to_string())?;
+            if policy != controls
+                || reported != expected
+                || chooser[1] + chooser[3] > footer[1]
+                || !focused
+            {
+                return Err(format!(
+                    "Model {stage} at {width}: expected footer model {expected:?}, got {reported:?}; chooser {chooser:?}; policy {controls:?} → {policy:?}; Approval focused: {focused}"
+                ));
+            }
+        }
+    }
+    main.update(cx, |root, window, cx| {
+        let desktop = root.0.as_mut().unwrap();
+        window.focus(&desktop.composer.focus_handle(cx), cx);
+        if !desktop.composer.set_text(DRAFT) || !desktop.composer.set_selection(5, 4) {
+            return Err("Could not select part of the private draft".to_owned());
+        }
+        desktop.read_composer();
+        Ok(())
+    })
+    .map_err(|e| e.to_string())??;
+    settle_frames(main, cx, 3).await;
+    let check_draft = |cx: &mut gpui::AsyncApp| -> Result<(), String> {
+        main.update(cx, |root, window, cx| {
+            let desktop = root.0.as_ref().unwrap();
+            if window.is_window_active()
+                || !desktop.composer.focus_handle(cx).is_focused(window)
+                || !desktop.composer.is_native_first_responder()
+                || desktop.composer.selection() != (5, 4)
+                || desktop.composer.text() != DRAFT
+                || desktop.draft.text() != DRAFT
+                || desktop.state.chat.selected_session.as_deref() != Some(SESSION_ID)
+            {
+                return Err(
+                    "Dismissal changed the main Session, native editor focus, draft or selection"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?
+    };
+    check_draft(cx)?;
+    press(main, "composer-commands", cx).await?;
+    bounds(["composer-destination-18"])?;
+    cx.update_window(main.into(), |_, window, cx| key("escape", window, cx))
+        .map_err(|e| e.to_string())?;
+    settle_frames(main, cx, 3).await;
+    check_draft(cx)?;
+    if probe("composer-destination-18").is_some() || !app.admissions.borrow().is_empty() {
+        return Err("Escape did not dismiss only the composer shortcuts".into());
+    }
+    check_find_menu(main, cx).await?;
+    main.update(cx, |_, window, _| window.remove_window())
+        .map_err(|e| e.to_string())
+}
+
 fn focused_control(tab: Tab) -> &'static str {
     match tab {
         Tab::Activity => "companion-child-ses_compare",

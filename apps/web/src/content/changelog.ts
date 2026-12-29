@@ -22,6 +22,86 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.5.0-alpha.2",
+    date: "2026-12-29",
+    title: "Pre-release: Terminal navigation and long replies on Apple Silicon",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Press F2 or Ctrl+P to find a terminal screen by name, group or ID.",
+      },
+      {
+        tag: "Added",
+        text: "Use Ctrl+X then / to search commands without replacing your draft.",
+      },
+      {
+        tag: "Changed",
+        text: "F3 opens Chat, F4 opens Board and F5 opens Timeline for the same Session.",
+      },
+      {
+        tag: "Changed",
+        text: "Press F6 to open Meetings without starting a recording.",
+      },
+      {
+        tag: "Changed",
+        text: "Escape closes the top layer or leaves the editor before it can interrupt foreground work.",
+      },
+      {
+        tag: "Changed",
+        text: "To roll back, restore your previous programs and their matching pre-upgrade backup together.",
+      },
+      {
+        tag: "Fixed",
+        text: "Undo and Copy last now follow the order of messages in the conversation.",
+      },
+      {
+        tag: "Fixed",
+        text: "Opening a chat keeps your Home draft, pasted text and attachments separate.",
+      },
+      {
+        tag: "Fixed",
+        text: "Returning from Find restores the cursor and keeps the selected result in view.",
+      },
+      {
+        tag: "Fixed",
+        text: "Opening a pending decision from command search no longer selects a response for you.",
+      },
+      {
+        tag: "Fixed",
+        text: "Removing a Session closes it immediately and keeps it in Removed, separate from Archived.",
+      },
+      {
+        tag: "Fixed",
+        text: "Deleting a Session hides its descendants while confirmation is pending and keeps their drafts if the request fails.",
+      },
+      {
+        tag: "Fixed",
+        text: "An older update no longer moves a restored Session back to Archived.",
+      },
+      {
+        tag: "Fixed",
+        text: "Refreshing a Project cancels an outdated confirmation instead of applying it to another member.",
+      },
+      {
+        tag: "Fixed",
+        text: "Long reply previews keep the final answer separate from tool output.",
+      },
+      {
+        tag: "Fixed",
+        text: "Reading or searching long replies no longer includes private reasoning in the answer.",
+      },
+      {
+        tag: "Fixed",
+        text: "The Mac app no longer offers interactive controls from an incomplete reply preview.",
+      },
+      {
+        tag: "Fixed",
+        text: "If a reply contains only an unrequested period or ellipsis, YCoding asks once for an answer without repeating actions.",
+      },
+    ],
+  },
+  {
     version: "0.5.0-alpha.1",
     date: "2026-12-28",
     title: "Pre-release: Session history and cache reporting for macOS on Apple Silicon",

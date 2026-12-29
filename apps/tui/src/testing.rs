@@ -8,7 +8,7 @@ pub(crate) fn hex(color: Option<Color>) -> String {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GridCell {
     text: Option<String>,
     pub fg: iocraft::Color,
@@ -171,55 +171,6 @@ pub(crate) fn compare(name: &str, expected: &str, actual: &str) -> Option<String
         expected.lines().nth(line).unwrap_or(""),
         actual.lines().nth(line).unwrap_or("")
     ))
-}
-
-/// Projects the dialog text out of an encoded screen by its painted panel ink.
-/// Coordinates and side gutters can differ between the recorded Bun viewport
-/// and the centered native renderer.
-pub(crate) fn relocated_dialog_text(encoded: &str) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
-    let mut rows = encoded.lines().skip(1);
-    let mut text = String::new();
-    while let (Some(line), Some(style)) = (rows.next(), rows.next()) {
-        let mut at = 0;
-        let mut left = None;
-        let mut right = 0;
-        for run in style.trim_start_matches('~').split_whitespace() {
-            let Some((count, tone)) = run.split_once(':') else {
-                continue;
-            };
-            let Ok(count) = count.parse::<usize>() else {
-                continue;
-            };
-            let bg = tone
-                .rsplit_once('/')
-                .map_or("", |(_, bg)| bg.get(..6).unwrap_or(bg));
-            if matches!(bg, "1d2027" | "adc6ff") {
-                left.get_or_insert(at);
-                right = at + count;
-            }
-            at += count;
-        }
-        if let Some(left) = left {
-            text.extend(
-                line.strip_prefix('|')
-                    .unwrap_or(line)
-                    .graphemes(true)
-                    .skip(left)
-                    .take(right - left),
-            );
-            text.push(' ');
-        }
-    }
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-pub(crate) fn compare_relocated_dialog(name: &str, expected: &str, actual: &str) -> Option<String> {
-    compare(
-        name,
-        &relocated_dialog_text(expected),
-        &relocated_dialog_text(actual),
-    )
 }
 
 pub(crate) fn fixture(name: &str) -> String {

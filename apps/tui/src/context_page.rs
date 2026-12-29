@@ -982,7 +982,9 @@ fn recorded(value: Option<u64>) -> String {
     value.map_or_else(|| "not reported".into(), |value| count(Some(value)))
 }
 
-fn styled(spans: Vec<(crate::style::Color, String)>, width: usize) -> Line {
+type Spans = Vec<(crate::style::Color, String)>;
+
+fn styled(spans: Spans, width: usize) -> Line {
     let mut used = 0;
     let spans = spans
         .into_iter()
@@ -995,12 +997,7 @@ fn styled(spans: Vec<(crate::style::Color, String)>, width: usize) -> Line {
     crate::chrome::line(spans, width, BACKGROUND)
 }
 
-fn ring(
-    app: &App,
-    messages: &[&Value],
-    window: &Window,
-    percent: Option<f64>,
-) -> Vec<Vec<(crate::style::Color, String)>> {
+fn ring(app: &App, messages: &[&Value], window: &Window, percent: Option<f64>) -> Vec<Spans> {
     let filled = percent.map_or(0.0, |value| value / 100.0);
     let shares = categories(messages, window).map(|category| category.total.unwrap_or(0));
     let sum = shares.iter().sum::<u64>();
@@ -1069,12 +1066,12 @@ fn ring(
         .collect()
 }
 
-fn history(app: &App, shown: &Shown, points: &[Point], back: usize, width: usize) -> Vec<Line> {
+fn history(app: &App, shown: &Shown, points: &[Point], back: usize, width: usize) -> Vec<Spans> {
     if points.is_empty() {
         return vec![
-            styled(vec![(LABEL, "Turn history".into())], width),
-            styled(vec![(SUBDUED, "No measured turn yet".into())], width),
-            styled(Vec::new(), width),
+            vec![(LABEL, "Turn history".into())],
+            vec![(SUBDUED, "No measured turn yet".into())],
+            Vec::new(),
         ];
     }
     let selected = points.len() - 1 - back.min(points.len() - 1);
@@ -1130,20 +1127,17 @@ fn history(app: &App, shown: &Shown, points: &[Point], back: usize, width: usize
         (false, false) => "",
     };
     vec![
-        styled(
-            vec![(
-                LABEL,
-                format!(
-                    "Turn history · turn {} of {}{older}",
-                    selected + 1,
-                    points.len()
-                ),
-            )],
-            width,
-        ),
-        styled(bars, width),
-        styled(marks, width),
-        styled(vec![(SUBDUED, note)], width),
+        vec![(
+            LABEL,
+            format!(
+                "Turn history · turn {} of {}{older}",
+                selected + 1,
+                points.len()
+            ),
+        )],
+        bars,
+        marks,
+        vec![(SUBDUED, note)],
     ]
 }
 
@@ -1335,61 +1329,97 @@ pub(crate) fn lines(
         recorded(window.cache_read),
         recorded(window.cache_write)
     );
-    let beside = RING_COLS + 2 + 11 + terminal::cell_width(&counts) <= width;
-    let facts = [
-        format!("Used       {mark}{}", count(window.used)),
-        format!("Limit      {}", count(window.limit)),
-        format!("Remaining  {mark}{}", count(remaining)),
-        format!(
-            "Window     {}",
-            if latest {
-                "latest step".to_owned()
-            } else if shown.walking {
-                "an earlier step".to_owned()
-            } else {
-                format!("{back} steps back")
-            }
-        ),
-        if beside {
-            format!("Cache      {counts}")
-        } else {
-            String::new()
-        },
-        format!("Cache hit  {cache}"),
-        format!(
-            "Step cost  {}",
-            window.cost.map_or_else(
-                || if latest { "—" } else { "not reported" }.to_owned(),
-                |cost| format!("~{}", crate::rail::money(cost))
-            )
-        ),
-    ];
+    let beside_ring = width.saturating_sub(RING_COLS + 2);
+    let used = format!("Used       {mark}{}", count(window.used));
+    let limit = format!("Limit      {}", count(window.limit));
+    let remaining = format!("Remaining  {mark}{}", count(remaining));
+    let step = if latest {
+        "latest step".to_owned()
+    } else if shown.walking {
+        "an earlier step".to_owned()
+    } else if back == 1 {
+        "1 step back".to_owned()
+    } else {
+        format!("{back} steps back")
+    };
+    let step = format!("Window     {step}");
+    let hit = format!("Cache hit  {cache}");
+    let cost = format!(
+        "Step cost  {}",
+        window.cost.map_or_else(
+            || if latest { "—" } else { "not reported" }.to_owned(),
+            |cost| format!("~{}", crate::rail::money(cost))
+        )
+    );
+    let cache = format!("Cache      {counts}");
+    let cache_fits = terminal::cell_width(&cache) <= beside_ring;
+    let history_rows = if points.is_empty() { 3 } else { 4 };
+    let short = height.saturating_sub(3)
+        < RING_ROWS + usize::from(!cache_fits) + history_rows + 2 + CATEGORIES.len();
+    let mut below_split = Vec::new();
+    let column = beside_ring / 2;
+    let paired = short
+        && cache_fits
+        && [&used, &remaining, &hit, &limit, &step, &cost]
+            .into_iter()
+            .all(|fact| terminal::cell_width(fact) + 2 <= column);
+    let facts = if paired {
+        vec![
+            format!("{used:<column$}{limit}"),
+            format!("{remaining:<column$}{step}"),
+            format!("{hit:<column$}{cost}"),
+            cache,
+        ]
+    } else if short {
+        below_split.extend([hit, cost].map(|text| styled(vec![(TEXT, text)], width)));
+        vec![used, limit, remaining, step]
+    } else {
+        vec![
+            used,
+            limit,
+            remaining,
+            step,
+            if cache_fits { cache } else { String::new() },
+            hit,
+            cost,
+        ]
+    };
+    let history_width = if short { beside_ring } else { width };
+    let mut history = history(app, &shown, &points, back, history_width).into_iter();
+    let facts = facts.into_iter().map(|fact| vec![(TEXT, fact)]);
     let mut body = ring(app, &shown.messages, &window, percent)
         .into_iter()
-        .zip(facts)
-        .map(|(mut spans, fact)| {
-            spans.push((TEXT, format!("  {fact}")));
-            styled(spans, width)
+        .zip(facts.chain(history.by_ref()))
+        .map(|(mut dial, row)| {
+            dial.push((TEXT, "  ".into()));
+            dial.extend(row);
+            styled(dial, width)
         })
         .collect::<Vec<_>>();
-    if !beside {
+    if !cache_fits || (short && !paired) {
         let label = "Cache  ";
+        let rows = if short { &mut below_split } else { &mut body };
         if terminal::cell_width(label) + terminal::cell_width(&counts) <= width {
-            body.push(styled(vec![(LABEL, label.into()), (TEXT, counts)], width));
+            rows.push(styled(vec![(LABEL, label.into()), (TEXT, counts)], width));
         } else {
-            body.push(styled(vec![(LABEL, "Cache".into())], width));
-            body.extend(
+            rows.push(styled(vec![(LABEL, "Cache".into())], width));
+            rows.extend(
                 terminal::wrap_words(&counts, width)
                     .into_iter()
                     .map(|line| styled(vec![(TEXT, line)], width)),
             );
         }
     }
-    body.extend(history(app, &shown, &points, back, width));
-    body.push(styled(
+    body.extend(history.map(|row| styled(row, width)));
+    let compaction = styled(
         vec![(LABEL, "Compaction  ".into()), (TEXT, compaction(&shown))],
         width,
-    ));
+    );
+    if short {
+        below_split.push(compaction);
+    } else {
+        body.push(compaction);
+    }
     body.push(styled(
         vec![(
             LABEL,
@@ -1406,16 +1436,13 @@ pub(crate) fn lines(
         width,
     ));
     let bar = width.saturating_sub(40).min(24);
-    let mut selected_line = 0;
+    let mut selected_end = 0;
     for (index, category) in categories(&shown.messages, &window).into_iter().enumerate() {
         let open = page.open.contains(&index);
         let share = category
             .total
             .zip(split_total.filter(|total| *total > 0))
             .map(|(value, total)| value as f64 / total as f64);
-        if page.row == index {
-            selected_line = body.len();
-        }
         let filled = share.map_or(0, |share| (share * bar as f64).round() as usize);
         body.push(styled(
             vec![
@@ -1457,7 +1484,11 @@ pub(crate) fn lines(
                 ));
             }
         }
+        if page.row == index {
+            selected_end = body.len();
+        }
     }
+    body.extend(below_split);
     body.push(styled(
         vec![(
             LABEL,
@@ -1500,19 +1531,18 @@ pub(crate) fn lines(
         || "Context breakdown".to_owned(),
         |source| format!("Context breakdown · {}", source.name),
     );
-    let room = height.saturating_sub(3);
-    let start = if page.scroll == 0 {
-        (selected_line + 1).saturating_sub(room)
-    } else {
-        page.scroll.min(body.len().saturating_sub(room))
-    };
-    let mut lines = vec![
-        Line::new(terminal::trim_cells(&title, width), Ink::Chrome),
-        Line::new(
+    let mut lines = vec![Line::new(terminal::trim_cells(&title, width), Ink::Chrome)];
+    if !short || shown.notice.is_some() {
+        lines.push(Line::new(
             terminal::trim_cells(shown.notice.as_deref().unwrap_or_default(), width),
             Ink::Subdued,
-        ),
-    ];
+        ));
+    }
+    let room = height.saturating_sub(lines.len() + 1);
+    let start = selected_end
+        .saturating_sub(room)
+        .saturating_add(page.scroll)
+        .min(body.len().saturating_sub(room));
     lines.extend(body.into_iter().skip(start).take(room));
     if height >= 3 {
         lines.resize_with(height - 1, || Line::new("", Ink::Normal));

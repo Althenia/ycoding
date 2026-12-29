@@ -3358,12 +3358,7 @@ impl Desktop {
                         .child(value.label()),
                 )
         });
-        let content = div()
-            .id("voice-lab-body")
-            .scene_probe("voice-lab-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+        let content = scroll_viewport(div(), "voice-lab-body")
             .px(px(inset))
             .pb(px(if compact { 13. } else { 16. }));
         let content = content

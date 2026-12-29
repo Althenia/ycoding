@@ -1641,12 +1641,13 @@ impl Workspace {
 
     pub(crate) async fn message_part(
         &self,
+        revision: Revision,
         id: &str,
         message: &str,
         offset: u64,
     ) -> Result<AtRevision<SessionData<crate::ui::MessageSlice>>, WorkspaceError> {
         validate_session(id)?;
-        let lease = self.lease(None, false)?;
+        let lease = self.lease(Some(revision), false)?;
         let value = self
             .read(
                 &lease,
@@ -1659,13 +1660,31 @@ impl Workspace {
             )
             .await?;
         let slice = field(&value, "slice")?;
+        let body = text(slice, "text")?;
+        let start = integer(slice, "offset")?;
+        let total = integer(slice, "total")?;
+        let next = optional_integer(slice, "next")?;
+        let version = text(slice, "revision")?;
+        let end = start.checked_add(body.len() as u64).ok_or(INVALID_DATA)?;
+        if text(field(&value, "data")?, "id")? != message
+            || version.is_empty()
+            || version.len() > 64
+            || start > offset
+            || end > total
+            || body.len() as u64 > crate::ui::SLICE_BYTES
+            || (body.is_empty() && start != total)
+            || next != (end < total).then_some(end)
+        {
+            return Err(INVALID_DATA);
+        }
         Ok(lease.at(SessionData {
             session_id: id.into(),
             data: crate::ui::MessageSlice {
-                text: text(slice, "text")?.into(),
-                offset: integer(slice, "offset")?,
-                next: optional_integer(slice, "next")?,
-                total: integer(slice, "total")?,
+                revision: version.into(),
+                text: crate::view::safe_text(body),
+                offset: start,
+                next,
+                total,
             },
         }))
     }
@@ -1700,8 +1719,9 @@ impl Workspace {
                     Step::Start(_) => markdown.clear(),
                     Step::Message(message) => {
                         let item = from_domain(ycoding_client::from_json(message));
-                        for message in Self::project_messages(&[item], &mut Vec::new())
-                            .map_err(Error::other)?
+                        for message in
+                            Self::project_messages(&[item], &HashSet::new(), &mut Vec::new())
+                                .map_err(Error::other)?
                         {
                             crate::view::append_transcript_markdown(
                                 &mut markdown,
@@ -1724,7 +1744,7 @@ impl Workspace {
         let mut model_usage = Vec::new();
         let items = page.messages.as_slice();
         let context = crate::companion::context_report(items);
-        let messages = Self::project_messages(items, &mut model_usage)?;
+        let messages = Self::project_messages(items, &page.large, &mut model_usage)?;
         Ok(Transcript {
             messages,
             context_transcript: crate::companion::ContextTranscript {
@@ -1740,6 +1760,7 @@ impl Workspace {
 
     fn project_messages(
         items: &[Value],
+        large: &HashSet<String>,
         model_usage: &mut Vec<(u64, ModelChoice)>,
     ) -> Result<Vec<Message>, WorkspaceError> {
         let mut messages = Vec::new();
@@ -1901,6 +1922,10 @@ impl Workspace {
                     {
                         model_usage.push((created, choice));
                     }
+                    let shortened = large.contains(&id);
+                    if shortened {
+                        parts.push(MessagePart::Shortened);
+                    }
                     if let Some(error) = error {
                         let reason = error["message"]
                             .as_str()
@@ -1913,7 +1938,8 @@ impl Workspace {
                             completed,
                         });
                     }
-                    let silent = error.is_none()
+                    let silent = !shortened
+                        && error.is_none()
                         && matches!(
                             message.get("finish").and_then(Value::as_str),
                             Some("stop" | "length" | "content-filter")
@@ -4510,6 +4536,209 @@ mod response_visibility_tests {
         let mut rows = Workspace::project_transcript(page).unwrap().messages;
         assert_eq!(rows.len(), 1);
         ui_transcript_message(rows.pop().unwrap())
+    }
+
+    const COOLER: &str = include_str!("../../schema/tests/fixtures/ui-v2/cooler.md");
+
+    fn reply_page(content: Value, shortened: bool, oversized: bool) -> Page {
+        let mut page = Page::parse(
+            &json!({
+                "sourceEpoch":"epoch", "session":{"id":"ses_response"},
+                "watermark":{"aggregateID":"ses_response", "seq":20},
+                "oversized":if oversized { vec!["msg_answer"] } else { vec![] },
+                "messages":[
+                    {"type":"user", "id":"msg_ask", "time":{"created":1}, "text":"What changed?"},
+                    {"type":"assistant", "id":"msg_answer", "agent":"build", "metadata":{"ycoding.shortened":shortened},
+                     "time":{"created":2,"completed":9}, "finish":"stop", "content":content}
+                ]
+            }),
+            "ses_response",
+        ).unwrap();
+        page.origin = Some(url::Url::parse("http://localhost/").unwrap());
+        page.paged = true;
+        page
+    }
+
+    fn reply_state(page: Page) -> ui::State {
+        let transcript = Workspace::project_transcript(page).unwrap();
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_response".into());
+        state.chat.transcript_pages = Some(ui::TranscriptPages {
+            revision: 4,
+            generation: state.connection.generation,
+            page: transcript.page,
+            loading: false,
+            error: None,
+            prepend: 0,
+            reading: Default::default(),
+        });
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: transcript
+                .messages
+                .into_iter()
+                .map(ui_transcript_message)
+                .collect(),
+        });
+        state
+    }
+
+    #[test]
+    fn shortened_assistant_keeps_the_answer_but_not_a_composition_or_a_follow_up_target() {
+        let answer = format!("**Measured result**\n\n{COOLER}");
+        let content = json!([
+            {"type":"tool","id":"call_check","name":"shell","state":{"status":"completed","input":{},"structured":{"exit":0},"content":[]}},
+            {"type":"text","phase":"final_answer","text":answer}
+        ]);
+        let target = ui::AnswerTarget {
+            key: crate::scenario_sync::Key {
+                message: "msg_answer".into(),
+                part: 1,
+                block: "cooler".into(),
+            },
+            revision: 1,
+            part: None,
+        };
+        for shortened in [false, true] {
+            let page = reply_page(content.clone(), shortened, shortened);
+            let state = reply_state(Page::refresh(Some(&page), page.clone(), None).unwrap());
+            let messages = view::visible(&state.chat.transcript, Some(4)).unwrap();
+            let reply = &messages[1];
+            assert_eq!(reply.text, answer);
+            assert_eq!(view::message_markdown(reply), answer);
+            let blocks = view::transcript_blocks(reply, Default::default());
+            assert!(
+                matches!(&blocks[..], [view::TranscriptBlock::Tools { .. }, view::TranscriptBlock::Text { text, .. }] if text == &answer)
+            );
+            let units = atelier::units(messages, false);
+            let unit = &units[0];
+            assert_eq!(unit.shells[0].part, "call_check");
+            assert!(unit.answer.as_deref().unwrap().contains("Measured result"));
+            assert_eq!(unit.blocks.is_empty(), shortened);
+            assert_eq!(unit.source.contains("```ycoding-ui"), !shortened);
+            assert_eq!(
+                view::answer_target_state(&state, "ses_response", &target),
+                if shortened {
+                    view::AnswerTargetState::Unavailable
+                } else {
+                    view::AnswerTargetState::Current
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn shortened_assistant_without_visible_parts_is_not_a_silent_reply() {
+        let page = reply_page(json!([]), true, false);
+        let state = reply_state(page);
+        let messages = view::visible(&state.chat.transcript, Some(4)).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(!view::only_silence(&messages[1]));
+        assert!(!messages[1].parts.contains(&ui::MessagePart::Unanswered));
+        assert!(
+            state
+                .chat
+                .transcript_pages
+                .unwrap()
+                .page
+                .large
+                .contains("msg_answer")
+        );
+    }
+
+    #[test]
+    fn shortened_assistant_without_a_typed_marker_never_promotes_shell_source_on_reopen() {
+        let content = json!([{"type":"text","text":format!("shell __file__\n{COOLER}")}]);
+        let old = reply_page(content.clone(), false, true);
+        let state = reply_state(old.clone());
+        let messages = view::visible(&state.chat.transcript, Some(4)).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].text.is_empty());
+        assert!(view::transcript_blocks(&messages[1], Default::default()).is_empty());
+        let mut full = reply_page(content, false, false);
+        std::sync::Arc::make_mut(&mut full.messages).remove(0);
+        let refreshed = Page::refresh(Some(&old), full, None).unwrap();
+        assert!(refreshed.large.is_empty());
+        let restored = reply_state(refreshed);
+        let rows = view::visible(&restored.chat.transcript, Some(4)).unwrap();
+        assert!(rows[1].text.starts_with("shell __file__"));
+        assert_eq!(atelier::units(rows, false)[0].blocks.len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn shortened_assistant_focus_keeps_markdown_and_opens_the_original_without_a_simulator(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{gpui_view, presentation};
+        use gpui::{Context, Window, prelude::*};
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Focus {
+            state: ui::State,
+            interaction: gpui_view::TranscriptUi,
+            actions: Rc<RefCell<Vec<ui::Intent>>>,
+        }
+        impl Render for Focus {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = view::visible(&self.state.chat.transcript, Some(4)).unwrap();
+                let actions = self.actions.clone();
+                gpui::div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(gpui_view::focus_sheet(
+                        &self.state,
+                        &atelier::units(rows, false),
+                        None,
+                        None,
+                        presentation::Presentation::default(),
+                        presentation::shell_palette("dark", true),
+                        false,
+                        Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                        Rc::new(|_, _, _, _| {}),
+                        &self.interaction,
+                    ))
+            }
+        }
+        let state = reply_state(reply_page(
+            json!([{"type":"text", "text":COOLER}]),
+            true,
+            false,
+        ));
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let capture = actions.clone();
+        let (_, window) = cx.add_window_view(move |_, _| Focus {
+            state,
+            interaction: Default::default(),
+            actions: capture,
+        });
+        window.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(2400.)));
+        window.run_until_parked();
+        assert!(window.debug_bounds("focus-reply-msg_answer").is_some());
+        assert!(
+            window
+                .debug_bounds("intelligent-msg_answer-cooler")
+                .is_none()
+        );
+        let button = window
+            .debug_bounds("message-part-first-msg_answer")
+            .unwrap();
+        window.simulate_click(button.center(), Default::default());
+        assert_eq!(
+            *actions.borrow(),
+            [ui::Intent::ReadMessagePart {
+                revision: 4,
+                session_id: "ses_response".into(),
+                message: "msg_answer".into(),
+                offset: 0
+            }]
+        );
     }
 
     #[test]

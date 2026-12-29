@@ -1,5 +1,5 @@
-use crate::style::Color;
 use crate::{
+    chrome::{BACKGROUND, LABEL, SUBDUED, line},
     dialog::style,
     session::App,
     terminal::{self, Editor, Key, Line},
@@ -14,14 +14,14 @@ use std::{
     io,
     rc::Rc,
 };
-use unicode_segmentation::UnicodeSegmentation;
 use ycoding_client::transcript::Place;
 
-const HINT: &str = "enter/↓ next · shift+enter/↑ previous · esc close";
-const LABEL: Color = crate::chrome::LABEL;
-const SUBDUED: Color = crate::chrome::SUBDUED;
-const BACKGROUND: Color = crate::chrome::BACKGROUND;
-pub(crate) const ACTIVE: Color = crate::chrome::INFO;
+const PLACEHOLDER: &str = "in active history";
+const HINTS: [&str; 3] = [
+    "enter/↓ next · shift+enter/↑ previous · esc close",
+    "↓ next · ↑ previous · esc close",
+    "esc close",
+];
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -103,7 +103,7 @@ impl Hits {
 pub(crate) struct Match {
     pub message: String,
     pub part: String,
-    nth: usize,
+    pub(crate) nth: usize,
 }
 
 pub(crate) fn open(app: &mut App) {
@@ -115,6 +115,10 @@ pub(crate) fn open(app: &mut App) {
 
 pub(crate) fn engaged(app: &App) -> bool {
     app.find.open
+}
+
+pub(crate) fn query(app: &App) -> String {
+    app.find.query.text().trim().to_owned()
 }
 
 pub(crate) fn page_cursor(app: &App) -> Option<&str> {
@@ -130,7 +134,7 @@ pub(crate) fn page_cursor(app: &App) -> Option<&str> {
 
 fn pending_pages(app: &App) -> bool {
     engaged(app)
-        && !app.find.query.text().trim().is_empty()
+        && !query(app).is_empty()
         && if app.transcript.bounded {
             app.find.seeking || app.find.page_failed
         } else {
@@ -143,7 +147,7 @@ fn seek(app: &mut App, from: Place, wrapped: bool) {
     app.find.page_failed = false;
     app.find.wrapped = wrapped;
     app.transcript.want(Place::Search {
-        text: app.find.query.text().trim().to_owned(),
+        text: query(app),
         from: Box::new(from),
     });
 }
@@ -175,7 +179,7 @@ pub(crate) fn settled(app: &mut App, session: &str, place: &Place, page: &Value)
     let Place::Search { text, .. } = place else {
         return Ok(());
     };
-    if !engaged(app) || !app.find.seeking || app.find.query.text().trim() != text {
+    if !engaged(app) || !app.find.seeking || query(app) != *text {
         return Ok(());
     }
     let forward = place.forward();
@@ -250,7 +254,7 @@ fn nearest(app: &App, message: &str, forward: bool) -> Option<Match> {
 }
 
 pub(crate) fn paged(app: &mut App, loaded: bool) {
-    if !engaged(app) || app.find.query.text().trim().is_empty() {
+    if !engaged(app) || query(app).is_empty() {
         return;
     }
     app.find.page_failed = !loaded;
@@ -283,9 +287,11 @@ pub(crate) fn key(app: &mut App, key: &Key) -> bool {
         | Key::Home
         | Key::End
         | Key::Ctrl('u') => {
-            let before = app.find.query.text().clone();
+            let before = app.find.query.text();
             let input = match key {
-                Key::Paste(text) => Key::Paste(text.replace('\n', " ")),
+                Key::Paste(text) => {
+                    Key::Paste(text.replace("\r\n", " ").replace(['\n', '\r'], " "))
+                }
                 key => key.clone(),
             };
             app.find.query.edit(input);
@@ -297,7 +303,7 @@ pub(crate) fn key(app: &mut App, key: &Key) -> bool {
                 app.find.active = first.clone();
                 if let Some(found) = first {
                     jump(app, &found);
-                } else if !app.find.query.text().trim().is_empty() {
+                } else if !query(app).is_empty() {
                     seek_beyond(app, false);
                 }
             }
@@ -309,7 +315,7 @@ pub(crate) fn key(app: &mut App, key: &Key) -> bool {
 
 fn step(app: &mut App, direction: isize) {
     let found = matches(app);
-    if app.find.seeking || app.find.query.text().trim().is_empty() {
+    if app.find.seeking || query(app).is_empty() {
         return;
     }
     if found.is_empty() {
@@ -345,7 +351,10 @@ fn jump(app: &mut App, found: &Match) {
 }
 
 pub(crate) fn matches(app: &App) -> Rc<Matches> {
-    let query = app.find.query.text().trim().to_lowercase();
+    if app.find.query.is_empty() {
+        return Rc::default();
+    }
+    let query = query(app).to_lowercase();
     if query.is_empty() {
         return Rc::default();
     }
@@ -438,7 +447,7 @@ pub(crate) fn active(app: &App) -> Option<Match> {
 }
 
 pub(crate) fn bar(app: &App, width: usize) -> Option<(Vec<Line>, usize)> {
-    if !app.find.open {
+    if !app.find.open || width == 0 {
         return None;
     }
     let found = matches(app);
@@ -464,82 +473,53 @@ pub(crate) fn bar(app: &App, width: usize) -> Option<(Vec<Line>, usize)> {
             found.len(),
             if more { "+" } else { "" }
         )
-    } else if !app.find.query.text().is_empty() {
+    } else if !query(app).is_empty() {
         "No matches".into()
     } else {
         String::new()
     };
-    let (text, fg) = if app.find.query.text().is_empty() {
-        ("Find in active history".to_owned(), SUBDUED)
+    let inset = if width >= 24 { 3 } else { 0 };
+    let label = if width >= 6 { "Find " } else { "" };
+    let start = inset + label.len();
+    let room = width.saturating_sub(start + inset);
+    let mut status = terminal::trim_cells(&count, room.saturating_sub(2));
+    let remaining = room - terminal::cell_width(&status) - usize::from(!status.is_empty());
+    let input = &app.find.query;
+    let desired = PLACEHOLDER.len().max(terminal::cell_width(&input.text()));
+    if let Some(hint) = HINTS
+        .into_iter()
+        .find(|hint| desired + 1 + terminal::cell_width(hint) <= remaining)
+    {
+        if !status.is_empty() {
+            status.push(' ');
+        }
+        status.push_str(hint);
+    }
+    let field = room - terminal::cell_width(&status);
+    let (value, cursor, color) = if input.is_empty() {
+        (
+            terminal::trim_cells(PLACEHOLDER, field.saturating_sub(1)),
+            0,
+            SUBDUED,
+        )
     } else {
-        (terminal::safe(&app.find.query.text()), LABEL)
+        let (rows, (col, _)) = input.view(field.saturating_sub(1), 1);
+        (rows.into_iter().next().unwrap_or_default(), col, LABEL)
     };
-    let hint = terminal::cell_width(HINT) as f64;
-    let counted = terminal::cell_width(&count) as f64;
-    let room = width.saturating_sub(9) as f64;
-    let minimum = (terminal::cell_width(&text) + 1) as f64;
-    let fixed = 4.0 + counted + hint;
-    let (label, input, counted, hint) = if fixed + minimum <= room {
-        (4.0, room - fixed, counted, hint)
-    } else {
-        let scale = 1.0 - (fixed + minimum - room).min(fixed) / fixed;
-        (4.0 * scale, minimum, counted * scale, hint * scale)
-    };
-    let start = 3.0 + label + 1.0;
-    let count_at = start + input + 1.0;
-    let hint_at = count_at + counted + 1.0;
-    let column = |value: f64| value.floor() as usize;
-    let shown = terminal::trim_cells(&text, column(input));
-    let rows = terminal::wrap(HINT, (hint.floor() as usize).max(1));
-    let base = style(SUBDUED, BACKGROUND, false);
-    let mut cells = vec![
-        (3, "Find".to_owned(), style(LABEL, BACKGROUND, false)),
-        (column(start), shown, style(fg, BACKGROUND, false)),
+    let gap = field.saturating_sub(terminal::cell_width(&value));
+    let spans = vec![
+        (
+            style(LABEL, BACKGROUND, false),
+            format!("{}{label}", " ".repeat(inset)),
+        ),
+        (style(color, BACKGROUND, false), value),
+        (
+            style(SUBDUED, BACKGROUND, false),
+            format!("{}{status}", " ".repeat(gap)),
+        ),
     ];
-    if !count.is_empty() {
-        cells.push((column(count_at), count, base));
-    }
-    let lines = rows
-        .iter()
-        .enumerate()
-        .map(|(index, hint)| {
-            let mut cells = if index == 0 {
-                cells.clone()
-            } else {
-                Vec::new()
-            };
-            cells.push((column(hint_at), hint.clone(), base));
-            painted(width, cells)
-        })
-        .collect::<Vec<_>>();
-    let cursor = column(start) + app.find.query.cursor_cells().min(column(input));
-    Some((lines, cursor))
-}
-
-fn painted(width: usize, cells: Vec<(usize, String, crate::style::ContentStyle)>) -> Line {
-    let mut row = vec![(style(SUBDUED, BACKGROUND, false), " ".to_owned()); width];
-    for (column, text, cell) in cells {
-        let mut at = column;
-        for grapheme in text.graphemes(true) {
-            let size = terminal::cell_width(grapheme);
-            if size == 0 || at + size > width {
-                continue;
-            }
-            row[at] = (cell, grapheme.to_owned());
-            for offset in 1..size {
-                row[at + offset].1 = String::new();
-            }
-            at += size;
-        }
-    }
-    let mut spans: Vec<(crate::style::ContentStyle, String)> = Vec::new();
-    for (cell, text) in row {
-        match spans.last_mut() {
-            Some((last, value)) if *last == cell => value.push_str(&text),
-            _ => spans.push((cell, text)),
-        }
-    }
-    crate::chrome::line(spans, width, BACKGROUND)
+    let caret = start + cursor.min(field.saturating_sub(1));
+    Some((vec![line(spans, width, BACKGROUND)], caret))
 }
 
 #[cfg(test)]
@@ -587,7 +567,56 @@ mod tests {
         app.press(Key::Escape, size);
         failures.extend(check("find-close", &app, size));
         assert!(app.draft.text().is_empty());
+        assert_eq!(crate::view::frame(&app, size).cursor, Some((8, 42)));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn find_keeps_the_query_caret_and_status_above_the_draft() {
+        let mut app = sample();
+        let size = (80, 24);
+        app.draft.insert("Unsent draft");
+        app.press(Key::Escape, size);
+        assert_eq!(crate::view::frame(&app, size).cursor, None);
+        crate::browse::palette(&mut app, "Find in active history", size);
+        let frame = crate::view::frame(&app, size);
+        assert_eq!(frame.cursor, Some((10, 14)));
+        assert!(frame.lines[14].text.contains("Find in active history"));
+        assert!(frame.lines[14].text.contains("esc close"));
+        let tail = frame.lines[4..14]
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>();
+        app.press(Key::Paste(format!("start{}終", "界".repeat(80))), size);
+        for (key, visible) in [(Key::Home, "start"), (Key::End, "終")] {
+            app.press(key.clone(), size);
+            let frame = crate::view::frame(&app, size);
+            let (col, row) = frame.cursor.unwrap();
+            assert_eq!(row, 14);
+            let line = &frame.lines[14].text;
+            let (field, _) = line.split_once("No matches").unwrap();
+            assert!(
+                field.starts_with("     Find ") && field.contains(visible),
+                "{line}"
+            );
+            assert!(usize::from(col) < terminal::cell_width(field));
+            assert_eq!(
+                usize::from(col),
+                if key == Key::Home {
+                    10
+                } else {
+                    terminal::cell_width(field.trim_end())
+                }
+            );
+            for (row, text) in frame.lines[4..14].iter().zip(&tail) {
+                assert_eq!(&row.text, text);
+            }
+        }
+        app.press(Key::Escape, size);
+        assert_eq!(app.draft.text(), "Unsent draft");
+        assert_eq!(crate::view::frame(&app, size).cursor, Some((20, 16)));
+        assert!(!engaged(&app));
+        assert!(!app.has_local_submissions());
     }
 
     #[test]
@@ -610,6 +639,18 @@ mod tests {
         key(&mut app, &Key::Paste("hidden needle".into()));
         assert_eq!(page_cursor(&app), Some("first"));
         assert!(bar(&app, 110).unwrap().0[0].text.contains("Searching"));
+        paged(&mut app, false);
+        let stopped = crate::view::frame(&app, (80, 24));
+        assert!(
+            stopped.lines[14]
+                .text
+                .contains("Search stopped: older history could not be read")
+        );
+        assert_eq!(stopped.cursor, Some((23, 14)));
+        assert_eq!(page_cursor(&app), None);
+        app.press(Key::Backspace, (80, 24));
+        app.press(Key::Char('e'), (80, 24));
+        assert_eq!(page_cursor(&app), Some("first"));
         app.paging = true;
         assert_eq!(page_cursor(&app), None);
         app.paging = false;

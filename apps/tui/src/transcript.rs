@@ -444,7 +444,7 @@ impl Transcript {
         {
             kept.extend(pending.into_iter().rev());
             if let Some(canonical) = canonical {
-                let mut message = Value::clone(canonical);
+                let mut message = page.resident(canonical);
                 if message["type"] == "assistant"
                     && let Some(id) = field(&message, "id").map(str::to_owned)
                 {
@@ -567,7 +567,7 @@ impl Transcript {
             .collect();
         let mut earlier = Vec::new();
         let mut projected = BTreeSet::new();
-        for message in page.messages {
+        for &message in &page.messages {
             let Some(id) = field(message, "id").filter(|id| !deleted.contains(*id)) else {
                 continue;
             };
@@ -581,7 +581,7 @@ impl Transcript {
                 projected.insert(id);
             }
             if confirmed || !seen.contains(id) {
-                earlier.push(message.clone());
+                earlier.push(page.resident(message));
             }
         }
         self.messages
@@ -615,6 +615,21 @@ impl Transcript {
             self.head_token = None;
         }
         Ok(true)
+    }
+
+    pub fn staged_message(&self) -> Option<&str> {
+        field(&self.info["revert"], "messageID")
+    }
+
+    pub fn before_staged(&self) -> &[Value] {
+        let messages = self.newest();
+        let Some(id) = self.staged_message() else {
+            return messages;
+        };
+        let at = messages
+            .iter()
+            .position(|message| field(message, "id") == Some(id));
+        &messages[..at.unwrap_or_default()]
     }
 
     pub fn recorded(&self) -> Vec<&Value> {
@@ -1525,6 +1540,7 @@ fn dots_write_notice(session: &str, event: &Value) -> Option<Value> {
 struct Page<'a> {
     rows: &'a [Value],
     messages: Vec<&'a Value>,
+    oversized: BTreeSet<&'a str>,
     compactions: Vec<Compaction>,
     before: Option<&'a str>,
     after: Option<&'a str>,
@@ -1577,15 +1593,40 @@ impl<'a> Page<'a> {
                 });
             }
         }
+        let oversized = snapshot["oversized"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| ids.contains(*id))
+            .collect();
         Ok(Self {
             rows,
             messages,
+            oversized,
             compactions,
             before: field(snapshot, "before"),
             after: field(snapshot, "after"),
             through,
             head_token,
             head_unchanged,
+        })
+    }
+
+    fn resident(&self, row: &Value) -> Value {
+        if row["type"] != "assistant"
+            || crate::answer::shortened(row)
+            || !field(row, "id").is_some_and(|id| self.oversized.contains(id))
+        {
+            return row.clone();
+        }
+        json!({
+            "id": row["id"],
+            "type": "assistant",
+            "time": row["time"],
+            "finish": row["finish"],
+            "error": row["error"],
+            "metadata": {"ycoding.shortened": true}
         })
     }
 
@@ -1687,6 +1728,72 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .to_owned()
+    }
+
+    #[test]
+    fn a_shortened_private_step_creates_no_reply_or_preview_row() {
+        let mut app = stream_app();
+        let mut page = stream_page(3, json!([]), true);
+        page["messages"][1]["metadata"] = json!({"ycoding.shortened":true});
+        page["oversized"] = json!(["msg_reply"]);
+        open(&mut app, page);
+        let view = stream_screen(&mut app);
+        assert!(!view.contains("Preview · Export"), "{view}");
+        assert!(!view.contains("without writing an answer"), "{view}");
+        assert!(!view.contains("✦  YCoding"), "{view}");
+    }
+
+    #[test]
+    fn an_oversized_assistant_cannot_pass_flattened_tool_output_off_as_an_answer() {
+        for older in [false, true] {
+            let mut app = stream_app();
+            app.transcript.running = false;
+            let mut page = stream_page(
+                3,
+                json!([{"type":"text","text":"**Shell output is not the answer**"}]),
+                true,
+            );
+            page["oversized"] = json!(["msg_reply"]);
+            if older {
+                open(&mut app, snapshot("epoch_a", 3, Some("p1"), &["msg_newer"]));
+                assert!(
+                    app.transcript
+                        .older("ses_a", "epoch_a", "p1", page)
+                        .unwrap()
+                );
+            } else {
+                open(&mut app, page);
+            }
+            let shown = stream_screen(&mut app);
+            assert!(!shown.contains("Shell output is not the answer"), "{shown}");
+            assert_eq!(
+                shown
+                    .matches("Preview · Export for the full message")
+                    .count(),
+                1,
+                "{shown}"
+            );
+            assert!(!shown.contains("without writing an answer"), "{shown}");
+            assert!(crate::message_menu::content(&app, "msg_reply").is_none());
+            let mut page =
+                stream_page(4, json!([{"type":"text","text":"**Actual answer**"}]), true);
+            page["oversized"] = json!(["msg_reply"]);
+            page["messages"][1]["metadata"] = json!({"ycoding.shortened":true});
+            open(&mut app, page);
+            let typed = stream_screen(&mut app);
+            assert_eq!(typed.matches("Actual answer").count(), 1, "{typed}");
+            assert!(
+                typed.contains("Preview · Export for the full message"),
+                "{typed}"
+            );
+            open(
+                &mut app,
+                stream_page(5, json!([{"type":"text","text":"**Full answer**"}]), true),
+            );
+            let full = stream_screen(&mut app);
+            assert!(full.contains("Full answer"), "{full}");
+            assert!(!full.contains("Preview · Export"), "{full}");
+        }
     }
 
     #[test]

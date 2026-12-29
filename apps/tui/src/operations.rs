@@ -11,10 +11,18 @@ use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use ycoding_client::{Client, Location, Scope};
+
+fn request_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) const BATCH: usize = 30;
 const STATES: [&str; 5] = ["All states", "Active", "Stopped", "Failed", "Completed"];
@@ -24,7 +32,7 @@ const PAGES: usize = 50;
 
 mod aside;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Agent,
     Shell,
@@ -50,6 +58,60 @@ pub(crate) struct Row {
     pub pid: Option<u64>,
     pub exit: Option<i64>,
     pub run: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub kind: Kind,
+    pub id: String,
+    pub owner: String,
+    pub started: u64,
+    pub run: Option<u64>,
+}
+
+impl Target {
+    pub(crate) fn agent(task: &Value) -> Option<Self> {
+        Some(Self {
+            kind: Kind::Agent,
+            id: field(task, "sessionID")?.into(),
+            owner: field(task, "parentID")?.into(),
+            started: number(&task["time"]["created"])?,
+            run: Some(number(&task["run"])?),
+        })
+    }
+
+    pub(crate) fn shell(shell: &shell::Shell) -> Option<Self> {
+        if field(&shell.info["metadata"], "sessionID") != Some(shell.owner.as_str())
+            || field(&shell.info, "id") != Some(shell.id.as_str())
+        {
+            return None;
+        }
+        Some(Self {
+            kind: Kind::Shell,
+            id: shell.id.clone(),
+            owner: shell.owner.clone(),
+            started: number(&shell.info["time"]["started"])?,
+            run: None,
+        })
+    }
+
+    pub(crate) fn recorded(row: &Row) -> Self {
+        Self {
+            kind: row.kind,
+            id: row.id.clone(),
+            owner: row.owner.clone(),
+            started: row.started,
+            run: row.run,
+        }
+    }
+
+    fn matches(&self, row: &Row) -> bool {
+        self.kind == row.kind
+            && self.id == row.id
+            && self.owner == row.owner
+            && self.started == row.started
+            && self.run == row.run
+    }
 }
 
 impl Row {
@@ -105,7 +167,7 @@ impl Row {
     }
 }
 
-fn active(state: &str) -> bool {
+pub(crate) fn active(state: &str) -> bool {
     matches!(
         state,
         "starting" | "running" | "waiting" | "supervising" | "cancelling"
@@ -310,6 +372,10 @@ pub(crate) enum Act {
 
 impl Act {
     fn call(&self) -> Result<(&'static str, Scope, Value), String> {
+        if matches!(self,Self::Stop(row)|Self::Steer(row,_)|Self::Restart(row) if row.kind==Kind::Agent && row.run.is_none())
+        {
+            return Err("The agent run is not reported; refresh before continuing".into());
+        }
         let shell = |row: &Row, action: &str| {
             (
                 "session.team.shell.control",
@@ -427,13 +493,13 @@ impl Tail {
 
 pub(crate) enum Request {
     Load { generation: u64, limit: usize },
-    Run(Vec<Act>),
+    Run(u64, Vec<Act>),
     Tail(TailRead),
 }
 
 pub(crate) enum Response {
     Loaded(u64, Result<Data, String>),
-    Ran(Vec<(Act, Result<(), String>)>),
+    Ran(u64, Vec<(Act, Result<(), String>)>),
     Tail(TailRead, Result<TailPage, String>),
 }
 
@@ -442,7 +508,7 @@ pub(crate) async fn respond(client: &Client, view: Option<String>, request: Requ
         Request::Load { generation, limit } => {
             Response::Loaded(generation, load(client, view.as_deref(), limit).await)
         }
-        Request::Run(acts) => Response::Ran(perform(client, acts).await),
+        Request::Run(token, acts) => Response::Ran(token, perform(client, acts).await),
         Request::Tail(read) => {
             let result = tail(client, &read).await;
             Response::Tail(read, result)
@@ -642,7 +708,7 @@ fn agent_row(task: &Value, root: &str, child: &Session) -> Option<Row> {
         ended: None,
         pid: None,
         exit: None,
-        run: Some(number(&task["run"]).unwrap_or(1)),
+        run: number(&task["run"]),
     };
     if !row.active() {
         row.ended = number(&task["time"]["updated"]);
@@ -1017,7 +1083,7 @@ pub(crate) struct Page {
     machine: usize,
     state: usize,
     kind: usize,
-    input: Option<String>,
+    input: Option<(Box<Row>, String)>,
     confirm: Option<Confirmation>,
     pub transcript: Option<String>,
     notes: Vec<(String, bool)>,
@@ -1025,6 +1091,7 @@ pub(crate) struct Page {
     visible_output: Cell<Option<usize>>,
     hits: RefCell<Vec<aside::Hit>>,
     pending_stop: Option<(Kind, String, String)>,
+    target: Option<(Target, bool)>,
     back: usize,
     max_back: Cell<usize>,
     pub busy: bool,
@@ -1040,6 +1107,23 @@ impl Page {
         }
     }
 
+    pub(crate) fn inspect(target: Target, stop: bool) -> Self {
+        let mut page = Self::open(View::Tasks);
+        page.target = Some((target, stop));
+        page
+    }
+
+    pub(crate) fn restore(&mut self, memory: &Memory, target: &Target) -> Option<Request> {
+        let row = memory
+            .removed
+            .iter()
+            .find(|row| target.matches(row) && row.kind == Kind::Shell && !row.active())?;
+        match self.run(vec![Act::Restore(row.clone())]) {
+            Outcome::Send(request) => Some(request),
+            _ => None,
+        }
+    }
+
     pub(crate) fn mark(&mut self) {
         self.dirty = true;
     }
@@ -1051,12 +1135,8 @@ impl Page {
         self.visible_output.set(None);
         self.tail = None;
         self.pending_stop = None;
-        if matches!(
-            self.confirm,
-            Some(Confirmation::Remove { .. } | Confirmation::TaskStop(..))
-        ) {
-            self.confirm = None;
-        }
+        self.target = None;
+        self.confirm = None;
         if self.busy {
             self.busy = false;
             self.notes = vec![(
@@ -1119,7 +1199,7 @@ impl Page {
             return self.due_tail();
         }
         self.dirty = false;
-        self.generation += 1;
+        self.generation = request_id();
         self.loading = Some(self.generation);
         Some(Request::Load {
             generation: self.generation,
@@ -1156,6 +1236,22 @@ impl Page {
                     }
                     Err(error) => self.error = Some(error),
                 }
+                if let Some((target, stop)) = self.target.take() {
+                    let key = (target.kind, target.id.clone());
+                    if self.error.is_some()
+                        || self.dirty
+                        || self
+                            .row(&key)
+                            .is_none_or(|row| !target.matches(row) || memory.hidden(row))
+                    {
+                        self.stop_changed();
+                    } else if stop {
+                        self.confirm_stop(memory, target.kind, &target.id, &target.owner);
+                    } else {
+                        self.selected = Some(key.clone());
+                        self.detail = Some(key);
+                    }
+                }
                 if let Some((kind, id, owner)) = self.pending_stop.take() {
                     self.confirm_stop(memory, kind, &id, &owner);
                 }
@@ -1183,7 +1279,12 @@ impl Page {
                     Err(error) => tail.error = Some(error),
                 }
             }
-            Response::Ran(results) => {
+            Response::Ran(token, results) => {
+                if !self.busy || token != self.generation {
+                    settle_closed(memory, Response::Ran(token, results));
+                    self.mark();
+                    return;
+                }
                 self.hits.get_mut().clear();
                 self.visible_output.set(None);
                 self.busy = false;
@@ -1374,6 +1475,7 @@ impl Page {
             || row.owner != owner
             || data.fixed(row)
             || !row.active()
+            || (row.kind == Kind::Agent && row.run.is_none())
             || memory.hidden(row)
         {
             return None;
@@ -1461,14 +1563,14 @@ impl Page {
     }
 
     pub(crate) fn key(&mut self, memory: &mut Memory, key: &Key, viewing: Option<&str>) -> Outcome {
-        if self.pending_stop.is_some() {
+        if self.pending_stop.is_some() || self.target.is_some() {
             if *key == Key::Escape {
                 self.pending_stop = None;
                 return Outcome::Close;
             }
             return Outcome::None;
         }
-        if let Some(text) = &mut self.input {
+        if let Some((_, text)) = &mut self.input {
             match key {
                 Key::Escape => self.input = None,
                 Key::Backspace => {
@@ -1478,12 +1580,19 @@ impl Page {
                 Key::Paste(value) => text.push_str(value),
                 Key::Enter if !text.trim().is_empty() => {
                     let text = text.trim().to_owned();
-                    let row = self.detail.as_ref().and_then(|key| self.row(key)).cloned();
-                    self.input = None;
-                    if let Some(row) = row.filter(Row::active) {
-                        return self.run(vec![Act::Steer(row, text)]);
+                    let Some((expected, _)) = self.input.take() else {
+                        return Outcome::None;
+                    };
+                    if self
+                        .stop_target(memory, Kind::Agent, &expected.id, &expected.owner)
+                        .is_some_and(|row| row.same_execution(&expected))
+                    {
+                        return self.run(vec![Act::Steer(*expected, text)]);
                     }
-                    self.notes = vec![("The agent is no longer active".into(), true)];
+                    self.notes = vec![(
+                        "The agent or its run changed; nothing was sent".into(),
+                        true,
+                    )];
                 }
                 _ => {}
             }
@@ -1491,7 +1600,17 @@ impl Page {
         }
         if let Some(confirm) = self.confirm.take() {
             return match (key, confirm) {
-                (Key::Enter, Confirmation::Stop(_, acts)) => self.run(acts),
+                (Key::Enter, Confirmation::Stop(_, acts)) => {
+                    let current = acts.first().and_then(|first| match first {
+                        Act::Stop(row) => Some(stops(self.data.as_ref()?, &row.project)),
+                        _ => None,
+                    });
+                    if self.error.is_none() && current.is_some_and(|current| current.len()==acts.len() && current.iter().all(|item|acts.iter().any(|expected|matches!((item,expected),(Act::Stop(a),Act::Stop(b)) if a.same_execution(b))))) {
+                        self.run(acts)
+                    } else {
+                        self.stop_changed();Outcome::None
+                    }
+                }
                 (Key::Enter, Confirmation::TaskStop(row, acts)) => {
                     self.approve_stop(memory, &row, acts)
                 }
@@ -1550,7 +1669,8 @@ impl Page {
         self.loading = None;
         self.busy = true;
         self.notes = vec![(format!("{}…", acts[0].verb()), false)];
-        Outcome::Send(Request::Run(acts))
+        self.generation = request_id();
+        Outcome::Send(Request::Run(self.generation, acts))
     }
 
     fn task_key(&mut self, memory: &mut Memory, key: &Key) -> Outcome {
@@ -1683,7 +1803,7 @@ impl Page {
                 });
             }
             Key::Char('s') if row.kind == Kind::Agent && row.active() => {
-                self.input = Some(String::new());
+                self.input = Some((Box::new(row), String::new()));
             }
             Key::Char('u') => return self.undo(memory),
             Key::Char('x' | 'r' | 'd') => return self.act(key, row),
@@ -1842,7 +1962,7 @@ impl Page {
 }
 
 pub(crate) fn settle_closed(memory: &mut Memory, response: Response) {
-    if let Response::Ran(results) = response {
+    if let Response::Ran(_, results) = response {
         for (act, result) in results {
             if result.is_ok() {
                 remember(memory, act);
@@ -1862,7 +1982,7 @@ fn stops(data: &Data, project: &str) -> Vec<Act> {
 }
 
 fn remember(memory: &mut Memory, act: Act) {
-    let same = |left: &Row, right: &Row| left.kind == right.kind && left.id == right.id;
+    let same = |left: &Row, right: &Row| left.same_execution(right);
     match act {
         Act::Stop(row) => {
             let set = memory.stopped.entry(row.project.clone()).or_default();
@@ -1874,7 +1994,10 @@ fn remember(memory: &mut Memory, act: Act) {
                 set.retain(|item| !same(item, &row));
             }
         }
-        Act::Remove(row) => memory.removed.push(row),
+        Act::Remove(row) => {
+            memory.removed.retain(|item| !same(item, &row));
+            memory.removed.push(row);
+        }
         Act::Restore(row) => memory.removed.retain(|item| !same(item, &row)),
         Act::Archive {
             project,
@@ -1930,6 +2053,36 @@ fn put(
 impl Page {
     pub(crate) fn filtered(&mut self, kind: usize) {
         self.kind = kind.min(KINDS.len() - 1);
+    }
+
+    pub(crate) fn destination(&self) -> &'static str {
+        if let Some((target, stop)) = &self.target {
+            return if *stop {
+                "stop"
+            } else if target.kind == Kind::Shell {
+                "shell"
+            } else {
+                "agent"
+            };
+        }
+        if matches!(
+            self.confirm,
+            Some(Confirmation::Stop(..) | Confirmation::TaskStop(..))
+        ) {
+            return "stop";
+        }
+        if let Some((kind, _)) = &self.detail {
+            return match kind {
+                Kind::Agent => "agent",
+                Kind::Shell => "shell",
+            };
+        }
+        match (self.view, self.kind) {
+            (View::Projects, _) => "team",
+            (View::Tasks, 1) => "subagents",
+            (View::Tasks, 2) => "shells",
+            _ => "tasks",
+        }
     }
 
     pub(crate) fn heading(&self) -> &'static str {
@@ -2007,7 +2160,7 @@ pub(crate) fn render(page: &Page, memory: &Memory, size: (usize, usize), now: u6
             }
         };
         put(&mut canvas, 2, note_row, right, &question, WARNING, true);
-    } else if let Some(text) = &page.input {
+    } else if let Some((_, text)) = &page.input {
         put(
             &mut canvas,
             2,
@@ -2391,7 +2544,7 @@ fn filtered_tasks(
         for line in y..(y + 3).min(bottom) {
             if chosen {
                 canvas.band(0, line, right, SELECTED);
-                put(canvas, 0, line, right, "▌", INFO, false);
+                put(canvas, 0, line, right, "▌", crate::chrome::ACTIVE, false);
             } else {
                 canvas.band(1, line, right.saturating_sub(1), crate::dialog::PANEL);
             }
@@ -2697,6 +2850,109 @@ mod tests {
     }
 
     #[test]
+    fn reopening_the_list_rejects_the_previous_read_and_job_result() {
+        let mut memory = Memory::default();
+        let mut first = Page::open(View::Tasks);
+        let mut second = Page::open(View::Tasks);
+        let Some(Request::Load {
+            generation: old, ..
+        }) = first.due()
+        else {
+            panic!()
+        };
+        let Some(Request::Load {
+            generation: latest, ..
+        }) = second.due()
+        else {
+            panic!()
+        };
+        second.settle(
+            &mut memory,
+            Response::Loaded(old, Err("previous read".into())),
+        );
+        let shown = text(&second, &memory, (140, 36));
+        assert!(
+            shown.contains("Loading tasks") && !shown.contains("previous read"),
+            "{shown}"
+        );
+        first.settle(&mut memory, Response::Loaded(old, Ok(data())));
+        second.settle(&mut memory, Response::Loaded(latest, Ok(data())));
+        for page in [&mut first, &mut second] {
+            press(page, &mut memory, Key::Char('x'));
+        }
+        let Outcome::Send(Request::Run(earlier, acts)) = press(&mut first, &mut memory, Key::Enter)
+        else {
+            panic!()
+        };
+        let Outcome::Send(Request::Run(current, now)) = press(&mut second, &mut memory, Key::Enter)
+        else {
+            panic!()
+        };
+        second.settle(
+            &mut memory,
+            Response::Ran(
+                earlier,
+                acts.into_iter()
+                    .map(|act| (act, Err("previous result".into())))
+                    .collect(),
+            ),
+        );
+        assert!(!text(&second, &memory, (140, 36)).contains("previous result"));
+        assert!(second.due().is_none());
+        second.settle(
+            &mut memory,
+            Response::Ran(current, now.into_iter().map(|act| (act, Ok(()))).collect()),
+        );
+        assert!(text(&second, &memory, (140, 36)).contains("Stop: 2 of 2 done"));
+    }
+
+    #[test]
+    fn changing_run_while_writing_guidance_never_redirects_the_message() {
+        let (mut page, mut memory) = loaded(View::Tasks);
+        for key in [Key::Enter, Key::Char('s'), Key::Char('a')] {
+            press(&mut page, &mut memory, key);
+        }
+        page.mark();
+        let Some(Request::Load { generation, .. }) = page.due() else {
+            panic!()
+        };
+        let mut latest = data();
+        latest.rows[0].run = Some(3);
+        page.settle(&mut memory, Response::Loaded(generation, Ok(latest)));
+        assert!(matches!(
+            press(&mut page, &mut memory, Key::Enter),
+            Outcome::None
+        ));
+        assert!(text(&page, &memory, (140, 36)).contains("nothing was sent"));
+    }
+
+    #[test]
+    fn a_team_stop_cannot_follow_a_changed_run_or_member_set() {
+        for change in ["run", "member", "owner"] {
+            let (mut page, mut memory) = loaded(View::Projects);
+            press(&mut page, &mut memory, Key::Char('x'));
+            page.mark();
+            let Some(Request::Load { generation, .. }) = page.due() else {
+                panic!()
+            };
+            let mut latest = data();
+            match change {
+                "run" => latest.rows[0].run = Some(3),
+                "member" => latest
+                    .rows
+                    .push(row(Kind::Shell, "new", "kid", "prj_a", "running")),
+                _ => latest.rows[1].owner = "other".into(),
+            }
+            page.settle(&mut memory, Response::Loaded(generation, Ok(latest)));
+            assert!(matches!(
+                press(&mut page, &mut memory, Key::Enter),
+                Outcome::None
+            ));
+            assert!(text(&page, &memory, (140, 36)).contains("nothing was sent"));
+        }
+    }
+
+    #[test]
     fn a_wide_terminal_shows_the_selected_task_beside_the_list() {
         let (page, memory) = loaded(View::Tasks);
         let wide = text(&page, &memory, (160, 40));
@@ -2737,7 +2993,7 @@ mod tests {
 
     fn acts(outcome: Outcome) -> Vec<Act> {
         match outcome {
-            Outcome::Send(Request::Run(acts)) => acts,
+            Outcome::Send(Request::Run(_, acts)) => acts,
             _ => panic!("expected actions"),
         }
     }
@@ -3095,7 +3351,7 @@ mod tests {
             assert_eq!(targets(&sent), ["title-kid", "title-sh_kid"]);
             let mut results: Vec<_> = sent.into_iter().map(|act| (act, Ok(()))).collect();
             results[1].1 = Err("still running".into());
-            page.settle(&mut memory, Response::Ran(results));
+            page.settle(&mut memory, Response::Ran(page.generation, results));
             let shown = text(&page, &memory, size);
             assert!(shown.contains("Stop: 1 of 2 done"), "{shown}");
             assert!(shown.contains("Stop failed · title-sh_kid: still running"));
@@ -3147,7 +3403,10 @@ mod tests {
         assert_eq!(request["payload"]["action"], "remove");
         page.settle(
             &mut memory,
-            Response::Ran(sent.into_iter().map(|act| (act, Ok(()))).collect()),
+            Response::Ran(
+                page.generation,
+                sent.into_iter().map(|act| (act, Ok(()))).collect(),
+            ),
         );
         assert!(!text(&page, &memory, (140, 42)).contains("title-sh_lead"));
         let undo = acts(press(&mut page, &mut memory, Key::Char('u')));
@@ -3225,7 +3484,10 @@ mod tests {
         let stopped = acts(press(&mut page, &mut memory, Key::Enter));
         page.settle(
             &mut memory,
-            Response::Ran(stopped.into_iter().map(|act| (act, Ok(()))).collect()),
+            Response::Ran(
+                page.generation,
+                stopped.into_iter().map(|act| (act, Ok(()))).collect(),
+            ),
         );
         page.settle(
             &mut memory,
@@ -3271,7 +3533,7 @@ mod tests {
             let ((), ()) = futures_util::join!(
                 async {
                     let results = perform(&client, sent).await;
-                    page.settle(&mut memory, Response::Ran(results));
+                    page.settle(&mut memory, Response::Ran(page.generation, results));
                     if case == "failed stop" {
                         let shown = text(&page, &memory, (140, 42));
                         assert!(shown.contains("Stop failed · title-sh_lead"), "{shown}");
@@ -3280,7 +3542,7 @@ mod tests {
                     let undo = press(&mut page, &mut memory, Key::Char('u'));
                     if case == "success" {
                         let results = perform(&client, acts(undo)).await;
-                        page.settle(&mut memory, Response::Ran(results));
+                        page.settle(&mut memory, Response::Ran(page.generation, results));
                         assert!(text(&page, &memory, (140, 42)).contains("Restore: 1 of 1 done"));
                     } else {
                         assert!(matches!(undo, Outcome::None), "{case}");
@@ -3365,18 +3627,24 @@ mod tests {
             assert_eq!(targets(&stopped), ["title-sh_kid", "title-kid"]);
             page.settle(
                 &mut memory,
-                Response::Ran(stopped.into_iter().map(|act| (act, Ok(()))).collect()),
+                Response::Ran(
+                    page.generation,
+                    stopped.into_iter().map(|act| (act, Ok(()))).collect(),
+                ),
             );
             let again = acts(press(&mut page, &mut memory, Key::Char('r')));
             assert_eq!(targets(&again), ["title-kid", "title-sh_kid"]);
-            page.settle(&mut memory, Response::Ran(Vec::new()));
+            page.settle(&mut memory, Response::Ran(page.generation, Vec::new()));
             press(&mut page, &mut memory, Key::Char('d'));
             assert!(text(&page, &memory, size).contains("Remove Alpha"));
             let removed = acts(press(&mut page, &mut memory, Key::Enter));
             assert_eq!(targets(&removed), ["title-sh_kid", "title-kid", "ses_a"]);
             page.settle(
                 &mut memory,
-                Response::Ran(removed.into_iter().map(|act| (act, Ok(()))).collect()),
+                Response::Ran(
+                    page.generation,
+                    removed.into_iter().map(|act| (act, Ok(()))).collect(),
+                ),
             );
             assert!(text(&page, &memory, size).contains("Removed from list: Alpha"));
             assert!(!text(&page, &memory, size).contains("Alpha · 2 running"));

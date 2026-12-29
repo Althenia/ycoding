@@ -16,6 +16,8 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 | --- | --- |
 | `src/main.rs`, `src/launch.rs`, `src/launch/` | Argument parsing, `VERSION`, subcommand dispatch, managed, private or repair runtime startup, `config`, `service` and `update` (`launch/unix/update.rs` embeds `script/install.sh`) |
 | `src/updates.rs` | App-scoped terminal release checks, update notice, explicit install confirmation and completion; the embedded installer in `launch/unix/update.rs` owns selection and verification |
+| `src/session/destinations.rs`, `src/session/destinations/` | Screen identities, contextual targets and actions for the terminal finder |
+| `src/switcher.rs` | Session library, pin and search results, archive, workspace removal and permanent deletion across entry points |
 | `src/session.rs` | The `App` state, the event loop, reconnect and prompt submission |
 | `src/projects.rs`, `src/project_home.rs`, `src/project_views.rs`, `src/project_members.rs`, `src/project_form.rs` | Projects list, selected Project’s outcome brief, Master conversation navigation, roster, settings and creation forms |
 | `src/session/member_execution.rs` | Local Master `/sandbox members full_access` and `/sandbox members sandboxed` commands, fresh Project resolution and per-member execution readback |
@@ -27,8 +29,8 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 | `src/spine.rs` | The Focus Sheet spine: nodes on event rows, the solid thread between them and the flowing live segment, and subagent twigs, painted over blank gutter cells of the visible transcript |
 | `src/river.rs` | The Timeline: the ribbon of prompt units (segment widths, state colours, now-cursor) and the selected unit's git-graph lanes (forks, merges, failed caps, nodes, cards), drawn on the desk canvas with one hotspot per segment and node |
 | `src/farewell.rs` | The exit banner printed to a terminal stdout after the TUI closes: the wordmark and the `ycoding --session <id>` command that reopens the Session that was open |
-| `src/intro.rs` | The landing's living canvas: the pure timeline of skeleton sheets and wires, the stepped small, medium and full layouts, the greeting from the hour, and the predicate that says whether the landing still moves |
-| `src/atelier.rs`, `src/home.rs` | The Atelier chrome shared by every screen (one-row top bar with the brand mark, plain-text view tabs over a `▔` desk rule, and the page mode and page frame for management pages; the text-only raised composer card with its send row; the status footer; the hotspot and intent registry that gives every control a pointer target) and the landing (a 96-column block with the half-block wordmark, the one-row greeting, the workspace line, starter cards and the Recent shelf, with the intro canvas beside or above it) |
+| `src/intro.rs` | The still Braille landscape on the landing page, sized to its pane and cached by dimensions |
+| `src/atelier.rs`, `src/home.rs` | Terminal header, index, footer, common page and composer geometry, pointer targets and landing view |
 | `src/answer.rs` | Interactive answers (`ycoding-ui` v1 and v2): readable in-place block rows for the transcript, the Explore sheet with keyboard controls, presets, chart summaries and tables, parts, baseline comparison, saved scenarios and undo, and the companion link that opens the exact block on the Web |
 | `src/live.rs` | The Focus Sheet's single live row: execution or background work, elapsed time, interrupt key, subagents and cost, and the current step |
 | `src/ink.rs` | Colour depth tiers (`NO_COLOR`, 16, 256, truecolour) and their quantization, OKLCH blends, gradients, the shimmer band, the eight subagent hues and eased counters |
@@ -68,7 +70,7 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 - A task index notice updates the swarm board and invalidates the composer listing for its recorded parent. A question transition alone is not a decision request; use the authoritative task read for its contents.
 - The command count follows a verified family's shell notices at once. Coalesce `session.team.shell.list` confirmations after 750 ms of quiet, with at most ten seconds of deferral. Allow one list read in flight and at least 1,010 ms after settlement before the next. Space ordinary refreshes at least 125 ms apart for the first eight seconds after reconnecting. A reply never brings back an ended or deleted command (`src/shell.rs`).
 - Show the observed cause of a failed read (`ycoding_client::Error` text: close code, settlement, or refusal type with its typed server `message`), never only `<operation> was not available`. A transient track end or `PUBLISH_DONE` resubscribes only that track (`index` or `session/<id>/live`) on the same connection with bounded backoff on repeated failures while sibling tracks keep delivering; terminal or rejected session tracks (`TrackEnded`, `Unauthorized`, `Rejected`) and per-session stream/subscription errors isolate to that session without resubscribe storms or connection teardown. Only connection loss or a source epoch change shows `Reconnecting…` ([Connections and streams](../../AGENTS.md#connections-and-streams)).
-- A settled assistant message that ends a response without text (a failed step, or a clean stop with no subagents or running shells) renders the `╰─ YCoding / <agent>` signature and then its cause or the no-answer line, once; tool-call steps, running tools, interrupted steps and a running execution stay quiet. `view.rs` keys the transcript layout cache on the closing and waiting flags (`message::tests::settled_reasoning_and_tools_only_response_ends_with_the_answer_header`, `message::tests::waiting_on_background_work_shows_no_empty_answer_until_it_finishes`).
+- A settled assistant message that ends a response without text (a failed step, or a clean stop with no subagents or running shells) shows the YCoding signature and the cause or no-answer line once; tool-call steps, running tools, interrupted steps and a running execution stay quiet. `view.rs` keys the transcript layout cache on the closing and waiting flags (`message::tests::settled_reasoning_and_tools_only_response_ends_with_the_answer_header`, `message::tests::waiting_on_background_work_shows_no_empty_answer_until_it_finishes`).
 - Remove unused code and dependencies in the same change; keep `ycoding-tui` clean under Clippy and `-D dead_code -D unused`.
 - Only `src/ui/` writes escape sequences to the terminal. Images reach the screen as `graphics::Slice` values on a `Line`; never emit Kitty commands elsewhere, and delete only image IDs the process allocated.
 - Decisions go through `decision.rs` with the request's own Session and ID. A prompt, a transcript line or a dialog default never answers a request.
@@ -94,6 +96,9 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 Run from the repository root:
 
 ```sh
+cargo test --locked -p ycoding-tui --bin ycoding-tui -- session::workbench_tests:: session::terminal_matrix:: session::tool_pages::detail_acceptance:: switcher::tests::
+cargo build --locked -p ycoding-runtime
+cargo test --locked -p ycoding-tui --test terminal_workbench
 cargo test --locked -p ycoding-tui --bin ycoding-tui session::decision_dock_design_tests
 cargo test --locked -p ycoding-tui --bin ycoding-tui -- member_execution member_sandbox sandbox_command_autonomous
 cargo test --locked -p ycoding-tui --bin ycoding-tui remote_cli
@@ -108,6 +113,7 @@ cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-tui --all-targets -- -D warnings
 ```
 
+- `terminal_workbench` needs the sibling runtime and a private temporary directory. For the atlas, point `YCODING_TUI_LAYOUT` at the approved checklist and `YCODING_TUI_CAPTURE` at a fresh output directory. Use `YCODING_TUI_MATRIX` for hit records from the unit matrix. Keep captures outside the checkout.
 - `theme::tests::design_md_tokens_match_the_ycoding_theme` fails when the `DESIGN.md` color tokens drift from the role constants and the daylight table, or a text pair drops below its contrast floor. `sheet::tests` and `session::sheet_tests` cover the Board, Focus Sheet, Timeline, output-first, gate, top bar, status footer and page-chrome rules; every `DESIGN.md` rule, Atelier `T` and restored `S` surface contract, names its own cases. Lint a changed design file with `python3 ~/.agents/skills/daedalus/scripts/design_md.py lint apps/tui/DESIGN.md --strict`.
 - Select unit tests by module path, for example `cargo test --locked -p ycoding-tui --bin ycoding-tui theme::tests::unset_and_system_theme_modes_follow_light_terminal_reports -- --exact`.
 - Integration tests sit directly under `tests/` and register themselves, because the package has no `[[test]]` entries. Put a new file there, never in a subdirectory, and run `python3 script/rust-workspace-check.py` ([layout rules](../../script/rust_test_layout.py)).

@@ -1,5 +1,89 @@
 use super::*;
+use crate::atelier::Intent;
 use crate::sheet::View;
+use crate::testing::Grid;
+
+fn page_columns((width, height): (usize, usize)) -> std::ops::Range<usize> {
+    let index = if width >= 119 && height >= 32 {
+        (width / 5).clamp(25, 39)
+    } else {
+        0
+    };
+    let margin = if width > 110 {
+        4
+    } else if width > 48 {
+        2
+    } else {
+        1
+    };
+    index + margin..width - margin
+}
+
+#[track_caller]
+fn page_chrome(grid: &Grid, title: &str) {
+    let size = (grid.width, grid.height);
+    let cols = page_columns(size);
+    let header = cell_text(grid, 1, cols.clone());
+    let finder = if grid.width >= 110 {
+        "F2  All screens"
+    } else {
+        "F2  Menu"
+    };
+    assert!(
+        header.contains(&format!(" / {title}")) && header.ends_with(finder),
+        "{size:?}: {header}"
+    );
+    if grid.width >= 119 && grid.height >= 32 {
+        assert_eq!(cell_text(grid, 1, 9..16), "YCoding");
+        assert_eq!(cell_text(grid, 0, 2..7), "▄   ▄");
+    } else {
+        assert!(header.starts_with("▚▞ / "), "{header}");
+    }
+    assert_eq!(
+        cell_text(grid, 2, cols.clone()),
+        "─".repeat(cols.len()),
+        "{size:?}"
+    );
+    assert!(
+        cell_text(grid, grid.height - 4, cols.clone())
+            .trim()
+            .is_empty()
+    );
+    let status = cell_text(grid, grid.height - 3, cols);
+    assert!(status.contains("commands"), "{size:?}: {status}");
+}
+
+fn cell_text(grid: &Grid, row: usize, cols: std::ops::Range<usize>) -> String {
+    grid.row(row)[cols]
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+#[track_caller]
+fn click_label(app: &mut App, size: (usize, usize), label: &str, intent: Intent) -> Action {
+    let grid = crate::testing::grid(&view::frame(app, size));
+    let hits = view::hotspots(app, size);
+    let hit = hits
+        .iter()
+        .find(|hit| {
+            hit.intent == intent && cell_text(&grid, hit.row, hit.cols.clone()).trim() == label
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {intent:?} on {label:?} at {size:?}:\n{}",
+                grid.rows().join("\n")
+            )
+        });
+    let row = hit.row;
+    let col = hit.cols.start + hit.cols.len() / 2;
+    assert_eq!(crate::atelier::at(&hits, row, col), Some(&intent));
+    assert!(matches!(
+        app.edit(Key::MouseDown { row, col }, size),
+        Action::None
+    ));
+    app.edit(Key::Click { row, col }, size)
+}
 
 const STEP: u64 = crate::ink::STEP_MS;
 const DIM: u64 = crate::ink::BREATHE_MS / 2;
@@ -50,6 +134,17 @@ fn screen(app: &App, size: (usize, usize)) -> String {
         .join("\n")
 }
 
+fn timeline_point(app: &App, unit: &str, row: usize) -> crate::river::Point {
+    let board = crate::sheet_view::model(app);
+    let chronology = crate::river::chronology_for(app, &board);
+    let index = chronology
+        .items
+        .iter()
+        .position(|&(u, r)| board.units[u].id == unit && row == r)
+        .expect("resident event");
+    chronology.key(&board, index)
+}
+
 fn gate_identity(app: &App, id: &str) -> decision::Identity {
     app.live_decisions()
         .find(|request| request.identity.id() == id)
@@ -96,7 +191,8 @@ fn views_render_at_reference_sizes() {
         app.sheets.view = View::Board;
         let board = crate::testing::grid(&view::frame(&app, size)).rows();
         let joined = board.join("\n");
-        assert!(joined.contains("TIMELINE"), "{size:?}:\n{joined}");
+        assert!(board[1].contains(" / Board"), "{size:?}:\n{joined}");
+        assert!(joined.contains("MINIMAP"), "{size:?}:\n{joined}");
         assert!(
             joined.contains("Fix the overflow bug"),
             "{size:?}:\n{joined}"
@@ -106,9 +202,12 @@ fn views_render_at_reference_sizes() {
             !joined.contains("Explain the parser"),
             "the Board shows only the selected unit at {size:?}:\n{joined}"
         );
-        if size.0 >= 120 {
-            assert!(joined.contains("FOLIO"), "{size:?}:\n{joined}");
-        }
+        assert_eq!(
+            joined.contains("FOLIO"),
+            size.0 == 160,
+            "{size:?}:\n{joined}"
+        );
+        assert_eq!(joined.contains("01 PROMPT"), size.0 == 160, "{joined}");
         assert!(joined.contains("TEST-MODEL · done"), "{size:?}:\n{joined}");
         assert!(
             !joined.contains("*.rs"),
@@ -121,6 +220,180 @@ fn views_render_at_reference_sizes() {
         for rows in [&board, &timeline.lines().map(str::to_owned).collect()] {
             assert!(rows.iter().all(|row| terminal::cell_width(row) <= size.0));
         }
+    }
+}
+
+#[test]
+fn a_gate_shortcut_never_submits_an_action_hidden_by_the_viewport() {
+    let mut app = fixture();
+    permission(
+        &mut app,
+        json!({"id":"per_small","action":"read","resources":["notes/sample.md"],"save":["notes/*"]}),
+    );
+    app.dock_live_decision();
+    let small = (20, 7);
+    let large = (140, 40);
+    assert!(matches!(app.modal, Modal::Decision));
+    assert!(!screen(&app, small).contains("[a]"));
+    assert!(matches!(app.edit(Key::Char('a'), small), Action::None));
+    assert!(screen(&app, large).contains("[a] Allow for this Session"));
+    let Action::Control(_, call, _) = app.edit(Key::Char('a'), large) else {
+        panic!("visible grant did not settle")
+    };
+    assert_eq!(call.operation, "session.permission.reply");
+    assert_eq!(call.request["payload"]["reply"], "always");
+}
+
+#[test]
+fn board_gate_shortcuts_require_the_complete_action_in_the_current_viewport() {
+    let full = (140, 40);
+    for (size, visible, hidden, key, operation, payload) in [
+        (
+            (24, 40),
+            "[n] Deny",
+            "[y] Allow once",
+            'y',
+            "session.permission.reply",
+            json!({"reply":"once"}),
+        ),
+        (
+            (26, 40),
+            "[y] Allow once",
+            "[a] This Session",
+            'a',
+            "session.permission.reply",
+            json!({"reply":"always"}),
+        ),
+        (
+            (80, 14),
+            "[y] Allow once",
+            "[n] Deny",
+            'n',
+            "session.permission.reject",
+            json!({}),
+        ),
+    ] {
+        let mut app = fixture();
+        app.sheets.view = View::Board;
+        app.draft.insert("keep this draft");
+        permission(
+            &mut app,
+            json!({"id":"per_clip","action":"read","resources":["notes/a.md"],"save":["notes/*"]}),
+        );
+        let id = gate_identity(&app, "per_clip");
+        assert!(screen(&app, full).contains(hidden));
+        let clipped = screen(&app, size);
+        assert!(clipped.contains(visible), "{size:?}: {clipped}");
+        assert!(
+            !clipped.contains(&format!("[{key}]")),
+            "{size:?}: {clipped}"
+        );
+        assert!(
+            matches!(app.edit(Key::Char(key), size), Action::None),
+            "{size:?} {key}"
+        );
+        assert!(app.decision_draft.is_none());
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.live_decisions().count(), 1);
+        assert_eq!(app.draft.text(), "keep this draft");
+        assert!(!app.has_local_submissions());
+        let restored = screen(&app, full);
+        assert!(
+            restored.contains(hidden) && restored.contains("notes/a.md"),
+            "{restored}"
+        );
+        let Action::Control(identity, call, _) = app.edit(Key::Char(key), full) else {
+            panic!("{hidden} did not recover after resize");
+        };
+        assert_eq!(identity, Identity::Decision(id));
+        assert_eq!(call.scope, Scope::Session("ses_sheet".into()));
+        assert_eq!(call.operation, operation);
+        assert_eq!(
+            call.request,
+            json!({"params":{"sessionID":"ses_sheet","requestID":"per_clip"},"payload":payload})
+        );
+        assert_eq!(app.draft.text(), "keep this draft");
+    }
+}
+
+#[test]
+fn stale_board_gates_refuse_keys_and_a_click_started_before_sync() {
+    let size = (160, 48);
+    for (kind, request_id, operation) in [
+        (
+            decision::Kind::Permission,
+            "per_sync",
+            "session.permission.reply",
+        ),
+        (
+            decision::Kind::Guardrail,
+            "grq_sync",
+            "session.guardrail.request.reply",
+        ),
+    ] {
+        let mut app = fixture();
+        app.sheets.view = View::Board;
+        app.draft.insert("draft stays here");
+        let request = decision::Pending::parse(kind, "ses_sheet", &json!({
+            "id":request_id,"sessionID":"ses_sheet","action":"read", "resources":["notes/a.md"],"save":["notes/*"]
+        })).unwrap();
+        let id = request.identity.clone();
+        app.establish_decisions(kind, vec![request.clone()]);
+        let grid = crate::testing::grid(&view::frame(&app, size));
+        let (row, col) = grid
+            .rows()
+            .iter()
+            .enumerate()
+            .find_map(|(row, text)| {
+                let (prefix, _) = text.split_once("[y] Allow once")?;
+                Some((row, terminal::cell_width(prefix)))
+            })
+            .expect("the current request offers a one-time grant");
+        assert!(matches!(
+            app.edit(Key::MouseDown { row, col }, size),
+            Action::None
+        ));
+        app.fresh = false;
+        assert!(matches!(
+            app.edit(Key::Click { row, col }, size),
+            Action::None
+        ));
+        let stale = screen(&app, size);
+        for key in ['y', 'a', 'n'] {
+            assert!(
+                matches!(app.edit(Key::Char(key), size), Action::None),
+                "{request_id}: {key}"
+            );
+            assert!(!stale.contains(&format!("[{key}]")), "{stale}");
+        }
+        assert!(
+            !view::hotspots(&app, size)
+                .iter()
+                .any(|hit| matches!(hit.intent, Intent::Gate(..)))
+        );
+        assert!(app.decision_draft.is_none());
+        assert_eq!(app.draft.text(), "draft stays here");
+        assert_eq!(app.live_decisions().count(), 1);
+        app.fresh = true;
+        app.establish_decisions(kind, vec![request]);
+        assert!(app.decision_draft.is_none());
+        let Action::Control(identity, call, _) = click_label(
+            &mut app,
+            size,
+            "[y] Allow once",
+            Intent::Gate(id.clone(), "Allow once".into()),
+        ) else {
+            panic!("{request_id} did not recover after a fresh read");
+        };
+        assert_eq!(identity, Identity::Decision(id));
+        assert_eq!(call.scope, Scope::Session("ses_sheet".into()));
+        assert_eq!(call.operation, operation);
+        assert_eq!(
+            call.request,
+            json!({"params":{"sessionID":"ses_sheet","requestID":request_id},"payload":{"reply":"once"}})
+        );
+        assert_eq!(app.draft.text(), "draft stays here");
+        assert!(!app.has_local_submissions());
     }
 }
 
@@ -164,7 +437,7 @@ fn gate_keys_settle_only_the_requests_own_actions() {
 
 #[test]
 fn live_decision_gate_keeps_the_owner_when_request_ids_collide() {
-    let mut app = fixture();
+    let mut app = with_child();
     let size = (180, 54);
     app.sheets.view = View::Board;
     let kind = decision::Kind::Guardrail;
@@ -174,11 +447,28 @@ fn live_decision_gate_keeps_the_owner_when_request_ids_collide() {
     let child = request("ses_child");
     let target = child.identity.clone();
     app.establish_decisions(kind, vec![request("ses_sheet"), child.clone()]);
+    let both = screen(&app, size);
+    assert_eq!(both.matches("APPROVAL GATE").count(), 2, "{both}");
+    assert!(
+        both.contains("raised by the agent") && both.contains("ses_child"),
+        "{both}"
+    );
+    assert_eq!(both.matches("[y] Allow once").count(), 2);
     app.open_decision(child);
-    app.edit(Key::Tab, size);
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    let initial = screen(&app, size);
+    assert!(!initial.contains("▌ ▌ ["), "{initial}");
+    assert!(matches!(app.edit(Key::Tab, size), Action::None));
     let frame = screen(&app, size);
     assert_eq!(frame.matches("▌ ▌ [n] Deny").count(), 1, "{frame}");
-    assert_eq!(frame.matches("▌ ▌ [y] Allow once").count(), 1, "{frame}");
+    assert_eq!(frame.matches("▌ ▌ [").count(), 1, "{frame}");
+    assert!(!frame.contains("▌ ▌ [y] Allow once"), "{frame}");
+    let board = &frame[..frame.find("◆ Guardrail ·").expect("guardrail dock")];
+    let child = board
+        .split_once("ses_child")
+        .expect("the child owns a gate")
+        .1;
+    assert!(child.contains("▌ ▌ [n] Deny"), "{board}");
     app.apply_decision_event(&json!({"type":"guardrail.replied","data":{"sessionID":"ses_sheet","requestID":"grq_shared"}}));
     assert_eq!(app.decisions.len(), 1);
     let Action::Control(identity, call, _) = app.edit(Key::Enter, size) else {
@@ -186,6 +476,12 @@ fn live_decision_gate_keeps_the_owner_when_request_ids_collide() {
     };
     assert_eq!(call.scope, Scope::Session("ses_child".into()));
     assert_eq!(identity, Identity::Decision(target.clone()));
+    assert_eq!(call.operation, "session.guardrail.request.reply");
+    assert_eq!(
+        call.request["params"],
+        json!({"sessionID":"ses_child","requestID":"grq_shared"})
+    );
+    assert_eq!(call.request["payload"]["reply"], "reject");
     app.uncertain.insert(identity.clone());
     assert!(matches!(
         app.gate_decide(&target, "Allow once", size),
@@ -261,41 +557,45 @@ fn board_keys_never_reach_the_draft() {
     assert_eq!(app.sheets.view, View::Timeline);
     let _ = app.edit(Key::Char('2'), size);
     assert_eq!(app.sheets.view, View::Focus);
-    let _ = app.edit(Key::Char('1'), size);
+    assert!(matches!(app.edit(Key::Char('1'), size), Action::None));
     assert_eq!(app.sheets.view, View::Focus);
     assert_eq!(app.draft.text(), "keep1");
+    assert!(!app.has_local_submissions());
 }
 
 #[test]
-fn signal_tabs_keep_the_draft_and_track_keyboard_focus() {
+fn the_breadcrumb_and_active_index_keep_the_draft_and_track_keyboard_focus() {
     for size in [(80, 24), (160, 52)] {
         let mut app = fixture();
         app.system_light = false;
         app.sheets.view = View::Board;
         app.draft.replace("keep");
-        for (key, label) in [('1', "BOARD"), ('3', "TIMELINE"), ('2', "FOCUS")] {
+        for (key, title, name) in [
+            ('1', "Board", "Board"),
+            ('3', "Timeline", "Timeline"),
+            ('2', "Atelier", "Chat"),
+        ] {
             app.edit(Key::Char(key), size);
             let grid = crate::testing::grid(&view::frame(&app, size));
-            let y = usize::from(size.1 >= 32);
-            let row = &grid.rows()[y];
-            let x = terminal::cell_width(&row[..row.find(label).unwrap()]);
-            let tab = &grid.row(y)[x];
-            assert!(tab.bold);
-            assert_eq!(
-                tab.fg,
-                iocraft::Color::Rgb {
-                    r: 173,
-                    g: 198,
-                    b: 255
-                }
-            );
-            let edge = &grid.row(y + 1)[x..x + label.len()];
-            let active = iocraft::Color::Rgb {
-                r: 77,
-                g: 142,
-                b: 255,
-            };
-            assert!(edge.iter().all(|c| c.symbol() == "▔" && c.fg == active));
+            let rows = grid.rows();
+            let row = &rows[1];
+            let title_col = terminal::cell_width(&row[..row.find(title).unwrap()]);
+            assert!(grid.row(1)[title_col].bold);
+            page_chrome(&grid, title);
+            if size.0 == 160 {
+                let at = rows
+                    .iter()
+                    .position(|row| row.chars().skip(6).collect::<String>().starts_with(name))
+                    .unwrap();
+                assert_eq!(grid.row(at)[1].symbol(), "▌");
+                assert_eq!(
+                    grid.row(at)[1].fg,
+                    crate::testing::rgb(crate::chrome::ACTIVE)
+                );
+                assert!(grid.row(at)[6].bold);
+            } else {
+                assert!(row.starts_with("  ▚▞ / "));
+            }
             assert_eq!(app.draft.text(), "keep");
         }
     }
@@ -307,9 +607,7 @@ fn signal_cost_moves_only_during_animated_work() {
     let value = |app: &mut App, now, cost: f64| {
         app.presentation_time = Some(now);
         app.usage = Some(json!({"scope": "session", "cost": cost, "models": [{"cost": cost}]}));
-        crate::atelier::top_bar(app, (160, 24), 0, None).0[0]
-            .text
-            .clone()
+        view::frame(app, (140, 24)).lines[22].text.clone()
     };
     app.transcript.running = true;
     assert!(value(&mut app, 0, 1.0).contains("$1.00"));
@@ -328,11 +626,7 @@ fn signal_cost_moves_only_during_animated_work() {
 fn usage_publication_refreshes_open_session_once_and_preserves_missingness() {
     let mut app = fixture();
     let mut read = AccountingRead::default();
-    let bar = |app: &App| {
-        crate::atelier::top_bar(app, (140, 24), 0, None).0[0]
-            .text
-            .clone()
-    };
+    let bar = |app: &App| view::frame(app, (140, 24)).lines[22].text.clone();
     let apply = |app: &mut App, summary: Value| {
         app.accept_accounting(app.diagnostics_revision, None, Some(summary), None)
     };
@@ -383,42 +677,18 @@ fn usage_publication_refreshes_open_session_once_and_preserves_missingness() {
 #[test]
 fn top_bar_reports_usage_truthfully() {
     let mut app = fixture();
-    let bar = |app: &App| {
-        crate::atelier::top_bar(app, (140, 24), 0, None).0[0]
-            .text
-            .clone()
-    };
+    let bar = |app: &App| view::frame(app, (140, 24)).lines[22].text.clone();
     let unreported = bar(&app);
-    assert!(unreported.starts_with(" YCoding   "), "{unreported}");
-    assert!(unreported.contains("atelier"), "{unreported}");
+    let frame = view::frame(&app, (140, 24));
+    assert!(frame.lines[1].text.starts_with("    ▚▞ / Atelier"));
+    assert!(frame.lines[1].text.trim_end().ends_with("F2  All screens"));
+    assert_eq!(frame.lines[2].text.trim(), "─".repeat(132));
     assert!(
-        unreported.contains("BOARD   FOCUS   TIMELINE"),
-        "the views are plain text 3 columns apart: {unreported}"
-    );
-    let (lines, _) = crate::atelier::top_bar(&app, (140, 24), 0, None);
-    assert_eq!(lines.len(), 2, "the bar and the desk row under it");
-    let focus = crate::terminal::cell_width(&unreported[..unreported.find("FOCUS").unwrap()]);
-    let cells = crate::terminal::cells(&lines[0], 140);
-    assert!(cells[focus..focus + 5].iter().all(|(style, _)| {
-        style.foreground_color == Some(crate::chrome::INFO)
-            && style.attributes.has(crate::style::Attribute::Bold)
-            && style.background_color == Some(crate::chrome::CHROME)
-    }));
-    let rule = crate::terminal::cells(&lines[1], 140);
-    assert_eq!(
-        rule.iter()
-            .enumerate()
-            .filter(|(_, (_, glyph))| glyph == "▔")
-            .map(|(column, _)| column)
-            .collect::<Vec<_>>(),
-        (focus..focus + 5).collect::<Vec<_>>(),
-        "a thin cobalt rule under the active tab only"
-    );
-    assert!(
-        cells
+        frame.lines[1]
+            .spans
             .iter()
-            .all(|(style, _)| style.background_color == Some(crate::chrome::CHROME)),
-        "no filled chip on the bar"
+            .any(|(style, text)| text.contains("Atelier")
+                && style.attributes.has(crate::style::Attribute::Bold))
     );
     assert!(unreported.contains("no recorded cost"), "{unreported}");
     assert!(!unreported.contains("$0.00"), "{unreported}");
@@ -441,9 +711,9 @@ fn board_and_timeline_chrome_follow_synced_autonomy_without_more_input() {
     app.autonomy = json!({"revision": 1, "permissions": "manual", "guardrails": "manual", "answers": "manual",
         "effective": {"permissions": "manual", "guardrails": "manual", "answers": "manual", "execution": "sandboxed"}});
     app.sheets.view = View::Board;
-    let before = screen(&app, size);
+    let before = the_timeline_text(&app, size)[size.1 - 3].clone();
     assert!(
-        before.contains("SANDBOXED") && before.contains("Always Ask"),
+        before.contains("Sandboxed") && before.contains("Always Ask"),
         "{before}"
     );
     app.establish_autonomy(
@@ -453,13 +723,13 @@ fn board_and_timeline_chrome_follow_synced_autonomy_without_more_input() {
     );
     for view in [View::Board, View::Timeline] {
         app.sheets.view = view;
-        let shown = screen(&app, size);
+        let shown = the_timeline_text(&app, size)[size.1 - 3].clone();
         assert!(
-            shown.contains("FULL ACCESS") && shown.contains("Mixed"),
+            shown.contains("Full Access") && shown.contains("Mixed"),
             "{view:?}:\n{shown}"
         );
         assert!(
-            !shown.contains("Always Ask") && !shown.contains("SANDBOXED"),
+            !shown.contains("Always Ask") && !shown.contains("Sandboxed"),
             "{view:?}:\n{shown}"
         );
     }
@@ -815,14 +1085,21 @@ fn board_text(rows: &[Vec<String>]) -> String {
 
 #[test]
 fn wide_board_shows_the_selected_unit_in_four_role_lanes() {
-    for size in [(120, 40), (160, 48), (200, 50)] {
+    for size in [(120, 40), (160, 40), (160, 48), (200, 50)] {
         let mut app = studio();
         app.sheets.view = View::Board;
         let rows = symbols(&app, size);
         let board = board_text(&rows);
+        if size.0 == 120 {
+            assert!(rows[4].concat().contains("MINIMAP"));
+            assert!(rows[5].concat().contains("Clear the stale"));
+            assert!(!board.contains("01 PROMPT") && !board.contains("Add a regression test"));
+            assert!(board.contains("CLAUDE-OPUS-4-6") && board.contains("APPROVAL GATE"));
+            continue;
+        }
         assert_eq!(
             board.matches("PROMPT ").count(),
-            if size.0 >= 120 { 2 } else { 1 },
+            2,
             "only the selected unit is drawn at {size:?}:\n{board}"
         );
         assert!(board.contains("Clear the stale"), "{size:?}:\n{board}");
@@ -840,9 +1117,10 @@ fn wide_board_shows_the_selected_unit_in_four_role_lanes() {
         assert!(map_row > gate_row, "{board}");
         let grid = crate::testing::grid(&view::frame(&app, size));
         let panel = grid[(prompt as u16, title_y as u16)].bg;
+        let cols = page_columns(size);
         let cards = |range: std::ops::Range<usize>| {
             range
-                .filter(|&y| (0..size.0).any(|x| grid[(x as u16, y as u16)].bg == panel))
+                .filter(|&y| cols.clone().any(|x| grid.row(y)[x].bg == panel))
                 .collect::<Vec<_>>()
         };
         let desk = view::board_rows(&app, size);
@@ -866,7 +1144,7 @@ fn wide_board_shows_the_selected_unit_in_four_role_lanes() {
 
 #[test]
 fn short_board_lanes_reveal_the_dotted_desk_below_their_shadows() {
-    for size in [(120, 40), (209, 58)] {
+    for size in [(120, 40), (160, 40), (209, 58)] {
         for light in [false, true] {
             let mut app = studio();
             app.system_light = light;
@@ -876,14 +1154,26 @@ fn short_board_lanes_reveal_the_dotted_desk_below_their_shadows() {
             crate::sheet_view::painted::reset();
             let grid = crate::testing::grid(&view::frame(&app, size));
             let record = crate::sheet_view::painted::take();
+            let left = page_columns(size).start;
+            if size.0 == 120 {
+                let columns = record
+                    .sheets
+                    .iter()
+                    .map(|r| r.0)
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(columns, std::collections::BTreeSet::from([5]));
+                assert_eq!(grid.row(desk.start + 1)[left + 2].symbol(), "▌");
+                assert!(grid.rows()[desk.start].contains("MINIMAP"));
+                continue;
+            }
             let mut lanes = std::collections::BTreeMap::new();
             for (x, y, width, height) in record.sheets {
                 let bottom = desk.start + usize::try_from(y).unwrap() + height;
-                lanes.insert(x, (width, bottom));
+                lanes.insert(left + x, (width, bottom));
             }
             assert_eq!(lanes.len(), 4);
             let tallest = lanes.values().map(|(_, bottom)| *bottom).max().unwrap();
-            let background = grid.row(desk.start)[0].bg;
+            let background = grid.row(desk.start)[left].bg;
             let mut dots = 0;
             for (x, (width, bottom)) in lanes {
                 assert_eq!(grid.row(bottom)[x + width / 2].symbol(), "▀");
@@ -981,7 +1271,7 @@ fn narrow_boards_stack_the_selected_unit_and_sessions_open_in_focus() {
         shown.contains("APPROVAL GATE") && shown.contains("MINIMAP"),
         "the pending gate stays in view at 80x24:\n{shown}"
     );
-    for size in [(80, 34), (119, 40)] {
+    for size in [(80, 34), (119, 40), (120, 40)] {
         let mut app = studio();
         app.sheets.view = View::Board;
         let rows = symbols(&app, size);
@@ -994,13 +1284,24 @@ fn narrow_boards_stack_the_selected_unit_and_sessions_open_in_focus() {
         assert!(gate_y > shell_y, "{board}");
         assert!(board.contains("MINIMAP"), "the ribbon stays:\n{board}");
     }
-    for width in [119, 120, 200] {
+    for width in [119, 120, 153, 154, 200] {
         let mut app = fixture();
         app.set_terminal_width(width);
         assert_eq!(app.sheets.view, View::Focus);
         assert_eq!(crate::rail::visible(&app), width >= 120);
         let shown = screen(&app, (width, 48));
-        assert_eq!(shown.contains("CONTEXT"), width >= 120, "{shown}");
+        assert_eq!(shown.contains("ACTIVITY"), width >= 154, "{shown}");
+        assert_eq!(shown.contains("CONTEXT"), width >= 154, "{shown}");
+        assert!(matches!(
+            app.edit(Key::Function(7, false), (width, 48)),
+            Action::None
+        ));
+        let open = screen(&app, (width, 48));
+        assert!(
+            open.contains("CHANGES") && open.contains("CONTEXT"),
+            "{open}"
+        );
+        app.edit(Key::Function(7, false), (width, 48));
         app.set_terminal_width(80);
         assert_eq!(app.sheets.view, View::Focus);
         assert!(!crate::rail::visible(&app));
@@ -1030,7 +1331,16 @@ fn new_sessions_start_in_focus_and_restore_each_view_on_return() {
         assert_eq!(app.sheets.view, View::Focus);
         assert_eq!(app.sheets.focus, None);
         let shown = screen(&app, (160, 48));
-        assert!(shown.contains("BOARD   FOCUS   TIMELINE"), "{shown}");
+        for label in [
+            "atelier / Focus",
+            "▌ ◆  Chat",
+            "▦  Board",
+            "┊  Timeline",
+            "Start a new chat",
+        ] {
+            assert!(shown.contains(label), "{label}: {shown}");
+        }
+        assert!(app.draft.text().is_empty());
         app.edit(Key::Char('2'), (160, 48));
         assert_eq!(app.draft.text(), "2");
         app.switch("ses_sheet".into());
@@ -1108,44 +1418,37 @@ fn focus_recenters_with_the_rail_on_demand() {
     let size = (200, 50);
     let mut app = studio();
     app.sheets.view = View::Focus;
-    let rows = crate::testing::grid(&view::frame(&app, size)).rows();
-    let joined = rows.join("\n");
+    let grid = crate::testing::grid(&view::frame(&app, size));
+    let rows = grid.rows();
     assert!(rows.iter().all(|row| terminal::cell_width(row) <= size.0));
-    assert!(rows[1].starts_with(" YCoding   "), "{joined}");
+    page_chrome(&grid, "Atelier");
+    assert!(rows[47].contains("Sandboxed"));
+    assert!(rows[5].contains("ACTIVITY") && rows[15].contains("TEAM"));
+    let sheet = crate::testing::rgb(crate::ink::token(&app, crate::chrome::SHEET));
+    for row in 41..46 {
+        assert_eq!(grid.row(row)[43].symbol(), "▌");
+        assert!(grid.row(row)[43..151].iter().all(|cell| cell.bg == sheet));
+        assert_ne!(grid.row(row)[42].bg, sheet);
+        assert_ne!(grid.row(row)[151].bg, sheet);
+    }
+    assert_eq!(grid.row(42)[147].symbol(), "↵");
+    assert!(cell_text(&grid, 42, 49..147).starts_with("Message YCoding…"));
+    assert!(!cell_text(&grid, 40, 43..151).contains("─────"));
+    assert!(!rows.iter().any(|line| line.contains("Diff ›")));
+    assert!(matches!(app.run(Command::Sidebar), Action::None));
+    let open = crate::testing::grid(&view::frame(&app, size));
+    assert!(cell_text(&open, 4, 150..200).contains("CHANGES"));
+    assert!(open.rows().iter().any(|row| row.contains("CONTEXT")));
+    assert_eq!(open.row(42)[144].symbol(), "↵");
+    assert_eq!(open.row(42)[43].symbol(), "▌");
+    assert!(matches!(app.run(Command::Sidebar), Action::None));
+    let closed = crate::testing::grid(&view::frame(&app, size));
+    assert_eq!(closed.row(42)[192].symbol(), "↵");
     assert!(
-        rows[1].trim_end().contains("SANDBOXED") && terminal::cell_width(rows[1].trim_end()) > 180,
-        "the top bar is centered in the track:\n{joined}"
-    );
-    let draft = rows
-        .iter()
-        .position(|row| row.contains("Message YCoding…"))
-        .unwrap_or_else(|| panic!("the composer is a raised card:\n{joined}"));
-    assert_eq!(
-        rows[draft - 1]
-            .chars()
-            .collect::<Vec<_>>()
+        !closed
+            .rows()
             .iter()
-            .rposition(|cell| *cell == '▖'),
-        Some(26 + 148 - 2),
-        "the composer card is centered in the track under a rounded half-block cap:\n{joined}"
-    );
-    assert!(
-        rows[draft - 1].starts_with(&format!("{}▗▄", " ".repeat(27))),
-        "the cap opens on a quarter-block corner:\n{joined}"
-    );
-    assert!(
-        !joined.contains("CONTEXT"),
-        "no persistent rail beside the transcript:\n{joined}"
-    );
-    assert!(
-        !rows.iter().any(|row| row.trim_start().starts_with("─────")),
-        "no full-width rule above the composer:\n{joined}"
-    );
-    app.run(Command::Sidebar);
-    let open = screen(&app, size);
-    assert!(
-        open.contains("CONTEXT"),
-        "the rail opens on demand:\n{open}"
+            .any(|row| row.contains("ACTIVITY") || row.contains("CONTEXT"))
     );
 }
 
@@ -1182,19 +1485,30 @@ fn long_sessions_draw_the_selected_unit_with_a_folio_and_offer_older_history() {
         );
         assert_eq!(
             board.matches("PROMPT ").count(),
-            if size.0 >= 120 { 2 } else { 1 },
+            if size.0 >= 160 { 2 } else { 1 },
             "one unit at {size:?}:\n{board}"
         );
         assert!(
             board.contains("Question 60") && board.contains("Answer 60"),
             "newest unit followed at {size:?}:\n{board}"
         );
-        if size.0 >= 120 {
+        if size.0 >= 160 {
             assert!(
                 board.contains("FOLIO")
                     && board.contains("Older history")
                     && board.contains("[60✓]"),
                 "{size:?}:\n{board}"
+            );
+        }
+        if size.0 < 160 {
+            assert!(
+                rows[4].contains("MINIMAP") && rows[4].contains("‹older›"),
+                "{board}"
+            );
+            assert!(
+                view::hotspots(&app, size)
+                    .iter()
+                    .any(|hit| hit.row == 4 && hit.intent == Intent::Older)
             );
         }
         app.sheets.view = View::Timeline;
@@ -1235,7 +1549,11 @@ fn the_timeline_steps_through_events_jumps_between_prompts_and_loads_older_histo
     ] {
         let label = format!("{key:?}");
         assert!(matches!(app.edit(key, size), Action::None), "{label}");
-        assert_eq!(cursor(&app), Some((unit.to_owned(), row)), "{label}");
+        assert_eq!(
+            cursor(&app),
+            Some(timeline_point(&app, unit, row)),
+            "{label}"
+        );
     }
     let _ = app.edit(Key::Char('k'), size);
     assert_eq!(
@@ -1248,12 +1566,12 @@ fn the_timeline_steps_through_events_jumps_between_prompts_and_loads_older_histo
     for _ in 0..8 {
         let _ = app.edit(Key::Char('k'), size);
     }
-    assert_eq!(cursor(&app), Some(("u0".into(), 0)));
+    assert_eq!(cursor(&app), Some(timeline_point(&app, "u0", 0)));
     assert!(matches!(app.edit(Key::Char('k'), size), Action::Older));
     assert!(matches!(app.edit(Key::Char('h'), size), Action::Older));
     app.transcript.before = None;
     assert!(matches!(app.edit(Key::Char('k'), size), Action::None));
-    assert_eq!(cursor(&app), Some(("u0".into(), 0)));
+    assert_eq!(cursor(&app), Some(timeline_point(&app, "u0", 0)));
     for _ in 0..9 {
         let _ = app.edit(Key::Char('j'), size);
     }
@@ -1277,8 +1595,8 @@ fn the_timeline_is_one_continuous_chronology_of_every_resident_prompt() {
                 "read",
                 "completed",
                 json!({"path": format!("src/file{n:02}.rs")}),
-                2_000 + n,
-                2_001 + n,
+                1_110 + n,
+                1_111 + n,
             )
         })
         .collect::<Vec<_>>();
@@ -1287,11 +1605,12 @@ fn the_timeline_is_one_continuous_chronology_of_every_resident_prompt() {
         "bash",
         "completed",
         json!({"command": command}),
-        2_100,
-        2_200,
+        1_150,
+        1_160,
     ));
     parts.push(json!({"type": "text", "text": "Long answer"}));
     app.transcript.messages[3]["content"] = json!(parts);
+    app.transcript.messages[3]["time"]["completed"] = json!(1_170);
     app.sheets.view = View::Timeline;
     let rows = the_timeline_text(&app, size);
     let joined = rows.join("\n");
@@ -1328,7 +1647,7 @@ fn the_timeline_is_one_continuous_chronology_of_every_resident_prompt() {
     for _ in 0..14 {
         let _ = app.edit(Key::Char('k'), size);
     }
-    assert_eq!(app.sheets.event, Some(("u1".into(), 31)));
+    assert_eq!(app.sheets.event, Some(timeline_point(&app, "u1", 31)));
     let rows = the_timeline_text(&app, size);
     assert!(
         rows.iter().any(|row| row.contains("src/file30.rs")),
@@ -1355,7 +1674,7 @@ fn the_timeline_is_one_continuous_chronology_of_every_resident_prompt() {
     );
     assert_eq!(
         app.sheets.event,
-        Some(("u1".into(), 14)),
+        Some(timeline_point(&app, "u1", 14)),
         "the wheel moves three events"
     );
     assert_eq!(app.draft.text(), "");
@@ -1436,6 +1755,7 @@ fn scene(kind: &str, light: bool) -> App {
 /// Gives a page scene the data its runtime reads would bring.
 fn seed_page(app: &mut App, kind: &str) {
     match kind {
+        "sessions" => app.settle_sessions(Ok(home().list)),
         "mcp" => {
             app.mcp = vec![
                 json!({"name": "browser", "status": {"status": "connected"}}),
@@ -1507,9 +1827,9 @@ fn atelier_scenes_render_and_capture() {
         (
             "landing",
             &[
-                "Good evening.",
-                "Explain this repo",
-                "RECENT SESSIONS",
+                "Start a conversation",
+                "atelier  /  main",
+                "Credit window for the carrier",
                 "Message YCoding…",
             ],
         ),
@@ -1524,22 +1844,40 @@ fn atelier_scenes_render_and_capture() {
             ],
         ),
         ("focus", &["Permission · bash", "Clear the stale benchmark"]),
-        ("live", &["Working", "to interrupt", "Running"]),
+        (
+            "live",
+            &[
+                "Working",
+                "escape to interrupt",
+                "rm -rf target/bench-tmp",
+                "running",
+            ],
+        ),
         ("timeline", &["TIMELINE", "├──╮", "├──╯", "✕", "needs you"]),
         ("gates", &["APPROVAL GATE", "▸"]),
-        ("settings", &["YCoding / Settings"]),
-        ("system", &["YCoding / System"]),
-        ("mcp", &["YCoding / MCP"]),
-        ("team", &["YCoding / Team"]),
-        ("skills", &["YCoding / Skills"]),
-        ("memory", &["YCoding / Memory"]),
-        ("projects", &["YCoding / Projects"]),
-        ("workspaces", &["YCoding / Workspaces"]),
-        ("usage", &["YCoding / Usage"]),
-        ("models", &["Model"]),
-        ("sessions", &["Session"]),
-        ("dots", &["YCoding / Dots"]),
-        ("providers", &["YCoding / Providers"]),
+        ("settings", &["Preferences / Settings"]),
+        ("system", &["Tools & connections / Connection status"]),
+        ("mcp", &["Tools & connections / MCP servers"]),
+        ("team", &["Team & work / Swarm"]),
+        ("skills", &["Tools & connections / Session skills"]),
+        ("memory", &["Insights / Session memory"]),
+        ("projects", &["Workspace / Projects"]),
+        ("workspaces", &["Workspace / Workspaces"]),
+        ("usage", &["Insights / Usage"]),
+        (
+            "models",
+            &["Tools & connections / Model picker", "Select model"],
+        ),
+        (
+            "sessions",
+            &[
+                "Workspace / Session library",
+                "SESSION PREVIEW",
+                "Credit window for the carrier",
+            ],
+        ),
+        ("dots", &["Tools & connections / Dots connection"]),
+        ("providers", &["Tools & connections / Connect integration"]),
     ];
     let (mut pages, mut problems) = (Vec::new(), Vec::new());
     for size in [(200, 52), (160, 48)] {
@@ -1561,21 +1899,24 @@ fn atelier_scenes_render_and_capture() {
                     rows.iter().all(|row| terminal::cell_width(row) <= size.0),
                     "a row overflows",
                 );
-                let bar = 1;
-                check(rows[0].trim().is_empty(), "blank chrome above the wordmark");
+                let cols = page_columns(size);
                 check(
-                    rows[bar].contains("SANDBOXED")
-                        && rows[bar].starts_with(" YCoding ")
-                        && (rows[bar + 1].contains("Projects")
-                            || rows[bar + 1].chars().all(|cell| matches!(cell, ' ' | '▔'))),
-                    "one top bar row over the page links or the desk row that rules the active tab",
+                    cell_text(&grid, 0, 2..7) == "▄   ▄" && cell_text(&grid, 1, 9..16) == "YCoding",
+                    "the index owns the wordmark",
                 );
                 check(
-                    rows[size.1 - crate::atelier::bar_rows(size.1)]
-                        .trim()
-                        .is_empty()
-                        && rows[size.1 - crate::atelier::bar_rows(size.1) + 1].contains("commands"),
-                    "a chrome padding row over the status footer",
+                    cell_text(&grid, 1, cols.clone())
+                        .trim_end()
+                        .ends_with("F2  All screens")
+                        && cell_text(&grid, 2, cols.clone()) == "─".repeat(cols.len()),
+                    "one breadcrumb and finder over the header rule",
+                );
+                let status = cell_text(&grid, size.1 - 3, cols.clone());
+                check(
+                    cell_text(&grid, size.1 - 4, cols).trim().is_empty()
+                        && status.contains("commands")
+                        && status.contains("Sandboxed"),
+                    "chrome padding above the execution mode and command keys",
                 );
                 pages.push((
                     format!("{kind}-{}x{}-{theme}", size.0, size.1),
@@ -1612,7 +1953,6 @@ fn atelier_scenes_render_and_capture() {
         let theme = if light { "daylight" } else { "dark" };
         for step in 0..=86u64 {
             let mut app = scene("landing", light);
-            app.home_intro.started = Some(1_000_000);
             app.presentation_time = Some(1_000_000 + step * 100);
             write(&format!("landing-intro-{theme}"), step as usize, &app);
         }
@@ -1928,13 +2268,18 @@ fn board_prompt_sheet_carries_its_real_image_inside_its_own_bounds() {
     assert!(plain.is_empty(), "no attachment, no image");
 }
 
-fn three_gates() -> App {
+fn with_child() -> App {
     let mut app = fixture();
     app.transcript.messages[4]["content"][1]["name"] = json!("subagent");
     app.transcript.messages[4]["content"][1]["state"]["structured"] =
         json!({"sessionID": "ses_child"});
     app.transcript.messages[4]["content"][1]["state"]["input"] =
         json!({"agent": "explore", "description": "Check the bound"});
+    app
+}
+
+fn three_gates() -> App {
+    let mut app = with_child();
     permission(
         &mut app,
         json!({"id":"per_root","action":"bash","resources":["rm -rf target/tmp"]}),
@@ -2044,11 +2389,15 @@ fn box_wires_read_as_dashes_marching_toward_an_arrowhead_on_their_gate() {
         record.paths.iter().flatten().all(|(_, row)| *row >= 2),
         "the caption row is outside the wire plane"
     );
-    let origin = view::board_rows(&at_time(&boxed, 1_000), size).start as isize;
+    let origin = (43, 4);
+    assert_eq!(
+        view::board_rows(&at_time(&boxed, 1_000), size).start,
+        origin.1
+    );
     let glyph = |grid: &crate::testing::Grid, cell: (usize, isize)| {
-        grid.cell((cell.0 as u16, (cell.1 + origin) as u16))
-            .map(|cell| cell.symbol().to_owned())
-            .unwrap_or_default()
+        grid.row(origin.1 + usize::try_from(cell.1).unwrap())[origin.0 + cell.0]
+            .symbol()
+            .to_owned()
     };
     let mut checked = 0;
     for step in 0..3u64 {
@@ -2384,9 +2733,11 @@ fn views_switch_from_focus_while_the_draft_keeps_its_text() {
     }
     let mut app = fixture();
     app.sheets.view = View::Focus;
-    app.edit(Input::Char('1'), size);
-    assert_eq!(app.sheets.view, View::Focus);
-    assert_eq!(app.draft.text(), "1", "bare digits still type in Focus");
+    for (digit, text) in [('1', "1"), ('2', "12"), ('3', "123")] {
+        assert!(matches!(app.edit(Input::Char(digit), size), Action::None));
+        assert_eq!(app.sheets.view, View::Focus);
+        assert_eq!(app.draft.text(), text, "bare digits still type in Focus");
+    }
 }
 
 /// Every whitespace run inside the status row is a single space within an item or the 3-column
@@ -2414,36 +2765,38 @@ fn the_status_footer_reports_context_and_cache_only_when_reported() {
     for size in [(200, 52), (160, 48), (110, 50), (80, 24)] {
         let mut app = fixture();
         app.sheets.view = View::Focus;
+        let cols = page_columns(size);
         let status = |app: &App| {
-            view::session_frame(app, size, "local", None, 0).lines
-                [size.1 - crate::atelier::bar_rows(size.1) + 1]
-                .clone()
+            let frame = view::session_frame(app, size, "local", None, 0);
+            let cells = terminal::cells(&frame.lines[size.1 - 3], size.0);
+            let row = &cells[cols.clone()];
+            assert!(
+                row.iter()
+                    .all(|(style, _)| style.background_color == Some(crate::chrome::CHROME)),
+                "{size:?}: no filled chip on the status row"
+            );
+            (
+                row.iter().map(|(_, s)| s.as_str()).collect::<String>(),
+                row.to_vec(),
+            )
         };
-        let unreported = status(&app);
+        let (unreported, _) = status(&app);
         assert!(
-            !unreported.text.contains("ctx") && !unreported.text.contains("cache"),
+            !unreported.contains("ctx") && !unreported.contains("cache"),
             "{size:?}: unreported telemetry is hidden: {}",
-            unreported.text
+            unreported
         );
         assert!(
-            !unreported.text.contains("0%"),
+            !unreported.contains("0%"),
             "never a fabricated 0: {}",
-            unreported.text
+            unreported
         );
-        assert!(unreported.text.contains("commands"), "{}", unreported.text);
+        assert!(unreported.contains("commands"), "{}", unreported);
         assert!(
-            terminal::cells(&unreported, size.0)
-                .iter()
-                .all(|(style, _)| style.background_color == Some(crate::chrome::CHROME)),
-            "{size:?}: no filled chip on the status row"
-        );
-        assert!(
-            gaps(&unreported.text)
-                .iter()
-                .all(|run| [1, 3].contains(run)),
+            gaps(&unreported).iter().all(|run| [1, 3].contains(run)),
             "{size:?}: items sit exactly 3 columns apart: {:?} {}",
-            gaps(&unreported.text),
-            unreported.text
+            gaps(&unreported),
+            unreported
         );
         for (percent, ink) in [
             (33.0, crate::chrome::SUCCESS),
@@ -2454,34 +2807,33 @@ fn the_status_footer_reports_context_and_cache_only_when_reported() {
                 "context": {"percent": percent},
                 "cache": {"readReported": true, "hitRatio": 0.62},
             }));
-            let line = status(&app);
+            let (line, cells) = status(&app);
             let label = format!("ctx {percent}%");
             let at = line
-                .text
                 .find(&label)
-                .unwrap_or_else(|| panic!("{size:?}: {label} in {}", line.text));
-            let column = terminal::cell_width(&line.text[..at]);
+                .unwrap_or_else(|| panic!("{size:?}: {label} in {}", line));
+            let column = terminal::cell_width(&line[..at]);
             assert_eq!(
-                terminal::cells(&line, size.0)[column].0.foreground_color,
+                cells[column].0.foreground_color,
                 Some(ink),
                 "{size:?}: {label} takes its threshold colour"
             );
-            assert!(line.text.contains("cache 62%"), "{size:?}: {}", line.text);
+            assert!(line.contains("cache 62%"), "{size:?}: {}", line);
             assert!(
-                gaps(&line.text).iter().all(|run| [1, 3].contains(run)),
+                gaps(&line).iter().all(|run| [1, 3].contains(run)),
                 "{size:?}: {}",
-                line.text
+                line
             );
         }
         app.diagnostics = Some(json!({
             "context": {"percent": 40.0},
             "cache": {"readReported": false, "hitRatio": 0.0},
         }));
-        let line = status(&app);
+        let (line, _) = status(&app);
         assert!(
-            line.text.contains("ctx 40%") && !line.text.contains("cache"),
+            line.contains("ctx 40%") && !line.contains("cache"),
             "{size:?}: an unreported cache read is hidden, not 0%: {}",
-            line.text
+            line
         );
     }
 }
@@ -2490,7 +2842,16 @@ fn the_status_footer_reports_context_and_cache_only_when_reported() {
 fn search_panels_distinguish_heading_and_field_from_the_sheet() {
     for kind in ["settings", "models"] {
         for light in [true, false] {
-            let frame = view::frame(&scene(kind, light), (160, 48));
+            let mut app = scene(kind, light);
+            if kind == "settings" {
+                let settings = screen(&app, (160, 48));
+                assert!(
+                    settings.contains("^F  All settings") && settings.contains("/  Filter"),
+                    "{settings}"
+                );
+                app.edit(Key::Ctrl('f'), (160, 48));
+            }
+            let frame = view::frame(&app, (160, 48));
             let grid = crate::testing::grid(&frame);
             let rows = grid.rows();
             let field = rows
@@ -2509,59 +2870,53 @@ fn management_pages_name_the_page_in_the_top_bar_over_the_page_links() {
     for size in [(200, 52), (160, 48), (110, 50), (80, 24)] {
         for (command, page) in [
             (Command::Settings, "Settings"),
-            (Command::Status, "System"),
-            (Command::Mcp, "MCP"),
-            (Command::Swarm, "Team"),
+            (Command::Status, "Connection status"),
+            (Command::Mcp, "MCP servers"),
+            (Command::Swarm, "Swarm"),
         ] {
             let mut app = fixture();
-            app.sheets.view = View::Focus;
-            let _ = app.run(command);
-            let rows = crate::testing::grid(&view::frame(&app, size)).rows();
-            assert!(
-                rows[crate::atelier::bar_rows(size.1) - 2].starts_with(" YCoding / ")
-                    && rows[crate::atelier::bar_rows(size.1) - 2].contains(page),
-                "{page} {size:?}: {}",
-                rows[crate::atelier::bar_rows(size.1) - 2]
+            app.run(command);
+            let grid = crate::testing::grid(&view::frame(&app, size));
+            page_chrome(&grid, page);
+            let hits = view::hotspots(&app, size);
+            let cols = page_columns(size);
+            assert_eq!(
+                crate::atelier::at(&hits, 1, cols.end - 1),
+                Some(&Intent::Finder)
             );
-            let links = &rows[crate::atelier::bar_rows(size.1) - 1];
+            assert!(crate::atelier::at(&hits, 2, cols.end - 1).is_none());
+            assert!(cell_text(&grid, 3, cols).trim().is_empty());
+            app.edit(Key::Function(2, false), size);
+            let finder = screen(&app, size);
             assert!(
-                links.contains("Projects") && links.contains("Commands") && !links.contains('▔'),
-                "{page} {size:?}: the page links sit under the bar with no tab ruled: {links}"
+                finder.contains("ALL SCREENS") && finder.contains("Projects"),
+                "{finder}"
             );
+            app.edit(Key::Escape, size);
+            page_chrome(&crate::testing::grid(&view::frame(&app, size)), page);
         }
-        let mut app = fixture();
-        let _ = app.run(Command::Settings);
-        let frame = view::frame(&app, size);
-        assert!(
-            frame.lines[size.1 - crate::atelier::bar_rows(size.1) + 1]
-                .text
-                .contains("commands"),
-            "{size:?}: a sheet page keeps the status footer: {}",
-            frame.lines[size.1 - crate::atelier::bar_rows(size.1) + 1].text
-        );
     }
 }
 
 #[test]
 fn full_frame_pages_draw_their_body_between_the_desk_row_and_the_status_footer() {
     for size in [(200, 52), (160, 48), (110, 50), (80, 24)] {
-        for kind in ["usage", "team", "projects", "workspaces"] {
-            let rows = crate::testing::grid(&view::frame(&scene(kind, false), size)).rows();
-            let joined = rows.join("\n");
+        for (kind, title) in [
+            ("usage", "Usage"),
+            ("team", "Swarm"),
+            ("projects", "Projects"),
+            ("workspaces", "Workspaces"),
+        ] {
+            let grid = crate::testing::grid(&view::frame(&scene(kind, false), size));
+            page_chrome(&grid, title);
+            let cols = page_columns(size);
             assert!(
-                rows[crate::atelier::bar_rows(size.1) - 2].starts_with(" YCoding / "),
-                "{kind} {size:?}:\n{joined}"
+                cell_text(&grid, 3, cols.clone()).trim().is_empty(),
+                "{kind} {size:?}"
             );
             assert!(
-                rows[crate::atelier::bar_rows(size.1) - 1].contains("Projects"),
-                "the page links take the desk row under the bar: {kind} {size:?}:\n{joined}"
-            );
-            assert!(
-                rows[size.1 - crate::atelier::bar_rows(size.1)]
-                    .trim()
-                    .is_empty()
-                    && rows[size.1 - crate::atelier::bar_rows(size.1) + 1].contains("commands"),
-                "the body ends over the padding row and the status footer: {kind} {size:?}:\n{joined}"
+                (4..size.1 - 4).any(|y| !cell_text(&grid, y, cols.clone()).trim().is_empty()),
+                "empty body for {kind} at {size:?}"
             );
         }
     }
@@ -2671,11 +3026,11 @@ fn the_team_page_centers_one_lead_card_and_keeps_selection_on_resize() {
     let mut app = scene("team", false);
     app.edit(Key::Char('t'), (160, 48));
     for (size, column) in [
-        ((200, 52), 48),
-        ((160, 48), 28),
-        ((110, 50), 6),
-        ((100, 40), 6),
-        ((48, 24), 6),
+        ((200, 52), 67),
+        ((160, 48), 44),
+        ((110, 50), 8),
+        ((100, 40), 8),
+        ((48, 24), 7),
     ] {
         let lines = crate::testing::grid(&view::frame(&app, size)).rows();
         let shown = lines.join("\n");
@@ -2689,7 +3044,7 @@ fn the_team_page_centers_one_lead_card_and_keeps_selection_on_resize() {
             .unwrap_or_else(|| panic!("{size:?}\n{shown}"));
         assert_eq!(col, column, "{shown}");
         if size.0 == 48 {
-            assert_eq!(row, 4, "{shown}");
+            assert_eq!(row, 7, "{shown}");
         }
         assert!(
             lines[row].contains("running") && lines[row].contains('▌'),
@@ -2747,13 +3102,10 @@ fn an_idle_session_draws_identical_frames_without_glow() {
     let composer = |app: &mut App, time: u64| {
         app.presentation_time = Some(time);
         let frame = view::frame(app, size);
-        let top = frame
-            .lines
-            .iter()
-            .rposition(|line| {
-                line.text.trim_start().starts_with('▗') && line.text.trim_end().ends_with('▖')
-            })
-            .expect("the composer cap");
+        let top = size.1 - 9;
+        assert!(frame.lines[top + 1].text.contains("Message YCoding…"));
+        let grid = crate::testing::grid(&frame);
+        assert!((top..top + 5).all(|row| grid.row(row)[36].symbol() == "▌"));
         frame.lines[top..].to_vec()
     };
     let still = composer(&mut app, 1_000);
@@ -2768,7 +3120,7 @@ fn an_idle_session_draws_identical_frames_without_glow() {
 
 mod pointer {
     use super::*;
-    use crate::{atelier::Intent, palette::Command, sheet::Key as Sheet};
+    use crate::{palette::Command, sheet::Key as Sheet};
 
     fn spots(app: &App, size: (usize, usize)) -> Vec<crate::atelier::Hotspot> {
         view::hotspots(app, size)
@@ -2807,7 +3159,14 @@ mod pointer {
                 let mut app = studio();
                 app.sheets.view = start;
                 app.draft.insert("keep this");
-                let (action, _) = tap(&mut app, size, |intent| *intent == Intent::View(target));
+                let (action, _) = tap(&mut app, size, |intent| {
+                    *intent
+                        == Intent::Destination(match target {
+                            View::Focus => "focus",
+                            View::Board => "board",
+                            View::Timeline => "timeline",
+                        })
+                });
                 assert!(matches!(action, Action::None));
                 assert_eq!(app.sheets.view, target, "{start:?} -> {target:?}");
                 assert_eq!(app.draft.text(), "keep this");
@@ -3087,7 +3446,7 @@ mod pointer {
         let palette = footer
             .iter()
             .find(|spot| match &spot.intent {
-                Intent::Keys(keys) => keys == &vec![Key::Ctrl('p')],
+                Intent::Keys(keys) => keys == &vec![Key::Ctrl('x'), Key::Char('/')],
                 _ => false,
             })
             .expect("the commands hint replays its binding");
@@ -3138,64 +3497,54 @@ mod pointer {
     }
 
     #[test]
-    fn landing_chips_prefill_and_cards_open_by_mouse() {
+    fn landing_editor_and_recent_sessions_open_by_mouse() {
         let size = (160, 48);
         let mut app = home();
-        let (_, intent) = tap(&mut app, size, |intent| {
-            matches!(intent, Intent::Prefill(_))
-        });
-        let Intent::Prefill(text) = intent else {
-            unreachable!()
-        };
-        assert_eq!(app.draft.text(), text);
-        let mut app = home();
+        tap(&mut app, size, |intent| *intent == Intent::Compose);
+        assert!(app.draft.text().is_empty());
+        assert!(view::frame(&app, size).cursor.is_some());
+        app.edit(Key::Char('x'), size);
         let (action, _) = tap(&mut app, size, |intent| {
             *intent == Intent::Switch("ses_a".into())
         });
-        assert!(matches!(action, Action::Switch(id) if id == "ses_a"));
+        assert!(matches!(action,Action::Switch(id) if id=="ses_a"));
+        assert_eq!(app.draft.text(), "x");
     }
 
     #[test]
-    fn landing_chips_and_cards_are_reachable_by_keys() {
+    fn landing_controls_and_cards_are_reachable_by_keys() {
         let size = (160, 48);
-        let items = crate::home::items(&home());
-        assert!(items.len() >= 4, "chips and cards");
         let mut app = home();
+        let hits = crate::atelier::actions(spots(&app, size), size);
+        assert!(hits.len() >= 4);
         app.edit(Key::Right, size);
-        assert_eq!(app.home_focus, Some(0));
+        assert_eq!(app.action_focus(), Some(&hits[0].intent));
         app.edit(Key::Left, size);
-        assert_eq!(app.home_focus, Some(items.len() - 1), "selection wraps");
+        assert_eq!(app.action_focus(), Some(&hits.last().unwrap().intent));
         app.edit(Key::Escape, size);
-        assert_eq!(app.home_focus, None);
-
-        app.edit(Key::Right, size);
-        let Intent::Prefill(text) = items[0].intent.clone() else {
-            panic!("the first item is a suggestion");
-        };
-        assert!(matches!(app.edit(Key::Enter, size), Action::None));
-        assert_eq!(app.draft.text(), text);
-        assert_eq!(app.home_focus, None);
-
-        let mut app = home();
-        for _ in 0..=items
-            .iter()
-            .position(|item| matches!(item.intent, Intent::Switch(_)))
-            .unwrap()
-        {
-            app.edit(Key::Right, size);
+        assert_eq!(app.action_focus(), None);
+        for target in [Intent::Compose, Intent::Switch("ses_a".into())] {
+            let mut app = home();
+            for _ in 0..=hits.iter().position(|spot| spot.intent == target).unwrap() {
+                app.edit(Key::Right, size);
+            }
+            assert_eq!(app.action_focus(), Some(&target));
+            let action = app.edit(Key::Enter, size);
+            match target {
+                Intent::Compose => assert!(
+                    matches!(action, Action::None) && view::frame(&app, size).cursor.is_some()
+                ),
+                _ => assert!(matches!(action,Action::Switch(id) if id=="ses_a")),
+            }
+            assert!(app.draft.text().is_empty());
         }
-        assert!(matches!(app.edit(Key::Enter, size), Action::Switch(_)));
-
         let mut app = home();
         app.edit(Key::Right, size);
         app.edit(Key::Char('h'), size);
-        assert_eq!(app.home_focus, None, "typing drops the selection");
+        assert_eq!(app.action_focus(), None);
         assert_eq!(app.draft.text(), "h");
         app.edit(Key::Right, size);
-        assert_eq!(
-            app.home_focus, None,
-            "a draft keeps the arrow keys for editing"
-        );
+        assert_eq!(app.action_focus(), None);
     }
 
     #[test]
@@ -3230,9 +3579,11 @@ mod pointer {
 }
 
 fn gutter(app: &App, size: (usize, usize)) -> Vec<String> {
-    symbols(app, size)
-        .iter()
-        .map(|row| row.get(1).cloned().unwrap_or_default())
+    let grid = crate::testing::grid(&view::frame(app, size));
+    let viewport = view::transcript_viewport(app, size).expect("Focus transcript");
+    let x = page_columns(size).start + 1;
+    (viewport.top..viewport.top + viewport.rows)
+        .map(|row| grid.row(row)[x].symbol().to_owned())
         .collect()
 }
 
@@ -3241,34 +3592,46 @@ fn the_focus_spine_puts_a_node_on_every_event_and_a_thread_between_them() {
     let mut app = studio();
     app.sheets.view = View::Focus;
     app.presentation_time = Some(0);
-    let wide = gutter(&app, (140, 46));
-    for node in ["●", "○", "◦", "│"] {
+    let size = (140, 46);
+    let grid = crate::testing::grid(&view::frame(&app, size));
+    page_chrome(&grid, "Atelier");
+    let sheet = |row| cell_text(&grid, row, 32..136);
+    assert!(sheet(3).trim().is_empty());
+    let prompt = (4..37)
+        .find(|&y| sheet(y).contains("Clear the stale benchmark"))
+        .expect("the latest prompt");
+    assert!(
+        sheet(prompt - 2).starts_with("▰  You"),
+        "{}",
+        sheet(prompt - 2)
+    );
+    assert!(
+        sheet(prompt - 3).starts_with(" │"),
+        "the thread enters the prompt:\n{}",
+        grid.rows().join("\n")
+    );
+    assert!(sheet(prompt - 1).starts_with(" │"));
+    assert!(sheet(prompt).starts_with(" │ Clear the stale benchmark"));
+    assert!((4..prompt).any(|y| sheet(y).starts_with("✦  YCoding   build")));
+    let wide = gutter(&app, size);
+    for node in ["◦", "│"] {
         assert!(
             wide.iter().any(|cell| cell == node),
             "missing {node}: {wide:?}"
         );
     }
-    let prompt = symbols(&app, (140, 46))
-        .iter()
-        .position(|row| row[1] == "●")
-        .expect("a prompt node");
-    assert_eq!(
-        symbols(&app, (140, 46))[prompt - 1][1],
-        "│",
-        "the thread runs into the prompt node at row {prompt}: {wide:?}\n{}",
-        screen(&app, (140, 46))
-    );
-    let strip = crate::atelier::session_header_rows(&app, 46) - 1;
-    let rows = symbols(&app, (140, 46));
-    assert!(rows[strip][2..].concat().starts_with("Session: Atelier"));
-    assert!(rows[strip].concat().trim_end().ends_with("140×46"));
-    assert_eq!(gutter(&app, (99, 46))[strip], " ");
-
-    let narrow = gutter(&app, (90, 46));
-    for node in ["●", "○", "◦", "╎"] {
+    for width in [90, 99, 103, 104] {
+        let narrow = gutter(&app, (width, 46));
+        for node in ["◦", "│"] {
+            assert_eq!(
+                narrow.iter().any(|cell| cell == node),
+                width == 104,
+                "{node} at {width}: {narrow:?}"
+            );
+        }
         assert!(
-            !narrow.iter().any(|cell| cell == node),
-            "no spine under 100 columns: {node}"
+            !narrow.iter().any(|cell| matches!(cell.as_str(), "●" | "○")),
+            "author marks must remain intact"
         );
     }
 }
@@ -3278,6 +3641,8 @@ fn the_focus_spine_flows_only_while_the_turn_runs_and_animations_are_on() {
     let size = (140, 46);
     let flow = |animations: bool, running: bool, time: u64| {
         let mut app = studio();
+        let last = app.transcript.messages.len() - 2;
+        app.transcript.messages.drain(..last);
         app.sheets.view = View::Focus;
         app.transcript.running = running;
         app.presentation_time = Some(time);
@@ -3336,6 +3701,10 @@ fn focus_spine_reaches_the_live_edge_and_excludes_scrolled_or_narrow_views() {
         at_zero.iter().filter(|cell| cell.as_str() == "╎").count() >= 4,
         "short running transcript draws a dashed spine across blank rows down to the live edge: {at_zero:?}"
     );
+    assert!(
+        at_zero.iter().rev().take(2).any(|cell| cell == "╎"),
+        "dashes reach the last two transcript rows"
+    );
     short.presentation_time = Some(250);
     assert_ne!(
         at_zero,
@@ -3385,7 +3754,13 @@ fn focus_spine_reaches_the_live_edge_and_excludes_scrolled_or_narrow_views() {
 #[test]
 fn a_wire_goes_behind_a_sheet_and_draws_no_glyph_inside_its_rect() {
     let mut crossings = 0;
-    for size in [(160, 48), (200, 50), (200, 52), (140, 40), (120, 40)] {
+    for (size, left, stacked) in [
+        ((160, 48), 36, false),
+        ((200, 50), 43, false),
+        ((200, 52), 43, false),
+        ((140, 40), 32, true),
+        ((120, 40), 29, true),
+    ] {
         for (name, build) in [
             ("studio", studio as fn() -> App),
             ("three gates", three_gates as fn() -> App),
@@ -3400,7 +3775,26 @@ fn a_wire_goes_behind_a_sheet_and_draws_no_glyph_inside_its_rect() {
                 let grid = crate::testing::grid(&view::frame(&app, size));
                 let record = crate::sheet_view::painted::take();
                 let at = format!("{name} {size:?} braille={braille}");
-                assert!(!record.paths.is_empty(), "{at}");
+                let desk = view::board_rows(&app, size);
+                assert_eq!(desk.start, 4, "{at}");
+                assert!(!record.sheets.is_empty(), "{at}");
+                if stacked {
+                    assert!(
+                        record.paths.is_empty(),
+                        "{at}: the stacked view routes through the left gutter"
+                    );
+                    assert!(
+                        desk.clone()
+                            .any(|row| grid.row(row)[left + 5].symbol() == "┤"),
+                        "{at}: no wire endpoint on the stack"
+                    );
+                } else {
+                    assert_eq!(
+                        record.paths.len(),
+                        if name == "studio" { 1 } else { 3 },
+                        "{at}"
+                    );
+                }
                 let inside = |(x, y, width, height): (usize, isize, usize, usize),
                               (col, row): (usize, isize)| {
                     (x..x + width).contains(&col) && (y..y + height as isize).contains(&row)
@@ -3428,14 +3822,12 @@ fn a_wire_goes_behind_a_sheet_and_draws_no_glyph_inside_its_rect() {
                         || symbol == "┼"
                 };
                 for sheet in &record.sheets {
-                    for row in sheet.1.max(0)..sheet.1 + sheet.3 as isize {
+                    for row in sheet.1.max(2)..(sheet.1 + sheet.3 as isize).min(desk.len() as isize)
+                    {
                         for col in sheet.0..sheet.0 + sheet.2 {
-                            let symbol = grid
-                                .cell((col as u16, (row + 1) as u16))
-                                .map(|cell| cell.symbol().to_owned())
-                                .unwrap_or_default();
+                            let symbol = grid.row(desk.start + row as usize)[left + col].symbol();
                             assert!(
-                                !wire_glyph(&symbol),
+                                !wire_glyph(symbol),
                                 "{at}: the wire glyph {symbol:?} is inside the sheet {sheet:?} at ({col}, {row})"
                             );
                         }
@@ -3481,29 +3873,105 @@ fn three_gates_list_their_keyed_actions_as_plain_rows_and_fit_at_160x48() {
             .any(|row| row.contains("└ Reply · enter to review")),
         "a question gate without keyed actions points to its review:\n{joined}"
     );
-    for row in rows.iter().filter(|row| row.contains("[y] ")) {
-        assert!(!row.contains("[n] "), "one keyed action per row: {row}");
+    let frame = view::session_frame(&app, size, "local", None, 0);
+    assert!(app.decision_draft.is_none());
+    let hits = view::hotspots(&app, size);
+    let mut actions = 0;
+    for (row, line) in frame.lines.iter().enumerate() {
+        let keys = ["[y] Allow once", "[n] Deny", "[a] This Session"];
+        let mut visible = keys.iter().filter(|key| line.text.contains(**key));
+        let Some(key) = visible.next() else { continue };
         assert!(
-            row.contains("▌ [y]"),
-            "the default action leads with a cobalt bar: {row}"
+            visible.next().is_none(),
+            "one keyed action per row: {}",
+            line.text
         );
+        assert!(
+            !line.text.contains("▌ ▌ ["),
+            "no preselected action: {}",
+            line.text
+        );
+        let col = terminal::cell_width(line.text.split_once(key).unwrap().0);
+        let cells = terminal::cells(line, size.0);
+        let ink = if key.starts_with("[n]") {
+            crate::chrome::ERROR
+        } else {
+            crate::chrome::TEXT
+        };
+        for (style, _) in &cells[col..col + key.len()] {
+            assert_eq!(style.foreground_color, Some(ink));
+            assert!(!style.attributes.has(crate::style::Attribute::Bold));
+            assert_eq!(
+                style.background_color,
+                cells[col - 1].0.background_color,
+                "no chip fill"
+            );
+        }
+        assert!(hits.iter().any(|hit| hit.row == row
+            && hit.cols == (col..col + key.len())
+            && matches!(hit.intent, Intent::Gate(..))));
+        actions += 1;
+    }
+    assert_eq!(actions, 5);
+    let question = gate_identity(&app, "ques_child");
+    let review = rows
+        .iter()
+        .position(|row| row.contains("└ Reply · enter to review"))
+        .unwrap();
+    let label = terminal::cell_width(rows[review].split_once("Reply").unwrap().0);
+    assert_eq!(
+        crate::atelier::at(&hits, review, label),
+        Some(&Intent::Sheet(crate::sheet::Key::Gate(question.clone())))
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            app.edit(
+                Key::MouseDown {
+                    row: review,
+                    col: label
+                },
+                size
+            ),
+            Action::None
+        ));
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: review,
+                    col: label
+                },
+                size
+            ),
+            Action::None
+        ));
+    }
+    assert!(matches!(app.modal, Modal::Decision));
+    let draft = app.decision_draft.as_ref().unwrap();
+    assert_eq!(draft.request.identity, question);
+    assert!(draft.selected.is_none());
+    assert_eq!(app.live_decisions().count(), 3);
+    let mut app = three_gates();
+    let size = (200, 58);
+    let permission = app
+        .live_decisions()
+        .find(|request| request.identity.id() == "per_root")
+        .unwrap()
+        .clone();
+    app.open_decision(permission);
+    for _ in 0..2 {
+        assert!(matches!(app.edit(Key::Tab, size), Action::None));
     }
     let frame = view::session_frame(&app, size, "local", None, 0);
-    for line in frame
+    let line = frame
         .lines
         .iter()
-        .filter(|line| line.text.contains("[y] Allow once"))
-    {
-        let cells = terminal::cells(line, size.0);
-        let at = terminal::cell_width(&line.text[..line.text.find("Allow once").unwrap()]);
-        assert_eq!(cells[at].0.foreground_color, Some(crate::chrome::INFO));
-        assert!(cells[at].0.attributes.has(crate::style::Attribute::Bold));
-        assert_ne!(
-            cells[at].0.background_color,
-            Some(crate::chrome::INFO),
-            "a keyed action is text, never a filled chip"
-        );
-    }
+        .find(|line| line.text.contains("▌ ▌ [y] Allow once"))
+        .expect("only an explicit selection highlights Allow once");
+    let at = terminal::cell_width(line.text.split_once("Allow once").unwrap().0);
+    let cells = terminal::cells(line, size.0);
+    assert_eq!(cells[at].0.foreground_color, Some(crate::chrome::ACTIVE));
+    assert!(cells[at].0.attributes.has(crate::style::Attribute::Bold));
+    assert_ne!(cells[at].0.background_color, Some(crate::chrome::ACTIVE));
 }
 
 fn the_timeline_text(app: &App, size: (usize, usize)) -> Vec<String> {
@@ -3599,248 +4067,126 @@ fn the_timeline_moves_only_while_a_unit_runs_or_waits_and_animations_are_on() {
     );
 }
 
-mod landing_intro {
+mod landing_landscape {
     use super::*;
 
-    const START: u64 = 1_000_000;
-
-    fn playing(at: u64, size: (usize, usize)) -> (App, (usize, usize)) {
-        let mut app = home();
-        app.home_intro.started = Some(START);
-        app.presentation_time = Some(START + at);
-        (app, size)
-    }
-
-    fn lines(app: &App, size: (usize, usize)) -> Vec<String> {
-        symbols(app, size).iter().map(|row| row.concat()).collect()
-    }
-
-    fn painted(app: &App, size: (usize, usize)) -> Vec<terminal::Line> {
-        view::frame(app, size).lines
-    }
-
-    /// The intro's borderless skeleton sheets: the panel-toned `▌` bar on every sheet row.
-    fn bars(app: &App, size: (usize, usize)) -> Vec<(usize, usize)> {
-        let frame = crate::home::frame(app, size, &[]).0;
-        frame
-            .lines
-            .iter()
+    fn landscape(app: &App, size: (usize, usize)) -> Vec<(usize, usize, String)> {
+        symbols(app, size)
+            .into_iter()
             .enumerate()
-            .flat_map(|(row, line)| {
-                terminal::cells(line, size.0)
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, (style, text))| {
-                        text == "▌" && style.background_color == Some(crate::dialog::PANEL)
-                    })
-                    .map(move |(col, _)| (row, col))
-                    .collect::<Vec<_>>()
+            .flat_map(|(y, row)| {
+                row.into_iter().enumerate().filter_map(move |(x, glyph)| {
+                    glyph
+                        .chars()
+                        .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+                        .then_some((x, y, glyph))
+                })
             })
             .collect()
     }
 
-    /// The top-left cell of each skeleton sheet.
-    fn tops(app: &App, size: (usize, usize)) -> Vec<(usize, usize)> {
-        let bars = bars(app, size);
-        bars.iter()
-            .copied()
-            .filter(|(row, col)| *row == 0 || !bars.contains(&(row - 1, *col)))
-            .collect()
-    }
-
-    /// The gate sheet's `◆` below the top bar.
-    fn gate(app: &App, size: (usize, usize)) -> bool {
-        lines(app, size)[crate::atelier::bar_rows(size.1)..]
-            .iter()
-            .any(|row| row.contains('◆'))
-    }
-
     #[test]
-    fn the_greeting_follows_the_hour_and_names_no_one() {
-        for (hour, text) in [
-            (4, "Good night."),
-            (5, "Good morning."),
-            (11, "Good morning."),
-            (12, "Good afternoon."),
-            (16, "Good afternoon."),
-            (17, "Good evening."),
-            (21, "Good evening."),
-            (22, "Good night."),
-            (0, "Good night."),
-        ] {
-            assert_eq!(crate::intro::greeting(hour), text, "hour {hour}");
+    fn the_greeting_is_always_a_neutral_invitation_and_names_no_one() {
+        let mut app = home();
+        for hour in [0, 4, 5, 11, 12, 16, 17, 21, 22, 23] {
+            app.presentation_time = Some(hour * 3_600_000);
+            let text = screen(&app, (120, 38));
+            assert_eq!(text.matches("Start a conversation").count(), 1);
+            assert!(!text.contains("What shall we build?") && !text.contains("Good morning"));
         }
-        assert_eq!(crate::intro::hour_at(0, 0), 0);
-        assert_eq!(crate::intro::hour_at(3_600_000 * 13, 0), 13);
-        assert_eq!(
-            crate::intro::hour_at(3_600_000 * 23, 7 * 3600),
-            6,
-            "the zone offset wraps the day"
-        );
-        assert_eq!(crate::intro::hour_at(0, -3600), 23);
-        let (app, size) = playing(0, (120, 38));
-        let shown = lines(&app, size).join("\n");
-        assert!(
-            shown.contains("Good evening. What shall we build?"),
-            "the greeting and the question share one row:\n{shown}"
-        );
     }
 
     #[test]
-    fn the_intro_plays_once_through_small_medium_and_full_layouts_then_holds() {
-        let size = (120, 38);
-        let end = crate::intro::END;
-        assert_eq!(
-            crate::intro::sheets_at(0),
-            0,
-            "nothing before the first sheet"
-        );
-        assert_eq!(crate::intro::sheets_at(900), 1, "the prompt sheet");
-        assert_eq!(crate::intro::sheets_at(1_500), 2, "the agent follows");
-        assert_eq!(
-            crate::intro::sheets_at(2_600),
-            4,
-            "the fork brings the subagents"
-        );
-        assert_eq!(crate::intro::sheets_at(end), 7, "the gate sheet is last");
-        assert_eq!(crate::intro::sheets_at(end + 100_000), 7);
-
-        let (app, _) = playing(2_600, size);
-        assert!(!gate(&app, size), "no gate yet");
-        let (app, _) = playing(end + 500, size);
-        assert!(gate(&app, size), "the terracotta gate sheet");
-        assert!(
-            lines(&app, size)
-                .iter()
-                .all(|line| !(line.contains('╭') && line.contains('╮'))),
-            "skeleton sheets are borderless; only wire elbows round their corners:\n{}",
-            lines(&app, size).join("\n")
-        );
-        let widest = |at: u64| {
-            let (app, size) = playing(at, size);
-            tops(&app, size).len()
-        };
-        assert!(
-            widest(900) < widest(end),
-            "layouts step up as sheets arrive"
-        );
-
-        let (app, _) = playing(2_600, size);
-        let (full, _) = playing(end, size);
-        let first = |app: &App| tops(app, size).iter().map(|(_, col)| *col).min();
-        assert!(
-            first(&app) > first(&full),
-            "the camera zooms from a small layout out to the full one"
-        );
+    fn every_layout_shows_its_settled_landscape_immediately() {
+        let mut app = home();
+        for size in [(80, 24), (100, 30), (120, 38), (168, 48), (200, 58)] {
+            let first = landscape(&app, size);
+            assert!(!first.is_empty(), "{size:?}");
+            for at in [0, 900, 1_500, 2_600, 100_000] {
+                app.presentation_time = Some(at);
+                assert_eq!(landscape(&app, size), first);
+            }
+        }
     }
 
     #[test]
-    fn typing_stops_the_intro_and_leaves_it_on_its_settled_frame() {
+    fn typing_and_clicking_leave_the_landscape_still_and_the_editor_usable() {
+        let mut app = home();
         let size = (120, 38);
-        let (mut app, size) = playing(2_000, size);
-        assert!(crate::intro::moving(&app, size));
-        app.edit(Key::Char('h'), size);
-        assert!(!crate::intro::moving(&app, size), "a key stops the ticks");
-        let frozen = painted(&app, size);
-        app.presentation_time = Some(START + 2_250);
-        assert_eq!(painted(&app, size), frozen);
-        app.presentation_time = Some(START + 9_000);
-        assert_eq!(
-            painted(&app, size),
-            frozen,
-            "the frame no longer depends on the clock"
-        );
-        assert!(gate(&app, size), "it holds the final layout");
-
-        let (mut app, size) = playing(2_000, size);
-        app.edit(Key::Click { row: 1, col: 1 }, size);
-        assert!(crate::intro::moving(&app, size), "a click is not typing");
-    }
-
-    #[test]
-    fn leaving_and_returning_to_the_landing_plays_the_intro_again() {
-        let size = (120, 38);
-        let (mut app, _) = playing(2_000, size);
-        app.edit(Key::Char('h'), size);
-        assert!(app.home_intro.stopped);
-        app.landing();
-        assert!(!app.home_intro.stopped && app.home_intro.started.is_none());
-    }
-
-    #[test]
-    fn animations_off_draw_no_intro() {
-        let size = (120, 38);
-        let off = |at: u64| {
-            let (mut app, size) = playing(at, size);
-            app.apply_settings(crate::settings::Settings::with(
-                json!({"animations": false}),
-            ));
-            (crate::intro::moving(&app, size), lines(&app, size))
-        };
-        let (moving, early) = off(900);
-        assert!(!moving);
-        let (_, late) = off(crate::intro::END + 500);
-        assert_eq!(early, late);
-        let (mut app, _) = playing(crate::intro::END + 500, size);
-        app.apply_settings(crate::settings::Settings::with(
-            json!({"animations": false}),
+        let early = landscape(&app, size);
+        let (col, row, _) = early.first().unwrap().clone();
+        app.edit(Key::MouseDown { col, row }, size);
+        assert!(matches!(
+            app.edit(Key::Click { col, row }, size),
+            Action::None
         ));
-        assert!(bars(&app, size).is_empty(), "no skeleton sheets: {late:?}");
+        assert!(app.id.is_none());
+        app.edit(Key::Char('i'), size);
+        app.edit(Key::Char('x'), size);
+        assert_eq!(app.draft.text(), "x");
+        assert!(view::frame(&app, size).cursor.is_some());
+        assert_eq!(landscape(&app, size), early);
     }
 
     #[test]
-    fn terminals_under_one_hundred_by_thirty_skip_the_intro() {
-        for size in [(99, 40), (140, 29), (80, 24)] {
-            let (app, size) = playing(3_600, size);
-            assert!(!crate::intro::eligible(&app, size), "{size:?}");
-            assert!(!crate::intro::moving(&app, size));
-            let early = painted(&app, size);
-            let (later, _) = playing(crate::intro::END, size);
-            assert_eq!(
-                early,
-                painted(&later, size),
-                "{size:?} draws the same landing at any time"
-            );
+    fn leaving_and_returning_to_home_keeps_the_same_landscape() {
+        let mut app = home();
+        let size = (168, 48);
+        let first = landscape(&app, size);
+        app.switch("ses_a".into());
+        app.landing();
+        assert_eq!(landscape(&app, size), first);
+        assert!(app.id.is_none());
+    }
+
+    #[test]
+    fn reduced_motion_is_still_and_no_braille_keeps_every_control() {
+        let mut app = home();
+        let size = (160, 48);
+        let first = landscape(&app, size);
+        app.apply_settings(crate::settings::Settings::with(json!({"animations":false})));
+        assert_eq!(landscape(&app, size), first);
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"terminal":{"braille":false}}),
+        ));
+        assert!(landscape(&app, size).is_empty());
+        let shown = screen(&app, size);
+        for label in [
+            "Start a conversation",
+            "+ Attach",
+            "Credit window for the carrier",
+            "F2  All screens",
+        ] {
+            assert!(shown.contains(label), "{shown}");
         }
-        let (app, size) = playing(3_600, (100, 30));
-        assert!(crate::intro::eligible(&app, size));
-        assert!(crate::intro::moving(&app, size));
-        let (app, size) = playing(3_600, (100, 40));
-        assert!(
-            !bars(&app, size).is_empty(),
-            "a 100-column landing with room plays the intro"
-        );
     }
 
     #[test]
-    fn an_idle_landing_requests_no_tick_after_the_intro() {
-        let size = (120, 38);
-        let end = crate::intro::END;
-        let (during, size) = playing(end + 100, size);
-        assert!(
-            crate::intro::moving(&during, size),
-            "the gate breathes after the sequence"
-        );
-        let (a, _) = playing(end + 100, size);
-        let (b, _) = playing(end + 1_300, size);
-        let changed = painted(&a, size)
-            .iter()
-            .zip(painted(&b, size))
-            .filter(|(left, right)| **left != *right)
-            .count();
-        assert!(
-            (1..=10).contains(&changed),
-            "{changed} rows changed: breathing touches the gate and its wire only"
-        );
+    fn short_terminals_keep_the_editable_line_ahead_of_the_landscape() {
+        let mut app = home();
+        app.edit(Key::Char('i'), (120, 38));
+        app.edit(Key::Char('x'), (120, 38));
+        for size in [(24, 8), (49, 12), (80, 18), (99, 29), (100, 30), (100, 40)] {
+            let frame = view::frame(&app, size);
+            let (x, y) = frame.cursor.unwrap();
+            assert!(usize::from(x) < size.0 && usize::from(y) < size.1);
+            assert!(frame.lines[usize::from(y)].text.contains('x'));
+            if size.1 < 18 {
+                assert!(landscape(&app, size).is_empty());
+            }
+        }
+    }
 
-        let rest = end + crate::intro::HOLD + 1;
-        let (idle, size) = playing(rest, size);
-        assert!(
-            !crate::intro::moving(&idle, size),
-            "no tick once the landing rests"
-        );
-        let (later, _) = playing(rest + 777, size);
-        assert_eq!(painted(&idle, size), painted(&later, size));
+    #[test]
+    fn an_idle_landing_has_no_breathing_gate_or_late_animation() {
+        let mut app = home();
+        let size = (120, 38);
+        let before = landscape(&app, size);
+        for at in [1_000_000, 1_001_300, 1_020_000, 1_020_777] {
+            app.presentation_time = Some(at);
+            assert_eq!(landscape(&app, size), before);
+            assert!(!screen(&app, size).contains("APPROVAL GATE"));
+        }
     }
 }
 
@@ -3851,23 +4197,28 @@ fn focus_wraps_long_prompts_at_the_available_edge() {
     app.transcript.messages = vec![
         json!({"id":"u1","type":"user","text":"wide ".repeat(52),"time":{"created":1_000,"consumed":1_001}}),
     ];
-    for width in [160, 200, 110] {
-        let rows = the_timeline_text(&app, (width, 40));
-        let row = rows.iter().find(|row| row.contains("wide wide")).unwrap();
-        assert!(
-            row.matches("wide").count() * 5 >= width.min(148) * 5 / 6 - 16,
-            "{row}"
-        );
+    for (width, left, right, first) in [(160, 39, 117, 15), (200, 46, 149, 20), (110, 5, 106, 20)] {
+        let grid = crate::testing::grid(&view::frame(&app, (width, 40)));
+        let lines = grid.rows();
+        let texts = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("wide"))
+            .map(|(y, _)| {
+                let line = cell_text(&grid, y, left..right);
+                assert!(line.starts_with("wide"), "{width}: {line}");
+                assert!(!line.contains('✓'));
+                line.trim_end().to_owned()
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            rows.iter()
-                .map(|line| line.matches("wide").count())
-                .sum::<usize>(),
-            52
+            texts[0].matches("wide").count(),
+            first,
+            "{width}: {texts:?}"
         );
-        assert!(
-            rows.iter()
-                .any(|line| line.contains('✓') && !line.contains("wide"))
-        );
+        assert_eq!(texts.join(" "), "wide ".repeat(52).trim_end());
+        let receipt = lines.iter().rposition(|row| row.contains("wide")).unwrap() + 1;
+        assert_eq!(cell_text(&grid, receipt, right - 2..right), "✓✓");
     }
 }
 
@@ -3886,48 +4237,56 @@ fn focus_centers_prompt_content_after_reflow() {
         for (width, height) in [80, 140, 80].into_iter().zip(heights) {
             let grid = crate::testing::grid(&view::frame(&app, (width, 24)));
             let rows = grid.rows();
-            let top = rows
-                .iter()
-                .position(|row| row.trim_end().ends_with('┐'))
-                .unwrap();
-            let bottom = rows
-                .iter()
-                .position(|row| row.trim_end().ends_with('┘'))
-                .unwrap();
-            let fill = crate::testing::rgb(crate::message::PROMPT);
-            let left = grid
-                .row(top)
-                .iter()
-                .position(|cell| cell.bg == fill)
-                .unwrap();
-            let right = rows[top].trim_end().chars().count() - 1;
-            let bubble = |y| {
-                grid.row(y)[left..right]
-                    .iter()
-                    .map(|cell| cell.symbol())
-                    .collect::<String>()
-            };
+            let top = rows.iter().position(|row| row.contains("▰  You")).unwrap();
+            let cols = page_columns((width, 24));
+            let left = cols.start + 3;
+            let right = cols.end - 2;
+            assert_eq!(cell_text(&grid, top, cols.start..left + 3), "▰  You");
+            let first = top + if width == 140 { 2 } else { 1 };
+            let receipt = first + height;
             assert_eq!(
-                bottom - top,
-                height + 1,
-                "{}",
-                rows[top..=bottom + 1].join("\n")
+                rows.iter().position(|line| line.contains("✓✓")),
+                Some(receipt)
             );
-            assert!(bubble(top).trim().is_empty() && bubble(bottom).trim().is_empty());
-            for y in top..=bottom {
-                assert!(grid.row(y)[left..right].iter().all(|cell| cell.bg == fill));
+            let neutral = crate::testing::rgb(crate::ink::token(&app, crate::chrome::BACKGROUND));
+            for y in top..=receipt {
+                assert!(
+                    grid.row(y)[cols.clone()]
+                        .iter()
+                        .all(|cell| cell.bg == neutral),
+                    "{width} row {y}"
+                );
             }
-            let content = (top + 1..bottom)
+            if width == 140 {
+                assert!(rows[top + 1].trim().is_empty());
+            }
+            let content = (first..receipt)
                 .map(|y| {
-                    assert_eq!(grid.row(y)[right].symbol(), "│");
-                    let line = bubble(y);
-                    assert_eq!(line.len() - line.trim_start().len(), 2);
+                    let line = cell_text(&grid, y, cols.clone());
+                    assert_eq!(line.len() - line.trim_start().len(), 3);
                     line.trim().to_owned()
                 })
                 .collect::<Vec<_>>();
             assert_eq!(content.join(" "), text.replace('\n', " "));
-            assert_eq!(grid.row(bottom + 1)[right].symbol(), "✓");
-            assert_ne!(grid.row(bottom + 1)[right].bg, fill);
+            assert_eq!(cell_text(&grid, receipt, right - 2..right), "✓✓");
+            let anchor = view::transcript_point(&app, (width, 24), (first, left), false).unwrap();
+            let head = view::transcript_point(
+                &app,
+                (width, 24),
+                (receipt - 1, left + content.last().unwrap().len() - 1),
+                false,
+            )
+            .unwrap();
+            let copied = view::transcript_text(
+                &app,
+                (width, 24),
+                &crate::text_selection::Anchors {
+                    anchor,
+                    head,
+                    size: (width, 24),
+                },
+            );
+            assert_eq!(copied.as_deref(), Some(text.as_str()));
         }
     }
 }
@@ -3937,27 +4296,36 @@ fn focus_sets_each_prompt_as_an_inset_bubble() {
     let mut app = studio();
     app.sheets.view = View::Focus;
     app.presentation_time = Some(0);
-    let wide = the_timeline_text(&app, (140, 46));
-    let prompt = wide
-        .iter()
-        .position(|row| row.contains("Clear the stale benchmark"))
-        .expect("the prompt");
-    assert!(wide[prompt - 1].trim_end().ends_with('┐'));
-    assert!(wide[prompt].trim_end().ends_with('│') && !wide[prompt].contains('▌'));
-    assert!(!wide[prompt].contains("YOU") && wide[prompt].contains('●'));
-    assert!(
-        !wide
+    for (width, left, end, gap) in [(140, 32, 136, 2), (80, 2, 78, 1)] {
+        let grid = crate::testing::grid(&view::frame(&app, (width, 46)));
+        let rows = grid.rows();
+        let prompt = rows
             .iter()
-            .any(|row| row.contains("05 ────") || row.contains("04 ────"))
-    );
-    assert!(!wide[prompt].contains('✓') && !wide[prompt].contains('⧉'));
-    assert!(wide[prompt + 1].trim_end().ends_with('┘'));
-    assert!(wide[prompt + 2].trim_end().ends_with('✓'));
-    let narrow = the_timeline_text(&app, (80, 46)).join("\n");
-    assert!(
-        !narrow.contains("▌ Clear") && !narrow.contains("05 ──"),
-        "the bubble remains on narrow terminals:\n{narrow}"
-    );
+            .position(|row| row.contains("Clear the stale benchmark"))
+            .expect("the prompt");
+        assert_eq!(cell_text(&grid, prompt - gap, left..left + 6), "▰  You");
+        assert!(!rows[prompt - gap].contains("YOU"));
+        assert!(!cell_text(&grid, prompt - 1, left..end).contains(['┌', '┐', '╭', '╮']));
+        let line = cell_text(&grid, prompt, left..end);
+        assert!(
+            line.starts_with(if width == 140 {
+                " │ Clear the stale benchmark"
+            } else {
+                "   Clear the stale benchmark"
+            }),
+            "{line}"
+        );
+        assert!(line.trim_end().ends_with("and rerun the bench"));
+        assert!(!line.contains(['▌', '✓', '⧉', '┐', '┘']));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("05 ──") || row.contains("04 ──"))
+        );
+        assert!(!cell_text(&grid, prompt + 1, left..end).contains(['└', '┘', '╰', '╯']));
+        assert_eq!(grid.row(prompt + 1)[end - 3].symbol(), "✓");
+        assert_eq!(grid.row(prompt + 1)[end - 4].symbol(), " ");
+    }
 }
 
 #[test]
@@ -3980,22 +4348,40 @@ fn focus_tables_use_the_transcript_width_without_stretching_prose() {
         "prose ".repeat(45)
     );
     app.transcript.messages[4]["content"] = json!([{"type":"text", "text":text}]);
-    for width in [200, 120, 80, 200] {
-        let frame = view::frame(&app, (width, 48));
-        let mut borders = 0;
-        for row in &frame.lines {
-            if row.text.contains('┐') && row.text.contains('┌') {
-                borders += 1;
-                assert_eq!(
-                    terminal::cell_width(row.text.trim_end()),
-                    (width - width.min(148)) / 2 + width.min(148) - 2
+    for (width, left, right, expanded) in [
+        (200, 46, 148, false),
+        (120, 32, 113, false),
+        (80, 5, 75, false),
+        (200, 46, 148, false),
+        (200, 46, 193, true),
+    ] {
+        if expanded {
+            app.set_terminal_width(width);
+            app.run(Command::Sidebar);
+        }
+        let grid = crate::testing::grid(&view::frame(&app, (width, 48)));
+        let mut borders = Vec::new();
+        let mut words = 0;
+        for y in 4..grid.height - 9 {
+            let line = cell_text(&grid, y, left..right);
+            if line.contains('┌') {
+                assert_eq!(grid.row(y)[right - 1].symbol(), "┐", "{width}: {line}");
+                borders.push(
+                    line.find('┌')
+                        .map(|at| terminal::cell_width(&line[..at]))
+                        .unwrap(),
                 );
             }
-            if row.text.contains("prose") {
-                assert!(terminal::cell_width(row.text.trim()) <= 140);
+            if line.contains("prose") {
+                assert!(
+                    terminal::cell_width(line.trim_end()) <= 140,
+                    "{width}: {line}"
+                );
+                words += line.matches("prose").count();
             }
         }
-        assert_eq!(borders, 2);
+        assert_eq!(borders, [0, 2], "{width}: {}", grid.rows().join("\n"));
+        assert_eq!(words, 45, "{width}: {}", grid.rows().join("\n"));
     }
 }
 
@@ -4003,96 +4389,79 @@ fn focus_tables_use_the_transcript_width_without_stretching_prose() {
 fn tall_session_chrome_pads_the_outer_edges() {
     let mut app = fixture();
     app.autonomy = json!({"effective": {"execution": "full_access"}});
-    for view in [View::Board, View::Focus, View::Timeline] {
+    for (view, title) in [
+        (View::Board, "Board"),
+        (View::Focus, "Atelier"),
+        (View::Timeline, "Timeline"),
+    ] {
         app.sheets.view = view;
-        for (width, height) in [(200, 31), (200, 32), (80, 24), (200, 52)] {
-            let frame = view::frame(&app, (width, height));
-            let pad = usize::from(height >= 32);
-            assert_eq!(frame.lines.len(), height);
-            assert!(frame.lines[pad].text.contains("BOARD"));
-            assert!(frame.lines[pad].text.contains("FULL ACCESS"));
-            let footer = &frame.lines[height - 1 - pad].text;
-            assert!(footer.contains("Full Access"), "{footer}");
-            assert!(footer.contains("commands"));
-            assert!(frame.lines[pad].text.starts_with(" YCoding   "));
-            assert!(
-                frame.lines[pad + 1]
-                    .text
-                    .chars()
-                    .all(|c| matches!(c, ' ' | '▔'))
-            );
-            if pad > 0 {
-                assert!(frame.lines[0].text.trim().is_empty());
-                assert!(frame.lines[3].text.contains("Session:"));
-                assert!(frame.lines[height - 1].text.trim().is_empty());
-            }
-            for y in [pad + 1, height - 2 - pad] {
-                let expected = if pad > 0 {
-                    crate::chrome::CHROME
-                } else {
-                    crate::chrome::BACKGROUND
-                };
-                for (style, _) in terminal::cells(&frame.lines[y], width) {
-                    assert_eq!(
-                        style.background_color,
-                        Some(crate::ink::token(&app, expected))
-                    );
-                }
+        for size in [(200, 31), (200, 32), (80, 24), (200, 52)] {
+            let height = size.1;
+            let grid = crate::testing::grid(&view::frame(&app, size));
+            assert_eq!((grid.width, grid.height), size);
+            page_chrome(&grid, title);
+            let cols = page_columns(size);
+            assert_eq!(cell_text(&grid, 0, cols.clone()).trim(), "ready");
+            assert!(cell_text(&grid, 3, cols.clone()).trim().is_empty());
+            assert!(cell_text(&grid, height - 3, cols.clone()).contains("Full Access"));
+            assert!(cell_text(&grid, height - 1, cols.clone()).trim().is_empty());
+            for (y, expected) in [
+                (2, crate::chrome::BACKGROUND),
+                (height - 4, crate::chrome::BACKGROUND),
+                (height - 3, crate::chrome::CHROME),
+                (height - 2, crate::chrome::CHROME),
+                (height - 1, crate::chrome::CHROME),
+            ] {
+                let bg = crate::testing::rgb(crate::ink::token(&app, expected));
+                assert!(
+                    grid.row(y)[cols.clone()].iter().all(|cell| cell.bg == bg),
+                    "{size:?}: row {y}"
+                );
             }
         }
     }
 }
 
 #[test]
-fn running_tab_signal_traverses_the_rule_without_moving_controls() {
-    use crate::atelier::{Intent, at, top_bar};
+fn running_signal_never_moves_the_controls_or_replaces_the_header_rule() {
     for size in [(80, 24), (200, 58)] {
-        let row = usize::from(size.1 >= 32);
         let mut app = fixture();
-        for (view, label) in [
-            (View::Board, "BOARD"),
-            (View::Focus, "FOCUS"),
-            (View::Timeline, "TIMELINE"),
+        for (view, title) in [
+            (View::Board, "Board"),
+            (View::Focus, "Atelier"),
+            (View::Timeline, "Timeline"),
         ] {
             app.sheets.view = view;
-            app.transcript.running = true;
-            let draw = |app: &App, tick| {
-                let (lines, spots) = top_bar(app, size, tick, None);
-                let text = &lines[row].text;
-                let start = terminal::cell_width(&text[..text.find(label).unwrap()]);
-                assert_eq!(at(&spots, row, start), Some(&Intent::View(view)));
-                assert!(at(&spots, row + 1, start).is_none());
-                if row == 1 {
-                    assert!(lines[0].mark.is_none() && lines[1].mark.is_some());
-                    assert!(matches!(at(&spots, 3, 12), Some(Intent::Run(_))));
-                }
-                let cells = terminal::cells(&lines[row + 1], size.0);
-                let edge = &cells[start..start + label.len()];
-                assert_eq!(lines[row + 1].text.trim(), "▔".repeat(label.len()));
-                edge.iter()
-                    .map(|(style, _)| style.foreground_color)
-                    .collect::<Vec<_>>()
+            let draw = |app: &App| {
+                let frame = view::frame(app, size);
+                assert!(frame.lines[1].text.contains(title));
+                assert_eq!(
+                    cell_text(&crate::testing::grid(&frame), 2, page_columns(size)),
+                    "─".repeat(if size.0 == 80 { 76 } else { 153 })
+                );
+                let spots = view::hotspots(app, size);
+                assert_eq!(
+                    crate::atelier::at(&spots, 1, size.0 - 5),
+                    Some(&crate::atelier::Intent::Finder)
+                );
+                assert!(crate::atelier::at(&spots, 2, size.0 - 5).is_none());
+                frame.lines[1..3].to_vec()
             };
-            let still = vec![Some(crate::chrome::ACTIVE); label.len()];
-            for tick in 0..label.len() {
-                let mut expected = still.clone();
-                expected[tick] = Some(crate::chrome::TEXT);
-                if tick > 0 {
-                    expected[tick - 1] = Some(crate::chrome::INFO);
-                }
-                assert_eq!(draw(&app, tick), expected);
-            }
-            app.transcript.running = false;
-            assert_eq!(draw(&app, 1), still);
+            let before = draw(&app);
             app.transcript.running = true;
+            for step in 0..12 {
+                app.presentation_time = Some(step * STEP);
+                assert_eq!(draw(&app), before);
+            }
             app.transcript.still = true;
-            assert_eq!(draw(&app, 1), still);
+            assert_eq!(draw(&app), before);
             app.transcript.still = false;
             app.online = false;
-            assert_eq!(draw(&app, 1), still);
+            assert_eq!(draw(&app), before);
             app.online = true;
             app.settings.update(&["animations"], json!(false)).unwrap();
-            assert_eq!(draw(&app, 1), still);
+            assert_eq!(draw(&app), before);
+            app.transcript.running = false;
             app.settings.update(&["animations"], json!(true)).unwrap();
         }
     }
@@ -4103,12 +4472,14 @@ fn a_root_subagent_hangs_a_twig_off_the_spine() {
     let mut app = river_studio();
     app.sheets.view = View::Focus;
     app.presentation_time = Some(0);
-    let wide = the_timeline_text(&app, (200, 52));
-    let twig = wide
+    let grid = crate::testing::grid(&view::frame(&app, (200, 52)));
+    let twig = grid
+        .rows()
         .iter()
-        .find(|row| row.contains("subagent explore"))
+        .position(|row| row.contains("subagent explore · Audit the bench harness"))
         .expect("the subagent row");
-    assert!(twig.starts_with(&format!("{}├─", " ".repeat(27))), "{twig}");
+    assert_eq!(cell_text(&grid, twig, 43..47), " ├─✓");
+    assert_eq!(grid.row(twig)[44].fg, grid.row(twig)[45].fg);
     let narrow = the_timeline_text(&app, (80, 52));
     assert!(
         !narrow.iter().any(|row| row.contains("subagent explore")),
@@ -4135,6 +4506,7 @@ fn lifecycle_one_live_row_keeps_the_reader_and_draft_still() {
         let mut position = None;
         let mut trace = Vec::new();
         let reader = crate::view::chat_geometry(&app, size);
+        assert_eq!(reader, if size.0 == 80 { (70, 9) } else { (156, 35) });
         for (running, children, at) in [
             (true, 0, 6000),
             (true, 3, 26000),
@@ -4159,6 +4531,28 @@ fn lifecycle_one_live_row_keeps_the_reader_and_draft_still() {
             let activity = rows
                 .iter()
                 .position(|row| row.text.contains("● Working") || row.text.contains("Background"));
+            assert_eq!(draft, size.1 - 8);
+            let label = match (running, children) {
+                (true, _) => "● Working",
+                (false, 0) => "",
+                (false, _) => "● Background",
+            };
+            let grid = crate::testing::grid(&frame);
+            let activity_text = cell_text(&grid, size.1 - 11, page_columns(size));
+            let activity_line = activity_text.trim();
+            assert!(
+                cell_text(&grid, size.1 - 10, page_columns(size))
+                    .trim()
+                    .is_empty()
+            );
+            if label.is_empty() {
+                assert!(activity_line.is_empty(), "{size:?}: {activity_line}");
+            } else {
+                assert!(
+                    activity_line.starts_with(label),
+                    "{size:?}: {activity_line}"
+                );
+            }
             let false_warning = rows.iter().any(|row| {
                 row.text.contains("no events for 20s")
                     || row.text.contains("YCODING /")
@@ -4171,7 +4565,7 @@ fn lifecycle_one_live_row_keeps_the_reader_and_draft_still() {
                 draft,
                 activity,
                 false_warning,
-                crate::live::rows(&app, size.0).len(),
+                crate::live::rows(&app, size.0, &mut Vec::new()).len(),
             ));
             if let Some(prev) = position {
                 assert_eq!(prev, draft, "{size:?} {trace:?}");
@@ -4198,7 +4592,8 @@ fn signal_live_samples_hold_until_the_next_step() {
     let mut sample = |time| {
         app.presentation_time = Some(time);
         let (row, grid) = live_row(&app, (80, 24)).unwrap();
-        grid.row(row)[3..12]
+        assert_eq!(cell_text(&grid, row, 5..14), "● Working");
+        grid.row(row)[5..14]
             .iter()
             .map(|cell| cell.fg)
             .collect::<Vec<_>>()
@@ -4211,7 +4606,10 @@ fn signal_live_samples_hold_until_the_next_step() {
         })
         .collect::<Vec<_>>();
     assert!(frames.windows(2).all(|pair| pair[0] != pair[1]));
-    assert_eq!(frames[0][2..], sample(2_000)[2..]);
+    let next = sample(2_000);
+    assert_eq!(frames[0][2..], next[2..]);
+    assert_ne!(frames[0][0], next[0]);
+    assert_eq!(frames[0][0], sample(3_750)[0]);
 }
 
 #[test]
@@ -4290,15 +4688,16 @@ fn board_and_timeline_composers_grow_wrap_scroll_and_hit_test_like_focus() {
         let draft = format!("first\n{}\nlast", "a".repeat(100));
         app.draft.insert(&draft);
         let area = view::composer_area(&app, size).unwrap();
-        assert_eq!(area.rows, 4, "{view:?}");
-        assert_eq!(area.top + 1, empty.top);
+        assert_eq!(area.rows, 2, "{view:?}");
+        assert_eq!(area.top, empty.top);
         let frame = view::frame(&app, size);
-        assert!(frame.lines[area.top].text.contains("first"));
+        assert!(!frame.lines[area.top].text.contains("first"));
+        assert!(frame.lines[area.top].text.contains("aaaa"));
         assert_eq!(
             frame.cursor,
-            Some(((area.left + 4) as u16, (area.top + 3) as u16))
+            Some(((area.left + 4) as u16, (area.top + 1) as u16))
         );
-        let (row, col) = (area.top + 2, area.left + 1);
+        let (row, col) = (area.top, area.left + 1);
         let _ = app.edit(Key::MouseDown { row, col }, size);
         let _ = app.edit(Key::Click { row, col }, size);
         let _ = app.edit(Key::Char('X'), size);
@@ -4307,7 +4706,7 @@ fn board_and_timeline_composers_grow_wrap_scroll_and_hit_test_like_focus() {
         for size in [size, (160, 48), (80, 20)] {
             let frame = view::frame(&app, size);
             let area = view::composer_area(&app, size).unwrap();
-            assert_eq!(area.rows, crate::atelier::max_text_rows(size.1));
+            assert_eq!(area.rows, 2);
             assert_eq!(
                 usize::from(frame.cursor.unwrap().1),
                 area.top + area.rows - 1
@@ -4329,45 +4728,31 @@ fn board_and_timeline_composers_grow_wrap_scroll_and_hit_test_like_focus() {
 }
 
 #[test]
-fn the_composer_card_holds_three_text_rows_and_grows_to_two_fifths_then_scrolls() {
-    let card_text_rows = |app: &App, size: (usize, usize)| {
-        let rows = crate::testing::grid(&view::frame(app, size)).rows();
-        let top = rows
-            .iter()
-            .rposition(|row| row.trim_start().starts_with('▗') && row.trim_end().ends_with('▖'))
-            .expect("the composer cap");
-        let bottom = rows
-            .iter()
-            .rposition(|row| row.trim_start().starts_with('▝') && row.trim_end().ends_with('▘'))
-            .expect("the composer base");
-        bottom - top - 1 - if size.0 >= 148 { 1 } else { 3 }
-    };
+fn the_five_row_composer_scrolls_without_moving_the_transcript_or_caret() {
     for size in [(100, 30), (160, 48), (200, 52)] {
         let mut app = studio();
         app.sheets.view = View::Focus;
-        app.presentation_time = Some(0);
-        assert_eq!(
-            card_text_rows(&app, size),
-            crate::atelier::MIN_TEXT_ROWS,
-            "{size:?}: an empty draft keeps three text rows"
-        );
+        app.sheets.composing = true;
+        let anchor = view::composer_area(&app, size).unwrap();
+        assert_eq!(anchor.top, size.1 - 8);
+        assert_eq!(anchor.viewport, 2);
         let long = (0..60)
             .map(|line| format!("line {line}"))
             .collect::<Vec<_>>()
             .join("\n");
         app.draft.insert(&long);
-        let grown = card_text_rows(&app, size);
+        let frame = view::frame(&app, size);
+        let grown = view::composer_area(&app, size).unwrap();
+        assert_eq!(grown.top, anchor.top);
+        assert_eq!(grown.rows, 2);
+        assert!(frame.lines[grown.top].text.contains("line 58"));
+        assert!(frame.lines[grown.top + 1].text.contains("line 59"));
+        assert!(frame.lines[grown.top + 2].text.contains("+ Attach"));
         assert_eq!(
-            grown,
-            crate::atelier::max_text_rows(size.1),
-            "{size:?}: the card grows to about two fifths of the height"
+            frame.cursor,
+            Some(((grown.left + 7) as u16, (grown.top + 1) as u16))
         );
-        assert!(grown + crate::atelier::CARD_ROWS <= size.1 * 2 / 5 + 1);
-        let shown = screen(&app, size);
-        assert!(
-            shown.contains("line 59") && !shown.contains("line 0\n"),
-            "{size:?}: the draft scrolls to the caret:\n{shown}"
-        );
+        assert_eq!(app.draft.text(), long);
     }
 }
 
@@ -4386,38 +4771,32 @@ fn the_top_bar_is_one_row_over_a_desk_row_at_every_width_and_view() {
             screens.push((name, app));
         }
         for (name, app) in &screens {
-            let rows = crate::testing::grid(&view::frame(app, size)).rows();
-            let header = 1;
+            let grid = crate::testing::grid(&view::frame(app, size));
+            let title = match *name {
+                "landing" => "New session",
+                "board" => "Board",
+                "focus" => "Atelier",
+                "timeline" => "Timeline",
+                _ => unreachable!(),
+            };
+            page_chrome(&grid, title);
+            let cols = page_columns(size);
+            let signal = cell_text(&grid, 0, cols.clone());
+            if *name == "landing" {
+                assert!(
+                    signal.trim().is_empty() || signal.trim() == "ready",
+                    "{signal}"
+                );
+            } else {
+                assert!(signal.contains('●'), "{name}: {signal}");
+            }
+            assert!(!cell_text(&grid, 1, cols.clone()).contains('●'));
+            assert!(cell_text(&grid, 3, cols.clone()).trim().is_empty());
+            assert!(cell_text(&grid, size.1 - 3, cols).contains("Sandboxed"));
             assert!(
-                rows[header].starts_with(" Y"),
-                "{name} {width}: {}",
-                rows[header]
-            );
-            assert!(
-                rows[header].contains('●'),
-                "{name} {width}: {}",
-                rows[header]
-            );
-            assert!(
-                terminal::cell_width(&rows[header]) <= width,
-                "{name} {width}: {}",
-                rows[header]
-            );
-            assert!(
-                rows[header + 1]
-                    .chars()
-                    .all(|cell| cell == ' ' || cell == '▔'),
-                "{name} {width}: a desk row under the bar, marking only the active tab:\n{}",
-                rows[header + 1]
-            );
-            assert_eq!(
-                rows[header + 1].contains('▔'),
-                *name != "landing" && rows[header].contains("FOCUS"),
-                "{name} {width}: the rule marks the active tab when tabs show"
-            );
-            assert!(
-                !rows[header + 1].contains("SANDBOXED") && !rows[header + 1].contains("TIMELINE"),
-                "{name} {width}: nothing wraps"
+                grid.rows()
+                    .iter()
+                    .all(|line| terminal::cell_width(line) <= width)
             );
         }
     }
@@ -4456,36 +4835,52 @@ fn each_subagent_keeps_one_hue_on_the_timeline_lane_and_the_focus_twig() {
 
 #[test]
 fn a_docked_composer_keeps_three_text_rows_while_a_gate_is_open() {
-    for size in [(200, 52), (140, 40), (100, 30)] {
+    for (size, left, right) in [
+        ((200, 52), 43, 151),
+        ((140, 40), 32, 136),
+        ((100, 30), 2, 98),
+    ] {
         let app = scene("focus", false);
-        let rows = crate::testing::grid(&view::frame(&app, size)).rows();
-        let joined = rows.join("\n");
-        assert!(joined.contains("Permission · bash"), "{joined}");
-        let top = rows
+        let frame = view::frame(&app, size);
+        let grid = crate::testing::grid(&frame);
+        let rows = grid.rows();
+        let top = size.1 - 9;
+        let draft = top + 1;
+        let prompt = rows
             .iter()
-            .rposition(|row| row.trim_start().starts_with('▗') && row.trim_end().ends_with('▖'))
-            .unwrap_or_else(|| panic!("the composer cap at {size:?}:\n{joined}"));
-        let bottom = rows
+            .position(|line| line.contains("Permission · bash"))
+            .expect("permission");
+        let actions = rows
             .iter()
-            .rposition(|row| row.trim_start().starts_with('▝') && row.trim_end().ends_with('▘'))
-            .unwrap_or_else(|| panic!("the composer base at {size:?}:\n{joined}"));
-        let draft = rows
-            .iter()
-            .position(|row| row.contains("Message YCoding…"))
-            .expect("the placeholder");
+            .position(|line| line.contains("[y] Allow once"))
+            .expect("actions");
+        assert!(prompt < actions && actions < top, "{}", rows.join("\n"));
+        assert!(rows[top - 1].contains("Tab action"), "{}", rows[top - 1]);
+        assert!(matches!(app.modal, Modal::Decision));
+        let fill = crate::testing::rgb(crate::ink::token(&app, crate::chrome::SHEET));
+        for y in top..top + 5 {
+            assert_eq!(grid.row(y)[left].symbol(), "▌", "{size:?} row {y}");
+            assert!(grid.row(y)[left..right].iter().all(|cell| cell.bg == fill));
+        }
         assert_eq!(
-            bottom - top - 1,
-            1 + crate::atelier::MIN_TEXT_ROWS + 2,
-            "padding, three text rows, the send row and padding at {size:?}:\n{joined}"
+            cell_text(&grid, draft, left + 6..right).trim_end(),
+            "Message YCoding…"
         );
-        assert_eq!(draft, top + 2, "{size:?}:\n{joined}");
         assert!(
-            rows[draft + 1]
+            cell_text(&grid, draft + 1, left + 1..right)
                 .trim()
-                .trim_start_matches('▌')
+                .is_empty()
+        );
+        assert!(cell_text(&grid, draft + 2, left..right).contains("+ Attach"));
+        assert!(
+            cell_text(&grid, draft + 3, left + 1..right)
                 .trim()
-                .is_empty(),
-            "the send row keeps its distance from the placeholder at {size:?}:\n{joined}"
+                .is_empty()
+        );
+        assert!(
+            !view::hotspots(&app, size)
+                .iter()
+                .any(|hit| matches!(hit.intent, Intent::Send | Intent::Compose))
         );
     }
 }
@@ -4537,22 +4932,40 @@ fn the_timeline_separates_prompts_with_a_rule_and_ties_replies_to_the_thread() {
 fn recent_sessions_stack_complete_titles_with_state_and_age() {
     let mut app = home();
     app.presentation_time = Some(1_000_000);
-    let rows = the_timeline_text(&app, (200, 52));
-    let label = rows
+    let size = (200, 52);
+    let rows = the_timeline_text(&app, size);
+    let first = rows
         .iter()
-        .position(|row| row.contains("RECENT SESSIONS"))
+        .position(|line| line.contains("Credit window for the carrier"))
         .unwrap();
-    assert!(rows[label - 2].contains('▝') && !rows[label - 1].contains('▀'));
-    let title = &rows[label + 1];
-    assert!(
-        title.contains("Credit window for the carrier / atelier")
-            && title.contains("IDLE")
-            && title.contains("0 min ago"),
-        "{title}"
-    );
-    assert!(!title.contains('…'));
-    assert!(rows[label + 2].contains("Fix the scroll anchor / studio"));
-    assert!(rows[label + 3].contains("Daylight palette review / atelier"));
+    let hits = view::hotspots(&app, size);
+    for (row, id, title, age) in [
+        (first, "ses_a", "Credit window for the carrier", "0 min ago"),
+        (
+            first + 2,
+            "ses_b",
+            "Fix the scroll anchor / studio",
+            "1 min ago",
+        ),
+        (first + 4, "ses_c", "Daylight palette review", "3 min ago"),
+    ] {
+        assert!(
+            rows[row].contains(title) && rows[row].contains(age) && !rows[row].contains('…'),
+            "{}",
+            rows[row]
+        );
+        assert_eq!(
+            crate::atelier::at(&hits, row, 100),
+            Some(&Intent::Switch(id.into()))
+        );
+        assert!(rows[row].contains('›'));
+    }
+    assert!(rows[first].contains('▌'));
+    assert!(rows[first - 3].contains("+ Attach"));
+    assert!(rows[first - 1].trim().is_empty());
+    app.online = false;
+    let offline = the_timeline_text(&app, size);
+    assert!(offline[first].contains("Offline") && !offline[first].contains("0 min ago"));
 }
 
 mod gauges {
@@ -4637,9 +5050,14 @@ fn the_ribbon_centers_ordinals_over_segments_and_a_reply_is_a_raised_card_on_the
     let at = |x: usize, y: usize| &grid[(x as u16, y as u16)];
     let rows = the_timeline_text(&app, size);
     let ribbon = rows.iter().position(|row| row.contains("━━━━")).unwrap();
-    let desk = at(0, ribbon - 1).bg;
+    let cols = page_columns(size);
+    let desk = at(cols.start, ribbon - 1).bg;
+    assert_eq!(
+        desk,
+        crate::testing::rgb(crate::ink::token(&app, crate::chrome::BACKGROUND))
+    );
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    for x in 0..grid.width {
+    for x in cols.clone() {
         if !["━", "╌", "▌", "◆"].contains(&at(x, ribbon).symbol()) {
             continue;
         }
@@ -4670,7 +5088,8 @@ fn the_ribbon_centers_ordinals_over_segments_and_a_reply_is_a_raised_card_on_the
             "no chip fill behind an ordinal"
         );
     }
-    let underline = (0..grid.width)
+    let underline = cols
+        .clone()
         .filter(|x| at(*x, ribbon + 1).symbol() == "▔")
         .collect::<Vec<_>>();
     let selected = runs[3];
@@ -4685,8 +5104,8 @@ fn the_ribbon_centers_ordinals_over_segments_and_a_reply_is_a_raised_card_on_the
         .iter()
         .rposition(|row| row.contains("Added stalled_delta"))
         .unwrap();
-    let node = (0..grid.width).find(|x| at(*x, y).symbol() == "○").unwrap();
-    let card = (node + 1..grid.width)
+    let node = cols.clone().find(|x| at(*x, y).symbol() == "○").unwrap();
+    let card = (node + 1..cols.end)
         .find(|x| format!("{:?}", at(*x, y).bg) != format!("{desk:?}"))
         .expect("the reply sits on a filled card");
     assert!(card > node + 1, "a leader joins the node to the card");
@@ -4754,11 +5173,11 @@ fn board_and_timeline_complete_mentions() {
             app.edit(Key::Char(c), size);
         }
         let frame = view::frame(&app, size);
-        let (_, y) = frame.cursor.unwrap();
-        assert!(
-            frame.lines[usize::from(y) - 3].text.contains("@helper"),
-            "{view:?}"
-        );
+        assert_eq!(frame.cursor, Some((46, 40)));
+        let grid = crate::testing::grid(&frame);
+        assert_eq!(cell_text(&grid, 38, 36..45), "┃ @helper", "{view:?}");
+        assert_eq!(grid.row(38)[155].symbol(), "┃");
+        assert_eq!(cell_text(&grid, 40, 42..46), "@hel");
         app.edit(Key::Enter, size);
         assert_eq!(app.draft.text(), "@helper ");
         assert!(app.sheets.composing);
@@ -4786,18 +5205,30 @@ fn board_and_timeline_preview_draft_thumbnails() {
         for size in [(80, 24), (160, 48)] {
             let frame = view::frame(&app, size);
             let (_, y) = frame.cursor.unwrap();
-            let label = usize::from(y) - 3;
+            assert_eq!(usize::from(y), size.1 - 8);
+            let label = usize::from(y) - 2;
+            assert!(frame.lines[label].text.contains("1 one.png"));
             assert!(
                 frame.lines[label].text.contains("2 two.png"),
                 "{view:?} {size:?}"
             );
             let row = label - crate::pictures::THUMB_ROWS;
-            let col = usize::from(frame.lines[row].images[1].col);
+            let images = &frame.lines[row].images;
+            assert_eq!(images.len(), 2);
+            assert_eq!(images[0].label.as_ref(), "one.png");
+            assert_eq!(images[1].label.as_ref(), "two.png");
+            let left = page_columns(size).start;
+            let col = usize::from(images[1].col);
+            assert_eq!(usize::from(images[0].col), left + 3);
+            assert_eq!(col, left + 15);
+            assert_eq!(view::attachment_tray_hit(&app, size, row, col), Some(1));
+            assert_eq!(view::attachment_tray_hit(&app, size, row, col - 1), None);
             assert!(!view::board_rows(&app, size).contains(&row));
             app.edit(Key::MouseDown { row, col }, size);
             app.edit(Key::Click { row, col }, size);
             assert!(matches!(app.modal, Modal::Image(_)));
             assert!(screen(&app, size).contains("two.png"));
+            assert!(!app.has_local_submissions());
             app.edit(Key::Escape, size);
             assert!(app.sheets.composing);
             assert_eq!(app.sheets.view, view);
@@ -4812,7 +5243,10 @@ fn the_board_composer_takes_the_keys_on_its_key_and_hands_them_back_on_escape() 
     app.sheets.view = View::Board;
     app.draft.replace("keep");
     let shown = screen(&app, size);
-    assert!(shown.contains("i to write"), "{shown}");
+    assert!(
+        shown.contains("↑↓  Move") && shown.contains("↵  Open") && shown.contains("F3  Chat"),
+        "{shown}"
+    );
     assert!(shown.contains("▸ "), "the Board has the keys: {shown}");
     assert!(view::frame(&app, size).cursor.is_none());
 
@@ -4831,7 +5265,10 @@ fn the_board_composer_takes_the_keys_on_its_key_and_hands_them_back_on_escape() 
     let frame = view::frame(&app, size);
     let shown = screen(&app, size);
     assert!(
-        shown.contains("keep h2x") && shown.contains("enter send") && !shown.contains("i to write"),
+        shown.contains("keep h2x")
+            && shown.contains("Return  Send")
+            && shown.contains("Esc  Keep draft")
+            && !shown.contains("↑↓  Move"),
         "{shown}"
     );
     assert!(
@@ -4839,16 +5276,14 @@ fn the_board_composer_takes_the_keys_on_its_key_and_hands_them_back_on_escape() 
         "the Board's focus is parked while the composer has the keys: {shown}"
     );
     let (x, y) = frame.cursor.expect("a caret in the Board composer");
-    assert_eq!(
-        usize::from(x),
-        crate::atelier::TEXT_COLUMN + terminal::cell_width("keep h2x")
-    );
+    assert_eq!(usize::from(x), 42 + terminal::cell_width("keep h2x"));
     let row = terminal::cells(&frame.lines[usize::from(y)], size.0);
-    assert_eq!(row[1].1, "▌");
+    assert_eq!(usize::from(y), 40);
+    assert_eq!(row[36].1, "▌");
     assert_eq!(
-        row[1].0.foreground_color,
+        row[36].0.foreground_color,
         Some(crate::ink::token(&app, crate::chrome::ACTIVE)),
-        "a cobalt edge marks the composer that types"
+        "an active edge marks the composer that types"
     );
 
     let _ = app.edit(Key::Escape, size);
@@ -4864,7 +5299,10 @@ fn the_board_composer_takes_the_keys_on_its_key_and_hands_them_back_on_escape() 
 
     let _ = app.edit(Key::Char('i'), size);
     app.draft.replace("ship it");
-    let _ = app.edit(Key::Enter, size);
+    let Action::Send(prompt) = app.edit(Key::Enter, size) else {
+        panic!("Enter did not submit the Board draft")
+    };
+    assert_eq!(prompt.text, "ship it");
     assert!(app.draft.text().is_empty(), "Enter sends from the Board");
     assert_eq!(app.sheets.view, View::Board);
     assert!(
@@ -5099,17 +5537,15 @@ fn signal_structure_board_stays_aligned_through_resize() {
             let rows = the_timeline_text(&app, size);
             assert_eq!(rows.len(), size.1);
             assert!(rows.iter().all(|row| terminal::cell_width(row) <= size.0));
-            if size.0 == 80 {
-                assert!(rows[2].contains("MINIMAP"));
-                assert!(rows[3].contains("Clear the stale"));
+            if size.0 < 160 {
+                assert!(rows[4].contains("MINIMAP"));
+                assert!(rows[5].contains("Clear the stale"));
                 assert!(rows.iter().any(|row| row.contains("APPROVAL GATE")));
                 continue;
             }
-            assert!(
-                rows[3].contains("Session:") && rows[3].contains(&format!("{}×{}", size.0, size.1)),
-                "{}",
-                rows[3]
-            );
+            assert!(rows[1].contains("Workspace / Board"));
+            assert_eq!(terminal::cell_width(&rows[2]), size.0);
+            assert!(rows[2].contains(&"─".repeat(120)));
             let cols = ["01 PROMPT", "02 AGENTS", "03 ARTIFACTS", "04 GATE"]
                 .map(|name| terminal::cell_width(rows[5].split_once(name).expect(name).0));
             assert_eq!(cols[1] - cols[0], cols[2] - cols[1]);
@@ -5124,14 +5560,27 @@ fn signal_structure_board_stays_aligned_through_resize() {
 fn signal_structure_landing() {
     let rows = the_timeline_text(&home(), (144, 46));
     let y = |text: &str| rows.iter().position(|row| row.contains(text)).expect(text);
-    assert!(y("SIGNAL TUI") < y("Message YCoding"));
-    assert!(y("Message YCoding") < y("STARTER ACTIONS"));
-    assert_eq!(y("[1]"), y("[4]"));
-    assert!(y("[1]") < y("RECENT SESSIONS"));
+    let title = y("Start a conversation");
+    assert_eq!(y("atelier  /  main"), title + 1);
+    let draft = y("Message YCoding");
+    assert_eq!(draft, title + 4);
+    assert_eq!(y("+ Attach"), draft + 2);
+    assert!(
+        rows[draft + 2].contains("Meetings   "),
+        "{}",
+        rows[draft + 2]
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|line| line.contains("STARTER ACTIONS") || line.contains("Explain this repo"))
+    );
+    assert!(draft + 3 < y("Credit window for the carrier"));
     assert_eq!(
-        y("Credit window for the carrier") + 1,
+        y("Credit window for the carrier") + 2,
         y("Fix the scroll anchor")
     );
+    assert_eq!(y("Fix the scroll anchor") + 2, y("Daylight palette review"));
 }
 #[test]
 fn signal_structure_focus_and_timeline() {
@@ -5142,11 +5591,17 @@ fn signal_structure_focus_and_timeline() {
         .iter()
         .position(|row| row.contains("Fix the overflow bug"))
         .unwrap();
-    assert!(!rows.iter().any(|line| line.contains("YOU")));
-    assert!(rows[at - 1].trim_end().ends_with('┐'));
-    assert!(rows[at].trim_end().ends_with('│'));
-    assert_eq!(grid.row(at)[123].bg, grid.row(at + 1)[123].bg);
-    assert_ne!(grid.row(at)[123].bg, grid.row(at)[0].bg);
+    assert_eq!(cell_text(&grid, at - 2, 32..38), "▰  You");
+    assert!(cell_text(&grid, at - 1, 32..136).trim().is_empty());
+    assert_eq!(
+        cell_text(&grid, at, 32..136).trim_end(),
+        "   Fix the overflow bug"
+    );
+    assert_eq!(cell_text(&grid, at + 1, 32..136).trim(), "✓");
+    let bg = crate::testing::rgb(crate::ink::token(&app, crate::chrome::BACKGROUND));
+    for y in at - 2..=at + 1 {
+        assert!(grid.row(y)[32..136].iter().all(|cell| cell.bg == bg));
+    }
     app.sheets.view = View::Timeline;
     let size = (144, 46);
     app.edit(Key::Function(7, false), size);
@@ -5156,7 +5611,7 @@ fn signal_structure_focus_and_timeline() {
         .find(|row| row.contains("EVENT STREAM"))
         .unwrap();
     let x = terminal::cell_width(header.split_once("INSPECTOR").unwrap().0);
-    assert!((80..=96).contains(&x));
+    assert_eq!(x, 97, "{header}");
     assert!(rows.iter().any(|row| {
         row.chars()
             .skip(x)
@@ -5239,29 +5694,49 @@ fn signal_companion_pickers() {
     let mut app = home();
     let size = (144, 50);
     app.run(Command::Sessions);
-    let first = screen(&app, size);
-    let right = |s: &str| {
-        s.lines()
-            .map(|line| line.chars().skip(101).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    assert!(right(&first).contains("SESSION PREVIEW"), "{first}");
-    assert!(!screen(&app, (110, 50)).contains("SESSION PREVIEW"));
+    let preview = crate::testing::grid(&view::frame(&app, size));
+    assert_eq!(cell_text(&preview, 5, 92..107), "SESSION PREVIEW");
+    assert_eq!(
+        cell_text(&preview, 7, 92..140).trim_end(),
+        "Credit window for the carrier"
+    );
+    assert_eq!(
+        cell_text(&preview, 14, 92..140)
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["SESSION", "ses_a"]
+    );
+    for width in [97, 98, 110, 118, 119, 127, 128] {
+        let shown = screen(&app, (width, 50));
+        assert_eq!(
+            shown.contains("SESSION PREVIEW"),
+            matches!(width, 98 | 110 | 118 | 127 | 128),
+            "{width}: {shown}"
+        );
+    }
     let mut app = fixture();
     app.models = vec![
         json!({"providerID":"acme","id":"solver","name":"Solver","enabled":true,"variants":[],"limit":{"context":32768}}),
     ];
     app.run(Command::Models);
-    let model = screen(&app, size);
+    let model = crate::testing::grid(&view::frame(&app, size));
+    let rows = model.rows();
+    let (row, prefix) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(y, line)| line.split_once("MODEL DETAILS").map(|(pre, _)| (y, pre)))
+        .expect("model inspector");
+    let side = terminal::cell_width(prefix);
+    assert!((100..=112).contains(&side), "{}", rows[row]);
     assert!(
-        right(&model).contains("MODEL DETAILS") && right(&model).contains("Solver"),
-        "{model}"
+        cell_text(&model, row + 2, side..140).contains("Solver"),
+        "{}",
+        rows.join("\n")
     );
-    let at = model
-        .lines()
-        .position(|row| row.contains("Solver"))
-        .unwrap();
+    let at = (4..46)
+        .find(|&y| cell_text(&model, y, 32..side).contains("Solver"))
+        .expect("Solver in the picker");
+    assert_eq!(crate::model::hit(&app, size, at, side), None);
     assert_eq!(crate::model::hit(&app, size, at, 123), None);
     assert!(!screen(&app, (80, 24)).contains("MODEL DETAILS"));
 }
@@ -5305,19 +5780,19 @@ fn signal_event_evidence_belongs_to_the_cursor() {
     let inspect = |app: &App| {
         the_timeline_text(app, size)
             .iter()
-            .map(|row| row.chars().skip(84).collect::<String>())
+            .map(|row| row.chars().skip(97).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
     };
     assert!(!screen(&app, size).contains("GIT GRAPH"));
     assert!(inspect(&app).contains("rm -rf target/bench-tmp"));
-    app.sheets.event = Some(("u2".into(), 2));
+    app.sheets.event = Some(timeline_point(&app, "u2", 2));
     let artifact = inspect(&app);
     assert!(
         artifact.contains("+48 −12") && artifact.contains("self.window.acquire"),
         "{artifact}"
     );
-    app.sheets.event = Some(("u2".into(), 1));
+    app.sheets.event = Some(timeline_point(&app, "u2", 1));
     let read = inspect(&app);
     assert!(
         read.contains("read apps/moq/src/track.rs") && !read.contains("self.window.acquire"),
@@ -5326,7 +5801,13 @@ fn signal_event_evidence_belongs_to_the_cursor() {
     app.sheets.view = View::Board;
     app.sheets.pinned = true;
     app.sheets.focus = Some(crate::sheet::Key::Prompt("u2".into()));
-    let rows = the_timeline_text(&app, size);
+    let stacked = the_timeline_text(&app, size);
+    assert!(
+        stacked[4].contains("MINIMAP") && stacked[5].contains("Refactor MoQ track flow-control"),
+        "{}",
+        stacked.join("\n")
+    );
+    let rows = the_timeline_text(&app, (160, 46));
     assert!(
         rows[5].contains("03 DIFF") && rows[5].contains("2 files"),
         "{}",
@@ -5377,6 +5858,10 @@ fn signal_contrast_session_picker_has_one_readable_pin_binding() {
             assert_ne!(cell.fg, cell.bg);
         }
         assert_eq!(rows[y].matches(" pin").count(), 1, "{}", rows[y]);
+        assert_eq!(rows.join("\n").matches("pin/unpin").count(), 1);
+        assert!(
+            matches!(crate::atelier::at(&view::hotspots(&app,(160,48)),y,x),Some(Intent::Item(_,keys)) if keys==&[Key::Ctrl('f')])
+        );
         for size in [(80, 24), (32, 24)] {
             let narrow = screen(&app, size);
             assert_eq!(
@@ -5399,22 +5884,38 @@ fn reading_room_receipts() {
             .iter()
             .position(|line| line.contains("Fix the overflow bug"))
             .unwrap();
+        let (left, right, gap) = match size.0 {
+            209 => (43, 160, 2),
+            80 => (2, 78, 1),
+            42 => (1, 41, 1),
+            _ => unreachable!(),
+        };
         assert!(!rows.iter().any(|line| line.contains("YOU")));
-        assert!(rows[at - 1].trim_end().ends_with('┐'));
-        assert!(rows[at].trim_end().ends_with('│'));
+        assert_eq!(cell_text(&grid, at - gap, left..left + 6), "▰  You");
+        assert!(!cell_text(&grid, at - 1, left..right).contains(['┌', '┐', '╭', '╮']));
+        assert_eq!(
+            cell_text(&grid, at, left..right).trim_end(),
+            "   Fix the overflow bug"
+        );
         assert!(!rows[at].contains('✓'));
-        assert!(rows[at + 1].contains('┘'));
-        assert_eq!(rows[at + 2].trim(), "✓✓");
-        let end = terminal::cell_width(rows[at + 1].trim_end());
-        assert_eq!(terminal::cell_width(rows[at + 2].trim_end()), end);
+        assert_eq!(cell_text(&grid, at + 1, left..right).trim(), "✓✓");
+        assert_eq!(cell_text(&grid, at + 1, right - 4..right - 2), "✓✓");
+        let ink = crate::testing::rgb(crate::ink::token(&app, crate::chrome::INFO));
         assert!(
-            rows.iter()
-                .any(|line| line.contains("╰─ YCoding") && line.contains("build"))
+            grid.row(at + 1)[right - 4..right - 2]
+                .iter()
+                .all(|cell| cell.fg == ink)
+        );
+        assert!(
+            rows.iter().any(|line| line.contains("✦  YCoding   build")),
+            "{}",
+            rows.join("\n")
         );
         let area = view::composer_area(&app, size).unwrap();
+        assert_eq!(area.left, left + 6);
         if size.0 == 209 {
             assert!(area.left >= 30);
-            assert!(end <= 179);
+            assert!(right <= 179);
         }
     }
 }
@@ -5428,16 +5929,21 @@ fn reading_room_panels() {
     let size = (209, 58);
     let initial = screen(&app, size);
     assert!(initial.contains("Sessions") && initial.contains("Changes"));
-    assert!(!initial.contains("Other thread") && !initial.contains("CHANGES"));
-    app.edit(Key::Function(6, false), size);
+    assert!(!initial.contains("Other thread") && !initial.contains("Diff ›"));
+    assert!(initial.contains("ACTIVITY") && initial.contains("CHANGES"));
+    assert!(initial.lines().nth(1).unwrap().contains("Changes ‹"));
+    app.edit(Key::Function(6, true), size);
     assert!(screen(&app, size).contains("Other thread"));
     app.edit(Key::Char('O'), size);
     assert!(matches!(app.edit(Key::Enter,size),Action::Switch(id) if id=="ses_other"));
     assert!(app.draft.text().is_empty());
     app.edit(Key::Function(7, false), size);
     let both = screen(&app, size);
-    assert!(both.contains("CHANGES") && both.contains("Other thread"));
-    app.edit(Key::Function(6, false), size);
+    assert!(
+        both.contains("CHANGES") && both.contains("Diff ›") && both.contains("Other thread"),
+        "{both}"
+    );
+    app.edit(Key::Function(6, true), size);
     assert!(!screen(&app, size).contains("Other thread"));
     assert!(screen(&app, size).contains("CHANGES"));
     app.edit(Key::Function(7, false), size);
@@ -5451,9 +5957,9 @@ fn reading_room_timeline() {
     let size = (209, 58);
     assert!(!screen(&app, size).contains("INSPECTOR"));
     app.edit(Key::Function(7, false), size);
-    app.sheets.event = Some(("u2".into(), 2));
+    app.sheets.event = Some(timeline_point(&app, "u2", 2));
     assert!(screen(&app, size).contains("self.window.acquire"));
-    app.sheets.event = Some(("u2".into(), 1));
+    app.sheets.event = Some(timeline_point(&app, "u2", 1));
     assert!(!screen(&app, size).contains("self.window.acquire"));
     app.edit(Key::Function(7, false), size);
     assert!(!screen(&app, size).contains("INSPECTOR"));
@@ -5519,18 +6025,21 @@ fn reading_room_render_and_capture() {
         app.edit(Key::Function(8, false), (42, 32));
         capture(&app, "focus-panels", (42, 32));
         app.edit(Key::Escape, (42, 32));
-        app.edit(Key::Function(6, false), size);
+        app.edit(Key::Function(6, true), size);
+        assert!(screen(&app, size).contains("Session pagination"));
         capture(&app, "focus-sessions", size);
         app.edit(Key::Function(7, false), size);
         let both = screen(&app, size);
         assert!(
-            both.contains("CHECKS")
+            both.contains("Session pagination")
+                && both.contains("CHECKS")
                 && both.contains("bun test selection.test.ts")
                 && both.contains("byId.get(id)"),
             "{both}"
         );
         capture(&app, "focus-both", size);
-        app.edit(Key::Function(6, false), size);
+        app.edit(Key::Function(6, true), size);
+        assert!(!screen(&app, size).contains("Session pagination"));
         capture(&app, "focus-changes", size);
         capture(&app, "focus-changes", (80, 24));
         app.edit(Key::Function(7, false), size);
@@ -5557,6 +6066,9 @@ fn reading_room_render_and_capture() {
             .iter()
             .position(|&(unit, row)| chronology.rows[unit][row].label == "src/page.ts")
             .unwrap();
+        let (unit, row) = chronology.items[artifact];
+        assert_eq!(chronology.rows[unit][row].message.as_deref(), Some("a1"));
+        assert_eq!(app.changes[0]["placementMessageID"], "a2");
         app.sheets.event = Some(chronology.key(&model, artifact));
         app.edit(Key::Function(7, false), size);
         assert!(screen(&app, size).contains("byId.get(id)"));
@@ -5578,7 +6090,7 @@ fn reading_room_panel_scope() {
         "changing a panel must not change CLI or Dot preferences"
     );
     assert!(screen(&app, size).contains("CHANGES"));
-    app.edit(Key::Function(6, false), size);
+    app.edit(Key::Function(6, true), size);
     app.edit(Key::Char('x'), size);
     app.edit(Key::Escape, size);
     app.edit(Key::Char('y'), size);
@@ -5616,17 +6128,24 @@ fn reading_room_resting_prose() {
     let grid = crate::testing::grid(&view::frame(&app, size));
     let rows = grid.rows();
     let at = |needle: &str| rows.iter().position(|row| row.contains(needle)).unwrap();
-    assert_eq!(
-        grid.row(at("Fix the overflow bug"))[162].bg,
-        iocraft::Color::Rgb {
-            r: 23,
-            g: 36,
-            b: 59
-        }
-    );
-    assert!(!rows[at("The parser is recursive descent.")].contains('│'));
+    let bg = crate::testing::rgb(crate::ink::token(&app, crate::chrome::BACKGROUND));
+    let sheet = crate::testing::rgb(crate::ink::token(&app, crate::chrome::SHEET));
+    assert_ne!(bg, sheet);
+    for text in ["Fix the overflow bug", "The parser is recursive descent."] {
+        let y = at(text);
+        assert!(grid.row(y)[43..160].iter().all(|cell| cell.bg == bg));
+        assert_eq!(
+            cell_text(&grid, y, 43..160).trim_end(),
+            format!("   {text}")
+        );
+    }
     let row = at("Message YCoding…");
-    assert!(rows[row - 1].contains('▗') && rows[row + 4].contains('▘'));
+    assert_eq!(row, 50);
+    for y in row - 1..=row + 3 {
+        assert_eq!(grid.row(y)[43].symbol(), "▌");
+        assert!(grid.row(y)[43..160].iter().all(|cell| cell.bg == sheet));
+        assert_ne!(grid.row(y)[160].bg, sheet);
+    }
 }
 
 #[test]
@@ -5634,6 +6153,9 @@ fn reading_room_menu_isolates_navigation() {
     let mut app = fixture();
     let size = (42, 32);
     app.draft.insert("local draft");
+    let caret = view::frame(&app, size)
+        .cursor
+        .expect("editing before opening Panels");
     app.edit(Key::Function(8, false), size);
     assert!(screen(&app, size).contains("Sessions"));
     app.edit(Key::Click { row: 8, col: 8 }, size);
@@ -5644,7 +6166,9 @@ fn reading_room_menu_isolates_navigation() {
     assert!(screen(&app, size).contains("CHANGES"));
     app.edit(Key::Escape, size);
     assert!(!screen(&app, size).contains("CHANGES"));
+    assert_eq!(view::frame(&app, size).cursor, Some(caret));
     assert_eq!(app.draft.text(), "local draft");
+    assert!(!app.has_local_submissions());
 }
 #[test]
 fn reading_room_shell_checks_use_process_outcome() {
@@ -5737,14 +6261,23 @@ fn reading_room_recenter_keeps_links_copy_and_cursor() {
     let mut app = fixture();
     app.transcript.messages[3]["text"] = json!("See [the spec](https://example.test/spec) today");
     let size = (209, 58);
-    for key in [None, Some(6), Some(7), Some(6), Some(7)] {
+    assert!(matches!(app.edit(Key::Char('i'), size), Action::None));
+    for (key, sessions, details) in [
+        (None, false, false),
+        (Some(6), true, false),
+        (Some(7), true, true),
+        (Some(6), false, true),
+        (Some(7), false, false),
+    ] {
         if let Some(n) = key {
-            app.edit(Key::Function(n, false), size);
+            app.edit(Key::Function(n, n == 6), size);
         }
         if app.rail.sessions.as_ref().is_some_and(|s| s.focused) {
             app.edit(Key::Escape, size);
         }
         let frame = view::frame(&app, size);
+        assert_eq!(frame.lines[4].text.contains("SESSIONS"), sessions);
+        assert_eq!(frame.lines[4].text.contains("Diff ›"), details);
         let (y, line) = frame
             .lines
             .iter()
@@ -5758,6 +6291,17 @@ fn reading_room_recenter_keeps_links_copy_and_cursor() {
                 .any(|link| link.cols.contains(&x) && link.url == "https://example.test/spec")
         );
         let point = view::transcript_point(&app, size, (y, x), false).unwrap();
+        assert_eq!(point.id, "u2");
+        let head = view::transcript_point(&app, size, (y, x + 7), false).unwrap();
+        let anchors = crate::text_selection::Anchors {
+            anchor: point.clone(),
+            head,
+            size,
+        };
+        assert_eq!(
+            view::transcript_text(&app, size, &anchors).as_deref(),
+            Some("the spec")
+        );
         let source = view::transcript_line(&app, size, &point).unwrap();
         assert_eq!(source.links, line.links);
         let area = view::composer_area(&app, size).unwrap();
@@ -5838,7 +6382,7 @@ fn narrow_live_row_preserves_agent_count_without_false_silence_warning() {
     app.subagents = 3;
     app.transcript.messages[4]["time"] = json!({"created": 5_100});
     app.transcript.clock = Some(5_100 + 25_000);
-    let rows = crate::live::rows(&app, 60);
+    let rows = crate::live::rows(&app, 60, &mut Vec::new());
     let joined = rows
         .into_iter()
         .map(|line| line.text)
@@ -5955,22 +6499,28 @@ fn timeline_80x24_keeps_sandboxed_label_visible_alongside_panels() {
     });
     app.sheets.view = View::Timeline;
     let rows = crate::testing::grid(&view::frame(&app, size)).rows();
-    let header = &rows[0];
+    assert!(rows.iter().all(|line| terminal::cell_width(line) <= 80));
+    assert_eq!(rows[0].trim(), "ready");
     assert!(
-        terminal::cell_width(header) <= size.0,
-        "header overflows 80 cols: {header:?}"
+        rows[1].starts_with("  ▚▞ / Timeline")
+            && rows[1].contains("Panels ▾")
+            && rows[1].trim_end().ends_with("F2  Menu"),
+        "{}",
+        rows[1]
     );
-    assert!(
-        header.contains("TIMELINE")
-            && header.contains("● ready")
-            && header.contains("● SANDBOXED")
-            && header.contains("Panels ▾"),
-        "expected SANDBOXED label alongside Panels on 80x24 Timeline: {header:?}"
-    );
-    assert!(
-        !header.contains("●   Panels ▾"),
-        "header left an orphan execution dot without its label: {header:?}"
-    );
+    assert!(!rows[1].contains("●  Panels ▾"));
+    assert_eq!(rows[21].matches("Sandboxed").count(), 1, "{}", rows[21]);
+    assert!(matches!(
+        click_label(
+            &mut app,
+            size,
+            "Panels ▾",
+            Intent::Panel(crate::rail::Panel::Menu)
+        ),
+        Action::None
+    ));
+    assert!(app.rail.menu.is_some());
+    assert!(screen(&app, size).contains("Sandboxed"));
 }
 
 #[test]
@@ -5990,39 +6540,39 @@ fn top_bar_80x24_follows_design_drop_order_with_flexible_title() {
         }
     });
     app.sheets.view = View::Timeline;
-    let sandboxed = crate::testing::grid(&view::frame(&app, (80, 24))).rows()[0].clone();
-    assert!(terminal::cell_width(&sandboxed) <= 80, "{sandboxed:?}");
-    assert!(
-        sandboxed.starts_with(" YCoding   ")
-            && sandboxed.contains("Accep…")
-            && sandboxed.contains("TIMELINE")
-            && sandboxed.contains("● ready")
-            && sandboxed.contains("● SANDBOXED")
-            && sandboxed.contains("Panels ▾"),
-        "80x24 Timeline dropped wordmark, title, or mode: {sandboxed:?}"
+    for (view, mode, title, policy) in [
+        (View::Timeline, "sandboxed", "Timeline", "Sandboxed"),
+        (
+            View::Focus,
+            "full_access",
+            "Acceptance workspace",
+            "Full Access",
+        ),
+    ] {
+        app.sheets.view = view;
+        app.autonomy["effective"]["execution"] = json!(mode);
+        let grid = crate::testing::grid(&view::frame(&app, (80, 24)));
+        page_chrome(&grid, title);
+        let rows = grid.rows();
+        assert!(rows.iter().all(|row| terminal::cell_width(row) <= 80));
+        assert_eq!(rows[0].trim(), "ready");
+        assert!(rows[1].contains("Panels ▾") && !rows[1].contains("F1  Keys"));
+        assert!(rows[21].contains(policy), "{}", rows[21]);
+    }
+    app.transcript.info["title"] = json!(
+        "Acceptance workspace needs a deliberately long name that cannot fit before the panel controls"
     );
-
-    app.autonomy["effective"]["execution"] = json!("full_access");
-    app.sheets.view = View::Focus;
-    let full_access = crate::testing::grid(&view::frame(&app, (80, 24))).rows()[0].clone();
-    assert!(terminal::cell_width(&full_access) <= 80, "{full_access:?}");
+    let compact = the_timeline_text(&app, (80, 24));
     assert!(
-        full_access.starts_with(" YCoding   ")
-            && full_access.contains("FOCUS")
-            && full_access.contains("● ready")
-            && full_access.contains("● FULL ACCESS")
-            && full_access.contains("Panels ▾"),
-        "80x24 Focus Full Access dropped wordmark or mode: {full_access:?}"
+        compact[1].contains("Acceptance workspace")
+            && compact[1].contains('…')
+            && compact[1].contains("Panels ▾")
     );
-
+    assert!(compact[21].contains("Full Access"));
     app.autonomy["effective"]["execution"] = json!("sandboxed");
     app.transcript.info["title"] = json!("FixtureRenameCheck");
-    let tall = crate::testing::grid(&view::frame(&app, (80, 32))).rows();
-    assert!(
-        tall[3].contains("FixtureRenameCheck"),
-        "80x32 Session strip truncated title: {:?}",
-        tall[3]
-    );
+    let tall = the_timeline_text(&app, (80, 32));
+    assert!(tall[1].contains("FixtureRenameCheck") && tall[29].contains("Sandboxed"));
 }
 
 #[test]
@@ -6032,11 +6582,21 @@ fn board_ignores_unfocused_slash_focus_until_compose_mode_or_view_key() {
     app.sheets.view = View::Board;
     app.sheets.composing = false;
     let shown = screen(&app, size);
-    assert!(shown.contains("i to write"), "{shown}");
+    assert!(
+        shown.contains("↑↓  Move") && shown.contains("F3  Chat"),
+        "{shown}"
+    );
+    assert!(view::frame(&app, size).cursor.is_none());
 
     for ch in "/focus".chars() {
         let _ = app.edit(Key::Char(ch), size);
     }
+    assert!(app.finder_open());
+    let search = screen(&app, size);
+    assert!(
+        search.contains("ALL SCREENS") && search.contains("/  focus"),
+        "{search}"
+    );
     assert!(app.slash.is_none());
     assert_eq!(app.sheets.view, View::Board);
     assert!(
@@ -6044,12 +6604,19 @@ fn board_ignores_unfocused_slash_focus_until_compose_mode_or_view_key() {
         "unfocused Board keys must not reach the draft"
     );
 
+    app.edit(Key::Escape, size);
+    assert!(!app.finder_open());
+    assert!(!app.sheets.composing);
     let _ = app.edit(Key::Char('i'), size);
     assert!(app.sheets.composing);
     for ch in "/focus".chars() {
         let _ = app.edit(Key::Char(ch), size);
     }
-    let _ = app.edit(Key::Enter, size);
+    assert!(!app.finder_open());
+    assert!(app.slash.is_some());
+    assert_eq!(app.draft.text(), "/focus");
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    assert!(!app.has_local_submissions());
     assert_eq!(app.sheets.view, View::Focus);
     assert!(app.draft.text().is_empty());
 
@@ -6104,33 +6671,102 @@ fn board_of_a_child_session_names_the_parent_and_up_returns_to_it() {
 
 #[test]
 fn up_from_the_first_card_of_a_child_session_returns_to_its_parent_on_the_three_column_board() {
-    let size = (140, 42);
-    let mut app = fixture();
-    app.sheets.classic = false;
-    app.sheets.view = View::Board;
-    app.sheets.unit = None;
-    let cards = crate::sheet_view::model(&app).units.len();
-    assert!(cards > 0);
-    for _ in 0..=cards {
-        assert!(matches!(app.edit(Key::Up, size), Action::None));
+    for (size, reply) in [
+        ((140, 42), "The parser is recursive desc…"),
+        ((160, 48), "The parser is recursive descent."),
+    ] {
+        for parent in [None, Some("ses_root")] {
+            let mut app = fixture();
+            app.sheets.classic = false;
+            app.sheets.view = View::Board;
+            app.transcript.info["parentID"] = json!(parent);
+            for (expected, target) in [
+                ("src/parse.rs", Intent::Tool("a3".into(), "t3".into())),
+                ("glob *.rs", Intent::Tool("a3".into(), "t2".into())),
+                (reply, Intent::Event("a2".into())),
+                ("read src/parse.rs", Intent::Tool("a1".into(), "t1".into())),
+            ] {
+                assert!(matches!(app.edit(Key::Up, size), Action::None));
+                let grid = crate::testing::grid(&view::frame(&app, size));
+                let rows = grid.rows();
+                let (row, prefix) = rows
+                    .iter()
+                    .enumerate()
+                    .find_map(|(row, line)| {
+                        line.split_once(&format!("▌ {expected}"))
+                            .map(|(pre, _)| (row, pre))
+                    })
+                    .unwrap_or_else(|| panic!("missing selected {expected}:\n{}", rows.join("\n")));
+                let col = terminal::cell_width(prefix);
+                let hits = view::hotspots(&app, size);
+                assert_eq!(crate::atelier::at(&hits, row, col + 2), Some(&target));
+                assert_eq!(
+                    crate::atelier::at(&hits, row, col + 1 + terminal::cell_width(expected)),
+                    Some(&target)
+                );
+            }
+            let action = app.edit(Key::Up, size);
+            if let Some(parent) = parent {
+                assert!(matches!(action, Action::Switch(id) if id == parent));
+            } else {
+                assert!(matches!(action, Action::None));
+            }
+            assert!(app.draft.text().is_empty());
+            assert!(!app.has_local_submissions());
+        }
     }
-    app.sheets.unit = None;
-    app.transcript.info["parentID"] = json!("ses_root");
-    for _ in 1..cards {
-        assert!(matches!(app.edit(Key::Up, size), Action::None));
-    }
-    assert!(matches!(
-        app.edit(Key::Up, size),
-        Action::Switch(id) if id == "ses_root"
-    ));
 }
 
-fn spot_for(app: &App, size: (usize, usize), command: Command) -> crate::atelier::Intent {
-    view::hotspots(app, size)
-        .into_iter()
-        .map(|spot| spot.intent)
-        .find(|intent| *intent == crate::atelier::Intent::Run(command))
-        .unwrap_or_else(|| panic!("no control for {command:?}"))
+#[track_caller]
+fn click_row(
+    app: &mut App,
+    size: (usize, usize),
+    label: &str,
+    target: impl Fn(&Intent) -> bool,
+) -> Action {
+    let rows = crate::testing::grid(&view::frame(app, size)).rows();
+    let hits = view::hotspots(app, size);
+    let (row, col) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| {
+            line.match_indices(label).find_map(|(start, _)| {
+                let col = terminal::cell_width(&line[..start]);
+                crate::atelier::at(&hits, row, col)
+                    .is_some_and(&target)
+                    .then_some((row, col))
+            })
+        })
+        .unwrap_or_else(|| panic!("no target on {label:?} at {size:?}:\n{}", rows.join("\n")));
+    assert!(matches!(
+        app.edit(Key::MouseDown { row, col }, size),
+        Action::None
+    ));
+    app.edit(Key::Click { row, col }, size)
+}
+
+#[track_caller]
+fn choose_screen(app: &mut App, size: (usize, usize), id: &'static str, title: &str) -> Action {
+    let label = if size.0 >= 110 {
+        "F2  All screens"
+    } else {
+        "F2  Menu"
+    };
+    assert!(matches!(
+        click_label(app, size, label, Intent::Finder),
+        Action::None
+    ));
+    assert!(app.finder_open());
+    assert!(matches!(
+        app.edit(Key::Paste(id.into()), size),
+        Action::None
+    ));
+    let action = click_row(app, size, title, |intent| {
+        *intent == Intent::Destination(id)
+    });
+    assert!(!app.finder_open());
+    assert_eq!(app.workbench_id(), id);
+    action
 }
 
 #[test]
@@ -6139,17 +6775,40 @@ fn a_running_turn_with_an_empty_draft_offers_stop_and_a_draft_offers_steer() {
     let mut app = fixture();
     app.transcript.running = true;
     let shown = screen(&app, size);
-    assert!(shown.contains("escape stop"), "{shown}");
-    assert!(!shown.contains("enter send"), "{shown}");
-    let stop = spot_for(&app, size, Command::Interrupt);
-    assert!(matches!(
-        app.perform_intent(stop, size),
-        Action::Control(_, _, "Interrupt")
-    ));
-    app.draft.insert("use a stack instead");
+    assert!(shown.contains("escape to interrupt"), "{shown}");
+    assert!(!shown.contains("Return  Send"), "{shown}");
+    let stop = Intent::Run(Command::Interrupt);
+    let Action::Control(id, call, "Interrupt") =
+        click_label(&mut app, size, "escape to interrupt", stop.clone())
+    else {
+        panic!("the current run was not interrupted")
+    };
+    assert_eq!(id, Identity::Interrupt("ses_sheet".into()));
+    assert_eq!(call.operation, "session.interrupt");
+    assert_eq!(call.scope, Scope::Session("ses_sheet".into()));
+    assert_eq!(
+        call.request["params"],
+        json!({"sessionID":"ses_sheet","signalOnly":true})
+    );
+    assert!(app.draft.text().is_empty());
+    assert!(matches!(app.edit(Key::Char('i'), size), Action::None));
+    assert!(!screen(&app, size).contains("escape to interrupt"));
+    assert!(
+        !view::hotspots(&app, size)
+            .iter()
+            .any(|hit| hit.intent == stop)
+    );
+    app.edit(Key::Paste("use a stack instead".into()), size);
     let steering = screen(&app, size);
-    assert!(steering.contains("enter steer"), "{steering}");
-    assert!(!steering.contains("escape stop"), "{steering}");
+    assert!(steering.contains("Return  Steer"), "{steering}");
+    assert!(!steering.contains("escape to interrupt"), "{steering}");
+    assert!(
+        !view::hotspots(&app, size)
+            .iter()
+            .any(|hit| hit.intent == stop)
+    );
+    assert_eq!(app.draft.text(), "use a stack instead");
+    assert!(!app.has_local_submissions());
 }
 
 #[test]
@@ -6163,13 +6822,36 @@ fn the_composer_card_opens_model_sessions_and_the_meeting_and_voice_menus_by_mou
             "voice_enabled": true,
             "voice_configured": true
         }));
-        let shown = screen(&app, size);
+        app.draft.insert("keep this draft");
+        let rows = crate::testing::grid(&view::frame(&app, size)).rows();
+        let controls = &rows[size.1 - 6];
         assert!(
-            shown.contains("model  sessions  meeting  voice"),
-            "{size:?}:\n{shown}"
+            controls.contains("+ Attach   ◉ Voice   ⋯ Tools   Meetings")
+                && controls.contains("Model ▾"),
+            "{size:?}: {controls}"
         );
-        for (kind, rows) in [
+        assert!(matches!(
+            click_label(&mut app, size, "Model ▾", Intent::Run(Command::Models)),
+            Action::Models
+        ));
+        assert!(matches!(app.modal, Modal::Models { .. }));
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(app.modal, Modal::None));
+        let sessions = if size.0 >= 119 {
+            click_row(&mut app, size, "Sessions", |intent| {
+                *intent == Intent::Destination("sessions")
+            })
+        } else {
+            choose_screen(&mut app, size, "sessions", "Session library")
+        };
+        assert!(matches!(sessions, Action::List));
+        assert!(matches!(app.modal, Modal::Sessions(_)));
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.draft.text(), "keep this draft");
+        for (label, kind, rows) in [
             (
+                "◉ Voice",
                 Kind::VoiceMenu,
                 [
                     "Start voice conversation",
@@ -6178,12 +6860,16 @@ fn the_composer_card_opens_model_sessions_and_the_meeting_and_voice_menus_by_mou
                 ],
             ),
             (
+                "Meetings",
                 Kind::MeetingMenu,
                 ["Start a meeting", "Live Control", "Voice & audio"],
             ),
         ] {
-            let control = spot_for(&app, size, Command::Tool(kind));
-            app.perform_intent(control, size);
+            assert!(matches!(
+                click_label(&mut app, size, label, Intent::Run(Command::Tool(kind))),
+                Action::None
+            ));
+            assert!(matches!(&app.modal,Modal::Tool(page) if page.kind==kind));
             let menu = screen(&app, size);
             let mut rest = menu.as_str();
             for row in rows {
@@ -6192,8 +6878,11 @@ fn the_composer_card_opens_model_sessions_and_the_meeting_and_voice_menus_by_mou
                     .unwrap_or_else(|| panic!("{size:?} {row}:\n{menu}"));
                 rest = &rest[at + row.len()..];
             }
-            app.edit(Key::Escape, size);
+            assert!(!app.voice.is_active() && !app.meeting.active() && !app.meeting.writing());
+            assert!(matches!(app.edit(Key::Escape, size), Action::None));
             assert!(matches!(app.modal, Modal::None), "{size:?}");
+            assert_eq!(app.draft.text(), "keep this draft");
+            assert!(!app.has_local_submissions());
         }
     }
 }
@@ -6203,8 +6892,24 @@ fn a_wide_window_opens_context_on_first_use_and_remembers_it_closed() {
     let size = (160, 48);
     let mut app = fixture();
     assert!(!crate::rail::visible(&app));
-    app.rail.wide = true;
+    app.set_terminal_width(size.0);
     assert!(crate::rail::visible(&app));
+    let summary = screen(&app, size);
+    assert!(
+        summary.contains("ACTIVITY") && summary.contains("CONTEXT") && !summary.contains("Diff ›"),
+        "{summary}"
+    );
+    assert!(matches!(
+        click_label(
+            &mut app,
+            size,
+            "Changes ‹",
+            Intent::Panel(crate::rail::Panel::Evidence)
+        ),
+        Action::None
+    ));
+    assert!(screen(&app, size).contains("Diff ›"));
+    assert!(!app.settings.sidebar_hidden());
     app.perform_intent(
         crate::atelier::Intent::Panel(crate::rail::Panel::Evidence),
         size,
@@ -6214,7 +6919,7 @@ fn a_wide_window_opens_context_on_first_use_and_remembers_it_closed() {
     app.run(Command::Sidebar);
     assert!(crate::rail::visible(&app));
     assert!(!app.settings.sidebar_hidden());
-    app.rail.wide = false;
+    app.set_terminal_width(100);
     app.perform_intent(
         crate::atelier::Intent::Panel(crate::rail::Panel::Evidence),
         (100, 40),
@@ -6519,6 +7224,61 @@ fn saved_documents_open_the_exact_attachment_or_written_path_and_keep_changes_se
     assert!(!app.has_local_submissions());
 }
 
+#[track_caller]
+fn restore_draft(app: &mut App, size: (usize, usize), text: &str) {
+    assert!(app.draft.text().is_empty());
+    app.draft.insert(text);
+    assert!(matches!(app.run(Command::Stash), Action::None));
+    assert!(app.draft.text().is_empty());
+    assert!(!screen(app, size).contains(text));
+    assert!(matches!(
+        click_label(app, size, "⋯ Tools", Intent::Destination("more")),
+        Action::None
+    ));
+    assert!(matches!(
+        click_row(app, size, "Stashed drafts", |intent| matches!(
+            intent,
+            Intent::Item(..)
+        )),
+        Action::None
+    ));
+    assert_eq!(app.workbench_id(), "stash");
+    assert!(matches!(
+        click_row(app, size, text, |intent| matches!(intent, Intent::Item(..))),
+        Action::None
+    ));
+    assert_eq!(app.workbench_id(), "editor");
+    assert_eq!(app.draft.text(), text);
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    let frame = view::frame(app, size);
+    assert!(frame.cursor.is_some() && frame.lines.iter().any(|line| line.text.contains(text)));
+    assert!(!app.has_local_submissions());
+    for id in ["editor", "stash", "more"] {
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert_eq!(app.workbench_id(), id);
+    }
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert!(matches!(app.modal, Modal::None));
+    let area = view::composer_area(app, size).expect("restored composer");
+    let (row, col) = (area.top, area.left);
+    assert_eq!(
+        crate::atelier::at(&view::hotspots(app, size), row, col),
+        Some(&Intent::Compose)
+    );
+    assert!(matches!(
+        app.edit(Key::MouseDown { row, col }, size),
+        Action::None
+    ));
+    assert!(matches!(
+        app.edit(Key::Click { row, col }, size),
+        Action::None
+    ));
+    assert!(app.sheets.composing);
+    assert_eq!(app.draft.text(), text);
+    assert!(view::frame(app, size).lines[row].text.contains(text));
+    assert!(!app.has_local_submissions());
+}
+
 #[test]
 fn the_timeline_keeps_the_live_title_and_starters_above_the_draft() {
     let mut app = fixture();
@@ -6528,28 +7288,62 @@ fn the_timeline_keeps_the_live_title_and_starters_above_the_draft() {
     app.transcript.messages[3]["text"] = json!(title);
     app.subagents = 1;
     let size = (140, 42);
-    let shown = screen(&app, size);
-    for word in [
-        title,
-        "Open in Focus",
-        "Fixed the overflow.",
-        "Explore a bicycle",
-        "↳ Office",
-    ] {
-        assert!(shown.contains(word), "{word}\n{shown}");
-    }
-    let (row, col) = shown
-        .lines()
-        .enumerate()
-        .find_map(|(row, line)| {
-            line.find("Explore a bicycle")
-                .map(|at| (row, terminal::cell_width(&line[..at])))
-        })
+    let rows = crate::testing::grid(&view::frame(&app, size)).rows();
+    assert!(rows[5].contains(title));
+    let reply = rows
+        .iter()
+        .position(|line| line.contains("Fixed the overflow."))
         .unwrap();
-    app.edit(Key::MouseDown { row, col }, size);
-    app.edit(Key::Click { row, col }, size);
-    assert!(app.draft.text().contains("bicycle") && app.sheets.composing);
-    assert!(!app.has_local_submissions());
+    let draft = rows
+        .iter()
+        .position(|line| line.contains("Message YCoding…"))
+        .unwrap();
+    assert!(reply < draft && draft == size.1 - 8);
+    assert!(
+        !rows
+            .iter()
+            .any(|line| line.contains("Open in Focus") || line.contains("Explore a bicycle"))
+    );
+    assert!(matches!(
+        click_label(
+            &mut app,
+            size,
+            "Inspector ‹",
+            Intent::Panel(crate::rail::Panel::Evidence)
+        ),
+        Action::None
+    ));
+    let inspect = screen(&app, size);
+    assert!(
+        inspect.contains("INSPECTOR")
+            && inspect.contains("Fixed the overflow.")
+            && inspect.contains(title),
+        "{inspect}"
+    );
+    assert!(matches!(
+        click_row(&mut app, size, "↵ Open in Focus", |intent| *intent
+            == Intent::Event("a3".into())),
+        Action::None
+    ));
+    assert_eq!(app.sheets.view, View::Focus);
+    assert_eq!(
+        app.transcript.anchor.as_ref().map(|a| a.id.as_str()),
+        Some("a3")
+    );
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert_eq!(app.sheets.view, View::Timeline);
+    assert!(screen(&app, size).contains("Open in Focus"));
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert!(!screen(&app, size).contains("Open in Focus"));
+    assert!(matches!(
+        choose_screen(&mut app, size, "office", "Office"),
+        Action::None
+    ));
+    assert!(app.office_visible());
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    restore_draft(&mut app, size, "Explore a bicycle");
+    assert_eq!(app.sheets.view, View::Timeline);
+    assert!(screen(&app, size).contains(title));
     assert!(!screen(&app, size).contains("› Explore a bicycle"));
 }
 
@@ -6638,45 +7432,71 @@ fn the_side_panes_preserve_whole_commands_and_target_the_open_panel() {
 
 #[test]
 fn the_board_wraps_each_prompt_and_keeps_the_target_on_each_line() {
-    let mut app = fixture();
-    app.sheets.view = View::Board;
-    app.sheets.classic = false;
-    app.transcript.messages[0]["text"] = json!(
-        "Check every pending operation across both projects and report the final state for 東京"
-    );
-    for size in [(140, 42), (100, 30)] {
-        let frame = view::frame(&app, size);
-        let column = frame
-            .lines
-            .iter()
-            .map(|line| line.text.split('│').next().unwrap().trim())
-            .collect::<Vec<_>>();
-        let from = column
-            .iter()
-            .position(|s| s.starts_with("Check every"))
-            .unwrap();
-        let end = column.iter().position(|s| s.ends_with("東京")).unwrap();
-        assert!(end > from);
-        assert_eq!(
-            column[from..=end].join(" "),
-            app.transcript.messages[0]["text"].as_str().unwrap()
+    let first = "Check every pending operation across both projects and report the final state";
+    let last = "for 東京";
+    for (size, left) in [((140, 42), 32), ((100, 30), 2)] {
+        let mut app = fixture();
+        app.sheets.view = View::Board;
+        app.sheets.classic = false;
+        app.transcript.messages[0]["text"] = json!(format!("{first} {last}"));
+        assert!(screen(&app, size).contains("Fix the overflow bug"));
+        let earlier = Intent::Unit("u1".into());
+        assert!(matches!(
+            click_label(&mut app, size, "‹", earlier.clone()),
+            Action::None
+        ));
+        let grid = crate::testing::grid(&view::frame(&app, size));
+        let rows = grid.rows();
+        let hits = view::hotspots(&app, size);
+        assert!(rows[4].contains("1 / 2"));
+        assert!(
+            !rows
+                .iter()
+                .any(|line| line.contains("Fix the overflow bug"))
         );
-        for row in from..=end {
-            assert_eq!(
-                crate::atelier::at(&view::hotspots(&app, size), row, 1),
-                Some(&crate::atelier::Intent::Unit("u1".into()))
-            );
+        for (row, line) in [(5, first), (6, last)] {
+            let end = left + terminal::cell_width(line);
+            assert!(rows[row].contains(line), "{size:?}: {}", rows[row]);
+            let hit = hits
+                .iter()
+                .find(|hit| hit.row == row && hit.intent == earlier)
+                .expect("the whole prompt line is selectable");
+            assert_eq!(hit.cols, left..end);
+            for col in left..end {
+                assert_eq!(crate::atelier::at(&hits, row, col), Some(&earlier));
+            }
+            assert_ne!(crate::atelier::at(&hits, row, end), Some(&earlier));
+            assert!(matches!(
+                app.edit(Key::MouseDown { row, col: end - 1 }, size),
+                Action::None
+            ));
+            assert!(matches!(
+                app.edit(Key::Click { row, col: end - 1 }, size),
+                Action::None
+            ));
+            assert_eq!(app.sheets.unit.as_deref(), Some("u1"));
         }
-        assert!(column[end + 1..].contains(&"Fix the overflow bug"));
+        assert!(matches!(
+            click_label(&mut app, size, "›", Intent::Unit("u2".into())),
+            Action::None
+        ));
+        let latest = screen(&app, size);
+        assert!(
+            latest.contains("2 / 2")
+                && latest.contains("Fix the overflow bug")
+                && !latest.contains(first),
+            "{latest}"
+        );
+        assert!(!app.sheets.pinned);
     }
 }
 
 #[test]
 fn running_work_opens_office_and_five_safe_starters_on_board_and_focus() {
+    let size = (140, 42);
     for view_kind in [View::Board, View::Focus] {
-        let size = (140, 42);
         for label in [
-            "↳ Office",
+            "Office",
             "Start a meeting",
             "Explore a bicycle",
             "Test VS Code",
@@ -6686,50 +7506,124 @@ fn running_work_opens_office_and_five_safe_starters_on_board_and_focus() {
             let mut app = fixture();
             app.sheets.view = view_kind;
             app.sheets.classic = false;
-            app.rail.changes = Some(true);
             app.subagents = 1;
+            let shown = screen(&app, size);
+            for demo in ["Explore a bicycle", "Test VS Code", "Rollout scenarios"] {
+                assert!(!shown.contains(demo), "{shown}");
+            }
             if view_kind == View::Focus {
-                let shown = screen(&app, size);
                 assert!(
                     shown.contains("Background")
-                        && !shown.contains("Explore a bicycle")
+                        && shown.contains("1 subagent")
                         && !shown.contains("YCODING /"),
                     "{shown}"
                 );
-                app.rail.tab = crate::rail::Tab::Running;
             }
-            let frame = view::frame(&app, size);
-            let (row, col) = frame
-                .lines
-                .iter()
-                .enumerate()
-                .find_map(|(row, line)| {
-                    let i = line.text.find(label)?;
-                    Some((row, terminal::cell_width(&line.text[..i])))
-                })
-                .unwrap_or_else(|| panic!("missing {label}: {}", screen(&app, size)));
-            app.edit(Key::MouseDown { row, col }, size);
-            app.edit(Key::Click { row, col }, size);
             match label {
-                "↳ Office" => assert!(app.office_visible()),
-                "Start a meeting" => assert!(matches!(app.modal, Modal::Meeting)),
-                "Open artifacts" => assert!(matches!(app.modal, Modal::Files(_))),
-                _ => {
+                "Office" => {
+                    seed_page(&mut app, "team");
+                    if view_kind == View::Board {
+                        assert!(matches!(
+                            click_label(&mut app, size, "Running", Intent::Column(1)),
+                            Action::None
+                        ));
+                        let live = screen(&app, size);
+                        for item in [
+                            "YCODING / Atelier",
+                            "1 subagent",
+                            "↳ Team",
+                            "↳ Office",
+                            "↳ Review",
+                        ] {
+                            assert!(live.contains(item), "{item}: {live}");
+                        }
+                        assert!(matches!(
+                            click_label(&mut app, size, "↳ Office", Intent::Office),
+                            Action::None
+                        ));
+                    } else {
+                        assert!(matches!(
+                            app.edit(Key::Function(7, false), size),
+                            Action::None
+                        ));
+                        let row = 5;
+                        let line = &view::frame(&app, size).lines[row].text;
+                        let col = terminal::cell_width(line.split_once("Running").unwrap().0);
+                        assert_eq!(
+                            view::rail_hit(&app, size, row, col),
+                            Some(crate::rail::Target::Tab(crate::rail::Tab::Running))
+                        );
+                        assert!(matches!(
+                            app.edit(Key::MouseDown { row, col }, size),
+                            Action::None
+                        ));
+                        assert!(matches!(
+                            app.edit(Key::Click { row, col }, size),
+                            Action::None
+                        ));
+                        let live = screen(&app, size);
+                        for item in ["YCODING / Atelier", "1 subagent", "↳ Team", "↳ Review"] {
+                            assert!(live.contains(item), "{item}: {live}");
+                        }
+                        assert!(matches!(
+                            choose_screen(&mut app, size, "office", "Office"),
+                            Action::None
+                        ));
+                    }
+                    assert!(app.office_visible());
                     assert!(
-                        app.draft.text().to_lowercase().contains(
-                            label
-                                .split_whitespace()
-                                .last()
-                                .unwrap()
-                                .to_lowercase()
-                                .as_str()
-                        )
+                        matches!(&app.modal,Modal::Swarm(page) if page.selected_id()==Some("ses_sheet"))
                     );
-                    assert!(matches!(app.modal, Modal::None));
+                    assert!(screen(&app, size).contains("Team · Office floor"));
+                }
+                "Start a meeting" => {
+                    app.capabilities = crate::meeting::Capabilities::from_value(
+                        json!({"enabled":true,"configured":true}),
+                    );
+                    assert!(matches!(
+                        click_label(
+                            &mut app,
+                            size,
+                            "Meetings",
+                            Intent::Run(Command::Tool(crate::tool_page::Kind::MeetingMenu))
+                        ),
+                        Action::None
+                    ));
+                    assert!(matches!(
+                        click_row(&mut app, size, label, |intent| matches!(
+                            intent,
+                            Intent::Item(..)
+                        )),
+                        Action::None
+                    ));
+                    assert!(matches!(app.modal, Modal::Meeting));
+                    assert!(
+                        !app.meeting.active() && !app.meeting.writing() && !app.voice.is_active()
+                    );
+                }
+                "Open artifacts" => {
+                    assert!(matches!(
+                        click_row(&mut app, size, "Files & artifacts", |intent| *intent
+                            == Intent::Destination("files")),
+                        Action::None
+                    ));
+                    assert!(matches!(app.modal, Modal::Files(_)));
+                    assert!(screen(&app, size).contains("Conversation artifacts"));
+                    assert!(matches!(app.edit(Key::Down, size), Action::None));
+                    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+                    assert_eq!(app.workbench_id(), "artifacts");
+                    assert!(screen(&app, size).contains("parse.rs"));
+                    assert!(
+                        matches!(app.edit(Key::Enter,size),Action::Files(crate::files::Op::Call{operation:"session.artifact.resolve",session:Some(session),request,..}) if session=="ses_sheet" && request["params"]==json!({"sessionID":"ses_sheet","path":"src/parse.rs"}))
+                    );
+                }
+                text => {
+                    restore_draft(&mut app, size, text);
+                    assert_eq!(app.sheets.view, view_kind);
                     assert!(!screen(&app, size).contains("› Explore a bicycle"));
-                    assert!(view_kind == View::Focus || app.sheets.composing);
                 }
             }
+            assert_eq!(app.id.as_deref(), Some("ses_sheet"));
             assert!(!app.has_local_submissions());
         }
     }
@@ -6740,34 +7634,88 @@ fn the_board_shows_three_columns_and_keeps_the_unit_cards_behind_more() {
     let mut app = fixture();
     app.sheets.classic = false;
     app.sheets.view = View::Board;
-    let shown = |app: &App, size| {
-        crate::testing::grid(&view::frame(app, size))
-            .rows()
-            .join("\n")
-    };
-    let wide = shown(&app, (160, 48));
-    for needle in [
-        "CONVERSATION",
-        "WORKING RESULT",
-        "SAVED",
-        "Fix the overflow bug",
-        "More ›",
+    for (size, lanes) in [
+        ((160, 48), true),
+        ((80, 40), false),
+        ((87, 38), false),
+        ((88, 37), false),
+        ((88, 38), true),
+        ((160, 48), true),
     ] {
-        assert!(wide.contains(needle), "{needle}: {wide}");
+        let grid = crate::testing::grid(&view::frame(&app, size));
+        let rows = grid.rows();
+        let shown = rows.join("\n");
+        for label in [
+            "2 / 2",
+            "Fix the overflow bug",
+            "More ›",
+            "Saved",
+            "src/parse.rs",
+            "Fixed the overflow.",
+        ] {
+            assert!(shown.contains(label), "{size:?} {label}: {shown}");
+        }
+        assert!(!shown.contains("MINIMAP") && !shown.contains("Explain the parser"));
+        for label in ["● Complete", "● Running", "● Review"] {
+            assert_eq!(shown.contains(label), lanes, "{size:?} {label}: {shown}");
+        }
+        if lanes {
+            let headers = ["● Complete", "● Running", "● Review"]
+                .map(|name| terminal::cell_width(rows[8].split_once(name).unwrap().0));
+            assert_eq!(headers[1] - headers[0], headers[2] - headers[1]);
+            assert!(rows[8].contains("2–3 / 3") && rows[5].contains("3 work items"));
+            assert!(shown.contains("02  /  PATCH") && shown.contains("03  /  REPLY"));
+        } else {
+            let positions = ["glob *.rs", "src/parse.rs", "Fixed the overflow."]
+                .map(|name| rows.iter().position(|row| row.contains(name)).unwrap());
+            assert_eq!(
+                positions,
+                [positions[0], positions[0] + 3, positions[0] + 6]
+            );
+            for (row, kind) in positions.into_iter().zip(["TOOL", "PATCH", "REPLY"]) {
+                assert!(rows[row + 1].contains(kind));
+            }
+        }
     }
-    let narrow = shown(&app, (80, 40));
+    let size = (160, 48);
+    assert!(matches!(
+        click_label(&mut app, size, "More ›", Intent::Classic),
+        Action::None
+    ));
+    let expanded = screen(&app, size);
     assert!(
-        narrow.contains("Working result") && !narrow.contains("WORKING RESULT"),
-        "{narrow}"
+        expanded.contains("MINIMAP")
+            && expanded.contains("01 PROMPT")
+            && expanded.contains("Fix the overflow bug"),
+        "{expanded}"
     );
-    app.sheets.view = View::Timeline;
-    let timeline = shown(&app, (160, 48));
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert!(screen(&app, size).contains("● Complete"));
+    assert!(matches!(
+        app.edit(Key::Function(5, false), size),
+        Action::None
+    ));
+    let timeline = screen(&app, size);
     assert!(
-        timeline.contains("Timeline") && timeline.contains("Open in Focus"),
-        "{timeline}"
+        timeline.contains(" / Timeline")
+            && timeline.contains("Fixed the overflow.")
+            && !timeline.contains("Open in Focus")
     );
-    app.sheets.classic = true;
-    assert!(!shown(&app, (160, 48)).contains("Open in Focus"));
+    assert!(matches!(
+        app.edit(Key::Function(7, false), size),
+        Action::None
+    ));
+    assert!(screen(&app, size).contains("Open in Focus"));
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert!(matches!(
+        click_label(&mut app, size, "More ›", Intent::Classic),
+        Action::None
+    ));
+    let expanded = screen(&app, size);
+    assert!(
+        expanded.contains("TIMELINE") && !expanded.contains("Open in Focus"),
+        "{expanded}"
+    );
 }
 
 #[test]
@@ -6856,7 +7804,7 @@ fn the_board_saved_column_counts_what_does_not_fit_and_keeps_the_files_link() {
         } else {
             assert!(listed > 0 && listed < count, "{size:?}\n{shown}");
             assert_eq!(more, Some(count - listed), "{size:?}\n{shown}");
-            let width = size.0 - crate::rail::inset(&app, size.0);
+            let width = crate::atelier::page_body(size, 0).0;
             let height = view::board_rows(&app, size).len();
             let (lines, spots) = crate::sheet_view::region(&app, width, height, 0);
             let label = format!("{} more", count - listed);

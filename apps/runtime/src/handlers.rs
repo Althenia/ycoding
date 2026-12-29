@@ -513,7 +513,7 @@ async fn session_snapshot(
     let replies = core.events.replies(&id);
     let head_request = known_head
         .as_ref()
-        .filter(|_| segment_request.is_none() && replies.is_empty())
+        .filter(|_| bodies && segment_request.is_none() && replies.is_empty())
         .map(|known| SnapshotHeadRequest {
             known,
             source_epoch: &source_epoch,
@@ -681,6 +681,9 @@ async fn session_snapshot(
                     }
                     result.data.messages.items.push(row);
                     cuts.push(cut);
+                    if cut {
+                        result.data.head_token = None;
+                    }
                     if cut && places && large::readable(original) {
                         result
                             .data

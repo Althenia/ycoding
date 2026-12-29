@@ -5,7 +5,7 @@ use std::{
     mem::transmute,
     ptr::{null, null_mut},
     rc::Rc,
-    sync::mpsc,
+    sync::{LazyLock, mpsc},
 };
 
 type Id = *mut c_void;
@@ -527,15 +527,27 @@ pub(crate) enum MenuAction {
 
 type MenuHandler = Box<dyn Fn(MenuAction)>;
 struct MenuTarget {
+    owner: Id,
     items: [(Id, MenuAction); 4],
     handler: MenuHandler,
 }
 
+const MENU_CLASS: &CStr = c"YCodingDesktopMenuTarget";
+static MENU_REGISTERED: LazyLock<bool> = LazyLock::new(|| {
+    subclass(
+        c"NSObject",
+        MENU_CLASS,
+        &[(c"performAction:", perform_menu_action as *const (), c"v@:@")],
+    )
+    .is_some()
+});
+
 thread_local! { static MENU: RefCell<Option<MenuTarget>> = const { RefCell::new(None) }; }
 
-extern "C" fn perform_menu_action(_: Id, _: Sel, sender: Id) {
+extern "C" fn perform_menu_action(owner: Id, _: Sel, sender: Id) {
     MENU.with_borrow(|menu| {
         if let Some(menu) = menu
+            && menu.owner == owner
             && let Some((_, action)) = menu.items.iter().find(|(item, _)| *item == sender)
         {
             (menu.handler)(*action);
@@ -560,15 +572,16 @@ impl WindowServices {
         let app = msg!(class(c"NSApplication"), c"sharedApplication"; Id);
         let mut menu_target = NIL;
         if let Some(handler) = handler {
-            let handler_class = subclass(
-                c"NSObject",
-                c"YCodingDesktopMenuTarget",
-                &[(c"performAction:", perform_menu_action as *const (), c"v@:@")],
-            )
-            .ok_or("Could not initialize the Desktop menu.")?;
-            menu_target = msg!(handler_class, c"new"; Id);
+            if !*MENU_REGISTERED {
+                return Err("Could not initialize the Desktop menu.");
+            }
+            menu_target = msg!(class(MENU_CLASS), c"new"; Id);
+            if menu_target.is_null() {
+                return Err("Could not initialize the Desktop menu.");
+            }
             MENU.with_borrow_mut(|target| {
                 *target = Some(MenuTarget {
+                    owner: menu_target,
                     items: menu(app, menu_target),
                     handler,
                 })
@@ -607,13 +620,17 @@ impl Drop for WindowServices {
         if !self.monitor.is_null() {
             msg!(class(c"NSEvent"), c"removeMonitor:", self.monitor => Id);
         }
-        let app = msg!(class(c"NSApplication"), c"sharedApplication"; Id);
         if self.menu_target.is_null() {
             return;
         }
-        msg!(app, c"setWindowsMenu:", NIL => Id);
-        msg!(app, c"setMainMenu:", NIL => Id);
-        MENU.with_borrow_mut(|target| *target = None);
+        if MENU
+            .with_borrow_mut(|target| target.take_if(|menu| menu.owner == self.menu_target))
+            .is_some()
+        {
+            let app = msg!(class(c"NSApplication"), c"sharedApplication"; Id);
+            msg!(app, c"setWindowsMenu:", NIL => Id);
+            msg!(app, c"setMainMenu:", NIL => Id);
+        }
         msg!(self.menu_target, c"release");
     }
 }

@@ -1726,7 +1726,7 @@ fn transcript_rows(
                                 format!("transcript-{}-{}-{index}", messages.revision, message.id);
                             row = row.child(scoped_markdown(
                                 &id,
-                                &text,
+                                &message.display_text(&text),
                                 presentation.theme,
                                 "Assistant table",
                                 Some(&scoper.nested(&index.to_string())),
@@ -2994,6 +2994,117 @@ mod conversation_layout_tests {
             cx.notify();
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn shortened_assistant_original_stays_literal_and_rebinds_on_reconnect(
+        cx: &mut TestAppContext,
+    ) {
+        let mut fixture = paging(0);
+        let original =
+            "https://example.test/report\n\n```ycoding-ui\n{\"op\":\"create\"}\n```\n\nผลลัพธ์";
+        let session = "ses_fixture";
+        let mut snapshot = crate::Workspace::project_transcript(
+            crate::workspace::transcript_paging::Page::parse(
+                &serde_json::json!({
+                    "session":{"id":session}, "sourceEpoch":"epoch",
+                    "watermark":{"aggregateID":session,"seq":3},
+                    "messages":[{"type":"assistant","id":"msg_a","agent":"build",
+                        "time":{"created":1,"completed":2},"metadata":{"ycoding.shortened":true},
+                        "content":[],"finish":"stop"}]
+                }),
+                session,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let Read::Ready(rows) = &mut fixture.state.chat.transcript else {
+            unreachable!()
+        };
+        rows.value.push(crate::application::ui_transcript_message(
+            snapshot.messages.pop().unwrap(),
+        ));
+        let history = fixture.state.chat.transcript_pages.as_mut().unwrap();
+        history.page = snapshot.page;
+        history.reading.part = Some(ui::LargePart {
+            message: "msg_a".into(),
+            slice: Some(std::sync::Arc::new(ui::MessageSlice {
+                revision: "a".into(),
+                text: original.into(),
+                offset: 0,
+                next: Some(original.len() as u64),
+                total: original.len() as u64 + 300,
+            })),
+            ..Default::default()
+        });
+        let actions = fixture.actions.clone();
+        let selection = fixture.interaction.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.simulate_resize(size(px(560.), px(840.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("focus-reply-msg_a").is_none());
+        assert!(cx.debug_bounds("transcript-link").is_none());
+        let text = cx.debug_bounds("message-part-text-msg_a-0").unwrap();
+        selection.select_all();
+        assert_eq!(selection.selected_markdown().as_deref(), Some(original));
+        let next = cx.debug_bounds("message-part-next-msg_a").unwrap();
+        assert!(next.top() >= text.bottom());
+        page_update(&view, cx, |state| {
+            state.connection.phase = ui::ConnectionPhase::Reconnecting;
+            state.connection.generation += 1;
+        });
+        assert_eq!(cx.debug_bounds("message-part-text-msg_a-0").unwrap(), text);
+        cx.simulate_click(next.center(), Default::default());
+        assert!(actions.borrow().is_empty());
+        page_update(&view, cx, |state| {
+            state.connection.phase = ui::ConnectionPhase::Ready {
+                revision: 5,
+                version: "test".into(),
+                pid: 2,
+            };
+        });
+        cx.simulate_click(next.center(), Default::default());
+        assert!(actions.borrow().is_empty());
+        page_update(&view, cx, |state| {
+            let history = state.chat.transcript_pages.as_mut().unwrap();
+            history.revision = 5;
+            history.generation = state.connection.generation;
+            let Read::Ready(rows) = &mut state.chat.transcript else {
+                unreachable!()
+            };
+            rows.revision = 5;
+        });
+        let rebound = cx.debug_bounds("message-part-next-msg_a").unwrap();
+        cx.simulate_click(rebound.center(), Default::default());
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[Intent::ReadMessagePart {
+                revision: 5,
+                session_id: session.into(),
+                message: "msg_a".into(),
+                offset: original.len() as u64,
+            }]
+        );
+        page_update(&view, cx, |state| {
+            let reading = &mut state.chat.transcript_pages.as_mut().unwrap().reading;
+            let part = reading.part.as_mut().unwrap();
+            part.wanted = original.len() as u64;
+            part.request = Some(3);
+        });
+        assert_eq!(cx.debug_bounds("message-part-text-msg_a-0").unwrap(), text);
+        cx.simulate_click(rebound.center(), Default::default());
+        assert_eq!(actions.borrow().len(), 1);
+        page_update(&view, cx, |state| {
+            let reading = &mut state.chat.transcript_pages.as_mut().unwrap().reading;
+            let part = reading.part.as_mut().unwrap();
+            part.request = None;
+            part.error = Some("The connection changed.".into());
+        });
+        assert_eq!(cx.debug_bounds("message-part-text-msg_a-0").unwrap(), text);
+        let retry = cx.debug_bounds("message-part-again-msg_a").unwrap();
+        cx.simulate_click(retry.center(), Default::default());
+        assert_eq!(actions.borrow().len(), 2);
+        assert_eq!(actions.borrow()[1], actions.borrow()[0]);
     }
 
     #[gpui::test]

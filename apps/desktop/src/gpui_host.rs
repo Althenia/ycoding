@@ -457,6 +457,8 @@ struct Desktop {
     atelier_switcher: bool,
     picker_open: bool,
     composer_menu: Option<usize>,
+    composer_menu_focus: FocusHandle,
+    approval_focus: FocusHandle,
     screen_index: screen_index::ReviewStore,
     guide_focus: FocusHandle,
     gallery: component_states::Gallery,
@@ -1568,6 +1570,8 @@ impl Desktop {
             atelier_switcher: false,
             picker_open: false,
             composer_menu: None,
+            composer_menu_focus: cx.focus_handle().tab_stop(true),
+            approval_focus: cx.focus_handle().tab_stop(true),
             gallery: component_states::Gallery::default(),
             screen_index: screen_index::ReviewStore::load(
                 layout_path.with_file_name("screen-review-v3.json"),
@@ -3116,6 +3120,11 @@ impl Desktop {
             Action::Input(_) | Action::Changed(_) | Action::Traverse(_) | Action::Voice(_)
         ) {
             self.notice = None;
+        }
+        if matches!(self.composer_menu, Some(36 | 37))
+            && matches!(&action, Action::ComposerDestination(id) if meeting::Screen::from_id(*id).is_some())
+        {
+            window.focus(&self.composer.focus_handle(cx), cx);
         }
         if matches!(
             &action,
@@ -5686,15 +5695,18 @@ fn parent_session(state: &ui::State, session: &str) -> Option<String> {
         .clone()
 }
 
+fn scroll_viewport(panel: Div, id: &'static str) -> gpui::Stateful<Div> {
+    #[cfg(feature = "visual-fixture")]
+    let panel = panel.when(visual_fixture::probing(), |panel| {
+        panel.on_children_prepainted(move |_, window, _| {
+            visual_fixture::record(id, window.content_mask().bounds);
+        })
+    });
+    panel.id(id).flex_1().min_h_0().overflow_y_scroll()
+}
+
 fn scroll_panel(id: &'static str, body: impl IntoElement) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .scene_probe(id)
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .overflow_y_scroll()
-        .child(body)
+    scroll_viewport(div(), id).min_w_0().child(body)
 }
 
 impl Desktop {
@@ -6176,10 +6188,10 @@ impl Desktop {
                 .inset_0()
                 .on_mouse_down(
                     gpui::MouseButton::Left,
-                    cx.listener(|root, _, _, cx| {
+                    cx.listener(|root, _, window, cx| {
                         if let Some(desktop) = &mut root.0 {
-                            desktop.composer_menu = None;
-                            cx.notify();
+                            desktop.open_composer_screen(0, window, cx);
+                            window.prevent_default();
                         }
                         cx.stop_propagation();
                     }),

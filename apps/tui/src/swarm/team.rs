@@ -11,6 +11,8 @@ use crate::{
 use serde_json::Value;
 use std::{cell::RefCell, collections::BTreeMap, ops::Range};
 
+const WIDE_CARD: usize = 60;
+
 #[derive(Clone, PartialEq, Eq)]
 struct Target {
     session: String,
@@ -31,6 +33,7 @@ enum Control {
     Filter(Filter),
     Option(usize),
     Fold(Target),
+    Destination(&'static str),
     Action(Key),
 }
 
@@ -423,6 +426,9 @@ pub(super) fn key(app: &App, page: &mut Page, nodes: &[Node<'_>], key: &Key) -> 
         }
         return Outcome::None;
     }
+    if let Some(Control::Destination(id)) = click {
+        return Outcome::Destination(id);
+    }
     let tree = Tree::new(app, page, nodes);
     let key = if let Some(Control::Action(action)) = &click {
         action
@@ -588,6 +594,7 @@ struct Entry {
     start: usize,
     glyph: usize,
     lines: Vec<(String, crate::style::Color)>,
+    inline_role: Option<String>,
     status: String,
     stop: Option<&'static str>,
 }
@@ -604,7 +611,8 @@ fn entries(
     let mut at = 0;
     tree.items
         .iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(index, item)| {
             let node = &nodes[item.node];
             let owner = &tree.owners[item.node];
             let depth = node.row.depth + usize::from(item.shell.is_some());
@@ -642,6 +650,7 @@ fn entries(
                     },
             );
             let mut lines = Vec::new();
+            let mut inline_role = None;
             let ink = if item.context { QUIET } else { TEXT };
             let project = item
                 .shell
@@ -691,7 +700,18 @@ fn entries(
                 if item.context {
                     role.push_str(" · parent");
                 }
-                if node.row.bucket != "blocked" {
+                let compact = width < WIDE_CARD
+                    && tree.selected != Some(index)
+                    && !item.context
+                    && node.row.role != "master";
+                if compact
+                    && !role.is_empty()
+                    && cell_width(&title) + cell_width(&role) + 3 <= available
+                {
+                    inline_role = Some(format!(" · {role}"));
+                } else if compact || node.row.bucket == "blocked" {
+                    lines.push((truncate(&role, room), QUIET));
+                } else {
                     let place = format!("{project} / {machine}");
                     let mut profile = model(owner);
                     if let Some(branch) = app.branch.as_deref().filter(|branch| {
@@ -714,8 +734,6 @@ fn entries(
                         }
                         lines.push((truncate(&profile, room), LABEL));
                     }
-                } else {
-                    lines.push((truncate(&role, room), QUIET));
                 }
                 if node.row.role == "master" && nodes.len() == 1 && tree.shells == 0 {
                     lines.push((
@@ -736,11 +754,12 @@ fn entries(
                 lines.insert(1, (truncate(&word, room), QUIET));
             }
             let start = at;
-            at += lines.len() + usize::from(width >= 60);
+            at += lines.len() + usize::from(width >= WIDE_CARD);
             Entry {
                 start,
                 glyph,
                 lines,
+                inline_role,
                 status,
                 stop,
             }
@@ -791,7 +810,7 @@ fn menu(canvas: &mut Canvas, spots: &mut Vec<Spot>, menu: &Menu, size: (usize, u
         let y = top + 1 + offset;
         if at == choice {
             canvas.band(x, y, room, SELECTED);
-            canvas.text(x, y, right, "▌", INFO, true);
+            canvas.text(x, y, right, "▌", crate::chrome::ACTIVE, true);
         }
         canvas.text(
             x + 2,
@@ -966,6 +985,34 @@ pub(super) fn draw(
             control: Control::Action(Key::Tab),
         });
     }
+    let links = [
+        ("Projects", "projects"),
+        ("Shells", "shells"),
+        ("← Focus", "focus"),
+    ];
+    let occupied = spots
+        .iter()
+        .filter(|spot| spot.rows.contains(&2))
+        .map(|spot| spot.cols.end + 2)
+        .max()
+        .unwrap_or(left);
+    let link_width = links
+        .iter()
+        .map(|(label, _)| cell_width(label))
+        .sum::<usize>()
+        + 2 * (links.len() - 1);
+    if top == 3 && occupied + link_width <= right {
+        let mut x = right - link_width;
+        for (label, id) in links {
+            let end = canvas.text(x, 2, right, label, INFO, true);
+            spots.push(Spot {
+                rows: 2..3,
+                cols: x..end,
+                control: Control::Destination(id),
+            });
+            x = end + 2;
+        }
+    }
     let entries = entries(app, page, nodes, &tree, card, now);
     let scroll = tree.selected.map_or(0, |i| {
         let row = &entries[i];
@@ -1017,7 +1064,7 @@ pub(super) fn draw(
         if selected {
             for y in range.clone() {
                 canvas.band(left, y, card, SELECTED);
-                canvas.text(left, y, right, "▌", INFO, false);
+                canvas.text(left, y, right, "▌", crate::chrome::ACTIVE, false);
             }
         }
         if !item.context {
@@ -1042,7 +1089,7 @@ pub(super) fn draw(
             let y = top + line - scroll;
             let mut limit = right - 2;
             if offset == 0 {
-                if card >= 60 && node.row.role == "master" && item.shell.is_none() {
+                if card >= WIDE_CARD && node.row.role == "master" && item.shell.is_none() {
                     canvas.text(left + 1, y, glyph, "Y", SUCCESS, true);
                 }
                 canvas.text(glyph, y, limit, mark, ink, true);
@@ -1073,7 +1120,7 @@ pub(super) fn draw(
                     limit = x - 2;
                 }
             }
-            canvas.text(
+            let end = canvas.text(
                 glyph + 2,
                 y,
                 limit,
@@ -1081,6 +1128,11 @@ pub(super) fn draw(
                 *tone,
                 offset == 0 && (selected || node.row.role == "master"),
             );
+            if offset == 0
+                && let Some(role) = &row.inline_role
+            {
+                canvas.text(end, y, limit, role, QUIET, false);
+            }
         }
     }
     if let Some(picker) = &page.team.menu {

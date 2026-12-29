@@ -7,7 +7,7 @@ use crate::{
     terminal::{Editor, Key},
 };
 use std::path::PathBuf;
-use ycoding_client::account::{Account, DeviceState, Error, Overview};
+use ycoding_client::account::{Account, Device, DeviceState, Error, Overview};
 
 #[derive(Debug, Default)]
 pub(crate) enum Devices {
@@ -118,6 +118,14 @@ pub(crate) fn account_devices(app: &App) -> Option<Request> {
     relay(app).map(|_| request(app, Act::Load))
 }
 
+fn device_state(device: &Device) -> &'static str {
+    match device.state {
+        DeviceState::Online => "Online",
+        DeviceState::Offline => "Offline",
+        DeviceState::Revoked => "Revoked",
+    }
+}
+
 pub(crate) fn device_rows(devices: &Devices, body: &mut Vec<Body>) {
     match devices {
         Devices::Ready(overview) => {
@@ -126,16 +134,11 @@ pub(crate) fn device_rows(devices: &Devices, body: &mut Vec<Body>) {
                 format!("{} registered", overview.devices.len()),
             ));
             for device in &overview.devices {
-                let state = match device.state {
-                    DeviceState::Online => "Online",
-                    DeviceState::Offline => "Offline",
-                    DeviceState::Revoked => "Revoked",
-                };
                 body.push(say(
                     device.display_name().to_owned(),
                     style(TEXT, PANEL, true),
                 ));
-                body.push(note(format!("Paired device · {state}")));
+                body.push(note(format!("Paired device · {}", device_state(device))));
             }
         }
         Devices::SignedOut => body.push(note("Signed out. The list is not reported.")),
@@ -181,6 +184,13 @@ impl Manage {
             devices: Devices::Unread,
             renaming: None,
             forgetting: None,
+        }
+    }
+
+    fn selected_device(&self) -> Option<&Device> {
+        match (self.view, &self.devices) {
+            (View::Machines, Devices::Ready(overview)) => overview.devices.get(self.selected),
+            _ => None,
         }
     }
 }
@@ -299,15 +309,10 @@ fn machines<'a>(app: &App, manage: &'a Manage) -> (Vec<Body<'a>>, usize) {
                 body.push(note("No machines are paired with this account."));
             }
             for device in &overview.devices {
-                let state = match device.state {
-                    DeviceState::Online => "Online",
-                    DeviceState::Offline => "Offline",
-                    DeviceState::Revoked => "Revoked",
-                };
                 let value = if manage.forgetting.as_deref() == Some(device.id.as_str()) {
                     "Press x again to forget"
                 } else {
-                    state
+                    device_state(device)
                 };
                 body.push(Body::Choice(
                     device.display_name().to_owned(),
@@ -324,22 +329,6 @@ fn machines<'a>(app: &App, manage: &'a Manage) -> (Vec<Body<'a>>, usize) {
         Devices::Signing => body.push(note("Finish signing in in the browser…")),
         Devices::Failed(message) => body.push(note(format!("Machines unknown: {message}"))),
     }
-    if let Devices::Ready(overview) = &manage.devices
-        && let Some(device) = overview.devices.get(manage.selected)
-    {
-        let state = match device.state {
-            DeviceState::Online => "Online",
-            DeviceState::Offline => "Offline",
-            DeviceState::Revoked => "Revoked",
-        };
-        body.push(Body::Gap);
-        body.push(say(
-            device.display_name().to_owned(),
-            style(TEXT, PANEL, true),
-        ));
-        body.push(note(format!("Paired device · {state}")));
-        body.push(note("n rename · x forget · enter open in web"));
-    }
     body.push(Body::Gap);
     if !matches!(manage.devices, Devices::Ready(_)) {
         body.push(Body::Choice(
@@ -354,6 +343,14 @@ fn machines<'a>(app: &App, manage: &'a Manage) -> (Vec<Body<'a>>, usize) {
         String::new(),
         manage.selected == rows,
     ));
+    if let Some(device) = manage.selected_device() {
+        body.push(Body::Gap);
+        body.push(say(
+            device.display_name().to_owned(),
+            style(TEXT, PANEL, true),
+        ));
+        body.push(note(format!("Paired device · {}", device_state(device))));
+    }
     (body, rows + 1)
 }
 
@@ -372,12 +369,12 @@ fn page<'a>(app: &App, manage: &'a Manage) -> (&'static str, Vec<Body<'a>>, usiz
 
 pub(crate) fn panel(app: &App, manage: &Manage, size: (usize, usize)) -> Panel {
     let (title, body, _) = page(app, manage);
-    let hint = match (manage.view, &manage.renaming) {
-        (_, Some(_)) => "enter save · esc cancel",
-        (View::Machines, None) => {
-            "↑↓ select · enter open in web · n rename · x forget · r refresh · esc close"
-        }
-        (View::Overview, None) => "↑↓ select · enter open · r refresh · esc close",
+    let hint = if manage.renaming.is_some() {
+        "enter save · esc cancel"
+    } else if manage.selected_device().is_some() {
+        "↑↓ select · enter open in web · n rename · x forget · r refresh"
+    } else {
+        "↑↓ select · enter open · r refresh · esc close"
     };
     let (_, _, width, height) = dialog::page_geometry(size);
     account::sheet_within(title, body, hint, manage.scroll, width, height)
@@ -417,11 +414,7 @@ pub(crate) fn key(
         return (false, Next::None);
     }
     let rows = page(app, manage).2;
-    let chosen = match &manage.devices {
-        Devices::Ready(overview) => overview.devices.get(manage.selected).cloned(),
-        _ => None,
-    };
-    let chosen = chosen.filter(|_| manage.view == View::Machines);
+    let chosen = manage.selected_device().cloned();
     if key != Key::Char('x') {
         manage.forgetting = None;
     }

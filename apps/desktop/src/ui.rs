@@ -1899,14 +1899,19 @@ pub(crate) struct Reading {
 }
 
 /// One readable part of a message that is too large to load whole.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LargePart {
     pub message: String,
-    pub slice: Read<MessageSlice>,
+    pub slice: Option<Arc<MessageSlice>>,
+    pub previous: Vec<u64>,
+    pub wanted: u64,
+    pub request: Option<u64>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MessageSlice {
+    pub revision: String,
     pub text: String,
     pub offset: u64,
     pub next: Option<u64>,
@@ -1930,21 +1935,33 @@ impl TranscriptSearch {
     }
 }
 
-fn current_history(state: &State) -> Option<&TranscriptPages> {
+pub(crate) fn current_pages(state: &State) -> Option<&TranscriptPages> {
     let history = state.chat.transcript_pages.as_ref()?;
     if state.connection.revision() != Some(history.revision)
         || state.connection.generation != history.generation
         || state.chat.selected_session.as_deref() != Some(history.page.session.as_str())
         || !matches!(&state.chat.transcript, Read::Ready(rendered) if rendered.revision == history.revision)
-        || history.loading
-        || history.error.is_some()
     {
         return None;
     }
     Some(history)
 }
 
+fn current_history(state: &State) -> Option<&TranscriptPages> {
+    current_pages(state).filter(|history| !history.loading && history.error.is_none())
+}
+
 impl TranscriptPages {
+    pub fn can_read_part(&self, message: &str) -> bool {
+        self.page.large.contains(message)
+            && (!self.page.unverified || !self.page.above_gap().contains(message))
+            && self
+                .reading
+                .part
+                .as_ref()
+                .is_none_or(|part| part.request.is_none())
+    }
+
     pub fn read(&self, place: Place) -> Intent {
         Intent::MoreTranscript {
             revision: self.revision,
@@ -2183,6 +2200,43 @@ pub struct Message {
     pub rating: Option<Rating>,
 }
 
+impl Message {
+    pub(crate) fn shortened(&self) -> bool {
+        self.parts.contains(&MessagePart::Shortened)
+    }
+
+    pub(crate) fn display_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        use ycoding_client::atelier::{Segment, compile};
+        if !self.shortened() || !text.contains("```ycoding-ui") {
+            return text.into();
+        }
+        let compiled = compile(text);
+        let mut readable = String::new();
+        for segment in &compiled.segments {
+            let line = match segment {
+                Segment::Text(prose) => {
+                    readable.push_str(prose);
+                    continue;
+                }
+                Segment::Block(id) => compiled.block(id).map(|block| block.spec.fallback.as_str()),
+                Segment::Legacy(index) => {
+                    compiled.legacy.get(*index).map(|item| item.title.as_str())
+                }
+                Segment::Issue(index) => compiled
+                    .issues
+                    .get(*index)
+                    .map(|issue| issue.code.message()),
+                Segment::Pending => None,
+            };
+            readable.push_str(&crate::view::safe_text(
+                line.unwrap_or("Partial UI composition"),
+            ));
+            readable.push('\n');
+        }
+        readable.into()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Rating {
     Up,
@@ -2262,6 +2316,7 @@ pub enum MessagePart {
         digest: String,
         bytes: u64,
     },
+    Shortened,
     Unanswered,
 }
 

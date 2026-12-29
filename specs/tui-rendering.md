@@ -14,6 +14,12 @@ This record fixes the boundary contracts for replacing the Ratatui draw path in 
 - The terminal is restored on normal exit, on panic (hook runs before the crash hook's report returns) and on `SIGTERM`, `SIGINT` and `SIGHUP`. Suspend (`SIGTSTP`, external editor) releases and re-acquires every mode.
 - On Windows (`apps/tui/src/ui/windows.rs`) raw mode sets `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on `CONOUT$` and `ENABLE_VIRTUAL_TERMINAL_INPUT` on `CONIN$` while clearing line input, echo, processed input and QuickEdit, so the same mode and canvas bytes drive the console. One thread reads `CONIN$` input records only while raw mode is held, turns key characters into the UTF-8 byte stream a Unix terminal sends (`ui/console.rs`) and feeds the same decoder, so keys, mouse and paste decode identically; Ctrl+C arrives as input. Resize comes from window-buffer-size records and a `GetConsoleScreenBufferInfo` check at least every 100 ms, without pixel geometry until the terminal answers the cell-size probe. Original console modes return on normal exit, on panic and on console Ctrl+Break, close, logoff and shutdown events (`SetConsoleCtrlHandler`). A console has no job control, so the suspend key does nothing there.
 
+## Terminal geometry and input
+
+Use the same integer cells for the [Workbench page](../apps/tui/DESIGN.md#layout), text, links, images, cursor and pointer. A page owns only its visible body. Translate both coordinates once, including any local heading rows the outer shell already provides. A covering layer replaces the targets below it. Navigation cannot use hidden rows or empty padding as fallback controls.
+
+A press and release must identify the same current action on the same subject. Reject a drag, resize, changed revision, retired Session or intervening layer. Moving a highlight is not approval. Search never runs a destructive command. Restore the draft, its caret and the reading position on dismissal. Retain the active view across reconnect without reissuing an uncertain operation.
+
 ## Images
 
 - Supported inputs: PNG, JPEG, WebP and GIF (animated GIF plays when the terminal supports Kitty animation). The format is sniffed from bytes, never from a filename or MIME claim.
@@ -43,7 +49,7 @@ Filenames, URIs, Markdown, tool output and image bytes never control terminal by
 Each item is observable and has a focused test or a recorded manual run:
 
 1. `cargo tree -p ycoding-tui` lists no `ratatui`, `ratatui-crossterm`, `tui-textarea-2` or `tui-markdown`.
-2. Existing panel fixtures in `apps/tui/tests/fixtures` render identically through the iocraft tree.
+2. Panel fixtures in `apps/tui/tests/fixtures` match the [terminal design](../apps/tui/DESIGN.md) through the iocraft tree. Check both edges of each breakpoint, active hit cells, long input, compact layouts and the 168×48 reference.
 3. An image-only change (decode finished, preview zoom) emits Kitty bytes while the text canvas is unchanged.
 4. A dialog drawn over an image hides the image cells; closing it restores them without re-transmitting.
 5. Deleting or replacing an image emits only deletes for IDs the process allocated.

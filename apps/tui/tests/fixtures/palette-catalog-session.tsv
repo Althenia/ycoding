@@ -57,7 +57,7 @@ Autonomy	Toggle deferred reviews			/defer
 Autonomy	Toggle execution sandbox			/sandbox
 Usage	Usage	tokens, cost and quota	⌃x ⇧u	/usage
 Agent	Switch model		⌃x m	/models /mo
-Agent	Model cycle	Next recently used model	f2	
+Agent	Model cycle	Next recently used model	f11
 Agent	Model cycle reverse	Previous recently used model	shift+f2	
 Agent	Favorite cycle	Next favorite model		
 Agent	Favorite cycle reverse	Previous favorite model		
@@ -77,7 +77,7 @@ System	Switch theme		⌃x t	/themes
 System	Switch to light mode	Toggle between dark and light		
 System	Lock theme mode	Keep the current mode instead of following the terminal theme		
 System	Help			/help
-System	Commands		⌃p	/commands
+System	Commands		⌃x /	/commands
 System	Open documentation	Open the YCoding documentation in your browser		/docs
 System	Exit the app		⌃c, ⌃d, ⌃x q	/exit /quit /q
 System	Toggle debug panel			

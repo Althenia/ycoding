@@ -288,7 +288,7 @@ const ENTRIES: &[Entry] = &[
         "More: unit cards on Board and Timeline",
         "View",
         &[],
-        "f4",
+        "shift+f4",
         Scope::Session,
     ),
     entry(
@@ -361,7 +361,7 @@ const ENTRIES: &[Entry] = &[
             "Model cycle",
             "Agent",
             &[],
-            "f2",
+            "f11",
             Scope::Always,
         ),
         "Next recently used model",
@@ -1442,6 +1442,22 @@ const ENTRIES: &[Entry] = &[
         Scope::Session,
     ),
     entry(
+        Command::Tool(crate::tool_page::Kind::VoiceMenu),
+        "Voice controls",
+        "Pages",
+        &["voice-controls"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Tool(crate::tool_page::Kind::MeetingMenu),
+        "Meeting controls",
+        "Pages",
+        &["meeting-controls"],
+        "",
+        Scope::Session,
+    ),
+    entry(
         Command::Tool(crate::tool_page::Kind::Profile),
         "Profile & effort",
         "Pages",
@@ -1667,7 +1683,7 @@ fn footer(app: &App, entry: &Entry) -> String {
         Command::Projects if app.id.is_none() => String::new(),
         Command::Help
             if shown == app.keymap.led("⌃x ?")
-                || shown == format!("{}, f1", app.keymap.led("⌃x ?")) =>
+                || shown == format!("f1, {}", app.keymap.led("⌃x ?")) =>
         {
             String::new()
         }
@@ -1770,7 +1786,17 @@ mod tests {
     fn home_palette_rows_follow_the_bun_catalog() {
         let bun = fixture("palette-catalog-home.tsv")
             .lines()
-            .map(|line| line.split('\t').map(str::to_owned).collect::<Vec<_>>())
+            .map(|line| {
+                let mut cells = line.split('\t').map(str::to_owned).collect::<Vec<_>>();
+                assert!(
+                    matches!(cells.len(), 4 | 5),
+                    "invalid catalog row: {line:?}"
+                );
+                if cells.len() == 4 {
+                    cells.push(String::new());
+                }
+                cells
+            })
             .collect::<Vec<_>>();
         let app = home();
         let rows = shown(&app);
@@ -1828,7 +1854,8 @@ mod tests {
             .into_iter()
             .filter_map(|size| {
                 let mut app = home();
-                app.press(Key::Ctrl('p'), size);
+                app.press(Key::Ctrl('x'), size);
+                app.press(Key::Char('/'), size);
                 assert!(matches!(app.modal, Modal::Commands(_)));
                 let frame = crate::view::frame(&app, size);
                 let name = format!("palette-home-{}x{}", size.0, size.1);
@@ -1875,7 +1902,8 @@ mod tests {
             app.fresh = true;
             assert!(slash(&app, "voice").is_some(), "missing Session /voice");
             app.draft.insert("draft β");
-            app.press(Key::Ctrl('p'), size);
+            app.press(Key::Ctrl('x'), size);
+            app.press(Key::Char('/'), size);
             for ch in "voice conversation".chars() {
                 app.press(Key::Char(ch), size);
             }
@@ -1900,6 +1928,7 @@ mod tests {
             assert_eq!(app.draft.text(), "draft β");
             app.draft.clear();
             app.switch_view(crate::sheet::View::Focus);
+            app.press(Key::Char('i'), size);
             for ch in "/voice".chars() {
                 app.press(Key::Char(ch), size);
             }
@@ -1914,7 +1943,8 @@ mod tests {
     fn connect_chrome_opens_the_scrollable_connection_instructions() {
         let size = (80, 18);
         let mut app = home();
-        app.press(Key::Ctrl('p'), size);
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('/'), size);
         for ch in "connect chrome".chars() {
             app.press(Key::Char(ch), size);
         }
@@ -2072,6 +2102,14 @@ mod tests {
         };
         assert_eq!(names(Command::Commands), Some(&["commands"][..]));
         assert_eq!(names(Command::Voice), Some(&["voice"][..]));
+        for (name, kind) in [
+            ("voice-controls", crate::tool_page::Kind::VoiceMenu),
+            ("meeting-controls", crate::tool_page::Kind::MeetingMenu),
+        ] {
+            let command = Command::Tool(kind);
+            assert_eq!(slash(&app, name), Some(command));
+            assert!(options(&app).1.contains(&command));
+        }
         assert_eq!(names(Command::Swarm), Some(&["swarm", "team"][..]));
         assert_eq!(names(Command::Shells), Some(&["shells"][..]));
         assert_eq!(names(Command::Context), Some(&["context"][..]));
@@ -2117,7 +2155,7 @@ mod tests {
     }
 
     #[test]
-    fn command_list_remapping_updates_palette_footer() {
+    fn screen_and_command_remaps_keep_their_own_shortcuts() {
         let footer_for = |app: &App| {
             let (options, commands) = options(app);
             commands
@@ -2127,10 +2165,10 @@ mod tests {
         };
 
         let mut app = home();
-        assert_eq!(footer_for(&app).as_deref(), Some("⌃p"));
+        assert_eq!(app.keymap.display("command_list"), "f2, ⌃p");
 
         app.keymap = crate::keymap::Keymap::new(&json!({"command_list": "ctrl+k"}));
-        assert_eq!(footer_for(&app).as_deref(), Some("⌃k"));
+        assert_eq!(app.keymap.display("command_list"), "⌃k");
         assert!(
             app.keymap
                 .commands(false, &Key::Ctrl('k'))
@@ -2143,9 +2181,40 @@ mod tests {
         );
 
         app.keymap = crate::keymap::Keymap::new(&json!({"command_list": "none"}));
+        assert_eq!(app.keymap.display("command_list"), "");
+        assert!(
+            !app.keymap
+                .commands(false, &Key::Ctrl('p'))
+                .contains(&"command_list")
+        );
+        assert_eq!(footer_for(&app).as_deref(), Some("⌃x /"));
+        assert!(
+            app.keymap
+                .commands(true, &Key::Char('/'))
+                .contains(&"command_search")
+        );
+        app.keymap = crate::keymap::Keymap::new(&json!({"command_search": "ctrl+k"}));
+        assert_eq!(footer_for(&app).as_deref(), Some("⌃k"));
+        assert_eq!(app.keymap.display("command_list"), "f2, ⌃p");
+        assert!(
+            app.keymap
+                .commands(false, &Key::Ctrl('k'))
+                .contains(&"command_search")
+        );
+        assert!(
+            !app.keymap
+                .commands(true, &Key::Char('/'))
+                .contains(&"command_search")
+        );
+        app.keymap = crate::keymap::Keymap::new(&json!({"command_search": "none"}));
         assert_eq!(footer_for(&app).as_deref(), Some(""));
         assert!(
             !app.keymap
+                .commands(true, &Key::Char('/'))
+                .contains(&"command_search")
+        );
+        assert!(
+            app.keymap
                 .commands(false, &Key::Ctrl('p'))
                 .contains(&"command_list")
         );

@@ -137,7 +137,8 @@ fn nested_live_question_refreshes_the_waiting_cue_without_stealing_the_draft() {
     sync_live_session(&mut app, 4, true, Vec::new());
     app.edit(Key::Paste("Keep editing this draft".into()), size);
     app.edit(Key::Left, size);
-    app.edit(Key::Ctrl('p'), size);
+    app.edit(Key::Ctrl('x'), size);
+    app.edit(Key::Char('/'), size);
     assert!(matches!(app.modal, Modal::Commands(_)));
     let mut form = json!({"id":"frm_live","sessionID":"ses_other","title":"Choose a destination",
         "fields":[{"key":"destination","type":"string","required":true}]});
@@ -548,7 +549,8 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
     let size = (192, 51);
     let footer_start =
         size.1 - crate::atelier::bar_rows(size.1) - crate::view::docked_composer_rows(size.1);
-    let main = size.0 - crate::rail::columns(crate::rail::Placement::Docked, size.0);
+    let track = 42..140;
+    let sidebar = 142..192;
     let question = json!({"id":"qst_sample","sessionID":"ses_review","questions":[{"question":"Which label?","options":[{"label":"sample","description":"Use the sample label"}]}]});
     let form = json!({"id":"frm_sample","sessionID":"ses_review","title":"Questions","fields":[{"key":"label","type":"string","required":true}]});
     let permission = json!({"id":"per_sample","sessionID":"ses_review","action":"read","resources":["notes/a"],"save":["notes/*"]});
@@ -572,6 +574,8 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
         app.draft.replace("Keep this composer draft");
         let panel = crate::review_dialog::layout(&app, size).dialog.panel;
         let panel_top = panel.y;
+        assert_eq!(panel.x..panel.x + panel.width, track);
+        assert_eq!(view::activity_columns(&app, size), Some(sidebar.clone()));
         assert_eq!(panel_top + panel.lines.len(), footer_start);
         assert!(panel.lines.len() <= crate::review_dialog::MAX_ROWS);
         if capped {
@@ -609,11 +613,11 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
         for (row, line) in (panel_top..footer_start).zip(&actual.lines[panel_top..footer_start]) {
             let cells = terminal::cells(line, size.0);
             assert_eq!(
-                cells[0].0.background_color, panel_ink,
+                cells[track.start].0.background_color, panel_ink,
                 "first column on row {row}"
             );
             assert_eq!(
-                cells[main - 1].0.background_color,
+                cells[track.end - 1].0.background_color,
                 panel_ink,
                 "last column on row {row}"
             );
@@ -622,7 +626,7 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
             app.edit(
                 Key::Click {
                     row: panel_top + 1,
-                    col: main + 1
+                    col: sidebar.start + 1
                 },
                 size
             ),
@@ -635,12 +639,45 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
         assert!(screen(&app, size).contains("Keep this composer draft"));
         for row in 3..footer_start {
             assert_eq!(
-                terminal::cells(&actual.lines[row], size.0)[main..],
-                terminal::cells(&normal.lines[row], size.0)[main..],
+                terminal::cells(&actual.lines[row], size.0)[track.end..],
+                terminal::cells(&normal.lines[row], size.0)[track.end..],
                 "sidebar row {row}"
             );
         }
         for row in size.1 - crate::atelier::bar_rows(size.1)..size.1 {
+            if row == size.1 - 2 {
+                let pending_keys = &actual.lines[row].text;
+                let chat_keys = &normal.lines[row].text;
+                for label in [
+                    "↑↓  Move",
+                    "↵  Open",
+                    "Tab  Actions",
+                    "Esc  Back",
+                    "F3  Chat",
+                ] {
+                    assert!(
+                        pending_keys.contains(label),
+                        "{label} missing from {pending_keys}"
+                    );
+                }
+                for label in ["i  Write", "Tab  Actions", "↵  Compose"] {
+                    assert!(
+                        chat_keys.contains(label),
+                        "{label} missing from {chat_keys}"
+                    );
+                }
+                let backgrounds = |line: &terminal::Line| {
+                    terminal::cells(line, size.0)
+                        .into_iter()
+                        .map(|(ink, _)| ink.background_color)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    backgrounds(&actual.lines[row]),
+                    backgrounds(&normal.lines[row])
+                );
+                continue;
+            }
             assert_eq!(
                 terminal::cells(&actual.lines[row], size.0),
                 terminal::cells(&normal.lines[row], size.0),
@@ -725,7 +762,10 @@ fn decision_dock_confines_drag_to_its_painted_area() {
             .unwrap()
     };
     let (chat_row, chat_col) = locate("Outside the decision panel");
-    let (panel_row, panel_col) = locate("Guardrail");
+    let (panel_row, panel_col) = locate("◆ Guardrail");
+    let dock = view::decision_dock(&app, size).unwrap();
+    assert!((dock.top..dock.top + dock.height).contains(&panel_row));
+    assert_eq!(panel_col, dock.left + crate::dock::INSET);
     let drag = |app: &mut App, start: (usize, usize), end: (usize, usize)| {
         app.edit(
             Key::MouseDown {
@@ -753,11 +793,13 @@ fn decision_dock_confines_drag_to_its_painted_area() {
         drag(&mut app, (chat_row, chat_col), (chat_row, chat_col + 10)),
         Action::None
     ));
-    let Action::Copy(text) = drag(&mut app, (panel_row, panel_col + 8), (chat_row, chat_col))
-    else {
+    let last = panel_col + terminal::cell_width("◆ Guardrail") - 1;
+    let Action::Copy(text) = drag(&mut app, (panel_row, last), (chat_row, chat_col)) else {
         panic!("expected the panel text to be copied");
     };
     assert_eq!(text.trim(), "◆ Guardrail");
+    assert!(matches!(app.modal, Modal::Decision));
+    assert!(app.decision_draft.as_ref().unwrap().selected.is_none());
 }
 
 #[test]
@@ -1114,11 +1156,13 @@ fn option_focus_and_answer_caret_remain_visible_while_paging_and_resizing() {
     );
     app.edit(Key::Down, size);
     app.edit(Key::Paste("界\u{301}".repeat(30)), size);
-    for size in [size, (140, 40), (32, 12)] {
+    for (size, track) in [(size, 1..37), ((140, 40), 32..136), ((32, 12), 1..31)] {
         app.edit(Key::PageDown, size);
         let layout = crate::review_dialog::layout(&app, size);
         let panel = &layout.dialog.panel;
         let (x, y) = panel.cursor.expect("answer owns the caret");
+        assert_eq!(view::frame(&app, size).cursor, Some((x as u16, y as u16)));
+        assert_eq!(panel.x..panel.x + panel.width, track);
         assert!((panel.x..panel.x + panel.width).contains(&x));
         assert!((panel.y..panel.y + panel.lines.len()).contains(&y));
         assert!(
@@ -1127,7 +1171,6 @@ fn option_focus_and_answer_caret_remain_visible_while_paging_and_resizing() {
                 .any(|line| line.trim_start().starts_with("> "))
         );
         if size.1 >= 14 {
-            assert_eq!((panel.x, panel.width), (0, size.0));
             assert_eq!(
                 panel.y + panel.lines.len(),
                 size.1
@@ -1276,7 +1319,7 @@ fn stale_location_form_has_no_actions_until_its_list_recovers() {
     let text = screen(&app, size);
     assert!(
         text.lines()
-            .nth(crate::atelier::bar_rows(size.1) - 2)
+            .next()
             .unwrap()
             .contains("Session command failed"),
         "the top bar keeps the session failure:\n{text}"
@@ -1289,6 +1332,14 @@ fn stale_location_form_has_no_actions_until_its_list_recovers() {
             .contains("Forms deadline expired")
     );
     assert!(text.contains("Forms deadline expired"));
+    let panel = crate::review_dialog::layout(&app, size).dialog.panel;
+    assert!(
+        text.lines()
+            .skip(panel.y)
+            .take(panel.lines.len())
+            .any(|line| line.contains("Forms deadline expired"))
+    );
+    assert!(panel.cursor.is_none());
     assert!(text.contains("Read-only"), "{text}");
     assert!(!text.contains("Cancel request"));
     assert!(!text.contains("Enter confirm"));
@@ -1305,7 +1356,7 @@ fn stale_location_form_has_no_actions_until_its_list_recovers() {
     let text = screen(&app, size);
     assert!(
         text.lines()
-            .nth(crate::atelier::bar_rows(size.1) - 2)
+            .next()
             .unwrap()
             .contains("Session command failed")
     );
@@ -1949,7 +2000,8 @@ fn decision_dock_stays_within_reading_track_on_wide_terminal() {
     sync_live_session(&mut app, 4, false, Vec::new());
 
     let before_columns = view::transcript_columns(&app, size);
-    assert_eq!(before_columns.start, 33);
+    let track = 43..205;
+    assert_eq!(before_columns.start, track.start + crate::dock::INSET);
 
     let recovery = decision::Pending::parse(
         decision::Kind::Review,
@@ -1970,13 +2022,13 @@ fn decision_dock_stays_within_reading_track_on_wide_terminal() {
 
     let layout = crate::review_dialog::layout(&app, size);
     let panel = &layout.dialog.panel;
-    let expected_left = (209 - 148) / 2;
     assert_eq!(
-        panel.x, expected_left,
-        "dock must align with centered 148-col track"
+        panel.x, track.start,
+        "dock must align with the reading pane after the index"
     );
     assert_eq!(
-        panel.width, 148,
+        panel.width,
+        track.len(),
         "dock must not expand to full 209-col terminal width"
     );
     assert!(panel.lines.len() <= crate::review_dialog::MAX_ROWS);
@@ -2000,8 +2052,8 @@ fn decision_dock_stays_within_reading_track_on_wide_terminal() {
                 )
             })
         })
-        .expect("Stop action rendered inside centered dock");
-    assert!(col >= expected_left && col < expected_left + 148);
+        .expect("Stop action rendered inside the reading pane");
+    assert!(track.contains(&col));
     assert!(matches!(
         app.edit(Key::Click { row, col: col + 1 }, size),
         Action::None
@@ -2021,7 +2073,7 @@ fn decision_dock_stays_within_reading_track_on_wide_terminal() {
                 })
                 .flatten()
         })
-        .expect("esc close rendered inside centered dock");
+        .expect("esc close rendered inside the reading pane");
     assert!(matches!(
         app.edit(
             Key::Click {

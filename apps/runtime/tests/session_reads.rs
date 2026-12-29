@@ -344,6 +344,243 @@ async fn conditional_snapshot_elides_only_the_matching_newest_window() {
 }
 
 #[compio::test]
+async fn assistant_preview_refreshes_flattened_rows_without_changing_original_revisions() {
+    use ycoding_core::ycoding_store::session::{MessageTable, reserve_sequence};
+    use ycoding_protocol::{
+        transcript::segment_revision, v5::session_message_assistant_content_item::Kind,
+    };
+
+    bounded(Box::pin(async {
+        let session = "ses_typed_preview";
+        let id = "msg_typed_preview";
+        insert_session(session, "/project", None).await;
+        let output = "x".repeat(80_000);
+        let reply = |answer: &str| {
+            let body = format!(
+                r#"{{
+                "time":{{"created":1,"completed":6}},"agent":"build","model":{{"id":"m1","providerID":"p1"}},
+                "content":[{{"type":"reasoning","text":"PRIVATE_FIRST"}},
+                 {{"type":"tool","id":"call_1","name":"shell","time":{{"created":2,"ran":3,"completed":4}},
+                 "state":{{"status":"completed","input":{{"command":"echo __file__"}},"structured":{{}},
+                 "content":[{{"type":"text","text":"{output}MATCH_ONLY_IN_TOOL"}}]}}}},
+                 {{"type":"reasoning","text":"PRIVATE_LAST"}},
+                 {{"type":"text","phase":"final_answer","text":"{answer}"}}]}}"#
+            );
+            message(session, id, "assistant", 1, &body)
+        };
+        let original = reply("Saved **the file**.");
+        let expected = original.info().unwrap();
+        world()
+            .store
+            .submit(move |tx| {
+                MessageTable::insert(tx, &original)?;
+                reserve_sequence(tx, &session.into(), 2)?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let snapshot = |transcript: Option<v5::SnapshotTranscriptKnown>| {
+            v5::SessionSnapshotRequest {
+                params: v5::SessionSnapshotRequestParams {
+                    session_id: text(session),
+                },
+                query: v5::SessionSnapshotQuery {
+                    limit: Some(1),
+                    max_row_bytes: Some(65_536),
+                    known_head: transcript.is_none().then(|| text("")),
+                    outline: transcript.is_none().then_some(true),
+                    transcript,
+                    ..Default::default()
+                },
+            }
+            .encode_to_vec()
+        };
+        let read = |query| {
+            v5::SessionMessageRequest {
+                params: v5::SessionMessageRequestParams {
+                    session_id: text(session),
+                    message_id: text(id),
+                },
+                query: Some(query),
+            }
+            .encode_to_vec()
+        };
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let initial: v5::SessionSnapshotResult = success(
+            client
+                .call("session.snapshot", session_scope(session), snapshot(None))
+                .await,
+        );
+        assert_eq!(initial.data.oversized, [text(id)]);
+        let outline = &initial.data.outline[0];
+        assert!(outline.shortened);
+        let known = |row| {
+            Some(v5::SnapshotTranscriptKnown {
+                source_epoch: Some(initial.data.source_epoch.clone()),
+                rows: vec![row],
+                segments: vec![],
+            })
+        };
+        let flattened = v5::SnapshotMessageRevision {
+            message_id: text(id),
+            revision: segment_revision(format!("{}:65536", outline.revision).as_bytes()),
+            encoded_bytes: Some(4300),
+        };
+        let refresh: v5::SessionSnapshotResult = success(
+            client
+                .call(
+                    "session.snapshot",
+                    session_scope(session),
+                    snapshot(known(flattened.clone())),
+                )
+                .await,
+        );
+        let refresh = refresh.data.transcript.unwrap();
+        let projected = &refresh.rows[0];
+        assert_ne!(
+            projected.row.revision, flattened.revision,
+            "a cached shell transcript cannot substitute for a typed preview"
+        );
+        assert_ne!(projected.row.revision, outline.revision);
+        let bytes: Vec<u8> = projected
+            .references
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .flat_map(|revision| {
+                refresh
+                    .segments
+                    .iter()
+                    .find(|segment| &segment.revision == revision)
+                    .unwrap()
+                    .data
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(projected.row.encoded_bytes, Some(bytes.len() as u64));
+        let row = v5::SessionMessageInfo::decode(bytes.as_slice()).unwrap();
+        assert_eq!(
+            initial.data.messages.items.as_slice(),
+            std::slice::from_ref(&row)
+        );
+        let Some(v5::session_message_info::Kind::Value8(assistant)) = &row.kind else {
+            panic!("expected assistant")
+        };
+        assert_eq!(assistant.content.items.len(), 2);
+        let Some(Kind::Value3(tool)) = &assistant.content.items[0].kind else {
+            panic!("expected tool")
+        };
+        assert_eq!(units(&tool.id), "call_1");
+        let Some(Kind::Value1(answer)) = &assistant.content.items[1].kind else {
+            panic!("expected answer")
+        };
+        assert_eq!(units(&answer.text), "Saved **the file**.");
+        assert_eq!(answer.phase, Some(2));
+        assert!(initial.data.head_token.is_none());
+        let fresh = snapshot(known(projected.row.clone()));
+        let reused: v5::SessionSnapshotResult = success(
+            client
+                .call("session.snapshot", session_scope(session), fresh.clone())
+                .await,
+        );
+        assert_eq!(reused.data.oversized, [text(id)]);
+        let cached = reused.data.transcript.unwrap();
+        assert!(cached.segments.is_empty() && cached.rows[0].references.is_none());
+        let found: v5::SessionMessageResult = success(
+            client
+                .call(
+                    "session.message",
+                    session_scope(session),
+                    read(v5::SessionMessageRequestQuery {
+                        max_bytes: Some(65_536),
+                        search: Some(text("match_only_in_tool")),
+                        ..Default::default()
+                    }),
+                )
+                .await,
+        );
+        assert_eq!(found.data, row);
+        let slice = found.slice.unwrap();
+        assert_eq!(slice.revision, outline.revision);
+        let prefix = "shell {\"command\":\"echo __file__\"}\n\n";
+        let readable = format!("{prefix}{output}MATCH_ONLY_IN_TOOL\n\nSaved **the file**.");
+        assert_eq!(slice.found, Some((prefix.len() + output.len()) as u64));
+        assert_eq!(slice.total, readable.len() as u64);
+        assert_eq!(units(&slice.text), readable[slice.offset as usize..]);
+        let start = slice.found.unwrap() - slice.offset;
+        let end = slice.found_end.unwrap() - slice.offset;
+        assert_eq!(
+            &units(&slice.text)[start as usize..end as usize],
+            "MATCH_ONLY_IN_TOOL"
+        );
+        let mut raw = String::new();
+        let mut at = Some(0);
+        while let Some(offset) = at {
+            let piece: v5::SessionMessageResult = success(
+                client
+                    .call(
+                        "session.message",
+                        session_scope(session),
+                        read(v5::SessionMessageRequestQuery {
+                            record: Some(true),
+                            offset: Some(offset),
+                            limit: Some(32_768),
+                            ..Default::default()
+                        }),
+                    )
+                    .await,
+            );
+            let slice = piece.slice.unwrap();
+            assert_eq!(slice.revision, outline.revision);
+            assert_eq!(slice.offset, raw.len() as u64);
+            raw.push_str(&units(&slice.text));
+            at = slice.next;
+        }
+        assert_eq!(
+            session_message::Info::decode(&parse_json(&raw).unwrap()).unwrap(),
+            expected
+        );
+        assert!(raw.contains("PRIVATE_FIRST") && raw.contains("PRIVATE_LAST"));
+        let updated = reply("Revised answer.");
+        world()
+            .store
+            .submit(move |tx| MessageTable::put(tx, &updated))
+            .unwrap()
+            .await
+            .unwrap();
+        let changed: v5::SessionSnapshotResult = success(
+            client
+                .call("session.snapshot", session_scope(session), fresh)
+                .await,
+        );
+        assert_eq!(changed.data.watermark, initial.data.watermark);
+        let latest = changed.data.transcript.unwrap();
+        assert_ne!(latest.rows[0].row.revision, projected.row.revision);
+        assert!(latest.rows[0].references.is_some());
+        let current: v5::SessionMessageResult = success(
+            client
+                .call(
+                    "session.message",
+                    session_scope(session),
+                    read(v5::SessionMessageRequestQuery {
+                        max_bytes: Some(65_536),
+                        ..Default::default()
+                    }),
+                )
+                .await,
+        );
+        assert_ne!(current.slice.unwrap().revision, outline.revision);
+        assert_ne!(current.data, row);
+        server.shutdown().await.unwrap();
+    }))
+    .await;
+}
+
+#[compio::test]
 async fn segmented_snapshot_reconnect_skips_unchanged_large_tool_output_at_the_same_watermark() {
     use std::collections::HashMap;
     use ycoding_core::ycoding_store::session::{MessageTable, reserve_sequence};

@@ -190,17 +190,18 @@ pub(crate) struct Row {
     pub child: Option<usize>,
     pub scenario: Option<crate::answer::SavedScenario>,
     gate: Option<usize>,
+    event: Option<usize>,
 }
 
 fn finished(child: &Child) -> Option<u64> {
     match child.state.as_str() {
-        "completed" | "failed" | "lost" | "cancelled" => Some(child.ended.unwrap_or(0)),
+        "completed" | "failed" | "lost" | "cancelled" => child.ended,
         _ => None,
     }
 }
 
 fn failed(child: &Child) -> bool {
-    matches!(child.state.as_str(), "failed" | "lost")
+    matches!(child.state.as_str(), "failed" | "lost" | "cancelled")
 }
 
 fn child_label(child: &Child) -> String {
@@ -229,6 +230,7 @@ pub(crate) fn rows(unit: &Unit, gates: &[(&str, &str)]) -> Vec<Row> {
         child: None,
         scenario: None,
         gate: None,
+        event: None,
     };
     let mut out = vec![Row {
         label: "prompt".into(),
@@ -244,7 +246,7 @@ pub(crate) fn rows(unit: &Unit, gates: &[(&str, &str)]) -> Vec<Row> {
         out.push(Row {
             at: child.ended,
             label: if broke {
-                format!("{} failed", child.agent)
+                format!("{} {}", child.agent, child.state)
             } else {
                 child.result.clone().unwrap_or_else(|| "returned".into())
             },
@@ -255,21 +257,26 @@ pub(crate) fn rows(unit: &Unit, gates: &[(&str, &str)]) -> Vec<Row> {
         });
     };
     let due = |open: &[Option<usize>; LANES], now: Option<u64>| {
-        (1..LANES)
+        let mut lanes = (1..LANES)
             .filter(|lane| {
                 open[*lane]
                     .and_then(|at| finished(&unit.children[at]))
                     .is_some_and(|end| now.is_none_or(|now| now >= end))
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        lanes.sort_by_key(|lane| open[*lane].and_then(|at| finished(&unit.children[at])));
+        lanes
     };
-    for event in &unit.events {
+    for (index, event) in unit.events.iter().enumerate() {
         if event.start.is_some() {
             for lane in due(&open, event.start) {
                 close(&mut out, &mut open, lane);
             }
         }
-        out.extend(event_row(unit, event, &mut open, row));
+        if let Some(mut item) = event_row(unit, event, &mut open, row) {
+            item.event = Some(index);
+            out.push(item);
+        }
     }
     for lane in due(&open, None) {
         close(&mut out, &mut open, lane);
@@ -306,7 +313,7 @@ fn event_row(
     row: impl Fn(Mark, usize, &[Option<usize>; LANES]) -> Row,
 ) -> Option<Row> {
     let mut made = Row {
-        at: event.start.filter(|_| event.kind != EventKind::Reply),
+        at: event.start,
         label: event.label.clone(),
         status: Some(event.status.clone()),
         took: event
@@ -371,7 +378,10 @@ fn pill(status: &str) -> (&'static str, &'static str) {
         "completed" => ("✓", "done"),
         "waiting" => ("!", "waiting"),
         "cancelled" | "cancelling" => ("◌", "stopped"),
-        _ => ("●", "running"),
+        state if crate::sheet::task_active(state) => ("●", "running"),
+        "offline" => ("○", "offline"),
+        "stale" => ("○", "stale"),
+        _ => ("○", "unknown"),
     }
 }
 
@@ -383,17 +393,28 @@ pub(crate) struct Chronology {
 }
 
 pub(crate) fn chronology(board: &Board) -> Chronology {
-    let newest = board.units.len().checked_sub(1);
-    let gates = board
-        .gates
-        .iter()
-        .map(|gate| (gate.input.title.as_str(), gate.input.session.as_str()))
-        .collect::<Vec<_>>();
     let rows = board
         .units
         .iter()
-        .enumerate()
-        .map(|(index, unit)| rows(unit, if Some(index) == newest { &gates } else { &[] }))
+        .map(|unit| {
+            let gates = board
+                .gates
+                .iter()
+                .enumerate()
+                .filter(|(_, gate)| gate.raised_by.unit() == Some(&unit.id))
+                .collect::<Vec<_>>();
+            let labels = gates
+                .iter()
+                .map(|(_, gate)| (gate.input.title.as_str(), gate.input.session.as_str()))
+                .collect::<Vec<_>>();
+            let mut result = rows(unit, &labels);
+            for row in &mut result {
+                if let Some(index) = row.gate {
+                    row.gate = Some(gates[index].0);
+                }
+            }
+            result
+        })
         .collect::<Vec<_>>();
     let items = rows
         .iter()
@@ -425,6 +446,7 @@ pub(crate) fn chronology_for(app: &App, board: &Board) -> Chronology {
         row.took = None;
         row.child = None;
         row.gate = None;
+        row.event = None;
         row.scenario = Some(saved);
         chronology.rows[unit].insert(at + 1, row);
     }
@@ -437,29 +459,84 @@ pub(crate) fn chronology_for(app: &App, board: &Board) -> Chronology {
     chronology
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Point {
+    pub unit: String,
+    mark: Mark,
+    source: Option<Intent>,
+    part: Option<usize>,
+}
+
+impl Point {
+    pub(crate) fn for_event(unit: &Unit, event: &Event, mark: Mark) -> Self {
+        Self {
+            unit: unit.id.clone(),
+            mark,
+            source: Some(crate::sheet_view::pages::event_source(unit, event)),
+            part: (event.call.is_none() && event.child.is_none()).then_some(event.part),
+        }
+    }
+}
+
 impl Chronology {
-    /// The item for a stable `(unit id, row)` key: that row, else the nearest earlier row of the
-    /// same unit when the unit's rows changed.
-    pub(crate) fn locate(&self, board: &Board, (id, row): &(String, usize)) -> Option<usize> {
-        let unit = board.units.iter().position(|unit| unit.id == *id)?;
+    pub(crate) fn locate(&self, board: &Board, key: &Point) -> Option<usize> {
+        let unit = board.unit_index(&key.unit)?;
         self.items
             .iter()
-            .rposition(|(at, index)| *at == unit && index <= row)
+            .enumerate()
+            .find_map(|(index, &(at, row))| {
+                (unit == at
+                    && self.rows[at][row].mark == key.mark
+                    && self.key(board, index) == *key)
+                    .then_some(index)
+            })
     }
 
-    pub(crate) fn key(&self, board: &Board, item: usize) -> (String, usize) {
+    pub(crate) fn key(&self, board: &Board, item: usize) -> Point {
         let (unit, row) = self.items[item];
-        (board.units[unit].id.clone(), row)
+        let row = &self.rows[unit][row];
+        let unit = &board.units[unit];
+        if let Some(event) = row.event.and_then(|i| unit.events.get(i)) {
+            return Point::for_event(unit, event, row.mark);
+        }
+        let source = if let Some(saved) = &row.scenario {
+            Some(Intent::Scenario(saved.part, Box::new(saved.clone())))
+        } else if let Some(gate) = row.gate.and_then(|index| board.gates.get(index)) {
+            Some(Intent::Sheet(crate::sheet::Key::Gate(
+                gate.input.id.clone(),
+            )))
+        } else if let Some(child) = row.child.and_then(|index| unit.children.get(index)) {
+            Some(Intent::Switch(child.session.clone()))
+        } else {
+            row.message.clone().map(Intent::Event)
+        };
+        Point {
+            unit: unit.id.clone(),
+            mark: row.mark,
+            source,
+            part: None,
+        }
     }
 
-    /// The selected item: the Timeline cursor, else the header of the unit the Board or Focus
-    /// pinned, else none while the Timeline follows the newest event.
     pub(crate) fn cursor(&self, app: &App, board: &Board) -> Option<usize> {
         if let Some(key) = &app.sheets.event {
             return self.locate(board, key);
         }
         let unit = app.sheets.unit.as_deref().filter(|_| app.sheets.pinned)?;
-        self.locate(board, &(unit.to_owned(), 0))
+        let at = board.unit_index(unit)?;
+        self.items.iter().position(|&pos| pos == (at, 0))
+    }
+
+    pub(crate) fn target(&self, board: &Board, item: usize) -> Option<Intent> {
+        let (at, row) = self.items[item];
+        let unit = &board.units[at];
+        if let Some(index) = self.rows[at][row].event {
+            return Some(crate::sheet_view::pages::event_intent(
+                unit,
+                unit.events.get(index)?,
+            ));
+        }
+        self.key(board, item).source
     }
 
     /// Rows per item: the event row plus a gap row when the height allows, and a `┄` rule row
@@ -504,6 +581,346 @@ pub(crate) fn window(
         top += 1;
     }
     top.min(bottom)
+}
+
+pub(crate) fn spacing(height: usize) -> usize {
+    if height <= TOP_ROWS + 2 {
+        1
+    } else {
+        (height.saturating_sub(TOP_ROWS) / 4).clamp(3, 7)
+    }
+}
+
+pub(crate) fn page_count(height: usize) -> usize {
+    let stride = spacing(height);
+    let room = height.saturating_sub(TOP_ROWS);
+    let rows = if stride >= 5 { 5 } else { stride.min(3) };
+    (room.saturating_sub(rows) / stride + 1).max(1)
+}
+
+fn event_color(row: &Row) -> Color {
+    use crate::chrome::{BAR, NOTE, TOOL, WARNING};
+    match row.status.as_deref() {
+        Some("failed" | "error" | "lost" | "timeout" | "memory limit") => ERROR,
+        Some("waiting" | "offline" | "stale" | "unknown" | "cancelled" | "cancelling") => WARNING,
+        _ => match row.mark {
+            Mark::Prompt | Mark::Now => INFO,
+            Mark::Fork | Mark::Merge | Mark::Scenario => NOTE,
+            Mark::Artifact | Mark::Tool => TOOL,
+            Mark::Reply => BAR,
+            Mark::Cap => ERROR,
+            Mark::Gate => WARNING,
+        },
+    }
+}
+
+fn measured(
+    canvas: &mut Canvas,
+    spots: &mut Vec<Hotspot>,
+    board: &Board,
+    chronology: &Chronology,
+    unit: usize,
+    width: usize,
+) {
+    let entries = &chronology.rows[unit];
+    let measured = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let start = row.at?;
+            let span = row.took.filter(|duration| *duration > 0)?;
+            Some((index, start, start.checked_add(span)?))
+        })
+        .collect::<Vec<_>>();
+    let Some(start) = measured.iter().map(|(_, at, _)| *at).min() else {
+        return;
+    };
+    let end = measured
+        .iter()
+        .map(|(_, _, end)| *end)
+        .max()
+        .unwrap_or(start);
+    if end <= start || width == 0 {
+        return;
+    }
+    let mut cells = vec![None; width];
+    let cell =
+        |at: u64| ((u128::from(at - start) * width as u128) / u128::from(end - start)) as usize;
+    for (index, from, to) in measured {
+        let left = cell(from);
+        let right = cell(to).max(left + 1).min(width);
+        cells[left..right].fill(Some(index));
+    }
+    let mut left = 0;
+    while left < width {
+        let mut right = left + 1;
+        while right < width && cells[right] == cells[left] {
+            right += 1;
+        }
+        let ink = cells[left].map_or(crate::chrome::BORDER, |index| event_color(&entries[index]));
+        canvas.text(left, 3, right, &"━".repeat(right - left), ink, true);
+        if let Some(row) = cells[left]
+            && let Some(index) = chronology.items.iter().position(|&at| at == (unit, row))
+        {
+            spots.push(Hotspot {
+                row: 3,
+                cols: left..right,
+                intent: Intent::Moment(Box::new(chronology.key(board, index))),
+            });
+        }
+        left = right;
+    }
+}
+
+pub(crate) fn timeline(
+    app: &App,
+    board: &Board,
+    (width, height): (usize, usize),
+) -> (Vec<terminal::Line>, Vec<Hotspot>) {
+    use crate::chrome::{BORDER, SHEET};
+    let mut canvas = Canvas::filled((width, height), BACKGROUND);
+    let mut spots = Vec::new();
+    let chronology = chronology_for(app, board);
+    let count = chronology.items.len();
+    if count == 0 {
+        let text = if !app.online {
+            "Offline · no events loaded"
+        } else if !app.fresh {
+            "Loading events…"
+        } else {
+            "No events yet"
+        };
+        canvas.text(0, 1, width, text, LABEL, false);
+        if board.older && height > 3 && width >= 18 {
+            canvas.text(0, 3, width, "Load older history", INFO, false);
+            spots.push(Hotspot {
+                row: 3,
+                cols: 0..18,
+                intent: Intent::Older,
+            });
+        }
+        return (canvas.frame(None).lines, spots);
+    }
+    let cursor = chronology.cursor(app, board);
+    let missing = cursor.is_none() && app.sheets.event.is_some();
+    let at = cursor.unwrap_or(count - 1);
+    let (unit_at, step) = chronology.items[at];
+    let unit = &board.units[unit_at];
+    let duration = elapsed(unit).unwrap_or_default();
+    let end = width.saturating_sub(terminal::cell_width(&duration));
+    let title = unit.title.as_deref().unwrap_or("Earlier prompt");
+    canvas.text(
+        0,
+        1,
+        end,
+        &terminal::trim_cells(title, end.saturating_sub(2)),
+        TEXT,
+        true,
+    );
+    canvas.text(end, 1, width, &duration, SUBDUED, false);
+    if height > 3 {
+        measured(&mut canvas, &mut spots, board, &chronology, unit_at, width);
+    }
+    let inspecting = !missing && app.rail.inspector && height >= 9 && width >= 16;
+    let split = if !inspecting {
+        width
+    } else if width >= 90 {
+        width * 7 / 12
+    } else {
+        0
+    };
+    let stride = spacing(height);
+    let shown = page_count(height);
+    let first = at
+        .saturating_sub(shown / 2)
+        .min(count.saturating_sub(shown));
+    let mut x = 0;
+    if board.older && width >= 16 {
+        let label = "‹ Older history";
+        x = canvas.text(0, 0, width, label, INFO, false);
+        spots.push(Hotspot {
+            row: 0,
+            cols: 0..x,
+            intent: Intent::Older,
+        });
+        x += 2;
+    }
+    if missing {
+        canvas.text(
+            x,
+            0,
+            width,
+            "Selected event is no longer loaded",
+            crate::chrome::WARNING,
+            false,
+        );
+    } else if count > shown {
+        canvas.text(x, 0, width, &format!("{} / {count}", at + 1), LABEL, false);
+    }
+    let more = "More ›";
+    if width >= 34 {
+        canvas.text(width - 6, 0, width, more, SUBDUED, false);
+        spots.push(Hotspot {
+            row: 0,
+            cols: width - 6..width,
+            intent: Intent::Classic,
+        });
+    }
+    for (offset, &(unit_index, position)) in
+        chronology.items.iter().skip(first).take(shown).enumerate()
+    {
+        let index = first + offset;
+        let top = TOP_ROWS + stride * offset;
+        if top >= height || split == 0 {
+            break;
+        }
+        let row = &chronology.rows[unit_index][position];
+        let unit = &board.units[unit_index];
+        let on = !missing && at == index && !app.sheets.composing && app.action_focus().is_none();
+        let rows = (if stride >= 5 { 5 } else { 3.min(stride) }).min(height - top);
+        let y = top + usize::from(rows > 1);
+        let ink = event_color(row);
+        let source = chronology.key(board, index);
+        for line in top..top + rows {
+            if on {
+                canvas.band(0, line, split, SHEET);
+            }
+            if source.source.is_some() {
+                spots.push(Hotspot {
+                    row: line,
+                    cols: 0..split,
+                    intent: Intent::Moment(Box::new(source.clone())),
+                });
+            }
+        }
+        let title = match row.mark {
+            Mark::Prompt => unit.title.as_deref().unwrap_or("Earlier prompt"),
+            Mark::Now if row.label.is_empty() => unit.outcome.word(),
+            _ => row.label.as_str(),
+        };
+        let narrow = split < 42;
+        let root = if narrow { 0 } else { 12 };
+        let label = if narrow { 2 } else { 19 };
+        if !narrow {
+            let time = row
+                .at
+                .or_else(|| (row.mark == Mark::Prompt).then_some(unit.started).flatten())
+                .and_then(|ms| i64::try_from(ms).ok())
+                .map(|ms| {
+                    crate::fork::clock(
+                        ms,
+                        app.transcript
+                            .zone
+                            .unwrap_or_else(|| crate::fork::local_offset(ms)),
+                    )
+                });
+            canvas.text(2, y, root, time.as_deref().unwrap_or("—"), LABEL, false);
+            if index > 0 && rows > 1 {
+                canvas.text(root, top, label, "│", BORDER, false);
+            }
+            if index + 1 < count && position + 1 < chronology.rows[unit_index].len() {
+                for line in y + 1..(top + stride).min(height) {
+                    canvas.text(root, line, label, "│", BORDER, false);
+                }
+            }
+            for (lane, opened) in row.open.iter().enumerate().skip(1) {
+                let col = root + 3 * lane;
+                if col >= label - 1 {
+                    break;
+                }
+                if opened.is_some() {
+                    for line in top..(top + stride).min(height) {
+                        canvas.text(col, line, label, "│", BORDER, false);
+                    }
+                }
+            }
+        }
+        let branch = row.lane > 0 && root + 3 * row.lane + 1 < label;
+        let node = if branch { root + 3 * row.lane } else { root };
+        if branch && rows > 1 && matches!(row.mark, Mark::Fork | Mark::Merge | Mark::Cap) {
+            let mark = if row.mark == Mark::Fork { '╮' } else { '╯' };
+            canvas.text(
+                root,
+                top,
+                label,
+                &format!("├{}{mark}", "─".repeat(node - root - 1)),
+                BORDER,
+                false,
+            );
+            if row.mark == Mark::Fork {
+                for line in y + 1..(top + stride).min(height) {
+                    canvas.text(node, line, label, "│", BORDER, false);
+                }
+            }
+        }
+        canvas.text(
+            node,
+            y,
+            label,
+            if row.mark == Mark::Cap { "✕" } else { "◆" },
+            ink,
+            true,
+        );
+        let status = row.status.as_deref().unwrap_or_else(|| unit.outcome.word());
+        let status = terminal::trim_cells(
+            &terminal::safe(status),
+            split.saturating_sub(label + 8).min(18),
+        );
+        let right = split.saturating_sub(if narrow { 1 } else { 2 });
+        let badge = right.saturating_sub(terminal::cell_width(&status));
+        canvas.text(badge, y, right, &status, ink, false);
+        let room = badge.saturating_sub(label + 2);
+        canvas.text(
+            label,
+            y,
+            badge,
+            &terminal::trim_cells(&terminal::safe(title), room),
+            if on { TEXT } else { SUBDUED },
+            on,
+        );
+        if rows >= 5 {
+            let detail = if let Some(child) = row.child.and_then(|i| unit.children.get(i)) {
+                Some(child.agent.clone())
+            } else if let Some(request) = row.gate.and_then(|i| board.gates.get(i)) {
+                Some(format!(
+                    "{} · {}",
+                    request.input.kind, request.input.session
+                ))
+            } else if let Some(ms) = row.took {
+                Some(crate::message::duration(ms))
+            } else if row.mark == Mark::Prompt {
+                Some(crate::sheet_view::plural(unit.tools, "tool"))
+            } else {
+                unit.agent.clone()
+            };
+            if let Some(text) = detail {
+                canvas.text(
+                    label,
+                    top + 3,
+                    right,
+                    &terminal::trim_cells(&terminal::safe(&text), right.saturating_sub(label)),
+                    LABEL,
+                    false,
+                );
+            }
+        }
+    }
+    if inspecting {
+        let comparison = chronology.rows[unit_at][step]
+            .message
+            .as_deref()
+            .and_then(|id| crate::answer::compare_saved(app, id));
+        inspector(
+            &mut canvas,
+            &mut spots,
+            board,
+            &chronology,
+            at,
+            (split, width, height),
+            comparison.as_ref(),
+        );
+    }
+    (canvas.frame(None).lines, spots)
 }
 
 pub(crate) struct Draw<'a> {
@@ -967,12 +1384,9 @@ fn inspector(
             }
         }
     }
-    if event.mark == Mark::Artifact
-        && y + 1 < height
-        && let Some(change) = unit
-            .changes
-            .iter()
-            .find(|change| change.path == event.label)
+    if y + 1 < height
+        && let Some(source) = event.event.and_then(|index| unit.events.get(index))
+        && let Some(change) = unit.event_change(source)
     {
         canvas.band(left, y, right - left, dialog::PANEL);
         let counts = format!("+{} −{}", change.additions, change.deletions);
@@ -1286,6 +1700,8 @@ fn draw_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::Key;
+    use serde_json::{Value, json};
 
     fn unit(number: usize, outcome: Outcome, span: Option<(u64, u64)>) -> Unit {
         Unit {
@@ -1371,6 +1787,9 @@ mod tests {
     fn event(kind: EventKind, start: u64, child: Option<usize>) -> Event {
         Event {
             message: "a1".into(),
+            part: 0,
+            call: None,
+            shell: None,
             kind,
             label: "step".into(),
             status: "completed".into(),
@@ -1454,6 +1873,165 @@ mod tests {
     }
 
     #[test]
+    fn inspector_and_enter_follow_the_selected_edit_to_its_prompt_change() {
+        for exact in [false, true] {
+            let mut app = edits();
+            app.transcript.messages.extend([
+                json!({"id":"u2","type":"user","text":"Another prompt"}),
+                json!({"id":"a3","type":"assistant","content":[{"type":"text","text":"Done"}]}),
+            ]);
+            app.changes = vec![
+                patch("a0", "src/page.ts", "stalePlacement"),
+                patch("a2", "test/page.ts", "otherPath"),
+                patch("a3", "src/page.ts", "otherPrompt"),
+            ];
+            for key in [
+                Key::Function(5, false),
+                Key::Home,
+                Key::Down,
+                Key::Down,
+                Key::Function(7, false),
+            ] {
+                assert_eq!(app.probe(key, (209, 58)), "none");
+            }
+            let before = rendered(&app, (209, 58));
+            assert!(before.contains("INSPECTOR   ·   [03]"), "{before}");
+            assert!(!before.contains("+1 −1"), "{before}");
+            app.changes.push(patch("a2", "src/page.ts", "byId.get(id)"));
+            if exact {
+                app.changes.push(patch("a1", "src/page.ts", "sourcePatch"));
+            }
+            let expected = if exact { "sourcePatch" } else { "byId.get(id)" };
+            for size in [(209, 58), (42, 32)] {
+                let inspector = rendered(&app, size);
+                assert!(
+                    inspector.contains("INSPECTOR   ·   [03]")
+                        && inspector.contains("+1 −1")
+                        && inspector.contains(expected),
+                    "{inspector}"
+                );
+                assert!(
+                    !inspector.contains("stalePlacement")
+                        && !inspector.contains("otherPath")
+                        && !inspector.contains("otherPrompt"),
+                    "{inspector}"
+                );
+            }
+            assert_eq!(app.probe(Key::Enter, (209, 58)), "none");
+            let detail = rendered(&app, (209, 58));
+            assert!(
+                detail.contains("Captured changes")
+                    && detail.contains("src/page.ts")
+                    && detail.contains(expected),
+                "{detail}"
+            );
+            assert_eq!(app.draft.text(), "keep me");
+            assert!(!app.has_local_submissions());
+        }
+    }
+
+    #[test]
+    fn inspector_never_attributes_a_sibling_patch_to_a_read_or_an_unfinished_edit() {
+        for (tool, status) in [
+            ("read", "completed"),
+            ("edit", "failed"),
+            ("edit", "running"),
+            ("edit", "cancelled"),
+        ] {
+            let mut app = edits();
+            app.transcript.messages[2]["content"][0]["name"] = json!(tool);
+            app.transcript.messages[2]["content"][0]["state"]["status"] = json!(status);
+            app.changes = vec![
+                patch("a1", "src/page.ts", "siblingPatch"),
+                patch("a2", "src/page.ts", "groupedPatch"),
+            ];
+            for key in [
+                Key::Function(5, false),
+                Key::Home,
+                Key::Down,
+                Key::Function(7, false),
+            ] {
+                assert_eq!(app.probe(key, (209, 58)), "none");
+            }
+            let inspector = rendered(&app, (209, 58));
+            assert!(
+                inspector.contains("INSPECTOR   ·   [02]") && inspector.contains("src/page.ts"),
+                "{inspector}"
+            );
+            assert!(
+                !inspector.contains("siblingPatch") && !inspector.contains("groupedPatch"),
+                "{inspector}"
+            );
+            assert_eq!(app.probe(Key::Enter, (209, 58)), "none");
+            let detail = rendered(&app, (209, 58));
+            assert!(
+                detail.contains("first attempt")
+                    && !detail.contains("siblingPatch")
+                    && !detail.contains("groupedPatch"),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn board_edits_keep_separate_selection_when_they_open_one_grouped_patch() {
+        let mut app = edits();
+        app.changes = vec![patch("a2", "src/page.ts", "byId.get(id)")];
+        let size = (209, 58);
+        for key in [Key::Function(4, false), Key::Home, Key::Down] {
+            assert_eq!(app.probe(key, size), "none");
+        }
+        let board = rendered(&app, size);
+        assert!(
+            board.contains("▌ 02  /  PATCH") && !board.contains("Captured change"),
+            "{board}"
+        );
+        assert_eq!(app.probe(Key::Enter, size), "none");
+        let detail = rendered(&app, size);
+        assert!(
+            detail.contains("Captured changes") && detail.contains("byId.get(id)"),
+            "{detail}"
+        );
+        assert_eq!(app.draft.text(), "keep me");
+        assert!(!app.has_local_submissions());
+    }
+
+    fn edits() -> App {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/sample/edits".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_edits".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.draft.insert("keep me");
+        app.transcript.info = json!({"id":"ses_edits","title":"Reverse sorting"});
+        app.transcript.messages = vec![
+            json!({"id":"u1","type":"user","text":"Keep selection"}),
+            json!({"id":"a0","type":"assistant","content":[]}),
+            json!({"id":"a1","type":"assistant","content":[
+                {"type":"tool","id":"first","name":"edit","time":{"ran":11,"completed":12},"state":{"status":"completed","input":{"filePath":"src/page.ts"},"content":[{"type":"text","text":"first attempt"}]}},
+                {"type":"tool","id":"second","name":"edit","time":{"ran":13,"completed":14},"state":{"status":"completed","input":{"filePath":"src/page.ts"},"content":[{"type":"text","text":"second attempt"}]}}
+            ]}),
+            json!({"id":"a2","type":"assistant","time":{"completed":15},"content":[{"type":"text","text":"Selection kept"}]}),
+        ];
+        app
+    }
+
+    fn patch(message: &str, path: &str, after: &str) -> Value {
+        json!({"placementMessageID":message,"path":path,"additions":1,"deletions":1,
+            "files":[{"path":path,"diff":format!("@@ -1 +1 @@\n-rows[index]\n+{after}")}]})
+    }
+
+    fn rendered(app: &App, size: (usize, usize)) -> String {
+        crate::testing::grid(&crate::view::frame(app, size))
+            .rows()
+            .join("\n")
+    }
+
+    #[test]
     fn narrow_inspector_shows_open_in_focus_cue_for_message_events() {
         let mut app = App::new(
             ycoding_client::Location {
@@ -1467,6 +2045,9 @@ mod tests {
         item.title = Some("Fix overflow".into());
         item.events = vec![Event {
             message: "msg_a1".into(),
+            part: 0,
+            call: None,
+            shell: None,
             kind: EventKind::Tool,
             label: "edit src/parse.rs".into(),
             status: "completed".into(),
@@ -1517,6 +2098,9 @@ mod tests {
         item.title = Some("Tune pool size".into());
         item.events = vec![Event {
             message: "msg_a1".into(),
+            part: 0,
+            call: None,
+            shell: None,
             kind: EventKind::Reply,
             label: "Interactive answer".into(),
             status: "completed".into(),

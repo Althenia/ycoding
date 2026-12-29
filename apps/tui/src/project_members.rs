@@ -1,19 +1,22 @@
 use crate::{
+    chrome::ACTIVE,
     composer::column,
     confirm::Confirm,
     dialog::{PANEL, style},
     project_form::{Edit, Form, Row, Style, truncate_left},
     projects::{
-        BORDER, Canvas, Choice, ERROR, INFO, Project, QUIET, SELECTED, SELECTED_TEXT, TEXT, Write,
-        age_label, middle, picker_rows, recent_directories, truncate, updated_label, wrap,
+        BORDER, Canvas, Choice, Confirmation, ERROR, INFO, Project, QUIET, SELECTED, SELECTED_TEXT,
+        TEXT, Target, Write, age_label, middle, picker_rows, recent_directories, truncate,
+        updated_label, wrap,
     },
     terminal::Key,
 };
+use std::cell::Cell;
 use unicode_width::UnicodeWidthStr;
 
 const ROLE_CELLS: usize = 17;
 const OPEN_CELLS: usize = 9;
-const ROSTER_FULL_WIDTH: usize = 73;
+const ROSTER_FULL_WIDTH: usize = 69;
 const TITLE_MIN_CELLS: usize = 16;
 const AGE_CELLS: usize = 8;
 const ROLE_WIDTH: usize = 6;
@@ -32,7 +35,7 @@ pub(crate) enum Outcome {
     Back,
     Open(String),
     Write(Write),
-    Confirm(Confirm, Write),
+    Confirm(Confirm, Confirmation),
 }
 
 pub(crate) struct Pane {
@@ -43,6 +46,7 @@ pub(crate) struct Pane {
     pub title: String,
     pub form: Form,
     pub failure: Option<String>,
+    page_size: Cell<usize>,
 }
 
 pub(crate) struct View<'a> {
@@ -85,6 +89,7 @@ impl Pane {
             title: String::new(),
             form: Form::default(),
             failure: None,
+            page_size: Cell::new(1),
         }
     }
 
@@ -220,10 +225,15 @@ impl Pane {
         match key {
             Key::Up if members => self.index = self.index.saturating_sub(1),
             Key::Down if members => self.index = (self.index + 1).min(count - 1),
+            Key::PageUp if members => self.index = self.index.saturating_sub(self.page_size.get()),
+            Key::PageDown if members => {
+                self.index = (self.index + self.page_size.get()).min(count - 1)
+            }
             Key::Home if members => self.index = 0,
             Key::End if members => self.index = count - 1,
             Key::Up => self.form.move_by(&rows, -1),
             Key::Down => self.form.move_by(&rows, 1),
+            Key::PageUp | Key::PageDown => self.form.page(&rows, *key == Key::PageUp),
             Key::Home => self.form.move_to(&rows, 0),
             Key::End => self.form.last(&rows),
             Key::Enter | Key::Char('o') if members => {
@@ -254,17 +264,20 @@ impl Pane {
                 let member = self.current(view.project);
                 let project = view.project;
                 return if *key == Key::Char('D') {
+                    let mut confirm = Confirm::new(
+                        format!("Delete {}?", crate::terminal::safe(&member.title)),
+                        "Delete",
+                        "This stops work and permanently deletes the Session, its descendants and their histories. Separate forks and project files stay. This cannot be undone.",
+                    );
+                    confirm.confirm = false;
                     Outcome::Confirm(
-                        Confirm::new(
-                            format!("Delete {}?", member.title),
-                            "Delete",
-                            "This deletes the Session and its history. It cannot be undone.",
-                        ),
-                        Write::DeleteSession {
-                            command: None,
+                        confirm,
+                        Confirmation::DeleteSession {
+                            project: project.id.clone(),
+                            revision: project.revision,
                             session: member.session.clone(),
-                            reopen: (Some(member.session.as_str()) == view.current)
-                                .then(|| project.master.session.clone()),
+                            title: member.title.clone(),
+                            directory: member.directory.clone(),
                         },
                     )
                 } else {
@@ -274,11 +287,11 @@ impl Pane {
                             "Remove",
                             "The Session keeps its history. Removal does not wake it.",
                         ),
-                        Write::Detach {
+                        Confirmation::Write(Write::Detach {
                             project: project.id.clone(),
                             session: member.session.clone(),
                             stop: false,
-                        },
+                        }),
                     )
                 };
             }
@@ -347,7 +360,11 @@ impl Pane {
             + if roled { ROLE_WIDTH + 2 } else { 0 }
             + if located { AGE_CELLS + 2 } else { 0 };
         let flex = width.saturating_sub(fixed + 2 + if located { 2 } else { 0 });
-        let title_cells = if located { flex * 55 / 100 } else { flex };
+        let title_cells = if located {
+            (flex * 55 / 100).max(23).min(flex)
+        } else {
+            flex
+        };
         let location_cells = flex - title_cells;
         let header = format!("MEMBERS {} + MASTER", view.project.members.len());
         let meter = view.project.meter_bar();
@@ -399,7 +416,7 @@ impl Pane {
             let used = spans.iter().map(|(_, text)| text.width()).sum::<usize>();
             spans.push((ink(TEXT), " ".repeat(width.saturating_sub(used))));
             crate::composer::Row {
-                mark: focused.then_some((SELECTED_TEXT, SELECTED)),
+                mark: focused.then_some((crate::chrome::ACTIVE, crate::chrome::SELECTED)),
                 spans,
                 hit: Some(crate::terminal::Hit::Toggle {
                     target: "project-member".into(),
@@ -421,11 +438,14 @@ impl Pane {
         tick: usize,
     ) -> Option<(u16, u16)> {
         let (x, y, w, h) = area;
+        if w < 3 || h < 2 {
+            return None;
+        }
         let (clock, loaded_at) = timing;
         let project = view.project;
         let left = x + 1;
         let right = x + w.saturating_sub(1);
-        let inner = w.saturating_sub(2).max(20);
+        let inner = w - 2;
         let bottom = y + h;
         let mut tail: Vec<(String, crate::style::Color)> = Vec::new();
         if view.busy {
@@ -438,7 +458,8 @@ impl Pane {
         }
         tail.push((updated_label(loaded_at, clock), QUIET));
         tail.push((middle(&self.hint(view), inner), QUIET));
-        let tail_top = bottom.saturating_sub(tail.len());
+        tail.truncate(h.saturating_sub(3));
+        let tail_top = bottom - tail.len();
         for (offset, (text, color)) in tail.iter().enumerate() {
             let text = if text.is_empty() { " " } else { text.as_str() };
             canvas.text(left, tail_top + offset, right, text, *color, false);
@@ -448,16 +469,11 @@ impl Pane {
             Mode::Add => "▸ ADD SESSION".into(),
             Mode::New => "▸ NEW SESSION".into(),
         };
-        canvas.text(left, y, right, &header, INFO, false);
+        let end = canvas.text(left, y, right, &header, ACTIVE, true);
         let meter = project.meter_bar();
-        canvas.text(
-            right.saturating_sub(meter.width()),
-            y,
-            right,
-            &meter,
-            QUIET,
-            false,
-        );
+        if end + meter.width() < right {
+            canvas.text(right - meter.width(), y, right, &meter, QUIET, false);
+        }
         if self.mode != Mode::Members {
             let rows = self.rows(view);
             let detail = if self.mode == Mode::Add {
@@ -470,7 +486,8 @@ impl Pane {
             let detail_lines = detail
                 .map(|choice| detail_lines(choice, inner.saturating_sub(4)))
                 .unwrap_or_default();
-            let rows_bottom = tail_top.saturating_sub(detail_lines.len());
+            let details = detail_lines.len().min(tail_top.saturating_sub(y + 3));
+            let rows_bottom = tail_top - details;
             let caret = self.form.render(
                 canvas,
                 (left, y + 1, inner, rows_bottom.saturating_sub(y + 1)),
@@ -481,7 +498,7 @@ impl Pane {
                     content: inner.saturating_sub(1),
                 },
             );
-            for (offset, (text, color)) in detail_lines.iter().enumerate() {
+            for (offset, (text, color)) in detail_lines.iter().take(details).enumerate() {
                 canvas.text(
                     left + 2,
                     rows_bottom + offset,
@@ -494,34 +511,54 @@ impl Pane {
             return caret;
         }
         let can_remove = self.can_remove(project);
-        let mut footer: Vec<Vec<(String, crate::style::Color)>> = vec![
-            vec![("[a] Add".into(), INFO), ("[n] New session".into(), INFO)],
-            vec![
-                (
-                    format!("{} Remove", if can_remove { "[x]" } else { "(x)" }),
-                    if can_remove { INFO } else { QUIET },
-                ),
-                (
-                    format!("{} Delete", if can_remove { "[D]" } else { "(D)" }),
-                    if can_remove { INFO } else { QUIET },
-                ),
-            ],
-        ];
-        if !can_remove {
-            footer.push(vec![("master: change it in Settings".into(), QUIET)]);
-        }
-        let footer_top = tail_top.saturating_sub(footer.len() + 1);
-        canvas.text(left, footer_top, right, &"─".repeat(inner), BORDER, false);
-        for (offset, spans) in footer.iter().enumerate() {
-            let mut at = left;
-            for (index, (text, color)) in spans.iter().enumerate() {
-                if index > 0 {
-                    at += 2;
+        let spare = tail_top.saturating_sub(y + 3);
+        let footer = if spare >= 3 {
+            3 + usize::from(!can_remove && spare >= 4)
+        } else {
+            0
+        };
+        let footer_top = tail_top - footer;
+        if footer > 0 {
+            canvas.text(left, footer_top, right, &"─".repeat(inner), BORDER, false);
+            let actions = |canvas: &mut Canvas, at, row, label: &str, key| {
+                if view.busy || matches!(key, 'x' | 'D') && !can_remove {
+                    canvas.text(at, row, right, &format!("({key}) {label}"), QUIET, false)
+                } else {
+                    canvas.button(
+                        at,
+                        row,
+                        right,
+                        &format!("[{key}] {label}"),
+                        Target::Key(Key::Char(key)),
+                    )
                 }
-                at = canvas.text(at, footer_top + 1 + offset, right, text, *color, false);
+            };
+            let at = actions(canvas, left, footer_top + 1, "Add", 'a');
+            actions(canvas, at + 2, footer_top + 1, "New session", 'n');
+            let at = actions(canvas, left, footer_top + 2, "Remove", 'x');
+            actions(canvas, at + 2, footer_top + 2, "Delete", 'D');
+            if footer == 4 {
+                canvas.text(
+                    left,
+                    footer_top + 3,
+                    right,
+                    "master: change it in Settings",
+                    QUIET,
+                    false,
+                );
             }
         }
         let members = Self::members(project);
+        let selected = self.index.min(members.len() - 1);
+        let height =
+            |member: &&crate::projects::Member| 1 + usize::from(member.driven_by.is_some());
+        let total = members.iter().map(height).sum::<usize>();
+        let viewport = footer_top.saturating_sub(y + 1);
+        let focused = members[..selected].iter().map(height).sum::<usize>();
+        let first = focused
+            .saturating_sub((viewport / 2).min(viewport.saturating_sub(height(&members[selected]))))
+            .min(total.saturating_sub(viewport));
+        let inner = canvas.viewport((left, y + 1, inner, viewport), total, first, true);
         let path = |value: &str| {
             if value.starts_with(&format!("{home}/")) {
                 format!("~{}", &value[home.len()..])
@@ -561,31 +598,41 @@ impl Pane {
             title_need.min((spare * 55 / 100).max(20))
         };
         let path_cells = spare.saturating_sub(title_cells).max(14);
-        let mut row = y + 1;
+        let mut line = 0;
+        let mut visible = 0;
         for (position, (member, age)) in members.iter().zip(&ages).enumerate() {
-            if row >= footer_top {
+            let start = line;
+            line += height(member);
+            if start < first {
+                continue;
+            }
+            if start >= first + viewport {
                 break;
             }
-            let selected = position == self.index.min(members.len() - 1);
+            let row = y + 1 + start - first;
+            visible += 1;
+            let selected = position == selected;
             let fg = |color| if selected { SELECTED_TEXT } else { color };
             if selected {
                 canvas.band(left, row, inner, SELECTED);
+                canvas.text(left, row, left + inner, "▸", ACTIVE, false);
             }
             let limit = left + inner;
+            canvas.hit(row, left..limit, Target::Member(member.session.clone()));
             let title = truncate(&member.title, title_cells.saturating_sub(lead(member) + 2));
             let current = if Some(member.session.as_str()) == view.current {
                 "● "
             } else {
                 ""
             };
-            let text = format!("{}{current}{title}", if selected { "▸ " } else { "  " });
+            let text = format!("{current}{title}");
             canvas.text(
-                left,
+                left + 2,
                 row,
                 (left + title_cells).min(limit),
                 &text,
                 fg(TEXT),
-                false,
+                selected,
             );
             let mut at = left + title_cells;
             let role = if member.session == project.master.session {
@@ -626,8 +673,14 @@ impl Pane {
                     fg(QUIET),
                     false,
                 );
+            } else {
+                let end = limit.saturating_sub(if selected { OPEN_CELLS } else { 0 });
+                let start = end.saturating_sub(age.width());
+                if start > at {
+                    canvas.text(start, row, end, age, fg(QUIET), false);
+                }
             }
-            if selected {
+            if selected && inner >= OPEN_CELLS + 2 {
                 canvas.text(
                     limit.saturating_sub(8),
                     row,
@@ -636,11 +689,16 @@ impl Pane {
                     SELECTED_TEXT,
                     false,
                 );
+                canvas.hit(row, limit - 8..limit, Target::Open(member.session.clone()));
             }
-            row += 1;
+            let row = row + 1;
             if let Some(driver) = &member.driven_by
                 && row < footer_top
             {
+                if selected {
+                    canvas.band(left, row, inner, SELECTED);
+                }
+                canvas.hit(row, left..limit, Target::Member(member.session.clone()));
                 canvas.text(
                     left,
                     row,
@@ -649,9 +707,9 @@ impl Pane {
                     QUIET,
                     false,
                 );
-                row += 1;
             }
         }
+        self.page_size.set(visible.max(1));
         None
     }
 }
@@ -669,7 +727,7 @@ fn path_tail(path: &str, cells: usize) -> String {
 fn detail_lines(choice: &Choice, width: usize) -> Vec<(String, crate::style::Color)> {
     let mut lines = wrap(&choice.title, width)
         .into_iter()
-        .map(|line| (line, crate::projects::PLAIN))
+        .map(|line| (line, TEXT))
         .collect::<Vec<_>>();
     lines.extend(
         wrap(&choice.directory, width)

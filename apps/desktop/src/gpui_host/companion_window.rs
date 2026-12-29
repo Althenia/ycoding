@@ -57,7 +57,7 @@ pub(super) fn brief(state: &State, now: u64) -> Option<Brief> {
                         _ => None,
                     }))
                     .filter(|text| !text.trim().is_empty())
-                    .map(move |text| (text, message.created))
+                    .map(move |text| (message.display_text(text), message.created))
             })
             .next_back()
     });

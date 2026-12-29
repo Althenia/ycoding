@@ -85,7 +85,6 @@ pub(crate) enum Ink {
     Subdued,
     Warning,
     Composer,
-    Selected,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -659,7 +658,7 @@ pub(crate) fn visit_cells(
         true
     };
     if line.spans.is_empty() {
-        if matches!(line.ink, Ink::Primary | Ink::Chrome | Ink::Selected) {
+        if matches!(line.ink, Ink::Primary | Ink::Chrome) {
             base.attributes.set(Attribute::Bold);
         }
         put(base, &line.text);
@@ -1717,7 +1716,6 @@ fn colors(ink: Ink) -> (crate::style::Color, crate::style::Color) {
         Ink::Subdued => (chrome::SUBDUED, chrome::BACKGROUND),
         Ink::Warning => (chrome::WARNING, chrome::BACKGROUND),
         Ink::Composer => (chrome::TEXT, dialog::PANEL),
-        Ink::Selected => (dialog::FOCUSED_TEXT, dialog::FOCUSED),
     }
 }
 

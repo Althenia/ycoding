@@ -10,32 +10,48 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
-pub(crate) const CHROME: Color = rgb(24, 27, 35);
-pub(crate) const BACKGROUND: Color = rgb(16, 19, 27);
-pub(crate) const TEXT: Color = rgb(224, 226, 237);
-pub(crate) const BACKGROUND_TEXT: Color = TEXT;
-pub(crate) const SUBDUED: Color = rgb(194, 198, 214);
-pub(crate) const LABEL: Color = rgb(140, 144, 159);
-pub(crate) const BAND: Color = rgb(11, 14, 21);
-pub(crate) const RAISED: Color = rgb(39, 42, 50);
-pub(crate) const BORDER: Color = rgb(66, 71, 84);
-pub(crate) const SHADOW: Color = rgb(8, 12, 20);
-pub(crate) const SEPARATOR: Color = rgb(116, 122, 141);
-pub(crate) const SUCCESS: Color = rgb(98, 220, 173);
-pub(crate) const WARNING: Color = rgb(246, 195, 107);
+pub(crate) const BACKGROUND: Color = rgb(13, 14, 19);
+pub(crate) const CHROME: Color = rgb(18, 19, 25);
+pub(crate) const SHEET: Color = rgb(24, 25, 34);
+pub(crate) const SELECTED: Color = rgb(42, 43, 56);
+pub(crate) const BORDER: Color = rgb(42, 43, 54);
+pub(crate) const TEXT: Color = rgb(242, 242, 250);
+pub(crate) const SUBDUED: Color = rgb(180, 182, 199);
+pub(crate) const LABEL: Color = rgb(152, 153, 172);
+pub(crate) const ACTIVE: Color = Color::Accent;
+pub(crate) const INFO: Color = rgb(156, 197, 232);
+pub(crate) const SUCCESS: Color = rgb(115, 227, 189);
+pub(crate) const TOOL: Color = rgb(138, 218, 208);
 pub(crate) const ERROR: Color = rgb(255, 180, 161);
-pub(crate) const ACTIVE: Color = rgb(77, 142, 255);
-pub(crate) const INFO: Color = rgb(173, 198, 255);
+pub(crate) const WARNING: Color = rgb(246, 195, 107);
+pub(crate) const BAD: Color = rgb(56, 30, 27);
+pub(crate) const GOOD: Color = rgb(23, 48, 42);
+pub(crate) const BAND: Color = rgb(18, 19, 28);
+pub(crate) const NOTE: Color = rgb(205, 181, 244);
+pub(crate) const RAISED: Color = rgb(34, 35, 46);
+pub(crate) const TRACE: Color = rgb(103, 215, 164);
+pub(crate) const FUNCTION: Color = rgb(173, 198, 255);
+pub(crate) const CODE: Color = rgb(224, 226, 237);
+pub(crate) const BAR: Color = rgb(141, 187, 227);
+pub(crate) const SHADOW: Color = rgb(61, 97, 133);
+pub(crate) const NOTE_LINE: Color = rgb(97, 78, 137);
+pub(crate) const NOTE_TONE: Color = rgb(42, 33, 64);
+pub(crate) const TOOL_LINE: Color = rgb(47, 107, 101);
+pub(crate) const INFO_TONE: Color = rgb(26, 43, 63);
+pub(crate) const TOOL_TONE: Color = rgb(21, 48, 47);
+pub(crate) const WARNING_TONE: Color = rgb(56, 43, 20);
+pub(crate) const FOCUS_EDGE: Color = rgb(63, 140, 117);
+pub(crate) const SUN: Color = Color::Sun;
+pub(crate) const RIDGE: Color = rgb(132, 118, 184);
+pub(crate) const PEAK: Color = rgb(71, 69, 114);
+pub(crate) const SKY: Color = rgb(36, 39, 70);
+pub(crate) const ON_ACCENT: Color = Color::OnAccent;
+pub(crate) const BACKGROUND_TEXT: Color = TEXT;
+pub(crate) const SEPARATOR: Color = LABEL;
 pub(crate) const FAST: Color = rgb(128, 188, 255);
 pub(crate) const ULTRAFAST: Color = rgb(184, 153, 245);
-pub(crate) const DESTRUCTIVE_TEXT: Color = rgb(93, 24, 5);
-const AGENT_COLORS: [Color; 5] = [
-    rgb(92, 156, 245),
-    rgb(157, 124, 216),
-    rgb(127, 216, 143),
-    rgb(245, 167, 66),
-    rgb(224, 108, 117),
-];
+pub(crate) const DESTRUCTIVE_TEXT: Color = ON_ACCENT;
+const AGENT_COLORS: [Color; 5] = [NOTE, INFO, TOOL, WARNING, ACTIVE];
 
 pub(crate) struct Identity<'a> {
     pub agent: Option<(String, Color)>,
@@ -52,24 +68,22 @@ pub(crate) struct Status {
 }
 
 pub(crate) fn agent_color(agents: &[Value], id: &str) -> Color {
-    let visible = agents
+    let Some((index, agent)) = agents
         .iter()
         .filter(|agent| agent["hidden"] != true && agent["mode"] != "subagent")
-        .collect::<Vec<_>>();
-    let Some(index) = visible
-        .iter()
-        .position(|agent| field(agent, "id") == Some(id))
+        .enumerate()
+        .find(|(_, agent)| field(agent, "id") == Some(id))
     else {
         return AGENT_COLORS[0];
     };
-    match field(visible[index], "color") {
-        Some(hex) if hex.starts_with('#') && hex.len() == 7 => {
+    match field(agent, "color") {
+        Some(hex) if hex.starts_with('#') && hex.len() == 7 && hex.is_ascii() => {
             let part = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap_or(0);
             rgb(part(1), part(3), part(5))
         }
         Some("primary") => INFO,
-        Some("secondary") => AGENT_COLORS[0],
-        Some("accent") => SUCCESS,
+        Some("secondary") => rgb(92, 156, 245),
+        Some("accent") => ACTIVE,
         Some("success") => SUCCESS,
         Some("warning") => WARNING,
         Some("error") => ERROR,
@@ -421,6 +435,46 @@ mod tests {
             })
             .find(|(_, text)| text.contains(needle))
             .unwrap_or_else(|| panic!("no row shows {needle}"))
+    }
+
+    #[test]
+    fn the_answer_footer_rotates_visible_agent_roles_without_overriding_a_color() {
+        use super::{ACTIVE, ERROR, INFO, NOTE, SUCCESS, TOOL, WARNING, rgb};
+        let mut agents = vec![
+            json!({"id":"hidden","hidden":true}),
+            json!({"id":"worker","mode":"subagent"}),
+        ];
+        for (color, expected) in [
+            (None, NOTE),
+            (None, INFO),
+            (None, TOOL),
+            (None, WARNING),
+            (None, ACTIVE),
+            (None, NOTE),
+            (Some("#9ad0F3"), rgb(154, 208, 243)),
+            (Some("primary"), INFO),
+            (Some("secondary"), rgb(92, 156, 245)),
+            (Some("accent"), ACTIVE),
+            (Some("success"), SUCCESS),
+            (Some("warning"), WARNING),
+            (Some("error"), ERROR),
+            (Some("info"), INFO),
+        ] {
+            let mut app = crate::browse::sample();
+            app.agents = agents.clone();
+            app.agents
+                .push(json!({"id":"build","mode":"primary","color":color}));
+            let grid = crate::testing::grid(&view::frame(&app, (110, 50)));
+            let (row, line) = chip_row(&grid, "Build · test/Test Model · 2s");
+            let col = line.find("Build").unwrap();
+            assert_eq!(
+                grid.row(row)[col].fg,
+                crate::testing::rgb(expected),
+                "{color:?} at {}",
+                agents.len() - 2
+            );
+            agents.push(json!({"id":format!("agent{}",agents.len()),"mode":"primary"}));
+        }
     }
 
     fn bolt(grid: &crate::testing::Grid, row: usize) -> crate::testing::GridCell {
@@ -786,8 +840,10 @@ mod tests {
         assert!(failure.is_none(), "{}", failure.unwrap_or_default());
         app.rail.toggle_section(crate::rail::Section::Mcp);
         let tall = view::session_frame(&app, (140, 40), "local", None, 0);
-        assert!(frame.lines[2].text.contains("CHANGES"));
-        assert!(frame.lines[4].text.trim_end().ends_with('▀'));
+        assert!(!frame.lines[2].text.contains("CHANGES"));
+        assert!(frame.lines[4].text.contains("CHANGES"));
+        assert!(!frame.lines[4].text.trim_end().ends_with('▀'));
+        assert!(frame.lines[6].text.trim_end().ends_with('▀'));
         assert!(!tall.lines[3].text.trim_end().ends_with('▀'));
         assert!(tall.lines[6].text.trim_end().ends_with('▀'));
         let full = view::session_frame(&app, (140, 60), "local", None, 0);
@@ -847,22 +903,12 @@ mod tests {
             app.draft.insert(text);
             app.rail.open = size.0 >= 120;
             let mut frame = view::session_frame(&app, size, "local", None, 0);
-            let main = match crate::rail::placement(&app, size.0) {
-                Some(crate::rail::Placement::Docked) => {
-                    size.0 - crate::rail::columns(crate::rail::Placement::Docked, size.0)
-                }
-                _ => size.0,
-            };
-            let rule = size.1 - 8 - ((size.1 / 16).clamp(1, 4) - 1);
-            view::overlay_slash(
-                &mut frame.lines,
-                &app,
-                size.0,
-                1..main - 1,
-                rule,
-                &entries,
-                selected,
-            );
+            let track = view::track(&app, size);
+            let area = view::composer_area(&app, size).expect("visible draft editor");
+            let editor =
+                crate::atelier::ComposerBox::new(track.start, area.top - 1, track.len(), 5);
+            app.slash = Some(selected);
+            editor.completions(&app, &mut frame, &entries);
             let actual = encode(&frame, (0, 0, size.0, size.1));
             failures.extend(compare(name, &fixture(&format!("{name}.panel")), &actual));
         }
