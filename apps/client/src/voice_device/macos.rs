@@ -70,11 +70,21 @@ impl Audio {
             return Ok(Self(handle));
         }
         let message = match issue {
-            1 => "No usable microphone input. Select a working input in macOS Sound settings, then start voice again.",
-            2 => "The selected speaker is unavailable. Reconnect it or select an available output in Voice & audio.",
-            3 => "Cannot convert the microphone format. Try the built-in mic or select 48 kHz in Audio MIDI Setup.",
-            4 => "Cannot start microphone capture. Check the input in macOS Sound settings and restart voice.",
-            _ => "macOS could not start duplex audio. Try the built-in microphone and speakers in Sound settings, then restart voice.",
+            1 => {
+                "No usable microphone input. Select a working input in macOS Sound settings, then start voice again."
+            }
+            2 => {
+                "The selected speaker is unavailable. Reconnect it or select an available output in Voice & audio."
+            }
+            3 => {
+                "Cannot convert the microphone format. Try the built-in mic or select 48 kHz in Audio MIDI Setup."
+            }
+            4 => {
+                "Cannot start microphone capture. Check the input in macOS Sound settings and restart voice."
+            }
+            _ => {
+                "macOS could not start duplex audio. Try the built-in microphone and speakers in Sound settings, then restart voice."
+            }
         };
         Err(message.into())
     }
