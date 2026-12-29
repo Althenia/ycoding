@@ -369,7 +369,7 @@ jobs:
           cargo test --locked --manifest-path Cargo.toml -p native-executor --test native_app_server
           cargo test --locked --manifest-path Cargo.toml -p ycoding-moq --test carrier
           cargo test --locked --manifest-path Cargo.toml -p ycoding-crash -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- voice_device::tests:: endpoint::tests:: tests::retirement_ tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- voice_device::tests:: voice_device::live_tests::live_end_voice_closes_audio_without_touching_the_task voice_device::live_tests::live_sherpa_model_discovery_names_the_missing_file endpoint::tests:: tests::retirement_ tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
 
       - name: Save Rust dependencies
         if: ${{ !cancelled() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success' }}
