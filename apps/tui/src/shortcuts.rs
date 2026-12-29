@@ -20,7 +20,6 @@ const FIRST: [&str; 10] = [
 ];
 
 #[derive(Debug)]
-#[cfg_attr(not(target_os = "macos"), derive(Default))]
 pub(crate) struct State {
     filter: String,
     selected: usize,
@@ -30,7 +29,6 @@ pub(crate) struct State {
     pub(crate) macos: bool,
 }
 
-#[cfg(target_os = "macos")]
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -39,7 +37,7 @@ impl Default for State {
             recording: None,
             confirm_reset_all: false,
             notice: None,
-            macos: true,
+            macos: cfg!(target_os = "macos"),
         }
     }
 }

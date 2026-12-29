@@ -241,7 +241,7 @@ fn command_environment(name: &str, args: &[&str], database: &Path, ready: &str) 
                 &mut slave_fd,
                 ptr::null_mut(),
                 ptr::null_mut(),
-                ptr::from_mut(&mut window),
+                &mut window,
             )
         },
         0,
