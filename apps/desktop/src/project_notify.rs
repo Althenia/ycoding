@@ -65,6 +65,7 @@ pub struct Store {
     notice: Option<&'static str>,
 }
 
+#[cfg(target_os = "macos")]
 impl gpui::Global for Store {}
 
 impl Store {
