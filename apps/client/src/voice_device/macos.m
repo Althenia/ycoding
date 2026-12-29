@@ -20,6 +20,8 @@ typedef struct {
 @implementation YCVoiceCursor
 @end
 
+enum { OpenInput = 1, OpenOutput, OpenConversion, OpenTap, OpenEngine };
+
 @interface YCVoiceAudio : NSObject {
 @public
     AVAudioEngine *engine;
@@ -27,6 +29,8 @@ typedef struct {
     AVAudioFormat *renderFormat;
     YCVoiceCursor *cursor;
     id observer;
+    int openIssue;
+    AudioObjectID requestedOutput;
     BOOL tapped;
     uint64_t scheduled;
     _Atomic(uint64_t) gate;
@@ -187,11 +191,13 @@ void yc_voice_prefer_output(const char *uid) {
     }
 }
 
-static AudioObjectID preferred_output_device(void) {
-    NSString *uid = nil;
+static NSString *selected_uid(void) {
     @synchronized([YCVoiceAudio class]) {
-        uid = preferred_output_uid;
+        return preferred_output_uid;
     }
+}
+
+static AudioObjectID output_for_uid(NSString *uid) {
     if (!uid) return kAudioObjectUnknown;
     AudioObjectPropertyAddress address = {kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, 0};
     CFStringRef key = (__bridge CFStringRef)uid;
@@ -219,6 +225,12 @@ static BOOL offers_output(AudioObjectID device) {
     return AudioObjectGetPropertyData(device, &address, 0, NULL, &length, &hidden) != noErr || hidden == 0;
 }
 
+static BOOL resolve_output(AudioObjectID *device) {
+    NSString *uid = selected_uid();
+    *device = output_for_uid(uid);
+    return !uid || (*device != kAudioObjectUnknown && offers_output(*device));
+}
+
 bool yc_voice_outputs(char *buffer, uint32_t size) {
     @autoreleasepool {
         AudioObjectPropertyAddress address = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, 0};
@@ -242,23 +254,30 @@ bool yc_voice_outputs(char *buffer, uint32_t size) {
 
 bool yc_voice_preferred_output(char *buffer, uint32_t size) {
     @autoreleasepool {
-        AudioObjectID device = preferred_output_device();
+        AudioObjectID device = output_for_uid(selected_uid());
         if (device == kAudioObjectUnknown) return false;
         NSString *uid = device_string(device, kAudioDevicePropertyDeviceUID);
         return uid && [uid getCString:buffer maxLength:size encoding:NSUTF8StringEncoding];
     }
 }
 
-static void use_preferred_output(AVAudioEngine *engine) {
-    AudioObjectID device = preferred_output_device();
-    if (device == kAudioObjectUnknown) return;
+static BOOL output_matches(AVAudioEngine *engine, AudioObjectID requested) {
+    if (requested == kAudioObjectUnknown) return YES;
     AudioUnit unit = engine.outputNode.audioUnit;
-    if (unit) AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, sizeof device);
+    AudioObjectID current = kAudioObjectUnknown;
+    UInt32 length = sizeof current;
+    return unit && AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+        kAudioUnitScope_Global, 0, &current, &length) == noErr && current == requested;
 }
 
-static void prefer_io_frames(AVAudioIONode *node, UInt32 frames) {
-    AudioUnit unit = node.audioUnit;
-    if (unit) AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &frames, sizeof frames);
+static BOOL route_output(AVAudioEngine *engine, AudioObjectID requested) {
+    if (!output_matches(engine, requested)) {
+        AudioUnit unit = engine.outputNode.audioUnit;
+        if (!unit || AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global, 0, &requested, sizeof requested) != noErr) return NO;
+    }
+    AVAudioFormat *format = [engine.outputNode outputFormatForBus:0];
+    return format.sampleRate > 0 && format.channelCount > 0;
 }
 
 typedef BOOL (^YCVoiceEngineAttempt)(YCVoiceAudio *audio, double rate, AVAudioFrameCount ioFrames, BOOL voiceProcessing);
@@ -269,33 +288,43 @@ static BOOL configure_engine(YCVoiceAudio *audio, double rate, AVAudioFrameCount
     AVAudioPlayerNode *player = nil;
     BOOL tapped = NO;
     @try {
+        audio->openIssue = OpenInput;
         engine = [AVAudioEngine new];
         input = engine.inputNode;
         if (voiceProcessing && ![input setVoiceProcessingEnabled:YES error:nil]) {
             [engine stop];
             return NO;
         }
+        audio->openIssue = OpenOutput;
+        if (!route_output(engine, audio->requestedOutput)) {
+            [engine stop];
+            return NO;
+        }
+        player = [AVAudioPlayerNode new];
+        AVAudioFormat *renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
+        [engine attachNode:player];
+        [engine connect:player to:engine.mainMixerNode format:renderFormat];
+        audio->openIssue = OpenInput;
         AVAudioFormat *device = [input outputFormatForBus:0];
         if (device.sampleRate <= 0 || device.channelCount == 0) {
             [engine stop];
             return NO;
         }
+        audio->openIssue = OpenConversion;
         AVAudioNodeTapBlock tap = make_capture_tap(audio, device);
         if (!tap) {
             [engine stop];
             return NO;
         }
 
-        use_preferred_output(engine);
-        player = [AVAudioPlayerNode new];
-        AVAudioFormat *renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
-        [engine attachNode:player];
-        [engine connect:player to:engine.mainMixerNode format:renderFormat];
-        prefer_io_frames(input, ioFrames);
-        prefer_io_frames(engine.outputNode, ioFrames);
-        [input installTapOnBus:0 bufferSize:ioFrames format:device block:tap];
+        audio->openIssue = OpenTap;
+        [input installTapOnBus:0 bufferSize:ioFrames format:nil block:tap];
         tapped = YES;
-        if (![engine startAndReturnError:nil]) {
+        audio->openIssue = OpenEngine;
+        [engine prepare];
+        BOOL started = [engine startAndReturnError:nil];
+        if (started) audio->openIssue = OpenOutput;
+        if (!started || !output_matches(engine, audio->requestedOutput)) {
             [input removeTapOnBus:0];
             [player stop];
             [engine stop];
@@ -323,16 +352,21 @@ static BOOL open_engine_with_fallback(
     return attempt(audio, rate, ioFrames, YES) || attempt(audio, rate, ioFrames, NO);
 }
 
-static void *open_audio(double rate, uint32_t slots, BOOL keepOldest, AVAudioFrameCount ioFrames) {
+static void *open_audio(double rate, uint32_t slots, BOOL keepOldest, AVAudioFrameCount ioFrames, int *issue) {
     @autoreleasepool {
         YCVoiceAudio *audio = [YCVoiceAudio new];
         audio->cursor = [YCVoiceCursor new];
         audio->rate = rate;
         audio->slots = slots;
         audio->keepOldest = keepOldest;
+        if (!resolve_output(&audio->requestedOutput)) {
+            *issue = OpenOutput;
+            return NULL;
+        }
         if (!open_engine_with_fallback(audio, rate, ioFrames, ^BOOL(YCVoiceAudio *target, double targetRate, AVAudioFrameCount targetFrames, BOOL voiceProcessing) {
             return configure_engine(target, targetRate, targetFrames, voiceProcessing);
         })) {
+            *issue = audio->openIssue;
             [audio close];
             return NULL;
         }
@@ -351,12 +385,15 @@ void *yc_voice_open_output(void) {
         audio->cursor = [YCVoiceCursor new];
         @try {
             audio->engine = [AVAudioEngine new];
-            use_preferred_output(audio->engine);
+            if (!resolve_output(&audio->requestedOutput) || !route_output(audio->engine, audio->requestedOutput)) {
+                [audio close];
+                return NULL;
+            }
             audio->player = [AVAudioPlayerNode new];
             audio->renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:24000 channels:1];
             [audio->engine attachNode:audio->player];
             [audio->engine connect:audio->player to:audio->engine.mainMixerNode format:audio->renderFormat];
-            if (![audio->engine startAndReturnError:nil]) {
+            if (![audio->engine startAndReturnError:nil] || !output_matches(audio->engine, audio->requestedOutput)) {
                 [audio close];
                 return NULL;
             }
@@ -373,12 +410,12 @@ void *yc_voice_open_output(void) {
     }
 }
 
-void *yc_voice_open(void) {
-    return open_audio(24000, CaptureSlots, NO, 512);
+void *yc_voice_open(int *issue) {
+    return open_audio(24000, CaptureSlots, NO, 512, issue);
 }
 
-void *yc_voice_open_live(void) {
-    return open_audio(48000, LiveSlots, YES, 480);
+void *yc_voice_open_live(int *issue) {
+    return open_audio(48000, LiveSlots, YES, 480, issue);
 }
 
 bool yc_voice_running(void *handle) {
@@ -462,7 +499,8 @@ bool yc_voice_output_name(char *buffer, uint32_t size) {
     AudioObjectID device = kAudioObjectUnknown;
     UInt32 length = sizeof device;
     if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &length, &device) != noErr || device == kAudioObjectUnknown) return false;
-    AudioObjectID preferred = preferred_output_device();
+    AudioObjectID preferred;
+    if (!resolve_output(&preferred)) return false;
     if (preferred != kAudioObjectUnknown) device = preferred;
     address.mSelector = kAudioObjectPropertyName;
     CFStringRef name = NULL;

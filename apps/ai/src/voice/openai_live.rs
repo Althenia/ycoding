@@ -11,6 +11,7 @@ use super::{
 const MAX_DELEGATIONS: usize = 16_384;
 const MAX_PENDING_DELEGATIONS: usize = 128;
 const MAX_TRANSCRIPT_BYTES: usize = 4096;
+const UTTERANCE_GAP_MS: u64 = 2_000;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -18,6 +19,8 @@ pub(super) struct State {
     muted: bool,
     speaking: bool,
     input_transcript: String,
+    input_end_ms: Option<u64>,
+    invalid_input: bool,
     output: Option<Output>,
     next_output: u64,
     pcm: OutputPcm,
@@ -68,6 +71,44 @@ impl State {
         self.pcm.push(&output.id, &pcm, actions)
     }
 
+    fn reset_input(&mut self) {
+        self.speaking = false;
+        self.input_transcript.clear();
+        self.input_end_ms = None;
+        self.invalid_input = false;
+    }
+
+    fn fragment(&mut self, message: &Value, delta: &str, actions: &mut Actions) {
+        if delta.is_empty() || self.muted {
+            return;
+        }
+        let start = message["start_ms"].as_u64();
+        let end = message["end_ms"].as_u64();
+        if let (Some(previous), Some(start)) = (self.input_end_ms, start)
+            && start.saturating_sub(previous) > UTTERANCE_GAP_MS
+        {
+            self.reset_input();
+        }
+        if !self.speaking {
+            self.speaking = true;
+            actions.emit(VoiceEvent::SpeechStarted);
+        }
+        let separate = !self.input_transcript.is_empty()
+            && !self.input_transcript.ends_with(char::is_whitespace)
+            && !delta.starts_with(char::is_whitespace);
+        self.invalid_input |= delta.contains('\0')
+            || self.input_transcript.len() + delta.len() + usize::from(separate) > MAX_TRANSCRIPT_BYTES
+            || matches!((start, end), (Some(a), Some(b)) if b < a)
+            || matches!((self.input_end_ms, end), (Some(a), Some(b)) if b < a);
+        self.input_end_ms = end;
+        if !self.invalid_input {
+            if separate {
+                self.input_transcript.push(' ');
+            }
+            self.input_transcript.push_str(delta);
+        }
+    }
+
     fn delegation(&mut self, message: &Value, actions: &mut Actions) -> Result<(), VoiceError> {
         let delegation = message
             .get("delegation")
@@ -87,19 +128,33 @@ impl State {
         {
             return Err(VoiceError::Protocol);
         }
-        if self.speaking {
-            self.speaking = false;
-            actions.emit(VoiceEvent::SpeechEnded);
+        let late = matches!(
+            (message["offset_ms"].as_u64(), self.input_end_ms),
+            (Some(offset), Some(end)) if offset < end
+        );
+        let proposal = if late || self.invalid_input || self.muted {
+            None
+        } else {
+            delegated_request(self.input_transcript.trim())
+        };
+        if !late {
+            if self.speaking {
+                actions.emit(VoiceEvent::SpeechEnded);
+            }
+            self.reset_input();
         }
-        let prompt = std::mem::take(&mut self.input_transcript);
-        let prompt = prompt.trim().to_owned();
-        if prompt.is_empty() {
+        let Some(proposal) = proposal else {
+            actions.send(json!({
+                "type": "session.commentary.append",
+                "delegation_id": id,
+                "content": "No work was submitted. Please repeat the complete request briefly."
+            }));
             return Ok(());
-        }
+        };
         self.pending_delegations.insert(id.into());
         actions.emit(VoiceEvent::ToolCall(VoiceToolCall {
             call_id: id.into(),
-            proposal: VoiceToolProposal::Submit { prompt },
+            proposal,
         }));
         Ok(())
     }
@@ -138,6 +193,31 @@ impl State {
         }));
         Ok(())
     }
+}
+
+fn delegated_request(text: &str) -> Option<VoiceToolProposal> {
+    if text.is_empty() {
+        return None;
+    }
+    for prefix in ["steer current turn", "ปรับงานนี้"] {
+        if let Some((head, tail)) = text.split_at_checked(prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            let prompt = tail.trim_start_matches(|c: char| c.is_whitespace() || ",:.-".contains(c));
+            if prompt.is_empty() {
+                return None;
+            }
+            if prompt.len() != tail.len() || prefix == "ปรับงานนี้" {
+                return Some(VoiceToolProposal::Steer {
+                    work_id: "current".into(),
+                    prompt: prompt.into(),
+                });
+            }
+        }
+    }
+    Some(VoiceToolProposal::Submit {
+        prompt: text.into(),
+    })
 }
 
 impl Protocol for State {
@@ -217,21 +297,7 @@ impl Protocol for State {
                     .get("delta")
                     .and_then(Value::as_str)
                     .ok_or(VoiceError::Protocol)?;
-                if !delta.is_empty() {
-                    if !self.speaking {
-                        self.speaking = true;
-                        actions.emit(VoiceEvent::SpeechStarted);
-                    }
-                    if self.input_transcript.len() + delta.len() <= MAX_TRANSCRIPT_BYTES {
-                        if !self.input_transcript.is_empty()
-                            && !self.input_transcript.ends_with(char::is_whitespace)
-                            && !delta.starts_with(char::is_whitespace)
-                        {
-                            self.input_transcript.push(' ');
-                        }
-                        self.input_transcript.push_str(delta);
-                    }
-                }
+                self.fragment(message, delta, actions);
             }
             "session.output_audio.delta" => {
                 let delta = message
@@ -272,6 +338,7 @@ impl Protocol for State {
             VoiceCommand::Mute(muted) => {
                 if self.muted != muted {
                     self.muted = muted;
+                    self.reset_input();
                     actions.send(json!({
                         "type": if muted {
                             "session.input_audio.mute"

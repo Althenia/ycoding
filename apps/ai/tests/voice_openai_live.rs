@@ -195,6 +195,52 @@ async fn openai_live_connects_streams_audio_delegates_and_closes_cleanly() {
                 .is_some_and(|s| s.contains("work_42"))
         );
 
+        for (start, end, words) in [
+            (1200, 1800, "Earlier conversation"),
+            (5400, 5700, "Steer"),
+            (5700, 6200, "current turn, use the Mac"),
+        ] {
+            send_json(
+                &mut peer,
+                json!({
+                    "type": "session.input_transcript.delta",
+                    "delta": words, "start_ms": start, "end_ms": end,
+                }),
+            )
+            .await;
+        }
+        send_json(
+            &mut peer,
+            json!({
+                "type": "session.delegation.created", "offset_ms": 6300,
+                "delegation": {"id": "del_2", "target": "client"}
+            }),
+        )
+        .await;
+        let correction = wire(&mut peer).await;
+        assert_eq!(correction["delegation_id"], "del_2");
+
+        send_json(
+            &mut peer,
+            json!({
+                "type": "session.input_transcript.delta",
+                "delta": "x".repeat(4097), "start_ms": 7000, "end_ms": 8100,
+            }),
+        )
+        .await;
+        for (id, offset) in [("late", 6500), ("oversized", 8200)] {
+            send_json(
+                &mut peer,
+                json!({
+                    "type": "session.delegation.created", "offset_ms": offset,
+                    "delegation": {"id": id, "target": "client"}
+                }),
+            )
+            .await;
+            let refused = wire(&mut peer).await;
+            assert_eq!(refused["delegation_id"], id);
+            assert!(refused["content"].as_str().unwrap().contains("No work"));
+        }
         let audio = pcm(0x0321, FRAME_SAMPLES);
         send_json(
             &mut peer,
@@ -256,6 +302,30 @@ async fn openai_live_connects_streams_audio_delegates_and_closes_cleanly() {
         .await
         .unwrap();
 
+    assert_eq!(event(&connection).await, VoiceEvent::SpeechStarted);
+    assert_eq!(event(&connection).await, VoiceEvent::SpeechStarted);
+    assert_eq!(event(&connection).await, VoiceEvent::SpeechEnded);
+    assert_eq!(
+        event(&connection).await,
+        VoiceEvent::ToolCall(VoiceToolCall {
+            call_id: "del_2".into(),
+            proposal: VoiceToolProposal::Steer {
+                work_id: "current".into(),
+                prompt: "use the Mac".into(),
+            },
+        })
+    );
+    connection
+        .send(VoiceCommand::ToolResult(VoiceToolResult {
+            call_id: "del_2".into(),
+            outcome: VoiceToolOutcome::Accepted {
+                work_id: "work_43".into(),
+            },
+        }))
+        .await
+        .unwrap();
+    assert_eq!(event(&connection).await, VoiceEvent::SpeechStarted);
+    assert_eq!(event(&connection).await, VoiceEvent::SpeechEnded);
     let expected_audio = pcm(0x0321, FRAME_SAMPLES);
     match event(&connection).await {
         VoiceEvent::Audio { pcm, .. } => assert_eq!(pcm, expected_audio),

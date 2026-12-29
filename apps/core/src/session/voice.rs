@@ -6,7 +6,7 @@ use super::{
     store::Service,
 };
 use crate::coordination;
-use std::{collections::BTreeMap, ops::Bound};
+use std::{collections::BTreeMap, ops::Bound, sync::Arc};
 use ycoding_schema::{
     DomainEncode, JsonObject, JsonValue, LosslessString, ObjectEncoder, coordination::GroupId,
     session, session_delivery::Delivery, session_message, session_pending,
@@ -119,8 +119,20 @@ pub(super) fn owns_pending(row: &Pending) -> bool {
         && metadata.get(&"source".into()) == Some(&"voice".encode())
 }
 
+#[derive(Clone)]
+pub struct Focus {
+    input: Arc<LosslessString>,
+    direct: bool,
+}
+
+impl Focus {
+    pub fn voice_work(&self) -> Option<&LosslessString> {
+        (!self.direct).then_some(self.input.as_ref())
+    }
+}
+
 pub(super) struct Turn {
-    input: LosslessString,
+    focus: Focus,
     admitted_seq: i64,
     accepting: bool,
     steers: BTreeMap<LosslessString, i64>,
@@ -129,8 +141,24 @@ pub(super) struct Turn {
 impl Turn {
     pub(super) fn matches(&self, target: &Receipt) -> bool {
         self.accepting
-            && self.input == *target.input_id.as_lossless()
+            && self.focus.voice_work() == Some(target.input_id.as_lossless())
             && self.admitted_seq == target.admitted_seq
+    }
+
+    pub(super) fn focus(&self) -> Option<Focus> {
+        self.accepting.then(|| self.focus.clone())
+    }
+
+    fn focused_target(&self, focus: &Focus) -> Result<Receipt, Error> {
+        if !self.accepting || !Arc::ptr_eq(&self.focus.input, &focus.input) {
+            return Err(Error::Refused);
+        }
+        Ok(Receipt {
+            input_id: session_message::Id::new((*focus.input).clone()).map_err(|_| Error::Invalid)?,
+            admitted_seq: self.admitted_seq,
+            state: State::Promoted,
+            wake_failed: false,
+        })
     }
 }
 
@@ -147,7 +175,10 @@ pub(super) async fn promoted(request: &DrainRequest, input: &Pending) {
         }
     } else {
         *turn = Some(Turn {
-            input: input.id.clone(),
+            focus: Focus {
+                input: Arc::new(input.id.clone()),
+                direct: input.type_.as_str() == Some("user"),
+            },
             admitted_seq: input.admitted_seq,
             accepting: true,
             steers: BTreeMap::new(),
@@ -327,15 +358,24 @@ fn verify_promoted(
     tx: &mut Write<'_>,
     session: &session::Id,
     target: &Receipt,
+    direct: bool,
 ) -> Result<(), StoreError> {
     let input = key(target.input_id.as_lossless());
+    let kind = if direct { "user" } else { "synthetic" };
     if !tx.get::<AdmissionReceiptTable>(&input)?.is_some_and(|r| {
-        owns(&r, session)
+        let eligible = if direct {
+            r.session_id == *session.as_lossless()
+                && r.type_.as_str() == Some("user")
+                && r.input_origin.as_ref().and_then(LosslessString::as_str) == Some("direct")
+        } else {
+            owns(&r, session)
+        };
+        eligible
             && r.admitted_seq == target.admitted_seq
             && r.delivery.as_ref().and_then(LosslessString::as_str) == Some("queue")
     }) || !tx.get::<MessageTable>(&input)?.is_some_and(|m| {
         m.session_id == *session.as_lossless()
-            && m.type_.as_str() == Some("synthetic")
+            && m.type_.as_str() == Some(kind)
             && m.seq > target.admitted_seq
     }) || super::revert::committed_after_in(tx, session, target.admitted_seq)?
     {
@@ -416,12 +456,39 @@ impl Service {
         Ok((Some(transition), guard))
     }
 
+    pub fn voice_focus(&self, session: &session::Id) -> Option<Focus> {
+        Execution::for_store(self)?.coordinator().voice_focus(session)
+    }
+
+    pub async fn voice_steer(
+        &self,
+        binding: &Binding,
+        logical_id: &str,
+        text: &str,
+        focus: &Focus,
+    ) -> Result<Receipt, Error> {
+        self.admit_voice(binding, logical_id, text, None, Some(focus))
+            .await
+    }
+
     pub async fn voice_submit(
         &self,
         binding: &Binding,
         logical_id: &str,
         text: &str,
         target: Option<&Receipt>,
+    ) -> Result<Receipt, Error> {
+        self.admit_voice(binding, logical_id, text, target, None)
+            .await
+    }
+
+    async fn admit_voice(
+        &self,
+        binding: &Binding,
+        logical_id: &str,
+        text: &str,
+        target: Option<&Receipt>,
+        focus: Option<&Focus>,
     ) -> Result<Receipt, Error> {
         let session = &binding.session;
         if !std::ptr::eq(self.client.metadata(), binding.projects.client().metadata()) {
@@ -442,6 +509,11 @@ impl Service {
         {
             return Err(Error::Refused);
         }
+        let focused = focus
+            .map(|focus| active.as_ref().ok_or(Error::Refused)?.focused_target(focus))
+            .transpose()?;
+        let target = focused.as_ref().or(target);
+        let direct = focus.is_some_and(|focus| focus.direct);
         let authority = self.revalidate(binding).await?;
         let mut metadata = JsonObject::new();
         metadata.insert("inputOrigin".into(), "runtime".encode());
@@ -481,7 +553,7 @@ impl Service {
                 }
                 authorize(tx, &request.session_id, &authority)?;
                 if let Some(target) = expected {
-                    verify_promoted(tx, &request.session_id, &target)?;
+                    verify_promoted(tx, &request.session_id, &target, direct)?;
                 }
                 let (row, fresh) = pending::admit_in(tx, &request, &None)?;
                 if !fresh {
@@ -634,7 +706,7 @@ impl Service {
             self.client
                 .submit(move |tx| {
                     authorize(tx, &owner, &authority)?;
-                    verify_promoted(tx, &owner, &expected)
+                    verify_promoted(tx, &owner, &expected, false)
                 })?
                 .await?;
             let wait = Execution::for_store(self)

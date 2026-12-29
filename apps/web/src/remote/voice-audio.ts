@@ -77,7 +77,8 @@ class Playback {
   }
 
   interrupt(): Interruption | undefined {
-    if (!this.output || !this.chunks.length) return undefined
+    if (!this.output) return undefined
+    const wasPlaying = this.chunks.length > 0
     const outputID = this.output.id
     const cursor = this.cursor()
     const playedSamples = this.chunks.reduce((total, chunk) => {
@@ -87,7 +88,7 @@ class Playback {
     this.retire(outputID)
     this.output = undefined
     this.clear()
-    this.onChange?.(undefined)
+    if (wasPlaying) this.onChange?.(undefined)
     return { outputID, playedSamples }
   }
 
@@ -232,11 +233,16 @@ export async function openVoiceAudio(
   }
 
   async function start() {
-    await Promise.all([context.resume(), acquireMicrophone()])
+    const resume = context.resume().catch((cause: unknown) => {
+      throw new DOMException(cause instanceof Error ? cause.message : "Audio output failed", "AudioOutputError")
+    })
+    await Promise.all([resume, acquireMicrophone()])
     if (closed) return
     unwatchOutput = watchVoiceOutput(context, output, () => loseDevice("output"))
-    if (!context.audioWorklet) throw new Error("Microphone worklets are unavailable")
-    await context.audioWorklet.addModule(new URL("./voice-audio-worklet.js?no-inline", import.meta.url).href)
+    if (!context.audioWorklet) throw new DOMException("Audio worklets are unavailable", "AudioProcessorError")
+    await context.audioWorklet.addModule(new URL("./voice-audio-worklet.js?no-inline", import.meta.url).href).catch((cause: unknown) => {
+      throw new DOMException(cause instanceof Error ? cause.message : "Audio processor failed", "AudioProcessorError")
+    })
     if (closed) return
     if (!stream || track?.readyState !== "live") throw new Error("Microphone disconnected during setup")
     source = context.createMediaStreamSource(stream)

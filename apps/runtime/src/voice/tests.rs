@@ -913,6 +913,7 @@ async fn exercise(
     );
     assert!(core.execution.is_active(&session));
     assert!(!nonvoice.is_closed());
+    assert!(core.sessions.voice_focus(&session).is_none());
     finish(nonvoice).await;
     core.execution.await_idle(&session).await;
     assert!(core.sessions.message(&typed_id).unwrap().is_some());
@@ -923,6 +924,67 @@ async fn exercise(
                 matches!(stream.recv().await,Some(VoiceEvent::Status(status)) if status==expected)
             );
         }
+    }
+    assert!(core.sessions.voice_focus(&session).is_none());
+    let direct = session_message::Id::new(format!("msg_direct_{openai}")).unwrap();
+    let input = parse_json(
+        r#"{"type":"user","data":{"text":"Report typed progress"},"delivery":"queue"}"#,
+    )
+    .unwrap();
+    let typed = core
+        .execution
+        .prompt(
+            Request {
+                id: direct.clone(),
+                session_id: session.clone(),
+                input: session_pending::Message::decode(&input).unwrap(),
+                event_id: event::Id::new(format!("evt_direct_{openai}")).unwrap(),
+                created: crate::ids::now_millis(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let (typed_reply, _, before) = exec::timeout(Duration::from_secs(20), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let focus = core.sessions.voice_focus(&session).unwrap();
+    let forged = Receipt {
+        input_id: direct,
+        admitted_seq: typed.admitted_seq,
+        state: ycoding_core::session::voice::State::Promoted,
+        wake_failed: false,
+    };
+    assert!(!core.sessions.voice_cancel(&binding, &forged).await.unwrap());
+    next_utterance(&stream, &mut peer, openai, "correct_typed").await;
+    let amendment = tool(
+        &mut peer,
+        openai,
+        "spoken_correction",
+        "steer",
+        r#"{"work_id":"current","prompt":"current amendment for B"}"#,
+    )
+    .await;
+    assert_eq!(text(&amendment, "outcome"), "accepted");
+    assert!(!typed_reply.is_closed());
+    finish(typed_reply).await;
+    let (follow_up, _, after) = exec::timeout(Duration::from_secs(20), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after, before + 1);
+    finish(follow_up).await;
+    core.execution.await_idle(&session).await;
+    assert_eq!(
+        core.sessions
+            .voice_steer(&binding, "stale-direct", "stale amendment for A", &focus)
+            .await,
+        Err(Error::Refused)
+    );
+    assert!(requests.is_empty());
+    for expected in [VoiceStatus::Listening, VoiceStatus::Thinking] {
+        assert!(matches!(stream.recv().await, Some(VoiceEvent::Status(s)) if s == expected));
     }
     if openai {
         drop(peer);

@@ -111,6 +111,33 @@ fn interleaved_segments_keep_a_cumulative_cursor_for_each_output_id() {
 }
 
 #[test]
+fn drained_output_stays_interruptible_without_sticking_on_speaking() {
+    let mut audio = ManualAudio::default();
+    let link = ManualLink::default();
+    let mut session = Live::default();
+    let status = VoiceEvent::Status(VoiceStatus::Speaking);
+    session.event(&mut audio, &link, status).unwrap();
+    session
+        .event(&mut audio, &link, response("a", 900, FRAME_SAMPLES))
+        .unwrap();
+    assert_eq!(session.state(&audio), State::Speaking);
+    audio.played = FRAME_SAMPLES as u64;
+    audio.pcm.push_back([300; FRAME_SAMPLES]);
+    session.tick(&mut audio, &link).unwrap();
+    assert_eq!(session.state(&audio), State::Listening);
+    let status = VoiceEvent::Status(VoiceStatus::Interrupted);
+    session.event(&mut audio, &link, status).unwrap();
+    session
+        .event(&mut audio, &link, response("a", 700, FRAME_SAMPLES))
+        .unwrap();
+    assert!(audio.pending.is_empty());
+    assert!(matches!(
+        link.0.borrow().as_slice(),
+        [VoiceCommand::Audio(_), VoiceCommand::Interrupt { output_id, played_samples: 480 }] if output_id == "a"
+    ));
+}
+
+#[test]
 fn pcm_is_exact_and_muting_flushes_input_but_not_playback() {
     let mut audio = ManualAudio::default();
     let link = ManualLink::default();
