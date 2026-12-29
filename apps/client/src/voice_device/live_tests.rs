@@ -385,11 +385,25 @@ async fn live_end_voice_closes_audio_without_touching_the_task() {
                 .await
                 .unwrap();
             assert_eq!(updates.recv().await.unwrap(), LiveVoiceEvent::Speaking);
+            commands.send(LiveCommand::Mute(true)).await.unwrap();
+            assert_eq!(updates.recv().await.unwrap(), LiveVoiceEvent::Muted);
+            commands
+                .send(LiveCommand::Speak {
+                    text: "Tests are running.".into(),
+                    generation: "gen_live".into(),
+                    intent: 1,
+                })
+                .await
+                .unwrap();
+            commands.send(LiveCommand::Mute(false)).await.unwrap();
+            assert_eq!(updates.recv().await.unwrap(), LiveVoiceEvent::Speaking);
             end.close();
         }
     );
     assert_eq!(result, Ok(()));
-    assert_eq!(voice.unwrap().cancelled, 1);
+    let voice = voice.unwrap();
+    assert_eq!(voice.spoken, ["Working on it.", "Tests are running."]);
+    assert_eq!(voice.cancelled, 1);
     assert_eq!(device.interrupted, 1);
     assert_eq!(authority.counts(), (0, 0));
 }
@@ -424,6 +438,7 @@ fn live_sherpa_model_discovery_names_the_missing_file() {
     assert!(error.contains("joiner"), "{error}");
     std::fs::write(dir.path().join("joiner-epoch-99-avg-1.onnx"), b"").unwrap();
     let model = sherpa_model(dir.path()).unwrap();
+    assert_eq!(model.tokens, dir.path().join("tokens.txt"));
     assert_eq!(
         model.encoder,
         dir.path().join("encoder-epoch-99-avg-1.int8.onnx")
