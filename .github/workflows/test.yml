@@ -127,6 +127,7 @@ jobs:
         run: |
           bun test --cwd apps/web ./src/content/changelog.test.ts ./src/content/docs/registry.test.ts ./src/remote/autonomy-source.test.ts ./src/remote/autonomy.test.ts ./src/remote/coordination.test.ts ./src/remote/prediction.test.ts ./src/remote/project-escalation.test.ts ./src/remote/projection.test.ts ./src/remote/prompt-generate.test.ts ./src/remote/queries.test.ts ./src/remote/ui/command-palette-model.test.ts ./src/remote/ui/composer-action.test.ts ./src/remote/ui/composer-layout.test.ts ./src/remote/ui/composer-logic.test.ts ./src/remote/ui/provider-logo.test.ts ./src/remote/ui/remote-redesign.test.ts ./src/remote/ui/settings-layout.test.ts ./src/remote/ui/status-bar.test.ts ./src/remote/ui/todo-panel.test.ts ./src/remote/ui/transcript-rows.test.ts ./src/remote/ui/usage-accounting.test.ts ./src/remote/ui/usage-filters.test.ts ./src/remote/ui/usage-layout.test.ts ./src/remote/view-model.test.ts ./src/styles/design-md.test.ts ./src/styles/composition.test.ts ./src/remote/form-contract.test.ts ./src/remote/question-history.test.ts
           bun test --cwd apps/web ./src/content/boundary.test.ts
+          bun test --cwd apps/web ./src/remote/voice-audio.test.ts ./src/remote/voice-session.test.ts ./test/remote-voice.test.ts
 
       # The Worker serves the built web application, so the web build must precede
       # the Cloudflare build check.
@@ -224,6 +225,16 @@ jobs:
           cargo test --locked --release -p ycoding-core --test session_local_instructions --test telemetry_parity --test policy_permissions -- entry_scans_cross_pages isolated_latency_page_filters_expired_rows isolated_saved_permission_read
           cargo test --locked --release -p ycoding-store --test core_upgrade -- isolated_collection_upgrade_preserves_v9_rows_and_projects_only_current_items --exact
           cargo test --locked --release -p ycoding-protocol --test connection_tracks -- pressured_event_credit_unblocks_the_consuming_track_without_a_coalescing_delay --exact
+
+      - name: Check conversational voice and Session steering
+        if: needs.build-inputs.outputs.native != 'false'
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
+        run: |
+          cargo test --locked --release -p ycoding-ai --test voice_openai_live --test voice_openai --test voice_gemini
+          cargo test --locked --release -p ycoding-core --test session_voice
+          cargo test --locked --release -p ycoding-runtime --lib voice::tests:: -- --test-threads=1
 
       - name: Check provider prompt prefixes
         if: needs.build-inputs.outputs.native != 'false'
@@ -358,7 +369,7 @@ jobs:
           cargo test --locked --manifest-path Cargo.toml -p native-executor --test native_app_server
           cargo test --locked --manifest-path Cargo.toml -p ycoding-moq --test carrier
           cargo test --locked --manifest-path Cargo.toml -p ycoding-crash -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- endpoint::tests:: tests::retirement_ tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- voice_device::tests:: endpoint::tests:: tests::retirement_ tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
 
       - name: Save Rust dependencies
         if: ${{ !cancelled() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success' }}
@@ -424,6 +435,12 @@ jobs:
                 | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))
           ' "$diagnostics"
           exit "$status"
+
+      - name: Test macOS voice capture, conversion and speaker selection
+        if: steps.desktop-compile.outcome == 'success'
+        run: |
+          xcrun clang -fobjc-arc -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreAudio apps/client/src/voice_device/macos_test.m -o "$RUNNER_TEMP/voice-device-test"
+          "$RUNNER_TEMP/voice-device-test"
 
       - name: Test native Desktop
         id: desktop-tests
